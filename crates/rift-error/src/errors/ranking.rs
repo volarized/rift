@@ -20,14 +20,6 @@ error_namespace! {
         },
     }
 
-    fusion_constant_invalid {
-        message = "ranking constant is outside its accepted range",
-        action = "set the ranking constant within its accepted range, then retry",
-        fields = {
-            subject: required(string),
-        },
-    }
-
     pattern_size {
         message = "compiled pattern exceeds its accepted size: {subject}",
         action = "reduce the compiled pattern size and retry",

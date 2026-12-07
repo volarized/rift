@@ -46,7 +46,7 @@ const IDLE_EVICTION_TICK: Duration = Duration::from_secs(1);
 const WORKSPACE_STOP_BOUND: Duration = Duration::from_secs(4);
 
 /// Time one workspace stop keeps for its log consumer's final flush: the engines, index
-/// supervisor, and index and vectors databases stop by this long before the flush's own
+/// supervisor, and index database stop by this long before the flush's own
 /// bound, so the flush writes their close records.
 const WORKSPACE_LOG_FLUSH_RESERVE: Duration = Duration::from_millis(500);
 
@@ -174,7 +174,6 @@ struct RepositoryWorkspace {
     supervisor: IndexSupervisor,
     engines: Arc<EngineHold>,
     database: Option<Arc<rift_index::WorkspaceDatabase>>,
-    vectors: Option<Arc<rift_index::LazyDatabase>>,
     logs: Option<Arc<rift_tracing::LogStore>>,
     /// The consumer writing the records that name this workspace into `logs`, when the
     /// process runs a routing log drain.
@@ -491,7 +490,6 @@ impl RepositoryWorkspaceRegistry {
         let lease = Arc::new(lease);
         let storage = WorkspaceStorage::open_with_owner(&root, Some(Arc::clone(&lease))).await;
         let database = storage.database();
-        let vectors = storage.vectors();
         let logs = storage.logs();
         let server = RiftMcp::build_with_storage_and_executor(
             &root,
@@ -525,7 +523,6 @@ impl RepositoryWorkspaceRegistry {
             supervisor,
             engines,
             database,
-            vectors,
             logs,
             log_consumer: AsyncMutex::new(log_consumer),
             stop: service_stop,
@@ -704,7 +701,7 @@ impl RepositoryWorkspaceRegistry {
 /// `deadline`.
 ///
 /// The steps keep the order of a workspace server's stop. The engines, the supervisor,
-/// then the index and vectors databases stop by [`WORKSPACE_LOG_FLUSH_RESERVE`] and
+/// then the index database stops by [`WORKSPACE_LOG_FLUSH_RESERVE`] and
 /// [`WORKSPACE_DATABASE_STOP_RESERVE`] before `deadline`; the index closes after the
 /// supervisor, since the supervisor writes it. The log consumer's final flush follows, by
 /// [`WORKSPACE_DATABASE_STOP_RESERVE`] before `deadline`, writing the records of those
@@ -737,8 +734,8 @@ fn reserved_before(deadline: Instant, reserve: Duration) -> Instant {
     deadline.checked_sub(reserve).unwrap_or(deadline)
 }
 
-/// Stops one workspace's engines and index supervisor, then closes its index and vectors
-/// databases, by `deadline`.
+/// Stops one workspace's engines and index supervisor, then closes its index database,
+/// by `deadline`.
 async fn stop_workspace_indexing(
     workspace: &RepositoryWorkspace,
     deadline: Instant,
@@ -752,21 +749,11 @@ async fn stop_workspace_indexing(
                 .error()
         });
     let supervisor = workspace.supervisor.shutdown(deadline).await;
-    let (index, vectors) = tokio::join!(
-        async {
-            match workspace.database.as_ref() {
-                Some(database) => database.shutdown(deadline).await,
-                None => Ok(()),
-            }
-        },
-        async {
-            match workspace.vectors.as_ref() {
-                Some(vectors) => vectors.shutdown(deadline).await,
-                None => Ok(()),
-            }
-        }
-    );
-    let database = index.and(vectors).map_err(|error| {
+    let index = match workspace.database.as_ref() {
+        Some(database) => database.shutdown(deadline).await,
+        None => Ok(()),
+    };
+    let database = index.map_err(|error| {
         errors::mcp::http_serve_failed()
             .operation("SQLite worker shutdown")
             .cause(error)
@@ -1410,63 +1397,6 @@ mod tests {
             workspace.lease.lock().await.is_none(),
             "a stop that succeeded releases the store lease"
         );
-        Ok(())
-    }
-
-    /// A stop whose vectors database is still in its first open when the deadline passes
-    /// fails as a SQLite worker shutdown, and keeps the store lease. The open is polled once
-    /// and never again, and the test holds the open lock it waits on, so the open stays
-    /// in flight past the deadline on every run.
-    #[tokio::test]
-    async fn a_workspace_stop_that_outlasts_the_vectors_first_open_keeps_the_lease()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::task::{Context, Waker};
-
-        let directory = tempfile::tempdir()?;
-        let root = committed_workspace(directory.path())?;
-        let registry = unserved_registry(&root)?;
-        let workspace = registry
-            .build_workspace(root.clone())
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        let supervisor_deadline = tokio::time::Instant::now() + STEP_MAX;
-        workspace.supervisor.shutdown(supervisor_deadline).await?;
-        let lock_path = rift_index::DatabaseName::Vectors.open_lock_path(&root.join(".rift"));
-        let open_lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(lock_path)?;
-        open_lock.try_lock()?;
-        let vectors = workspace
-            .vectors
-            .as_ref()
-            .ok_or("the vectors handle exists")?;
-        let mut opening = Box::pin(vectors.resolve(rift_index::DatabasePool::new(4, 60_000)));
-        let first_poll =
-            std::future::Future::poll(opening.as_mut(), &mut Context::from_waker(Waker::noop()));
-        assert!(
-            first_poll.is_pending(),
-            "the held open lock keeps the open waiting"
-        );
-
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-        let refusal = super::stop_repository_workspace(&workspace, deadline)
-            .await
-            .expect_err("an open in flight outlasts the stop deadline");
-
-        assert_eq!(
-            refusal.slug(),
-            rift_error::errors::mcp::http_serve_failed::SLUG
-        );
-        let rendered = refusal.to_string();
-        assert!(rendered.contains("SQLite worker shutdown"), "{rendered}");
-        assert!(
-            workspace.lease.lock().await.is_some(),
-            "a failed stop keeps the store lease"
-        );
-        drop(opening);
-        drop(open_lock);
         Ok(())
     }
 

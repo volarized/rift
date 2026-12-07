@@ -1,22 +1,20 @@
 //! Weighted reciprocal rank fusion over ordered document identities.
 //!
-//! The three inputs score in units nothing converts between: an identifier
-//! match class, a BM25 rank, and a cosine. What all three agree on is the
+//! The two inputs score in units nothing converts between: an identifier
+//! match class and a BM25 rank. What both agree on is the
 //! position they put a candidate in, so fusion reads positions alone:
 //!
 //! ```text
-//! score(c) = sum over answering inputs i of  weight_i / (fusion_k + rank_i(c))
+//! score(c) = sum over answering inputs i of  weight_i / (RANK_CONSTANT + rank_i(c))
 //! ```
 //!
 //! `rank_i(c)` is the 1-based position of `c` in input `i`, and an input that
-//! never returned `c` contributes nothing. `fusion_k` flattens the head of
+//! never returned `c` contributes nothing. [`RANK_CONSTANT`] flattens the head of
 //! each input, so a first place is worth more than a second without being
 //! worth more than every other input's opinion combined.
 //!
 //! Only inputs that answered take part, and their weights normalize against
-//! each other. An unavailable vector ranking therefore leaves the identifier
-//! and full-text order exactly as it was, rather than shrinking every score by
-//! the share the missing input would have carried.
+//! each other. An unanswered input contributes no share.
 //!
 //! Nothing here holds a project path or resolves a symbol. The read path
 //! resolves identities after ranking, which is what lets the global route order
@@ -30,10 +28,9 @@ use crate::identifier::IdentifierMatch;
 use crate::query::QueryPhase;
 use rift_error::{RiftError, errors};
 
-/// `fusion_k` accepted, at least.
-pub const FUSION_K_MIN: u64 = 1;
-/// `fusion_k` accepted, at most.
-pub const FUSION_K_MAX: u64 = 1_000;
+/// The rank constant every fusion adds to a 1-based position: the value the reciprocal-rank
+/// fusion paper uses.
+pub const RANK_CONSTANT: u64 = 60;
 
 /// Which ranking produced an ordered list.
 #[derive(
@@ -45,13 +42,11 @@ pub enum RankingInputKind {
     Identifier,
     /// `SQLite` FTS5 over the searchable fields.
     Lexical,
-    /// Vector similarity over the embedded documents.
-    Vector,
 }
 
 impl RankingInputKind {
     /// Every ranking input, in declaration order.
-    pub const ALL: [Self; 3] = [Self::Identifier, Self::Lexical, Self::Vector];
+    pub const ALL: [Self; 2] = [Self::Identifier, Self::Lexical];
 
     /// The spelling an answer and a log field carry.
     #[must_use]
@@ -59,7 +54,6 @@ impl RankingInputKind {
         match self {
             Self::Identifier => "identifier",
             Self::Lexical => "lexical",
-            Self::Vector => "vector",
         }
     }
 
@@ -68,7 +62,6 @@ impl RankingInputKind {
         match self {
             Self::Identifier => 0,
             Self::Lexical => 1,
-            Self::Vector => 2,
         }
     }
 }
@@ -230,65 +223,45 @@ impl RankingInput {
     }
 }
 
-/// The three configured shares and the rank constant they fuse under.
+/// The two configured shares, fused under [`RANK_CONSTANT`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RankingWeights {
     identifier: f64,
     lexical: f64,
-    vector: f64,
-    fusion_k: u64,
 }
 
 impl RankingWeights {
     /// The shares for an answer only the identifier ranking contributed to.
     ///
     /// Fusion normalizes against the kinds that answered, so one positive
-    /// share is the whole share and the other two never apply. The rank
-    /// constant is the smallest accepted value rather than the operator's
-    /// default, because with one input it cannot change an order: it divides
-    /// every position by the same monotone factor.
+    /// share is the whole share and the other never applies.
     #[must_use]
     pub const fn identifier_only() -> Self {
         Self {
             identifier: 1.0,
             lexical: 0.0,
-            vector: 0.0,
-            fusion_k: FUSION_K_MIN,
         }
     }
 
-    /// Names the three shares and the rank constant.
+    /// Names the two shares.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when a share is negative or is not a finite
-    /// number, when every share is zero, or when `fusion_k` falls outside
-    /// [`FUSION_K_MIN`] to [`FUSION_K_MAX`].
-    pub fn new(
-        identifier: f64,
-        lexical: f64,
-        vector: f64,
-        fusion_k: u64,
-    ) -> Result<Self, RiftError> {
-        if !shares_valid(identifier, lexical, vector) {
+    /// number, or when every share is zero.
+    pub fn new(identifier: f64, lexical: f64) -> Result<Self, RiftError> {
+        if !shares_valid(identifier, lexical) {
             return errors::ranking::ranking_weights_invalid()
                 .subject("search.ranking")
-                .fail();
-        }
-        if !constant_valid(fusion_k) {
-            return errors::ranking::fusion_constant_invalid()
-                .subject("search.ranking.fusion_k")
                 .fail();
         }
         Ok(Self {
             identifier,
             lexical,
-            vector,
-            fusion_k,
         })
     }
 
-    /// Names shares and a rank constant a caller writes in its own source.
+    /// Names shares a caller writes in its own source.
     ///
     /// Evaluated in a `const` item, an invalid set fails to compile, so the caller holds
     /// its weights without a runtime refusal to handle.
@@ -298,17 +271,14 @@ impl RankingWeights {
     /// Panics on the values [`Self::new`] refuses, which in a `const` item is a compile
     /// error.
     #[must_use]
-    pub const fn fixed(identifier: f64, lexical: f64, vector: f64, fusion_k: u64) -> Self {
+    pub const fn fixed(identifier: f64, lexical: f64) -> Self {
         assert!(
-            shares_valid(identifier, lexical, vector) && constant_valid(fusion_k),
-            "fixed ranking weights need shares from 0 to 1 with a positive sum and a rank \
-             constant from FUSION_K_MIN to FUSION_K_MAX"
+            shares_valid(identifier, lexical),
+            "fixed ranking weights need shares from 0 to 1 with a positive sum"
         );
         Self {
             identifier,
             lexical,
-            vector,
-            fusion_k,
         }
     }
 
@@ -318,31 +288,15 @@ impl RankingWeights {
         match kind {
             RankingInputKind::Identifier => self.identifier,
             RankingInputKind::Lexical => self.lexical,
-            RankingInputKind::Vector => self.vector,
         }
     }
-
-    /// The rank constant.
-    #[must_use]
-    pub const fn fusion_k(&self) -> u64 {
-        self.fusion_k
-    }
 }
 
-/// The rule a set of shares and a rank constant breaks, if any: every share a finite
-/// number from 0 to 1, their sum positive, and the rank constant from [`FUSION_K_MIN`] to
-/// [`FUSION_K_MAX`]. [`RankingWeights::new`] refuses what this names, and
+/// Whether a set of shares holds: every share a finite number from 0 to 1, their sum
+/// positive. [`RankingWeights::new`] refuses a set that breaks it, and
 /// [`RankingWeights::fixed`] refuses it at compile time.
-const fn shares_valid(identifier: f64, lexical: f64, vector: f64) -> bool {
-    share_bounded(identifier)
-        && share_bounded(lexical)
-        && share_bounded(vector)
-        && identifier + lexical + vector > 0.0
-}
-
-/// Whether rank constant falls within accepted bounds.
-const fn constant_valid(fusion_k: u64) -> bool {
-    FUSION_K_MIN <= fusion_k && fusion_k <= FUSION_K_MAX
+const fn shares_valid(identifier: f64, lexical: f64) -> bool {
+    share_bounded(identifier) && share_bounded(lexical) && identifier + lexical > 0.0
 }
 
 /// Whether one share is a finite number from 0 to 1.
@@ -643,12 +597,7 @@ pub fn fuse(
                 .filter(|other| other.kind() == input.kind())
                 .count(),
         );
-        accumulate(
-            &mut accumulated,
-            input,
-            weights.share(input.kind()) / lists,
-            weights.fusion_k(),
-        );
+        accumulate(&mut accumulated, input, weights.share(input.kind()) / lists);
     }
     let mut candidates: Vec<FusedCandidate> = accumulated
         .into_iter()
@@ -699,7 +648,6 @@ fn accumulate<'a>(
     accumulated: &mut BTreeMap<&'a DocumentIdentity, Accumulated>,
     input: &'a RankingInput,
     share: f64,
-    fusion_k: u64,
 ) {
     let mut ranked: Vec<&DocumentIdentity> = Vec::new();
     for entry in input.order() {
@@ -719,27 +667,21 @@ fn accumulate<'a>(
             continue;
         }
         ranked.push(entry.identity());
-        held.value += share * reciprocal(fusion_k, ranked.len());
+        held.value += share * reciprocal(ranked.len());
     }
 }
 
 /// The reciprocal-rank contribution of a 1-based position.
-fn reciprocal(fusion_k: u64, rank: usize) -> f64 {
-    1.0 / (as_float(fusion_k) + as_count(rank))
+fn reciprocal(rank: usize) -> f64 {
+    1.0 / (RANK_CONSTANT_FLOAT + as_count(rank))
 }
 
-/// Widens the rank constant into the floating-point domain fusion works in.
-///
-/// [`RankingWeights::new`] refuses a `fusion_k` above [`FUSION_K_MAX`], so
-/// the value is far below the exact-integer range and the conversion is
-/// lossless.
+/// [`RANK_CONSTANT`] in the floating-point domain fusion works in.
 #[expect(
     clippy::cast_precision_loss,
-    reason = "fusion_k is bounded at FUSION_K_MAX"
+    reason = "RANK_CONSTANT is far below the exact-integer range of f64"
 )]
-fn as_float(fusion_k: u64) -> f64 {
-    fusion_k as f64
-}
+const RANK_CONSTANT_FLOAT: f64 = RANK_CONSTANT as f64;
 
 /// Derives every candidate's score from its place in the final order.
 ///
@@ -770,8 +712,8 @@ fn as_count(value: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        FUSION_K_MAX, FileRowAnswer, FusedCandidate, RankedCandidates, RankedIdentity,
-        RankingInput, RankingInputKind, RankingInputSet, RankingWeights, fuse,
+        FileRowAnswer, FusedCandidate, RankedCandidates, RankedIdentity, RankingInput,
+        RankingInputKind, RankingInputSet, RankingWeights, fuse,
     };
     use crate::document::{DocumentIdentity, FieldSet, SearchableField};
     use crate::query::QueryPhase;
@@ -789,7 +731,7 @@ mod tests {
     }
 
     fn weights() -> RankingWeights {
-        RankingWeights::new(0.35, 0.35, 0.30, 60).expect("weights must be accepted")
+        RankingWeights::new(0.5, 0.5).expect("weights must be accepted")
     }
 
     #[test]
@@ -911,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fusion_keeps_the_file_range_an_input_stated() {
+    fn test_fused_candidate_retains_the_file_range_an_input_stated() {
         let answer = lexical_answer(&["file:a.rs", "alpha"]);
         assert_eq!(answer.candidates()[0].file_range(), Some(&(0..64)));
         assert_eq!(answer.candidates()[1].file_range(), None);
@@ -920,10 +862,6 @@ mod tests {
     /// Whether two scores agree within the last bits a literal can carry.
     fn close(computed: f64, expected: f64) -> bool {
         (computed - expected).abs() < 1e-12
-    }
-
-    fn score(candidate: &FusedCandidate) -> f64 {
-        candidate.score()
     }
 
     fn identities(ranked: &RankedCandidates) -> Vec<&str> {
@@ -937,7 +875,7 @@ mod tests {
     #[test]
     fn test_a_negative_share_is_refused() {
         assert_eq!(
-            RankingWeights::new(-0.1, 0.5, 0.5, 60)
+            RankingWeights::new(-0.1, 0.5)
                 .expect_err("a negative share must be refused")
                 .slug(),
             ErrorSlug::new("rift.ranking.ranking_weights_invalid")
@@ -946,53 +884,40 @@ mod tests {
 
     #[test]
     fn test_a_share_above_one_is_refused() {
-        assert!(RankingWeights::new(1.1, 0.0, 0.0, 60).is_err());
+        assert!(RankingWeights::new(1.1, 0.0).is_err());
     }
 
     #[test]
     fn test_a_share_that_is_not_a_number_is_refused() {
-        assert!(RankingWeights::new(f64::NAN, 0.5, 0.5, 60).is_err());
+        assert!(RankingWeights::new(f64::NAN, 0.5).is_err());
     }
 
     #[test]
-    fn test_three_zero_shares_are_refused() {
-        assert!(RankingWeights::new(0.0, 0.0, 0.0, 60).is_err());
-    }
-
-    #[test]
-    fn test_a_rank_constant_outside_the_range_is_refused() {
-        assert_eq!(
-            RankingWeights::new(0.5, 0.5, 0.0, 0)
-                .expect_err("a zero rank constant must be refused")
-                .slug(),
-            ErrorSlug::new("rift.ranking.fusion_constant_invalid")
-        );
-        assert!(RankingWeights::new(0.5, 0.5, 0.0, FUSION_K_MAX + 1).is_err());
+    fn test_two_zero_shares_are_refused() {
+        assert!(RankingWeights::new(0.0, 0.0).is_err());
     }
 
     /// A weight set fixed in a `const` item, or at run time, holds the values `new` accepts
     /// for it.
     #[test]
     fn test_fixed_weights_equal_the_accepted_set() {
-        const FIXED: RankingWeights = RankingWeights::fixed(0.35, 0.35, 0.30, 60);
+        const FIXED: RankingWeights = RankingWeights::fixed(0.5, 0.5);
         assert_eq!(FIXED, weights());
-        assert_eq!(RankingWeights::fixed(0.35, 0.35, 0.30, 60), weights());
+        assert_eq!(RankingWeights::fixed(0.5, 0.5), weights());
     }
 
     /// Outside a `const` item, a set `new` refuses panics naming the rule it broke.
     #[test]
     #[should_panic(expected = "fixed ranking weights need shares from 0 to 1")]
     fn test_fixed_weights_refuse_shares_summing_to_zero() {
-        let _ = RankingWeights::fixed(0.0, 0.0, 0.0, 60);
+        let _ = RankingWeights::fixed(0.0, 0.0);
     }
 
     #[test]
-    fn test_one_share_carries_its_own_rank_constant_and_shares() {
+    fn test_weights_carry_their_shares() {
         let held = weights();
-        assert!(close(held.share(RankingInputKind::Identifier), 0.35));
-        assert!(close(held.share(RankingInputKind::Lexical), 0.35));
-        assert!(close(held.share(RankingInputKind::Vector), 0.30));
-        assert_eq!(held.fusion_k(), 60);
+        assert!(close(held.share(RankingInputKind::Identifier), 0.5));
+        assert!(close(held.share(RankingInputKind::Lexical), 0.5));
     }
 
     #[test]
@@ -1011,9 +936,9 @@ mod tests {
 
     #[test]
     fn test_an_input_whose_share_is_zero_does_not_take_part() {
-        let held = RankingWeights::new(0.5, 0.5, 0.0, 60).expect("weights must be accepted");
+        let held = RankingWeights::new(1.0, 0.0).expect("weights must be accepted");
         let inputs = [RankingInput::new(
-            RankingInputKind::Vector,
+            RankingInputKind::Lexical,
             order(&["only"], SearchableField::Name),
         )];
         assert!(fuse(&inputs, held, QueryPhase::Precise, 10).is_empty());
@@ -1065,12 +990,8 @@ mod tests {
             RankingInputKind::Identifier,
             order(&["a", "b", "c"], SearchableField::Name),
         );
-        let lexical = RankingInput::new(
-            RankingInputKind::Lexical,
-            order(&["b", "a"], SearchableField::QualifiedName),
-        );
         let without = fuse(
-            &[identifier.clone(), lexical.clone()],
+            std::slice::from_ref(&identifier),
             weights(),
             QueryPhase::Precise,
             10,
@@ -1078,57 +999,36 @@ mod tests {
         let with_empty = fuse(
             &[
                 identifier,
-                lexical,
-                RankingInput::unanswered(RankingInputKind::Vector),
+                RankingInput::unanswered(RankingInputKind::Lexical),
             ],
             weights(),
             QueryPhase::Precise,
             10,
         );
-        assert_eq!(identities(&without), identities(&with_empty));
         assert_eq!(identities(&without), ["a", "b", "c"]);
-        assert_eq!(
-            without.candidates().iter().map(score).collect::<Vec<f64>>(),
-            with_empty
-                .candidates()
-                .iter()
-                .map(score)
-                .collect::<Vec<f64>>()
-        );
+        assert_eq!(without.candidates(), with_empty.candidates());
     }
 
     #[test]
     fn test_an_input_that_answers_does_move_the_order() {
-        // The negative space of the case above: the vector input is the only
-        // difference between the two calls, so an order that stays the same
-        // when it answers would mean fusion ignored it either way.
         let identifier = RankingInput::new(
             RankingInputKind::Identifier,
             order(&["a", "b", "c"], SearchableField::Name),
         );
         let lexical = RankingInput::new(
             RankingInputKind::Lexical,
-            order(&["b", "a"], SearchableField::QualifiedName),
+            order(&["c", "b", "a"], SearchableField::FileContent),
         );
-        let vector = RankingInput::new(
-            RankingInputKind::Vector,
-            order(&["c"], SearchableField::FileContent),
-        );
-        let weights = RankingWeights::new(0.1, 0.1, 0.8, 1).expect("weights must be accepted");
+        let weights = RankingWeights::new(0.2, 0.8).expect("weights must be accepted");
         let without = fuse(
-            &[identifier.clone(), lexical.clone()],
+            std::slice::from_ref(&identifier),
             weights,
             QueryPhase::Precise,
             10,
         );
-        let answered = fuse(
-            &[identifier, lexical, vector],
-            weights,
-            QueryPhase::Precise,
-            10,
-        );
+        let answered = fuse(&[identifier, lexical], weights, QueryPhase::Precise, 10);
         assert_eq!(identities(&without), ["a", "b", "c"]);
-        assert_eq!(identities(&answered), ["c", "a", "b"]);
+        assert_eq!(identities(&answered), ["c", "b", "a"]);
     }
 
     #[test]
@@ -1238,7 +1138,7 @@ mod tests {
             RankingInputKind::Lexical,
             order(&["SearchHit", "searchHit"], SearchableField::Name),
         );
-        let weights = RankingWeights::fixed(0.1, 0.9, 0.0, 60);
+        let weights = RankingWeights::fixed(0.1, 0.9);
         let ranked = fuse(
             &[identifier.into_input(10), lexical],
             weights,
@@ -1263,7 +1163,7 @@ mod tests {
             RankingInputKind::Lexical,
             order(&["SearchHit", "searchHit"], SearchableField::Name),
         );
-        let weights = RankingWeights::fixed(0.0, 1.0, 0.0, 60);
+        let weights = RankingWeights::fixed(0.0, 1.0);
         let expected = fuse(
             std::slice::from_ref(&lexical),
             weights,
@@ -1395,7 +1295,7 @@ mod tests {
 
     #[test]
     fn test_two_indexes_of_one_kind_split_that_kinds_share() {
-        let held = RankingWeights::new(0.5, 0.5, 0.0, 60).expect("weights must be accepted");
+        let held = RankingWeights::new(0.5, 0.5).expect("weights must be accepted");
         let identifier = RankingInput::new(
             RankingInputKind::Identifier,
             order(&["a"], SearchableField::Name),
@@ -1456,14 +1356,14 @@ mod tests {
 
     #[test]
     fn test_an_input_set_collects_and_lists_its_members() {
-        let set: RankingInputSet = [RankingInputKind::Vector, RankingInputKind::Identifier]
+        let set: RankingInputSet = [RankingInputKind::Lexical, RankingInputKind::Identifier]
             .into_iter()
             .collect();
         assert_eq!(
             set.kinds().collect::<Vec<_>>(),
-            [RankingInputKind::Identifier, RankingInputKind::Vector]
+            [RankingInputKind::Identifier, RankingInputKind::Lexical]
         );
-        assert!(!set.holds(RankingInputKind::Lexical));
+        assert!(set.holds(RankingInputKind::Lexical));
         assert!(RankingInputSet::EMPTY.is_empty());
     }
 
@@ -1471,7 +1371,6 @@ mod tests {
     fn test_each_input_kind_names_itself() {
         assert_eq!(RankingInputKind::Identifier.label(), "identifier");
         assert_eq!(RankingInputKind::Lexical.label(), "lexical");
-        assert_eq!(RankingInputKind::Vector.label(), "vector");
     }
 
     #[test]
@@ -1483,6 +1382,6 @@ mod tests {
         assert_eq!(input.kind(), RankingInputKind::Lexical);
         assert_eq!(input.order().len(), 1);
         assert!(input.answered());
-        assert!(!RankingInput::unanswered(RankingInputKind::Vector).answered());
+        assert!(!RankingInput::unanswered(RankingInputKind::Lexical).answered());
     }
 }

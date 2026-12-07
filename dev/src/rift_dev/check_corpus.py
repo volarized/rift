@@ -158,7 +158,6 @@ SYNTAX_FILE_BYTES = 4 << 20
 STARTUP_PUBLICATION = "the startup index publication"
 CONFIGURATION = (
     f'[server]\nreadiness_timeout = "{int(READINESS_SECONDS)}s"\n'
-    "[search.vector]\ndisabled = true\n"
     "[logs]\n"
     'capture = "rift=info,rift_mcp=debug,rift_server=debug,rift_index=info"\n'
 )
@@ -700,7 +699,7 @@ class Corpus:
             await self.lexical_bound()
 
     def configure(self, extra: str = "", root: Path | None = None) -> None:
-        """Disable model downloads while preserving source, lexical, and dependency defaults."""
+        """Apply corpus server bounds while preserving source, lexical, and dependency defaults."""
         (root or self.root).joinpath("rift.toml").write_text(
             CONFIGURATION + extra, encoding="utf-8"
         )

@@ -28,8 +28,7 @@ resolvers identify project files, dependencies, and generated code. Providers an
 and produce facts such as symbols, syntax elements, edges, and diagnostics.
 
 The server stores searchable provider output in an embedded index under `.rift`. The
-[`search`](/docs/mcp#tool-search) tool always retrieves lexical matches. When
-`rift.toml` selects an embedding model, a local model adds vector ranking.
+[`search`](/docs/mcp#tool-search) tool combines identifier matching and full-text ranking.
 
 <FlatDiagram
   variant="architecture"
@@ -49,9 +48,8 @@ The server stores searchable provider output in an embedded index under `.rift`.
       dependencies -- "package context" --> globalindex["global index<br/>REST API"]:::store
       providers -- "analyze" --> catalog
       providers -- "Contributions" --> normalization["normalization<br/>SymbolRecord graph"]:::rift
-      normalization -- "readable Symbols" --> search["search index<br/>lexical + vectors"]:::store
+      normalization -- "readable Symbols" --> search["search index<br/>lexical + identifiers"]:::store
       server -- "query + rank" --> search
-      search -- "embeddings" --> localmodel["local embedding model<br/>ships with Rift"]:::model
   `}
 />
 
@@ -125,7 +123,7 @@ HTTP lets an HTTP-capable agent connect to the port without `rift mcp`.
 On startup the server reads `rift.toml` from the workspace root and accepts the workspace. The
 configuration allows you to describe:
 
-- which embedding model, if any, ranks search
+- how identifier matching and full-text ranking are weighted
 - which exact language entries select source files
 
 A change to the file takes effect for later requests once the server accepts it again. An
@@ -144,11 +142,9 @@ The server stops itself once no request remains active and the
 
 <VersionBadge version="v0.0.62" />
 
-A served workspace keeps three databases under `.rift`:
+A served workspace keeps two databases under `.rift`:
 
 - the index database, `.rift/index`, holds the lexical index `search` ranks from
-- the vectors database, `.rift/vectors`, holds the vector ranking's rows. The server creates it
-  at the first vector operation, and never while vector ranking is disabled
 - the metrics database, `.rift/metrics`, holds the server's own log records. Under repository
   serving, each workspace's metrics database holds the records that name that workspace, and a
   record that names none reaches stderr alone
@@ -537,14 +533,7 @@ transaction that refuses leaves the previous rows and stamp intact and is record
 [`rift server logs`](/docs/developer/implementation#server-logs), and the next publication compares every file with
 what the store recorded rather than applying its change on top of rows the store missed.
 
-The vector ranking's vectors live in the vectors database and are not part of that transaction.
-Embedding one declaration can cost
-more than a read is willing to wait, so vectors are refreshed after the index publishes, and a
-search whose vectors are still being written ranks lexically. The server logs
-`vector_index_preparing` with progress.
-
-Both tiers answer under one tree revision: the full-text store reads its stamp and its rows in
-one transaction, and the vectors a pass published carry the tree they were described for. A store
+The full-text store reads its tree revision and its rows in one transaction. A store
 that has moved past the tree a request captured returns nothing, and the request captures the
 publication the store already answers for. What `lexical_ranking_unavailable` tells a caller
 about is a store that has not yet committed the captured tree, one that missed a commit, one
@@ -686,8 +675,6 @@ The rankings below answer, and their answers fuse together:
 - **identifier matching** over the declaration names, for the identifiers the query carried
 - **full-text matching** over the document's searchable fields, by
   [BM25](https://en.wikipedia.org/wiki/Okapi_BM25) under the weights above
-- **vector similarity** over the embedded declarations, when a model is configured and its
-  vectors are in.
 
 The identifier input reads the query the way a reader would. The whole query counts when it is
 one identifier-shaped token, a dotted name buried in prose counts along with its final segment,
@@ -695,13 +682,12 @@ and any token that splits into more than one word counts: `where does encode_pat
 escape set` reaches `encode_path` without the caller quoting it. A plain prose word contributes
 nothing here, because it reaches the full-text ranking through its own input.
 
-Each ranking scores in units nothing converts between: a match class, a BM25 rank, and a
-cosine. What they agree on is the position they put a candidate in, so fusion reads positions
+Each ranking scores in units nothing converts between: a match class and a BM25 rank. What they
+agree on is the position they put a candidate in, so fusion reads positions
 alone and combines them by weighted reciprocal rank.
-[`[search.ranking]`](/docs/developer/configuration#search) carries that decision: `fusion_k`
-sets how sharply a top rank counts, and `identifier_weight`, `lexical_weight`, and
-`vector_weight` set each input's share. Only the inputs that answered take part, so an
-unavailable vector ranking contributes nothing and leaves the order the other two state.
+[`[search.ranking]`](/docs/developer/configuration#search) carries that decision:
+`identifier_weight` and `lexical_weight` set each input's share, and a rank constant of 60
+flattens the head of each input. Only the inputs that answered take part.
 Several selected indexes may each contribute one kind. That kind's share then splits among
 them, so reaching for the global index does not double what full-text matching is worth.
 
@@ -736,47 +722,6 @@ repetition that can match nothing, and a literal shorter than three characters e
 nothing. A pattern that requires nothing, such as `[0-9a-f]{40}`, verifies every file its
 `paths` select. Each match maps to its smallest containing declaration through the same lookup
 body matches use, which is how a symbol hit names the declaration holding a match.
-
-#### Vector ranking
-
-<VersionBadge
-  version="v0.0.16"
-  languages={["Rust", "JavaScript", "TypeScript", "Markdown", "JSON", "YAML", "TOML", "Python"]}
-/>
-
-Full-text matching answers a query that shares a token with the code. A query that shares
-none - a description of what a declaration does, in the words a bug report would use - reaches
-nothing that way, and no amount of ranking repairs that, because the words are not there.
-
-An embedding puts the query and the declaration in one space, so a paraphrase finds code it
-has no word in common with. It replaces nothing. A caller who quotes a real name - a symbol, a
-configuration key, a line from a traceback - has handed the full-text ranking an exact token to
-score, while the embedding maps that name into a space where its near neighbours crowd it.
-
-A declaration is embedded as its own source under its qualified name. The name carries the
-module the source doesn't state. The source carries the identifiers and documentation an
-encoder trained on code reads best. The path is left out, because the full-text ranking already
-covers it.
-
-Every model runs through one contract, whether it is an encoder this process loaded or a
-service answering the OpenAI embedding shape. Rift keeps what that contract does not cover:
-acquiring the weights, cutting a pass into batches under
-[`batch_inputs` and `max_in_flight`](/docs/developer/configuration#search), and narrowing the
-coordinates to the stored format once at the boundary.
-
-Vectors are filed under the identity of the space they were embedded into: the source kind, the
-endpoint origin for a remote service, the model and its resolved revision, the width, and the
-document and query transformations. Any change there mints another identity and the held
-vectors are dropped rather than scored against, because two spaces are two coordinate systems.
-Credentials never enter it.
-
-A remote endpoint sends declaration text outside the project while the vectors are built, and
-query text while a caller searches. The configuration page states both transfers. The local
-default sends nothing: it starts without a key and makes no request once the weights are
-acquired.
-
-Preparation runs behind the answers. A search before the vectors are ready uses the other two
-ranking inputs, and the server logs preparation progress.
 
 ### Retrieve symbol
 

@@ -8,7 +8,7 @@ use rift_index::{LexicalIndexLimits, WorkspaceIndexLimits};
 use rift_protocol::configuration::{HistoryConfiguration, RankingConfiguration};
 use rift_protocol::read::{MatchedField, ReadWarning, SearchParams, SearchResult};
 use rift_ranking::{BodyTerms, ParsedQuery, QueryPhase, RankingInput, RankingWeights};
-use rift_search::{RevisionScoped, SearchIndex, SearchIndexLimits};
+use rift_search::{RevisionScoped, SearchIndex};
 use serde_json::{Value, json};
 
 use super::{ReadService, SearchHitTarget, StoreAnswer};
@@ -38,13 +38,7 @@ fn service(root: &Path, files: &[(&str, &str)]) -> TestResult<ReadService> {
 async fn published(directory: &Path, service: &ReadService) -> TestResult<SearchIndex> {
     let state = directory.join("search.db");
     std::fs::create_dir_all(&state)?;
-    let store = SearchIndex::open(
-        &state,
-        SearchIndexLimits::builder(LexicalIndexLimits::default())
-            .disable_vector()
-            .build(),
-    )
-    .await?;
+    let store = SearchIndex::open(&state, LexicalIndexLimits::default()).await?;
     store
         .replace_lexical(&service.index_documents(), service.tree_revision())
         .await?;
@@ -56,8 +50,6 @@ fn weights() -> TestResult<RankingWeights> {
     Ok(RankingWeights::new(
         ranking.identifier_weight,
         ranking.lexical_weight,
-        ranking.vector_weight,
-        ranking.fusion_k,
     )?)
 }
 

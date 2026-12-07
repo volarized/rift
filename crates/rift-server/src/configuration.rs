@@ -462,12 +462,7 @@ max_revisions = 500
 [search.ranking]
 identifier_weight = 0.3
 lexical_weight = 0.6
-vector_weight = 0.4
 
-[search.vector.embedding]
-kind = "hf"
-model = "BAAI/bge-small-en-v1.5"
-download_timeout = "5m"
 "#;
         std::fs::write(directory.path().join("rift.toml"), contents).expect("configuration");
         let configuration =
@@ -479,23 +474,10 @@ download_timeout = "5m"
         let ranking = &configuration.search.ranking;
         assert!((ranking.identifier_weight - 0.3).abs() < f64::EPSILON);
         assert!((ranking.lexical_weight - 0.6).abs() < f64::EPSILON);
-        assert!((ranking.vector_weight - 0.4).abs() < f64::EPSILON);
-        assert_eq!(
-            configuration.search.vector.embedding,
-            EmbeddingConfiguration::Hf {
-                model: "BAAI/bge-small-en-v1.5".to_owned(),
-                download_timeout: Duration::from_millis(300_000),
-                download_attempts: 3,
-                batch_inputs: 32,
-                max_tokens: 256,
-            }
-        );
     }
 
     use super::*;
-    use rift_protocol::configuration::{
-        ByteSize, Duration, EmbeddingConfiguration, WorkspaceConfiguration,
-    };
+    use rift_protocol::configuration::{ByteSize, WorkspaceConfiguration};
 
     #[test]
     fn test_missing_file_is_the_default_configuration() {
@@ -503,14 +485,6 @@ download_timeout = "5m"
         let configuration =
             load_configuration(directory.path()).expect("a missing file must accept defaults");
         assert_eq!(configuration, WorkspaceConfiguration::default());
-    }
-
-    #[test]
-    fn test_vector_candidate_bounds_parse_from_toml() {
-        let configuration = accept("[search.vector]\ncandidates = 100\ncandidates_per_file = 8\n")
-            .expect("both candidate bounds must be accepted");
-        assert_eq!(configuration.search.vector.candidates, 100);
-        assert_eq!(configuration.search.vector.candidates_per_file, 8);
     }
 
     #[test]

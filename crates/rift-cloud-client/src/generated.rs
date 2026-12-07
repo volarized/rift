@@ -1937,9 +1937,7 @@ pub enum MatchedField {
     /// The file's contents matched.
     #[serde(rename = "content")]
     Content,
-    /// The vector ranking placed the hit, and no indexed field carries the query's
-    /// literal bytes. A hit any other ranking placed names the field that carried it
-    /// instead.
+    /// Ranking placed the hit without a literal match in an indexed field.
     #[serde(rename = "ranked")]
     Ranked,
     /// The project-relative path matched.
@@ -2942,9 +2940,9 @@ pub struct ReadWarning {
     /// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
     /// lowercase hex characters, and the serial moves on each publication that changes a file.
     pub captured_tree_revision: Option<String>,
-    /// Declarations of the captured tree that already carry a vector.
+    /// Declarations of the captured tree already prepared.
     pub prepared: Option<u64>,
-    /// Declarations the set being embedded holds.
+    /// Declarations selected for preparation.
     pub total: Option<u64>,
     /// A duration: an integer magnitude with a required unit suffix `ms`, `s`, `m`, `h`, or `d`.
     pub ready_in: Option<String>,

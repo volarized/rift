@@ -51,11 +51,6 @@ pub const INDEX_DATABASE_FILE_NAME: &str = "index";
 /// Metrics database file, below [`RIFT_STATE_DIRECTORY`]: the `SQLite`
 /// database at `.rift/metrics` holds the server's own log records.
 pub const METRICS_DATABASE_FILE_NAME: &str = "metrics";
-/// Vectors database file, below [`RIFT_STATE_DIRECTORY`]: the `SQLite`
-/// database at `.rift/vectors` holds the vector ranking's stored vectors. A
-/// server creates it at its first vector operation, never while vector ranking
-/// is disabled.
-pub const VECTORS_DATABASE_FILE_NAME: &str = "vectors";
 /// The suffix `SQLite` gives a WAL database's write-ahead log, appended to the
 /// database file's whole name: `.rift/index` writes `.rift/index-wal`.
 pub const WRITE_AHEAD_LOG_SUFFIX: &str = "-wal";

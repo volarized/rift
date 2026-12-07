@@ -13,8 +13,7 @@ use std::fs;
 use std::io::Read as _;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator, ParallelSlice};
 
@@ -2969,9 +2968,6 @@ pub struct WorkspaceIndex {
     frameworks: Arc<rift_analysis::FrameworkContext>,
     lexical_projection_changes: Vec<ProjectPath>,
     content_cache: WorkspaceContentCache,
-    symbol_documents: RwLock<BTreeMap<ProjectPath, CachedSymbolDocuments>>,
-    symbol_document_entry_count: Arc<AtomicU64>,
-    _symbol_document_entry_count_reading: Option<rift_tracing::ObservationGuard>,
     text_inclusion: TextFileInclusion,
     /// The tree revision this publication answers for.
     revision: WorkspaceRevision,
@@ -3038,21 +3034,6 @@ impl SymbolDeclarations {
             .filter_map(|(position, identity)| Some((identity?.clone(), position)))
             .collect()
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SymbolDocumentKey {
-    digest: FileDigest,
-    language: String,
-    source_bytes_max: usize,
-    syntax_elements_max: usize,
-    syntax_depth_max: usize,
-}
-
-#[derive(Debug, Clone)]
-struct CachedSymbolDocuments {
-    key: SymbolDocumentKey,
-    documents: Arc<[IndexDocument]>,
 }
 
 impl WorkspaceIndex {
@@ -3297,8 +3278,6 @@ impl WorkspaceIndex {
             previous.map(|index| (&*index.documentation, &index.notebooks)),
         )?;
         let documentation_declarations = declarations.into_filed();
-        let (symbol_documents, symbol_document_entry_count, symbol_document_entry_count_reading) =
-            observed_symbol_documents(previous, &files, limits.syntax());
         let lexical_projection_changes = previous.map_or_else(Vec::new, |prior| {
             prior.projection_changes(&files, &raw_syntax, &frameworks)
         });
@@ -3318,9 +3297,6 @@ impl WorkspaceIndex {
             frameworks: Arc::new(frameworks),
             lexical_projection_changes,
             content_cache: content_cache.clone(),
-            symbol_documents,
-            symbol_document_entry_count,
-            _symbol_document_entry_count_reading: symbol_document_entry_count_reading,
             text_inclusion: text_inclusion.clone(),
             revision,
             lineage,
@@ -3505,8 +3481,6 @@ impl WorkspaceIndex {
             self.rebuild_documentation(&files, &text_files, &declarations)?;
         let documentation_declarations = declarations.into_filed();
         check_cancelled(cancelled)?;
-        let (symbol_documents, symbol_document_entry_count, symbol_document_entry_count_reading) =
-            observed_symbol_documents(Some(self), &files, self.limits.syntax());
         let lexical_projection_changes = self.projection_changes(&files, &raw_syntax, &frameworks);
         Ok(Self {
             root: self.root.clone(),
@@ -3524,9 +3498,6 @@ impl WorkspaceIndex {
             frameworks,
             lexical_projection_changes,
             content_cache: self.content_cache.clone(),
-            symbol_documents,
-            symbol_document_entry_count,
-            _symbol_document_entry_count_reading: symbol_document_entry_count_reading,
             text_inclusion: self.text_inclusion.clone(),
             revision,
             lineage: self.lineage.clone(),
@@ -3792,8 +3763,6 @@ impl WorkspaceIndex {
             previous.map(|index| (&*index.documentation, &index.notebooks)),
         )?;
         let documentation_declarations = declarations.into_filed();
-        let (symbol_documents, symbol_document_entry_count, symbol_document_entry_count_reading) =
-            observed_symbol_documents(previous, &files, limits.syntax());
         let lexical_projection_changes = previous.map_or_else(Vec::new, |prior| {
             prior.projection_changes(&files, &raw_syntax, &frameworks)
         });
@@ -3813,9 +3782,6 @@ impl WorkspaceIndex {
             frameworks: Arc::new(frameworks),
             lexical_projection_changes,
             content_cache,
-            symbol_documents,
-            symbol_document_entry_count,
-            _symbol_document_entry_count_reading: symbol_document_entry_count_reading,
             text_inclusion,
             revision,
             lineage,
@@ -4645,71 +4611,6 @@ impl WorkspaceIndex {
                 documents
             }
         )
-    }
-
-    /// Symbol documents grouped by project file for vector population.
-    ///
-    /// Groups share unchanged documents with the previous index. Text documents stay out:
-    /// they carry no declaration for vector embedding.
-    #[must_use]
-    pub fn symbol_index_documents_by_file(&self) -> Vec<Arc<[IndexDocument]>> {
-        let paths = self.files.keys().collect::<Vec<_>>();
-        let (groups, left_out) = self.symbol_index_documents_for(&paths);
-        left_out.report();
-        groups
-    }
-
-    fn symbol_index_documents_for(
-        &self,
-        paths: &[&ProjectPath],
-    ) -> (Vec<Arc<[IndexDocument]>>, LeftOut) {
-        let mut cache = self
-            .symbol_documents
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut groups = Vec::with_capacity(paths.len());
-        let mut left_out = LeftOut::default();
-        for path in paths {
-            let Some(file) = self.files.get(*path) else {
-                continue;
-            };
-            let key = symbol_document_key(file, self.limits.syntax());
-            if let Some(cached) = cache.get(*path).filter(|cached| cached.key == key) {
-                groups.push(Arc::clone(&cached.documents));
-                continue;
-            }
-            cache.remove(*path);
-            let mut file_left_out = LeftOut::default();
-            let documents = file
-                .syntax()
-                .symbols()
-                .iter()
-                .filter_map(|symbol| symbol_document(file, symbol, &mut file_left_out))
-                .collect::<Vec<_>>();
-            left_out.count += file_left_out.count;
-            if left_out.first.is_none() {
-                left_out.first.clone_from(&file_left_out.first);
-            }
-            if documents.is_empty() {
-                continue;
-            }
-            let documents: Arc<[IndexDocument]> = Arc::from(documents);
-            if file_left_out.count == 0 {
-                cache.insert(
-                    (*path).clone(),
-                    CachedSymbolDocuments {
-                        key,
-                        documents: Arc::clone(&documents),
-                    },
-                );
-            }
-            groups.push(documents);
-        }
-        self.symbol_document_entry_count.store(
-            u64::try_from(cache.len()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-        (groups, left_out)
     }
 
     /// Records this index's declarations against every identifier `query` carried.
@@ -5665,8 +5566,7 @@ impl WorkspaceIndex {
     }
 
     /// Finds lexical content lines containing `query` across included `[search.text]` files -
-    /// the same content-line search [`Self::source_matches`] runs over syntax-indexed files,
-    /// reaching a text-lane file's bytes directly rather than only through the vector ranking.
+    /// the same content-line search [`Self::source_matches`] runs over syntax-indexed files.
     ///
     /// # Errors
     ///
@@ -8883,68 +8783,6 @@ fn symbol_document(
     )
 }
 
-fn symbol_document_key(file: &IndexedFile, limits: SyntaxLimits) -> SymbolDocumentKey {
-    SymbolDocumentKey {
-        digest: file.digest(),
-        language: file.syntax().language().identity_segment(),
-        source_bytes_max: limits.source_bytes_max(),
-        syntax_elements_max: limits.syntax_elements_max(),
-        syntax_depth_max: limits.syntax_depth_max(),
-    }
-}
-
-fn carried_symbol_documents(
-    previous: Option<&WorkspaceIndex>,
-    files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
-    limits: SyntaxLimits,
-) -> RwLock<BTreeMap<ProjectPath, CachedSymbolDocuments>> {
-    let mut carried = BTreeMap::new();
-    if let Some(previous) = previous.filter(|previous| previous.limits.syntax() == limits) {
-        let previous_cache = previous
-            .symbol_documents
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (path, file) in files {
-            let shared_file = previous
-                .files
-                .get(path)
-                .is_some_and(|previous_file| Arc::ptr_eq(previous_file, file));
-            if shared_file && let Some(cached) = previous_cache.get(path) {
-                carried.insert(path.clone(), cached.clone());
-            }
-        }
-    }
-    RwLock::new(carried)
-}
-
-fn observed_symbol_documents(
-    previous: Option<&WorkspaceIndex>,
-    files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
-    limits: SyntaxLimits,
-) -> (
-    RwLock<BTreeMap<ProjectPath, CachedSymbolDocuments>>,
-    Arc<AtomicU64>,
-    Option<rift_tracing::ObservationGuard>,
-) {
-    let cache = carried_symbol_documents(previous, files, limits);
-    let entry_count = Arc::new(AtomicU64::new(
-        u64::try_from(
-            cache
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
-        )
-        .unwrap_or(u64::MAX),
-    ));
-    let observed_entry_count = Arc::downgrade(&entry_count);
-    let entry_count_reading = crate::content_cache::ENTRY_COUNT.observe(move |observation| {
-        if let Some(entry_count) = observed_entry_count.upgrade() {
-            observation.observe(["symbol_documents"], entry_count.load(Ordering::Relaxed));
-        }
-    });
-    (cache, entry_count, entry_count_reading)
-}
-
 /// The searchable fields one declaration fills: equal bytes produce equal fields and one
 /// digest.
 #[must_use]
@@ -9559,180 +9397,6 @@ mod tests {
                 .name,
             "lantern"
         );
-    }
-
-    fn assert_symbol_groups_match_index(index: &WorkspaceIndex, groups: &[Arc<[IndexDocument]>]) {
-        assert_eq!(
-            groups
-                .iter()
-                .flat_map(|group| group.iter().cloned())
-                .collect::<Vec<_>>(),
-            index
-                .index_documents()
-                .into_iter()
-                .filter(|document| document.kind() == DocumentKind::Symbol)
-                .collect::<Vec<_>>(),
-            "grouped cache preserves symbol unit fields and order"
-        );
-    }
-
-    fn assert_symbol_documents_do_not_carry_for_path_or_language(
-        index: &WorkspaceIndex,
-        path: &ProjectPath,
-        file: &IndexedFile,
-        limits: SyntaxLimits,
-    ) {
-        let moved_path = ProjectPath::new("moved.rs").expect("moved path");
-        let moved_file = Arc::new(IndexedFile::new_with_shared_syntax(
-            moved_path.clone(),
-            Arc::clone(file.source_content()),
-            file.digest(),
-            file.executable(),
-            Arc::clone(file.syntax_facts()),
-        ));
-        let moved = BTreeMap::from([(moved_path, moved_file)]);
-        assert!(
-            carried_symbol_documents(Some(index), &moved, limits)
-                .read()
-                .expect("document cache lock")
-                .is_empty()
-        );
-
-        let python = registry::provider_for_extension("py").expect("Python provider");
-        let python_facts = python
-            .analyze(
-                SyntaxSource {
-                    path,
-                    text: file.source(),
-                },
-                limits,
-            )
-            .expect("Python provider accepts source")
-            .into_facts();
-        let different_language = Arc::new(IndexedFile::new_with_shared_syntax(
-            path.clone(),
-            Arc::clone(file.source_content()),
-            file.digest(),
-            file.executable(),
-            python_facts,
-        ));
-        let other_language = BTreeMap::from([(path.clone(), different_language)]);
-        assert!(
-            carried_symbol_documents(Some(index), &other_language, limits)
-                .read()
-                .expect("document cache lock")
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn vector_symbol_documents_share_unchanged_files_only() {
-        let (recorder, _drain) = rift_tracing::ScopedRecorder::builder()
-            .install()
-            .expect("recorder installs");
-        let labels = [("cache.name", "symbol_documents")];
-        let assert_symbol_document_count = |expected| {
-            let metrics = recorder.metrics();
-            let count = metrics.find("cache.entry.count", &labels).map(|series| {
-                assert_eq!(series.unit(), "{entry}");
-                series.value().clone()
-            });
-            assert_eq!(count, expected);
-        };
-        let directory = tempfile::tempdir().expect("workspace");
-        let root = directory.path();
-        fs::write(root.join("a.rs"), "pub fn alpha() {}\n").expect("first source");
-        fs::write(root.join("b.rs"), "pub fn bravo() {}\n").expect("second source");
-        let limits = WorkspaceIndexLimits::default();
-        let visibility = SourceVisibility::default();
-        let inclusion = TextFileInclusion::default();
-        let first =
-            WorkspaceIndex::build(root, limits, &visibility, &inclusion).expect("workspace builds");
-        assert_symbol_document_count(Some(rift_tracing::SeriesValue::Sum(0.0)));
-
-        assert!(
-            first
-                .symbol_documents
-                .read()
-                .expect("document cache lock")
-                .is_empty()
-        );
-        let lexical = first.index_documents();
-        assert_eq!(
-            lexical
-                .iter()
-                .filter(|document| document.kind() == DocumentKind::Symbol)
-                .count(),
-            2
-        );
-        assert!(
-            first
-                .symbol_documents
-                .read()
-                .expect("document cache lock")
-                .is_empty()
-        );
-        assert_symbol_document_count(Some(rift_tracing::SeriesValue::Sum(0.0)));
-
-        let first_groups = first.symbol_index_documents_by_file();
-        assert_eq!(first_groups.len(), 2);
-        assert_symbol_document_count(Some(rift_tracing::SeriesValue::Sum(2.0)));
-        let original_path = ProjectPath::new("a.rs").expect("original path");
-        let original_file = first.file(&original_path).expect("indexed file");
-        assert_symbol_documents_do_not_carry_for_path_or_language(
-            &first,
-            &original_path,
-            original_file,
-            limits.syntax(),
-        );
-
-        let changed_path = ProjectPath::new("b.rs").expect("changed path");
-        let changed_content = "pub fn charlie() {}\n";
-        fs::write(root.join("b.rs"), changed_content).expect("changed source");
-        let changes = resolved(&first, root, &["b.rs"]);
-        let rebuilt = first.rebuilt(&changes).expect("incremental rebuild");
-        // The first publication retains two entries; the rebuilt publication carries one.
-        assert_symbol_document_count(Some(rift_tracing::SeriesValue::Sum(3.0)));
-        drop(rebuilt);
-        assert_symbol_document_count(Some(rift_tracing::SeriesValue::Sum(2.0)));
-
-        let rebuilt = first.rebuilt(&changes).expect("incremental rebuild");
-        let rebuilt_groups = rebuilt.symbol_index_documents_by_file();
-        // Each publication owns its cache slots even when document groups share an Arc.
-        assert_symbol_document_count(Some(rift_tracing::SeriesValue::Sum(4.0)));
-
-        assert!(Arc::ptr_eq(&first_groups[0], &rebuilt_groups[0]));
-        assert!(!Arc::ptr_eq(&first_groups[1], &rebuilt_groups[1]));
-        assert_symbol_groups_match_index(&rebuilt, &rebuilt_groups);
-        assert_eq!(
-            rebuilt
-                .file(&changed_path)
-                .expect("changed indexed file")
-                .syntax()
-                .symbols()[0]
-                .name,
-            "charlie"
-        );
-
-        let limits_changed = SyntaxLimits::new(
-            limits.syntax().source_bytes_max(),
-            limits.syntax().syntax_elements_max() - 1,
-            limits.syntax().syntax_depth_max(),
-        )
-        .expect("changed syntax bounds");
-        let (invalidated, _invalidated_count, invalidated_reading) =
-            observed_symbol_documents(Some(&rebuilt), &rebuilt.files, limits_changed);
-        assert!(invalidated.read().expect("document cache lock").is_empty());
-        // The empty cache adds zero while both populated publications remain alive.
-        assert_symbol_document_count(Some(rift_tracing::SeriesValue::Sum(4.0)));
-        drop(invalidated_reading);
-        drop(invalidated);
-        assert_symbol_document_count(Some(rift_tracing::SeriesValue::Sum(4.0)));
-
-        drop(rebuilt);
-        assert_symbol_document_count(Some(rift_tracing::SeriesValue::Sum(2.0)));
-        drop(first);
-        assert_symbol_document_count(None);
     }
 
     #[test]

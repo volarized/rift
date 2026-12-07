@@ -9,7 +9,7 @@ check the [main documentation](/docs).
 
 <FlatDiagram
   variant="architecture"
-  alt="rift mcp forwards requests over Streamable HTTP to the Axum server on Tokio. Providers build an in-memory index and persist search data through Toasty over SQLite into the index and vectors databases. The server writes its logs into the metrics database through rusqlite."
+  alt="rift mcp forwards requests over Streamable HTTP to the Axum server on Tokio. Providers build an in-memory index and persist search data through Toasty over SQLite into the index database. The server writes its logs into the metrics database through rusqlite."
   chart={`
     flowchart TB
       agent["agent"]:::agent -- "MCP over stdio" --> mcp["rift mcp<br/>rmcp proxy"]:::rift
@@ -20,11 +20,9 @@ check the [main documentation](/docs).
         normalization["normalization<br/>SymbolRecord graph"]:::rift
         memory["in-memory index<br/>symbols + syntax elements"]:::store
         index[".rift/index<br/>lexical index"]:::store
-        vectors[".rift/vectors<br/>semantic vectors"]:::store
         providers -- "Contributions" --> normalization
         normalization -- "readable Symbols" --> memory
         memory -- "publish units<br/>Toasty over SQLite" --> index
-        memory -- "embedded units<br/>Toasty over SQLite" --> vectors
       end
       server -- "compositions" --> providers
       server -- "log records<br/>rusqlite" --> metrics[".rift/metrics<br/>server logs"]:::store
@@ -201,7 +199,7 @@ stop begins, and each stage takes only what the one before it left:
    steps 3 to 5 their reserves. The cancel closes the listener and tells every open connection
    to close. The stop waits on no client: a connection a client still holds ends with the
    process, and the client can reconnect to the next server.
-2. The index database, and the vectors database when it opened, close by the deadline minus
+2. The index database closes by the deadline minus
    1.5 s: `SERVER_EXPORT_STOP_RESERVE`, `SERVER_LOG_FLUSH_RESERVE`, and
    `SERVER_DATABASE_STOP_RESERVE`, 500 ms each. A close failure becomes a `warn` record with
    operation `database.close`, so a later stage writes it.
@@ -230,7 +228,7 @@ past the bound. The checkpoint runs at the next open instead, where no stop dead
 A foreground repository server opens no metrics database of its own. Its log drain routes each
 record to the consumer of the workspace the record names. Each workspace stops inside the serving
 stage `repository workspaces shutdown`, every workspace at once. Within a workspace, the engines,
-the index supervisor, then the index and vectors databases stop by the workspace deadline minus
+the index supervisor, then the index database stops by the workspace deadline minus
 `WORKSPACE_LOG_FLUSH_RESERVE` and `WORKSPACE_DATABASE_STOP_RESERVE`. Its consumer's final flush
 ends by the deadline minus `WORKSPACE_DATABASE_STOP_RESERVE`. Its metrics database closes last.
 The server's serving stages end by the deadline minus `SERVER_EXPORT_STOP_RESERVE` and
@@ -262,8 +260,9 @@ Unix a process the child started can keep the pipes open, and the probe stops wa
 
 A database close runs no checkpoint and syncs no file. The write-ahead log keeps every committed
 transaction for the next open. A close whose thread outlasts its bound ends its stage with
-`timeout`: the thread keeps running until it finishes or the process exits. A metrics close ends with `timeout` whatever stage its bound passed in, a close
-still queued behind an earlier write included. An index or vectors close that started past its
+`timeout`: the thread keeps running until it finishes or the process exits. A metrics close ends
+with `timeout` whatever stage its bound passed in, a close
+still queued behind an earlier write included. An index close that started past its
 bound ends with `timeout` too when the worker it finds still running outlasts it. A transaction
 that worker left open is rolled back at the next open. An index supervisor still running at its
 bound is aborted the same way: its stage ends with `timeout` and the table of operations in
@@ -290,8 +289,6 @@ marks them `→`, `✓`, and `✗`:
 | `lexical commit settled` | `search.commit` | `tree_revision`, `outcome` |
 | `history fill started` | `history.fill` | `pending`, `phase` |
 | `history fill finished` | `history.fill` | `written`, `outcome` |
-| `vector population started` | `search.populate` | `tree_revision`, `phase` |
-| `vector population finished` | `search.populate` | `tree_revision`, `outcome` |
 | `Git index lock wait ended` | `index.lock` | `path`, `elapsed_ms`, `outcome` |
 | `index watch stopped` | `index.supervisor` | |
 | `stop stage ended` | `server.stop` | `stage`, `remaining`, `outcome` |
@@ -299,8 +296,7 @@ marks them `→`, `✓`, and `✗`:
 
 A lexical commit the store refused is owed instead of settled, and its `the lexical commit
 failed` record carries the error. A history fill with no commit pending records neither its
-start nor its end. A vector population that fails ends with its warning, carrying
-`outcome = "error"`, in place of `vector population finished`.
+start nor its end.
 
 A wait for the Git `index.lock` records `Git index lock wait ended` only when it found the lock
 present, with the `outcome` `ok`, `timeout`, or `cancelled`. The election guard drops after the
@@ -468,13 +464,13 @@ The digest is SHA-256 of the canonical product identity, and the directory conta
 and `server.json`. Workspace routing remains inside the proxy and HTTP transport.
 
 Each admitted workspace holds an exclusive lease on its `.rift/server.lock` and keeps its own
-index, vectors, and metrics databases. A competing serving process is refused before opening that
+index and metrics databases. A competing serving process is refused before opening that
 workspace's databases until the lease is released. `rift server logs` still reads the metrics
 database, whose reads take no lock. The repository process shares its bounded worker pool and content cache.
 Workspace source, configuration, publications, and language processes retain their own owners.
 
 Each database's thread retains the workspace lease until it exits, including after a shutdown
-wait expires. A workspace's stop closes the index and vectors databases, then its metrics
+wait expires. A workspace's stop closes the index database, then its metrics
 database, within `WORKSPACE_STOP_BOUND`, and releases the lease after a clean close. When a repository
 process stops, it stops every workspace at once, each by the shared deadline, so one workspace's
 slow close spends none of another's bound. Each workspace's records sit under a `server.stop` span
@@ -532,47 +528,41 @@ ends. The corpus shutdown tests use these records to observe work in progress be
   languages={["Rust", "JavaScript", "TypeScript", "Markdown", "JSON", "YAML", "TOML", "Python"]}
 />
 
-Three [SQLite](https://www.sqlite.org/) files under `.rift` hold what a server persists for its
+Two [SQLite](https://www.sqlite.org/) files under `.rift` hold what a server persists for its
 workspace:
 
 | File | Holds | Crate | Thread |
 | --- | --- | --- | --- |
 | `.rift/index` | lexical, trigram, and documentation tables | `rift-index` | `rift-db-index` |
-| `.rift/vectors` | `semantic_vectors` | `rift-index` | `rift-db-vectors` |
 | `.rift/metrics` | `log_records` | `rift-tracing` | `rift-db-metrics` |
 
-The index and vectors databases go through [Toasty](https://github.com/tokio-rs/toasty) models.
+The index database goes through [Toasty](https://github.com/tokio-rs/toasty) models.
 The full-text surface is raw SQL, because Toasty 0.10 has no typed virtual-table or `MATCH` API,
 and the raw boundary stays confined to the FTS table and its rows. The metrics database goes
 through [rusqlite](https://github.com/rusqlite/rusqlite) directly, as the history store does.
 
-The server never reads, migrates, or removes a `.rift/db` file left in the state directory.
-Delete it and its `-wal`, `-shm`, and `.lock` files by hand.
-
 <VersionBadge version="v0.0.62" />
 
 An elected server opens the metrics database first, then the index database, so the index
-database's open lands as a record. The vectors database opens through `LazyDatabase`, a handle
-that opens the file at the first vector operation, at most once, under the same election owner.
-An open that fails leaves the handle unopened, and the next vector operation tries again.
+database's open lands as a record.
 
 Each open stands alone. A refused index database emits a `database.open` warning and the server
 starts without it, while logs keep recording and `rift server logs` prints that warning.
 
 <VersionBadge version="v0.0.47" />
 
-Each of the index and vectors databases is one `WorkspaceDatabase`: one owned SQLite worker
+The index database is one `WorkspaceDatabase`: one owned SQLite worker
 thread executes driver operations for its file. Async callers send operations through a bounded
 queue and await their replies, so SQLite lock waits and statement execution occupy that thread.
 Each queue uses the accepted [`[search]`](/docs/developer/configuration#search) `pool_slots` and
 `busy_timeout` bounds.
 
-Every process that opens `.rift/index` or `.rift/vectors` holds an exclusive lock on
-`.rift/index.lock` or `.rift/vectors.lock` while it switches the file to WAL and creates that
+Every process that opens `.rift/index` holds an exclusive lock on
+`.rift/index.lock` while it switches the file to WAL and creates that
 database's tables. SQLite refuses a second process's WAL switch at once, without waiting
 for the first, and two processes that both find the file without tables would both create them,
-so two processes preparing one new file side by side leave one of them without the database. A process that meets the lock
-waits for it up to [`[search]`](/docs/developer/configuration#search) `busy_timeout`.
+so two processes preparing one new file side by side leave one of them without the database.
+A process that meets the lock waits for it up to [`[search]`](/docs/developer/configuration#search) `busy_timeout`.
 
 <VersionBadge version="v0.0.62" />
 
@@ -634,7 +624,7 @@ lane runs the writes it was handed in publication order, one at a time. The lane
 behind the running one, and a write handed while one waits merges into it: the union of the files
 both named, derived from the newer publication, leaves the store exactly as running both would. A
 burst of changes therefore costs one write per lane turn. The index database's write turn
-serializes index commits and trigram batches, and the vectors database's turn its vector batches.
+serializes index commits and trigram batches.
 Each transaction starts with `BEGIN IMMEDIATE`. Log batches run on the metrics writer thread.
 
 A write commits in transactions of at most
@@ -651,7 +641,7 @@ a write handed meanwhile runs before the next batch. A search never waits for a 
 the rows the index lacks beside the index.
 
 Each database uses WAL with `synchronous=NORMAL`. Read-only connections use committed WAL
-snapshots. In the index and vectors databases, `search.busy_timeout` bounds a lock wait caused by
+snapshots. In the index database, `search.busy_timeout` bounds a lock wait caused by
 another process, and a wait for a pooled connection when every one of the `search.pool_slots` is
 checked out.
 
@@ -662,9 +652,9 @@ Every other checkout refuses, a write among them, with `index.database_failed`, 
 database and its path, as a failed open does.
 
 Every checkout sets its pragmas again. `mmap_size` comes from
-[`[search.lexical]`](/docs/developer/configuration#search) `mmap_size` on the index database and
-is zero on the vectors database, and `journal_size_limit` comes from
-[`[search]`](/docs/developer/configuration#search) `journal_size_limit` on both.
+[`[search.lexical]`](/docs/developer/configuration#search) `mmap_size` on the index database, and
+`journal_size_limit` comes from
+[`[search]`](/docs/developer/configuration#search) `journal_size_limit` on it.
 
 Each close is the operation `database.close`, component `storage`, naming its `database`: it
 records `operation opened` when it starts, sits in the table of operations in flight while it
@@ -688,11 +678,11 @@ the next open` at `warn`, naming the close `stage`, `queued` or `close`, and its
 Every open runs `PRAGMA wal_checkpoint(TRUNCATE)` after it prepares the layout, where no stop deadline
 runs: SQLite reads the log the last process left ("the WAL file might be retained on disk after
 all connections to the database have been closed"), and the checkpoint moves it into the
-database and empties the file. The index and vectors open records `database checkpointed its
+database and empties the file. The index open records `database checkpointed its
 write-ahead log` with operation `database.open`, `journal_size_limit` in bytes or `-1` for none,
-and `wal_autocheckpoint`, the log pages at which a commit checkpoints. Between opens the log stays bounded by SQLite's
-automatic checkpoint, "when the WAL file reaches a threshold size of 1000 pages", and is cut back
-to `journal_size_limit` (`[search]` for the index and vectors databases,
+and `wal_autocheckpoint`, the log pages at which a commit checkpoints. Between opens the log stays
+bounded by SQLite's automatic checkpoint, "when the WAL file reaches a threshold size of 1000 pages", and is cut back
+to `journal_size_limit` (`[search]` for the index database,
 `METRICS_JOURNAL_SIZE_LIMIT_BYTES`, 4 MiB, for the metrics database) at the commit that restarts
 it. Under `synchronous = NORMAL` "no sync operations occur during most transactions", so a
 commit the close leaves in the log survives a process exit and can roll back after a power loss,
@@ -746,14 +736,12 @@ The index database's tables:
   write files its new file rows here in the transaction that stores them, a trigram batch takes
   them off as it indexes them, and a regex search reads it beside the trigram index, so a row
   stored since the last batch still reaches the answer.
-The vectors database holds `semantic_vectors`, one row per embedding space and declaration
-digest. The metrics database holds `log_records`, the bounded server diagnostics
+The metrics database holds `log_records`, the bounded server diagnostics
 `rift server logs` reads.
 
-The index and vectors databases carry no schema version and no migrations. Opening a file
-creates its tables with plain `CREATE` statements; tables whose stored statements differ from
-the current layout are dropped and created again, and the index rebuilds their rows. Tables
-other stores keep in the same file stay.
+Opening the index database creates its tables with plain `CREATE` statements. Tables whose stored
+statements differ from the current layout are dropped and created again, and the index rebuilds
+their rows. Tables other stores keep in the same file stay.
 
 A rebuild that named its files deletes and reinserts exactly those paths, which is why
 `lexical_documents` carries an index on `path`: the index finds a path's rows and their index
@@ -761,16 +749,14 @@ entries without reading the full-text table. Every named path is replaced, added
 included: two rebuilds captured from one publication both write what they read, and the second
 leaves what the first left.
 
-Search is a layered configuration: the default is this full-text store beside identifier
-matching, and [`[search.vector]`](/docs/developer/configuration#search) adds the vector store
-below. All three fuse by weighted reciprocal rank, under the shares
-[`[search.ranking]`](/docs/developer/configuration#search) sets.
+Search combines this full-text store with identifier matching by weighted reciprocal rank, under the
+shares [`[search.ranking]`](/docs/developer/configuration#search) sets.
 
 ## History store
 
 <VersionBadge version="v0.0.46" />
 
-The history store is a SQLite database apart from the workspace's three, so lexical and log
+The history store is a SQLite database apart from the workspace's two, so lexical and log
 writes never wait on a fill. It sits in the `.rift/` folder of the common git directory, one file per
 derivation revision: the analyzer manifest, corpus revision, index-owned tables, and the
 `[providers.history]` strategy and releases. Compatible builds reuse that file, and a server
@@ -1041,7 +1027,7 @@ JSON-RPC error records its code as both `error.type` and `rpc.response.status_co
 `rift server` serves MCP statelessly through `NeverSessionManager` and records no session
 duration.
 
-Each `.rift/index` and `.rift/vectors` operation records `db.client.operation.duration` with
+Each `.rift/index` operation records `db.client.operation.duration` with
 `db.system.name` `sqlite`, `db.namespace`, and `db.operation.name`. A failed one adds
 `error.type` `_OTHER` and the SQLite primary result code as `db.response.status_code`, such as
 `5` for busy. A raw statement that starts with `PRAGMA busy_timeout`, `PRAGMA
@@ -1132,17 +1118,17 @@ installed the subscriber: `tokio.runtime.worker.count`, `tokio.runtime.task.coun
 `tokio.runtime.worker.parks`, summed over the workers. A busy time that grows by the whole
 export interval while the global queue grows names a blocked runtime worker.
 
-The owners of a quantity read it the same way. Each open `.rift/index`, `.rift/vectors`, and
+The owners of a quantity read it the same way. Each open `.rift/index` and
 `.rift/metrics` database reports `sqlite.file.size` for the database file and its write-ahead
 log, from file metadata, as the history store's filler does under `db.namespace` `history` while
 it holds the fill lock, `sqlite.queue.length`, the commands waiting for its worker, and
 `sqlite.page.count` by `sqlite.page.state`, `used` or `free`, from the page and freelist counts in
-the file header, which change at a checkpoint. The index and vectors databases also report
+the file header, which change at a checkpoint. The index database also reports
 `sqlite.transaction.active`, the transactions begun on the worker's connections and not ended,
 and count `sqlite.connection.refusals`, the connection requests refused at the connection bound,
 and `sqlite.connection.reaped`, the connections removed after their driver connection dropped. The
 blocking pool reports `worker_pool.permit.count` by `worker_pool.permit.state`, `available` or
-`used`. One instrument runs at most `OBSERVATIONS_MAX` live reads, three databases for each of
+`used`. One instrument runs at most `OBSERVATIONS_MAX` live reads, two databases for each of
 the 64 workspaces a repository process admits. A read past that is refused, and the first refusal
 per instrument is a `WARN` record naming it.
 
@@ -1195,8 +1181,8 @@ the open lock's attempts within the busy-wait budget, goes through `acquire_fall
 future answers the guard or a `Refusal`: `Refusal::Refused` ends the wait `refused`,
 `Refusal::Timeout` ends it `timeout`, and neither opens a hold. The returned guard dereferences to
 the wrapped guard and keeps a `lock.held` span open until it drops. Both feed `lock.wait.duration`
-and `lock.held.duration`. The write turn of `.rift/index` and `.rift/vectors` is recorded as
-`index.write` and `vectors.write`, so a lexical commit that waits for a documentation write shows
+and `lock.held.duration`. The write turn of `.rift/index` is recorded as
+`index.write`, so a lexical commit that waits for a documentation write shows
 as a `lock.wait` entry under `lexical.commit` while the holder's `lock.held` entry names the
 operation running its statements.
 
@@ -1221,8 +1207,8 @@ construction with its precise and broad renderers, identifier splitting and matc
 weighted reciprocal rank fusion over ordered identities. It also carries the corpus tokenizer's
 split, so text read outside `SQLite` splits into the terms the store indexes.
 
-Nothing in it opens a database, loads a model, or resolves a project path. The architecture
-check refuses `SQLite`, candle, tokenizers, `reqwest`, `rig-core`, and Toasty in that crate's
+Nothing in it opens a database or resolves a project path. The architecture
+check refuses `SQLite`, `reqwest`, and Toasty in that crate's
 dependency closure.
 A `PostgreSQL` or REST adapter therefore consumes the same decisions and the same ordered
 identities rather than copying the algorithms. Resolving an identity to a declaration needs the
@@ -1253,96 +1239,6 @@ Sensitive evidence is redacted in rendered output.
 The MCP adapter maps each slug to its wire code and retry directive, then supplies the request
 phase with `.tool_error(phase)`. Calling `.fail()` on that representation returns its JSON-RPC
 error. The docs build exports the registry from `rift-error` as `errors.json`.
-
-## Vector search
-
-<VersionBadge
-  version="v0.0.16"
-  languages={["Rust", "JavaScript", "TypeScript", "Markdown", "JSON", "YAML", "TOML", "Python"]}
-/>
-
-`rift-search` owns the tier. The default runs the encoder in the server's own process, so
-answering a query touches neither the network nor a subprocess.
-
-Every model implements [`rig-core`](https://crates.io/crates/rig-core)'s
-`Transport<Local<Embedding>>`; `Model::call` drives each batch. One enum holds the concrete
-pairs the server can run, and each method matches once and hands the concrete model to a
-generic helper.
-
-Adding a family changes the loader and its adapter tests. Search, fusion, `SQLite`, and MCP
-keep calling the same method.
-
-A local model is two handles over one loaded encoder: documents embed through one and queries
-through the other. A BERT retrieval checkpoint prefixes the query with its own instruction and
-leaves documents alone, while a static model treats the two alike, so the difference lives in
-the handles rather than in a flag every caller has to remember. Acquiring the files, reading
-them, and detecting the family all finish before a handle exists, because the contract's own
-constructor cannot fail.
-
-The `openai_compatible` arm builds on the same contract. Rig's client carries the credential
-the `api_key_env` variable named, the configured base URL, and an HTTP client holding the
-configured request timeout. Rift issues the `/embeddings` request and decodes the response
-itself. Rig ignores each response `index` and pairs the response array with the input array
-by position, so a service answering out of order would attach every vector to the
-wrong declaration. Rift's contract makes array order meaningless: the declared `index` decides,
-and a duplicate index, a missing one, or one past the request's own length is refused rather
-than mis-associated. The mock-endpoint suite serves reversed and malformed responses to prove
-it, and makes no external request. `ProviderError::is_retryable` decides whether another
-attempt can answer; Rift limits attempts to the configured count.
-
-Rig's batch builder fixes its chunk size to the model's `max_documents` capability and derives
-its own concurrency, so it cannot honor both `batch_inputs` and `max_in_flight`. The scheduler
-here cuts each batch to the lower of `batch_inputs` and what the model accepts, runs one local
-batch at a time, allows at most `max_in_flight` remote requests, and returns every completed
-batch to the input slots it came from.
-
-The model's own `config.json` decides which of two encoders reads it. A `model_type` of
-`model2vec` is a static model: the weights are one table of vectors, and the encoder embeds
-a declaration by gathering the row each of its tokens addresses and averaging them. Anything
-else is read as a BERT checkpoint through
-[candle](https://github.com/huggingface/candle), pooled from the CLS position, and a
-retrieval query carries the prefix that checkpoint was trained with. A static model runs no
-forward pass, so neither the prefix nor the pooling applies to it.
-
-The shipped [default](/docs/developer/configuration#search) is static. A workspace is embedded once
-before its first search can rank by vector, and a forward pass over every declaration
-costs minutes on a laptop CPU where a row gather costs seconds.
-
-Weights are read through candle's safetensors loader rather than its memory-mapped
-constructor: mapping is an unsafe call, and this workspace forbids authored `unsafe`. The cost
-is that a load holds the file's bytes once while the tensors are built.
-
-Every encoder call runs on a blocking thread. Candle's forward pass would otherwise hold a
-runtime worker for the length of a batch, and a request arriving meanwhile would wait behind
-it. Passes run one at a time, bounded by
-[`batch_inputs` and `max_tokens`](/docs/developer/configuration#search). A BERT checkpoint's
-attention memory grows with the square of the token window, and candle's kernels already
-spread one pass across the thread pool, so running several at once buys nothing and costs the
-machine its memory.
-
-The vectors go in `semantic_vectors`, in the vectors database at `.rift/vectors`. A row is addressed by the
-embedding space that produced it and the digest of the text it came from, so a declaration that
-moves or is renamed resolves to the row already stored and a refresh embeds only what changed.
-The space folds in the source kind, the endpoint origin for a remote service, the model and its
-resolved revision, the width, and the document and query transformations, and nothing else: a
-credential never reaches it. Changing any of those mints another identity, and the rows the
-previous one wrote are dropped rather than scored against.
-
-Rig returns double-precision coordinates. The stored format stays single precision, which is
-what the local index already holds and what a later global store would carry, so the conversion
-happens once at the boundary and a coordinate the narrower format cannot hold is refused there.
-
-A pass publishes its vectors, the map that places each of them on a unit, and the tree revision
-they were described for as one value. A query reads all three or none: a corpus described for a
-tree other than the one the request captured ranks nothing, so a workspace published moments ago
-is answered by the full-text tier alone until the pass for that tree lands. Values are
-little-endian single precision with no header, so a row is a slice. A row whose stored width
-differs from the loaded model's is skipped, which invalidates a checkpoint that changed shape
-rather than reading it as noise.
-
-Two sweeps keep the table bounded: one drops what the previous model wrote when
-[`model`](/docs/developer/configuration#search) changes, the other drops digests no live declaration
-addresses. [`max_vectors`](/docs/developer/configuration#search) bounds what the table may hold at all.
 
 ## Language providers
 

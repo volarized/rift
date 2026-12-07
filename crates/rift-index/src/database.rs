@@ -1,5 +1,5 @@
-//! The two workspace databases `rift-index` owns, `.rift/index` and
-//! `.rift/vectors`, and the one connection pool each opens.
+//! The workspace database `rift-index` owns, `.rift/index`, and the one connection
+//! pool it opens.
 //!
 //! Each database is one [`WorkspaceDatabase`]: its own worker thread, its own
 //! pool, its own write turn, and its own busy timeout, so a write to one never
@@ -26,9 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use rift_core::constants::{
-    INDEX_DATABASE_FILE_NAME, VECTORS_DATABASE_FILE_NAME, WRITE_AHEAD_LOG_SUFFIX,
-};
+use rift_core::constants::{INDEX_DATABASE_FILE_NAME, WRITE_AHEAD_LOG_SUFFIX};
 use rift_error::{RiftError, errors};
 use rift_tracing::Refusal;
 use toasty::db::{Connection, Transaction};
@@ -44,7 +42,6 @@ use crate::documentation_store::{
 };
 use crate::lexical::{INDEX_LAYOUT, bound_as_usize, require_pragma_row};
 use crate::lexical::{LexicalDocumentRecord, LexicalFileRecord, LexicalIndexStateRecord};
-use crate::vector::{VECTORS_LAYOUT, VectorRecord};
 
 /// `db.client.connection.count`: the pool's connections, by `idle` or `used`.
 static CONNECTION_COUNT: rift_tracing::Gauge<u64, 2> = rift_tracing::Gauge::declare(
@@ -107,7 +104,7 @@ static PAGE_COUNT: rift_tracing::ObservableUpDownCounter<2> =
 /// database `.rift/index` is prepared under `.rift/index.lock`.
 const OPEN_LOCK_SUFFIX: &str = ".lock";
 
-/// One of the two databases `rift-index` owns below the workspace state directory.
+/// A database `rift-index` owns below the workspace state directory.
 ///
 /// The name decides the file, the models a pool registers, the layout it
 /// applies, and the worker thread's name. Its label equals its file name.
@@ -115,8 +112,6 @@ const OPEN_LOCK_SUFFIX: &str = ".lock";
 pub enum DatabaseName {
     /// `.rift/index`: lexical, trigram, and documentation rows.
     Index,
-    /// `.rift/vectors`: the vector ranking's stored vectors.
-    Vectors,
 }
 
 impl DatabaseName {
@@ -125,7 +120,6 @@ impl DatabaseName {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Index => INDEX_DATABASE_FILE_NAME,
-            Self::Vectors => VECTORS_DATABASE_FILE_NAME,
         }
     }
 
@@ -153,7 +147,6 @@ impl DatabaseName {
     pub const fn write_lock_name(self) -> &'static str {
         match self {
             Self::Index => "index.write",
-            Self::Vectors => "vectors.write",
         }
     }
 
@@ -161,7 +154,6 @@ impl DatabaseName {
     const fn open_lock_name(self) -> &'static str {
         match self {
             Self::Index => "index.open",
-            Self::Vectors => "vectors.open",
         }
     }
 
@@ -171,7 +163,6 @@ impl DatabaseName {
     pub const fn thread_name(self) -> &'static str {
         match self {
             Self::Index => "rift-db-index",
-            Self::Vectors => "rift-db-vectors",
         }
     }
 
@@ -200,7 +191,6 @@ impl DatabaseName {
                 DocumentationSourceRecord,
                 DocumentationReferenceRecord
             ),
-            Self::Vectors => toasty::models!(VectorRecord),
         }
     }
 
@@ -208,7 +198,6 @@ impl DatabaseName {
     const fn layout(self) -> &'static [&'static str] {
         match self {
             Self::Index => INDEX_LAYOUT,
-            Self::Vectors => VECTORS_LAYOUT,
         }
     }
 
@@ -217,7 +206,6 @@ impl DatabaseName {
     const fn pool(self, configured: DatabasePool) -> DatabasePool {
         match self {
             Self::Index => configured,
-            Self::Vectors => configured.memory_mapped(0),
         }
     }
 
@@ -1419,8 +1407,8 @@ mod tests {
     use toasty_driver_sqlite::Sqlite;
 
     use super::{DatabaseName, DatabasePool, OPEN_LOCK_POLL, OpenLock, WorkspaceDatabase, errors};
+    use crate::lexical::LexicalFileRecord;
     use crate::lexical::{LexicalIndexLimits, LexicalSearchIndex};
-    use crate::vector::VectorRecord;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1727,8 +1715,6 @@ mod tests {
     /// order: `type`, `name`, `tbl_name`, then `sql`, bare where `SQLite` stores none.
     /// Compared through [`fixture_text`], whatever line endings the checkout wrote.
     const INDEX_SCHEMA: &str = include_str!("../tests/fixtures/index_schema.txt");
-    /// The `sqlite_schema` rows a new vectors database holds, spelled as [`INDEX_SCHEMA`].
-    const VECTORS_SCHEMA: &str = include_str!("../tests/fixtures/vectors_schema.txt");
 
     /// The schema rows of the file at `path`, rendered as [`INDEX_SCHEMA`] spells them.
     fn rendered_schema(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
@@ -1760,15 +1746,11 @@ mod tests {
     }
 
     /// Each new database holds exactly its recorded tables, indexes, and triggers: the
-    /// index database every lexical and documentation table, the vectors database
-    /// `semantic_vectors` alone, and neither a log table.
+    /// index database every lexical and documentation table, and no log table.
     #[tokio::test]
     async fn each_new_database_holds_its_recorded_schema() -> TestResult {
         let directory = tempfile::tempdir()?;
-        for (name, expected) in [
-            (DatabaseName::Index, INDEX_SCHEMA),
-            (DatabaseName::Vectors, VECTORS_SCHEMA),
-        ] {
+        for (name, expected) in [(DatabaseName::Index, INDEX_SCHEMA)] {
             let path = name.path(directory.path());
             let database = WorkspaceDatabase::open(&path, name, pool()).await?;
             database
@@ -1796,7 +1778,7 @@ mod tests {
     /// statement without its `IF NOT EXISTS` clause, so a layout must not use one.
     #[test]
     fn every_layout_statement_yields_its_object_name() -> TestResult {
-        for name in [DatabaseName::Index, DatabaseName::Vectors] {
+        for name in [DatabaseName::Index] {
             let connection = rusqlite::Connection::open_in_memory()?;
             for statement in name.layout() {
                 connection.execute_batch(statement)?;
@@ -1838,19 +1820,19 @@ mod tests {
     #[tokio::test]
     async fn an_extra_layout_object_rebuilds_only_its_store() -> TestResult {
         for extra in [
-            "CREATE INDEX extra_layout_object ON semantic_vectors(digest)",
-            "CREATE TRIGGER extra_layout_object AFTER INSERT ON semantic_vectors \
+            "CREATE INDEX extra_layout_object ON lexical_files(digest)",
+            "CREATE TRIGGER extra_layout_object AFTER INSERT ON lexical_files \
              BEGIN SELECT 1; END",
         ] {
             let directory = tempfile::tempdir()?;
-            let path = DatabaseName::Vectors.path(directory.path());
+            let path = DatabaseName::Index.path(directory.path());
             {
                 let connection = rusqlite::Connection::open(&path)?;
-                for statement in DatabaseName::Vectors.layout() {
+                for statement in DatabaseName::Index.layout() {
                     connection.execute_batch(statement)?;
                 }
                 connection.execute_batch(
-                    "INSERT INTO semantic_vectors VALUES ('dropped', 'model', 'digest', 1, x'00');
+                    "INSERT INTO lexical_files VALUES ('dropped', x'00');
                      CREATE TABLE other_store(value TEXT);
                      INSERT INTO other_store VALUES ('kept');
                      CREATE INDEX other_store_index ON other_store(value);
@@ -1860,7 +1842,7 @@ mod tests {
                 connection.execute_batch(extra)?;
             }
 
-            let database = WorkspaceDatabase::open(&path, DatabaseName::Vectors, pool()).await?;
+            let database = WorkspaceDatabase::open(&path, DatabaseName::Index, pool()).await?;
             database
                 .shutdown(tokio::time::Instant::now() + HELD_POOL_READ_MAX)
                 .await?;
@@ -1872,7 +1854,7 @@ mod tests {
                 0,
                 "the rebuild drops the undeclared object: {extra}"
             );
-            assert_eq!(count("SELECT count(*) FROM semantic_vectors")?, 0);
+            assert_eq!(count("SELECT count(*) FROM lexical_files")?, 0);
             let kept: String =
                 reader.query_row("SELECT value FROM other_store", [], |row| row.get(0))?;
             assert_eq!(kept, "kept");
@@ -1891,18 +1873,18 @@ mod tests {
     #[tokio::test]
     async fn a_file_of_another_layout_is_rebuilt() -> TestResult {
         let directory = tempfile::tempdir()?;
-        let path = DatabaseName::Vectors.path(directory.path());
+        let path = DatabaseName::Index.path(directory.path());
         {
             let connection = rusqlite::Connection::open(&path)?;
             connection.execute_batch(
-                "CREATE TABLE semantic_vectors(identity TEXT PRIMARY KEY, model TEXT);
-                 INSERT INTO semantic_vectors VALUES ('dropped', 'model');
+                "CREATE TABLE lexical_files(path TEXT PRIMARY KEY, kept TEXT, stale TEXT);
+                 INSERT INTO lexical_files VALUES ('dropped', 'kept', 'stale');
                  CREATE TABLE other_store(value TEXT);
                  INSERT INTO other_store VALUES ('kept');",
             )?;
         }
 
-        let database = WorkspaceDatabase::open(&path, DatabaseName::Vectors, pool()).await?;
+        let database = WorkspaceDatabase::open(&path, DatabaseName::Index, pool()).await?;
         database
             .shutdown(tokio::time::Instant::now() + HELD_POOL_READ_MAX)
             .await?;
@@ -1910,12 +1892,12 @@ mod tests {
         let reader = rusqlite::Connection::open(&path)?;
         let count = |sql: &str| reader.query_row(sql, [], |row| row.get::<_, i64>(0));
         assert_eq!(
-            count("SELECT count(*) FROM pragma_table_info('semantic_vectors')")?,
-            5,
+            count("SELECT count(*) FROM pragma_table_info('lexical_files')")?,
+            2,
             "the rebuilt table holds the current columns"
         );
         assert_eq!(
-            count("SELECT count(*) FROM semantic_vectors")?,
+            count("SELECT count(*) FROM lexical_files")?,
             0,
             "a rebuilt table keeps no row of the earlier layout"
         );
@@ -1927,60 +1909,24 @@ mod tests {
         Ok(())
     }
 
-    /// A store attached to the other database's file panics before it reads.
-    #[tokio::test]
-    #[should_panic(expected = "a store must attach to its own database")]
-    async fn a_vector_store_refuses_the_index_database() {
-        let directory = tempfile::tempdir().expect("a temporary directory");
-        let database = WorkspaceDatabase::open(
-            &DatabaseName::Index.path(directory.path()),
-            DatabaseName::Index,
-            pool(),
-        )
-        .await
-        .expect("the index database opens");
-        let _store = crate::VectorStore::attached(database);
-    }
-
-    /// A lexical store attached to the vectors database panics before it reads.
-    #[tokio::test]
-    #[should_panic(expected = "a store must attach to its own database")]
-    async fn a_lexical_store_refuses_the_vectors_database() {
-        let directory = tempfile::tempdir().expect("a temporary directory");
-        let database = WorkspaceDatabase::open(
-            &DatabaseName::Vectors.path(directory.path()),
-            DatabaseName::Vectors,
-            pool(),
-        )
-        .await
-        .expect("the vectors database opens");
-        let _store = LexicalSearchIndex::attached(database, LexicalIndexLimits::default());
-    }
-
     /// Each name answers its file, write-ahead log, and open lock below the state
     /// directory, labelled as its file is named.
     #[test]
     fn each_database_name_answers_its_own_files() {
         let state = Path::new("/workspace/.rift");
         assert_eq!(DatabaseName::Index.label(), "index");
-        assert_eq!(DatabaseName::Vectors.to_string(), "vectors");
+        assert_eq!(DatabaseName::Index.to_string(), "index");
         assert_eq!(
             DatabaseName::Index.path(state),
             Path::new("/workspace/.rift/index")
         );
         assert_eq!(
-            DatabaseName::Vectors.write_ahead_log_path(state),
-            Path::new("/workspace/.rift/vectors-wal")
+            DatabaseName::Index.write_ahead_log_path(state),
+            Path::new("/workspace/.rift/index-wal")
         );
         assert_eq!(
             DatabaseName::Index.open_lock_path(state),
             Path::new("/workspace/.rift/index.lock")
-        );
-        assert_eq!(
-            DatabaseName::Vectors
-                .pool(pool().memory_mapped(1 << 20))
-                .mmap_bytes(),
-            0
         );
         assert_eq!(
             DatabaseName::Index
@@ -2036,30 +1982,30 @@ mod tests {
         let (recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let directory = tempfile::tempdir()?;
         let database =
-            WorkspaceDatabase::open(&directory.path().join("db"), DatabaseName::Vectors, pool())
+            WorkspaceDatabase::open(&directory.path().join("db"), DatabaseName::Index, pool())
                 .await?;
         let mut writing = database.writing().await?;
         let mut transaction = writing.transaction().await?;
-        VectorRecord::create()
-            .identity("committed".to_owned())
-            .model("model".to_owned())
-            .digest("digest".to_owned())
-            .dimension(1)
-            .vector(vec![0_u8; 4])
+        LexicalFileRecord::create()
+            .project_path("committed".to_owned())
+            .digest(vec![0_u8; 4])
             .exec(&mut transaction)
             .await?;
         transaction.commit().await?;
         drop(writing);
         let mut reading = database.connection().await?;
-        assert_eq!(VectorRecord::all().count().exec(&mut reading).await?, 1);
+        assert_eq!(
+            LexicalFileRecord::all().count().exec(&mut reading).await?,
+            1
+        );
         drop(reading);
         let metrics = recorder.metrics();
         drop(recorder);
 
-        let vectors = ("db.namespace", "vectors");
-        let per_transaction = [vectors, ("db.operation.name", "transaction")];
+        let namespace = ("db.namespace", "index");
+        let per_transaction = [namespace, ("db.operation.name", "transaction")];
         let system = ("db.system.name", "sqlite");
-        let per_operation = [system, vectors, ("db.operation.name", "transaction")];
+        let per_operation = [system, namespace, ("db.operation.name", "transaction")];
         let operation = series(&metrics, "db.client.operation.duration", &per_operation)?;
         assert_eq!(operation.unit(), "s");
         assert_eq!(
@@ -2074,11 +2020,11 @@ mod tests {
         let queued = series(&metrics, "sqlite.queue.wait.duration", &per_transaction)?;
         assert_eq!(observations(queued), observations(operation));
         // The open's layout transaction on the new file, then the write.
-        let begun = series(&metrics, "sqlite.write_lock.wait.duration", &[vectors])?;
+        let begun = series(&metrics, "sqlite.write_lock.wait.duration", &[namespace])?;
         assert_eq!(observations(begun), 2, "two BEGIN IMMEDIATE");
-        let committed = series(&metrics, "sqlite.commit.duration", &[vectors])?;
+        let committed = series(&metrics, "sqlite.commit.duration", &[namespace])?;
         assert_eq!(observations(committed), 2, "two COMMIT");
-        let active = series(&metrics, "sqlite.transaction.active", &[vectors])?;
+        let active = series(&metrics, "sqlite.transaction.active", &[namespace])?;
         assert_eq!(active.unit(), "{transaction}");
         assert_eq!(
             active.value(),
@@ -2086,9 +2032,13 @@ mod tests {
             "the commit ended the transaction"
         );
         let result = ("sqlite.transaction.result", "commit");
-        let lasted = series(&metrics, "sqlite.transaction.duration", &[vectors, result])?;
+        let lasted = series(
+            &metrics,
+            "sqlite.transaction.duration",
+            &[namespace, result],
+        )?;
         assert_eq!(observations(lasted), 2, "two committed transactions");
-        let statements = series(&metrics, "sqlite.transaction.statement.count", &[vectors])?;
+        let statements = series(&metrics, "sqlite.transaction.statement.count", &[namespace])?;
         assert_eq!(statements.unit(), "{statement}");
         assert!(
             matches!(
@@ -2098,7 +2048,7 @@ mod tests {
             "the transactions ran their statements: {statements:?}"
         );
 
-        let pool_name = ("db.client.connection.pool.name", "vectors");
+        let pool_name = ("db.client.connection.pool.name", "index");
         let waited = series(&metrics, "db.client.connection.wait_time", &[pool_name])?;
         assert!(
             observations(waited) >= 2,
@@ -2115,7 +2065,7 @@ mod tests {
         series(&metrics, "db.client.connection.count", &idle)?;
         let pending = "db.client.connection.pending_requests";
         series(&metrics, pending, &[pool_name])?;
-        let database_file = [vectors, ("sqlite.file.type", "database")];
+        let database_file = [namespace, ("sqlite.file.type", "database")];
         let size = series(&metrics, "sqlite.file.size", &database_file)?;
         assert_eq!(size.unit(), "By");
         assert!(
@@ -2243,11 +2193,11 @@ mod tests {
         let (recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let directory = tempfile::tempdir()?;
         let database =
-            WorkspaceDatabase::open(&directory.path().join("db"), DatabaseName::Vectors, pool())
+            WorkspaceDatabase::open(&directory.path().join("db"), DatabaseName::Index, pool())
                 .await?;
         let active = |metrics: &rift_tracing::MetricSnapshot| {
             metrics
-                .find("sqlite.transaction.active", &[("db.namespace", "vectors")])
+                .find("sqlite.transaction.active", &[("db.namespace", "index")])
                 .map(|series| series.value().clone())
         };
         let mut writing = database.writing().await?;
@@ -2284,7 +2234,7 @@ mod tests {
         let limited = limited_database(&limited_path, DatabaseName::Index).await?;
         let unlimited = WorkspaceDatabase::open(
             &directory.path().join("unlimited"),
-            DatabaseName::Vectors,
+            DatabaseName::Index,
             pool(),
         )
         .await?;
@@ -2305,15 +2255,12 @@ mod tests {
             })
             .collect::<Result<Vec<serde_json::Value>, _>>()?;
         assert_eq!(opens.len(), 2, "one record per open: {opens:?}");
-        for (database, journal_size_limit) in [
-            ("index", WAL_TEST_LIMIT_BYTES.to_string()),
-            ("vectors", "-1".to_owned()),
-        ] {
+        for journal_size_limit in [WAL_TEST_LIMIT_BYTES.to_string(), "-1".to_owned()] {
             let fields = opens
                 .iter()
-                .find(|fields| fields["database"] == database)
-                .ok_or_else(|| format!("the {database} open is recorded: {opens:?}"))?;
-            assert_eq!(fields["journal_size_limit"], journal_size_limit, "{fields}");
+                .find(|fields| fields["journal_size_limit"] == journal_size_limit)
+                .ok_or_else(|| format!("the {journal_size_limit} open is recorded: {opens:?}"))?;
+            assert_eq!(fields["database"], "index", "{fields}");
             assert_eq!(fields["wal_autocheckpoint"], fresh.to_string(), "{fields}");
         }
         drop((limited, unlimited));
@@ -2351,12 +2298,9 @@ mod tests {
     async fn a_read_that_meets_a_held_pool_refuses_within_the_busy_wait_budget() -> TestResult {
         let directory = tempfile::tempdir()?;
         let one_slot = DatabasePool::new(1, HELD_POOL_BUSY_TIMEOUT_MS);
-        let database = WorkspaceDatabase::open(
-            &directory.path().join("db"),
-            DatabaseName::Vectors,
-            one_slot,
-        )
-        .await?;
+        let database =
+            WorkspaceDatabase::open(&directory.path().join("db"), DatabaseName::Index, one_slot)
+                .await?;
         let held = database.connection().await?;
 
         let started = std::time::Instant::now();
@@ -2367,7 +2311,7 @@ mod tests {
         let error = refused.expect_err("a read that meets a held pool refuses");
 
         assert_eq!(error.slug().as_str(), "rift.index.database_failed");
-        assert_eq!(failed_database(&error).as_deref(), Some("vectors"));
+        assert_eq!(failed_database(&error).as_deref(), Some("index"));
         let causes = rift_error::causes(&error).join(": ");
         assert!(causes.contains("waiting for a slot"), "{causes}");
         assert!(
@@ -2376,8 +2320,8 @@ mod tests {
         );
         drop(held);
         let mut released = database.connection().await?;
-        let vectors = VectorRecord::all().count().exec(&mut released).await?;
-        assert_eq!(vectors, 0, "a freed slot serves the read again");
+        let rows = LexicalFileRecord::all().count().exec(&mut released).await?;
+        assert_eq!(rows, 0, "a freed slot serves the read again");
         Ok(())
     }
 
@@ -2419,7 +2363,7 @@ mod tests {
         path: &Path,
     ) -> Result<(toasty::Db, toasty::db::Connection), Box<dyn std::error::Error>> {
         let mut builder = toasty::Db::builder();
-        builder.models(toasty::models!(VectorRecord));
+        builder.models(toasty::models!(LexicalFileRecord));
         let writer = builder.build(Sqlite::open(path)).await?;
         let mut writing = writer.connection().await?;
         toasty::sql::statement("BEGIN IMMEDIATE")
@@ -2504,15 +2448,15 @@ mod tests {
     #[tokio::test]
     async fn a_refused_wal_switch_names_its_database() -> TestResult {
         let directory = tempfile::tempdir()?;
-        let path = DatabaseName::Vectors.path(directory.path());
+        let path = DatabaseName::Index.path(directory.path());
         let (_writer, _writing) = hold_write_lock(&path).await?;
 
-        let refused = WorkspaceDatabase::open(&path, DatabaseName::Vectors, pool())
+        let refused = WorkspaceDatabase::open(&path, DatabaseName::Index, pool())
             .await
             .expect_err("a WAL switch under another connection's write lock is refused");
 
         assert_eq!(refused.slug().as_str(), "rift.index.database_failed");
-        assert_eq!(failed_database(&refused).as_deref(), Some("vectors"));
+        assert_eq!(failed_database(&refused).as_deref(), Some("index"));
         Ok(())
     }
 
@@ -2600,14 +2544,14 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("db");
         let holder = rift_tracing::traced!("search.open", async {
-            OpenLock::acquire(&path, DatabaseName::Vectors, pool()).await
+            OpenLock::acquire(&path, DatabaseName::Index, pool()).await
         })
         .await?;
         let started = tokio::time::Instant::now();
 
         let refused =
             rift_tracing::traced!(component = "storage", operation = "database.open", async {
-                OpenLock::acquire(&path, DatabaseName::Vectors, pool()).await
+                OpenLock::acquire(&path, DatabaseName::Index, pool()).await
             })
             .await
             .expect_err("a held open lock refuses once the budget passes");
@@ -2625,7 +2569,7 @@ mod tests {
         assert!(causes.contains("busy-wait budget"), "{causes}");
         let records = drain.queued_records();
         let wait = lock_wait(&records)?;
-        assert_eq!(wait["lock.name"], "vectors.open");
+        assert_eq!(wait["lock.name"], "index.open");
         assert_eq!(wait["waiter"], "database.open");
         assert_eq!(wait["holder"], "search.open");
         assert_eq!(wait["outcome"], "timeout");
@@ -2639,7 +2583,7 @@ mod tests {
         let timeout = metrics.find(
             "lock.wait.duration",
             &[
-                ("lock.name", "vectors.open"),
+                ("lock.name", "index.open"),
                 ("lock.mode", "exclusive"),
                 ("error.type", "timeout"),
             ],
@@ -2982,16 +2926,13 @@ mod tests {
     async fn wal_read_completes_while_an_immediate_write_is_uncommitted() -> TestResult {
         let directory = tempfile::tempdir()?;
         let database =
-            WorkspaceDatabase::open(&directory.path().join("db"), DatabaseName::Vectors, pool())
+            WorkspaceDatabase::open(&directory.path().join("db"), DatabaseName::Index, pool())
                 .await?;
         let mut writing = database.writing().await?;
         let mut transaction = writing.transaction().await?;
-        VectorRecord::create()
-            .identity("uncommitted".to_owned())
-            .model("model".to_owned())
-            .digest("digest".to_owned())
-            .dimension(1)
-            .vector(vec![0_u8; 4])
+        LexicalFileRecord::create()
+            .project_path("uncommitted".to_owned())
+            .digest(vec![0_u8; 4])
             .exec(&mut transaction)
             .await?;
         let reader_database = Arc::clone(&database);
@@ -3000,7 +2941,7 @@ mod tests {
                 .connection()
                 .await
                 .expect("the read connection opens");
-            VectorRecord::all()
+            LexicalFileRecord::all()
                 .count()
                 .exec(&mut connection)
                 .await
@@ -3126,10 +3067,6 @@ mod tests {
     const fn scratch_table(name: DatabaseName) -> (&'static str, &'static str) {
         match name {
             DatabaseName::Index => ("lexical_files", "'scratch-' || i, payload"),
-            DatabaseName::Vectors => (
-                "semantic_vectors",
-                "'scratch-' || i, 'model', 'digest', 0, payload",
-            ),
         }
     }
 
@@ -3175,7 +3112,7 @@ mod tests {
     /// file, for each database.
     #[tokio::test]
     async fn a_close_leaves_the_write_ahead_log_and_the_next_open_empties_it() -> TestResult {
-        for name in [DatabaseName::Index, DatabaseName::Vectors] {
+        for name in [DatabaseName::Index] {
             let directory = tempfile::tempdir()?;
             let path = name.path(directory.path());
             let database = limited_database(&path, name).await?;
@@ -3216,7 +3153,7 @@ mod tests {
     /// still reads every committed row.
     #[tokio::test]
     async fn a_close_beside_another_connection_keeps_every_row_readable() -> TestResult {
-        for name in [DatabaseName::Index, DatabaseName::Vectors] {
+        for name in [DatabaseName::Index] {
             let directory = tempfile::tempdir()?;
             let path = name.path(directory.path());
             let database = limited_database(&path, name).await?;
@@ -3244,7 +3181,7 @@ mod tests {
     /// Once a checkpoint restarts the log, the next commit cuts the file to the limit.
     #[tokio::test]
     async fn the_commit_that_restarts_the_log_cuts_it_to_the_limit() -> TestResult {
-        for name in [DatabaseName::Index, DatabaseName::Vectors] {
+        for name in [DatabaseName::Index] {
             let directory = tempfile::tempdir()?;
             let path = name.path(directory.path());
             let database = limited_database(&path, name).await?;
@@ -3401,8 +3338,8 @@ mod tests {
     async fn a_close_records_its_opening_and_its_close() -> TestResult {
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let directory = tempfile::tempdir()?;
-        let path = DatabaseName::Vectors.path(directory.path());
-        let database = limited_database(&path, DatabaseName::Vectors).await?;
+        let path = DatabaseName::Index.path(directory.path());
+        let database = limited_database(&path, DatabaseName::Index).await?;
 
         database
             .shutdown(tokio::time::Instant::now() + Duration::from_secs(5))
@@ -3427,8 +3364,8 @@ mod tests {
         assert_eq!(*opened, "operation opened");
         assert_eq!(*closed, "database.close");
         let opened_span = &opened_fields["root_span"]["fields"];
-        assert_eq!(opened_span["database"], "vectors", "{opened_fields}");
-        assert_eq!(closed_fields["database"], "vectors", "{closed_fields}");
+        assert_eq!(opened_span["database"], "index", "{opened_fields}");
+        assert_eq!(closed_fields["database"], "index", "{closed_fields}");
         assert!(closed_fields.get("elapsed_ms").is_some(), "{closed_fields}");
         assert_eq!(closed_fields["status.code"], "Ok", "{closed_fields}");
         Ok(())
@@ -3636,11 +3573,11 @@ mod tests {
         Ok(())
     }
 
-    /// Opens the index, vectors, and metrics databases below `directory`, each thread
-    /// holding the one owner that stands for the election, closes two, and holds the
-    /// thread of `held` past its close. The owner is an exclusive lock on a file, as the
-    /// election is: a contender's lock attempt fails until the last of the three threads
-    /// exits, and succeeds once the held thread is released.
+    /// Opens the index and metrics databases below `directory`, each thread holding the
+    /// one owner that stands for the election, closes one, and holds the thread of `held`
+    /// past its close. The owner is an exclusive lock on a file, as the election is: a
+    /// contender's lock attempt fails until the last of the two threads exits, and
+    /// succeeds once the held thread is released.
     async fn election_outlasts_every_database_thread(held: &str) -> TestResult {
         let directory = tempfile::tempdir()?;
         let election_path = directory.path().join("server.lock");
@@ -3650,13 +3587,6 @@ mod tests {
         let index = WorkspaceDatabase::open_with_owner(
             &DatabaseName::Index.path(directory.path()),
             DatabaseName::Index,
-            pool(),
-            Some(Arc::clone(&owner)),
-        )
-        .await?;
-        let vectors = WorkspaceDatabase::open_with_owner(
-            &DatabaseName::Vectors.path(directory.path()),
-            DatabaseName::Vectors,
             pool(),
             Some(Arc::clone(&owner)),
         )
@@ -3673,7 +3603,6 @@ mod tests {
         let release: Box<dyn FnOnce() -> TestResult> = match held {
             "metrics" => {
                 index.shutdown(closed).await?;
-                vectors.shutdown(closed).await?;
                 let (holding, release) = metrics.hold_next_close();
                 let short = tokio::time::Instant::now() + Duration::from_millis(50);
                 let (close, holding) = tokio::join!(metrics.close(short), holding);
@@ -3685,17 +3614,11 @@ mod tests {
                 );
                 Box::new(move || Ok(release.send(())?))
             }
-            "index" | "vectors" => {
-                let (kept, closing) = if held == "index" {
-                    (&index, &vectors)
-                } else {
-                    (&vectors, &index)
-                };
-                closing.shutdown(closed).await?;
+            "index" => {
                 metrics.close(closed).await?;
-                let (holding, release) = kept.thread.hold_for_test().await?;
+                let (holding, release) = index.thread.hold_for_test().await?;
                 holding.await?;
-                kept.shutdown(tokio::time::Instant::now()).await?;
+                index.shutdown(tokio::time::Instant::now()).await?;
                 Box::new(move || {
                     release
                         .send(())
@@ -3720,21 +3643,14 @@ mod tests {
         Ok(())
     }
 
-    /// The election outlasts every database thread: with the vectors and metrics databases
-    /// closed, the index worker held past its close keeps it.
+    /// The election outlasts every database thread: with the metrics database closed, the
+    /// index worker held past its close keeps it.
     #[tokio::test]
     async fn the_election_outlasts_a_held_index_worker() -> TestResult {
         election_outlasts_every_database_thread("index").await
     }
 
-    /// With the index and metrics databases closed, the vectors worker held past its close
-    /// keeps the election.
-    #[tokio::test]
-    async fn the_election_outlasts_a_held_vectors_worker() -> TestResult {
-        election_outlasts_every_database_thread("vectors").await
-    }
-
-    /// With the index and vectors databases closed, the metrics writer thread held in its
+    /// With the index database closed, the metrics writer thread held in its
     /// close checkpoint keeps the election.
     #[tokio::test]
     async fn the_election_outlasts_a_held_metrics_writer() -> TestResult {

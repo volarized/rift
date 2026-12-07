@@ -1,7 +1,6 @@
 //! Full-text search over index documents: code symbols and visible text files.
 //!
-//! Document granularity is the symbol or the text file, chosen so the vector
-//! ranking can attach one vector per document without reshaping this store.
+//! Document granularity is the symbol or the text file.
 //!
 //! The searchable fields, their `bm25` weights, and the tokenizer all come
 //! from [`rift_ranking`], so the column list this module declares and the
@@ -108,8 +107,7 @@ const LEXICAL_INDEX_STATE_ID: i64 = 1;
 /// The layout of the index database: one statement per table and index, run in this order
 /// on a file that holds none of them.
 ///
-/// The index database is a file of its own: the vector rows live in the vectors database
-/// and the log records in the metrics database.
+/// The index database is a file of its own: the log records live in the metrics database.
 pub(crate) const INDEX_LAYOUT: &[&str] = &[
     "CREATE TABLE lexical_documents(
         id INTEGER PRIMARY KEY,
@@ -2214,9 +2212,8 @@ impl IndexReader for PublishedIndex<'_> {
     ) -> ReaderFuture<'a, Result<RankingInput, RiftError>> {
         Box::pin(async move {
             if request.input() != RankingInputKind::Lexical {
-                // Identifier matching reads the declarations the workspace index holds,
-                // and vector similarity reads a corpus the search tier publishes. Neither
-                // is this store's to answer.
+                // Identifier matching reads the declarations the workspace index holds;
+                // it is not this store's to answer.
                 return Ok(RankingInput::unanswered(request.input()));
             }
             let bound = u32::try_from(request.bound()).unwrap_or(u32::MAX);

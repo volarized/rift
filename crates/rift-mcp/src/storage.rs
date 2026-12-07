@@ -2,17 +2,14 @@
 //!
 //! The metrics database at `.rift/metrics` holds the server's own log records. Git
 //! worktrees share the index in their common Git directory. An unversioned workspace
-//! keeps its index at `.rift/index`. The vectors database at `.rift/vectors` holds the
-//! vector ranking's rows and opens at the first vector operation. Each opens on its own.
+//! keeps its index at `.rift/index`. Each opens on its own.
 
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use rift_core::constants::{METRICS_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY};
 use rift_error::causes;
-use rift_index::{
-    DatabaseName, DatabasePool, LazyDatabase, WorkspaceContentCache, WorkspaceDatabase,
-};
+use rift_index::{DatabaseName, DatabasePool, WorkspaceContentCache, WorkspaceDatabase};
 use rift_tracing::{LogReader, LogStore};
 
 pub(crate) mod owner;
@@ -23,14 +20,12 @@ pub use owner::workspace_state_directory;
 pub struct WorkspaceStorage {
     owner: rift_protocol::identity::SymbolNamespace,
     database: Option<Arc<WorkspaceDatabase>>,
-    vectors: Option<Arc<LazyDatabase>>,
     logs: Option<Arc<LogStore>>,
     election: Option<Arc<crate::ElectionGuard>>,
 }
 
 impl WorkspaceStorage {
-    /// Opens the metrics database, then the index database, and keeps a handle that opens
-    /// the vectors database at its first use.
+    /// Opens the metrics database, then the index database.
     ///
     /// A failure leaves that one handle absent: without the index database identifier
     /// search still serves, and without the metrics database the run records nothing.
@@ -47,8 +42,7 @@ impl WorkspaceStorage {
     /// Opens storage only while this process holds the workspace election.
     ///
     /// Each database's worker thread and the metrics writer thread keep the guard until
-    /// they exit, including after cancellation or a shutdown timeout. The vectors
-    /// database's worker receives the same guard when it opens.
+    /// they exit, including after cancellation or a shutdown timeout.
     ///
     /// # Errors
     ///
@@ -80,7 +74,6 @@ impl WorkspaceStorage {
     /// Opens workspace storage with an owner held by each database thread until it ends.
     ///
     /// The metrics database opens first, so the index database's open lands as a record.
-    /// The vectors database opens at the first vector operation, under the same owner.
     pub(crate) async fn open_with_owner(
         root: &Path,
         election: Option<Arc<crate::ElectionGuard>>,
@@ -104,23 +97,17 @@ impl WorkspaceStorage {
             let owner: Arc<dyn Send + Sync> = Arc::<crate::ElectionGuard>::clone(guard);
             owner
         });
-        let (logs, database, vectors) = match directory {
+        let (logs, database) = match directory {
             Some(state_directory) => {
                 let logs = open_log_store(&state_directory, owner.clone()).await;
-                let database = open_index_database(root, &state_directory, owner.clone()).await;
-                let vectors = LazyDatabase::new(
-                    &DatabaseName::Vectors.path(&state_directory),
-                    DatabaseName::Vectors,
-                    owner,
-                );
-                (logs, database, Some(Arc::new(vectors)))
+                let database = open_index_database(root, &state_directory, owner).await;
+                (logs, database)
             }
-            None => (None, None, None),
+            None => (None, None),
         };
         Self {
             owner: owner_identity,
             database,
-            vectors,
             logs,
             election,
         }
@@ -162,12 +149,6 @@ impl WorkspaceStorage {
     /// The index database, when it opened.
     pub(crate) fn database(&self) -> Option<Arc<WorkspaceDatabase>> {
         self.database.as_ref().map(Arc::clone)
-    }
-
-    /// The handle that opens the vectors database at its first use, when the state
-    /// directory exists.
-    pub(crate) fn vectors(&self) -> Option<Arc<LazyDatabase>> {
-        self.vectors.as_ref().map(Arc::clone)
     }
 
     /// The recorded diagnostics store, when the metrics database opened.
@@ -375,10 +356,6 @@ mod tests {
             &named.database().expect("named database")
         ));
         assert!(!Arc::ptr_eq(
-            &primary.vectors().expect("primary vectors"),
-            &named.vectors().expect("named vectors")
-        ));
-        assert!(!Arc::ptr_eq(
             &primary.logs().expect("primary logs"),
             &named.logs().expect("named logs")
         ));
@@ -456,7 +433,7 @@ mod tests {
     }
 
     /// An elected start beside the single database of an earlier release creates the
-    /// metrics and index databases, opens no vectors database, and leaves the four old
+    /// metrics and index databases and leaves the four old
     /// files byte-identical: nothing reads, migrates, or removes them.
     #[tokio::test]
     async fn an_elected_start_leaves_an_earlier_database_untouched() {
@@ -482,10 +459,6 @@ mod tests {
         assert!(storage.logs().is_some(), "the metrics database opens");
         assert!(state.join(INDEX_DATABASE_FILE_NAME).is_file());
         assert!(state.join("metrics").is_file());
-        assert!(
-            !state.join("vectors").exists(),
-            "the vectors database waits for its first vector operation"
-        );
         for (name, bytes) in earlier {
             assert_eq!(
                 std::fs::read(state.join(name)).expect("the earlier file stays"),
@@ -493,15 +466,10 @@ mod tests {
                 "{name} is byte-identical"
             );
         }
-        let vectors = storage.vectors().expect("the vectors handle");
-        vectors
-            .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
-            .await
-            .expect("an unopened handle closes");
     }
 
-    /// The election outlasts every database thread of elected storage: with the index and
-    /// vectors databases closed and every guard handle dropped, the metrics writer held in
+    /// The election outlasts every database thread of elected storage: with the index
+    /// database closed and every guard handle dropped, the metrics writer held in
     /// its close keeps the election, and a claim succeeds once it is released.
     #[tokio::test]
     async fn the_election_outlasts_a_held_metrics_writer() {
@@ -512,18 +480,12 @@ mod tests {
             .await
             .expect("elected storage opens");
         let index = storage.database().expect("the index database opens");
-        let vectors = storage.vectors().expect("the vectors handle");
-        vectors
-            .resolve(index.pool())
-            .await
-            .expect("the vectors database opens");
         let logs = storage.logs().expect("the metrics database opens");
         drop(storage);
         drop(guard);
 
         let closed = tokio::time::Instant::now() + STEP_MAX;
         index.shutdown(closed).await.expect("the index closes");
-        vectors.shutdown(closed).await.expect("the vectors close");
         let (holding, release) = logs.hold_next_close();
         let short = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
         let (close, holding) = tokio::join!(logs.close(short), holding);
@@ -545,27 +507,6 @@ mod tests {
         })
         .await
         .expect("the released writer frees the election");
-    }
-
-    /// A refused vectors database leaves the index and metrics databases serving: each
-    /// database opens on its own.
-    #[tokio::test]
-    async fn a_refused_vectors_database_leaves_the_others_open() {
-        let directory = tempfile::tempdir().expect("a temporary directory");
-        let state = directory.path().join(RIFT_STATE_DIRECTORY);
-        std::fs::create_dir_all(state.join("vectors")).expect("a directory occupies vectors");
-
-        let storage = WorkspaceStorage::open(directory.path()).await;
-
-        let index = storage.database().expect("the index database opens");
-        assert!(storage.logs().is_some(), "the metrics database opens");
-        let vectors = storage.vectors().expect("the vectors handle");
-        let refused = vectors
-            .resolve(index.pool())
-            .await
-            .expect_err("a directory at the vectors path refuses the open");
-        assert_eq!(refused.slug(), errors::index::database_failed::SLUG);
-        assert!(state.join("vectors").is_dir(), "the failed path stays");
     }
 
     #[test]
@@ -591,7 +532,7 @@ mod tests {
                 .context()
                 .any(|(key, value)| key == "operation" && value == "validate workspace election")
         );
-        for name in ["index", "metrics", "vectors"] {
+        for name in ["index", "metrics"] {
             assert!(
                 !requested.path().join(".rift").join(name).exists(),
                 "{name}"

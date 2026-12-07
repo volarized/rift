@@ -17,7 +17,6 @@ data-encoding.workspace = true
 http.workspace = true
 oas3-gen-support.workspace = true
 oas3.workspace = true
-percent-encoding.workspace = true
 reqwest = { workspace = true, features = ["json", "query"] }
 regex.workspace = true
 rift-core.workspace = true

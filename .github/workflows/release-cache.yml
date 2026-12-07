@@ -4,8 +4,8 @@ name: release-cache
 # `rift-release` compiles through the R2 build cache, and nothing but a release
 # fills the release profile's part of it. A tag after a dependency change then
 # compiles those dependencies itself: `v0.0.106` missed 17 to 20 crates per
-# target and built in 385 to 900 s; `v0.0.107`, after `syn`, `rig-core` and
-# `jsonschema` moved, missed 211 to 298 and built in 843 to over 1800 s.
+# target and built in 385 to 900 s; `v0.0.107`, after its dependencies
+# moved, missed 211 to 298 and built in 843 to over 1800 s.
 #
 # This workflow runs the release build and checks archive bounds on each native
 # runner. Linux x86_64 also exercises the released v0.0.83 updater.

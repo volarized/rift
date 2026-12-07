@@ -38,7 +38,7 @@ use rift_protocol::map::{LspState, MAP_LANGUAGES_MAX, MapLanguage, MapLsp, Works
 use rift_protocol::read::{Digest as WireDigest, Language, PathPattern, ReadWarning};
 use rift_protocol::source::SourceConfiguration;
 use rift_ranking::IndexDocument;
-use rift_search::{Embedding, SearchIndex, VectorReadiness};
+use rift_search::SearchIndex;
 use rift_server::{
     CONFIGURATION_FILE_BYTES_MAX, LspProcessKey, ReadService, ReadServiceBuild, load_configuration,
 };
@@ -3013,33 +3013,11 @@ fn shared_workspace_candidate(
     })
 }
 
-/// Embeds the declarations `published` describes, so the vector ranking ranks the tree the
-/// lexical index already holds.
+/// Reports the visible files `published` indexed in chunks, so an operator can exclude or
+/// raise the bound for them.
 ///
-/// The lexical set is not written here. The lexical lane commits it in publication order,
-/// and a request that captures `published` before that transaction lands is told so;
-/// embedding runs on this lane instead, because one declaration's vector can cost more
-/// than the whole freshness wait a request is bounded by.
-///
-/// `Embedding::Every` establishes the vector set and `Embedding::Missing` trusts what is
-/// stored. A store this process found on disk was written by an earlier one, possibly under
-/// another model, so the first pass of a run establishes rather than trusts.
-///
-/// Population failure is a warning, never a request failure: the vector ranking reports its
-/// own readiness, and the next successful publication asks for another pass.
-/// A disabled vector ranking still reports chunked files, then skips declaration derivation.
-/// Any other pass records `vector population started` at its start, and at its end either
-/// `vector population finished` or the warning, which carries `outcome = "error"`.
-///
-/// # Cancel safety
-///
-/// Dropping this future keeps every vector already written, and the next pass embeds what
-/// is still missing.
-pub(crate) async fn populate_search(
-    index: &SearchIndex,
-    published: &PublishedWorkspace,
-    embedding: Embedding,
-) {
+/// The lexical set is not written here. The lexical lane commits it in publication order.
+pub(crate) fn populate_search(published: &PublishedWorkspace) {
     for (path, chunks) in published.reads.chunked_text_files() {
         rift_tracing::warn!(
             component = "search",
@@ -3049,50 +3027,6 @@ pub(crate) async fn populate_search(
             "a visible file exceeds search.text.max_chunk and was indexed in chunks; exclude it \
              in [source], or increase search.text.max_chunk, to avoid this"
         );
-    }
-    if index.pass_readiness() == VectorReadiness::Disabled {
-        return;
-    }
-    let tree_revision = published.reads.tree_revision();
-    let units = rift_tracing::traced!(
-        component = "search",
-        operation = "search.populate.prepare",
-        tree_revision = tree_revision,
-        { published.reads.symbol_index_documents_by_file() }
-    );
-    let described = rift_tracing::traced!(
-        component = "search",
-        operation = "search.populate.describe",
-        tree_revision = tree_revision,
-        { published.reads.described_symbol_units_by_file(&units) }
-    );
-    rift_tracing::info!(
-        component = "search",
-        operation = "search.populate",
-        tree_revision,
-        phase = "start",
-        "vector population started"
-    );
-    match index
-        .embed_described(&described, embedding, tree_revision)
-        .await
-    {
-        Ok(()) => rift_tracing::info!(
-            component = "search",
-            operation = "search.populate",
-            tree_revision,
-            outcome = "ok",
-            "vector population finished"
-        ),
-        Err(error) => rift_tracing::warn!(
-            component = "search",
-            operation = "search.populate",
-            tree_revision = published.reads.tree_revision(),
-            error = %error,
-            outcome = "error",
-            "the vector ranking could not embed this publication; the full-text tier keeps \
-             answering until a later pass lands"
-        ),
     }
 }
 
@@ -3643,10 +3577,6 @@ impl LexicalQueue {
 /// under the same two bounds at a time, and a held write always runs before the next one.
 /// No request waits for those transactions: a regex search verifies the rows the trigram
 /// index lacks, or answers from the rows it holds and warns `pattern_index_preparing`.
-///
-/// Vector embedding never rides this lane: a lexical row costs one delete and one insert,
-/// while embedding one declaration can run for longer than the freshness wait a request
-/// is bounded by.
 #[derive(Clone, Debug)]
 pub(crate) struct LexicalLane {
     queue: Arc<LexicalQueue>,
@@ -4322,43 +4252,26 @@ fn record_commit_failure(tree_revision: &str, form: &'static str, error: &RiftEr
     );
 }
 
-/// The population lane: one long-lived task owning every search index population, and the
-/// handle a caller hands one publication to.
-///
-/// A pass run wherever it is wanted makes its caller wait for it. A startup that awaits its
-/// own pass before the server answers anything holds the first answer for around fifteen
-/// seconds on a real workspace, and a change that awaits its pass waits for a whole lexical
-/// replacement plus the embedding of each new declaration inside the request path. The lane
-/// runs one pass per publication on its own task, so no request and no startup step awaits
-/// a pass.
+/// The population lane: one long-lived task that reports each publication's chunked
+/// files, and the handle a caller hands one publication to. The lane runs one pass per
+/// publication on its own task, so no request and no startup step awaits a pass.
 ///
 /// Requests coalesce. The channel holds exactly one publication, so a request landing while
 /// an earlier one still waits overwrites it, and the lane always runs the newest tree it
 /// was handed rather than a backlog of superseded ones.
-///
-/// An answer computed while a pass is pending needs nothing new: the lexical tier already
-/// holds the published tree, and the vector ranking ranks nothing until the pass for that
-/// tree publishes its corpus.
 #[derive(Clone, Debug)]
 pub(crate) struct PopulationLane {
     publications: Arc<watch::Sender<Option<Arc<PublishedWorkspace>>>>,
 }
 
 impl PopulationLane {
-    /// Spawns the lane's task over `index` and returns the handle a caller requests on.
-    ///
-    /// The task runs [`Embedding::Every`] first and [`Embedding::Missing`] for every pass
-    /// after it: a store this process found on disk was written by an earlier one, possibly
-    /// under another model, so the run's first pass establishes the vector set and later
-    /// passes trust what is stored.
+    /// Spawns the lane's task and returns the handle a caller requests on.
     ///
     /// The task ends when the server does. It races the same cancellation token the index
-    /// supervisor runs under, which the last server clone's drop guard cancels. Cancelling
-    /// mid-pass is safe: [`populate_search`] documents what a dropped pass leaves behind.
-    pub(crate) fn spawn(index: Arc<SearchIndex>, cancellation: CancellationToken) -> Self {
+    /// supervisor runs under, which the last server clone's drop guard cancels.
+    pub(crate) fn spawn(cancellation: CancellationToken) -> Self {
         let (publications, mut requests) = watch::channel::<Option<Arc<PublishedWorkspace>>>(None);
         tokio::spawn(async move {
-            let mut embedding = Embedding::Every;
             loop {
                 let received = tokio::select! {
                     () = cancellation.cancelled() => return,
@@ -4371,11 +4284,7 @@ impl PopulationLane {
                 let Some(published) = requested else {
                     continue;
                 };
-                tokio::select! {
-                    () = cancellation.cancelled() => return,
-                    () = populate_search(&index, &published, embedding) => {}
-                }
-                embedding = Embedding::Missing;
+                populate_search(&published);
             }
         });
         Self {
@@ -4385,16 +4294,8 @@ impl PopulationLane {
 
     /// Hands `published` to the lane and returns, never awaiting the pass it asks for.
     ///
-    /// A publication older than the one the lane already holds is dropped. Two callers
-    /// ask for a pass - the supervisor as each publication lands, and the vector
-    /// preparation once its model is held - and the second reads the current publication
-    /// before it asks, so a publication landing between that read and the ask would
-    /// otherwise displace the newer tree with the older one. The lane would then embed a
-    /// tree nobody is served, and no later ask would correct it, because the newer
-    /// publication has already been sent. Epochs are minted in publication order, so
-    /// keeping the higher one keeps the newest tree. One publication asked for twice is
-    /// two passes over the same tree, which is what the vector preparation asks for when
-    /// nothing has published since the model started loading.
+    /// A publication older than the one the lane already holds is dropped.
+    /// Epochs are minted in publication order, so keeping the higher one keeps the newest tree.
     ///
     /// A closed channel is a server already shutting down: the lane's task ended with the
     /// cancellation token, and no later search will read the store this pass would have
@@ -4420,16 +4321,6 @@ impl PopulationLane {
             *waiting = Some(published);
             true
         });
-    }
-
-    /// Whether the lane's task has ended, which a cancelled token causes.
-    ///
-    /// The task holds the channel's only receiver, so releasing it is the one observable
-    /// end of the lane. A test that must run without the lane waits on this rather than on
-    /// the cancellation it asked for, which the task has not necessarily seen yet.
-    #[cfg(test)]
-    pub(crate) fn has_ended(&self) -> bool {
-        self.publications.receiver_count() == 0
     }
 }
 
@@ -6385,7 +6276,7 @@ pub(crate) mod tests {
         DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation, IndexDocument,
         ParsedQuery, Pattern, QueryPhase, RankingInput, SearchableField,
     };
-    use rift_search::{RevisionScoped, SearchIndex, SearchIndexLimits, VectorReadiness};
+    use rift_search::{RevisionScoped, SearchIndex};
     use tokio::sync::{Barrier as AsyncBarrier, RwLock};
     use tokio_util::sync::CancellationToken;
 
@@ -6394,9 +6285,9 @@ pub(crate) mod tests {
         BlockingExecutor, ChangeSet, ConfigurationFingerprint, IndexState, IndexValidation,
         LEXICAL_COMMIT_TIMEOUT, LEXICAL_COMMIT_TIMEOUT_MAX, LEXICAL_HELD_PATHS_MAX,
         LEXICAL_HELD_REVISIONS_MAX, LEXICAL_UNIT_COMMIT_BUDGET, LexicalCommitState, LexicalLane,
-        LexicalWrite, PathChanges, PopulationLane, PublishedWorkspace, RebuildOutcome,
-        RebuildRequest, WorkspaceCandidate, build_workspace_candidate, commit_deadline,
-        publish_rebuild, publish_rebuild_after, record_rebuild_failure, unwatched,
+        LexicalWrite, PathChanges, PublishedWorkspace, RebuildOutcome, RebuildRequest,
+        WorkspaceCandidate, build_workspace_candidate, commit_deadline, publish_rebuild,
+        publish_rebuild_after, record_rebuild_failure, unwatched,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -7818,7 +7709,7 @@ pub(crate) mod tests {
 
     /// A server does not index its own state. The walk's hard floor prunes `.rift` by
     /// name before either lane sees it, so neither the syntax-indexed files nor the
-    /// recorded set holds the index, metrics, and vectors databases, whose bytes move for
+    /// recorded set holds the index and metrics databases, whose bytes move for
     /// as long as SQLite runs.
     #[test]
     fn the_index_holds_no_path_under_the_state_directory() -> TestResult {
@@ -7834,7 +7725,6 @@ pub(crate) mod tests {
             "index-wal",
             "metrics",
             "metrics-wal",
-            "vectors",
             "server.json",
         ] {
             fs::write(state.join(name), "state\n")?;
@@ -11193,9 +11083,8 @@ pub(crate) mod tests {
             defaults.pool_slots(),
             defaults.busy_timeout_ms(),
         );
-        let limits = SearchIndexLimits::builder(lexical).disable_vector().build();
         std::fs::create_dir_all(database)?;
-        Ok(SearchIndex::open(database, limits).await?)
+        Ok(SearchIndex::open(database, lexical).await?)
     }
 
     /// One file document whose text is `bytes` long, for the bound cases: the content
@@ -12726,25 +12615,6 @@ pub(crate) mod tests {
     /// # Errors
     ///
     /// Returns the stamp the store still carried once the bound runs out.
-    /// One index whose vector ranking is enabled but holds no model, so a pass records the
-    /// declaration count it was handed as its readiness rather than embedding anything.
-    ///
-    /// That count is the population lane's observable: with the tier disabled a pass leaves
-    /// no trace at all, and the lexical stamp now belongs to the lexical lane.
-    async fn counting_index(database: &std::path::Path) -> TestResult<SearchIndex> {
-        let limits = SearchIndexLimits::builder(LexicalIndexLimits::default()).build();
-        std::fs::create_dir_all(database)?;
-        let index = SearchIndex::open(database, limits).await?;
-        assert_eq!(
-            index.pass_readiness(),
-            VectorReadiness::Preparing {
-                prepared: 0,
-                total: 0
-            }
-        );
-        Ok(index)
-    }
-
     /// The identities one revision-qualified store answer placed in its precise phase,
     /// refusing an answer the store could not place under `tree_revision`.
     async fn ranked_at(
@@ -12768,199 +12638,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Waits until the lane's readiness names `total` declarations.
-    async fn described_within_bound(index: &SearchIndex, total: u64) -> TestResult {
-        for _attempt in 0..LANE_ATTEMPTS_MAX {
-            if index.pass_readiness() == (VectorReadiness::Preparing { prepared: 0, total }) {
-                return Ok(());
-            }
-            tokio::time::sleep(LANE_POLL).await;
-        }
-        Err(format!(
-            "the lane never recorded {total} declarations; readiness is {:?}",
-            index.pass_readiness()
-        )
-        .into())
-    }
-
     #[tokio::test]
-    async fn the_lane_runs_the_pass_one_request_asks_for() -> TestResult {
-        let directory = pinned_workspace()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        let published = stable_candidate(directory.path(), 0)?;
-        let index = Arc::new(counting_index(&directory.path().join("search.db")).await?);
-        let cancellation = CancellationToken::new();
-        let lane = PopulationLane::spawn(Arc::clone(&index), cancellation.clone());
-
-        let units = published.reads.index_documents();
-        let described = published.reads.described_units(&units).len() as u64;
-        lane.request(Arc::clone(&published));
-        described_within_bound(&index, described).await?;
-
-        cancellation.cancel();
-        Ok(())
-    }
-
-    /// Two requests with no await between them, so the lane's task cannot have run for the
-    /// first one: the channel holds one publication, and the second overwrites it.
-    ///
-    /// The lane runs the newest tree it was handed. This is what keeps a run of changes
-    /// from queueing one whole pass each.
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_lane_runs_the_newest_publication_when_two_requests_coalesce() -> TestResult {
-        let directory = pinned_workspace()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        let earlier = stable_candidate(directory.path(), 0)?;
-        fs::write(directory.path().join("lib.rs"), "pub fn lantern() {}\n")?;
-        let newest = stable_candidate(directory.path(), 1)?;
-        assert_ne!(
-            earlier.reads.tree_revision(),
-            newest.reads.tree_revision(),
-            "the fixture must actually move the tree revision"
-        );
-        let index = Arc::new(counting_index(&directory.path().join("search.db")).await?);
-        let cancellation = CancellationToken::new();
-        let lane = PopulationLane::spawn(Arc::clone(&index), cancellation.clone());
-
-        let units = newest.reads.index_documents();
-        let described = newest.reads.described_units(&units).len() as u64;
-        lane.request(Arc::clone(&earlier));
-        lane.request(Arc::clone(&newest));
-        described_within_bound(&index, described).await?;
-
-        cancellation.cancel();
-        Ok(())
-    }
-
-    /// Reads a lane that has settled takes before it accepts that nothing else lands.
-    ///
-    /// The lane owns one task, so a request it never took cannot arrive later. A few
-    /// reads past the settled count are enough to catch one that did.
-    const SETTLED_READS: usize = 5;
-
-    /// Polls until the lane's readiness names `total` declarations, then holds it there.
-    ///
-    /// Reaching the count proves the pass ran; staying at it proves no later pass
-    /// replaced that tree with another one.
-    async fn settled_on_described(index: &SearchIndex, total: u64) -> TestResult {
-        described_within_bound(index, total).await?;
-        for _attempt in 0..SETTLED_READS {
-            assert_eq!(
-                index.pass_readiness(),
-                VectorReadiness::Preparing { prepared: 0, total },
-                "a pass for another tree replaced the one the lane settled on"
-            );
-            tokio::time::sleep(LANE_POLL).await;
-        }
-        Ok(())
-    }
-
-    /// Two publications, the older asked for second, which is the order the vector
-    /// preparation can ask in: it reads the current publication before it asks, so a
-    /// publication landing in between leaves it holding the older one.
-    ///
-    /// The lane must stay on the newer tree. Running the older one would embed a tree no
-    /// request is answered from, and no later ask would correct it: the newer publication
-    /// has already been sent, so nothing else will ask for it.
-    #[tokio::test(flavor = "current_thread")]
-    async fn an_older_publication_does_not_displace_the_newest_one() -> TestResult {
-        let directory = pinned_workspace()?;
-        fs::write(
-            directory.path().join("lib.rs"),
-            "pub fn beacon() {}\npub fn lantern() {}\n",
-        )?;
-        let earlier = stable_candidate(directory.path(), 0)?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        let newest = stable_candidate(directory.path(), 1)?;
-        let index = Arc::new(counting_index(&directory.path().join("search.db")).await?);
-        let cancellation = CancellationToken::new();
-        let lane = PopulationLane::spawn(Arc::clone(&index), cancellation.clone());
-
-        lane.request(Arc::clone(&newest));
-        lane.request(Arc::clone(&earlier));
-        settled_on_described(&index, 1).await?;
-
-        cancellation.cancel();
-        Ok(())
-    }
-
-    /// The same publication asked for twice runs twice. Startup asks once as it publishes
-    /// and the vector preparation asks again once its model is held, and that second ask
-    /// is what gives a workspace nobody writes to its vectors.
-    ///
-    /// The two candidates carry one epoch and different trees, which no publication
-    /// sequence mints: it is how a test tells which of two asks at one epoch the lane ran.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_publication_asked_for_again_at_one_epoch_runs_again() -> TestResult {
-        let directory = pinned_workspace()?;
-        fs::write(
-            directory.path().join("lib.rs"),
-            "pub fn beacon() {}\npub fn lantern() {}\n",
-        )?;
-        let asked = stable_candidate(directory.path(), 1)?;
-        let index = Arc::new(counting_index(&directory.path().join("search.db")).await?);
-        let cancellation = CancellationToken::new();
-        let lane = PopulationLane::spawn(Arc::clone(&index), cancellation.clone());
-
-        lane.request(Arc::clone(&asked));
-        described_within_bound(&index, 2).await?;
-
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        let asked_again = stable_candidate(directory.path(), 1)?;
-        lane.request(Arc::clone(&asked_again));
-        described_within_bound(&index, 1).await?;
-
-        cancellation.cancel();
-        Ok(())
-    }
-
-    /// A request after the lane's task ended is a shutting-down server, which is a debug
-    /// line rather than a caller's failure: the request path must not learn that the lane
-    /// is gone.
-    #[tokio::test]
-    async fn a_request_after_the_lane_ended_leaves_the_store_as_it_was() -> TestResult {
-        let directory = pinned_workspace()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        let earlier = stable_candidate(directory.path(), 0)?;
-        let index = Arc::new(counting_index(&directory.path().join("search.db")).await?);
-        let cancellation = CancellationToken::new();
-        let lane = PopulationLane::spawn(Arc::clone(&index), cancellation.clone());
-        let units = earlier.reads.index_documents();
-        let described = earlier.reads.described_units(&units).len() as u64;
-        lane.request(Arc::clone(&earlier));
-        described_within_bound(&index, described).await?;
-
-        cancellation.cancel();
-        for _attempt in 0..LANE_ATTEMPTS_MAX {
-            if lane.has_ended() {
-                break;
-            }
-            tokio::time::sleep(LANE_POLL).await;
-        }
-        assert!(
-            lane.has_ended(),
-            "the lane's task must end with the cancellation it races"
-        );
-
-        fs::write(
-            directory.path().join("lib.rs"),
-            "pub fn lantern() {}\npub fn beacon() {}\n",
-        )?;
-        let newest = stable_candidate(directory.path(), 1)?;
-        lane.request(Arc::clone(&newest));
-        assert_eq!(
-            index.pass_readiness(),
-            VectorReadiness::Preparing {
-                prepared: 0,
-                total: described
-            },
-            "a request the ended lane refused must leave the previous pass's readiness alone"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn disabled_population_keeps_lexical_ranking_and_chunk_warnings() -> TestResult {
+    async fn population_keeps_lexical_ranking_and_reports_chunked_files() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         fs::write(directory.path().join("guide.txt"), "word ".repeat(1000))?;
@@ -12991,8 +12670,7 @@ pub(crate) mod tests {
             "the lexical lane must publish the declaration"
         );
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        super::populate_search(&index, &published, rift_search::Embedding::Every).await;
-        assert_eq!(index.pass_readiness(), VectorReadiness::Disabled);
+        super::populate_search(&published);
         assert_eq!(index.tree_revision().await?.as_deref(), Some(revision));
         assert_eq!(ranked_at(&index, revision, "beacon", 8).await?, before);
         let records = drain.queued_records();
@@ -13002,63 +12680,17 @@ pub(crate) mod tests {
                 record.message().contains("was indexed in chunks")
                     && record.fields().contains("guide.txt")
             })
-            .ok_or("a disabled vector ranking must still report the chunked guide")?;
+            .ok_or("population must report the chunked guide")?;
         assert_eq!(warning.level(), "warn");
         assert_eq!(warning.component(), "search");
-        assert!(
-            records
-                .iter()
-                .all(|record| !record.message().starts_with("vector population")),
-            "a disabled vector ranking runs no population: {records:?}"
-        );
         cancellation.cancel();
         Ok(())
     }
 
-    /// A pass of an enabled vector ranking records its start and its end, each naming the
-    /// tree revision it embeds.
-    #[tokio::test]
-    async fn a_population_pass_records_its_start_and_its_end() -> TestResult {
-        let directory = pinned_workspace()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        let published = stable_candidate(directory.path(), 0)?;
-        let index = counting_index(&directory.path().join("search.db")).await?;
-        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        super::populate_search(&index, &published, rift_search::Embedding::Every).await;
-        drop(recorder);
-
-        let records = drain.queued_records();
-        let lifecycle = records
-            .iter()
-            .filter(|record| record.message().starts_with("vector population"))
-            .collect::<Vec<_>>();
-        assert_eq!(lifecycle.len(), 2, "{records:?}");
-        assert_eq!(lifecycle[0].message(), "vector population started");
-        assert_eq!(lifecycle[1].message(), "vector population finished");
-        let revision = published.reads.tree_revision();
-        for (record, field, value) in [
-            (lifecycle[0], "phase", "start"),
-            (lifecycle[1], "outcome", "ok"),
-        ] {
-            assert_eq!(record.level(), "info");
-            assert_eq!(record.operation(), "search.populate");
-            let fields: serde_json::Value = serde_json::from_str(record.fields())?;
-            assert_eq!(fields[field], value, "{fields}");
-            assert_eq!(fields["tree_revision"], revision, "{fields}");
-        }
-        Ok(())
-    }
-
-    /// One search index over `database` with the vector ranking off, so a test drives the
-    /// full-text half without acquiring model weights.
+    /// One search index over `database`.
     async fn search_index(database: &std::path::Path) -> TestResult<SearchIndex> {
-        let limits = SearchIndexLimits::builder(LexicalIndexLimits::default())
-            .disable_vector()
-            .build();
         std::fs::create_dir_all(database)?;
-        let index = SearchIndex::open(database, limits).await?;
-        assert_eq!(index.pass_readiness(), VectorReadiness::Disabled);
-        Ok(index)
+        Ok(SearchIndex::open(database, LexicalIndexLimits::default()).await?)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

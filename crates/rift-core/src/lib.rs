@@ -25,9 +25,9 @@ pub use digest::FileDigest;
 pub use file_identity::UnixStatus;
 pub use file_identity::{FileIdentity, FileStat, GitBlobId};
 pub use identity::{
-    CompositionId, CompositionRevision, IndexRevision, ModelId, ModelRevision, ProviderId,
-    ProviderRevision, ProviderSymbolId, SourceResolverId, SourceRevision, SourceUnitId,
-    TreeRevision, WorkspaceId, declaration_address, encode_path,
+    CompositionId, CompositionRevision, IndexRevision, ProviderId, ProviderRevision,
+    ProviderSymbolId, SourceResolverId, SourceRevision, SourceUnitId, TreeRevision, WorkspaceId,
+    declaration_address, encode_path,
 };
 pub use limits::{BudgetExhausted, LoopBudget};
 pub use name::is_canonical_ascii_name;

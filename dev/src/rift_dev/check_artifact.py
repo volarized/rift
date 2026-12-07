@@ -34,7 +34,7 @@ from rift_dev.rift_test_client import (
 from rift_dev.trace import TEST_CASE_KEY, Collector, resource_attribute
 
 ARTIFACT_SECONDS = 240.0
-CONFIGURATION = "[search.vector]\ndisabled = true\n"
+CONFIGURATION = ""
 SOURCE = "pub fn beacon_one() -> u8 { 1 }\npub fn beacon_two() -> u8 { beacon_one() }\n"
 
 

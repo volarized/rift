@@ -351,12 +351,12 @@ async fn served_fixture_with_setup(
         let path = fixture.root().join("rift.toml");
         let written = std::fs::read_to_string(&path)?;
         let table = format!(
-            "[search]\nsymbol_alternatives_work = {}\nsymbol_alternatives_lowercase_work = {}\n\n[search.vector]",
+            "[search]\nsymbol_alternatives_work = {}\nsymbol_alternatives_lowercase_work = {}\n\n[dependencies]",
             search.symbol_alternatives_work, search.symbol_alternatives_lowercase_work
         );
-        assert!(written.contains("[search.vector]"));
+        assert!(written.contains("[dependencies]"));
         assert!(!written.contains("[search]\n"));
-        std::fs::write(path, written.replacen("[search.vector]", &table, 1))?;
+        std::fs::write(path, written.replacen("[dependencies]", &table, 1))?;
     }
     if let Some(source) = source {
         std::fs::write(fixture.root().join("alternatives.rs"), source)?;

@@ -99,8 +99,8 @@ requests as soon as the file is accepted.
 <VersionBadge version="v0.0.47" />
 
 Initial source preparation runs in the background. A local read can return prepared files. The
-server logs [`local_index_preparing`](/docs/mcp#reads) independently of lexical
-and vector readiness. A `facets` read refuses while source preparation is incomplete.
+server logs [`local_index_preparing`](/docs/mcp#reads) independently of lexical readiness. A
+`facets` read refuses while source preparation is incomplete.
 
 Three additional keys bound background validation and repository serving:
 
@@ -626,6 +626,7 @@ endpoint takes precedence over the root value. The profile inherits the other ro
 An explicit read selector takes precedence over configuration.
 
 ## Languages and LSP
+
 
 <VersionBadge version="v0.0.25" />
 
@@ -1176,9 +1177,8 @@ tree revisions.
 [`search`](/docs/mcp#tool-search) evaluates SPARQL. Its `SERVICE :search` reads the lexical
 index for ranked queries. `[search.text]` selects the
 plain-text files that join it through `include` and bounds their chunks. The lexical index
-lives in the index database at `.rift/index`, and the vector ranking's rows in the vectors
-database at `.rift/vectors`. `pool_slots`, `busy_timeout`, and `journal_size_limit` bound each
-of the two on its own, and writes to one wait for that database's turn alone.
+lives in the index database at `.rift/index`. `pool_slots`, `busy_timeout`, and
+`journal_size_limit` bound its connections, waits, and write-ahead log.
 
 `[search.query] local_symbol_inventory` defaults to `true`. Set it to `false` when the server
 offers package facts and does not serve a local symbol inventory. A graph query that needs the
@@ -1254,13 +1254,11 @@ journal_size_limit = "64mb"
   Rust lowercase mappings return at most three characters, each at most four UTF-8 bytes.
   Values below 12 are refused. Larger values reserve more work without changing Unicode
   mappings. Both keys apply to local project alternatives, including a revision read
-- `pool_slots` bounds SQLite connections the index database may hold open at once, and
-  separately the vectors database, 1 to 16
+- `pool_slots` bounds SQLite connections the index database may hold open at once, 1 to 16
 - `busy_timeout` bounds how long a read or write waits for one of those connections to come
   free, and how long a connection waits for a database lock held by another process before
   failing with `SQLITE_BUSY`, 100ms to 30s
-- `journal_size_limit` <VersionBadge version="v0.0.62" inline /> bounds the size the write-ahead log of the index database, and
-  separately of the vectors database, is cut back to at the commit that restarts it after a
+- `journal_size_limit` <VersionBadge version="v0.0.62" inline /> bounds the size the write-ahead log of the index database is cut back to at the commit that restarts it after a
   checkpoint, 0b to 64gb, default `64mb`. A transaction larger than the limit still grows the
   log past it until that commit
 
@@ -1345,123 +1343,22 @@ answers from the rows the index holds. The server logs `pattern_index_preparing`
 />
 
 The rankings are combined by reciprocal-rank fusion: a result scores as the weighted sum of
-`1 / (k + rank)` over the rankings that returned it. `[search.ranking]` carries the weights
-and the `k`:
+`1 / (60 + rank)` over the rankings that returned it. `[search.ranking]` carries the weights:
 
 ```toml
 [search.ranking]
 identifier_weight = 0.35
 lexical_weight = 0.35
-vector_weight = 0.30
-fusion_k = 60
 ```
 
 - each weight is that ranking's share of a fused score, 0.0 to 1.0. They don't have to sum
-  to 1: the server normalizes the weights of the rankings that actually answered, so an
-  unavailable vector ranking doesn't rescale what the other two returned. At least one
-  weight must be above 0
+  to 1: the server normalizes the weights of the rankings that actually answered. At least
+  one weight must be above 0
 - `identifier_weight` weighs identifier matching, which ranks the identifiers a query
   carried against the indexed declaration and qualified names. A question naming a
   declaration in prose reaches it through this ranking
 - `lexical_weight` weighs the full-text ranking over declaration names, signatures, and
   attached documentation, and over the text of every indexed file
-- `vector_weight` weighs the vector ranking, which reaches code sharing no word with the
-  query
-- `fusion_k` sets how sharply a top rank counts, 1 to 1000. A larger value flattens the
-  contribution curve and lets agreement between the rankings outweigh one ranking's top
-  position
-
-`[search.vector]` bounds the vector ranking, and `[search.vector.embedding]` names the model
-it runs on:
-
-```toml
-[search.vector]
-candidates = 200
-candidates_per_file = 3
-max_vectors = 200000
-
-[search.vector.embedding]
-kind = "hf"
-model = "minishlab/potion-retrieval-32M"
-download_timeout = "5m"
-download_attempts = 3
-batch_inputs = 32
-max_tokens = 256
-```
-
-- `candidates` bounds how many declarations the vector ranking returns before the rankings
-  are fused, 1 to 1000
-- `candidates_per_file` bounds how many declarations one file contributes to that list, 1 to
-  64. The rest of the file's declarations are dropped, so one file whose declarations all rank
-  well can't fill the list on its own and leave every other file unreachable
-- `max_vectors` bounds how many vectors the workspace holds, 1000 to 1000000. Each vector
-  costs the model's dimension in single-precision floats. Declarations past it rank by their
-  text alone: the vector ranking is ready once the declarations it admits hold vectors, and
-  each population records in `rift server logs` how many declarations it left out
-- `kind` selects which embedding runs, and each kind carries only the keys its execution
-  reads: `hf` downloads the weights from a Hugging Face repository and caches them where
-  every other Hugging Face client on the machine caches them, `directory` reads a directory
-  the workspace already holds and downloads nothing, and `openai_compatible` sends embedding
-  inputs to a service implementing the OpenAI embedding shape
-- `model` names the weights in the form selected by `kind`. For `hf`, use a repository
-  identifier such as `minishlab/potion-retrieval-32M`, optionally carrying a revision after `@`.
-  For `directory`, use a workspace-relative directory. For `openai_compatible`, use the
-  model the service exposes. The server stores vectors per model - two models' vectors aren't
-  comparable - so changing the value embeds the workspace again
-- The model's own `config.json` decides how the server reads it. A `model_type` of
-  `model2vec` names a static model, which embeds a declaration by averaging one row per
-  token. Anything else is read as a BERT checkpoint, which runs a forward pass per batch.
-  The shipped default is static, because a forward pass over every declaration in a
-  workspace costs minutes on a laptop CPU and a row gather costs seconds
-- `download_timeout` and `download_attempts` bound one model acquisition under `hf`, 10s to
-  1h and 1 to 10. A spent budget leaves search lexical for the life of the server
-- `batch_inputs` and `max_tokens` bound one embedding pass, 1 to 256 and 32 to 512 under a
-  local model. A BERT checkpoint's attention memory grows with the square of the token
-  window, so a raised window wants a lowered batch. A static model reads one row per token,
-  so its cost grows with the window rather than with its square
-
-An `openai_compatible` embedding sends declaration text outside the project while vectors are
-built, and query text while a search runs. The local default sends neither: it starts without
-a key and makes no request once the weights are acquired.
-
-```toml
-[search.vector.embedding]
-kind = "openai_compatible"
-endpoint = "https://api.openai.com/v1"
-model = "text-embedding-3-small"
-revision = "2024-01-25"
-dimensions = 1536
-api_key_env = "OPENAI_API_KEY"
-request_timeout = "30s"
-attempts = 3
-batch_inputs = 64
-max_in_flight = 4
-```
-
-- `endpoint` is the base URL the request path is appended to. It uses `https`. `http` is
-  accepted only when the host is `localhost`, `127.0.0.1`, or `::1`
-- `revision` is a deployment identifier the operator states, such as a dated release. It
-  participates in vector invalidation, so an endpoint serving new weights under one model
-  name gets a new value here
-- `dimensions` is how many coordinates one vector carries, 1 to 16384
-- `api_key_env` names the environment variable holding the credential, and never carries the
-  credential itself
-- `request_timeout`, `attempts`, `batch_inputs`, and `max_in_flight` bound one embedding
-  request and the requests running together: 1s to 5m, 1 to 10, 1 to 2048 inputs, and 1 to 32
-  requests
-- the service must answer one vector per input and declare each one's input `index`. The
-  server associates by that index rather than by array order, and refuses a response that
-  repeats an index, omits one, or names one past the request's own length: any of those
-  would attach a vector to the wrong declaration
-
-`disabled` keeps the workspace lexical without emptying the rest of the table, and no
-vectors database is created. With vector ranking enabled, `.rift/vectors` appears at the first
-vector operation. Set `disabled` where the workspace must not fetch model weights:
-
-```toml
-[search.vector]
-disabled = true
-```
 
 <VersionBadge version="v0.0.32" />
 
@@ -1502,5 +1399,3 @@ alone. Every pooled connection maps the file on its own, so resident memory coun
 pages once per open connection, and an I/O error on the mapped file ends the server with a
 signal rather than an error. [SQLite's memory-map page](https://www.sqlite.org/mmap.html) states
 both costs.
-
-Connections of the vectors database map nothing and read through the page cache alone.

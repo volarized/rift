@@ -9,7 +9,7 @@ retries = 0
 leak-timeout = { period = "200ms", result = "fail" }
 
 # These suites take a resource the machine holds once: the language engines and
-# the model download cache, and the loopback port range one elected server binds.
+# the loopback port range one elected server binds.
 # Nextest runs each test in a process, so an in-process mutex cannot serialize
 # them, and only a group keeps two of them off the resource at once.
 [test-groups]
@@ -44,16 +44,6 @@ junit.store-success-output = true
 [[profile.default.overrides]]
 filter = 'package(=rift-syntax) & test(/^wide_syntax_element_extraction::/)'
 threads-required = "num-test-threads"
-
-# The two suites that read the model hub wait out a download, and each names the
-# budget it will wait. Those budgets run to six minutes, so the default
-# one-minute deadline ends the test first: nextest reports a timeout and the
-# suite never prints the readiness it reached, which is the whole diagnostic a
-# slow or unreachable hub is meant to leave behind. The deadline here is above
-# every wait either suite declares.
-[[profile.default.overrides]]
-filter = 'binary(=live_vector_search) or binary(=live_model_sources)'
-slow-timeout = { period = "420s", terminate-after = 1, grace-period = "30s" }
 
 # The live proxied engine case reads through the real proxy while rust-analyzer
 # starts, and the harness bounds that engine call by `PROXIED_ENGINE_CALL_MAX`:

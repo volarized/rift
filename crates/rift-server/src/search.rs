@@ -43,11 +43,10 @@ use rift_protocol::read::{
     SearchScope, SearchTraversal, Symbol, SymbolFqdn,
 };
 use rift_ranking::{
-    DocumentIdentity, DocumentKind, DocumentLocation, FileRowFrequencies, FusedCandidate,
-    IdentifierMatchClass, IdentifierRanking, IndexDocument, PARSED_QUERY_MEMBERS_MAX, ParsedQuery,
-    QueryPhase, RankedCandidates, RankingInput, RankingWeights, SearchableField, fuse,
+    DocumentIdentity, FileRowFrequencies, FusedCandidate, IdentifierMatchClass, IdentifierRanking,
+    PARSED_QUERY_MEMBERS_MAX, ParsedQuery, QueryPhase, RankedCandidates, RankingInput,
+    RankingWeights, SearchableField, fuse,
 };
-use rift_search::{Declaration, DescribedUnit};
 use rift_syntax::{ByteRange, SyntaxSymbol};
 
 use crate::engine_read::EngineReferences;
@@ -146,7 +145,7 @@ impl StoreAnswer {
         &self.broad
     }
 
-    /// The shares the three inputs fuse under.
+    /// The shares the two inputs fuse under.
     #[must_use]
     pub const fn weights(&self) -> RankingWeights {
         self.weights
@@ -220,8 +219,8 @@ impl ReadService {
     /// Searches one publication, fusing the caller's identifiers with what the search
     /// store answered.
     ///
-    /// `store` carries the full-text and vector inputs for both query phases; this method
-    /// builds the identifier input over every selected index, fuses the three under one
+    /// `store` carries the full-text inputs for both query phases; this method
+    /// builds the identifier input over every selected index, fuses the two under one
     /// set of shares, and resolves the ordered identities into hits. A store that is
     /// unavailable, or whose stamped revision no longer matches what is published,
     /// contributes no input and the identifier ranking answers alone. The project's own
@@ -534,7 +533,7 @@ impl ReadService {
         })
     }
 
-    /// Fuses the three ranking inputs for one `query` and resolves what they ordered,
+    /// Fuses the two ranking inputs for one `query` and resolves what they ordered,
     /// answering the candidate bound when fusion stopped at it.
     ///
     /// The precise phase runs first, over the identifier ranking this method builds and
@@ -671,82 +670,6 @@ impl ReadService {
         let inserted = self.index().index_documents_for(&replaced);
         LexicalChange::new(replaced, inserted).with_recorded(recorded)
     }
-
-    /// Pairs each symbol unit in `units` with the declaration the vector ranking embeds for
-    /// it.
-    ///
-    /// Only a symbol document carries a declaration: a text file's chunk describes none, so
-    /// it has no entry and the two slices are never parallel. Each pair is built from one
-    /// document's own resolution, so a document can never pick up another's declaration.
-    ///
-    /// The declaration's signature and its attached documentation travel from the
-    /// published document, which holds each in its own field; its own source comes from
-    /// the file the snapshot holds, a range of the text the file's own document stores.
-    /// The embedding text reads all three.
-    ///
-    /// The walk runs over `documents`, whose length this snapshot's own file and symbol
-    /// bounds already fixed, and each symbol document costs one scan of the file it names,
-    /// which is how `resolve_symbol` narrows the lookup.
-    #[must_use]
-    pub fn described_units<'a>(&'a self, documents: &'a [IndexDocument]) -> Vec<DescribedUnit<'a>> {
-        documents
-            .iter()
-            .filter(|document| document.kind() == DocumentKind::Symbol)
-            .filter_map(|document| self.described_unit(document))
-            .collect()
-    }
-
-    /// Pairs cached symbol documents with declarations for vector population.
-    #[must_use]
-    pub fn described_symbol_units_by_file<'a>(
-        &'a self,
-        groups: &'a [std::sync::Arc<[IndexDocument]>],
-    ) -> Vec<DescribedUnit<'a>> {
-        groups
-            .iter()
-            .flat_map(|group| group.iter())
-            .filter_map(|document| self.described_unit(document))
-            .collect()
-    }
-
-    /// How many visible files this snapshot indexes across syntax and baseline text.
-    ///
-    /// A caller estimates the vector ranking's preparation work from this count.
-    #[must_use]
-    pub fn file_count(&self) -> u64 {
-        let files = self.index().files().len() + self.index().text_files().len();
-        u64::try_from(files).unwrap_or(u64::MAX)
-    }
-
-    /// One symbol unit paired with its declaration, or nothing when this snapshot no longer
-    /// holds the symbol the unit names.
-    fn described_unit<'a>(&'a self, unit: &'a IndexDocument) -> Option<DescribedUnit<'a>> {
-        let DocumentLocation::Project(path) = unit.location() else {
-            return None;
-        };
-        let (file, symbol) = resolve_symbol(self.index(), path, unit.identity().as_str())?;
-        let fields = unit.fields();
-        let declaration = Declaration::new(symbol.kind, &symbol.qualified_name)
-            .signature(fields.get(SearchableField::Signature).unwrap_or_default())
-            .documentation(
-                fields
-                    .get(SearchableField::Documentation)
-                    .unwrap_or_default(),
-            )
-            .source(declaration_text(file, symbol));
-        Some(DescribedUnit::new(unit, declaration))
-    }
-}
-
-/// The text `symbol`'s complete span holds in `file`, or nothing for a span the file's
-/// bytes cannot hold.
-fn declaration_text<'a>(file: &'a IndexedFile, symbol: &SyntaxSymbol) -> &'a str {
-    let start = usize::try_from(symbol.range.start).ok();
-    let end = usize::try_from(symbol.range.end).ok();
-    start
-        .zip(end)
-        .and_then(|(start, end)| file.source().get(start..end))
-        .unwrap_or_default()
 }
 
 /// Whether the request's `paths` selector names any `force_include` glob.
@@ -1398,8 +1321,7 @@ impl ResolvedCandidate<'_> {
 /// The wire fields one fused candidate matched through.
 ///
 /// A candidate the full-text ranking placed names the columns that carried the term. A
-/// candidate only the vector ranking placed names no column at all, because no literal
-/// byte of the query appears in it, and answers [`MatchedField::Ranked`] instead.
+/// candidate with no matched column answers [`MatchedField::Ranked`] instead.
 #[must_use]
 pub fn matched_fields(candidate: &FusedCandidate) -> Vec<MatchedField> {
     let mut fields: Vec<MatchedField> = Vec::new();
@@ -1656,23 +1578,6 @@ fn text_file_hit(
     }
 }
 
-/// Resolves one provider-local ranking key within its captured file.
-/// The key remains internal to ranking; public identities come from assembled records.
-pub(crate) fn resolve_symbol<'a>(
-    index: &'a WorkspaceIndex,
-    path: &ProjectPath,
-    identity: &str,
-) -> Option<(&'a IndexedFile, &'a SyntaxSymbol)> {
-    let file = index.file(path)?;
-    let language = file.syntax().language().identity_segment();
-    let symbol = file
-        .syntax()
-        .symbols()
-        .iter()
-        .find(|symbol| symbol.provider_address(&language, path.as_str()) == identity)?;
-    Some((file, symbol))
-}
-
 /// Finds the first line of `content` carrying one of the query's parsed members,
 /// case-insensitively, byte-exact so its span survives a CRLF file unchanged. Falls back to
 /// line 1 with a whole-file span when no line matches.
@@ -1915,14 +1820,13 @@ mod tests {
         QueryPhase, RankedIdentity, RankingInput, RankingInputKind, RankingWeights,
         SearchableField, fuse,
     };
-    use rift_search::{RevisionScoped, SearchIndex, SearchIndexLimits};
+    use rift_search::{RevisionScoped, SearchIndex};
     use serde_json::json;
     use tempfile::TempDir;
 
     use super::{
         ByteRange, CURRENT_TREE_ALONE, CandidateScreen, HitPayloads, IdentifierSources,
         ReadService, Resolution, SearchCriteria, SearchHit, SearchHitTarget, StoreAnswer,
-        declaration_text, resolve_symbol,
     };
     use crate::read::tests::{captured_rust_library, local_identity, project_fixture};
 
@@ -1931,22 +1835,15 @@ mod tests {
     /// The shares `[search.ranking]` fuses under when an operator sets none.
     fn configured_weights() -> RankingWeights {
         let ranking = RankingConfiguration::default();
-        RankingWeights::new(
-            ranking.identifier_weight,
-            ranking.lexical_weight,
-            ranking.vector_weight,
-            ranking.fusion_k,
-        )
-        .expect("the configured shares must fuse")
+        RankingWeights::new(ranking.identifier_weight, ranking.lexical_weight)
+            .expect("the configured shares must fuse")
     }
 
-    /// One search store over `database`, vector ranking off, holding `service`'s own index
+    /// One search store over `database`, holding `service`'s own index
     /// documents. A [`RankingInput`] the store produces has no constructor a test can
     /// reach, so publishing to a real store is the only way to obtain one.
     async fn published_store(database: &Path, service: &ReadService) -> TestResult<SearchIndex> {
-        let limits = SearchIndexLimits::builder(LexicalIndexLimits::default())
-            .disable_vector()
-            .build();
+        let limits = LexicalIndexLimits::default();
         std::fs::create_dir_all(database)?;
         let store = SearchIndex::open(database, limits).await?;
         let documents = service.index_documents();
@@ -2994,11 +2891,11 @@ impl Tower {
         Ok(())
     }
 
-    /// An input that did not answer carries no share, so adding an unanswered vector
-    /// ranking beside the identifier and full-text inputs changes neither the order nor
+    /// An input that did not answer carries no share, so adding an unanswered
+    /// ranking input changes neither the order nor
     /// the scores.
     #[test]
-    fn an_unanswered_vector_input_leaves_the_fused_order_unchanged() -> TestResult {
+    fn an_unanswered_input_leaves_the_fused_order_unchanged() -> TestResult {
         let alpha = DocumentIdentity::new("alpha")?;
         let beta = DocumentIdentity::new("beta")?;
         let gamma = DocumentIdentity::new("gamma")?;
@@ -3015,11 +2912,16 @@ impl Tower {
             (beta, FieldSet::of(SearchableField::Signature)),
         ]);
         let answered = vec![identifier, lexical];
-        let mut with_vector = answered.clone();
-        with_vector.push(RankingInput::unanswered(RankingInputKind::Vector));
+        let mut with_unanswered = answered.clone();
+        with_unanswered.push(RankingInput::unanswered(RankingInputKind::Lexical));
 
         let without = fuse(&answered, configured_weights(), QueryPhase::Precise, 32);
-        let with = fuse(&with_vector, configured_weights(), QueryPhase::Precise, 32);
+        let with = fuse(
+            &with_unanswered,
+            configured_weights(),
+            QueryPhase::Precise,
+            32,
+        );
 
         assert_eq!(
             with.candidates(),
@@ -4271,106 +4173,6 @@ impl Tower {
         Ok((directory, service))
     }
 
-    #[test]
-    fn described_units_pair_every_symbol_and_no_text_file_with_its_own_declaration() -> TestResult {
-        let (_directory, service) = fixture()?;
-        let documents = service.index_documents();
-        let described = service.described_units(&documents);
-        let symbols = documents
-            .iter()
-            .filter(|document| document.kind() == DocumentKind::Symbol)
-            .count();
-        let texts = documents
-            .iter()
-            .filter(|document| document.kind() == DocumentKind::TextFile)
-            .count();
-        assert!(
-            texts > 0,
-            "the fixture must contribute a text-file document"
-        );
-        assert_eq!(
-            described.len(),
-            symbols,
-            "every symbol document is described and no text-file document is"
-        );
-        for one in &described {
-            assert_eq!(
-                one.unit().kind(),
-                DocumentKind::Symbol,
-                "a text-file document must never be described"
-            );
-            let identity = one.unit().identity();
-            let text = rift_search::document(one.declaration()).into_text();
-            let path = one
-                .unit()
-                .project_path()
-                .ok_or("a symbol document has a path")?;
-            let (file, symbol) = resolve_symbol(service.index(), path, identity.as_str())
-                .ok_or("every described unit resolves")?;
-            let source = declaration_text(file, symbol);
-            assert!(
-                !source.is_empty() && text.contains(source),
-                "each description must carry its own declaration's source: {identity} {text}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn ranked_symbol_resolution_preserves_encoded_names_and_exact_addresses() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let source =
-            r#"{"js/bun": 1, "js%2Fbun": 2, "café/test": 3, "duplicate": 4, "duplicate": 5}"#;
-        fs::write(directory.path().join("names space.json"), source)?;
-        fs::write(directory.path().join("other.json"), source)?;
-        let service = ReadService::build(
-            directory.path(),
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &rift_core::TextFileInclusion::default(),
-            HistoryConfiguration::default(),
-        )?;
-        let path = rift_core::ProjectPath::new("names space.json")?;
-        let file = service.index().file(&path).ok_or("fixture file missing")?;
-        let mut names = Vec::new();
-        for symbol in file.syntax().symbols() {
-            let identity = symbol.provider_address("json", path.as_str());
-            let (resolved_file, resolved_symbol) =
-                super::resolve_symbol(service.index(), &path, &identity)
-                    .ok_or("minted identity must resolve")?;
-            assert_eq!(resolved_file.path(), &path);
-            assert_eq!(resolved_symbol.range, symbol.range);
-            names.push(resolved_symbol.qualified_name.as_str());
-            for wrong in [
-                identity.replace("/json/", "/yaml/"),
-                identity.replace("names%20space.json", "other.json"),
-                identity.replace("names%20space.json", "names space.json"),
-                format!("{identity}%"),
-            ] {
-                assert!(
-                    super::resolve_symbol(service.index(), &path, &wrong).is_none(),
-                    "a different or noncanonical identity must not resolve: {wrong}"
-                );
-            }
-        }
-        assert_eq!(
-            names,
-            ["js/bun", "js%2Fbun", "café/test", "duplicate", "duplicate"]
-        );
-        for refused in [
-            "not a symbol address",
-            "rift://declaration/json/names%20space.json/missing",
-            "rift://declaration/json/names%20space.json/js%2fbun",
-            "rift://declaration/json/names%20space.json/caf%C3%A9%2ftest",
-        ] {
-            assert!(
-                super::resolve_symbol(service.index(), &path, refused).is_none(),
-                "unresolved or noncanonical identity must stay absent: {refused}"
-            );
-        }
-        Ok(())
-    }
-
     /// A fused identity naming a declaration this snapshot has moved past is skipped, so
     /// the request answers instead of failing.
     #[test]
@@ -4458,7 +4260,7 @@ impl Tower {
 
     /// `matched_by` names the columns that placed a candidate: the three name columns
     /// collapse to one member, the content column is another, and a candidate no
-    /// column placed - one the vector ranking alone reached - answers `ranked`.
+    /// column placed answers `ranked`.
     #[test]
     fn matched_by_names_the_columns_that_placed_a_candidate() -> TestResult {
         let (_directory, service) = fixture()?;
@@ -4509,14 +4311,14 @@ impl Tower {
         );
 
         let ranked_alone = ranked_input(
-            RankingInputKind::Vector,
+            RankingInputKind::Lexical,
             vec![(DocumentIdentity::new("README.txt")?, FieldSet::EMPTY)],
         );
-        let by_vector = resolved_hits(&service, &[ranked_alone], files, resolution)?;
+        let by_rank = resolved_hits(&service, &[ranked_alone], files, resolution)?;
         assert_eq!(
-            by_vector.first().map(|hit| hit.matched_by.clone()),
+            by_rank.first().map(|hit| hit.matched_by.clone()),
             Some(vec![MatchedField::Ranked]),
-            "a candidate no column placed answers ranked: {by_vector:#?}"
+            "a candidate no column placed answers ranked: {by_rank:#?}"
         );
         Ok(())
     }

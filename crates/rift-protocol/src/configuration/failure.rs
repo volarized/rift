@@ -37,15 +37,6 @@ pub fn configuration_violation_error(violation: &ConfigurationViolation) -> Rift
         ConfigurationViolation::LanguageIncludeDuplicate { .. } => {
             build!(errors::core::configuration_language_include_duplicate())
         }
-        ConfigurationViolation::EmbeddingModelInvalid { .. } => {
-            build!(errors::core::configuration_embedding_model_invalid())
-        }
-        ConfigurationViolation::EmbeddingEndpointInvalid { .. } => {
-            build!(errors::core::configuration_embedding_endpoint_invalid())
-        }
-        ConfigurationViolation::EmbeddingIdentifierInvalid { .. } => {
-            build!(errors::core::configuration_embedding_identifier_invalid())
-        }
         SearchWeightsInvalid { .. } => build!(configuration_search_weights_invalid()),
         SearchDefaultScopeInvalid { .. } => build!(configuration_search_default_scope_invalid()),
         ConfigurationViolation::CommandProgramEmpty { .. } => {

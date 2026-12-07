@@ -669,10 +669,10 @@ impl<const LABELS: usize, Value: HistogramValue> HistogramSelection<'_, LABELS, 
     }
 }
 
-/// Reads one [`ObservableUpDownCounter`] holds registered, at most: three databases per
-/// workspace (index, vectors, metrics) times the 64 workspaces one repository process may
-/// retain, `SERVER_WORKSPACES_MAX`. One declaration serves at most two of the three, so the
-/// bound leaves room for a workspace that reopens before its earlier owner dropped.
+/// Reads one [`ObservableUpDownCounter`] holds registered, at most: two databases per
+/// workspace (index, metrics) times the 64 workspaces one repository process may
+/// retain, `SERVER_WORKSPACES_MAX`. The bound leaves room for a workspace that reopens
+/// before its earlier owner dropped.
 pub const OBSERVATIONS_MAX: usize = 192;
 
 /// One registered read of an instrument with `LABELS` label keys.

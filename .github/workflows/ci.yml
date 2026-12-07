@@ -385,9 +385,8 @@ jobs:
           key: deps-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
   # The live suites drive real language engines: rust-analyzer, the TypeScript
-  # server Bun installs from the fixture's lockfile, and the model hub the vector
-  # ranking reads. What they exercise is the engine integration, and any pull
-  # request can break it. They install and run third-party packages, so nothing
+  # server Bun installs from the fixture's lockfile. What they exercise is the engine
+  # integration, and any pull request can break it. They install and run third-party packages, so nothing
   # that holds a secret runs before or after them in the same job: the build
   # cache server, which holds the R2 write pair, stops first, the live step
   # compiles nothing, the job runs no step with a Codecov token (`coverage`
@@ -477,13 +476,12 @@ jobs:
           bun-version: 1.4.5
       - uses: actions/cache@v6.1.0
         with:
-          path: |
-            ~/.bun/install/cache
-            ~/.cache/huggingface/hub
+          path: ~/.bun/install/cache
           key: live-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: live-${{ runner.os }}-
       - name: Run the group's live suites
         id: live
+        if: ${{ matrix.group != 'analysis' }}
         timeout-minutes: 15
         env:
           RUSTC_WRAPPER: ""
@@ -570,13 +568,12 @@ jobs:
           bun-version: 1.4.5
       - uses: actions/cache@v6.1.0
         with:
-          path: |
-            ~/.bun/install/cache
-            ~/.cache/huggingface/hub
+          path: ~/.bun/install/cache
           key: live-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: live-${{ runner.os }}-
       - name: Run the group's live suites
         id: live
+        if: ${{ matrix.group != 'analysis' }}
         timeout-minutes: 15
         env:
           RUSTC_WRAPPER: ""

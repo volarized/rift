@@ -728,7 +728,7 @@ fn escaped(text: &str) -> String {
 ///   control sequences; CR and LF end the line; the line layout uses no TAB.
 /// - U+2028 and U+2029, the line and paragraph separators: Python's `str.splitlines`, with
 ///   which the `rift-dev` log readers split a page into lines, ends a line at them.
-/// - The bidirectional embeddings, overrides, and isolates U+202A to U+202E and U+2066 to
+/// - The bidirectional formatting controls U+202A to U+202E and U+2066 to
 ///   U+2069: a terminal that applies the Unicode bidirectional algorithm displays the text
 ///   after one in an order other than the order of its bytes, so a value can show a reader
 ///   text it does not hold.

@@ -5,9 +5,6 @@ all-features = true
 version = 2
 yanked = "deny"
 ignore = [
-  # gemm, candle-core's CPU matrix kernel, uses paste for its macro expansion. No candle
-  # release drops it, and the crate is a build-time proc macro with no runtime surface.
-  { id = "RUSTSEC-2024-0436", reason = "paste is a build-time proc macro reached only through gemm <- candle-core" },
   # chrono is reached through rmcp, schemars and serde_with as well as Rift's own crates. The
   # advisory flags maintenance status, not a vulnerability; revisit when a maintained successor lands.
   { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable; required by rmcp, schemars and serde_with" },
@@ -49,28 +46,18 @@ allow-wildcard-paths = true
 # toasty-core are on 0.4, and lsp-types with fluent-uri 0.1 still pin
 # bitflags 1 while the rest of the graph is on 2.
 #
-# The entries below the blank line are the candle embedding stack's. Every one is
-# reached through the embedding stack's pinned dependencies.
-# spm_precompiled, tokenizers' precompiled-charsmap reader, is on base64 0.13.
-# tokenizers builds its own types with derive_builder, which is on darling 0.20 while
-# rmcp-macros is on 0.24. candle-core is on rand 0.10 and tokenizers on rand 0.9, and
-# rand_core, getrandom and r-efi follow that split. candle-core and candle-nn are on
-# thiserror 1 while the rest of the graph is on 2. fancy-regex uses bit-set 0.8
-# and bit-vec 0.8 beside Toasty's bit-set 0.11 and bit-vec 0.10.
+# The entries below the blank line: opentelemetry_sdk is on rand 0.9 while the rest of
+# the graph is on 0.10, and rand_core, getrandom and r-efi follow that split.
 skip = [
   # Oxigraph's spargebra parser uses chumsky 0.13, which requires hashbrown 0.15
   # and its foldhash 0.1 default hasher beside the workspace's newer versions.
   { name = "hashbrown", version = "0.15.5" },
   { name = "foldhash", version = "0.1.5" },
 
-  # Tokenizers 0.23 pins fancy-regex 0.17 for its WebAssembly backend.
-  # Candle uses 0.19 and the schema validator uses 0.20.
-  { name = "fancy-regex", version = "=0.17.0" },
-
   # process-wrap 10 requires nix 0.31 while Rift and zip use 0.32.
   { name = "nix", version = "=0.31.4" },
 
-  # gix 0.91 is on parking_lot 0.13 while candle-core, salsa, get-size2, the embedded ty
+  # gix 0.91 is on parking_lot 0.13 while salsa, get-size2, the embedded ty
   # stack and gix's own prodash still require 0.12; lock_api, parking_lot_core and
   # redox_syscall follow that split. Revisit when these move to parking_lot 0.13
   # (#1531, 2026-12-06).
@@ -94,24 +81,14 @@ skip = [
   # Rift's Windows process APIs use windows-sys 0.59 while the rest of the graph uses 0.61.
   { name = "windows-sys", version = "0.59.0" },
 
-  { name = "base64", version = "0.13.1" },
-  # Toasty 0.11 requires this bit-set stack; fancy-regex still requires 0.8.
-  { name = "bit-set", version = "0.11.1" },
-  { name = "bit-vec", version = "0.10.1" },
-  { name = "darling", version = "0.20.11" },
-  { name = "darling_core", version = "0.20.11" },
-  { name = "darling_macro", version = "0.20.11" },
   { name = "getrandom", version = "0.3.4" },
   { name = "r-efi", version = "5.3.0" },
   { name = "rand", version = "0.9.5" },
   { name = "rand_core", version = "0.9.5" },
-  { name = "thiserror", version = "1.0.69" },
-  { name = "thiserror-impl", version = "1.0.69" },
 
   # The embedded ty stack (ruff workspace crates at one pinned revision) pins one older
   # version beside the workspace's own of each entry below; none can be
   # aligned from this workspace, the ruff workspace pins them itself.
-  { name = "compact_str", version = "0.9.1" },
   { name = "getrandom", version = "0.2.17" },
   { name = "hashbrown", version = "0.14.5" },
   { name = "itertools", version = "0.14.0" },

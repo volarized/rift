@@ -56,33 +56,6 @@ error_namespace! {
         },
     }
 
-    configuration_embedding_endpoint_invalid {
-        message = "embedding endpoint is not an accepted URL",
-        action = "correct the reported configuration field, then retry",
-        fields = {
-            field: optional(string),
-            value: optional(string),
-        },
-    }
-
-    configuration_embedding_identifier_invalid {
-        message = "embedding identifier value is empty or too long",
-        action = "correct the reported configuration field, then retry",
-        fields = {
-            field: optional(string),
-            value: optional(string),
-        },
-    }
-
-    configuration_embedding_model_invalid {
-        message = "embedding model value does not match its configured kind",
-        action = "correct the reported configuration field, then retry",
-        fields = {
-            field: optional(string),
-            value: optional(string),
-        },
-    }
-
     configuration_file_name_invalid {
         message = "excluded lockfile value is not one file name",
         action = "correct the reported configuration field, then retry",
@@ -337,7 +310,6 @@ error_namespace! {
         fields = {
             identifier_weight: optional(string),
             lexical_weight: optional(string),
-            vector_weight: optional(string),
         },
     }
 

@@ -2917,9 +2917,8 @@ fn test_search_match_class_uses_original_spelling_before_class() {
     );
 }
 
-/// A hit found by its text or its vector reports `unknown`, and the page reaches the caller when
-/// the hit matches none of the requested identifiers; `unknown` on a hit spelling a requested
-/// identifier contradicts it (#389).
+/// A hit reporting `unknown` reaches the caller when it matches none of the requested
+/// identifiers; `unknown` on a hit spelling a requested identifier contradicts it (#389).
 #[tokio::test]
 async fn test_fixture_accepts_unknown_match_class_on_a_hit_matching_no_identifier() {
     for identifiers in [Vec::new(), vec!["absent".to_owned()]] {

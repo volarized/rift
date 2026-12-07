@@ -23,7 +23,6 @@ data-encoding.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
 notify.workspace = true
-percent-encoding.workspace = true
 reqwest.workspace = true
 rmcp = { workspace = true, features = [
     "client",
@@ -87,8 +86,4 @@ path = "tests/docs_examples.rs"
 [[test]]
 name = "external_edges"
 path = "tests/external_edges.rs"
-
-[[test]]
-name = "live_vector_search"
-path = "tests/live_vector_search.rs"
 

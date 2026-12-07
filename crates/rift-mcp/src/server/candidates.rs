@@ -255,13 +255,9 @@ impl RiftMcp {
         results_max: usize,
         pools: &[crate::global::candidates::SearchCandidatePool],
     ) -> Result<rift_protocol::search_read::SearchReadResult, ToolFailure> {
-        let weights = rift_ranking::RankingWeights::new(
-            ranking.identifier_weight,
-            ranking.lexical_weight,
-            ranking.vector_weight,
-            ranking.fusion_k,
-        )
-        .map_err(read_failure)?;
+        let weights =
+            rift_ranking::RankingWeights::new(ranking.identifier_weight, ranking.lexical_weight)
+                .map_err(read_failure)?;
         let mut result =
             crate::global::candidates::merge_candidate_pools(params, pools, weights, results_max)
                 .map_err(read_failure)?;

@@ -92,7 +92,7 @@ Python developer tooling lives in the locked `rift-dev` package under `dev/`:
 | `just docs` | Warning-free Rust documentation |
 | `just audit` | Advisory, license, ban, and source policy |
 | `just bun-audit` | High and critical advisories in every bun package |
-| `just test` | Unit tests without model downloads or corpus checkouts |
+| `just test` | Unit tests without corpus checkouts |
 | `just doctest` | Rust documentation examples |
 | `just release-test` | Release archive contract |
 | `just release-cache` | Dispatch the `release-cache` workflow on `main`, before `just release` |
@@ -102,7 +102,7 @@ Python developer tooling lives in the locked `rift-dev` package under `dev/`:
 | `just corpus-test <name>` | Corpus suite for `bun`, `nextjs`, or `fastapi` |
 | `just artifact-test` | Build and serve the native release binary |
 | `just agent-test` | Validate MCP tool and resource responses |
-| `just live-test` | Live language-engine and embedding model suites |
+| `just live-test` | Live language-engine suites |
 | `just integration-archive` | Build the instrumented corpus test archive |
 | `just integration-test` | Live language engines, models, corpus repositories, and served binary checks |
 | `just load-test-ci` | Dispatch the `load-test` workflow for this branch |

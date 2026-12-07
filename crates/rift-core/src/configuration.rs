@@ -487,48 +487,13 @@ mod tests {
                 ],
             },
             Case {
-                violation: ConfigurationViolation::EmbeddingModelInvalid {
-                    field: "search.vector.embedding.model",
-                    value: String::new(),
-                },
-                slug: "rift.core.configuration_embedding_model_invalid",
-                message: "embedding model value does not match its configured kind",
-                evidence: &[("field", "search.vector.embedding.model"), ("value", "")],
-            },
-            Case {
-                violation: ConfigurationViolation::EmbeddingEndpointInvalid {
-                    field: "search.vector.embedding.endpoint",
-                    value: "relative".to_owned(),
-                },
-                slug: "rift.core.configuration_embedding_endpoint_invalid",
-                message: "embedding endpoint is not an accepted URL",
-                evidence: &[
-                    ("field", "search.vector.embedding.endpoint"),
-                    ("value", "relative"),
-                ],
-            },
-            Case {
-                violation: ConfigurationViolation::EmbeddingIdentifierInvalid {
-                    field: "search.vector.embedding.revision",
-                    value: String::new(),
-                },
-                slug: "rift.core.configuration_embedding_identifier_invalid",
-                message: "embedding identifier value is empty or too long",
-                evidence: &[("field", "search.vector.embedding.revision"), ("value", "")],
-            },
-            Case {
                 violation: ConfigurationViolation::SearchWeightsInvalid {
                     identifier: 0.0,
                     lexical: 0.0,
-                    vector: 0.0,
                 },
                 slug: "rift.core.configuration_search_weights_invalid",
                 message: "search ranking weights are not a usable set",
-                evidence: &[
-                    ("identifier_weight", "0"),
-                    ("lexical_weight", "0"),
-                    ("vector_weight", "0"),
-                ],
+                evidence: &[("identifier_weight", "0"), ("lexical_weight", "0")],
             },
             Case {
                 violation: ConfigurationViolation::SearchDefaultScopeInvalid {

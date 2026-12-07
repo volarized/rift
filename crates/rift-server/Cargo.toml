@@ -22,7 +22,6 @@ data-encoding.workspace = true
 chrono.workspace = true
 get-size2.workspace = true
 lsp-types.workspace = true
-percent-encoding.workspace = true
 globset.workspace = true
 rapidfuzz.workspace = true
 rift-core.workspace = true
@@ -42,7 +41,6 @@ semver.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
-toml.workspace = true
 rayon.workspace = true
 url.workspace = true
 which.workspace = true
@@ -52,11 +50,9 @@ ty_ide.workspace = true
 ruff_db.workspace = true
 ruff_notebook.workspace = true
 ruff_text_size.workspace = true
-ty_python_core.workspace = true
 ty_site_packages = { git = "https://github.com/astral-sh/ruff", rev = "fde7c6debc8ab1507d1e2bd74e5d8d8c394acef1" }
 serde.workspace = true
 serde_json.workspace = true
-serde_path_to_error.workspace = true
 
 # A dependency probe's child runs inside a Job object of its own, created with the child,
 # so a cancellation or a timeout ends every process the child started.

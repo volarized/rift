@@ -4,7 +4,7 @@ title: Testing
 
 <VersionBadge version="v0.0.45" />
 
-Unit tests, live language-engine and embedding-model suites, and the artifact, agent, and
+Unit tests, live language-engine suites, and the artifact, agent, and
 cold-start checks all run on every pull request and push to `main`, on x86-64 Linux, Apple Silicon
 macOS, and x86-64 Windows. Each environment splits the workspace into four test groups, `mcp`,
 `analysis`, `cli`, and `server`: each group is a job that builds only its own packages' test
@@ -97,7 +97,7 @@ from the repository root:
 just test
 ```
 
-The unit suite runs without external language servers, model downloads, or corpus checkouts.
+The unit suite runs without external language servers or corpus checkouts.
 The test selection keeps those dependencies in the integration suite.
 
 Some suites start a server that binds the loopback port range, which is machine-global. Nextest
@@ -211,17 +211,17 @@ Windows.
 
 ## Integration tests
 
-Live suites require `rust-analyzer` and Bun, plus network access for model weights. The corpus
+Live suites require `rust-analyzer` and Bun. The corpus
 suites also need the pinned corpus source. Install the language tool with
 `rustup component add rust-analyzer`. The TypeScript suite starts its language server through
-Bun. Model and package caches are reused between runs. Run the heavy suites from the repository
+Bun. Package caches are reused between runs. Run the heavy suites from the repository
 root:
 
 ```sh
 just integration-test
 ```
 
-`just live-test` selects the live language-engine and model suites. They read the same build the
+`just live-test` selects the live language-engine suites. They read the same build the
 unit suites do, so each CI test group runs its own live suites from the build its unit tests used:
 what they exercise is the engine integration, which any change can break.
 
@@ -271,7 +271,7 @@ unrelated lexical rows in the index database at `.rift/index` remain unchanged. 
 records the size of each database under `.rift` and its sidecar files before and after.
 
 The corpus checks serve the same source and dependency configuration used by a workspace.
-Embedding model downloads stay disabled for corpus runs, so repository checks measure source and lexical indexing.
+Repository checks measure source and lexical indexing.
 
 The Next.js churn case writes a probe declaration every two seconds while `search` and `facets`,
 by the probe's symbol, read it. It runs at least 50 calls across those reads and requires at least two writes
@@ -312,8 +312,8 @@ When a case stops a server, the runner reads that server's persisted records wit
 `rift server logs --tail 5000` after the stop and before the served checkout is removed, and keeps
 the newest 1 MiB beside the report as `<report>.server-<n>.records.log`, led by a line that counts
 the bytes left out. The `stops` list in the report holds one entry per stop with the log path, the
-records path, and the size in bytes of `index`, `metrics`, `vectors` and their `-wal` files. An
-absent file reads `"absent"`. `vectors` exists only after the first vector operation. A records
+records path, and the size in bytes of `index`, `metrics` and their `-wal` files. An
+absent file reads `"absent"`. A records
 read that fails sets `records` to null and states the error in `records_error`. The case
 continues. One case keeps at most three records files, 3 MiB.
 

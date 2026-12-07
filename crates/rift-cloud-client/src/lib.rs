@@ -2463,8 +2463,8 @@ fn validate_ranked_qualified_name(name: &str) -> Result<(), RiftError> {
     Ok(())
 }
 
-/// Checks a search hit's class against the request's identifiers. A hit reporting `unknown`,
-/// found by its text or its vector, matches none of them; a hit claiming an identifier class
+/// Checks a search hit's class against the request's identifiers. A hit reporting `unknown`
+/// matches none of them; a hit claiming an identifier class
 /// carries the best match `rift_ranking::identifier_match` gives it.
 fn validate_search_match_class(
     request: &PackageSearchRequest,

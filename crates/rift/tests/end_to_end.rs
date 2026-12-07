@@ -62,13 +62,6 @@ async fn search_after_population(
 // could ever reach `justfile`; a text-lane unit answered as no hit at all,
 // so `docs/content/docs/index.mdx` never surfaced beside `README.md`.
 //
-// The design's companion proof - a ranked-only hit does not claim `content`
-// - needs the live vector ranking (`RIFT_LIVE_SEARCH`, a model download from
-// the hub), which is outside the gates this suite runs under and outside
-// the hermetic policy every other fixture here follows; `rift-server`'s own
-// `search.rs` unit tests (`search_matched_by_carries_both_members_once_the_lexical_lane_covers_text_files`
-// and the sans-I/O tests beside it) prove that half of the fix directly.
-
 /// Text-file retrieval keeps the original file target and content match through SELECT.
 #[tokio::test]
 async fn search_reaches_the_mdx_file_and_the_extensionless_justfile() -> TestResult {

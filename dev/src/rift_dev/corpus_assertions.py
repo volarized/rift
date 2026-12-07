@@ -643,7 +643,7 @@ def lexical_content(root: Path) -> LexicalContent:
 
 DATABASE_FILES = tuple(
     f"{database}{suffix}"
-    for database in ("index", "metrics", "vectors")
+    for database in ("index", "metrics")
     for suffix in ("", "-wal", "-shm")
 )
 """Each workspace database and the sidecar files SQLite keeps beside it."""
@@ -667,10 +667,10 @@ def database_bytes(root: Path) -> JsonObject:
 
 STOP_SIZE_FILES = tuple(
     f"{database}{suffix}"
-    for database in ("index", "metrics", "vectors")
+    for database in ("index", "metrics")
     for suffix in ("", "-wal")
 )
-"""The files whose size a stop records; `vectors` exists after the first vector operation."""
+"""The database files whose size a stop records."""
 
 ABSENT = "absent"
 

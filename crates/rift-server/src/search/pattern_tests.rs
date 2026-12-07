@@ -11,7 +11,7 @@ use rift_protocol::read::{
     MatchedField, ReadWarning, SEARCH_PATTERN_CHARS_MAX, SearchHitTarget, SearchParams,
     SearchResult,
 };
-use rift_search::{RevisionScoped, SearchIndex, SearchIndexLimits};
+use rift_search::{RevisionScoped, SearchIndex};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -65,9 +65,7 @@ const TRIGRAM_BATCHES_MAX: usize = 64;
 
 /// A store holding `service`'s tree, its trigram index behind the rows the write stored.
 async fn written_store(directory: &TempDir, service: &ReadService) -> TestResult<SearchIndex> {
-    let limits = SearchIndexLimits::builder(LexicalIndexLimits::default())
-        .disable_vector()
-        .build();
+    let limits = LexicalIndexLimits::default();
     let state = directory.path().join(".rift-test-db");
     std::fs::create_dir_all(&state)?;
     let store = SearchIndex::open(&state, limits).await?;

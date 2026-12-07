@@ -15,9 +15,8 @@ use rift_index::{
     WorkspaceIndexLimits, is_connection_unavailable,
 };
 use rift_protocol::configuration::{
-    Duration as WireDuration, EmbeddingConfiguration, LspConfiguration, SEARCH_BUSY_TIMEOUT_MS_MAX,
-    SEARCH_POOL_SLOTS_MAX, SERVER_NUM_WORKERS_MAX, SearchConfiguration, ServerConfiguration,
-    VectorSearchConfiguration,
+    LspConfiguration, SEARCH_BUSY_TIMEOUT_MS_MAX, SEARCH_POOL_SLOTS_MAX, SERVER_NUM_WORKERS_MAX,
+    SearchConfiguration, ServerConfiguration,
 };
 use rift_protocol::error as wire;
 use rift_protocol::lock::ProductIdentity;
@@ -31,11 +30,7 @@ use rift_protocol::revision::Revision;
 use rift_ranking::{
     BodyTerms, FileRowFrequencies, ParsedQuery, QueryPhase, RankingInput, RankingWeights,
 };
-use rift_search::{
-    AcquisitionLimits, EmbeddingModels, EmbeddingSpace, ModelSource, RemoteEmbeddingSettings,
-    RetrievalModels, RevisionScoped, RiftOpenAiEmbeddingModel, SearchIndex, SearchIndexLimits,
-    StoreRanking, VectorReadiness,
-};
+use rift_search::{RevisionScoped, SearchIndex, StoreRanking};
 use rift_server::{
     CalleeRoots, EnginePool, EngineReferences, LspProcessKey, PatternBounds, ReadService,
     StoreAnswer, resolve_engine_references, uses_engine_references,
@@ -76,38 +71,6 @@ use crate::validation::{
     run_index_supervisor, workspace_watcher,
 };
 
-/// Vector candidates one file may contribute to a fused ranking.
-///
-/// Provisional: the `[search.vector] per_file_max` key replaces it once that key lands,
-/// and [`search_index_limits`] is the one place that reads it, so the swap is one line
-/// there and nowhere else. Three lets a module that genuinely answers the query place its
-/// overloads without one file's declarations filling the whole candidate list on their own.
-const VECTOR_PER_FILE_MAX: u64 = 3;
-
-/// Files a workspace holds before [`PREPARATION_SPAN_LARGE`] applies.
-const PREPARATION_FILES_LARGE: u64 = 10_000;
-/// Files a workspace holds before [`PREPARATION_SPAN_MEDIUM`] applies.
-const PREPARATION_FILES_MEDIUM: u64 = 5_000;
-/// Files a workspace holds before [`PREPARATION_SPAN_SMALL`] applies.
-const PREPARATION_FILES_SMALL: u64 = 1_000;
-
-/// Preparing a workspace past [`PREPARATION_FILES_LARGE`]: a couple of minutes.
-const PREPARATION_SPAN_LARGE: WireDuration = WireDuration::from_millis(120_000);
-/// Preparing a workspace past [`PREPARATION_FILES_MEDIUM`]: around a minute.
-const PREPARATION_SPAN_MEDIUM: WireDuration = WireDuration::from_millis(60_000);
-/// Preparing a workspace past [`PREPARATION_FILES_SMALL`]: several seconds.
-const PREPARATION_SPAN_SMALL: WireDuration = WireDuration::from_millis(10_000);
-/// Preparing a workspace no larger than [`PREPARATION_FILES_SMALL`]: a few seconds.
-const PREPARATION_SPAN_MINIMAL: WireDuration = WireDuration::from_millis(3_000);
-
-/// Wait before a model file's second download attempt. No `[search.vector]` key sets it;
-/// each further attempt doubles the wait up to [`MODEL_RETRY_DELAY_LIMIT`].
-const MODEL_RETRY_DELAY: Duration = Duration::from_secs(1);
-
-/// Wait no model-download retry grows past. No `[search.vector]` key sets it: the
-/// download's own `download_timeout` is the budget an operator tunes.
-const MODEL_RETRY_DELAY_LIMIT: Duration = Duration::from_secs(30);
-
 /// The lock a blocking operation's worker permit is recorded under, waits and holds alike.
 pub(crate) const WORKER_PERMIT_LOCK: &str = "worker.permit";
 
@@ -131,8 +94,8 @@ static WORKER_PERMIT_COUNT: rift_tracing::ObservableUpDownCounter<1> =
         &["worker_pool.permit.state"],
     );
 
-// Each retained workspace owns three databases whose sizes and queues are observed (index,
-// vectors, metrics) and one executor; the observation bound holds them all.
+// Each retained workspace owns two databases whose sizes and queues are observed (index,
+// metrics) and one executor; the observation bound holds them all.
 const _: () = assert!(
     rift_tracing::OBSERVATIONS_MAX as u64
         >= 3 * rift_protocol::configuration::SERVER_WORKSPACES_MAX
@@ -453,338 +416,27 @@ fn lexical_index_limits(search: &SearchConfiguration) -> LexicalIndexLimits {
     )
 }
 
-/// Which embedding one `[search.vector.embedding]` table selects, and what it needs
-/// before the vector ranking can answer.
+/// The shares the two ranking inputs fuse under, as `[search.ranking]` set them.
 ///
-/// A local model is acquired: its weights are fetched or read, then loaded. A remote
-/// service is not: its endpoint, model, width, and credential are all the configuration
-/// states, so the model handle is built at once.
-#[derive(Clone, Debug)]
-enum EmbeddingSelection {
-    /// An encoder this process loads and runs.
-    Local {
-        /// Where the weights come from.
-        source: ModelSource,
-        /// What fetching them may spend.
-        limits: AcquisitionLimits,
-    },
-    /// A service answering the `OpenAI` embedding shape.
-    Remote {
-        /// What the client is built from, credential included.
-        settings: Box<RemoteEmbeddingSettings>,
-        /// The space the service embeds into.
-        space: EmbeddingSpace,
-    },
-}
-
-/// The acquisition bound a `directory` embedding runs under. Acquisition reads the files
-/// the workspace already holds and issues no request, so neither the timeout nor the
-/// attempt count is ever read.
-const DIRECTORY_ACQUISITION: AcquisitionLimits = AcquisitionLimits::new(
-    MODEL_RETRY_DELAY,
-    1,
-    MODEL_RETRY_DELAY,
-    MODEL_RETRY_DELAY_LIMIT,
-);
-
-/// The acquisition one `[search.vector]` table describes, or nothing when the vector
-/// ranking is off, its `model` value is one [`ModelSource`] refuses, or its embedding runs
-/// outside this release.
-///
-/// Acceptance bounds `model` by byte length and by the form its `kind` sets; `ModelSource`
-/// enforces the narrower rule. A value that passes the first and fails the second is a
-/// warning and a disabled vector ranking, never a startup failure: the workspace still has
-/// a full-text tier.
-fn model_acquisition(
-    vector: &VectorSearchConfiguration,
-    root: &Path,
-) -> Option<EmbeddingSelection> {
-    if vector.disabled {
-        return None;
-    }
-    let resolved = match &vector.embedding {
-        EmbeddingConfiguration::Hf {
-            model,
-            download_timeout,
-            download_attempts,
-            ..
-        } => ModelSource::repository(model).map(|source| EmbeddingSelection::Local {
-            source,
-            limits: acquisition_limits(download_timeout.milliseconds(), *download_attempts),
-        }),
-        EmbeddingConfiguration::Directory { model, .. } => {
-            ModelSource::directory(model, root).map(|source| EmbeddingSelection::Local {
-                source,
-                limits: DIRECTORY_ACQUISITION,
-            })
-        }
-        EmbeddingConfiguration::OpenaiCompatible {
-            endpoint,
-            model,
-            revision,
-            dimensions,
-            api_key_env,
-            request_timeout,
-            attempts,
-            ..
-        } => {
-            let held = std::env::var(api_key_env).ok();
-            return remote_selection(
-                &RemoteEmbedding {
-                    endpoint,
-                    model,
-                    revision,
-                    dimensions: *dimensions,
-                    api_key_env,
-                    request_timeout: Duration::from_millis(request_timeout.milliseconds()),
-                    attempts: *attempts,
-                },
-                held.as_deref(),
-            );
-        }
-    };
-    match resolved {
-        Ok(selection) => Some(selection),
-        Err(error) => {
-            rift_tracing::warn!(
-                component = "search",
-                operation = "search.prepare",
-                model = embedding_model(&vector.embedding),
-                error = %error,
-                "the embedding model could not be read; the workspace serves the full-text \
-                 tier alone"
-            );
-            None
-        }
-    }
-}
-
-/// The `openai_compatible` keys one selection reads, gathered so the factory takes one
-/// argument rather than seven.
-struct RemoteEmbedding<'a> {
-    endpoint: &'a str,
-    model: &'a str,
-    revision: &'a str,
-    dimensions: u64,
-    api_key_env: &'a str,
-    request_timeout: Duration,
-    attempts: u64,
-}
-
-/// The remote selection one `openai_compatible` table describes, or nothing when the
-/// named environment variable held no credential.
-///
-/// `api_key` is the value that variable held, read by the caller: keeping the read out of
-/// here is what lets this be driven without a process-wide environment change. An absent
-/// credential leaves the vector ranking off and says so; it is not a startup failure,
-/// because the workspace still has a full-text tier.
-fn remote_selection(
-    embedding: &RemoteEmbedding<'_>,
-    api_key: Option<&str>,
-) -> Option<EmbeddingSelection> {
-    let Some(api_key) = api_key else {
-        rift_tracing::warn!(
-            component = "search",
-            operation = "search.prepare",
-            api_key_env = embedding.api_key_env,
-            endpoint = embedding.endpoint,
-            "the environment variable naming the embedding credential is unset; the \
-             workspace serves the full-text tier alone"
-        );
-        return None;
-    };
-    let dimensions = usize::try_from(embedding.dimensions).unwrap_or(usize::MAX);
-    Some(EmbeddingSelection::Remote {
-        settings: Box::new(RemoteEmbeddingSettings {
-            endpoint: embedding.endpoint.to_owned(),
-            model: embedding.model.to_owned(),
-            revision: embedding.revision.to_owned(),
-            dimensions,
-            api_key: api_key.to_owned(),
-            request_timeout: embedding.request_timeout,
-            attempts: u32::try_from(embedding.attempts).unwrap_or(1).max(1),
-        }),
-        space: EmbeddingSpace::remote(
-            embedding.endpoint,
-            embedding.model,
-            embedding.revision,
-            dimensions,
-        ),
-    })
-}
-
-/// The model value one `[search.vector.embedding]` table names.
-fn embedding_model(embedding: &EmbeddingConfiguration) -> &str {
-    match embedding {
-        EmbeddingConfiguration::Hf { model, .. }
-        | EmbeddingConfiguration::Directory { model, .. }
-        | EmbeddingConfiguration::OpenaiCompatible { model, .. } => model.as_str(),
-    }
-}
-
-/// What one model download may spend, from the `[search.vector.embedding]` table.
-///
-/// Acceptance bounds `download_attempts` to 1 through 10, so the clamp only guards the
-/// narrowing conversion. The retry delay and its ceiling are this release's fixed values.
-fn acquisition_limits(download_timeout_ms: u64, download_attempts: u64) -> AcquisitionLimits {
-    let attempts = u32::try_from(download_attempts).unwrap_or(1).max(1);
-    AcquisitionLimits::new(
-        Duration::from_millis(download_timeout_ms),
-        attempts,
-        MODEL_RETRY_DELAY,
-        MODEL_RETRY_DELAY_LIMIT,
-    )
-}
-
-/// The inputs one embedding pass hands the encoder and the tokens it reads from each, or
-/// nothing when the configured embedding runs outside this process and the encoder's own
-/// bounds never apply.
-const fn local_embedding_batch(embedding: &EmbeddingConfiguration) -> Option<(u64, u64)> {
-    match embedding {
-        EmbeddingConfiguration::Hf {
-            batch_inputs,
-            max_tokens,
-            ..
-        }
-        | EmbeddingConfiguration::Directory {
-            batch_inputs,
-            max_tokens,
-            ..
-        } => Some((*batch_inputs, *max_tokens)),
-        EmbeddingConfiguration::OpenaiCompatible { .. } => None,
-    }
-}
-
-/// Sizes one search index from an accepted `[search]` table and the acquisition its
-/// `[search.vector]` half resolved to.
-///
-/// `acquisition` is absent when the vector ranking is off or its `model` value could not be
-/// read; either way the ranking is disabled here, so the index reports `Disabled` rather
-/// than a preparation that never runs.
-fn search_index_limits(
-    search: &SearchConfiguration,
-    acquisition: Option<&EmbeddingSelection>,
-) -> SearchIndexLimits {
-    let mut builder = SearchIndexLimits::builder(lexical_index_limits(search))
-        .candidates(search.vector.candidates)
-        .max_vectors(search.vector.max_vectors)
-        .per_file_max(VECTOR_PER_FILE_MAX);
-    if let Some((batch_inputs, max_tokens)) = local_embedding_batch(&search.vector.embedding) {
-        builder = builder
-            .batch_declarations(batch_inputs)
-            .max_tokens(max_tokens);
-    }
-    if let EmbeddingConfiguration::OpenaiCompatible {
-        batch_inputs,
-        max_in_flight,
-        ..
-    } = &search.vector.embedding
-    {
-        builder = builder
-            .batch_declarations(*batch_inputs)
-            .max_in_flight(*max_in_flight);
-    }
-    if acquisition.is_some() {
-        builder.build()
-    } else {
-        builder.disable_vector().build()
-    }
-}
-
-/// The shares the three ranking inputs fuse under, as `[search.ranking]` set them.
-///
-/// Acceptance already refused a share outside its range, a triple of zeroes, and a rank
-/// constant outside 1 to 1000, so the refusal arm here is a programmer invariant rather
+/// Acceptance already refused a share outside its range or a pair of zeroes,
+/// so the refusal arm here is a programmer invariant rather
 /// than an operating failure.
 fn ranking_weights(search: &SearchConfiguration) -> RankingWeights {
     let ranking = &search.ranking;
-    RankingWeights::new(
-        ranking.identifier_weight,
-        ranking.lexical_weight,
-        ranking.vector_weight,
-        ranking.fusion_k,
-    )
-    .unwrap_or_else(|error| unreachable!("accepted ranking shares must fuse: error={error}"))
+    RankingWeights::new(ranking.identifier_weight, ranking.lexical_weight)
+        .unwrap_or_else(|error| unreachable!("accepted ranking shares must fuse: error={error}"))
 }
 
-/// Attaches the search tiers to the process's index database and vectors database handle.
+/// Attaches the search tier to the process's index database.
 ///
-/// [`WorkspaceStorage`] opens the index database once for every store in the process, and
-/// holds the handle the vector tier opens the vectors database through at its first
-/// vector operation. The server serves identifier search alone when the index database
-/// did not open.
+/// [`WorkspaceStorage`] opens the index database once for every store in the process. The
+/// server serves identifier search alone when the index database did not open.
 fn open_search_index(
     storage: &WorkspaceStorage,
-    limits: SearchIndexLimits,
+    limits: LexicalIndexLimits,
 ) -> Option<Arc<SearchIndex>> {
     let database = storage.database()?;
-    let vectors = storage.vectors()?;
-    match SearchIndex::attached(database, vectors, limits) {
-        Ok(index) => Some(Arc::new(index)),
-        Err(error) => {
-            rift_tracing::warn!(
-                component = "search",
-                operation = "search.open",
-                error = %error,
-                "the search tiers could not attach to the index database; the server \
-                 starts without the search index"
-            );
-            None
-        }
-    }
-}
-
-/// Loads the embedding model behind the answers, so startup waits on nothing.
-///
-/// A search arriving while this runs is answered by the full-text tier alone and carries the
-/// preparation warning. A loaded model then asks the population lane for the pass that
-/// embeds the published set, through [`embed_prepared`], because the run's first pass may
-/// have run before any model was held.
-///
-/// The task ends when the server does. It races the same cancellation token the index
-/// supervisor runs under, which the last server clone's drop guard cancels.
-fn spawn_vector_preparation(
-    index: Arc<SearchIndex>,
-    selection: EmbeddingSelection,
-    published: Arc<RwLock<IndexState>>,
-    population: PopulationLane,
-    cancellation: CancellationToken,
-) {
-    tokio::spawn(async move {
-        let prepared = tokio::select! {
-            () = cancellation.cancelled() => return,
-            prepared = held_model(&index, &selection) => prepared,
-        };
-        match prepared {
-            Ok(()) => embed_prepared(&published, &population).await,
-            Err(error) => rift_tracing::warn!(
-                component = "search",
-                operation = "search.prepare",
-                error = %error,
-                "the vector ranking could not be prepared; the workspace serves the full-text \
-                 tier alone for the life of this server"
-            ),
-        }
-    });
-}
-
-/// Starts vector preparation when every required search tier is available.
-fn start_vector_preparation_if_enabled(
-    search_index: Option<&Arc<SearchIndex>>,
-    acquisition: Option<EmbeddingSelection>,
-    published: &Arc<RwLock<IndexState>>,
-    population: Option<&PopulationLane>,
-    cancellation: CancellationToken,
-) {
-    if let (Some(index), Some(lane), Some(acquisition)) = (search_index, population, acquisition) {
-        spawn_vector_preparation(
-            Arc::clone(index),
-            acquisition,
-            Arc::clone(published),
-            lane.clone(),
-            cancellation,
-        );
-    }
+    Some(Arc::new(SearchIndex::attached(database, limits)))
 }
 
 /// Captures the workspace-owned values the supervisor needs after startup.
@@ -806,38 +458,6 @@ fn index_supervisor_context(
         population: population.cloned(),
         lexical: lexical.cloned(),
     }
-}
-
-/// Puts the selected model behind the index: a local encoder is acquired and loaded, a
-/// remote service's client is built from the configuration it already carries.
-async fn held_model(index: &SearchIndex, selection: &EmbeddingSelection) -> Result<(), RiftError> {
-    match selection {
-        EmbeddingSelection::Local { source, limits } => index.prepare(source, *limits).await,
-        EmbeddingSelection::Remote { settings, space } => {
-            let model = RiftOpenAiEmbeddingModel::new(settings)?;
-            let models =
-                EmbeddingModels::OpenAi(RetrievalModels::new(model.clone(), model, space.clone()));
-            index.hold_models(models, space.clone()).await
-        }
-    }
-}
-
-/// Asks the population lane for the pass that embeds the published set, once the model is
-/// loaded.
-///
-/// The run's first pass may already have replaced the unit set with no model held, so this
-/// request is what gives the workspace its vectors. Without it nothing would embed until
-/// the next filesystem event, and a workspace nobody writes to would never carry a vector
-/// ranking. The lane runs that pass rather than this task, so a pass a change or the
-/// supervisor already asked for is never run twice over.
-async fn embed_prepared(published: &RwLock<IndexState>, population: &PopulationLane) {
-    rift_tracing::info!(
-        component = "search",
-        operation = "search.prepare",
-        "the vector ranking is prepared"
-    );
-    let (current, _) = read_published(published).await.snapshot();
-    population.request(current);
 }
 
 /// The workspace policy one read of committed source applies: what a revision
@@ -1466,14 +1086,12 @@ fn bounded_detail(mut detail: String, bytes_max: usize) -> String {
     detail
 }
 
-/// What the search store answered for both query phases of one request, and how far
-/// the vector ranking had got for the tree it was read for.
+/// What the search store answered for both query phases of one request.
 #[derive(Debug)]
 struct PhasedRanking {
     precise: Vec<RankingInput>,
     broad: Vec<RankingInput>,
     lexical_truncated_at: Option<u32>,
-    readiness: VectorReadiness,
     /// The document frequencies a body match scores declarations with, read beside the
     /// ranking; absent for a query carrying no term.
     file_rows: Option<FileRowFrequencies>,
@@ -1534,15 +1152,17 @@ impl SearchRanking {
 /// bound never reach a page.
 fn ranking_of(
     searched: RevisionScoped<PhasedRanking>,
-    files: u64,
     tree_revision: &str,
     commit_state: LexicalCommitState,
     weights: RankingWeights,
 ) -> Option<SearchRanking> {
     match (searched, commit_state) {
         (RevisionScoped::Matched(phased), _) => {
-            let mut warnings = readiness_warnings(phased.readiness, files);
-            warnings.extend(phased.lexical_truncated_at.map(lexical_truncated));
+            let warnings = phased
+                .lexical_truncated_at
+                .map(lexical_truncated)
+                .into_iter()
+                .collect();
             Some(SearchRanking {
                 answer: StoreAnswer::new(phased.precise, phased.broad, weights)
                     .with_file_rows(phased.file_rows),
@@ -1768,99 +1388,9 @@ fn exact_lexical_path(params: &SearchParams) -> Option<rift_core::ProjectPath> {
     rift_core::ProjectPath::new(path).ok()
 }
 
-/// The warnings one search index's readiness adds to an answer, for a workspace of `files`
-/// files.
-///
-/// `Ready` and `Disabled` add none: the first ranks with both tiers, and the second is the
-/// workspace's own decision, which a caller does not need told on every answer.
-fn readiness_warnings(readiness: VectorReadiness, files: u64) -> Vec<ReadWarning> {
-    match readiness {
-        VectorReadiness::Disabled | VectorReadiness::Ready => Vec::new(),
-        VectorReadiness::Preparing { prepared, total } => {
-            vec![vector_preparing(files, prepared, total)]
-        }
-        VectorReadiness::Unavailable => vec![ReadWarning::VectorRankingUnavailable {
-            detail: "the vector ranking's model could not be loaded, so the answer was \
-                     ranked lexically alone; correct `[search.vector]` and start the \
-                     server again"
-                .to_owned(),
-        }],
-    }
-}
-
-/// The preparation warning, with the wait scaled by what is still missing.
-fn vector_preparing(files: u64, prepared: u64, total: u64) -> ReadWarning {
-    ReadWarning::VectorIndexPreparing {
-        prepared,
-        total,
-        ready_in: ready_in(files, prepared, total),
-        detail: format!(
-            "{prepared} of {total} declarations carry a vector, so the answer was ranked \
-             lexically alone; resend the request once the vector ranking has caught up"
-        ),
-    }
-}
-
-/// How long preparing a whole workspace of `files` files takes, as a declared step rule
-/// rather than a measurement: past [`PREPARATION_FILES_LARGE`] a couple of minutes, past
-/// [`PREPARATION_FILES_MEDIUM`] around a minute, past [`PREPARATION_FILES_SMALL`] several
-/// seconds, and anything smaller a few seconds.
-///
-/// Nothing times a real pass. The rule states the order of magnitude a reader can plan
-/// around, and it is not timing data.
-const fn preparation_span(files: u64) -> WireDuration {
-    if files > PREPARATION_FILES_LARGE {
-        PREPARATION_SPAN_LARGE
-    } else if files > PREPARATION_FILES_MEDIUM {
-        PREPARATION_SPAN_MEDIUM
-    } else if files > PREPARATION_FILES_SMALL {
-        PREPARATION_SPAN_SMALL
-    } else {
-        PREPARATION_SPAN_MINIMAL
-    }
-}
-
-/// The wait before the vector ranking joins an answer: the whole workspace's declared
-/// span, scaled by the declarations still to embed over the declarations the set holds, so
-/// the value shrinks as the pass runs.
-///
-/// A `total` of zero is not a preparing tier, but the arithmetic does not lean on that: the
-/// division is checked and the whole span answers instead. The product runs in `u128`, where
-/// two `u64` factors cannot overflow, and the quotient is at most the span itself, so the
-/// conversion back is only fallible on paper.
-///
-/// The result is an estimate a caller reports. Nothing may be scheduled against it.
-fn ready_in(files: u64, prepared: u64, total: u64) -> WireDuration {
-    let whole = preparation_span(files);
-    let remaining = total.saturating_sub(prepared);
-    let scaled = u128::from(whole.milliseconds())
-        .saturating_mul(u128::from(remaining))
-        .checked_div(u128::from(total));
-    match scaled.and_then(|milliseconds| u64::try_from(milliseconds).ok()) {
-        Some(milliseconds) => WireDuration::from_millis(milliseconds),
-        None => whole,
-    }
-}
-
-/// The `[search.vector]` and `[dependencies]` tables every unit-test fixture in this crate
-/// declares.
-///
-/// Rift ships the vector ranking on, so a fixture carrying no `rift.toml` would acquire the
-/// default model from the hub. A hermetic suite must not write into the developer's own
-/// Hugging Face cache, and on a runner with no network a default-on tier would spend its
-/// whole retry budget inside a detached task nobody waits on. The standard library version
-/// probes run by default too, and answer from the machine's own `rustc` and `syntax element`, so
-/// `resolution = "static"` keeps a fixture's package context on its pins alone. The
-/// integration suites declare the same tables from `tests/hermetic_search.rs`: a unit test
-/// and an integration test are two crates, and one value shared between them would have to
-/// leave the library's public surface.
-///
-/// Three fixtures do not use it. Two drive `[search.vector]` themselves and neither
-/// reaches a network. The third serves a `rift.toml` acceptance refuses, where
-/// [`RiftMcp::build`]'s own gate is what holds the acquisition back.
+/// Fixture package context uses manifest pins without running version probes.
 #[cfg(test)]
-pub(crate) const HERMETIC_TABLES: &str =
-    "[search.vector]\ndisabled = true\n\n[dependencies]\nresolution = \"static\"\n";
+pub(crate) const HERMETIC_TABLES: &str = "[dependencies]\nresolution = \"static\"\n";
 
 /// Writes `root`'s `rift.toml`: the hermetic tables, then `configuration`.
 ///
@@ -1940,7 +1470,7 @@ pub struct RiftMcp {
     /// startup; `search` then serves identifier matching alone and says so in
     /// every answer's warnings.
     search_index: Option<Arc<SearchIndex>>,
-    /// The shares the identifier, full-text, and vector rankings fuse under, as
+    /// The shares the identifier and full-text rankings fuse under, as
     /// `[search.ranking]` set them.
     ranking_weights: RankingWeights,
     /// The bounds one `pattern` search runs under, as the `[search]` table set them.
@@ -1970,11 +1500,9 @@ pub struct RiftMcp {
     candidate_responses: Arc<candidates::CandidateResponses>,
 }
 
-/// The search tier one server opens at startup: the index, the lanes over it, and the
-/// model acquisition the vector ranking waits on. Every part is absent when the index
-/// could not be opened.
+/// The search tier one server opens at startup: the index and the lanes over it. Every
+/// part is absent when the index could not be opened.
 struct SearchTier {
-    acquisition: Option<EmbeddingSelection>,
     search_index: Option<Arc<SearchIndex>>,
     ranking_weights: RankingWeights,
     pattern_bounds: PatternBounds,
@@ -2277,7 +1805,6 @@ impl RiftMcp {
             .await
         };
         let SearchTier {
-            acquisition,
             search_index,
             ranking_weights,
             pattern_bounds,
@@ -2285,11 +1812,10 @@ impl RiftMcp {
             population,
         } = Self::open_search_tier(
             &startup_configuration,
-            &root,
             &storage,
             &validation,
             &published,
-            (LexicalWrite::Hold, options.one_shot),
+            LexicalWrite::Hold,
             |index, cancellation| {
                 let lane = spawn_lexical(index, blocking.clone(), cancellation, analyzer_revision);
                 lane.record_counts_in(state_directory, storage.election());
@@ -2312,13 +1838,6 @@ impl RiftMcp {
             &blocking,
             population.as_ref(),
             lexical.as_ref(),
-        );
-        start_vector_preparation_if_enabled(
-            search_index.as_ref(),
-            acquisition,
-            &published,
-            population.as_ref(),
-            validation.cancellation.clone(),
         );
         let supervisor_cancellation = Arc::new(validation.cancellation.clone().drop_guard());
         let (definitions, bindings) = startup_configuration.lsp_runtime_configuration();
@@ -2428,29 +1947,17 @@ impl RiftMcp {
     /// Nothing here waits for a pass. The lexical lane commits the initial unit set behind
     /// the first answers, and a `search` that arrives before that transaction lands is told
     /// so and answers from identifier matching; awaiting the commit here held every first
-    /// request on a large workspace until a transaction of every unit ended. The population
-    /// lane runs the run's first pass afterwards, which establishes the vector set, because
-    /// a store found on disk was written by an earlier process, possibly under another
-    /// model.
+    /// request on a large workspace until a transaction of every unit ended.
     fn open_search_tier(
         startup_configuration: &ConfigurationState,
-        root: &Path,
         storage: &WorkspaceStorage,
         validation: &IndexValidation,
         published: &Arc<PublishedWorkspace>,
-        (lexical_write, one_shot): (LexicalWrite, bool),
+        lexical_write: LexicalWrite,
         spawn_lexical: impl FnOnce(Arc<SearchIndex>, CancellationToken) -> LexicalLane,
     ) -> SearchTier {
         let search_configuration = startup_configuration.search_configuration();
-        // While `rift.toml` is invalid every request is refused until it is fixed, and the
-        // table naming the model is the very part that could not be read. Acquiring the
-        // shipped default would spend a download on a server that answers nothing, so the
-        // tier waits for a workspace whose configuration was accepted.
-        let acquisition = (!one_shot && startup_configuration.is_accepted())
-            .then(|| model_acquisition(&search_configuration.vector, root))
-            .flatten();
-        let search_limits = search_index_limits(&search_configuration, acquisition.as_ref());
-        let search_index = open_search_index(storage, search_limits);
+        let search_index = open_search_index(storage, lexical_index_limits(&search_configuration));
         let lexical = search_index
             .as_ref()
             .map(|index| spawn_lexical(Arc::clone(index), validation.cancellation.clone()));
@@ -2459,14 +1966,13 @@ impl RiftMcp {
         }
         let population = search_index
             .as_ref()
-            .map(|index| PopulationLane::spawn(Arc::clone(index), validation.cancellation.clone()));
+            .map(|_| PopulationLane::spawn(validation.cancellation.clone()));
         if published.preparation.is_none()
             && let Some(lane) = population.as_ref()
         {
             lane.request(Arc::clone(published));
         }
         SearchTier {
-            acquisition,
             search_index,
             ranking_weights: ranking_weights(&search_configuration),
             pattern_bounds: PatternBounds::from(&search_configuration),
@@ -3356,7 +2862,6 @@ impl RiftMcp {
         }
         Ok(ranking_of(
             searched,
-            published.reads.file_count(),
             tree_revision,
             commit.state,
             self.ranking_weights,
@@ -3517,7 +3022,6 @@ impl RiftMcp {
             .await?;
         Ok(RevisionScoped::Matched(PhasedRanking {
             lexical_truncated_at,
-            readiness: precise.readiness(),
             precise: precise.into_inputs(),
             broad,
             file_rows,
@@ -3592,11 +3096,9 @@ impl RiftMcp {
                 })
                 .await
                 .map_err(StoreReadFailure::from)?;
-            return index
-                .rank_with_lexical(tree_revision, query, phase, lexical)
-                .await
-                .map(RevisionScoped::Matched)
-                .map_err(StoreReadFailure::from);
+            return Ok(RevisionScoped::Matched(SearchIndex::rank_with_lexical(
+                query, lexical,
+            )));
         }
         index
             .rank_with_path(tree_revision, query, phase, self.fetch_limit(), path)
@@ -5517,14 +5019,11 @@ done
     use rift_error::errors;
     use rift_index::WorkspaceIndexLimits;
 
-    use rift_protocol::configuration::{
-        Duration as WireDuration, EmbeddingConfiguration, LspConfiguration, SearchConfiguration,
-        VectorSearchConfiguration,
-    };
+    use rift_protocol::configuration::{LspConfiguration, SearchConfiguration};
     use rift_protocol::lock::ProductIdentity;
     use rift_protocol::read::{ReadWarning, SearchParams, SearchResult};
     use rift_ranking::{RankingInputKind, RankingWeights};
-    use rift_search::{ModelSource, RevisionScoped, VectorReadiness};
+    use rift_search::RevisionScoped;
     use rift_server::{LspProcessKey, StoreAnswer};
 
     use rmcp::ServiceError;
@@ -9146,10 +8645,12 @@ done
             return Err(format!("one introduction expected: {:?}", filled.edges).into());
         };
         assert_eq!(commit.author.name, "Rift Fixture");
+        // Cargo.toml contributes five declarations; rift.toml contributes the
+        // dependencies table and its resolution setting.
         assert_eq!(
             filled.edges.len(),
-            10,
-            "one introduction and nine document co-changes"
+            8,
+            "one introduction and seven document co-changes"
         );
         assert!(filled.edges.iter().skip(1).all(|edge| matches!(
             edge,
@@ -12191,44 +11692,6 @@ done
     }
 
     #[test]
-    fn search_index_limits_carry_every_accepted_search_key() -> TestResult {
-        let search = shipped_search_configuration();
-        let root = std::path::Path::new("/workspace");
-        let acquisition = super::model_acquisition(&search.vector, root)
-            .ok_or("the shipped table must resolve an acquisition")?;
-        let limits = super::search_index_limits(&search, Some(&acquisition));
-        let EmbeddingConfiguration::Hf {
-            download_timeout,
-            batch_inputs,
-            max_tokens,
-            ..
-        } = search.vector.embedding.clone()
-        else {
-            return Err("the shipped embedding must be the hub arm".into());
-        };
-        assert!(!limits.is_vector_disabled());
-        assert_eq!(limits.lexical(), super::lexical_index_limits(&search));
-        assert_eq!(limits.candidates(), search.vector.candidates);
-        assert_eq!(limits.max_vectors(), search.vector.max_vectors);
-        assert_eq!(limits.batch_declarations(), batch_inputs);
-        assert_eq!(limits.max_tokens(), max_tokens);
-        assert_eq!(
-            limits.per_file_max(),
-            3,
-            "no key sets the per-file candidate bound yet"
-        );
-        let super::EmbeddingSelection::Local { limits, .. } = acquisition else {
-            return Err("the shipped embedding is acquired locally".into());
-        };
-        assert_eq!(limits.attempts(), 3);
-        assert_eq!(
-            limits.timeout(),
-            Duration::from_millis(download_timeout.milliseconds())
-        );
-        Ok(())
-    }
-
-    #[test]
     fn ranking_weights_carry_every_accepted_ranking_key() {
         let search = shipped_search_configuration();
         let weights = super::ranking_weights(&search);
@@ -12240,222 +11703,6 @@ done
             (weights.share(RankingInputKind::Lexical) - search.ranking.lexical_weight).abs()
                 < f64::EPSILON
         );
-        assert!(
-            (weights.share(RankingInputKind::Vector) - search.ranking.vector_weight).abs()
-                < f64::EPSILON
-        );
-        assert_eq!(weights.fusion_k(), search.ranking.fusion_k);
-    }
-
-    #[test]
-    fn a_disabled_vector_ranking_resolves_no_acquisition_and_disables_the_index() {
-        let mut search = shipped_search_configuration();
-        search.vector.disabled = true;
-        let root = std::path::Path::new("/workspace");
-        assert!(super::model_acquisition(&search.vector, root).is_none());
-        let limits = super::search_index_limits(&search, None);
-        assert!(
-            limits.is_vector_disabled(),
-            "an unresolved acquisition must disable the ranking rather than leave it preparing"
-        );
-    }
-
-    /// One `[search.vector]` table carrying `embedding`, every other key defaulted.
-    fn vector_with(embedding: EmbeddingConfiguration) -> VectorSearchConfiguration {
-        VectorSearchConfiguration {
-            embedding,
-            ..VectorSearchConfiguration::default()
-        }
-    }
-
-    #[test]
-    fn each_embedding_kind_reads_its_own_model_form() -> TestResult {
-        let root = std::path::Path::new("/workspace");
-        let hub = vector_with(EmbeddingConfiguration::Hf {
-            model: "BAAI/bge-small-en-v1.5@dd0a482".to_owned(),
-            download_timeout: WireDuration::from_millis(300_000),
-            download_attempts: 3,
-            batch_inputs: 32,
-            max_tokens: 256,
-        });
-        let acquired =
-            super::model_acquisition(&hub, root).ok_or("a hub repository must resolve")?;
-        assert_eq!(
-            local_source(&acquired)?,
-            ModelSource::Repository {
-                repository: "BAAI/bge-small-en-v1.5".to_owned(),
-                revision: "dd0a482".to_owned(),
-            }
-        );
-        let held = vector_with(EmbeddingConfiguration::Directory {
-            model: "models/bge".to_owned(),
-            batch_inputs: 32,
-            max_tokens: 256,
-        });
-        let acquired =
-            super::model_acquisition(&held, root).ok_or("a held directory must resolve")?;
-        assert_eq!(
-            local_source(&acquired)?,
-            ModelSource::Directory(root.join("models/bge")),
-            "a directory model resolves against the workspace root"
-        );
-        Ok(())
-    }
-
-    /// The model source one local selection names, refusing a remote one.
-    fn local_source(selection: &super::EmbeddingSelection) -> Result<ModelSource, String> {
-        match selection {
-            super::EmbeddingSelection::Local { source, .. } => Ok(source.clone()),
-            super::EmbeddingSelection::Remote { .. } => {
-                Err("this selection is a remote service".to_owned())
-            }
-        }
-    }
-
-    /// One `openai_compatible` table naming `api_key_env`.
-    fn remote_embedding() -> super::RemoteEmbedding<'static> {
-        super::RemoteEmbedding {
-            endpoint: "https://api.openai.com/v1",
-            model: "text-embedding-3-small",
-            revision: "2024-01-25",
-            dimensions: 1_536,
-            api_key_env: "OPENAI_API_KEY",
-            request_timeout: Duration::from_secs(30),
-            attempts: 3,
-        }
-    }
-
-    #[test]
-    fn an_openai_compatible_embedding_without_its_credential_leaves_the_tier_off() {
-        let (_recorder, _drain) = rift_tracing::ScopedRecorder::builder()
-            .install()
-            .expect("the default filter parses");
-        assert!(
-            super::remote_selection(&remote_embedding(), None).is_none(),
-            "an unset credential variable leaves the vector ranking off"
-        );
-    }
-
-    #[test]
-    fn an_openai_compatible_embedding_resolves_its_endpoint_width_and_space() -> TestResult {
-        let selection = super::remote_selection(&remote_embedding(), Some("test-key"))
-            .ok_or("a credential must resolve the remote selection")?;
-        let super::EmbeddingSelection::Remote { settings, space } = selection else {
-            return Err("an openai_compatible table selects a remote service".into());
-        };
-        assert_eq!(settings.endpoint, "https://api.openai.com/v1");
-        assert_eq!(settings.dimensions, 1_536);
-        assert_eq!(settings.attempts, 3);
-        assert_eq!(space.dimensions(), 1_536);
-        assert!(
-            !format!("{settings:?}").contains("test-key"),
-            "the credential must never reach a rendered value"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_model_the_source_refuses_leaves_the_tier_off_and_full_text_serving() -> TestResult {
-        let (_recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        // Acceptance's path rule allows an empty segment; `ModelSource` refuses one, so this
-        // value passes the first gate and fails the second.
-        let refused = vector_with(EmbeddingConfiguration::Directory {
-            model: "models//bge".to_owned(),
-            batch_inputs: 32,
-            max_tokens: 256,
-        });
-        assert!(
-            ModelSource::directory("models//bge", std::path::Path::new("/workspace")).is_err(),
-            "the model value must be one ModelSource refuses"
-        );
-        assert!(super::model_acquisition(&refused, std::path::Path::new("/workspace")).is_none());
-
-        let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        let rift_toml = directory.path().join("rift.toml");
-        let table = "[search.vector.embedding]\nkind = \"directory\"\nmodel = \"models//bge\"\n";
-        fs::write(rift_toml, table)?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        let index = server
-            .search_index
-            .clone()
-            .ok_or("a refused model must not stop the search index from opening")?;
-        assert_eq!(
-            index.pass_readiness(),
-            VectorReadiness::Disabled,
-            "a refused model disables the tier rather than leaving it preparing"
-        );
-        // The run's first pass lands after `build` returns, and until it does the answer
-        // carries the revision guard's own warning. Wait for the pass, then prove the
-        // disabled tier adds nothing of its own on top.
-        let result = search_after_population(&server, "beacon").await?;
-        assert!(
-            !result.results.is_empty(),
-            "the full-text tier must still serve: {result:#?}"
-        );
-        assert_eq!(
-            result.warnings,
-            Vec::new(),
-            "a disabled tier adds no warning: {result:#?}"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_invalid_configuration_holds_the_acquisition_back() -> TestResult {
-        let (_recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        // The table naming the model is the very part acceptance could not read.
-        let rift_toml = directory.path().join("rift.toml");
-        fs::write(rift_toml, "[search.vector]\nnot_a_key = 1\n")?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        let index = server
-            .search_index
-            .clone()
-            .ok_or("an invalid configuration must not stop the search index from opening")?;
-        assert_eq!(
-            index.pass_readiness(),
-            VectorReadiness::Disabled,
-            "a server that answers nothing must not spend a download first"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_model_directory_without_weights_ends_preparation_and_the_answer_says_so()
-    -> TestResult {
-        let (_recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        // An empty directory holds none of the three files an encoder loads, so acquisition
-        // refuses without reaching a network.
-        fs::create_dir_all(directory.path().join("weights"))?;
-        let rift_toml = directory.path().join("rift.toml");
-        let table = "[search.vector.embedding]\nkind = \"directory\"\nmodel = \"weights\"\n";
-        fs::write(rift_toml, table)?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        // Preparation runs behind startup, so poll for its verdict under a bound rather
-        // than racing the task that carries it.
-        for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
-            let result = run_search(&server, "beacon").await?;
-            let refused = result
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::VectorRankingUnavailable { .. }));
-            if refused {
-                assert!(
-                    !result.results.is_empty(),
-                    "the full-text tier must keep serving: {result:#?}"
-                );
-                return Ok(());
-            }
-            tokio::time::sleep(SEARCH_TIER_POLL).await;
-        }
-        Err("a model directory without weights never ended preparation".into())
     }
 
     /// The shares `[search.ranking]` ships, for the ranking cases that fuse a store
@@ -12470,13 +11717,12 @@ done
         ranking.answer.precise().is_empty() && ranking.answer.broad().is_empty()
     }
 
-    /// One phased ranking that answered nothing, under `readiness`.
-    fn phased(readiness: VectorReadiness) -> super::PhasedRanking {
+    /// One phased ranking that answered nothing.
+    fn phased() -> super::PhasedRanking {
         super::PhasedRanking {
             precise: Vec::new(),
             broad: Vec::new(),
             lexical_truncated_at: None,
-            readiness,
             file_rows: None,
         }
     }
@@ -12495,7 +11741,6 @@ done
         assert!(
             super::ranking_of(
                 RevisionScoped::OtherRevision("aaaaaaaa".to_owned()),
-                10,
                 "bbbbbbbb",
                 LexicalCommitState::Settled,
                 shipped_weights(),
@@ -12510,7 +11755,6 @@ done
     fn a_settled_store_holding_no_tree_warns_that_it_will_not_answer() -> TestResult {
         let ranking = super::ranking_of(
             RevisionScoped::NoRevision,
-            10,
             "bbbbbbbb",
             LexicalCommitState::Settled,
             shipped_weights(),
@@ -12533,7 +11777,6 @@ done
         ] {
             let ranking = super::ranking_of(
                 searched,
-                10,
                 "bbbbbbbb",
                 LexicalCommitState::Committing,
                 shipped_weights(),
@@ -12554,7 +11797,6 @@ done
     fn a_store_owed_a_whole_replace_warns_that_it_missed_a_commit() -> TestResult {
         let ranking = super::ranking_of(
             RevisionScoped::OtherRevision("aaaaaaaa".to_owned()),
-            10,
             "bbbbbbbb",
             LexicalCommitState::Owed {
                 cause: "field units_max, observed 1101, maximum 1000".to_owned(),
@@ -12574,13 +11816,9 @@ done
     }
 
     #[test]
-    fn a_matched_store_ranks_its_units_and_carries_the_readiness_warning() -> TestResult {
+    fn a_matched_store_ranks_its_units_under_the_configured_shares() -> TestResult {
         let ranking = super::ranking_of(
-            RevisionScoped::Matched(phased(VectorReadiness::Preparing {
-                prepared: 1,
-                total: 4,
-            })),
-            10,
+            RevisionScoped::Matched(phased()),
             "bbbbbbbb",
             LexicalCommitState::Committing,
             shipped_weights(),
@@ -12592,11 +11830,9 @@ done
             shipped_weights(),
             "a matched store fuses under the shares [search.ranking] set"
         );
-        let warnings = serde_json::to_value(&ranking.warnings)?;
-        assert_eq!(warnings[0]["code"], json!("vector_index_preparing"));
         assert_eq!(
-            ranking.warnings.len(),
-            1,
+            ranking.warnings,
+            Vec::new(),
             "a matched store's rows answer whatever the lane still holds"
         );
         Ok(())
@@ -12607,9 +11843,8 @@ done
         let ranking = super::ranking_of(
             RevisionScoped::Matched(super::PhasedRanking {
                 lexical_truncated_at: Some(1_000),
-                ..phased(VectorReadiness::Ready)
+                ..phased()
             }),
-            10,
             "bbbbbbbb",
             LexicalCommitState::Settled,
             shipped_weights(),
@@ -12663,101 +11898,6 @@ done
             "the operator's full-text share survives an absent store"
         );
         Ok(())
-    }
-
-    #[test]
-    fn each_readiness_state_produces_its_own_warning() {
-        assert_eq!(
-            super::readiness_warnings(VectorReadiness::Ready, 10),
-            Vec::new()
-        );
-        assert_eq!(
-            super::readiness_warnings(VectorReadiness::Disabled, 10),
-            Vec::new()
-        );
-        let unavailable = super::readiness_warnings(VectorReadiness::Unavailable, 10);
-        assert!(matches!(
-            unavailable.as_slice(),
-            [ReadWarning::VectorRankingUnavailable { .. }]
-        ));
-        let readiness = VectorReadiness::Preparing {
-            prepared: 1,
-            total: 4,
-        };
-        let expected = ReadWarning::VectorIndexPreparing {
-            prepared: 1,
-            total: 4,
-            // Three of four declarations left is three quarters of a small workspace's span.
-            ready_in: WireDuration::from_millis(2_250),
-            detail: "1 of 4 declarations carry a vector, so the answer was ranked lexically \
-                     alone; resend the request once the vector ranking has caught up"
-                .to_owned(),
-        };
-        assert_eq!(super::readiness_warnings(readiness, 10), vec![expected]);
-    }
-
-    #[test]
-    fn the_preparation_span_steps_exactly_at_each_declared_file_count() {
-        assert_eq!(super::preparation_span(0), WireDuration::from_millis(3_000));
-        assert_eq!(
-            super::preparation_span(1_000),
-            WireDuration::from_millis(3_000)
-        );
-        assert_eq!(
-            super::preparation_span(1_001),
-            WireDuration::from_millis(10_000)
-        );
-        assert_eq!(
-            super::preparation_span(5_000),
-            WireDuration::from_millis(10_000)
-        );
-        assert_eq!(
-            super::preparation_span(5_001),
-            WireDuration::from_millis(60_000)
-        );
-        assert_eq!(
-            super::preparation_span(10_000),
-            WireDuration::from_millis(60_000)
-        );
-        assert_eq!(
-            super::preparation_span(10_001),
-            WireDuration::from_millis(120_000)
-        );
-    }
-
-    #[test]
-    fn ready_in_scales_the_declared_span_by_the_work_left() {
-        let files = 20_000;
-        assert_eq!(
-            super::ready_in(files, 0, 100),
-            WireDuration::from_millis(120_000),
-            "nothing prepared waits the whole span"
-        );
-        assert_eq!(
-            super::ready_in(files, 50, 100),
-            WireDuration::from_millis(60_000),
-            "half prepared waits half the span"
-        );
-        assert_eq!(
-            super::ready_in(files, 99, 100),
-            WireDuration::from_millis(1_200),
-            "one declaration left waits a hundredth of the span"
-        );
-        assert_eq!(
-            super::ready_in(files, 0, 0),
-            WireDuration::from_millis(120_000),
-            "a set of no declarations divides by nothing and answers the whole span"
-        );
-        assert_eq!(
-            super::ready_in(files, 5, 1),
-            WireDuration::from_millis(0),
-            "more prepared than the set holds is no work left, never a negative wait"
-        );
-        assert_eq!(
-            super::ready_in(files, 0, u64::MAX),
-            WireDuration::from_millis(120_000),
-            "the widest set still divides exactly, because the product runs in u128"
-        );
     }
 
     #[tokio::test]

@@ -486,7 +486,7 @@ mod tests {
             None,
             &[
                 ("RIFT_SOURCE_EXCLUDE", r#"["docs/**", "vendor/**"]"#),
-                ("RIFT_SEARCH_VECTOR_DISABLED", "true"),
+                ("RIFT_SEARCH_RESULTS", "42"),
                 ("RIFT_SERVER_PORT_RANGE_MIN", "41000"),
                 ("RIFT_SERVER_PORT_RANGE_MAX", "41999"),
             ],
@@ -500,7 +500,7 @@ mod tests {
             .map(|pattern| pattern.0.as_str())
             .collect();
         assert_eq!(excluded, ["docs/**", "vendor/**"]);
-        assert!(configuration.search.vector.disabled);
+        assert_eq!(configuration.search.results, 42);
         assert_eq!(
             configuration.server.port_range.map(|range| range.min),
             Some(41_000)
@@ -652,7 +652,7 @@ mod tests {
             None,
             &[
                 ("RIFT_API_TOKEN", "secret"),
-                ("RIFT_LIVE_SEARCH", "1"),
+                ("RIFT_CUSTOM_TOKEN", "1"),
                 ("RIFTX_PROVIDERS_SYNTAX_MAX_SYNTAX_ELEMENTS", "1"),
                 ("PATH", "/usr/bin"),
             ],
