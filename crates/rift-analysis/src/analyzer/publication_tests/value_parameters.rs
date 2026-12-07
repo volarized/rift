@@ -3250,7 +3250,9 @@ fn typescript_namespace_sibling_callback_locals(variant: usize, internal: bool, 
             ("value = w", 0, "N/value%231"),
         ],
         &[
+            ("N", "v", 1, "$callback%230/v"),
             ("N", "value", 1, "N/value%230"),
+            ("N", "w", 1, "$callback%231/w"),
             ("N", "value", 3, "N/value%231"),
         ],
         &[internal],
@@ -3441,4 +3443,81 @@ fn package_javascript_module_callback_local_reads_entry_1664() {
 #[test]
 fn package_javascript_module_callback_local_reads_internal_1664() {
     ecmascript_module_callback_local_reads(2, true);
+}
+
+/// A block local inside a module-level callback is a local of that callback beside the
+/// callback's parameter, and each read binds to the nearest declaration.
+fn ecmascript_module_callback_block_local(variant: usize, internal: bool) {
+    const SOURCE: &str = "[2].map((value) => { { let value = 3; void value; } return value; }); export const result = 1;";
+    let typed = SOURCE.replace("(value)", "(value: number)");
+    let sources = if variant < 2 {
+        vec![SOURCE, typed.as_str()]
+    } else {
+        vec![SOURCE]
+    };
+    for source in sources {
+        ecmascript_shadow_modules(
+            variant,
+            source,
+            &[
+                ("value", 0, "$callback%230/value"),
+                ("value = 3", 0, "value"),
+            ],
+            &[
+                ("$callback%230", "value", 2, "value"),
+                ("$callback%230", "value", 3, "$callback%230/value"),
+            ],
+            &[internal],
+        );
+        // Two block locals split by lexical scope, as same-named callback locals always do.
+        let repeated = source.replace(
+            "void value; }",
+            "void value; } { let value = 4; void value; }",
+        );
+        ecmascript_shadow_modules(
+            variant,
+            &repeated,
+            &[
+                ("value", 0, "$callback%230/value"),
+                ("value = 3", 0, "value%230"),
+                ("value = 4", 0, "value%231"),
+            ],
+            &[
+                ("$callback%230", "value", 2, "value%230"),
+                ("$callback%230", "value", 4, "value%231"),
+                ("$callback%230", "value", 5, "$callback%230/value"),
+            ],
+            &[internal],
+        );
+    }
+}
+
+#[test]
+fn package_typescript_module_callback_block_local_entry_1629() {
+    ecmascript_module_callback_block_local(0, false);
+}
+
+#[test]
+fn package_typescript_module_callback_block_local_internal_1629() {
+    ecmascript_module_callback_block_local(0, true);
+}
+
+#[test]
+fn package_tsx_module_callback_block_local_entry_1629() {
+    ecmascript_module_callback_block_local(1, false);
+}
+
+#[test]
+fn package_tsx_module_callback_block_local_internal_1629() {
+    ecmascript_module_callback_block_local(1, true);
+}
+
+#[test]
+fn package_javascript_module_callback_block_local_entry_1629() {
+    ecmascript_module_callback_block_local(2, false);
+}
+
+#[test]
+fn package_javascript_module_callback_block_local_internal_1629() {
+    ecmascript_module_callback_block_local(2, true);
 }
