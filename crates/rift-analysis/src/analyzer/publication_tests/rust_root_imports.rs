@@ -1562,3 +1562,28 @@ fn assert_nested_rust_reexport(
             .any(|facts| facts.visibility_spelling() == Some(visibility))
     );
 }
+
+#[test]
+fn package_refuses_wider_or_shadowed_reexports_in_nested_inline_rust_modules() {
+    for source in [
+        "mod aead { mod aes { mod ffi { pub(super) struct Counter; } pub(crate) use ffi::Counter; } }",
+        "mod aead { mod aes { mod ffi { pub(super) struct Counter; } pub(crate) use ffi::*; } }",
+        "mod aead { mod aes { mod ffi { struct Counter; } pub(super) use ffi::*; } }",
+        "mod aead { mod aes { mod ffi { pub(crate) struct Counter; } \
+         mod other { pub(crate) struct Counter; } use other::Counter; pub(super) use ffi::*; } }",
+        "mod aead { mod aes { mod ffi { pub(crate) struct Counter; } \
+         pub(crate) struct Counter; pub(super) use ffi::*; } }",
+    ] {
+        let analysis = analyze_rust_root(vec![("src/lib.rs", source)], MANIFEST);
+        let alias = format!("{ROOT}/aead/aes#Counter");
+        assert!(
+            !analysis
+                .publication()
+                .edges
+                .iter()
+                .any(|edge| edge.from.as_str() == alias
+                    && edge.to.as_str() == format!("{ROOT}/aead/aes/ffi#Counter")),
+            "{source}"
+        );
+    }
+}

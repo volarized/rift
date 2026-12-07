@@ -86,7 +86,7 @@ pub(super) fn prepare(
     };
     let mut closed = true;
     let mut anchors = BTreeMap::new();
-    let (mut requested, mut globs) = (Vec::new(), Vec::new());
+    let (mut requested, mut globs) = (Vec::new(), reexports::Globs::default());
     let mut routes = shared::Routes::default();
     let mut declaring = BTreeMap::<String, Vec<(String, Declaring)>>::new();
     while let Some((path, namespace, directory, scope, library)) = pending.pop_front() {
@@ -1130,7 +1130,7 @@ struct CargoLibrary {
 fn local_exports(
     input: &ModulePlacementInput<'_>,
     selected: &[super::SelectedFile<'_>],
-    (requested, globs): (&[(Vec<String>, macros::Export)], &[reexports::Glob]),
+    (requested, globs): (&[(Vec<String>, macros::Export)], &reexports::Globs),
     admitted: &BTreeMap<String, Option<bool>>,
     prepared: &mut super::PreparedModule,
 ) {
