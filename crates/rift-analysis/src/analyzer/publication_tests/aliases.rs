@@ -1,6 +1,7 @@
 //! Explicit package entry bindings retain defining identity and physical declarations.
 
 use super::*;
+use std::collections::BTreeSet;
 
 const JAVASCRIPT: &str = "function format2(value) { return value; }\nclass SemVer { format(value) { return value; } }\nexport { format2 as format };\n";
 const TYPESCRIPT: &str = "export declare function format(value: string): string;\n";
@@ -626,4 +627,97 @@ fn public_alias_keeps_original_export_binding_and_incoming_target() {
             .kinds
             .contains(&rift_protocol::read::SymbolKind::Public)
     );
+}
+
+/// Every alias `module` publishes, by name, in either ECMAScript language.
+fn alias_names(publication: &PackagePublication, module: &str) -> BTreeSet<String> {
+    publication
+        .objects
+        .iter()
+        .filter(|object| object.kinds.contains(&SymbolKind::Alias))
+        .filter(|object| {
+            object.fqdn.as_ref().is_some_and(|fqdn| {
+                rift_protocol::identity::SymbolFqdn::parse(fqdn.as_str())
+                    .expect("published identity")
+                    .path()
+                    .specifier()
+                    == module
+            })
+        })
+        .map(|object| object.name.clone())
+        .collect()
+}
+
+#[test]
+fn reserved_word_export_names_publish_the_written_name() {
+    const LOCAL: &str = "function _catch() {}
+function _null() {}
+function a() {}
+export { _catch as catch, _null as null, a as b };
+";
+    const LIB: &str =
+        "function _catch() {}\nfunction _void() {}\nexport { _catch as catch, _void as void };\n";
+    const MEMBERS: &str = "export function edge() {}\n";
+    const REEXPORTS: &str = "export { catch, void as instanceof } from './lib.mjs';
+export * as typeof from './members.mjs';
+import { catch as caught } from './lib.mjs';
+export { caught };
+";
+    for extension in ["mjs", "ts"] {
+        let entry = format!("index.{extension}");
+        let manifest = format!(
+            r#"{{"name":"beacon","version":"1.0.0","type":"module","exports":"./{entry}"}}"#
+        );
+        let barrel = format!("export * from './{entry}';\n");
+        let analysis =
+            internal_modules::analyze(&manifest, &[(&entry, LOCAL), ("barrel.mjs", &barrel)]);
+        let publication = analysis.publication();
+        publication.validate_facts().expect("valid publication");
+        let expected = ["b", "catch", "null"].map(str::to_owned);
+        assert_eq!(
+            alias_names(publication, "beacon"),
+            BTreeSet::from(expected.clone()),
+            "{entry}"
+        );
+        assert_eq!(
+            alias_names(publication, "beacon/barrel.mjs"),
+            BTreeSet::from(expected),
+            "barrel of {entry}"
+        );
+    }
+    let analysis = internal_modules::analyze(
+        r#"{"name":"beacon","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+        &[
+            ("index.mjs", REEXPORTS),
+            ("lib.mjs", LIB),
+            ("members.mjs", MEMBERS),
+        ],
+    );
+    let publication = analysis.publication();
+    publication.validate_facts().expect("valid publication");
+    assert_eq!(
+        alias_names(publication, "beacon"),
+        BTreeSet::from(["catch", "caught", "instanceof", "typeof"].map(str::to_owned))
+    );
+    let imported = identity(&publication.namespace, &["beacon", "caught"]);
+    let target = identity(&publication.namespace, &["beacon/lib.mjs", "_catch"]);
+    assert!(
+        publication.edges.iter().any(|edge| {
+            edge.kinds == [EdgeKind::Aliases] && edge.from == imported && edge.to == target
+        }),
+        "the imported reserved name resolves to its export"
+    );
+    assert_reexport_binding(
+        publication,
+        "beacon",
+        "catch",
+        "index.mjs",
+        "export { catch, void as instanceof } from './lib.mjs';",
+        &target,
+    );
+    let namespace = identity(&publication.namespace, &["beacon", "typeof"]);
+    let module = identity(&publication.namespace, &["beacon/members.mjs"]);
+    assert!(publication.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Aliases] && edge.from == namespace && edge.to == module
+    }));
 }
