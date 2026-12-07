@@ -1230,10 +1230,6 @@ impl StaticFacts {
         &self.0.rust_value_reads
     }
 
-    pub(crate) fn retain_rust_value_reads(&mut self, keep: impl Fn(&StaticRustValueRead) -> bool) {
-        self.0.rust_value_reads.retain(keep);
-    }
-
     /// Named Rust fields in literals and patterns.
     #[must_use]
     pub fn rust_field_sites(&self) -> &[StaticRustFieldSite] {

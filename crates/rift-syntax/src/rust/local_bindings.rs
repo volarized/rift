@@ -247,7 +247,7 @@ pub(super) fn parameter_name<'source>(
 }
 
 /// Whether this let writes a mutable binding rather than a named pattern path.
-pub(super) fn explicit_mut(item: Node<'_>) -> bool {
+pub(crate) fn explicit_mut(item: Node<'_>) -> bool {
     item.kind_id() == K::LetDeclaration.id()
         && item
             .named_children(&mut item.walk())
@@ -581,7 +581,6 @@ fn prepare_bindings(
     };
     let mut same_name = BTreeMap::new();
     let mut retained = BTreeSet::new();
-    let mut mutable_sites = BTreeSet::new();
     let mut has_receivers = false;
     let mut conditions = facts
         .conditional_items()
@@ -620,7 +619,7 @@ fn prepare_bindings(
         if !receiver && !generic && !explicit && opaque.contains(name) {
             return false;
         }
-        let explicit = prepare_mutable_binding(symbol, established_explicit, &mut mutable_sites);
+        let explicit = prepare_mutable_binding(symbol, established_explicit);
         let Some(owner) = symbol.container.as_deref() else {
             return false;
         };
@@ -652,9 +651,6 @@ fn prepare_bindings(
         }
         true
     });
-    if !mutable_sites.is_empty() {
-        facts.retain_rust_value_reads(|read| !read.pattern || !mutable_sites.contains(&read.range));
-    }
     if !retained.is_empty() {
         prepare_direct_reads(source, facts, &retained);
     }
@@ -668,16 +664,9 @@ fn prepare_bindings(
 
 /// Written `mut` establishes a binding even when an item has the same name. Keep
 /// that evidence through the ambiguity check before assigning its identity.
-fn prepare_mutable_binding(
-    symbol: &mut SyntaxSymbol,
-    established_explicit: bool,
-    mutable_sites: &mut BTreeSet<ByteRange>,
-) -> bool {
-    if symbol.is_rust_explicit_local_binding() {
-        mutable_sites.extend(symbol.name_range);
-        if !established_explicit {
-            symbol.kind = RustSymbolKind::LocalBinding.as_str();
-        }
+fn prepare_mutable_binding(symbol: &mut SyntaxSymbol, established_explicit: bool) -> bool {
+    if symbol.is_rust_explicit_local_binding() && !established_explicit {
+        symbol.kind = RustSymbolKind::LocalBinding.as_str();
     }
     symbol.is_rust_explicit_local_binding()
 }
