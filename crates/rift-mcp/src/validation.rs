@@ -2866,6 +2866,18 @@ fn whole_workspace_candidate(
     })
 }
 
+/// Where a complete publication stands against the whole workspace as it is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WholeWorkspaceStanding {
+    /// The same inclusion rules select the same files with the same bytes.
+    Unchanged,
+    /// The inclusion rules stand, and a file appeared, went, or holds other bytes.
+    FilesMoved,
+    /// The repository ignore files hold other bytes, or the publication carries no
+    /// policy to compare: its selection was made under rules that no longer hold.
+    RulesChanged,
+}
+
 /// Validates complete visible bytes and inclusion rules before reusing captured facts.
 fn unchanged_whole_workspace(
     root: &Path,
@@ -2874,11 +2886,23 @@ fn unchanged_whole_workspace(
     limits: WorkspaceIndexLimits,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<bool, RiftError> {
-    if !previous.visible_refused.is_empty() || previous.reads.project_environment_moved() {
-        return Ok(false);
-    }
+    whole_workspace_standing(root, previous, configuration, limits, cancelled)
+        .map(|standing| standing == WholeWorkspaceStanding::Unchanged)
+}
+
+/// Compares the inclusion rules first, then every visible file, with `previous`.
+///
+/// The rules are the bytes of the repository ignore files the policy compiled. An ignore
+/// file whose bytes changed is a rules change even when it selects the same files.
+fn whole_workspace_standing(
+    root: &Path,
+    previous: &PublishedWorkspace,
+    configuration: &ConfigurationState,
+    limits: WorkspaceIndexLimits,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<WholeWorkspaceStanding, RiftError> {
     let Some(previous_policy) = previous.source_policy.as_deref() else {
-        return Ok(false);
+        return Ok(WholeWorkspaceStanding::RulesChanged);
     };
     let policy = WorkspaceSourcePolicy::build_with_languages_cancellable(
         root,
@@ -2889,7 +2913,10 @@ fn unchanged_whole_workspace(
         cancelled,
     )?;
     if !policy.same_inclusion_rules(previous_policy) {
-        return Ok(false);
+        return Ok(WholeWorkspaceStanding::RulesChanged);
+    }
+    if !previous.visible_refused.is_empty() || previous.reads.project_environment_moved() {
+        return Ok(WholeWorkspaceStanding::FilesMoved);
     }
     let (observed, refused) = previous
         .reads
@@ -2900,11 +2927,16 @@ fn unchanged_whole_workspace(
         .workspace_index()
         .record_count()
         .saturating_add(previous.visible_digests.len());
-    Ok(refused.is_empty()
+    let unchanged = refused.is_empty()
         && observed.len() == held
         && observed
             .iter()
-            .all(|(path, digest)| previous.file_record(path) == Some(FileRecord::Identity(digest))))
+            .all(|(path, digest)| previous.file_record(path) == Some(FileRecord::Identity(digest)));
+    Ok(if unchanged {
+        WholeWorkspaceStanding::Unchanged
+    } else {
+        WholeWorkspaceStanding::FilesMoved
+    })
 }
 
 /// Replaces the files `changes` names and shares every other file with `previous`.
@@ -5691,10 +5723,13 @@ enum CandidateAnswer {
     /// observed path holds.
     Current(Arc<PublishedWorkspace>),
     /// The observation names a path whose bytes the candidate does not hold, or could not
-    /// read under its own policy; a rebuild reading the named paths answers it.
+    /// read under its own policy; a rebuild reading the named paths answers it. A named
+    /// whole-workspace observation leaves a complete candidate here too when its inclusion
+    /// rules still hold and the visible files moved; the next whole capture answers it.
     Behind,
-    /// The observation has no trustworthy paths, its complete visible state differs,
-    /// or the accepted configuration moved; another full capture answers it.
+    /// The observation has no trustworthy paths, the inclusion rules changed, the
+    /// candidate is a part of a preparation, or the accepted configuration moved; another
+    /// full capture answers it and the candidate does not publish.
     Rescan,
 }
 
@@ -5728,8 +5763,10 @@ impl CandidateAnswer {
 /// change's own write reaches the watcher after the change captured it, and reading the
 /// same bytes a second time is the work this drops. An observation that names a path the
 /// candidate does not hold leaves it behind. A named whole-workspace observation compares
-/// the complete visible file set and inclusion rules with the candidate. A pathless
-/// observation, a changed complete set, or a changed configuration asks for a rescan.
+/// the inclusion rules and the complete visible file set with the candidate: the same rules
+/// and files answer it, the same rules and other files leave a complete candidate behind,
+/// and other rules ask for a rescan. A pathless observation or a changed configuration
+/// asks for a rescan too.
 ///
 /// Named full observations inspect the whole tree under [`WorkspaceIndexLimits`]. Other
 /// observations read one digest per retained path. Both run under the publication lane.
@@ -5756,26 +5793,30 @@ fn answered_candidate(
         return CandidateAnswer::Rescan;
     }
     if pending.covers_whole_workspace() {
-        let complete = candidate.preparation.is_none()
-            && candidate
-                .configuration
-                .index_limits(candidate.reads.workspace_limits())
-                .is_ok_and(|limits| {
-                    unchanged_whole_workspace(
-                        root,
-                        candidate,
-                        &candidate.configuration,
-                        limits,
-                        cancelled,
-                    )
-                    .unwrap_or(false)
-                });
-        if !complete {
+        if candidate.preparation.is_some() {
             return CandidateAnswer::Rescan;
         }
-        return CandidateAnswer::Current(Arc::new(
-            candidate.under(candidate.configuration.clone(), observed_epoch),
-        ));
+        let standing = candidate
+            .configuration
+            .index_limits(candidate.reads.workspace_limits())
+            .and_then(|limits| {
+                whole_workspace_standing(
+                    root,
+                    candidate,
+                    &candidate.configuration,
+                    limits,
+                    cancelled,
+                )
+            });
+        return match standing {
+            Ok(WholeWorkspaceStanding::Unchanged) => CandidateAnswer::Current(Arc::new(
+                candidate.under(candidate.configuration.clone(), observed_epoch),
+            )),
+            // The capture ran to its end under rules that still hold. It publishes under
+            // its own epoch, and the observation stays pending for the next whole capture.
+            Ok(WholeWorkspaceStanding::FilesMoved) => CandidateAnswer::Behind,
+            Ok(WholeWorkspaceStanding::RulesChanged) | Err(_) => CandidateAnswer::Rescan,
+        };
     }
     if !candidate.holds_observed(root, &pending.paths) {
         return CandidateAnswer::Behind;
@@ -9701,6 +9742,97 @@ pub(crate) mod tests {
             assert_eq!(published.epoch, validation.observed_epoch());
             assert_eq!(declarations_named(&published, "fresh")?, 1);
         }
+        Ok(())
+    }
+
+    /// Issue #1689: a directory event raised by a temp-file-and-rename save lands after a
+    /// complete capture. The candidate publishes under its own epoch, marked behind, and
+    /// the whole-workspace observation stays pending for the pass that catches up.
+    #[tokio::test]
+    async fn a_directory_event_after_a_complete_capture_publishes_it_behind() -> TestResult {
+        let (directory, validation, state, _epoch, _invalidations) = observed_rewrite()?;
+        let root = directory.path();
+        validation.observe_whole_workspace()?;
+        let request = validation.take_pending();
+        let captured_epoch = validation.observed_epoch();
+        let state = Arc::new(state);
+        let blocking = BlockingExecutor::isolated(1, 60_000);
+        let context = cancellation_context(root, &validation, &state, &blocking);
+        let observing = Arc::clone(&validation);
+        let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
+            let candidate = build_workspace_candidate(root, limits, request)?;
+            fs::create_dir(root.join("fresh")).expect("the new directory must land");
+            fs::write(root.join("fresh/.lib.rs.tmp"), "pub fn fresh() {}\n")
+                .expect("the temporary file must land");
+            fs::rename(root.join("fresh/.lib.rs.tmp"), root.join("fresh/lib.rs"))
+                .expect("the rename must land");
+            let event =
+                Event::new(EventKind::Create(CreateKind::Folder)).add_path(root.join("fresh"));
+            observing.observe_event(&super::WatchRoots::at(root), &event)?;
+            Ok(candidate)
+        };
+
+        let outcome = super::rebuild_workspace(&context, request, capture).await?;
+
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let observed_epoch = validation.observed_epoch();
+        assert!(observed_epoch > captured_epoch, "the event was observed");
+        let (behind, failure) = state.read().await.snapshot();
+        assert!(failure.is_none());
+        assert_eq!(
+            behind.epoch, captured_epoch,
+            "the capture keeps its own epoch"
+        );
+        assert_eq!(declarations_named(&behind, "fresh")?, 0);
+        assert_eq!(
+            validation.superseded_after(behind.epoch),
+            Some(observed_epoch),
+            "the publication is marked behind"
+        );
+        let request = validation.take_pending();
+        assert!(
+            request.work.covers_whole_workspace(),
+            "the next pass reads the whole workspace"
+        );
+
+        let outcome =
+            super::rebuild_workspace(&context, request, build_workspace_candidate).await?;
+
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let (caught_up, failure) = state.read().await.snapshot();
+        assert!(failure.is_none());
+        assert_eq!(caught_up.epoch, observed_epoch);
+        assert_eq!(declarations_named(&caught_up, "fresh")?, 1);
+        Ok(())
+    }
+
+    /// Issue #1689: an ignore file whose bytes changed after a complete capture changes
+    /// the rules the capture selected under, so the candidate is refused.
+    #[tokio::test]
+    async fn changed_ignore_rules_after_a_complete_capture_refuse_it() -> TestResult {
+        let (directory, validation, state, _epoch, _invalidations) = observed_rewrite()?;
+        let root = directory.path();
+        validation.observe_whole_workspace()?;
+        let request = validation.take_pending();
+        let state = Arc::new(state);
+        let before = state.read().await.snapshot().0.epoch;
+        let blocking = BlockingExecutor::isolated(1, 60_000);
+        let context = cancellation_context(root, &validation, &state, &blocking);
+        let observing = Arc::clone(&validation);
+        let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
+            let candidate = build_workspace_candidate(root, limits, request)?;
+            fs::write(root.join(".gitignore"), "lib.rs\n").expect("the ignore file must land");
+            let event =
+                Event::new(EventKind::Create(CreateKind::Any)).add_path(root.join(".gitignore"));
+            observing.observe_event(&super::WatchRoots::at(root), &event)?;
+            Ok(candidate)
+        };
+
+        let outcome = super::rebuild_workspace(&context, request, capture).await?;
+
+        assert_eq!(outcome, RebuildOutcome::Superseded);
+        assert_eq!(state.read().await.snapshot().0.epoch, before);
+        assert!(validation.take_pending().work.covers_whole_workspace());
         Ok(())
     }
 
@@ -13786,15 +13918,18 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A named directory event must reject bytes changed after the candidate was captured.
+    /// A named directory event never answers for bytes changed after the candidate was
+    /// captured: the candidate publishes under its own epoch, marked behind, and the next
+    /// whole capture holds the bytes.
     #[tokio::test]
-    async fn late_directory_events_reject_changed_captured_bytes() -> TestResult {
+    async fn late_directory_events_leave_changed_captured_bytes_behind() -> TestResult {
         let (directory, validation, state, _epoch, _invalidations) = observed_rewrite()?;
         let root = directory.path();
         fs::create_dir(root.join("fresh"))?;
         fs::write(root.join("fresh/lib.rs"), "pub fn before() {}\n")?;
         validation.observe_whole_workspace()?;
         let request = validation.take_pending();
+        let captured_epoch = validation.observed_epoch();
         let state = Arc::new(state);
         let blocking = BlockingExecutor::isolated(1, 60_000);
         let context = cancellation_context(root, &validation, &state, &blocking);
@@ -13810,7 +13945,14 @@ pub(crate) mod tests {
         };
         assert_eq!(
             super::rebuild_workspace(&context, request, capture).await?,
-            RebuildOutcome::Superseded
+            RebuildOutcome::Published
+        );
+        let (behind, _) = state.read().await.snapshot();
+        assert_eq!(behind.epoch, captured_epoch, "not the observed epoch");
+        assert_eq!(declarations_named(&behind, "latest")?, 0);
+        assert_eq!(
+            validation.superseded_after(behind.epoch),
+            Some(validation.observed_epoch())
         );
         let request = validation.take_pending();
         assert_eq!(
@@ -13819,6 +13961,7 @@ pub(crate) mod tests {
         );
         let (published, failure) = state.read().await.snapshot();
         assert!(failure.is_none());
+        assert_eq!(published.epoch, validation.observed_epoch());
         assert_eq!(declarations_named(&published, "latest")?, 1);
         assert_eq!(
             published_facts(&published)?,
