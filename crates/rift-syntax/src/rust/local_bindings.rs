@@ -376,9 +376,15 @@ pub(super) fn prepare(
         return;
     }
     let opaque_file = !facts.rust_root_macro_calls().is_empty();
-    let has_globs = facts.rust_uses().iter().any(|import| import.glob);
+    // An empty set does not allocate; files without glob imports pay nothing.
+    let glob_scopes = facts
+        .rust_uses()
+        .iter()
+        .filter(|import| import.glob)
+        .map(|import| import.scope)
+        .collect::<BTreeSet<_>>();
     let established_explicit = opaque_file
-        || has_globs
+        || !glob_scopes.is_empty()
         || !facts.unsupported_bindings().is_empty()
         || !facts.rust_textual_macro_calls().is_empty()
         || facts
@@ -399,7 +405,7 @@ pub(super) fn prepare(
         }
         if scopes.is_none()
             || symbol.item_range.end <= opaque_end
-            || (has_globs && glob_scope(symbol, elements, facts))
+            || (!glob_scopes.is_empty() && glob_scope(symbol, elements, &glob_scopes))
         {
             return symbol.is_rust_receiver_binding()
                 || symbol.is_rust_generic_parameter()
@@ -416,8 +422,13 @@ pub(super) fn prepare(
 }
 
 /// Imports are visible through lexical blocks, but never through a module boundary.
-/// Follow existing parent indices without allocating a scope table for each file.
-fn glob_scope(symbol: &SyntaxSymbol, elements: &[SyntaxElement], facts: &StaticFacts) -> bool {
+/// Follow existing parent indices from the symbol's innermost element; each step is
+/// one set lookup, so the check stays independent of the file's import count.
+fn glob_scope(
+    symbol: &SyntaxSymbol,
+    elements: &[SyntaxElement],
+    glob_scopes: &BTreeSet<ByteRange>,
+) -> bool {
     let Some(index) = elements
         .partition_point(|element| element.range.start <= symbol.item_range.start)
         .checked_sub(1)
@@ -426,11 +437,12 @@ fn glob_scope(symbol: &SyntaxSymbol, elements: &[SyntaxElement], facts: &StaticF
     };
     let mut current = elements.get(index);
     while let Some(element) = current {
-        if facts
-            .rust_uses()
-            .iter()
-            .any(|import| import.glob && import.scope == element.range)
-        {
+        if !element.range.encloses(symbol.item_range) {
+            // A preceding sibling's subtree; its module boundaries do not hold the symbol.
+            current = element.parent.and_then(|parent| elements.get(parent));
+            continue;
+        }
+        if glob_scopes.contains(&element.range) {
             return true;
         }
         if K::SourceFile.matches(element.kind)

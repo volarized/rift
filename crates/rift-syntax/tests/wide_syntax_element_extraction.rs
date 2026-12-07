@@ -407,3 +407,19 @@ fn many_link_reference_definitions_analyze_in_linear_time() {
         "every link reference definition must keep its link"
     );
 }
+
+#[test]
+fn rust_locals_under_a_glob_import_among_many_imports_analyze_in_linear_time() {
+    let provider = registry::provider_for_extension("rs").expect("Rust provider");
+    let build = |count| {
+        let imports = (0..count).map(|index| format!("use m::i{index};\n"));
+        let functions = (0..count).map(|index| format!("fn f{index}(x: u8) {{ let y = x; }}\n"));
+        std::iter::once("use e::*;\n".to_owned())
+            .chain(imports)
+            .chain(functions)
+            .collect::<String>()
+    };
+    let (document, functions) = analyze_linearly(provider, build, WIDE_SYNTAX_ELEMENT_LINES_MIN);
+    // The root glob restricts every parameter and local; only the functions remain.
+    assert_eq!(document.symbols().len(), functions);
+}
