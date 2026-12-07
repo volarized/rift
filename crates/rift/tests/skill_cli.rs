@@ -126,3 +126,53 @@ fn skill_install_remove_deletes_only_the_rift_folder() -> TestResult {
     assert!(skills.exists(), "the skills folder itself must stay");
     Ok(())
 }
+
+#[test]
+fn skill_install_refuses_a_file_at_the_rift_path_and_keeps_it() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let skills = root.join("skills");
+    fs::create_dir(&skills)?;
+    fs::write(skills.join("rift"), "not a skill folder")?;
+
+    for arguments in [
+        &["skill", "install", "--path", "skills"][..],
+        &["skill", "install", "--path", "skills", "--remove"][..],
+    ] {
+        let refused = rift(root, arguments)?;
+        assert!(!refused.status.success(), "{arguments:?} must refuse");
+        let stderr = String::from_utf8(refused.stderr)?;
+        assert!(
+            !stderr.contains("claude"),
+            "{arguments:?} must report without naming another command: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(skills.join("rift"))?,
+            "not a skill folder"
+        );
+    }
+    assert_eq!(entries(&skills)?, ["rift"]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn skill_install_remove_unlinks_a_symlinked_rift_folder_and_keeps_its_target() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let target = root.join("elsewhere");
+    fs::create_dir(&target)?;
+    fs::write(target.join("data"), "kept")?;
+    let skills = root.join("skills");
+    fs::create_dir(&skills)?;
+    std::os::unix::fs::symlink(&target, skills.join("rift"))?;
+
+    require_success(
+        &rift(root, &["skill", "install", "--path", "skills", "--remove"])?,
+        "skill install --remove",
+    )?;
+    assert!(entries(&skills)?.is_empty(), "the link itself must go");
+    assert_eq!(entries(&target)?, ["data"]);
+    assert_eq!(fs::read_to_string(target.join("data"))?, "kept");
+    Ok(())
+}
