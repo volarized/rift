@@ -217,6 +217,43 @@ impl RustSymbolKind {
     }
 }
 
+/// Qualified name of a whole-file Rust module declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray)]
+pub enum RustSourceModule {
+    /// The source root of a selected Cargo library.
+    LibraryRoot,
+    /// The checked source file of an out-of-line module.
+    ModuleSource,
+}
+
+impl RustSourceModule {
+    /// The qualified name this declaration carries.
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LibraryRoot => ".",
+            Self::ModuleSource => "..",
+        }
+    }
+
+    /// Parses the qualified name of a whole-file module declaration.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::VARIANTS
+            .iter()
+            .copied()
+            .find(|module| module.matches(text))
+    }
+
+    /// Compares one qualified name without classifying unrelated text.
+    #[must_use]
+    #[inline]
+    pub fn matches(self, text: &str) -> bool {
+        self.as_str() == text
+    }
+}
+
 /// Tree-sitter grammar syntax element kind interpreted by this module.
 ///
 /// Vocabulary comes from the `node-types.json` of the pinned

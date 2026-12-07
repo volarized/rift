@@ -217,6 +217,14 @@ fn package_rust_or_pattern_reads_keep_branch_scopes() {
 fn package_rust_one_line_callable_reads_keep_their_owner() {
     for (source, owner) in [
         (
+            "pub fn choose() -> u16 { let (left, right) = (2u16, 4u16); left + right }",
+            "#choose",
+        ),
+        (
+            "pub fn choose() -> u16 {\n    let (left, right) = (2u16, 4u16);\n    left + right\n}",
+            "#choose",
+        ),
+        (
             "pub fn choose() -> u16 { if let (left, right) = (2u16, 4u16) { return left + right; } 0 }",
             "#choose",
         ),
