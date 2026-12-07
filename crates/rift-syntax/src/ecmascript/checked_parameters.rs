@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{ByteRange, EcmaScriptSymbolKind, StaticBindingKind, StaticFacts, SyntaxSymbol};
+use crate::{
+    ByteRange, EcmaScriptNodeKind, EcmaScriptSymbolKind, StaticBindingKind, StaticFacts,
+    SyntaxSymbol,
+};
 
 pub(super) fn append_under_named_owner(
     symbols: &mut Vec<SyntaxSymbol>,
@@ -78,6 +81,8 @@ pub(super) fn append_under_checked_owner(
 }
 
 /// A repeated name can denote a separate binding or a `var` redeclaration of the parameter.
+/// A key of an object literal written in the function, `value` in `f({ value: 1 })`, binds
+/// nothing in the function's scope, so it never redeclares the parameter.
 pub(super) fn distinct_binding(
     symbols: &[SyntaxSymbol],
     facts: &StaticFacts,
@@ -95,14 +100,23 @@ pub(super) fn distinct_binding(
             .iter()
             .filter(|other| other.qualified_name == parameter.qualified_name)
             .all(|other| {
-                other
-                    .name_range
-                    .and_then(|name| facts.bindings().iter().find(|binding| binding.name == name))
-                    .is_some_and(|binding| {
-                        binding.scope != scope
-                            || (EcmaScriptSymbolKind::Variable.matches(other.kind)
-                                && binding.kind == StaticBindingKind::Local)
-                    })
+                is_literal_key(other)
+                    || other
+                        .name_range
+                        .and_then(|name| {
+                            facts.bindings().iter().find(|binding| binding.name == name)
+                        })
+                        .is_some_and(|binding| {
+                            binding.scope != scope
+                                || (EcmaScriptSymbolKind::Variable.matches(other.kind)
+                                    && binding.kind == StaticBindingKind::Local)
+                        })
             })
     })
+}
+
+/// A key of an object literal written with a value, `value` in `{ value: 1 }`.
+pub(super) fn is_literal_key(symbol: &SyntaxSymbol) -> bool {
+    EcmaScriptSymbolKind::Property.matches(symbol.kind)
+        && symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str())
 }

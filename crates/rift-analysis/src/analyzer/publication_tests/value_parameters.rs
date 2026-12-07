@@ -2727,3 +2727,40 @@ fn package_tsx_parameter_default_reads_1617() {
 fn package_javascript_parameter_default_reads_1617() {
     ecmascript_parameter_default_reads(2);
 }
+
+fn ecmascript_body_object_property_parameter(variant: usize) {
+    ecmascript_shadow_publication(
+        variant,
+        "export function choose(value) { const o = { value: 1 }; return value; }\n",
+        &[
+            ("value", 0, "choose/value"),
+            ("value: 1", 0, "choose/o/value"),
+        ],
+        &[("choose", "value", 2, "choose/value")],
+    );
+    ecmascript_shadow_publication(
+        variant,
+        "export function choose(value) { void ({ value: 1 }); return value; }\n",
+        &[("value", 0, "choose/value")],
+        &[("choose", "value", 2, "choose/value")],
+    );
+    ecmascript_shadow_publication(
+        variant,
+        "export class Box { pick(value) { void [{ value: 1 }]; return value; } }\n",
+        &[("value", 0, "Box/pick/value")],
+        &[("Box/pick", "value", 2, "Box/pick/value")],
+    );
+}
+
+#[test]
+fn package_typescript_body_object_property_parameter_1645() {
+    ecmascript_body_object_property_parameter(0);
+}
+#[test]
+fn package_tsx_body_object_property_parameter_1645() {
+    ecmascript_body_object_property_parameter(1);
+}
+#[test]
+fn package_javascript_body_object_property_parameter_1645() {
+    ecmascript_body_object_property_parameter(2);
+}

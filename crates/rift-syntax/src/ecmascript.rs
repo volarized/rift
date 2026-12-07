@@ -2951,6 +2951,24 @@ fn append_parameters(
         .filter(|symbol| rift_core::is_portable_name(&symbol.name))
         .map(|symbol| symbol.name_range)
         .collect::<BTreeSet<_>>();
+    // A retained parameter names its function's binding; a key of an object literal written in
+    // the function with the same spelling gives way to it rather than sharing its identity.
+    let held = parameters
+        .iter()
+        .filter(|symbol| {
+            retained.contains(&symbol.name_range)
+                && counts
+                    .get(symbol.qualified_name.as_str())
+                    .is_some_and(|&(declarations, _)| declarations > 1)
+        })
+        .map(|symbol| symbol.qualified_name.as_str())
+        .collect::<BTreeSet<_>>();
+    if !held.is_empty() {
+        symbols.retain(|symbol| {
+            !(checked_parameters::is_literal_key(symbol)
+                && held.contains(symbol.qualified_name.as_str()))
+        });
+    }
     symbols.extend(parameters.into_iter().filter_map(|mut symbol| {
         if !retained.contains(&symbol.name_range) {
             return None;
