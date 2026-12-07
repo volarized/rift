@@ -143,6 +143,24 @@ fn module_scoped_anchors(
     let mut physical = scopes.literal_properties(file, &withheld, anchors);
     physical.extend(lexical);
     physical.extend(private_local_identities(file, anchors, true));
+    // An exported module binding keeps its plain identity beside scoped shadows.
+    withheld.retain(|name| {
+        !physical.contains_key(*name)
+            || !file
+                .syntax
+                .export_bindings()
+                .unwrap_or_default()
+                .iter()
+                .any(|binding| {
+                    binding.local.is_some_and(|range| {
+                        usize::try_from(range.start)
+                            .ok()
+                            .zip(usize::try_from(range.end).ok())
+                            .and_then(|(start, end)| file.source.get(start..end))
+                            == Some(*name)
+                    })
+                })
+    });
     physical.extend(arguments);
     if input.release_version().is_some() {
         physical.extend(scopes.withheld_private_return_functions(file, &withheld, anchors));

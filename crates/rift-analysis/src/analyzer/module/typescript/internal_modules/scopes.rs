@@ -63,8 +63,11 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         .iter()
         .filter(|symbol| {
             symbol.declaration_ordinal > 0
-                && private_local_declaration(symbol)
                 && anchors.contains_key(&symbol.qualified_name)
+                && symbols.iter().any(|declaration| {
+                    declaration.qualified_name == symbol.qualified_name
+                        && private_local_declaration(declaration)
+                })
         })
         .map(|symbol| symbol.qualified_name.as_str())
         .collect::<BTreeSet<_>>();
@@ -77,14 +80,13 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
     };
     let exported = bindings
         .iter()
-        .flat_map(|binding| [binding.local, binding.exported])
-        .flatten()
+        .filter_map(|binding| binding.local)
         .filter_map(|range| binding_name(file.source, range))
         .collect::<BTreeSet<_>>();
     let mut named = BTreeMap::<&str, Vec<&SyntaxSymbol>>::new();
     for symbol in symbols {
         let name = symbol.qualified_name.as_str();
-        if repeated.contains(name) && !exported.contains(name) {
+        if repeated.contains(name) {
             named.entry(name).or_default().push(symbol);
         }
     }
@@ -96,7 +98,10 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
     let mut identities_by_name = BTreeMap::new();
     for (name, declarations) in named {
         if !declarations.iter().all(|symbol| {
-            private_local_declaration(symbol)
+            (private_local_declaration(symbol)
+                || (exported.contains(name)
+                    && symbol.container.is_none()
+                    && scopes.lexical(symbol, file.source) == scopes.source))
                 && symbol.container.as_deref().is_none_or(|container| {
                     symbols
                         .iter()
@@ -121,6 +126,13 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         }
         let identities = groups
             .into_iter()
+            .filter(|ordinals| {
+                !exported.contains(name)
+                    || !declarations.iter().any(|symbol| {
+                        ordinals.contains(&symbol.declaration_ordinal)
+                            && scopes.lexical(symbol, file.source) == scopes.source
+                    })
+            })
             .map(|ordinals| {
                 let identity = local_group_identity(first, ordinals.first().copied()?)?;
                 (!occupied.contains(&identity)).then_some((ordinals, identity))

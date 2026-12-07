@@ -5124,13 +5124,9 @@ fn typescript_typed_patterns_keep_bindings_apart_from_the_written_type() {
     found
         .validate_facts()
         .expect("physical typed binding facts");
-    let property = found
-        .declarations
-        .iter()
-        .find(|row| {
-            declaration_ends_with(row.symbol.as_str(), "pick/key") && row.source == "key: string"
-        })
-        .expect("existing annotation declaration");
+    assert!(found.declarations.iter().all(|row| {
+        !declaration_ends_with(row.symbol.as_str(), "pick/key") && row.source != "key: string"
+    }));
     for name in ["label", "item"] {
         let start = SOURCE.find(name).expect("written pattern token");
         let suffix = format!("pick/{name}");
@@ -5143,7 +5139,6 @@ fn typescript_typed_patterns_keep_bindings_apart_from_the_written_type() {
                     && row.source == name
             })
             .expect("written typed parameter binding");
-        assert_ne!(parameter.symbol, property.symbol);
         assert!(found.objects.iter().any(|row| {
             row.fqdn.as_ref() == Some(&parameter.symbol)
                 && row
