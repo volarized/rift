@@ -12,6 +12,7 @@ use std::path::Path;
 use global_api::{FixtureOptions, GlobalFixture, NAMED_POSITIONS, SymbolFixture};
 use rift_history::fixture::{commit_all_at, git, init};
 use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::revision::Revision;
 use rmcp::{RoleClient, model::ReadResourceRequestParams, service::RunningService};
 use serde_json::{Map, Value, json};
 use workspace_client::{
@@ -732,6 +733,185 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     Ok(())
 }
 
+/// The protocol's `is_tree_revision` grammar is exactly `<origin>.<serial>`:
+/// a 16-character hex store identity and a decimal publication counter, with no
+/// content digest. Normalize these transient fields while keeping stores distinct,
+/// equal revisions equal, and serial order within each store intact. Commits,
+/// releases, and all fixture content remain exact.
+fn normalize_tree_revisions(value: &mut Value) {
+    let mut stores: Vec<(String, Vec<u64>)> = Vec::new();
+    visit_revisions(value, &mut |revision| {
+        if let Some((origin, serial)) = tree_revision_parts(revision) {
+            if let Some((_, serials)) = stores.iter_mut().find(|(known, _)| known == origin) {
+                serials.push(serial);
+            } else {
+                stores.push((origin.to_owned(), vec![serial]));
+            }
+        }
+    });
+    for (_, serials) in &mut stores {
+        serials.sort_unstable();
+        serials.dedup();
+    }
+    visit_revisions(value, &mut |revision| {
+        if let Some((origin, serial)) = tree_revision_parts(revision) {
+            let (store, (_, serials)) = stores
+                .iter()
+                .enumerate()
+                .find(|(_, (known, _))| known == origin)
+                .expect("collected store");
+            let rank = serials.binary_search(&serial).expect("collected serial");
+            let prefix = if revision.starts_with("rift://revision/tree/") {
+                "rift://revision/tree/"
+            } else {
+                ""
+            };
+            *revision = format!("{prefix}{:016x}.{rank}", store + 1);
+        }
+    });
+}
+
+fn tree_revision_parts(revision: &str) -> Option<(&str, u64)> {
+    let tree = revision
+        .strip_prefix("rift://revision/tree/")
+        .unwrap_or(revision);
+    Revision::tree(tree).ok()?;
+    let (origin, serial) = tree.split_once('.')?;
+    Some((origin, serial.parse().ok()?))
+}
+
+fn visit_revisions(value: &mut Value, visit: &mut impl FnMut(&mut String)) {
+    match value {
+        Value::Object(fields) => {
+            if let Some(Value::String(revision)) = fields.get_mut("revision") {
+                visit(revision);
+            }
+            for value in fields.values_mut() {
+                visit_revisions(value, visit);
+            }
+        }
+        Value::Array(items) => {
+            for value in items {
+                visit_revisions(value, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_generated_capture(artifact: &Path, generated: &str) -> TestResult {
+    let previous = fs::read_to_string(artifact).map_err(|error| {
+        format!(
+            "cannot read docs example capture {}: {error}. Run cargo xtask docs-examples generate",
+            artifact.display()
+        )
+    })?;
+    if previous != generated {
+        return Err("docs example capture differs. Run cargo xtask docs-examples generate".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn tree_revision_normalization_preserves_content() {
+    let capture = |first: &str, second: &str| {
+        let mut value = json!({
+            "map": {"revision": first, "configuration_revision": "0123abcd"},
+            "queries": [
+                {"revision": format!("rift://revision/tree/{first}"), "source": "pub fn example() {}"},
+                {"arguments": {"revision": format!("rift://revision/tree/{second}")},
+                 "json": {"revision": format!("rift://revision/tree/{second}")}},
+                {"revision": "rift://revision/git/HEAD"},
+                {"revision": "rift://revision/cargo/demo@1.0.0"},
+                {"revision": "invalid"},
+                {"revision": {"type": "literal", "value": first}}
+            ]
+        });
+        normalize_tree_revisions(&mut value);
+        value
+    };
+    let first = capture("0123456789abcdef.100", "fedcba9876543210.200");
+    let mut second = capture("1111111111111111.300", "2222222222222222.400");
+    // A literal named revision is content, even if it looks like a tree token.
+    assert_ne!(first["queries"][5], second["queries"][5]);
+    second["queries"][5] = first["queries"][5].clone();
+    assert_eq!(first, second);
+    assert_eq!(first["map"]["revision"], "0000000000000001.0");
+    assert_eq!(
+        first["queries"][0]["revision"],
+        "rift://revision/tree/0000000000000001.0"
+    );
+    assert_eq!(
+        first["queries"][1]["arguments"]["revision"],
+        "rift://revision/tree/0000000000000002.0"
+    );
+    assert_eq!(
+        first["queries"][1]["arguments"],
+        first["queries"][1]["json"]
+    );
+    assert_eq!(first["queries"][2]["revision"], "rift://revision/git/HEAD");
+    assert_eq!(
+        first["queries"][3]["revision"],
+        "rift://revision/cargo/demo@1.0.0"
+    );
+    assert_eq!(first["queries"][4]["revision"], "invalid");
+    second["queries"][0]["source"] = json!("pub fn changed() {}");
+    assert_ne!(first, second);
+}
+
+#[test]
+fn tree_revision_normalization_preserves_commit_and_release_revisions() {
+    for revision in [
+        "0123456789abcdef0123456789abcdef01234567",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "rift://revision/git/0123456789abcdef0123456789abcdef01234567",
+        "cargo/demo@1.0.0",
+        "rift://revision/cargo/demo@1.0.0",
+    ] {
+        assert!(Revision::tree(revision).is_err());
+        let mut value = json!({"revision": revision});
+        normalize_tree_revisions(&mut value);
+        assert_eq!(value["revision"], revision);
+    }
+}
+
+#[test]
+fn capture_check_rejects_swapped_tree_publication_order() -> TestResult {
+    let capture = |newer: u64, older: u64| {
+        let mut value = json!([
+            {"revision": format!("rift://revision/tree/0123456789abcdef.{newer}")},
+            {"revision": format!("rift://revision/tree/0123456789abcdef.{older}")},
+        ]);
+        normalize_tree_revisions(&mut value);
+        serde_json::to_string_pretty(&value).expect("serialize revisions")
+    };
+    let directory = tempfile::tempdir()?;
+    let artifact = directory.path().join("examples.json");
+    fs::write(&artifact, capture(200, 100))?;
+    check_generated_capture(&artifact, &capture(400, 300))?;
+    check_generated_capture(&artifact, &capture(10, 9))?;
+    assert!(check_generated_capture(&artifact, &capture(300, 400)).is_err());
+    Ok(())
+}
+
+#[test]
+fn capture_check_requires_the_generated_file_and_exact_content() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let artifact = directory.path().join("examples.json");
+    let error = check_generated_capture(&artifact, "captured content\n")
+        .expect_err("a missing capture must fail check mode");
+    assert!(
+        error
+            .to_string()
+            .contains("Run cargo xtask docs-examples generate")
+    );
+    assert!(!artifact.exists());
+    fs::write(&artifact, "captured content\n")?;
+    check_generated_capture(&artifact, "captured content\n")?;
+    assert!(check_generated_capture(&artifact, "changed content\n").is_err());
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "run with cargo xtask docs-examples"]
 async fn capture_docs_examples() -> TestResult {
@@ -785,9 +965,9 @@ async fn capture_docs_examples() -> TestResult {
             })
         })
         .collect();
-    let generated =
-        serde_json::to_string_pretty(&json!({ "map": map, "queries": queries, "files": files }))?
-            + "\n";
+    let mut capture = json!({ "map": map, "queries": queries, "files": files });
+    normalize_tree_revisions(&mut capture);
+    let generated = serde_json::to_string_pretty(&capture)? + "\n";
     assert!(
         !generated
             .chars()
@@ -796,13 +976,7 @@ async fn capture_docs_examples() -> TestResult {
     );
     match mode.as_str() {
         "generate" => fs::write(&artifact, generated)?,
-        "check" => {
-            if fs::read_to_string(&artifact)? != generated {
-                return Err(
-                    "docs example capture differs. Run cargo xtask docs-examples generate".into(),
-                );
-            }
-        }
+        "check" => check_generated_capture(&artifact, &generated)?,
         _ => return Err("expected RIFT_DOCS_EXAMPLES=generate or check".into()),
     }
     drop(directory);
