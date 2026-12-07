@@ -258,7 +258,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.provider.composition_missing_output",
                 "rift.provider.composition_stage_not_found",
                 "rift.provider.composition_type_mismatch",
-                "rift.ranking.fusion_constant_invalid",
                 "rift.ranking.ranking_weights_invalid",
                 "rift.search.graph_limit_zero",
                 "rift.syntax.zero_limit",

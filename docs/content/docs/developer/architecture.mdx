@@ -685,9 +685,9 @@ nothing here, because it reaches the full-text ranking through its own input.
 Each ranking scores in units nothing converts between: a match class and a BM25 rank. What they
 agree on is the position they put a candidate in, so fusion reads positions
 alone and combines them by weighted reciprocal rank.
-[`[search.ranking]`](/docs/developer/configuration#search) carries that decision: `fusion_k`
-sets how sharply a top rank counts, and `identifier_weight` and `lexical_weight` set each input's
-share. Only the inputs that answered take part.
+[`[search.ranking]`](/docs/developer/configuration#search) carries that decision:
+`identifier_weight` and `lexical_weight` set each input's share, and a rank constant of 60
+flattens the head of each input. Only the inputs that answered take part.
 Several selected indexes may each contribute one kind. That kind's share then splits among
 them, so reaching for the global index does not double what full-text matching is worth.
 

@@ -50,7 +50,6 @@ fn weights() -> TestResult<RankingWeights> {
     Ok(RankingWeights::new(
         ranking.identifier_weight,
         ranking.lexical_weight,
-        60,
     )?)
 }
 

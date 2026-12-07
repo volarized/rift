@@ -116,8 +116,9 @@ fn stale_identity() -> ProductIdentity {
 /// fixture that reads none of their answers pins its package context.
 const PROBES_DISABLED: &str = "[dependencies]\nresolution = \"static\"\n";
 
-/// A workspace fixture: one Rust source and a `rift.toml` that turns the version probes off, whose `[server]` idle timeout reaps any orphaned
-/// server within a minute, and whose server binds an [`assigned_port`].
+/// A workspace fixture: one Rust source and a `rift.toml` that turns the version probes
+/// off, whose `[server]` idle timeout reaps any orphaned server within a minute, and whose
+/// server binds an [`assigned_port`].
 fn workspace() -> TestResult<tempfile::TempDir> {
     workspace_with_server_keys(&format!("port = {}\n", assigned_port()?))
 }

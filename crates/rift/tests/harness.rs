@@ -149,11 +149,11 @@ pub(crate) fn rust_engine_workspace() -> TestResult<tempfile::TempDir> {
 /// `rift-mcp`'s `tests/hermetic_search.rs` does.
 const PROBES_DISABLED: &str = "[dependencies]\nresolution = \"static\"\n";
 
-/// One fixture workspace holding `files` and a `rift.toml` carrying the orphan-safety idle timeout, the request bounds
-/// [`FIXTURE_READINESS_TIMEOUT`] and [`FIXTURE_WORKER_QUEUE_TIMEOUT`], and
-/// `extra_toml` - an LSP configuration, a `[source]` policy, or another
-/// table a case needs beyond what every fixture already carries. It runs no
-/// version probe; see [`PROBES_DISABLED`].
+/// One fixture workspace holding `files` and a `rift.toml` carrying the orphan-safety idle
+/// timeout, the request bounds [`FIXTURE_READINESS_TIMEOUT`] and
+/// [`FIXTURE_WORKER_QUEUE_TIMEOUT`], and `extra_toml` - an LSP configuration, a `[source]`
+/// policy, or another table a case needs beyond what every fixture already carries. It runs
+/// no version probe; see [`PROBES_DISABLED`].
 pub(crate) fn laid_out_workspace(
     files: &[(&str, &str)],
     extra_toml: &str,

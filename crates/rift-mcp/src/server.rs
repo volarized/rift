@@ -423,7 +423,7 @@ fn lexical_index_limits(search: &SearchConfiguration) -> LexicalIndexLimits {
 /// than an operating failure.
 fn ranking_weights(search: &SearchConfiguration) -> RankingWeights {
     let ranking = &search.ranking;
-    RankingWeights::new(ranking.identifier_weight, ranking.lexical_weight, 60)
+    RankingWeights::new(ranking.identifier_weight, ranking.lexical_weight)
         .unwrap_or_else(|error| unreachable!("accepted ranking shares must fuse: error={error}"))
 }
 
@@ -11701,7 +11701,6 @@ done
             (weights.share(RankingInputKind::Lexical) - search.ranking.lexical_weight).abs()
                 < f64::EPSILON
         );
-        assert_eq!(weights.fusion_k(), 60);
     }
 
     /// The shares `[search.ranking]` ships, for the ranking cases that fuse a store

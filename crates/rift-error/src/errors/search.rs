@@ -1,7 +1,6 @@
 error_namespace! {
     search;
 
-
     graph_dataset_limit {
         message = "graph dataset needs {required} {bound}, exceeding accepted limit {limit}",
         action = "narrow the facts the dataset is built from below {limit} {bound} and retry",
@@ -28,12 +27,6 @@ error_namespace! {
             bound: required(string),
         },
     }
-
-
-
-
-
-
 
     query_answer_limit {
         message = "SPARQL answer needs more than {limit} {bound}",
@@ -109,9 +102,5 @@ error_namespace! {
             source: optional(source),
         },
     }
-
-
-
-
 
 }

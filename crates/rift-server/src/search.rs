@@ -1835,7 +1835,7 @@ mod tests {
     /// The shares `[search.ranking]` fuses under when an operator sets none.
     fn configured_weights() -> RankingWeights {
         let ranking = RankingConfiguration::default();
-        RankingWeights::new(ranking.identifier_weight, ranking.lexical_weight, 60)
+        RankingWeights::new(ranking.identifier_weight, ranking.lexical_weight)
             .expect("the configured shares must fuse")
     }
 
