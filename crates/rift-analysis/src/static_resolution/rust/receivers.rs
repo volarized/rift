@@ -204,6 +204,10 @@ impl<'source> Namespaces<'source> {
                     }
                 }
                 (ArgumentPart::Token(argument), ArgumentPart::Token(parameter)) => {
+                    // Parameters in token runs have no structural binding position.
+                    if type_parameter(declared.0, *parameter, work) {
+                        return None;
+                    }
                     let left = self.edge_type_target(site.0, *argument, work);
                     let right = self.edge_type_target(declared.0, *parameter, work);
                     match (left, right) {
@@ -247,13 +251,12 @@ impl<'source> Namespaces<'source> {
                 return Some(site);
             };
             let file = self.source_files.get(alias.file.path.as_str())?;
-            site = (
-                file,
-                file.declared_types
-                    .get(&alias.symbol.name_range?)
-                    .copied()
-                    .flatten()?,
-            );
+            let name = alias.symbol.name_range?;
+            // Generic aliases require substitution, including unused or defaulted parameters.
+            if site.0.text(site.1)?.contains('<') || arguments_after(file, name, work).is_some() {
+                return None;
+            }
+            site = (file, file.declared_types.get(&name).copied().flatten()?);
         }
         None
     }

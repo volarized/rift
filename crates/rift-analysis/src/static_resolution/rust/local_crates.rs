@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use rift_core::ProjectPath;
 use rift_syntax::{RustAttribute, StaticCall};
 
-use super::{File, Namespaces, Target, Work};
+use super::{ArgumentSite, File, Namespaces, Target, Work};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::cargo_library_target;
 
@@ -118,8 +118,12 @@ impl<'source> Namespaces<'source> {
         if file.blocked(position, work) {
             return None;
         }
-        let mut path =
-            self.spelled_path(file, position, file.text(call.callee_range)?, true, work)?;
+        let text = file.text(call.callee_range)?;
+        let parts = super::path_segments(text.strip_prefix("::").unwrap_or(text), work);
+        let site = parts.as_deref().map_or(ArgumentSite::Unknown, |parts| {
+            super::owner_site(file, call.callee_range, parts)
+        });
+        let mut path = self.spelled_parts(file, position, parts.as_deref()?, true, work)?;
         let (head, tail) = path.split_first_mut()?;
         if tail.is_empty() {
             return None;
@@ -133,7 +137,7 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         head.clone_from(target);
-        self.extern_local_callee(file, call, &path, work)
+        self.extern_local_callee(file, call, &path, site, work)
     }
 }
 

@@ -773,6 +773,26 @@ fn disjoint_implementation_calls_with_unknown_or_overlapping_arguments_stay_unre
             "s.written",
         ),
         (
+            "type Pair<X> = (X, X); impl Slot<(u8, u8)> { pub fn written(&self) {} } impl Slot<u16> { pub fn written(&self) {} }",
+            "pub fn read(s: Slot<Pair<u8>>) { s.written(); }",
+            "s.written",
+        ),
+        (
+            "type Byte<X> = u8; impl Slot<u8> { pub fn written(&self) {} } impl Slot<u16> { pub fn written(&self) {} }",
+            "pub fn read(s: Slot<Byte<u16>>) { s.written(); }",
+            "s.written",
+        ),
+        (
+            "impl<T> Slot<[T; 4]> { pub fn written(&self) {} } impl Slot<[u8; 4]> { pub fn written(&self) {} }",
+            "pub fn read(s: Slot<[u8; 4]>) { s.written(); }",
+            "s.written",
+        ),
+        (
+            "impl<T> Slot<*const T> { pub fn written(&self) {} } impl Slot<*const u8> { pub fn written(&self) {} }",
+            "pub fn read(s: Slot<*const u8>) { s.written(); }",
+            "s.written",
+        ),
+        (
             "type Byte = Other; type Other = Byte; impl Slot<u8> { pub fn written(&self) {} } impl Slot<u16> { pub fn written(&self) {} }",
             "pub fn read(s: Slot<Byte>) { s.written(); }",
             "s.written",
@@ -994,5 +1014,33 @@ fn argument_facet_aliases_use_their_declaration_scope() {
         "pub struct Slot<T>(T); mod types { type Inner = u8; pub type Byte = Inner; } use types::Byte; type Inner = u16; impl Slot<u8> { pub fn get(&self) -> u8 { 1 } } impl Slot<u16> { pub fn get(&self) -> u8 { 2 } } pub fn read(x: Slot<Byte>) { x.get(); }",
         "x.get()",
         "pub fn get(&self) -> u8 { 1 }",
+    );
+}
+
+#[test]
+fn argument_facet_generic_impl_alias_stays_unresolved() {
+    let source = "pub struct Slot<T>(T); type Pair<X> = (X, u8); impl Slot<Pair<u16>> { pub fn get(&self) -> u8 { 1 } } impl Slot<u32> { pub fn get(&self) -> u8 { 2 } } pub fn read(x: Slot<(u8, u8)>) { x.get(); }";
+    let analysis = fixture::package_result_with_metadata(
+        ShippedLanguage::Rust,
+        vec![("src/lib.rs", source)],
+        None,
+        Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+    )
+    .expect("Rust package");
+    let publication = analysis.publication();
+    assert_eq!(
+        publication
+            .declarations
+            .iter()
+            .filter(|row| row.symbol.as_str() == format!("{ROOT}#Slot/get"))
+            .count(),
+        2,
+    );
+    assert!(
+        !publication
+            .edges
+            .iter()
+            .any(|edge| edge.kinds == [EdgeKind::Calls]),
+        "a generic impl alias must not select either facet"
     );
 }

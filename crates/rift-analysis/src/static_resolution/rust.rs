@@ -956,6 +956,20 @@ impl<'source> Namespaces<'source> {
         value: bool,
         work: &mut Work,
     ) -> Option<Vec<String>> {
+        let text = text.strip_prefix("::").unwrap_or(text);
+        let parts = path_segments(text, work)?;
+        self.spelled_parts(file, position, &parts, value, work)
+    }
+
+    /// Resolve already parsed path segments through the file's use declarations.
+    fn spelled_parts(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        parts: &[&str],
+        value: bool,
+        work: &mut Work,
+    ) -> Option<Vec<String>> {
         let range = ByteRange {
             start: position,
             end: position,
@@ -963,8 +977,6 @@ impl<'source> Namespaces<'source> {
         if file.conditional(range, work) {
             return None;
         }
-        let text = text.strip_prefix("::").unwrap_or(text);
-        let parts = path_segments(text, work)?;
         let (head, tail) = parts.split_first()?;
         let accepts = if value && tail.is_empty() {
             is_value_binding
