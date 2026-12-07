@@ -692,7 +692,8 @@ fn ecmascript_shadow_modules(
             .declarations
             .iter()
             .filter(|row| {
-                row.source.starts_with("value")
+                declarations.iter().any(|(text, _, _)| row.source == *text)
+                    || row.source.starts_with("value")
                     || row.source.starts_with("function value")
                     || row.source.starts_with("class value")
                     || row.source.starts_with("get value")
@@ -3128,6 +3129,9 @@ fn typescript_overload_implementation_locals(variant: usize, internal: bool) {
         variant,
         SOURCE,
         &[
+            ("a", 0, "choose/$overload%230/a"),
+            ("a", 1, "choose/$overload%231/a"),
+            ("a", 2, "choose/$overload%232/a"),
             ("value = 1", 0, "choose/value%230"),
             ("value = 2", 0, "choose/value%231"),
         ],
@@ -3158,4 +3162,73 @@ fn package_tsx_overload_implementation_locals_entry_1656() {
 #[test]
 fn package_tsx_overload_implementation_locals_internal_1656() {
     typescript_overload_implementation_locals(1, true);
+}
+
+fn typescript_class_overload_implementation_locals(
+    variant: usize,
+    internal: bool,
+    abstract_method: bool,
+) {
+    let source = if abstract_method {
+        "export abstract class C { abstract m(a: number): number; abstract m(a: string): string; m(a: unknown) { { let value = 1; void value; } return [a].map(() => { let value = 2; return value; }); } }"
+    } else {
+        "export class C { m(a: number): number; m(a: string): string; m(a: unknown) { { let value = 1; void value; } return [a].map(() => { let value = 2; return value; }); } }"
+    };
+    ecmascript_shadow_modules(
+        variant,
+        source,
+        &[
+            ("a", 0, "C/m/$overload%230/a"),
+            ("a", 1, "C/m/$overload%231/a"),
+            ("a", 2, "C/m/$overload%232/a"),
+            ("value = 1", 0, "C/m/value%230"),
+            ("value = 2", 0, "C/m/value%231"),
+        ],
+        &[
+            ("C/m", "value", 1, "C/m/value%230"),
+            ("C/m", "a", 3, "C/m/$overload%232/a"),
+            ("C/m", "value", 3, "C/m/value%231"),
+        ],
+        &[internal],
+    );
+}
+
+#[test]
+fn package_typescript_class_overload_implementation_locals_entry_1656() {
+    typescript_class_overload_implementation_locals(0, false, false);
+}
+
+#[test]
+fn package_typescript_class_overload_implementation_locals_internal_1656() {
+    typescript_class_overload_implementation_locals(0, true, false);
+}
+
+#[test]
+fn package_tsx_class_overload_implementation_locals_entry_1656() {
+    typescript_class_overload_implementation_locals(1, false, false);
+}
+
+#[test]
+fn package_tsx_class_overload_implementation_locals_internal_1656() {
+    typescript_class_overload_implementation_locals(1, true, false);
+}
+
+#[test]
+fn package_typescript_abstract_class_overload_implementation_locals_entry_1656() {
+    typescript_class_overload_implementation_locals(0, false, true);
+}
+
+#[test]
+fn package_typescript_abstract_class_overload_implementation_locals_internal_1656() {
+    typescript_class_overload_implementation_locals(0, true, true);
+}
+
+#[test]
+fn package_tsx_abstract_class_overload_implementation_locals_entry_1656() {
+    typescript_class_overload_implementation_locals(1, false, true);
+}
+
+#[test]
+fn package_tsx_abstract_class_overload_implementation_locals_internal_1656() {
+    typescript_class_overload_implementation_locals(1, true, true);
 }

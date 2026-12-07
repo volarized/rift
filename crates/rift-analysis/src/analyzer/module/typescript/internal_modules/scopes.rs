@@ -109,8 +109,7 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
                         // Overload signatures do not own implementation locals.
                         .filter(|owner| {
                             owner.qualified_name == container
-                                && owner.syntax_element_kind
-                                    != Some(EcmaScriptNodeKind::FunctionSignature.as_str())
+                                && !overload_signature(owner.syntax_element_kind)
                         })
                         .count()
                         == 1
@@ -157,6 +156,16 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         identities_by_name.insert(name.to_owned(), overrides);
     }
     identities_by_name
+}
+
+fn overload_signature(kind: Option<&str>) -> bool {
+    [
+        EcmaScriptNodeKind::FunctionSignature.as_str(),
+        EcmaScriptNodeKind::MethodSignature.as_str(),
+        EcmaScriptNodeKind::AbstractMethodSignature.as_str(),
+    ]
+    .into_iter()
+    .any(|signature| kind == Some(signature))
 }
 
 /// Separates the static and instance declarations of one written class member name.
