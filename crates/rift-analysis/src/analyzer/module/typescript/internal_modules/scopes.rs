@@ -84,7 +84,7 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
     let mut named = BTreeMap::<&str, Vec<&SyntaxSymbol>>::new();
     for symbol in symbols {
         let name = symbol.qualified_name.as_str();
-        if repeated.contains(name) && !exported.contains(name) {
+        if repeated.contains(name) {
             named.entry(name).or_default().push(symbol);
         }
     }
@@ -96,7 +96,10 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
     let mut identities_by_name = BTreeMap::new();
     for (name, declarations) in named {
         if !declarations.iter().all(|symbol| {
-            private_local_declaration(symbol)
+            (private_local_declaration(symbol)
+                || (exported.contains(name)
+                    && symbol.container.is_none()
+                    && scopes.lexical(symbol, file.source) == scopes.source))
                 && symbol.container.as_deref().is_none_or(|container| {
                     symbols
                         .iter()
@@ -121,6 +124,13 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         }
         let identities = groups
             .into_iter()
+            .filter(|ordinals| {
+                !exported.contains(name)
+                    || !declarations.iter().any(|symbol| {
+                        ordinals.contains(&symbol.declaration_ordinal)
+                            && scopes.lexical(symbol, file.source) == scopes.source
+                    })
+            })
             .map(|ordinals| {
                 let identity = local_group_identity(first, ordinals.first().copied()?)?;
                 (!occupied.contains(&identity)).then_some((ordinals, identity))
