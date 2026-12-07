@@ -388,8 +388,12 @@ impl CliError {
         }
         lines.push(StatusLine::bare());
         lines.push(StatusLine::bare().plain(format!("    code: {}", self.code())));
-        if !error.action().is_empty() {
-            let hint = format!("hint: {}", error.action());
+        if style.verbosity == Verbosity::Verbose {
+            lines.push(StatusLine::bare().plain(format!("    slug: {}", self.slug())));
+        }
+        let action = error.visible_action();
+        if !action.is_empty() {
+            let hint = format!("hint: {action}");
             lines.push(if color {
                 StatusLine::bare().plain("    ").styled(Role::Success, hint)
             } else {
@@ -443,7 +447,7 @@ pub(crate) struct ErrorDocument {
 /// What failed, as the error registry names it.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 struct ErrorFields {
-    /// The short command code `error[..]` prints.
+    /// The command code the `code:` line prints.
     code: String,
     /// The registry slug.
     slug: String,
@@ -1409,6 +1413,26 @@ mod tests {
     }
 
     #[test]
+    fn an_error_tree_redacts_sensitive_values_in_its_hint() {
+        let error = CliError::Index(rift_error::RiftError::new(
+            rift_error::ErrorSlug::new("rift.cli.index_sync_failed"),
+            "Failed to synchronize workspace",
+            "Rotate secret before retrying.",
+            vec![rift_error::ErrorContext::with_flags(
+                "token", "secret", false, true,
+            )],
+        ));
+        assert_eq!(
+            error.rendered(),
+            concat!(
+                "[error] Failed to synchronize workspace\n\n",
+                "    code: index_sync_failed\n",
+                "    hint: Rotate [redacted] before retrying.\n",
+            )
+        );
+    }
+
+    #[test]
     fn an_error_tree_uses_the_glyph_fallback() {
         let style = super::OutputStyle {
             glyphs: false,
@@ -1446,7 +1470,7 @@ mod tests {
     }
 
     #[test]
-    fn a_verbose_error_tree_has_no_debug_fields() {
+    fn a_verbose_error_tree_adds_the_registry_slug_after_the_code() {
         let style = super::OutputStyle {
             verbosity: super::Verbosity::Verbose,
             ..super::OutputStyle::plain()
@@ -1454,7 +1478,14 @@ mod tests {
         let error = tree_error(true, true);
         assert_eq!(
             super::style::rendered(&error.lines(style), style),
-            error.rendered()
+            concat!(
+                "[error] Failed to synchronize workspace\n",
+                "|-> Another process is already serving this workspace.\n",
+                "`-> Could not acquire exclusive server lock.\n\n",
+                "    code: index_sync_failed\n",
+                "    slug: rift.cli.index_sync_failed\n",
+                "    hint: Connect to the running server or stop it first.\n",
+            )
         );
     }
 

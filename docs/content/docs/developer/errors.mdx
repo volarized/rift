@@ -61,8 +61,8 @@ including with `--color always`. Terminals without glyph support also use the AS
     hint: Connect to the running server or stop it first.
 ```
 
-Errors without causes omit the branches. Verbose output uses the same tree, without debug
-fields or stack traces. JSON failures keep the existing document with `command` and
+Errors without causes omit the branches. Verbose output adds the registry `slug:` line
+after `code:`. JSON failures keep the existing document with `command` and
 `error` fields, including the code, slug, message, and causes.
 
 ## Registry
