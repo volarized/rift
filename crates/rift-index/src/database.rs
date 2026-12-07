@@ -530,20 +530,22 @@ impl WorkspaceDatabase {
         }
         .await;
         if opened.is_err() {
-            let _ = thread.stop_before_serving().await;
+            // The refused open joins its worker, so the owner is released before the
+            // refusal answers. The open's own busy-wait budget bounds the stop.
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(u64::from(pool.busy_timeout_ms()));
+            if let Err(failure) = thread.stop(deadline).await {
+                let error = failure.into_error();
+                rift_tracing::warn!(
+                    component = "storage",
+                    operation = "database.close",
+                    database = name.label(),
+                    %error,
+                    "SQLite worker of a refused database open did not stop cleanly"
+                );
+            }
         }
         opened
-    }
-
-    /// Closes storage for a workspace that was refused before serving.
-    ///
-    /// # Errors
-    /// Returns an index database failure if the worker panicked while stopping.
-    pub async fn shutdown_before_serving(&self) -> Result<(), RiftError> {
-        self.thread
-            .stop_before_serving()
-            .await
-            .map_err(|source| self.failed(source))
     }
 
     /// Records the pool's connections, its bound, and its waiting checkouts.

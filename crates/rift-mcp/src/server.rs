@@ -442,8 +442,8 @@ fn index_supervisor_context(
     published: &Arc<RwLock<IndexState>>,
     validation: &Arc<IndexValidation>,
     blocking: &BlockingExecutor,
-    population: Option<&PopulationLane>,
-    lexical: Option<&LexicalLane>,
+    population: &PopulationLane,
+    lexical: &LexicalLane,
 ) -> IndexSupervisorContext {
     IndexSupervisorContext {
         root: root.to_path_buf(),
@@ -451,8 +451,8 @@ fn index_supervisor_context(
         published: Arc::clone(published),
         validation: Arc::clone(validation),
         blocking: blocking.clone(),
-        population: population.cloned(),
-        lexical: lexical.cloned(),
+        population: Some(population.clone()),
+        lexical: Some(lexical.clone()),
     }
 }
 
@@ -1883,8 +1883,8 @@ impl RiftMcp {
             &published,
             &validation,
             &blocking,
-            Some(&population),
-            Some(&lexical),
+            &population,
+            &lexical,
         );
         let supervisor_cancellation = Arc::new(validation.cancellation.clone().drop_guard());
         let (definitions, bindings) = startup_configuration.lsp_runtime_configuration();
@@ -2945,8 +2945,8 @@ impl RiftMcp {
     ///
     /// The publication holds the text the matcher verifies, so the store only narrows
     /// which files are read: a pattern the read path refuses, one with no prefilter, a
-    /// store that could not open or handed the read no pooled connection within
-    /// `[search] busy_timeout`, and a store that does not hold the captured tree all
+    /// store that handed the read no pooled connection within `[search] busy_timeout`,
+    /// and a store that does not hold the captured tree all
     /// leave the read path to verify every held file, and the answer is complete either
     /// way. Nothing waits for a lexical commit in flight or for the lexical lane's trigram
     /// batches: the rows the trigram index lacks ride the selection, and the read path
@@ -10221,8 +10221,7 @@ done
     }
 
     /// A `pattern` search whose trigram read meets a pool with no free connection answers
-    /// from every held file, as it does when the store could not open, instead of refusing
-    /// the request.
+    /// from every held file instead of refusing the request.
     #[tokio::test]
     async fn a_pattern_search_with_no_pooled_connection_verifies_every_held_file() -> TestResult {
         let directory = tempfile::tempdir()?;

@@ -546,8 +546,8 @@ through [rusqlite](https://github.com/rusqlite/rusqlite) directly, as the histor
 An elected server opens the metrics database first, then the index database, so the index
 database's open lands as a record.
 
-Each open stands alone. A refused index database emits a `database.open` warning and the server
-starts without it, while logs keep recording and `rift server logs` prints that warning.
+Each open stands alone. An index database that cannot open refuses startup with
+`index.database_failed`, and the metrics writer closes before the refusal answers.
 
 <VersionBadge version="v0.0.47" />
 

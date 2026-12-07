@@ -104,8 +104,19 @@ impl WorkspaceStorage {
         let database = match open_index_database(root, &directory, owner).await {
             Ok(database) => database,
             Err(error) => {
-                if let Some(logs) = logs {
-                    let _ = logs.shutdown_before_serving().await;
+                // The metrics writer holds the owner: the refusal answers once it closed,
+                // bounded by the workspace's `[server] worker_queue_timeout`.
+                let timeout = crate::validation::ConfigurationState::accept(root)
+                    .server_configuration()
+                    .worker_queue_timeout;
+                let deadline = tokio::time::Instant::now()
+                    + std::time::Duration::from_millis(timeout.milliseconds());
+                if let Err(close) = crate::http::close_logs(logs.as_deref(), deadline).await {
+                    rift_tracing::warn!(
+                        component = "storage",
+                        error = %close,
+                        "the refused workspace's metrics database did not close"
+                    );
                 }
                 return Err(error);
             }
@@ -116,14 +127,6 @@ impl WorkspaceStorage {
             logs,
             election,
         })
-    }
-
-    /// Releases an unserved workspace's workers before answering its refusal.
-    pub(crate) async fn shutdown_before_serving(self) {
-        let _ = self.database.shutdown_before_serving().await;
-        if let Some(logs) = self.logs {
-            let _ = logs.shutdown_before_serving().await;
-        }
     }
 
     pub(crate) fn validate_owner(

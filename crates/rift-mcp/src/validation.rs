@@ -888,12 +888,12 @@ pub(crate) struct IndexSupervisorContext {
     pub(crate) published: Arc<RwLock<IndexState>>,
     pub(crate) validation: Arc<IndexValidation>,
     pub(crate) blocking: BlockingExecutor,
-    /// The workspace's population lane, absent when the search index could not be opened
-    /// at startup.
+    /// The workspace's population lane. A served workspace always has one; a supervisor
+    /// that runs no population passes none.
     pub(crate) population: Option<PopulationLane>,
-    /// The workspace's lexical lane, handed each published candidate's write, absent
-    /// exactly when the population lane is: with no index open there is no store to
-    /// commit to, and `search` reports the tier unavailable for the life of this server.
+    /// The workspace's lexical lane, handed each published candidate's write. A served
+    /// workspace always has one; a one-shot sync clears it, as it commits the lexical
+    /// rows itself.
     pub(crate) lexical: Option<LexicalLane>,
 }
 
