@@ -2875,3 +2875,34 @@ fn package_javascript_body_object_getter_parameter_1645() {
 fn package_javascript_body_object_setter_parameter_1645() {
     ecmascript_body_object_method_parameter(2, "set value(next) {}");
 }
+
+/// A nested function declaration reads the enclosing function's parameter,
+/// and a nested parameter of the same name still shadows it.
+fn ecmascript_nested_declaration_outer_parameter(variant: usize) {
+    ecmascript_shadow_publication(
+        variant,
+        "export function choose(value) { function g() { return value; } function k(value) { return value; } return [g, k]; }",
+        &[("value", 0, "choose/value"), ("value", 2, "choose/k/value")],
+        &[
+            ("choose/g", "value", 1, "choose/value"),
+            ("choose/k", "value", 3, "choose/k/value"),
+            ("choose", "g", 1, "choose/g"),
+            ("choose", "k", 1, "choose/k"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_nested_declaration_outer_parameter_1623() {
+    ecmascript_nested_declaration_outer_parameter(0);
+}
+
+#[test]
+fn package_tsx_nested_declaration_outer_parameter_1623() {
+    ecmascript_nested_declaration_outer_parameter(1);
+}
+
+#[test]
+fn package_javascript_nested_declaration_outer_parameter_1623() {
+    ecmascript_nested_declaration_outer_parameter(2);
+}

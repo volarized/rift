@@ -427,7 +427,6 @@ impl<'source> Index<'source> {
             || !owner.symbol.item_range.encloses(site.function)
             || parameter.symbol.container.as_deref() != Some(owner.symbol.qualified_name.as_str())
             || !owner.symbol.item_range.encloses(range)
-            || scopes.callable(file, range.start, range.end)?.item_range != owner.symbol.item_range
             || scopes
                 .function_values
                 .resolve(range.start, range.end)
@@ -438,12 +437,20 @@ impl<'source> Index<'source> {
         {
             return None;
         }
+        // A nested function declaration reads the outer parameter when it runs.
+        let nested =
+            scopes.callable(file, range.start, range.end)?.item_range != owner.symbol.item_range;
+        let from = if nested {
+            self.javascript_call_from(file, range, work)?
+        } else {
+            self.javascript_identity(owner)?
+        };
         let target = Target {
             file: file.document,
             symbol: parameter.symbol,
         };
         let mut occurrence = self.occurrence(file, range, range, ReferenceRole::Read, target)?;
-        occurrence.edge_from = Some(self.javascript_identity(owner)?);
+        occurrence.edge_from = Some(from);
         Some(occurrence)
     }
 }
