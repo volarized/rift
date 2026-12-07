@@ -75,7 +75,7 @@ impl Agent {
             Self::Claude => AgentLocations {
                 skills: ".claude/skills",
                 mcp: DEFAULT_MCP_FILE,
-                format: McpFormat::McpServers,
+                format: McpFormat::Json(JsonShape::McpServers),
             },
             Self::Codex => AgentLocations {
                 skills: DEFAULT_SKILLS_DIR,
@@ -85,12 +85,12 @@ impl Agent {
             Self::Zed => AgentLocations {
                 skills: DEFAULT_SKILLS_DIR,
                 mcp: ".zed/settings.json",
-                format: McpFormat::ZedSettings,
+                format: McpFormat::Json(JsonShape::ZedSettings),
             },
             Self::Copilot => AgentLocations {
                 skills: ".github/skills",
                 mcp: DEFAULT_MCP_FILE,
-                format: McpFormat::McpServers,
+                format: McpFormat::Json(JsonShape::McpServers),
             },
         }
     }
@@ -102,17 +102,193 @@ const DEFAULT_SKILLS_DIR: &str = ".agents/skills";
 const DEFAULT_MCP_FILE: &str = ".mcp.json";
 /// Key of the installed server entry in every configuration shape.
 const MCP_SERVER: &str = "rift";
+/// The command the `rift` entry launches, in every shape.
+const ENTRY_COMMAND: &str = "rift";
+/// The arguments the `rift` entry passes, in every shape.
+const ENTRY_ARGS: [&str; 1] = ["mcp"];
 
 type MergeError = Box<dyn StdError + Send + Sync>;
 
-/// The shape of an MCP configuration file: its syntax, the key that holds the
-/// servers, and the `rift` entry under it.
+/// Whether a command writes or removes what it manages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Write,
+    Remove,
+}
+
+impl Change {
+    const fn of(remove: bool) -> Self {
+        if remove { Self::Remove } else { Self::Write }
+    }
+}
+
+/// The JSON configurations: the key that holds the servers, the `rift` entry's
+/// extra members, and whether the file may carry comments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JsonShape {
+    /// Servers under `mcpServers`: `.mcp.json` for Claude Code and Copilot.
+    McpServers,
+    /// Servers under `context_servers`: Zed's settings, which accept comments
+    /// and trailing commas.
+    ZedSettings,
+}
+
+impl JsonShape {
+    const fn container(self) -> &'static str {
+        match self {
+            Self::McpServers => "mcpServers",
+            Self::ZedSettings => "context_servers",
+        }
+    }
+
+    /// The `rift` entry in this shape.
+    fn entry(self) -> Value {
+        match self {
+            Self::McpServers => {
+                json!({"type": "stdio", "command": ENTRY_COMMAND, "args": ENTRY_ARGS})
+            }
+            Self::ZedSettings => json!({"command": ENTRY_COMMAND, "args": ENTRY_ARGS, "env": {}}),
+        }
+    }
+
+    /// Parses `text`, reading Zed's comments and trailing commas.
+    fn parse(self, text: &str) -> Result<Value, MergeError> {
+        if text.trim().is_empty() {
+            return Ok(json!({}));
+        }
+        Ok(match self {
+            Self::McpServers => serde_json::from_str(text)?,
+            Self::ZedSettings => serde_json::from_str(&strip_jsonc(text))?,
+        })
+    }
+
+    fn merge(self, text: &str, change: Change) -> Result<Merged, MergeError> {
+        let mut config = self.parse(text)?;
+        let Value::Object(root) = &mut config else {
+            return Err(Box::new(McpShape::RootNotObject));
+        };
+        let container = self.container();
+        let action = match change {
+            Change::Remove => match root.get_mut(container) {
+                None => McpAction::Absent,
+                Some(Value::Object(servers)) => {
+                    if servers.remove(MCP_SERVER).is_none() {
+                        McpAction::Absent
+                    } else {
+                        if servers.is_empty() {
+                            root.remove(container);
+                        }
+                        McpAction::Removed
+                    }
+                }
+                Some(_) => return Err(Box::new(McpShape::ServersNotTable(container))),
+            },
+            Change::Write => {
+                let Value::Object(servers) = root.entry(container).or_insert_with(|| json!({}))
+                else {
+                    return Err(Box::new(McpShape::ServersNotTable(container)));
+                };
+                let entry = self.entry();
+                let action = match servers.get(MCP_SERVER) {
+                    None => McpAction::Created,
+                    Some(existing) if *existing == entry => McpAction::Unchanged,
+                    Some(_) => McpAction::Updated,
+                };
+                servers.insert(MCP_SERVER.to_owned(), entry);
+                action
+            }
+        };
+        let mut rendered = format!("{config:#}");
+        rendered.push('\n');
+        Ok(Merged { rendered, action })
+    }
+}
+
+/// `text` without `//` and `/* */` comments and without trailing commas before
+/// `}` or `]`, outside strings: the JSON Zed reads, as strict JSON.
+fn strip_jsonc(text: &str) -> String {
+    let mut stripped = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(character) = chars.next() {
+        if in_string {
+            stripped.push(character);
+            match character {
+                '\\' => stripped.extend(chars.next()),
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (character, chars.peek()) {
+            ('"', _) => {
+                in_string = true;
+                stripped.push(character);
+            }
+            ('/', Some('/')) => {
+                for skipped in chars.by_ref() {
+                    if skipped == '\n' {
+                        stripped.push('\n');
+                        break;
+                    }
+                }
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut previous = '\0';
+                for skipped in chars.by_ref() {
+                    if previous == '*' && skipped == '/' {
+                        break;
+                    }
+                    previous = skipped;
+                }
+                stripped.push(' ');
+            }
+            _ => stripped.push(character),
+        }
+    }
+    drop_trailing_commas(&stripped)
+}
+
+/// `text` without a comma whose next non-whitespace character, outside
+/// strings, closes an object or array.
+fn drop_trailing_commas(text: &str) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    let mut kept = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut index = 0;
+    while let Some(&character) = characters.get(index) {
+        index += 1;
+        if in_string {
+            kept.push(character);
+            match character {
+                '\\' => kept.extend(characters.get(index).copied().inspect(|_| index += 1)),
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        if character == ',' {
+            let next = characters[index..]
+                .iter()
+                .find(|next| !next.is_whitespace());
+            if matches!(next, Some('}' | ']')) {
+                continue;
+            }
+        }
+        if character == '"' {
+            in_string = true;
+        }
+        kept.push(character);
+    }
+    kept
+}
+
+/// The shape of an MCP configuration file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum McpFormat {
-    /// JSON with servers under `mcpServers`: `.mcp.json` for Claude Code and Copilot.
-    McpServers,
-    /// JSON with servers under `context_servers`: Zed's settings.
-    ZedSettings,
+    /// A JSON configuration.
+    Json(JsonShape),
     /// TOML with servers under `[mcp_servers]`: Codex's `config.toml`.
     CodexToml,
 }
@@ -121,7 +297,7 @@ impl McpFormat {
     /// The format `--path` names by its extension.
     fn of_path(path: &Path) -> Result<Self, RiftError> {
         match path.extension().and_then(|extension| extension.to_str()) {
-            Some("json") => Ok(Self::McpServers),
+            Some("json") => Ok(Self::Json(JsonShape::McpServers)),
             Some("toml") => Ok(Self::CodexToml),
             _ => errors::cli::install_mcp_path_unsupported()
                 .path(path)
@@ -129,127 +305,102 @@ impl McpFormat {
         }
     }
 
-    /// The key that holds the servers.
-    const fn container(self) -> &'static str {
-        match self {
-            Self::McpServers => "mcpServers",
-            Self::ZedSettings => "context_servers",
-            Self::CodexToml => "mcp_servers",
-        }
-    }
-
-    /// The `rift` entry of a JSON format.
-    fn json_entry(self) -> Value {
-        match self {
-            Self::McpServers => json!({"type": "stdio", "command": "rift", "args": ["mcp"]}),
-            Self::ZedSettings => json!({"command": "rift", "args": ["mcp"], "env": {}}),
-            Self::CodexToml => json!({"command": "rift", "args": ["mcp"]}),
-        }
-    }
-
     /// Creates, updates, or strips the `rift` entry in `text`, keeping every
-    /// other key, server, and their order. Returns the new text and whether it changed.
-    fn merge(self, text: &str, remove: bool) -> Result<(String, bool), MergeError> {
+    /// other key, server, and their order.
+    fn merge(self, text: &str, change: Change) -> Result<Merged, MergeError> {
         match self {
-            Self::McpServers | Self::ZedSettings => self.merge_json(text, remove),
-            Self::CodexToml => merge_toml(text, remove),
+            Self::Json(shape) => shape.merge(text, change),
+            Self::CodexToml => merge_toml(text, change),
         }
-    }
-
-    fn merge_json(self, text: &str, remove: bool) -> Result<(String, bool), MergeError> {
-        let mut config: Value = if text.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(text)?
-        };
-        let Value::Object(root) = &mut config else {
-            return Err(Box::new(McpShape::RootNotObject));
-        };
-        let container = self.container();
-        let changed = if remove {
-            match root.get_mut(container) {
-                None => false,
-                Some(Value::Object(servers)) => {
-                    let changed = servers.remove(MCP_SERVER).is_some();
-                    if changed && servers.is_empty() {
-                        root.remove(container);
-                    }
-                    changed
-                }
-                Some(_) => return Err(Box::new(McpShape::ServersNotTable(container))),
-            }
-        } else {
-            let Value::Object(servers) = root.entry(container).or_insert_with(|| json!({})) else {
-                return Err(Box::new(McpShape::ServersNotTable(container)));
-            };
-            let entry = self.json_entry();
-            if servers.get(MCP_SERVER) == Some(&entry) {
-                false
-            } else {
-                servers.insert(MCP_SERVER.to_owned(), entry);
-                true
-            }
-        };
-        let mut rendered = format!("{config:#}");
-        rendered.push('\n');
-        Ok((rendered, changed))
     }
 }
 
-/// Whether a TOML `rift` entry is exactly `command = "rift"`, `args = ["mcp"]`.
+/// The merged text of a configuration file and what the merge did.
+#[derive(Debug)]
+struct Merged {
+    rendered: String,
+    action: McpAction,
+}
+
+/// Key of the servers table in Codex's `config.toml`.
+const CODEX_CONTAINER: &str = "mcp_servers";
+
+/// The `rift` entry as a Codex TOML table.
+fn toml_entry() -> toml_edit::Table {
+    let mut entry = toml_edit::Table::new();
+    entry.insert("command", toml_edit::value(ENTRY_COMMAND));
+    entry.insert(
+        "args",
+        toml_edit::value(toml_edit::Array::from_iter(ENTRY_ARGS)),
+    );
+    entry
+}
+
+/// Whether a TOML `rift` entry carries exactly the entry's command and arguments.
 fn toml_entry_is_current(entry: &toml_edit::Item) -> bool {
     entry.as_table_like().is_some_and(|entry| {
         entry.len() == 2
-            && entry.get("command").and_then(toml_edit::Item::as_str) == Some("rift")
+            && entry.get("command").and_then(toml_edit::Item::as_str) == Some(ENTRY_COMMAND)
             && entry
                 .get("args")
                 .and_then(toml_edit::Item::as_array)
-                .is_some_and(|args| args.iter().map(toml_edit::Value::as_str).eq([Some("mcp")]))
+                .is_some_and(|args| {
+                    args.iter()
+                        .map(toml_edit::Value::as_str)
+                        .eq(ENTRY_ARGS.map(Some))
+                })
     })
 }
 
 /// Creates, updates, or strips `[mcp_servers.rift]` in a Codex `config.toml`,
 /// keeping the document's other tables, comments, and formatting.
-fn merge_toml(text: &str, remove: bool) -> Result<(String, bool), MergeError> {
+fn merge_toml(text: &str, change: Change) -> Result<Merged, MergeError> {
     let mut document: toml_edit::DocumentMut = text.parse()?;
-    let container = McpFormat::CodexToml.container();
-    let changed = if remove {
-        match document.get_mut(container) {
-            None => false,
+    let action = match change {
+        Change::Remove => match document.get_mut(CODEX_CONTAINER) {
+            None => McpAction::Absent,
             Some(item) => {
                 let servers = item
                     .as_table_like_mut()
-                    .ok_or(McpShape::ServersNotTable(container))?;
-                let changed = servers.remove(MCP_SERVER).is_some();
-                if changed && servers.is_empty() {
-                    document.remove(container);
+                    .ok_or(McpShape::ServersNotTable(CODEX_CONTAINER))?;
+                if servers.remove(MCP_SERVER).is_none() {
+                    McpAction::Absent
+                } else {
+                    if servers.is_empty() {
+                        document.remove(CODEX_CONTAINER);
+                    }
+                    McpAction::Removed
                 }
-                changed
+            }
+        },
+        Change::Write => {
+            let servers = document
+                .entry(CODEX_CONTAINER)
+                .or_insert_with(|| {
+                    let mut table = toml_edit::Table::new();
+                    table.set_implicit(true);
+                    toml_edit::Item::Table(table)
+                })
+                .as_table_like_mut()
+                .ok_or(McpShape::ServersNotTable(CODEX_CONTAINER))?;
+            match servers.get(MCP_SERVER) {
+                Some(existing) if toml_entry_is_current(existing) => McpAction::Unchanged,
+                existing => {
+                    let action = if existing.is_some() {
+                        McpAction::Updated
+                    } else {
+                        McpAction::Created
+                    };
+                    servers.insert(MCP_SERVER, toml_edit::Item::Table(toml_entry()));
+                    action
+                }
             }
         }
-    } else {
-        let servers = document
-            .entry(container)
-            .or_insert_with(|| {
-                let mut table = toml_edit::Table::new();
-                table.set_implicit(true);
-                toml_edit::Item::Table(table)
-            })
-            .as_table_like_mut()
-            .ok_or(McpShape::ServersNotTable(container))?;
-        let current = servers.get(MCP_SERVER).is_some_and(toml_entry_is_current);
-        if !current {
-            let mut entry = toml_edit::Table::new();
-            entry.insert("command", toml_edit::value("rift"));
-            entry.insert(
-                "args",
-                toml_edit::value(toml_edit::Array::from_iter(["mcp"])),
-            );
-            servers.insert(MCP_SERVER, toml_edit::Item::Table(entry));
-        }
-        !current
     };
-    Ok((document.to_string(), changed))
+    Ok(Merged {
+        rendered: document.to_string(),
+        action,
+    })
 }
 
 /// Why an existing configuration could not carry the server entry.
@@ -295,14 +446,23 @@ pub(crate) struct SkillOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum McpAction {
-    /// The `rift` entry was created or replaced.
-    Written,
+    /// The file carried no `rift` entry; the entry was added.
+    Created,
+    /// A different `rift` entry was replaced.
+    Updated,
     /// The `rift` entry was already current.
     Unchanged,
     /// The `rift` entry was removed.
     Removed,
     /// The file carried no `rift` entry to remove.
     Absent,
+}
+
+impl McpAction {
+    /// Whether the file's text changes.
+    const fn changes_file(self) -> bool {
+        matches!(self, Self::Created | Self::Updated | Self::Removed)
+    }
 }
 
 /// One configuration file `rift install mcp` handled.
@@ -348,7 +508,10 @@ impl Report for InstallOutcome {
                 .iter()
                 .map(|file| {
                     let (glyph, text) = match file.action {
-                        McpAction::Written => (Glyph::Write, "wrote the rift MCP server entry to "),
+                        McpAction::Created => (Glyph::Write, "wrote the rift MCP server entry to "),
+                        McpAction::Updated => {
+                            (Glyph::Write, "updated the rift MCP server entry in ")
+                        }
                         McpAction::Unchanged => {
                             (Glyph::Idle, "the rift MCP server entry is current in ")
                         }
@@ -390,12 +553,12 @@ pub(super) fn run(command: InstallCommand) -> Result<InstallOutcome, RiftError> 
             agent,
             path,
             remove,
-        } => install_skill(&agent, path, remove).map(InstallOutcome::Skill),
+        } => install_skill(&agent, path, Change::of(remove)).map(InstallOutcome::Skill),
         InstallCommand::Mcp {
             agent,
             path,
             remove,
-        } => install_mcp(&agent, path, remove).map(InstallOutcome::Mcp),
+        } => install_mcp(&agent, path, Change::of(remove)).map(InstallOutcome::Mcp),
     }
 }
 
@@ -413,7 +576,7 @@ fn distinct<T: PartialEq>(items: impl IntoIterator<Item = T>) -> Vec<T> {
 fn install_skill(
     agents: &[Agent],
     path: Option<PathBuf>,
-    remove: bool,
+    change: Change,
 ) -> Result<SkillOutcome, RiftError> {
     let folders = match path {
         Some(path) => vec![path],
@@ -425,16 +588,14 @@ fn install_skill(
     };
     let roots = distinct(folders.into_iter().map(|folder| folder.join(SKILL_NAME)));
     for root in &roots {
-        if remove {
-            remove_skill(root)?;
-        } else {
-            write_skill(root)?;
+        match change {
+            Change::Write => write_skill(root)?,
+            Change::Remove => remove_skill(root)?,
         }
     }
-    let action = if remove {
-        SkillAction::Removed
-    } else {
-        SkillAction::Written
+    let action = match change {
+        Change::Write => SkillAction::Written,
+        Change::Remove => SkillAction::Removed,
     };
     Ok(SkillOutcome { action, roots })
 }
@@ -442,16 +603,17 @@ fn install_skill(
 fn install_mcp(
     agents: &[Agent],
     path: Option<PathBuf>,
-    remove: bool,
+    change: Change,
 ) -> Result<McpOutcome, RiftError> {
     let targets = match path {
         Some(path) => {
             let format = McpFormat::of_path(&path)?;
             vec![(path, format)]
         }
-        None if agents.is_empty() => {
-            vec![(PathBuf::from(DEFAULT_MCP_FILE), McpFormat::McpServers)]
-        }
+        None if agents.is_empty() => vec![(
+            PathBuf::from(DEFAULT_MCP_FILE),
+            McpFormat::Json(JsonShape::McpServers),
+        )],
         None => agents
             .iter()
             .map(|agent| {
@@ -462,36 +624,27 @@ fn install_mcp(
     };
     let plans = distinct(targets)
         .into_iter()
-        .map(|(path, format)| plan_mcp(path, format, remove))
+        .map(|(path, format)| plan_mcp(path, format, change))
         .collect::<Result<Vec<_>, _>>()?;
     let mut files = Vec::with_capacity(plans.len());
-    for plan in plans {
-        if plan.changed {
-            write_config(&plan.path, &plan.rendered)?;
+    for (path, merged) in plans {
+        if merged.action.changes_file() {
+            write_config(&path, &merged.rendered)?;
         }
-        let action = match (remove, plan.changed) {
-            (false, true) => McpAction::Written,
-            (false, false) => McpAction::Unchanged,
-            (true, true) => McpAction::Removed,
-            (true, false) => McpAction::Absent,
-        };
         files.push(McpFile {
-            path: plan.path,
-            action,
+            path,
+            action: merged.action,
         });
     }
     Ok(McpOutcome { files })
 }
 
-/// A configuration file read and merged in memory, not yet written.
-struct McpPlan {
-    path: PathBuf,
-    rendered: String,
-    changed: bool,
-}
-
 /// Reads `path`, treating an absent file as empty, and merges the entry in memory.
-fn plan_mcp(path: PathBuf, format: McpFormat, remove: bool) -> Result<McpPlan, RiftError> {
+fn plan_mcp(
+    path: PathBuf,
+    format: McpFormat,
+    change: Change,
+) -> Result<(PathBuf, Merged), RiftError> {
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(source) if source.kind() == io::ErrorKind::NotFound => String::new(),
@@ -502,32 +655,36 @@ fn plan_mcp(path: PathBuf, format: McpFormat, remove: bool) -> Result<McpPlan, R
                 .fail();
         }
     };
-    let (rendered, changed) = format.merge(&text, remove).map_err(|source| {
+    let merged = format.merge(&text, change).map_err(|source| {
         errors::cli::install_mcp_unparsable()
             .path(path.clone())
             .source(source)
             .error()
     })?;
-    Ok(McpPlan {
-        path,
-        rendered,
-        changed,
-    })
+    Ok((path, merged))
 }
 
-/// Writes `rendered` to `path`, creating the parent directory.
+/// Writes `rendered` to `path`, creating the parent directory. A `path` that is
+/// a symlink is written through to its target, so the link stays a link.
 fn write_config(path: &Path, rendered: &str) -> Result<(), RiftError> {
-    let parent = match path.parent() {
+    let failed = |at: &Path, source: io::Error| {
+        errors::cli::install_write_failed()
+            .path(at)
+            .source(source)
+            .error()
+    };
+    let is_link = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink());
+    let target = if is_link {
+        fs::canonicalize(path).map_err(|source| failed(path, source))?
+    } else {
+        path.to_path_buf()
+    };
+    let parent = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    fs::create_dir_all(parent).map_err(|source| {
-        errors::cli::install_write_failed()
-            .path(parent)
-            .source(source)
-            .error()
-    })?;
-    write_atomic(path, rendered)
+    fs::create_dir_all(parent).map_err(|source| failed(parent, source))?;
+    write_atomic(&target, rendered)
 }
 
 #[cfg(test)]
@@ -536,37 +693,45 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{McpFormat, merge_toml};
+    use super::{Change, JsonShape, McpAction, McpFormat, merge_toml, strip_jsonc};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-    fn json_merge(format: McpFormat, text: &str, remove: bool) -> TestResult<(Value, bool)> {
-        let (rendered, changed) = format.merge(text, remove)?;
-        Ok((serde_json::from_str(&rendered)?, changed))
+    const MCP_SERVERS: McpFormat = McpFormat::Json(JsonShape::McpServers);
+    const ZED: McpFormat = McpFormat::Json(JsonShape::ZedSettings);
+
+    fn json_merge(format: McpFormat, text: &str, change: Change) -> TestResult<(Value, McpAction)> {
+        let merged = format.merge(text, change)?;
+        Ok((serde_json::from_str(&merged.rendered)?, merged.action))
     }
 
     #[test]
     fn json_merge_creates_updates_and_keeps_other_keys_in_order() -> TestResult {
-        let (created, changed) = json_merge(McpFormat::McpServers, "", false)?;
-        assert!(changed);
+        let (created, action) = json_merge(MCP_SERVERS, "", Change::Write)?;
+        assert_eq!(action, McpAction::Created);
         assert_eq!(
             created,
             json!({"mcpServers": {"rift": {"type": "stdio", "command": "rift", "args": ["mcp"]}}})
         );
 
         let existing = r#"{"z": 1, "mcpServers": {"docs": {"command": "docs"}, "rift": {"command": "old"}}, "a": 2}"#;
-        let (rendered, changed) = McpFormat::McpServers.merge(existing, false)?;
-        assert!(changed, "a stale rift entry is replaced");
-        let keys: Vec<String> = serde_json::from_str::<serde_json::Map<String, Value>>(&rendered)?
-            .keys()
-            .cloned()
-            .collect();
+        let merged = MCP_SERVERS.merge(existing, Change::Write)?;
+        assert_eq!(
+            merged.action,
+            McpAction::Updated,
+            "a stale rift entry is replaced"
+        );
+        let keys: Vec<String> =
+            serde_json::from_str::<serde_json::Map<String, Value>>(&merged.rendered)?
+                .keys()
+                .cloned()
+                .collect();
         assert_eq!(keys, ["z", "mcpServers", "a"]);
-        let (rerun, changed) = McpFormat::McpServers.merge(&rendered, false)?;
-        assert!(!changed);
-        assert_eq!(rerun, rendered);
+        let rerun = MCP_SERVERS.merge(&merged.rendered, Change::Write)?;
+        assert_eq!(rerun.action, McpAction::Unchanged);
+        assert_eq!(rerun.rendered, merged.rendered);
 
-        let (zed, _) = json_merge(McpFormat::ZedSettings, r#"{"theme": "One"}"#, false)?;
+        let (zed, _) = json_merge(ZED, r#"{"theme": "One"}"#, Change::Write)?;
         assert_eq!(
             zed,
             json!({"theme": "One", "context_servers": {"rift": {"command": "rift", "args": ["mcp"], "env": {}}}})
@@ -578,60 +743,99 @@ mod tests {
     fn json_merge_strips_only_the_rift_entry() -> TestResult {
         let existing =
             r#"{"mcpServers": {"docs": {"command": "docs"}, "rift": {"command": "rift"}}}"#;
-        let (stripped, changed) = json_merge(McpFormat::McpServers, existing, true)?;
-        assert!(changed);
+        let (stripped, action) = json_merge(MCP_SERVERS, existing, Change::Remove)?;
+        assert_eq!(action, McpAction::Removed);
         assert_eq!(
             stripped,
             json!({"mcpServers": {"docs": {"command": "docs"}}})
         );
-        let (_, changed) = json_merge(McpFormat::McpServers, "{}", true)?;
-        assert!(!changed);
+        let (_, action) = json_merge(MCP_SERVERS, "{}", Change::Remove)?;
+        assert_eq!(action, McpAction::Absent);
         Ok(())
     }
 
     #[test]
     fn json_merge_refuses_unexpected_shapes() {
-        assert!(McpFormat::McpServers.merge("[]", false).is_err());
+        assert!(MCP_SERVERS.merge("[]", Change::Write).is_err());
         assert!(
-            McpFormat::McpServers
-                .merge(r#"{"mcpServers": []}"#, false)
+            MCP_SERVERS
+                .merge(r#"{"mcpServers": []}"#, Change::Write)
                 .is_err()
         );
-        assert!(McpFormat::McpServers.merge("{not json", false).is_err());
+        assert!(MCP_SERVERS.merge("{not json", Change::Write).is_err());
+        assert!(
+            MCP_SERVERS.merge("// comment\n{}", Change::Write).is_err(),
+            ".mcp.json stays strict JSON"
+        );
+    }
+
+    /// Zed's initial project settings template, which `zed: open project
+    /// settings` writes into `.zed/settings.json`.
+    const ZED_INITIAL_LOCAL_SETTINGS: &str = "// Folder-specific settings\n//\n// For a full list of overridable settings, and general information on folder-specific settings,\n// see the documentation: https://zed.dev/docs/configuring-zed#settings-files\n{\n}\n";
+
+    #[test]
+    fn zed_settings_read_comments_and_trailing_commas() -> TestResult {
+        let (template, action) = json_merge(ZED, ZED_INITIAL_LOCAL_SETTINGS, Change::Write)?;
+        assert_eq!(action, McpAction::Created);
+        assert_eq!(
+            template,
+            json!({"context_servers": {"rift": {"command": "rift", "args": ["mcp"], "env": {}}}})
+        );
+        let commented = "{\n  /* theme */ \"theme\": \"One // Dark\", // trailing\n  \"tab_size\": 2,\n  \"list\": [1, 2,],\n}\n";
+        let (merged, _) = json_merge(ZED, commented, Change::Write)?;
+        assert_eq!(merged["theme"], "One // Dark");
+        assert_eq!(merged["list"], json!([1, 2]));
+        Ok(())
+    }
+
+    #[test]
+    fn strip_jsonc_keeps_strings_with_comment_markers_and_escapes() {
+        assert_eq!(
+            strip_jsonc(r#"{"a": "x // y /* z */ \"q\",}", } // end"#),
+            r#"{"a": "x // y /* z */ \"q\",}" } "#
+        );
+        assert_eq!(strip_jsonc("[1, /* c */ 2 , ]"), "[1,   2  ]");
     }
 
     #[test]
     fn toml_merge_keeps_comments_and_other_tables() -> TestResult {
         let existing = "# comment\nmodel = \"o3\"\n\n[mcp_servers.docs]\ncommand = \"docs\"\n";
-        let (rendered, changed) = merge_toml(existing, false)?;
-        assert!(changed);
-        assert!(rendered.starts_with(existing), "{rendered}");
+        let merged = merge_toml(existing, Change::Write)?;
+        assert_eq!(merged.action, McpAction::Created);
+        assert!(merged.rendered.starts_with(existing), "{}", merged.rendered);
         assert!(
-            rendered.ends_with("[mcp_servers.rift]\ncommand = \"rift\"\nargs = [\"mcp\"]\n"),
-            "{rendered}"
+            merged
+                .rendered
+                .ends_with("[mcp_servers.rift]\ncommand = \"rift\"\nargs = [\"mcp\"]\n"),
+            "{}",
+            merged.rendered
         );
-        let (rerun, changed) = merge_toml(&rendered, false)?;
-        assert!(!changed);
-        assert_eq!(rerun, rendered);
-        let (stripped, changed) = merge_toml(&rendered, true)?;
-        assert!(changed);
-        assert!(!stripped.contains("rift"), "{stripped}");
-        assert!(stripped.contains("[mcp_servers.docs]"), "{stripped}");
+        let rerun = merge_toml(&merged.rendered, Change::Write)?;
+        assert_eq!(rerun.action, McpAction::Unchanged);
+        assert_eq!(rerun.rendered, merged.rendered);
+        let stripped = merge_toml(&merged.rendered, Change::Remove)?;
+        assert_eq!(stripped.action, McpAction::Removed);
+        assert!(!stripped.rendered.contains("rift"), "{}", stripped.rendered);
+        assert!(
+            stripped.rendered.contains("[mcp_servers.docs]"),
+            "{}",
+            stripped.rendered
+        );
         Ok(())
     }
 
     #[test]
     fn toml_merge_creates_the_table_and_replaces_a_stale_entry() -> TestResult {
-        let (created, changed) = merge_toml("", false)?;
-        assert!(changed);
+        let created = merge_toml("", Change::Write)?;
+        assert_eq!(created.action, McpAction::Created);
         assert_eq!(
-            created,
+            created.rendered,
             "[mcp_servers.rift]\ncommand = \"rift\"\nargs = [\"mcp\"]\n"
         );
-        let (updated, changed) = merge_toml("[mcp_servers.rift]\ncommand = \"old\"\n", false)?;
-        assert!(changed);
-        assert_eq!(updated, created);
-        assert!(merge_toml("mcp_servers = 1\n", false).is_err());
+        let updated = merge_toml("[mcp_servers.rift]\ncommand = \"old\"\n", Change::Write)?;
+        assert_eq!(updated.action, McpAction::Updated);
+        assert_eq!(updated.rendered, created.rendered);
+        assert!(merge_toml("mcp_servers = 1\n", Change::Write).is_err());
         Ok(())
     }
 
@@ -639,7 +843,7 @@ mod tests {
     fn path_extension_picks_the_format() {
         assert_eq!(
             McpFormat::of_path(Path::new("a/mcp.json")).ok(),
-            Some(McpFormat::McpServers)
+            Some(MCP_SERVERS)
         );
         assert_eq!(
             McpFormat::of_path(Path::new("config.toml")).ok(),

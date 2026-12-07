@@ -237,9 +237,9 @@ fn install_mcp_writes_each_agents_configuration() -> TestResult {
     assert_eq!(
         document["files"],
         json!([
-            {"path": ".mcp.json", "action": "written"},
-            {"path": ".codex/config.toml", "action": "written"},
-            {"path": ".zed/settings.json", "action": "written"},
+            {"path": ".mcp.json", "action": "created"},
+            {"path": ".codex/config.toml", "action": "created"},
+            {"path": ".zed/settings.json", "action": "created"},
         ]),
         "claude and copilot share .mcp.json: {document}"
     );
@@ -318,6 +318,40 @@ fn install_mcp_refuses_malformed_json_without_writing_any_file() -> TestResult {
     assert!(
         !root.join(".codex").exists(),
         "every target is planned before any is written"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn install_mcp_writes_through_a_symlinked_configuration() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir_all(root.join("shared"))?;
+    fs::write(root.join("shared/mcp.json"), r#"{"mcpServers": {}}"#)?;
+    std::os::unix::fs::symlink("shared/mcp.json", root.join(".mcp.json"))?;
+    fs::write(root.join("shared/config.toml"), "model = \"o3\"\n")?;
+    fs::create_dir_all(root.join(".codex"))?;
+    std::os::unix::fs::symlink("../shared/config.toml", root.join(".codex/config.toml"))?;
+
+    require_success(
+        &rift(root, &["install", "mcp", "--agent", "claude,codex"])?,
+        "install mcp through symlinks",
+    )?;
+
+    for link in [".mcp.json", ".codex/config.toml"] {
+        assert!(
+            fs::symlink_metadata(root.join(link))?.is_symlink(),
+            "{link} must stay a symlink"
+        );
+    }
+    assert_eq!(
+        read_json(&root.join("shared/mcp.json"))?,
+        json!({"mcpServers": {"rift": mcp_json_entry()}})
+    );
+    assert!(
+        fs::read_to_string(root.join("shared/config.toml"))?
+            .ends_with("[mcp_servers.rift]\ncommand = \"rift\"\nargs = [\"mcp\"]\n")
     );
     Ok(())
 }

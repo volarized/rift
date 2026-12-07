@@ -115,9 +115,9 @@ For every project, register the server in the user scope, `~/.codex/config.toml`
 codex mcp add rift -- rift mcp
 ```
 
-For the user scope, pass `--path ~/.agents/skills` to `rift install skill`. Rerun it after every Rift
-upgrade, as [Regeneration](#regeneration) describes. Codex also reads `AGENTS.md`, including nested
-ones, for project instructions.
+For the user scope, pass `--path ~/.agents/skills` to `rift install skill`. Rerun it after every
+Rift upgrade, as [Regeneration](#regeneration) describes. Codex also reads `AGENTS.md`, including
+nested ones, for project instructions.
 
 </Tab>
 
@@ -161,10 +161,10 @@ rift install skill --agent zed
 rift install mcp --agent zed
 ```
 
-The second command creates or updates this entry in the project settings, `.zed/settings.json`. Zed
-settings accept comments, which the command cannot parse: a commented file is refused unchanged.
-For every project, open the user settings with the `zed: open settings file` action and add the
-same entry:
+The second command creates or updates this entry in the project settings, `.zed/settings.json`.
+The command reads the comments and trailing commas Zed settings accept, and writes the file back as
+plain JSON, so it does not keep the comments. For every project, open the user settings with the
+`zed: open settings file` action and add the same entry:
 
 ```json
 {
@@ -178,8 +178,8 @@ same entry:
 }
 ```
 
-Pass `--path ~/.agents/skills` to `rift install skill` for every project. Rerun it after every Rift upgrade, as
-[Regeneration](#regeneration) describes.
+Pass `--path ~/.agents/skills` to `rift install skill` for every project. Rerun it after every Rift
+upgrade, as [Regeneration](#regeneration) describes.
 
 Zed also reads [project instructions](https://zed.dev/docs/ai/instructions) from the first file it finds among `.rules`, `AGENTS.md`,
 `CLAUDE.md`, and the other names its documentation lists.
@@ -259,6 +259,6 @@ when a refusal needs more detail.
 ## Regeneration
 
 `rift install skill` reads the same tool router `rift mcp` serves, so the skill's tool names can
-never drift from what this build actually serves. Rerun `rift install skill` after every upgrade. It overwrites the previous skill with the current one. A
-client that reads the skill over the MCP Skills extension gets the running binary's skill and needs
-no rerun.
+never drift from what this build actually serves. Rerun `rift install skill` after every upgrade.
+It overwrites the previous skill with the current one. A client that reads the skill over the MCP
+Skills extension gets the running binary's skill and needs no rerun.
