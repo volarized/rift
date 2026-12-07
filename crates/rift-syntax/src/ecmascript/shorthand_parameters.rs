@@ -8,7 +8,7 @@ use crate::{ByteRange, StaticFacts, SyntaxSymbol};
 
 pub(super) fn capture(
     symbols: &[SyntaxSymbol],
-    parameters: &[SyntaxSymbol],
+    parameters: &mut Vec<SyntaxSymbol>,
     facts: &StaticFacts,
 ) -> Vec<SyntaxSymbol> {
     let mut by_name = BTreeMap::<&str, Vec<&SyntaxSymbol>>::new();
@@ -24,7 +24,7 @@ pub(super) fn capture(
         .map(|site| (site.name, site))
         .collect::<BTreeMap<ByteRange, _>>();
     let mut captured = BTreeMap::new();
-    for parameter in parameters {
+    for parameter in parameters.iter() {
         let Some(container) = parameter.container.as_deref() else {
             continue;
         };
@@ -74,5 +74,14 @@ pub(super) fn capture(
                 Some(parameter)
             });
     }
-    captured.into_values().flatten().collect()
+    let captured = captured.into_values().flatten().collect::<Vec<_>>();
+    // These parameters already have independent identities beside their shorthand keys.
+    if !captured.is_empty() {
+        parameters.retain(|parameter| {
+            !captured
+                .iter()
+                .any(|captured| captured.name_range == parameter.name_range)
+        });
+    }
+    captured
 }

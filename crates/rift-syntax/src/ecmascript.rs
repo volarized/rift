@@ -422,6 +422,10 @@ pub(crate) struct EcmaScriptKinds {
     readonly_token: Option<u16>,
     /// `pattern` field on a parameter; `None` on the JavaScript grammar.
     pattern: Option<NonZeroU16>,
+    /// `...name`, a rest parameter's pattern.
+    rest_pattern: u16,
+    /// A function's parameter list.
+    formal_parameters: u16,
     variable_declarator: u16,
     binding_patterns: Vec<u16>,
     pair_pattern: u16,
@@ -578,6 +582,8 @@ impl EcmaScriptKinds {
             formal_parameter_kinds: Vec::new(),
             readonly_token: None,
             pattern: None,
+            rest_pattern: node_id(Kind::RestPattern),
+            formal_parameters: node_id(Kind::FormalParameters),
             variable_declarator: node_id(Kind::VariableDeclarator),
             binding_patterns: BINDING_PATTERN_KINDS.iter().copied().map(node_id).collect(),
             pair_pattern: node_id(Kind::PairPattern),
@@ -1055,7 +1061,53 @@ impl EcmaScriptKinds {
         None
     }
 
-    /// A simple parameter of a named function or method, with its JavaScript method class.
+    /// Whether an object literal property or method is written in a parameter's default value,
+    /// where it names no member of the function: `value` in `({ value } = { value: 1 })`. The walk stops
+    /// at the nearest function or declaration, so it is bounded by the literal's depth.
+    fn is_default_value_property(&self, visited: Visited<'_, '_>) -> bool {
+        let id = visited.syntax_element().kind_id();
+        if id != self.pair
+            && id != self.shorthand_property_identifier
+            && id != self.method_definition
+        {
+            return false;
+        }
+        let mut ancestor = visited.parent();
+        while let Some(parent) = ancestor {
+            let element = parent.syntax_element();
+            let id = element.kind_id();
+            if id == self.formal_parameters {
+                return true;
+            }
+            if self.function_values.contains(&id)
+                || self.receiver_resets.contains(&id)
+                || id == self.expression_statement
+                || self
+                    .symbol_kind(element)
+                    .is_some_and(|kind| kind != EcmaScriptSymbolKind::Property)
+            {
+                return false;
+            }
+            ancestor = parent.parent();
+        }
+        false
+    }
+
+    /// The pattern a TypeScript formal parameter writes, through a rest
+    /// pattern to the name it gathers: `value` in `...value: number[]`.
+    fn formal_parameter_name<'tree>(&self, parameter: Node<'tree>) -> Option<Node<'tree>> {
+        if !self.formal_parameter_kinds.contains(&parameter.kind_id()) {
+            return None;
+        }
+        let pattern = parameter.child_by_field_id(self.pattern?.get())?;
+        if pattern.kind_id() == self.rest_pattern {
+            return pattern.named_child(0);
+        }
+        Some(pattern)
+    }
+
+    /// A simple or rest parameter of a named function or method, with its JavaScript method
+    /// class.
     fn ordinary_parameter<'tree>(
         &self,
         visited: Visited<'_, 'tree>,
@@ -1063,10 +1115,8 @@ impl EcmaScriptKinds {
         let parameter = visited.syntax_element();
         let name = if parameter.kind_id() == self.identifier {
             parameter
-        } else if self.formal_parameter_kinds.contains(&parameter.kind_id()) {
-            parameter.child_by_field_id(self.pattern?.get())?
         } else {
-            return None;
+            self.formal_parameter_name(parameter)?
         };
         if parameter.has_error() || name.kind_id() != self.identifier || name.is_missing() {
             return None;
@@ -2102,13 +2152,7 @@ impl GrammarRules for EcmaScriptRules<'_> {
         if named_by_itself {
             return extract::byte_range(syntax_element).map(Some);
         }
-        let parameter_name = self
-            .kinds
-            .formal_parameter_kinds
-            .contains(&syntax_element.kind_id())
-            .then_some(self.kinds.pattern)
-            .flatten()
-            .and_then(|pattern| syntax_element.child_by_field_id(pattern.get()));
+        let parameter_name = self.kinds.formal_parameter_name(syntax_element);
         let wrapped_parameter = self
             .kinds
             .formal_parameter_kinds
@@ -2166,7 +2210,9 @@ impl GrammarRules for EcmaScriptRules<'_> {
         let Some(kind) = self.kinds.symbol_kind(syntax_element) else {
             return self.bound_declaration(visited, text);
         };
-        if self.kinds.is_type_literal_member(visited) {
+        if self.kinds.is_type_literal_member(visited)
+            || self.kinds.is_default_value_property(visited)
+        {
             return Ok(None);
         }
         let Some(name) = self.declaration_name(syntax_element, kind, text) else {
@@ -2692,7 +2738,7 @@ fn append_package_declarations(
     }
     let source = source.text;
     let ParameterDeclarations {
-        values: parameters,
+        values: mut parameters,
         types: type_parameters,
         callable_types,
         index_signatures,
@@ -2713,7 +2759,7 @@ fn append_package_declarations(
         scoped_function_parameters::capture(symbols, &parameters, facts)
     };
     let shorthand = if is_javascript(language) {
-        shorthand_parameters::capture(symbols, &parameters, facts)
+        shorthand_parameters::capture(symbols, &mut parameters, facts)
     } else {
         Vec::new()
     };
@@ -2905,6 +2951,24 @@ fn append_parameters(
         .filter(|symbol| rift_core::is_portable_name(&symbol.name))
         .map(|symbol| symbol.name_range)
         .collect::<BTreeSet<_>>();
+    // A retained parameter names its function's binding; a key of an object literal written in
+    // the function with the same spelling gives way to it rather than sharing its identity.
+    let held = parameters
+        .iter()
+        .filter(|symbol| {
+            retained.contains(&symbol.name_range)
+                && counts
+                    .get(symbol.qualified_name.as_str())
+                    .is_some_and(|&(declarations, _)| declarations > 1)
+        })
+        .map(|symbol| symbol.qualified_name.as_str())
+        .collect::<BTreeSet<_>>();
+    if !held.is_empty() {
+        symbols.retain(|symbol| {
+            !(checked_parameters::is_literal_key(symbol)
+                && held.contains(symbol.qualified_name.as_str()))
+        });
+    }
     symbols.extend(parameters.into_iter().filter_map(|mut symbol| {
         if !retained.contains(&symbol.name_range) {
             return None;
