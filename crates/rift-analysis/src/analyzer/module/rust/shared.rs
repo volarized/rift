@@ -6,12 +6,14 @@ use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::identity::SymbolNamespace;
 use rift_syntax::{ByteRange, RustModulePath, RustSymbolKind};
 
-use super::{ChildModulePath, crate_prelude, file_anchors, module_identity, source_is_valid};
+use super::{
+    ChildModulePath, file_anchors, file_prelude, macros, module_identity, source_is_valid,
+};
 use crate::analyzer::module::SelectedFile;
 use crate::{EnclosingDefinitions, ModulePlacementInput};
 
 type RouteKey = (String, Vec<String>);
-type Route = (String, ByteRange);
+type Route = (String, ByteRange, macros::Scope);
 type Inventory<'a> = BTreeMap<&'a str, &'a SelectedFile<'a>>;
 
 /// One logical module projection of a single checked physical source.
@@ -51,6 +53,7 @@ impl Routes {
         file: &SelectedFile<'_>,
         module: &[String],
         ordinary: &[ChildModulePath],
+        children: &[(String, Vec<String>, macros::Scope)],
     ) {
         let literal_items = file
             .syntax
@@ -63,11 +66,17 @@ impl Routes {
             if name.len() != 1 || !literal_items.contains(item) {
                 continue;
             }
+            let Some((_, _, scope)) = children
+                .iter()
+                .find(|(child, local, _)| child == path && local == name)
+            else {
+                continue;
+            };
             let logical = module.iter().chain(name).cloned().collect::<Vec<_>>();
             self.literals
                 .entry((path.clone(), logical))
                 .and_modify(|previous| *previous = None)
-                .or_insert_with(|| Some((file.path.as_str().to_owned(), *item)));
+                .or_insert_with(|| Some((file.path.as_str().to_owned(), *item, scope.clone())));
         }
     }
 
@@ -141,7 +150,7 @@ impl Routes {
             }
             let mut placed = Vec::new();
             for scope in alternatives {
-                let (parent, item) = self
+                let (parent, item, textual) = self
                     .literals
                     .get(&(path.clone(), scope.clone()))?
                     .as_ref()?;
@@ -163,12 +172,25 @@ impl Routes {
                 {
                     return None;
                 }
-                let anchors = file_anchors(
-                    input,
-                    file.syntax,
-                    &scope,
-                    (&BTreeSet::new(), crate_prelude(crate_preludes, &scope)),
+                // Each declaration inherits its own textual scope. Reuse the primary
+                // walk for this leaf's definitions before forming the placement's union.
+                let (_, defined) = macros::children(
+                    file,
+                    macros::child_directory(&path),
+                    inventory,
+                    originals,
+                    (
+                        textual.clone(),
+                        &mut BTreeSet::new(),
+                        &mut Vec::new(),
+                        &mut Vec::new(),
+                    ),
+                    input.syntax(),
+                    (false, &[], configurations),
                 );
+                let prelude =
+                    file_prelude(crate_preludes, &scope, textual.prelude_macros(), defined);
+                let anchors = file_anchors(input, file.syntax, &scope, (&BTreeSet::new(), prelude));
                 placed.push(SharedRustModule {
                     module: module_identity(input, &scope)?,
                     provider_suffix: scope.join("::"),

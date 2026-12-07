@@ -820,41 +820,61 @@ fn package_rust_shared_projections_keep_the_same_shadowed_explicit_locals() {
             (second, second + 1, "/y%23explicit1".to_owned()),
         ]
     );
-    let (_, files, _, _) = analyze_files(&[
-        (
-            "src/lib.rs",
-            "#[macro_use] extern crate custom;\n#[path = \"shared.rs\"]\npub mod left;\n#[path = \"shared.rs\"]\npub mod right;\n",
-        ),
-        ("src/shared.rs", body),
-    ])
-    .into_parts();
-    let shared = files
-        .iter()
-        .find(|file| file.file().path().as_str() == "src/shared.rs")
-        .expect("shared source");
-    assert_eq!(shared.shared_rust_placements.len(), 2);
-    for placement in &shared.shared_rust_placements {
-        let owner = format!("{}#choose", placement.module().expect("module owner"));
-        let mut actual = shared
-            .file()
-            .syntax()
-            .symbols()
+    let mut actual_rows = Vec::new();
+    let mut expected_rows = Vec::new();
+    for (prelude, definitions) in [
+        ("#[macro_use] extern crate custom;\n", ""),
+        (TEST_MACRO, ""),
+        ("#[macro_use]\nmod defs;\n", TEST_MACRO),
+    ] {
+        let primary_root = format!("{prelude}#[path = \"shared.rs\"]\npub mod left;\n");
+        let primary = analyze(&[
+            ("src/lib.rs", &primary_root),
+            ("src/defs.rs", definitions),
+            ("src/shared.rs", body),
+        ]);
+        assert_eq!(
+            relative(&primary, &format!("{ROOT}/left#choose"), 0)[0],
+            expected,
+            "{prelude}"
+        );
+        let shared_root = format!("{primary_root}#[path = \"shared.rs\"]\npub mod right;\n");
+        let (_, files, _, _) = analyze_files(&[
+            ("src/lib.rs", &shared_root),
+            ("src/defs.rs", definitions),
+            ("src/shared.rs", body),
+        ])
+        .into_parts();
+        let shared = files
             .iter()
-            .filter(|symbol| symbol.is_rust_local_binding())
-            .filter_map(|symbol| {
-                let identity = placement.logical_identity_for_symbol(symbol)?;
-                Some((
-                    symbol.item_range.start,
-                    symbol.item_range.end,
-                    identity
-                        .as_str()
-                        .strip_prefix(&owner)
-                        .expect("owned local")
-                        .to_owned(),
-                ))
-            })
-            .collect::<Vec<_>>();
-        actual.sort();
-        assert_eq!(actual, expected, "{owner}");
+            .find(|file| file.file().path().as_str() == "src/shared.rs")
+            .expect("shared source");
+        assert_eq!(shared.shared_rust_placements.len(), 2);
+        for placement in &shared.shared_rust_placements {
+            let owner = format!("{}#choose", placement.module().expect("module owner"));
+            let mut actual = shared
+                .file()
+                .syntax()
+                .symbols()
+                .iter()
+                .filter(|symbol| symbol.is_rust_local_binding())
+                .filter_map(|symbol| {
+                    let identity = placement.logical_identity_for_symbol(symbol)?;
+                    Some((
+                        symbol.item_range.start,
+                        symbol.item_range.end,
+                        identity
+                            .as_str()
+                            .strip_prefix(&owner)
+                            .expect("owned local")
+                            .to_owned(),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            actual.sort();
+            actual_rows.push((prelude, owner.clone(), actual));
+            expected_rows.push((prelude, owner, expected.clone()));
+        }
     }
+    assert_eq!(actual_rows, expected_rows);
 }

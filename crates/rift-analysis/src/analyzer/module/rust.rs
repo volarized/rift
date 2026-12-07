@@ -82,10 +82,9 @@ pub(super) fn prepare(
     else {
         return super::PreparedModule::default();
     };
-    let mut closed = true;
+    let (mut closed, mut routes) = (true, shared::Routes::default());
     let (mut anchors, mut macro_items, mut expansions) = Default::default();
     let (mut requested, mut globs) = (Vec::new(), reexports::Globs::default());
-    let mut routes = shared::Routes::default();
     let mut declaring = BTreeMap::<String, Vec<(String, Declaring)>>::new();
     while let Some((path, namespace, directory, scope, library)) = pending.pop_front() {
         let Some(file) = original_file(&inventory, &originals, &path) else {
@@ -98,9 +97,8 @@ pub(super) fn prepare(
         let mut ordinary =
             module_children(file, &directory, &inventory, input.syntax(), &configuration);
         retain_selected_module_routes(file, &configuration, &mut ordinary);
-        routes.record(file, &namespace, &ordinary);
         let statics = thread_locals::collect(file, &configuration, &scope, library, input.syntax());
-        let prelude = crate_prelude(&crate_preludes, &namespace).union(scope.prelude_macros());
+        let textual = scope.prelude_macros();
         let (children, defined) = macros::children(
             file,
             &directory,
@@ -110,11 +108,13 @@ pub(super) fn prepare(
             input.syntax(),
             (library, &ordinary, &configurations),
         );
+        routes.record(file, &namespace, &ordinary, &children);
+        let prelude = file_prelude(&crate_preludes, &namespace, textual, defined);
         closed &= module_traversal_is_closed(file, &ordinary, &admitted, input.syntax());
         requested.extend(reexports::qualify(&namespace, exports));
         record_module_declarations(&mut declaring, &path, ordinary, conditioned, &configuration);
         retain_file_declarations(
-            (input, file, &namespace, (&admitted, prelude.union(defined))),
+            (input, file, &namespace, (&admitted, prelude)),
             statics,
             &configuration,
             (&mut anchors, &mut macro_items, &mut expansions),
@@ -360,11 +360,7 @@ fn queue_module_children(
             continue;
         }
         assigned.insert(child.clone(), child_namespace.clone());
-        let child_directory = child
-            .strip_suffix("/mod.rs")
-            .or_else(|| child.strip_suffix(".rs"))
-            .unwrap_or(&child)
-            .to_owned();
+        let child_directory = macros::child_directory(&child).to_owned();
         pending.push_back((
             child,
             child_namespace,
@@ -658,6 +654,18 @@ fn crate_prelude(
         .and_then(|name| preludes.get(name))
         .copied()
         .unwrap_or(rift_syntax::RustPreludeMacros::NONE)
+}
+
+/// The same crate, inherited textual scope and file definitions govern every placement.
+fn file_prelude(
+    preludes: &BTreeMap<String, rift_syntax::RustPreludeMacros>,
+    namespace: &[String],
+    textual: rift_syntax::RustPreludeMacros,
+    defined: rift_syntax::RustPreludeMacros,
+) -> rift_syntax::RustPreludeMacros {
+    crate_prelude(preludes, namespace)
+        .union(textual)
+        .union(defined)
 }
 
 /// The selected library roots, assigned to their crate namespaces and queued for the
