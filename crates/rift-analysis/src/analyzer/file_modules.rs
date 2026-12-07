@@ -61,7 +61,13 @@ impl Records {
             )?;
         }
         self.retain_quoted_callback_argument_properties(owner, analyzed, limits)?;
-        self.retain_module_callback_name_reads(owner, analyzed, semantics, limits)?;
+        self.retain_module_callback_name_reads(
+            owner,
+            analyzed,
+            semantics,
+            limits,
+            &checked_callback_modules,
+        )?;
         self.retain_ecmascript_callback_bindings(owner, analyzed, limits)?;
         self.retain_supplemental_ecmascript_modules(
             owner,

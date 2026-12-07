@@ -84,13 +84,15 @@ impl Records {
     }
 
     /// Plain name reads in a module-level callback body, which no function owns. They run after
-    /// written argument properties, so those properties place their callback first.
+    /// written argument properties, so those properties place their callback first. Checked
+    /// `CommonJS` modules keep only the reads their own checked pass accepted.
     pub(super) fn retain_module_callback_name_reads(
         &mut self,
         owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
         limits: ExactPackageLimits,
+        checked: &BTreeSet<String>,
     ) -> Result<(), RiftError> {
         self.retain_callback_edges(
             owner,
@@ -99,7 +101,7 @@ impl Records {
             limits,
             EdgeKind::Reads,
             None,
-            CallbackReads::ModuleNames,
+            CallbackReads::ModuleNames(checked),
         )
     }
 
@@ -112,7 +114,7 @@ impl Records {
         limits: ExactPackageLimits,
         kind: EdgeKind,
         modules: Option<&BTreeSet<String>>,
-        reads: CallbackReads,
+        reads: CallbackReads<'_>,
     ) -> Result<(), RiftError> {
         if self.symbols_truncated {
             return Ok(());
@@ -120,6 +122,9 @@ impl Records {
         let mut files = self.ecmascript_callback_files(analyzed, kind);
         if let Some(modules) = modules {
             files.retain(|_, file| modules.contains(file.module.as_str()));
+        }
+        if let CallbackReads::ModuleNames(checked) = reads {
+            files.retain(|_, file| !checked.contains(file.module.as_str()));
         }
         if files.is_empty() {
             return Ok(());
@@ -136,14 +141,16 @@ impl Records {
             } else {
                 match reads {
                     CallbackReads::Members => retain_checked_member_reads(&mut edges),
-                    CallbackReads::ModuleNames => {
+                    CallbackReads::ModuleNames(_) => {
+                        let modules = files
+                            .values()
+                            .map(|file| file.module.as_str())
+                            .collect::<BTreeSet<_>>();
                         let published = self
                             .edges
                             .iter()
                             .filter_map(|edge| stored_callback_edge_key(edge, kind))
-                            .filter(|&(_, _, _, from, _)| {
-                                files.values().all(|file| file.module.as_str() != from)
-                            })
+                            .filter(|&(_, _, _, from, _)| !modules.contains(from))
                             .map(|(unit, start, end, _, to)| (unit, start, end, to))
                             .collect::<BTreeSet<_>>();
                         retain_module_name_reads(&mut edges);
@@ -464,11 +471,11 @@ fn checked_callback_edges<'call, 'file>(
 
 /// Which reads in a callback body one pass retains.
 #[derive(Clone, Copy)]
-enum CallbackReads {
+enum CallbackReads<'checked> {
     /// Written member accesses and their qualifiers.
     Members,
-    /// Plain names read where no function owns the site.
-    ModuleNames,
+    /// Plain names read where no function owns the site, outside the checked `CommonJS` modules.
+    ModuleNames(&'checked BTreeSet<String>),
 }
 
 /// A plain name read that the module owns, outside any written member access.

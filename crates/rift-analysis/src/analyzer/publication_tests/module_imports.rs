@@ -10770,3 +10770,76 @@ fn checked_module_declaration<'graph>(
             })
     })
 }
+
+/// A read the checked `CommonJS` pass refuses stays unpublished; no later pass adds it.
+#[test]
+fn checked_commonjs_callbacks_keep_refused_reads_unpublished_1664() {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"commonjs","main":"index.js"}"#;
+    const ENTRY: &str = "function load() { return 1; }\nmodule.exports = load;\n";
+    const CONSUMER: &str = concat!(
+        "const load = require('../');\n",
+        "const values = [];\n",
+        "function helper() { return 1; }\n",
+        "external.deliver(() => {\n",
+        "    sink(values);\n",
+        "    sink(helper);\n",
+        "});\n",
+    );
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        vec![("index.js", ENTRY), ("test/check.js", CONSUMER)],
+        None,
+        Some(("package.json", MANIFEST)),
+    )
+    .expect("selected sources");
+    let doc = result.publication();
+    doc.validate_facts().expect("valid package facts");
+    let unit = doc
+        .units
+        .iter()
+        .find(|unit| unit.path.0 == "test/check.js")
+        .expect("secondary source");
+    let callbacks = doc
+        .declarations
+        .iter()
+        .filter(|row| {
+            row.unit == unit.unit
+                && row.symbol.as_str().contains("$callback")
+                && row.syntax_element_kind.as_deref() == Some("arrow_function")
+        })
+        .collect::<Vec<_>>();
+    let [callback] = callbacks.as_slice() else {
+        panic!("expected one declared direct callback");
+    };
+    let reads = doc
+        .edges
+        .iter()
+        .filter(|edge| edge.from == callback.symbol)
+        .map(|edge| {
+            (
+                edge.kinds.clone(),
+                edge.occurrence.as_ref().map(|site| site.range.clone()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let start = CONSUMER.find("sink(values)").expect("direct argument") + "sink(".len();
+    assert_eq!(
+        reads,
+        [(
+            vec![EdgeKind::Reads],
+            Some(module_runtime_range(start, "values"))
+        )]
+    );
+    let refused = module_runtime_range(
+        CONSUMER.find("sink(helper)").expect("refused argument") + "sink(".len(),
+        "helper",
+    );
+    assert!(!doc.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Reads]
+            && edge
+                .occurrence
+                .as_ref()
+                .is_some_and(|site| site.unit == unit.unit && site.range == refused)
+    }));
+}

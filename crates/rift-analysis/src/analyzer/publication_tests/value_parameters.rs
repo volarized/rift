@@ -3326,3 +3326,119 @@ fn package_javascript_module_callback_reads_entry_1664() {
 fn package_javascript_module_callback_reads_internal_1664() {
     ecmascript_module_callback_reads(2, true);
 }
+
+/// The issue's own shape: a callback local initialized from a module name and returned.
+fn ecmascript_module_callback_local_reads(variant: usize, internal: bool) {
+    const SOURCE: &str =
+        "const value = 1; [1].map(v => { const x = value; return x }); export const result = 1;";
+    ecmascript_shadow_modules(
+        variant,
+        SOURCE,
+        &[("value = 1", 0, "value"), ("x = value", 0, "x")],
+        &[("x", "value", 1, "value"), ("$callback%230", "x", 1, "x")],
+        &[internal],
+    );
+    let (shipped, language, path, selector) = [
+        (
+            ShippedLanguage::TypeScript,
+            "typescript",
+            "index.ts",
+            "types",
+        ),
+        (
+            ShippedLanguage::TypeScriptTsx,
+            "typescript:tsx",
+            "index.tsx",
+            "types",
+        ),
+        (
+            ShippedLanguage::JavaScript,
+            "javascript",
+            "index.mjs",
+            "main",
+        ),
+    ][variant];
+    let entry = if internal {
+        "entry".to_owned() + &path[path.find('.').expect("extension")..]
+    } else {
+        path.to_owned()
+    };
+    let forwarding = format!("export * from './{path}';");
+    let sources = if internal {
+        vec![(entry.as_str(), forwarding.as_str()), (path, SOURCE)]
+    } else {
+        vec![(path, SOURCE)]
+    };
+    let metadata = format!(
+        r#"{{"name":"beacon","version":"1.0.0","type":"module","{selector}":"./{entry}"}}"#
+    );
+    let result = fixture::package_result_with_metadata(
+        shipped,
+        sources,
+        None,
+        Some(("package.json", &metadata)),
+    )
+    .expect("admitted callback local")
+    .publication()
+    .clone();
+    let suffix = if internal {
+        format!("/{path}")
+    } else {
+        String::new()
+    };
+    let module = format!("rift://symbol/npm/beacon/~/{language}/beacon{suffix}");
+    let local = format!("{module}#x");
+    let object = result
+        .objects
+        .iter()
+        .find(|object| object.fqdn.as_ref().map(SymbolFqdn::as_str) == Some(local.as_str()))
+        .expect("callback local object");
+    assert!(object.document_local, "{path} internal {internal}");
+    assert_eq!(
+        object.container.as_ref().map(SymbolFqdn::as_str),
+        Some(format!("{module}#$callback%230").as_str()),
+        "{path} internal {internal}"
+    );
+    let rows = result
+        .declarations
+        .iter()
+        .filter(|row| row.symbol.as_str() == local)
+        .collect::<Vec<_>>();
+    let [row] = rows.as_slice() else {
+        panic!("one callback local declaration in {path}, internal {internal}");
+    };
+    assert!(
+        !row.public && row.source_complete,
+        "{path} internal {internal}"
+    );
+}
+
+#[test]
+fn package_typescript_module_callback_local_reads_entry_1664() {
+    ecmascript_module_callback_local_reads(0, false);
+}
+
+#[test]
+fn package_typescript_module_callback_local_reads_internal_1664() {
+    ecmascript_module_callback_local_reads(0, true);
+}
+
+#[test]
+fn package_tsx_module_callback_local_reads_entry_1664() {
+    ecmascript_module_callback_local_reads(1, false);
+}
+
+#[test]
+fn package_tsx_module_callback_local_reads_internal_1664() {
+    ecmascript_module_callback_local_reads(1, true);
+}
+
+#[test]
+fn package_javascript_module_callback_local_reads_entry_1664() {
+    ecmascript_module_callback_local_reads(2, false);
+}
+
+#[test]
+fn package_javascript_module_callback_local_reads_internal_1664() {
+    ecmascript_module_callback_local_reads(2, true);
+}
