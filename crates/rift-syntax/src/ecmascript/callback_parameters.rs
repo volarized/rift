@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use rift_protocol::read::SymbolKind;
 
-use crate::{ByteRange, StaticCallee, StaticFacts, StaticFunctionContext, SyntaxSymbol};
+use crate::{ByteRange, StaticFacts, StaticFunctionContext, SyntaxSymbol};
 
 pub(super) fn append(
     symbols: &mut Vec<SyntaxSymbol>,
@@ -125,12 +125,6 @@ fn typed_arrow_arguments(facts: &StaticFacts) -> BTreeSet<ByteRange> {
     let calls = facts
         .calls()
         .iter()
-        .filter(|call| {
-            matches!(
-                call.callee,
-                StaticCallee::Direct | StaticCallee::Member { .. }
-            )
-        })
         .map(|call| (call.range, call.callee_range))
         .collect::<BTreeMap<_, _>>();
     facts

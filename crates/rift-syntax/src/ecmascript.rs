@@ -381,6 +381,7 @@ pub(crate) struct EcmaScriptKinds {
     star_token: u16,
     type_tokens: Vec<u16>,
     equals_token: u16,
+    namespace_token: Option<u16>,
     expression_statement: u16,
     assignment_expression: u16,
     member_expression: u16,
@@ -534,6 +535,7 @@ impl EcmaScriptKinds {
             star_token: token_id(language, EcmaScriptToken::Star.as_str()),
             type_tokens: Vec::new(),
             equals_token: token_id(language, EQUALS_TOKEN),
+            namespace_token: None,
             expression_statement: node_id(Kind::ExpressionStatement),
             assignment_expression: node_id(Kind::AssignmentExpression),
             member_expression: node_id(Kind::MemberExpression),
@@ -546,10 +548,7 @@ impl EcmaScriptKinds {
             for_in: kind_id(language, EcmaScriptNodeKind::ForInStatement.as_str()),
             loop_kind: field_id(language, "kind"),
             parameter: field_id(language, "parameter"),
-            parenthesized: kind_id(
-                language,
-                EcmaScriptNodeKind::ParenthesizedExpression.as_str(),
-            ),
+            parenthesized: node_id(Kind::ParenthesizedExpression),
             name: field_id(language, "name"),
             body: field_id(language, "body"),
             value: field_id(language, "value"),
@@ -691,6 +690,7 @@ impl EcmaScriptKinds {
         kinds.accessibility_modifier =
             Some(kind_id(language, Kind::AccessibilityModifier.as_str()));
         kinds.ambient_declaration = Some(kind_id(language, Kind::AmbientDeclaration.as_str()));
+        kinds.namespace_token = Some(token_id(language, EcmaScriptKeyword::Namespace.as_str()));
         kinds.module_scopes = Some(ModuleScopeKinds {
             declarations: [
                 kind_id(language, Kind::InternalModule.as_str()),
@@ -698,10 +698,7 @@ impl EcmaScriptKinds {
             ],
             declaration: field_id(language, "declaration"),
         });
-        kinds.global_namespace = Some(kind_id(
-            language,
-            EcmaScriptNodeKind::GlobalNamespace.as_str(),
-        ));
+        kinds.global_namespace = Some(kind_id(language, Kind::GlobalNamespace.as_str()));
         kinds.global_token = Some(token_id(language, EcmaScriptWellKnownName::Global.as_str()));
         kinds.function_type = Some(kind_id(language, Kind::FunctionType.as_str()));
         kinds.type_annotation = Some(kind_id(language, Kind::TypeAnnotation.as_str()));
@@ -1271,18 +1268,18 @@ fn named_children(syntax_element: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     children.into_iter()
 }
 
-/// What a module exports without an `export` wrapping the declaration, read
-/// from its top-level statements before the walk.
+/// What a file or namespace body exports without an `export` wrapping the declaration.
 ///
-/// The read visits the program's statements, their export clauses and
-/// assignment chains, and the properties of an object literal exported
-/// whole, each syntax element once, so its work is linear in the source
-/// `source_bytes_max` admits. An assignment nested in a block or a function
-/// is not read.
+/// The read visits the program's statements and namespace bodies, their export clauses
+/// and top-level assignment chains, and the properties of an object literal exported
+/// whole, so its work is linear in the source `source_bytes_max` admits. An assignment
+/// nested in a block or a function is not read.
 #[derive(Debug, Default)]
 struct ModuleExports<'text> {
-    /// Names an export gives to module-scope declarations.
-    names: BTreeSet<&'text str>,
+    /// Names an export gives to declarations, keyed by their file or namespace body.
+    names: BTreeSet<(usize, &'text str)>,
+    /// File or namespace body ids whose export lists or assignments disable implicit exports.
+    closed_bodies: BTreeSet<usize>,
     /// Ids of the object literals the module exports whole; a method written
     /// in one is exported.
     objects: BTreeSet<usize>,
@@ -1301,8 +1298,8 @@ struct ModuleExports<'text> {
 }
 
 impl<'text> ModuleExports<'text> {
-    /// Reads what `program`'s top-level statements export by name or as a
-    /// whole object literal.
+    /// Reads what the file and its namespace bodies export by name or as a whole object
+    /// literal.
     fn read(
         program: Node<'_>,
         text: &'text str,
@@ -1312,13 +1309,49 @@ impl<'text> ModuleExports<'text> {
         for statement in named_children(program) {
             exports.record_default(statement, kinds);
             for exported in kinds.statement_exports(statement, text) {
-                exports.add(exported, text, kinds);
+                exports.add(program.id(), exported, text, kinds);
             }
             if let Some(object) = kinds
                 .assignment_export(statement, text)
                 .filter(|syntax_element| syntax_element.kind_id() == kinds.object_literal)
             {
                 exports.record_bindings(statement, object, text, kinds)?;
+            }
+        }
+        if let Some(modules) = &kinds.module_scopes {
+            let mut pending = vec![(program, true)];
+            let mut cursor = program.walk();
+            while let Some((node, is_body)) = pending.pop() {
+                if is_body {
+                    for statement in node.named_children(&mut cursor) {
+                        if statement.kind_id() == kinds.export_statement {
+                            if statement
+                                .child_by_field_id(modules.declaration.get())
+                                .is_none()
+                                && !kinds.namespace_token.is_some_and(|token| {
+                                    EcmaScriptRules::has_token(statement, &[token])
+                                })
+                            {
+                                exports.closed_bodies.insert(node.id());
+                            }
+                            if node != program {
+                                for exported in kinds.export_statement_exports(statement) {
+                                    exports.add(node.id(), exported, text, kinds);
+                                }
+                            }
+                        }
+                        pending.push((statement, false));
+                    }
+                } else if modules.declarations.contains(&node.kind_id()) {
+                    if let Some(body) = kinds.child(node, EcmaScriptGrammarField::Body) {
+                        pending.push((body, true));
+                    }
+                } else if node.kind_id() == kinds.export_statement
+                    || kinds.ambient_declaration == Some(node.kind_id())
+                    || node.kind_id() == kinds.expression_statement
+                {
+                    pending.extend(node.named_children(&mut cursor).map(|child| (child, false)));
+                }
             }
         }
         Ok(exports)
@@ -1430,12 +1463,18 @@ impl<'text> ModuleExports<'text> {
     }
 
     /// Adds what the `CommonJS` assignments of the module body export.
-    fn add_commonjs(&mut self, exports: &commonjs::CommonJsExports<'_>, text: &'text str) {
+    fn add_commonjs(
+        &mut self,
+        program: Node<'_>,
+        exports: &commonjs::CommonJsExports<'_>,
+        text: &'text str,
+    ) {
         self.names.extend(
             exports
                 .named
                 .iter()
-                .filter_map(|name| text.get(name.byte_range())),
+                .filter_map(|name| text.get(name.byte_range()))
+                .map(|name| (program.id(), name)),
         );
         self.declared.extend(&exports.declared);
         self.members.extend(&exports.objects);
@@ -1444,9 +1483,10 @@ impl<'text> ModuleExports<'text> {
 
     /// Records one exported syntax element: an identifier's name, or an object literal
     /// with the names its properties give.
-    fn add(&mut self, exported: Node<'_>, text: &'text str, kinds: &EcmaScriptKinds) {
+    fn add(&mut self, scope: usize, exported: Node<'_>, text: &'text str, kinds: &EcmaScriptKinds) {
         if exported.kind_id() == kinds.identifier {
-            self.names.extend(text.get(exported.byte_range()));
+            self.names
+                .extend(text.get(exported.byte_range()).map(|name| (scope, name)));
             return;
         }
         if exported.kind_id() != kinds.object_literal {
@@ -1454,8 +1494,11 @@ impl<'text> ModuleExports<'text> {
         }
         self.objects.insert(exported.id());
         let named = named_children(exported).filter_map(|property| kinds.property_export(property));
-        self.names
-            .extend(named.filter_map(|name| text.get(name.byte_range())));
+        self.names.extend(
+            named
+                .filter_map(|name| text.get(name.byte_range()))
+                .map(|name| (scope, name)),
+        );
     }
 }
 
@@ -1497,6 +1540,7 @@ fn field_id(language: &tree_sitter::Language, field: &str) -> NonZeroU16 {
 #[derive(Debug)]
 pub(crate) struct EcmaScriptRules<'text> {
     kinds: &'static EcmaScriptKinds,
+    declaration_file: bool,
     exports: ModuleExports<'text>,
 }
 
@@ -1922,7 +1966,7 @@ impl EcmaScriptRules<'_> {
         {
             let name = text.get(syntax_element.byte_range()).unwrap_or_default();
             let mut kinds = EcmaScriptSymbolKind::Variable.kinds();
-            let named = self.exports.names.contains(name) && self.at_module_scope(declarator);
+            let named = self.named_export(declarator, name);
             if self.wrapped_by_export(declarator) || named {
                 kinds.push(SymbolKind::Public);
             }
@@ -1975,11 +2019,11 @@ impl EcmaScriptRules<'_> {
     }
 
     /// Whether the module exports the declaration `syntax_element` names `name`: an
-    /// `export_statement` wraps it, an export names it at module scope, or it
+    /// `export_statement` wraps it, an export names it in its own body, or it
     /// is a method of an object literal the module exports whole.
     fn exported(&self, visited: Visited<'_, '_>, name: &str) -> bool {
         let wrapped = self.wrapped_by_export(visited);
-        let named = self.exports.names.contains(name) && self.at_module_scope(visited);
+        let named = self.named_export(visited, name);
         let in_exported_object = visited.parent().is_some_and(|parent| {
             let object = parent.syntax_element().id();
             self.exports.objects.contains(&object) || self.exports.members.contains(&object)
@@ -2095,17 +2139,26 @@ impl EcmaScriptRules<'_> {
         self.declaration_export(visited).is_some()
     }
 
-    /// Whether `syntax element` declares at module scope: its statement - the syntax element
-    /// itself, or a declarator's declaration statement - sits directly in the
-    /// program.
-    fn at_module_scope(&self, visited: Visited<'_, '_>) -> bool {
-        let statement = visited
-            .parent()
-            .filter(|parent| self.kinds.is_declaration_statement(parent.syntax_element()))
-            .unwrap_or(visited);
-        statement
-            .parent()
-            .is_some_and(|parent| parent.syntax_element().kind_id() == self.kinds.program)
+    /// Whether the declaration's own file, namespace or module body exports its name.
+    fn named_export(&self, visited: Visited<'_, '_>, name: &str) -> bool {
+        if self.exports.names.is_empty() {
+            return false;
+        }
+        let mut statement = visited;
+        while let Some(parent) = statement.parent().filter(|parent| {
+            let node = parent.syntax_element();
+            self.kinds.is_declaration_statement(node)
+                || self.kinds.ambient_declaration == Some(node.kind_id())
+                || node.kind_id() == self.kinds.expression_statement
+                || node.kind_id() == self.kinds.export_statement
+        }) {
+            statement = parent;
+        }
+        statement.parent().is_some_and(|scope| {
+            self.exports
+                .names
+                .contains(&(scope.syntax_element().id(), name))
+        })
     }
 
     /// The authored `accessibility_modifier` text on `syntax element`; `None` when the
@@ -2137,33 +2190,37 @@ impl EcmaScriptRules<'_> {
 }
 
 impl GrammarRules for EcmaScriptRules<'_> {
-    /// The nearest namespace or module body around the declaration exports it implicitly when
-    /// an ambient declaration encloses that body and the body states no export list, export
-    /// assignment, or other export without a declaration.
-    fn ecmascript_implicit_export(&self, syntax_element: Node<'_>) -> bool {
+    /// The nearest file, namespace or module body exports the declaration implicitly when
+    /// the file or an enclosing declaration is ambient and the body states no export list,
+    /// export assignment, or other export without a declaration.
+    fn ecmascript_implicit_export(&self, visited: Visited<'_, '_>) -> bool {
         let (Some(ambient), Some(modules)) =
             (self.kinds.ambient_declaration, &self.kinds.module_scopes)
         else {
             return false;
         };
-        let mut ancestors = std::iter::successors(syntax_element.parent(), Node::parent);
-        let Some(scope) = ancestors.find(|node| modules.declarations.contains(&node.kind_id()))
-        else {
+        let mut ancestors = std::iter::successors(visited.parent(), |node| node.parent());
+        let Some(body) = ancestors.find(|node| {
+            let body = node.syntax_element();
+            body.kind_id() == self.kinds.program
+                || node.parent().is_some_and(|parent| {
+                    let scope = parent.syntax_element();
+                    modules.declarations.contains(&scope.kind_id())
+                        && self.kinds.child(scope, EcmaScriptGrammarField::Body) == Some(body)
+                })
+        }) else {
             return false;
         };
-        if !std::iter::successors(Some(scope), Node::parent).any(|node| node.kind_id() == ambient) {
+        if !self.declaration_file
+            && !std::iter::successors(Some(body), |node| node.parent())
+                .any(|node| node.syntax_element().kind_id() == ambient)
+        {
             return false;
         }
-        let Some(body) = self.kinds.child(scope, EcmaScriptGrammarField::Body) else {
-            return true;
-        };
-        let mut cursor = body.walk();
-        !body.named_children(&mut cursor).any(|statement| {
-            statement.kind_id() == self.kinds.export_statement
-                && statement
-                    .child_by_field_id(modules.declaration.get())
-                    .is_none()
-        })
+        !self
+            .exports
+            .closed_bodies
+            .contains(&body.syntax_element().id())
     }
 
     fn export_binding(
@@ -2522,6 +2579,10 @@ pub(crate) fn analyze_included(
         parsed.ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
     let mut rules = EcmaScriptRules {
         kinds,
+        declaration_file: matches!(
+            syntax_cache_path_mode(language, source.path),
+            DECLARATION_TS | DECLARATION_MTS_CTS
+        ),
         exports: ModuleExports::read(tree.root_node(), source.text, kinds)?,
     };
     let commonjs = commonjs::record(
@@ -2532,7 +2593,9 @@ pub(crate) fn analyze_included(
         is_javascript(language) && ranges.is_empty() && !recovered && !tree.root_node().has_error(),
         &mut rules.exports.bindings,
     )?;
-    rules.exports.add_commonjs(&commonjs, source.text);
+    rules
+        .exports
+        .add_commonjs(tree.root_node(), &commonjs, source.text);
     let mut capture = ranges
         .is_empty()
         .then(|| package_capture(language, source.text));

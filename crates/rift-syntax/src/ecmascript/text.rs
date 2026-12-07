@@ -58,6 +58,7 @@ text_enum! {
     EcmaScriptKeyword, ecmascript_keywords_round_trip {
         For => "for",
         Export => "export",
+        Namespace => "namespace",
         Never => "never",
         In => "in",
         Out => "out",

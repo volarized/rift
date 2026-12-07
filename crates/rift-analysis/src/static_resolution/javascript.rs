@@ -517,30 +517,37 @@ impl<'source> Index<'source> {
         // A receiver with a declared type keeps it when the binding is assigned again: the
         // call is refused only for a callee named by the binding itself. So does a
         // TypeScript binding typed by the spread its initializer ends in.
-        let binding =
-            js_binding(file, &self.javascript, receiver, position, role, work).or_else(|| {
-                (role == rift_core::ReferenceRole::Call)
-                    .then(|| {
-                        js_binding(
-                            file,
-                            &self.javascript,
-                            receiver,
-                            position,
-                            rift_core::ReferenceRole::Read,
-                            work,
-                        )
-                    })
-                    .flatten()
-                    .filter(|binding| {
-                        file.declared_types
-                            .get(&binding.name)
-                            .copied()
-                            .flatten()
-                            .is_some()
-                            || (file.spread_values.contains_key(&binding.name)
-                                && !javascript_source(file.document.path.as_str()))
-                    })
-            });
+        let binding = js_binding_for_use(
+            file,
+            &self.javascript,
+            receiver,
+            position,
+            NameUse::Member(role),
+            work,
+        )
+        .or_else(|| {
+            (role == rift_core::ReferenceRole::Call)
+                .then(|| {
+                    js_binding(
+                        file,
+                        &self.javascript,
+                        receiver,
+                        position,
+                        rift_core::ReferenceRole::Read,
+                        work,
+                    )
+                })
+                .flatten()
+                .filter(|binding| {
+                    file.declared_types
+                        .get(&binding.name)
+                        .copied()
+                        .flatten()
+                        .is_some()
+                        || (file.spread_values.contains_key(&binding.name)
+                            && !javascript_source(file.document.path.as_str()))
+                })
+        });
         match binding {
             Some(binding) => self.javascript_member(file, binding, member, role, work),
             None => self.javascript_commonjs_member(file, receiver, member, position, role, work),
@@ -1812,11 +1819,32 @@ pub(super) fn js_binding<'source>(
     role: rift_core::ReferenceRole,
     work: &mut Work,
 ) -> Option<&'source StaticBinding> {
+    js_binding_for_use(file, modes, name, position, NameUse::Direct(role), work)
+}
+
+#[derive(Clone, Copy)]
+enum NameUse {
+    Direct(ReferenceRole),
+    Member(ReferenceRole),
+}
+
+fn js_binding_for_use<'source>(
+    file: &File<'source>,
+    modes: &PackageModes<'source>,
+    name: &str,
+    position: u64,
+    usage: NameUse,
+    work: &mut Work,
+) -> Option<&'source StaticBinding> {
+    let role = match usage {
+        NameUse::Direct(role) | NameUse::Member(role) => role,
+    };
     if file.blocked(position, work) {
         return None;
     }
     let mut best: Option<&StaticBinding> = None;
     let mut ambiguous = false;
+    let mut namespace_merge = false;
     let bound = file.innermost_bindings(
         name,
         position,
@@ -1855,13 +1883,22 @@ pub(super) fn js_binding<'source>(
             if first {
                 best = Some(binding);
                 ambiguous = false;
+                namespace_merge = false;
             } else {
                 // Repeated `var` declarations in one function declare one binding.
                 // Lexical declarations bind in blocks, not in this function scope.
                 let same_variable = best.is_some_and(|previous| {
                     shared_variable_binding(file, modes, previous, binding)
                 });
-                ambiguous |= !same_variable;
+                let namespace = (matches!(usage, NameUse::Member(ReferenceRole::Type))
+                    && !namespace_merge)
+                    .then(|| typescript_namespace_binding(file, best?, binding))
+                    .flatten();
+                ambiguous |= !same_variable && namespace.is_none();
+                if let Some(namespace) = namespace {
+                    best = Some(namespace);
+                    namespace_merge = true;
+                }
                 if same_variable && binding.kind == StaticBindingKind::Shadow {
                     best = Some(binding);
                 }
@@ -1882,6 +1919,43 @@ pub(super) fn js_binding<'source>(
     let written =
         role == rift_core::ReferenceRole::Call && file.javascript_binding_written(binding, work);
     (!ambiguous && available && !written).then_some(binding)
+}
+
+/// A qualified type reads the namespace facet of a class or enum merged in its scope.
+fn typescript_namespace_binding<'source>(
+    file: &File<'source>,
+    left: &'source StaticBinding,
+    right: &'source StaticBinding,
+) -> Option<&'source StaticBinding> {
+    if !EcmaScriptLanguage::TypeScript.matches(&file.document.facts.language().name)
+        || left.kind != StaticBindingKind::Local
+        || right.kind != StaticBindingKind::Local
+        || left.scope != right.scope
+    {
+        return None;
+    }
+    let left_symbol = file.target_at(left.name)?.symbol;
+    let right_symbol = file.target_at(right.name)?.symbol;
+    let (namespace, typed) = match (
+        EcmaScriptSymbolKind::parse(left_symbol.kind),
+        EcmaScriptSymbolKind::parse(right_symbol.kind),
+    ) {
+        (
+            Some(EcmaScriptSymbolKind::Namespace),
+            Some(EcmaScriptSymbolKind::Class | EcmaScriptSymbolKind::Enum),
+        ) => (left, right_symbol),
+        (
+            Some(EcmaScriptSymbolKind::Class | EcmaScriptSymbolKind::Enum),
+            Some(EcmaScriptSymbolKind::Namespace),
+        ) => (right, left_symbol),
+        _ => return None,
+    };
+    let namespace_symbol = file.target_at(namespace.name)?.symbol;
+    (namespace_symbol.qualified_name == typed.qualified_name
+        && namespace_symbol.container == typed.container
+        && (namespace_symbol.item_range.end <= typed.item_range.start
+            || typed.item_range.end <= namespace_symbol.item_range.start))
+        .then_some(namespace)
 }
 
 /// A parameter and `var`, or repeated `var`s, share a function or module binding.

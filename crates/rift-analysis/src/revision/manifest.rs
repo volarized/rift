@@ -31,7 +31,7 @@ const GRAMMAR_PREFIX: &str = "tree-sitter";
 ///
 /// Naming single files here was not enough. A grammar rule set in `rift-syntax` changes
 /// what a publication holds while `extract.rs` and `analyzer.rs` stay byte-identical.
-pub(super) const ANALYZED_SOURCES: [&str; 85] = [
+pub(super) const ANALYZED_SOURCES: [&str; 102] = [
     "crates/rift-core/src",
     "crates/rift-analysis/src",
     "crates/rift-dependency/src",
@@ -59,6 +59,23 @@ pub(super) const ANALYZED_SOURCES: [&str; 85] = [
     "vendor/tree-sitter-angular/src/tree_sitter/array.h",
     "vendor/tree-sitter-angular/src/tree_sitter/parser.h",
     "vendor/tree-sitter-angular/src/tree_sitter/html.parser.h",
+    "vendor/tree-sitter-javascript/Cargo.toml",
+    "vendor/tree-sitter-javascript/bindings/rust",
+    "vendor/tree-sitter-javascript/grammar.js",
+    "vendor/tree-sitter-javascript/queries/highlights-jsx.scm",
+    "vendor/tree-sitter-javascript/queries/highlights-params.scm",
+    "vendor/tree-sitter-javascript/queries/highlights.scm",
+    "vendor/tree-sitter-javascript/queries/injections.scm",
+    "vendor/tree-sitter-javascript/queries/locals.scm",
+    "vendor/tree-sitter-javascript/queries/tags.scm",
+    "vendor/tree-sitter-javascript/src/grammar.json",
+    "vendor/tree-sitter-javascript/src/node-types.json",
+    "vendor/tree-sitter-javascript/src/parser.c",
+    "vendor/tree-sitter-javascript/src/scanner.c",
+    "vendor/tree-sitter-javascript/src/tree_sitter/alloc.h",
+    "vendor/tree-sitter-javascript/src/tree_sitter/array.h",
+    "vendor/tree-sitter-javascript/src/tree_sitter/parser.h",
+    "vendor/tree-sitter-javascript/tree-sitter.json",
     "vendor/tree-sitter-kotlin-ng/Cargo.toml",
     "vendor/tree-sitter-kotlin-ng/bindings/rust",
     "vendor/tree-sitter-kotlin-ng/grammar.js",
@@ -457,6 +474,10 @@ mod tests {
             "vendor/tree-sitter-angular/src/scanner.c",
             "vendor/tree-sitter-angular/src/node-types.json",
             "vendor/tree-sitter-angular/bindings/rust/lib.rs",
+            "vendor/tree-sitter-javascript/bindings/rust/lib.rs",
+            "vendor/tree-sitter-javascript/grammar.js",
+            "vendor/tree-sitter-javascript/src/parser.c",
+            "vendor/tree-sitter-javascript/src/node-types.json",
             "vendor/tree-sitter-kotlin-ng/src/parser.c.gz",
             "vendor/tree-sitter-kotlin-ng/src/scanner.c",
             "vendor/tree-sitter-python/bindings/rust/lib.rs",
