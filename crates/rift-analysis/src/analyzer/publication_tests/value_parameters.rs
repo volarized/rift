@@ -1766,3 +1766,219 @@ fn package_javascript_binding_1622_clause_internal() {
         &[true],
     );
 }
+
+#[test]
+fn package_typescript_binding_1621_arrow_entry() {
+    ecmascript_shadow_modules(
+        0,
+        "\nexport const pick = (value) => { var value = 2; return value; };\n",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1621_arrow_internal() {
+    ecmascript_shadow_modules(
+        0,
+        "\nexport const pick = (value) => { var value = 2; return value; };\n",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[true],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1621_expression_entry() {
+    ecmascript_shadow_modules(
+        0,
+        "\nexport const pick = function (value) { var value = 2; return value; };\n",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1621_expression_internal() {
+    ecmascript_shadow_modules(
+        0,
+        "\nexport const pick = function (value) { var value = 2; return value; };\n",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[true],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1621_method_entry() {
+    ecmascript_shadow_modules(
+        0,
+        "\nexport class Box { pick(value) { var value = 2; return value; } }\n",
+        &[
+            ("value", 0, "Box/pick/value"),
+            ("value = 2", 0, "Box/pick/value"),
+        ],
+        &[("Box/pick", "value", 2, "Box/pick/value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1621_method_internal() {
+    ecmascript_shadow_modules(
+        0,
+        "\nexport class Box { pick(value) { var value = 2; return value; } }\n",
+        &[
+            ("value", 0, "Box/pick/value"),
+            ("value = 2", 0, "Box/pick/value"),
+        ],
+        &[("Box/pick", "value", 2, "Box/pick/value")],
+        &[true],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1621_arrow_entry() {
+    ecmascript_shadow_modules(
+        1,
+        "\nexport const pick = (value) => { var value = 2; return value; };\n",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1621_arrow_internal() {
+    ecmascript_shadow_modules(
+        1,
+        "\nexport const pick = (value) => { var value = 2; return value; };\n",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[true],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1621_expression_entry() {
+    ecmascript_shadow_modules(
+        1,
+        "\nexport const pick = function (value) { var value = 2; return value; };\n",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1621_expression_internal() {
+    ecmascript_shadow_modules(
+        1,
+        "\nexport const pick = function (value) { var value = 2; return value; };\n",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[true],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1621_method_entry() {
+    ecmascript_shadow_modules(
+        1,
+        "\nexport class Box { pick(value) { var value = 2; return value; } }\n",
+        &[
+            ("value", 0, "Box/pick/value"),
+            ("value = 2", 0, "Box/pick/value"),
+        ],
+        &[("Box/pick", "value", 2, "Box/pick/value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1621_method_internal() {
+    ecmascript_shadow_modules(
+        1,
+        "\nexport class Box { pick(value) { var value = 2; return value; } }\n",
+        &[
+            ("value", 0, "Box/pick/value"),
+            ("value = 2", 0, "Box/pick/value"),
+        ],
+        &[("Box/pick", "value", 2, "Box/pick/value")],
+        &[true],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1621_arrow_entry() {
+    ecmascript_shadow_modules(
+        2,
+        "\nexport const pick = (value) => { var value = 2; return value; };\n",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1621_arrow_internal() {
+    ecmascript_shadow_modules(
+        2,
+        "\nexport const pick = (value) => { var value = 2; return value; };\n",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[true],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1621_expression_entry() {
+    ecmascript_shadow_modules(
+        2,
+        "\nexport const pick = function (value) { var value = 2; return value; };\n",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1621_expression_internal() {
+    ecmascript_shadow_modules(
+        2,
+        "\nexport const pick = function (value) { var value = 2; return value; };\n",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[true],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1621_method_entry() {
+    ecmascript_shadow_modules(
+        2,
+        "\nexport class Box { pick(value) { var value = 2; return value; } }\n",
+        &[
+            ("value", 0, "Box/pick/value"),
+            ("value = 2", 0, "Box/pick/value"),
+        ],
+        &[("Box/pick", "value", 2, "Box/pick/value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1621_method_internal() {
+    ecmascript_shadow_modules(
+        2,
+        "\nexport class Box { pick(value) { var value = 2; return value; } }\n",
+        &[
+            ("value", 0, "Box/pick/value"),
+            ("value = 2", 0, "Box/pick/value"),
+        ],
+        &[("Box/pick", "value", 2, "Box/pick/value")],
+        &[true],
+    );
+}

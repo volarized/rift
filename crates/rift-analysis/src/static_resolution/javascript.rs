@@ -1896,11 +1896,36 @@ fn shared_variable_binding(
             .map(|target| target.symbol)
             .or_else(|| {
                 let name = file.text(binding.name)?;
-                file.ecmascript_parameters
-                    .get(name)
-                    .or_else(|| file.typescript_method_parameters.get(name))?
-                    .get(&binding.name)
+                [
+                    &file.ecmascript_parameters,
+                    &file.typescript_method_parameters,
+                ]
+                .into_iter()
+                .find_map(|parameters| parameters.get(name)?.get(&binding.name))
+                .map(|parameter| parameter.symbol)
+                .or_else(|| {
+                    [
+                        &file.javascript_callback_parameters,
+                        &file.javascript_callback_patterns,
+                        &file.typescript_overload_parameters,
+                        &file.javascript_method_parameters,
+                        &file.scoped_javascript_parameters,
+                        &file.javascript_shorthand_parameters,
+                    ]
+                    .into_iter()
+                    .find_map(|parameters| parameters.get(&binding.name))
                     .map(|parameter| parameter.symbol)
+                })
+                .or_else(|| {
+                    [
+                        &file.javascript_wrapped_parameters,
+                        &file.javascript_arrow_wrapped_parameters,
+                        &file.javascript_destructured_parameters,
+                        &file.typescript_destructured_parameters,
+                    ]
+                    .into_iter()
+                    .find_map(|parameters| parameters.get(&binding.name).copied())
+                })
             })
     };
     let local = |kind| matches!(kind, StaticBindingKind::Local | StaticBindingKind::Shadow);
@@ -1927,6 +1952,10 @@ fn shared_variable_binding(
                     })
                     || scopes
                         .functions
+                        .resolve(binding.scope.start, binding.scope.end)
+                        == Some(&binding.scope)
+                    || scopes
+                        .function_values
                         .resolve(binding.scope.start, binding.scope.end)
                         == Some(&binding.scope)
                     || scopes
