@@ -48,11 +48,12 @@ enum Scope {
     Body(ByteRange, bool),
 }
 
-/// Separates physical lexical groups. Function locals qualify every group by its
-/// first declaration ordinal; module bindings retain their direct anchor.
+/// Separates physical lexical groups by their first declaration ordinal. With `one_function`,
+/// only names whose declarations all belong to one physical function or the module qualify.
 pub(in crate::analyzer::module::typescript) fn private_local_identities(
     file: &SelectedFile<'_>,
     anchors: &BTreeMap<String, SymbolFqdn>,
+    one_function: bool,
 ) -> ScopedIdentityAnchors {
     if file.syntax.has_errors() || file.syntax.left_out_declaration_count() != 0 {
         return BTreeMap::new();
@@ -62,7 +63,7 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         .iter()
         .filter(|symbol| {
             symbol.declaration_ordinal > 0
-                && (private_local_declaration(symbol) || nested_local_declaration(symbol))
+                && private_local_declaration(symbol)
                 && anchors.contains_key(&symbol.qualified_name)
         })
         .map(|symbol| symbol.qualified_name.as_str())
@@ -94,10 +95,19 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
     let mut occupied = anchors.values().cloned().collect::<BTreeSet<_>>();
     let mut identities_by_name = BTreeMap::new();
     for (name, declarations) in named {
-        if !declarations
-            .iter()
-            .all(|symbol| private_local_declaration(symbol) || nested_local_declaration(symbol))
-        {
+        if !declarations.iter().all(|symbol| {
+            private_local_declaration(symbol)
+                && symbol.container.as_deref().is_none_or(|container| {
+                    symbols
+                        .iter()
+                        .filter(|owner| owner.qualified_name == container)
+                        .count()
+                        == 1
+                })
+        }) {
+            continue;
+        }
+        if one_function && !scopes.share_one_function(file.syntax, &declarations) {
             continue;
         }
         let Some(groups) = scopes.lexical_groups(file, &declarations) else {
@@ -109,12 +119,8 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         if groups.len() < 2 {
             continue;
         }
-        let nested = declarations
-            .iter()
-            .all(|symbol| nested_local_declaration(symbol));
         let identities = groups
             .into_iter()
-            .skip(usize::from(!nested))
             .map(|ordinals| {
                 let identity = local_group_identity(first, ordinals.first().copied()?)?;
                 (!occupied.contains(&identity)).then_some((ordinals, identity))
@@ -234,30 +240,9 @@ fn unique_declarations(symbols: &[SyntaxSymbol]) -> BTreeMap<&str, Option<&Synta
     unique
 }
 
+/// Captured binding scopes, rather than declaration kinds, decide lexical identity.
 fn private_local_declaration(symbol: &SyntaxSymbol) -> bool {
-    symbol.container.is_none()
-        && symbol.qualified_name == symbol.name
-        && !symbol.kinds.contains(&SymbolKind::Public)
-        && symbol.syntax_element_kind.is_some_and(|kind| {
-            EcmaScriptNodeKind::FunctionDeclaration.matches(kind)
-                || EcmaScriptNodeKind::VariableDeclarator.matches(kind)
-        })
-}
-
-fn nested_local_declaration(symbol: &SyntaxSymbol) -> bool {
-    symbol.container.is_some()
-        && symbol.kind == EcmaScriptSymbolKind::Variable.as_str()
-        && !symbol.kinds.contains(&SymbolKind::Public)
-        && symbol.syntax_element_kind.is_some_and(|kind| {
-            matches!(
-                EcmaScriptNodeKind::parse(kind),
-                Some(
-                    EcmaScriptNodeKind::VariableDeclarator
-                        | EcmaScriptNodeKind::Identifier
-                        | EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern
-                )
-            )
-        })
+    !symbol.kinds.contains(&SymbolKind::Public)
 }
 
 fn private_variable_declaration(symbol: &SyntaxSymbol) -> bool {
@@ -1038,9 +1023,10 @@ impl<'source> FileScopes<'source> {
                     return None;
                 }
                 if typed
-                    && !declarations
-                        .iter()
-                        .any(|declaration| self.checked_for_initializer(file, declaration))
+                    && !declarations.iter().any(|declaration| {
+                        self.checked_for_initializer(file, declaration)
+                            || self.lexical(declaration, file.source) == self.source
+                    })
                 {
                     return None;
                 }
@@ -1365,6 +1351,25 @@ impl<'source> FileScopes<'source> {
         (captured == scope && scope != self.source).then_some(scope)
     }
 
+    /// Whether every declaration binds its name inside the same innermost function, or all at
+    /// module level.
+    fn share_one_function(&self, syntax: &SyntaxFacts, declarations: &[&SyntaxSymbol]) -> bool {
+        let facts = syntax.static_facts();
+        let owner = |symbol: &SyntaxSymbol| {
+            let scope = *self.bound.get(&symbol.name_range?)?;
+            let facts = facts?;
+            facts
+                .function_scopes()
+                .iter()
+                .copied()
+                .chain(facts.function_values().iter().map(|(_, scope)| *scope))
+                .filter(|function| function.encloses(scope))
+                .min_by_key(|function| function.end - function.start)
+        };
+        let first = declarations.first().and_then(|symbol| owner(symbol));
+        declarations.iter().all(|symbol| owner(symbol) == first)
+    }
+
     fn lexical_groups(
         &self,
         file: &SelectedFile<'_>,
@@ -1372,7 +1377,8 @@ impl<'source> FileScopes<'source> {
     ) -> Option<Vec<Vec<usize>>> {
         let mut groups = BTreeMap::<ByteRange, Vec<usize>>::new();
         for &symbol in declarations {
-            let scope = self.checked_lexical_scope(file, symbol)?;
+            self.bound.get(&symbol.name_range?)?;
+            let scope = self.lexical(symbol, file.source);
             groups
                 .entry(scope)
                 .or_default()

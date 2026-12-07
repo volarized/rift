@@ -206,7 +206,7 @@ impl<'source> FileScopes<'source> {
             && body.encloses(local.item_range);
         if local.container.as_deref() != Some(owner.qualified_name.as_str())
             || !(lexical_body || function_scoped_variable)
-            || !checked_binding(written, owner, name, scope, variable)
+            || !checked_binding(written, owner, name, scope)
         {
             return false;
         }
@@ -279,18 +279,12 @@ fn checked_binding(
     owner: &SyntaxSymbol,
     name: ByteRange,
     scope: ByteRange,
-    variable: bool,
 ) -> bool {
     let mut candidates = written
         .iter()
         .filter(|binding| owner.item_range.encloses(binding.name));
-    let binding_kind = if variable {
-        StaticBindingKind::Local
-    } else {
-        StaticBindingKind::Shadow
-    };
     candidates.next().is_some_and(|binding| {
-        binding.kind == binding_kind && binding.name == name && binding.scope == scope
+        binding.kind == StaticBindingKind::Local && binding.name == name && binding.scope == scope
     }) && candidates.next().is_none()
 }
 

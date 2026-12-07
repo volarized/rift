@@ -335,3 +335,1034 @@ fn package_ecmascript_lexical_locals_bind_innermost_reads() {
         );
     }
 }
+
+fn ecmascript_binding_publication(
+    variant: usize,
+    source: &str,
+    declarations: &[(&str, usize, &str)],
+    expected_reads: &[(&str, usize, &str)],
+) {
+    let (shipped, language, path, selector) = [
+        (
+            ShippedLanguage::TypeScript,
+            "typescript",
+            "index.ts",
+            "types",
+        ),
+        (
+            ShippedLanguage::TypeScriptTsx,
+            "typescript:tsx",
+            "index.tsx",
+            "types",
+        ),
+        (
+            ShippedLanguage::JavaScript,
+            "javascript",
+            "index.mjs",
+            "main",
+        ),
+    ][variant];
+    let metadata =
+        format!(r#"{{"name":"beacon","version":"1.0.0","type":"module","{selector}":"./{path}"}}"#);
+    let result = fixture::package_result_with_metadata(
+        shipped,
+        vec![(path, source)],
+        None,
+        Some(("package.json", &metadata)),
+    )
+    .expect("admitted bindings")
+    .publication()
+    .clone();
+    result.validate_facts().expect("valid binding publication");
+    let module = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+    let expected = expected_reads
+        .iter()
+        .map(|(name, occurrence, target)| {
+            read(
+                &module,
+                "choose",
+                &format!("choose/{target}"),
+                site(source, name, *occurrence),
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(reads(&result), expected, "{path}");
+    let actual = result
+        .declarations
+        .iter()
+        .filter(|row| {
+            row.symbol
+                .as_str()
+                .starts_with(&format!("{module}#choose/"))
+        })
+        .map(|row| {
+            (
+                row.symbol.as_str().to_owned(),
+                row.range.start,
+                row.range.end,
+                row.source.as_str(),
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    let expected = declarations
+        .iter()
+        .map(|(name, occurrence, target)| {
+            let (start, end) = site(source, name, *occurrence);
+            (format!("{module}#choose/{target}"), start, end, *name)
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual, expected, "{path}");
+}
+
+fn ecmascript_loop_bindings(variant: usize) {
+    const SOURCE: &str = concat!(
+        "export function choose() {\n",
+        "  for (const value of values) { void value; { for (let value in object) { void value; } } void value; }\n",
+        "  for (const value in object) { void value; }\n",
+        "}\n",
+    );
+    ecmascript_binding_publication(
+        variant,
+        SOURCE,
+        &[
+            ("value", 0, "value%230"),
+            ("value", 2, "value%231"),
+            ("value", 5, "value%232"),
+        ],
+        &[
+            ("value", 1, "value%230"),
+            ("value", 3, "value%231"),
+            ("value", 4, "value%230"),
+            ("value", 6, "value%232"),
+        ],
+    );
+}
+
+fn ecmascript_var_loop_bindings(variant: usize) {
+    const SOURCE: &str = concat!(
+        "export function choose() {\n",
+        "  for (var item of values) { void item; }\n",
+        "  void item;\n",
+        "  for (const item of values) { void item; }\n",
+        "  for (var item in object) { void item; }\n",
+        "  void item;\n",
+        "}\n",
+    );
+    ecmascript_binding_publication(
+        variant,
+        SOURCE,
+        &[
+            ("item", 0, "item%230"),
+            ("item", 3, "item%231"),
+            ("item", 5, "item%230"),
+        ],
+        &[
+            ("item", 1, "item%230"),
+            ("item", 2, "item%230"),
+            ("item", 4, "item%231"),
+            ("item", 6, "item%230"),
+            ("item", 7, "item%230"),
+        ],
+    );
+}
+
+fn ecmascript_destructured_bindings(variant: usize) {
+    const SOURCE: &str = concat!(
+        "export function choose() {\n",
+        "  const { a, b: c, ...rest } = o; void a; void c; void rest;\n",
+        "  const [x, , y = 1] = q; void x; void y;\n",
+        "  { const { a, nest: { deep }, arr: [item] } = o; void a; void deep; void item; } void a;\n",
+        "  try {} catch ({ message, cause: { detail }, ...extra }) { void message; void detail; void extra; }\n",
+        "  try {} catch ([message = 1]) { void message; }\n",
+        "  for (const { piece } of values) { void piece; }\n",
+        "}\n",
+    );
+    ecmascript_binding_publication(
+        variant,
+        SOURCE,
+        &[
+            ("a", 0, "a%230"),
+            ("c", 0, "c"),
+            ("rest", 0, "rest"),
+            ("x", 0, "x"),
+            ("y", 0, "y"),
+            ("a", 2, "a%231"),
+            ("deep", 0, "deep"),
+            ("item", 0, "item"),
+            ("message", 0, "message%230"),
+            ("detail", 0, "detail"),
+            ("extra", 0, "extra"),
+            ("message", 2, "message%231"),
+            ("piece", 0, "piece"),
+        ],
+        &[
+            ("a", 1, "a%230"),
+            ("c", 1, "c"),
+            ("rest", 1, "rest"),
+            ("x", 1, "x"),
+            ("y", 1, "y"),
+            ("a", 3, "a%231"),
+            ("deep", 1, "deep"),
+            ("item", 1, "item"),
+            ("a", 4, "a%230"),
+            ("message", 1, "message%230"),
+            ("detail", 1, "detail"),
+            ("extra", 1, "extra"),
+            ("message", 3, "message%231"),
+            ("piece", 1, "piece"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_loop_bindings() {
+    ecmascript_loop_bindings(0);
+}
+#[test]
+fn package_typescript_tsx_loop_bindings() {
+    ecmascript_loop_bindings(1);
+}
+#[test]
+fn package_javascript_loop_bindings() {
+    ecmascript_loop_bindings(2);
+}
+#[test]
+fn package_typescript_var_loop_bindings() {
+    ecmascript_var_loop_bindings(0);
+}
+#[test]
+fn package_typescript_tsx_var_loop_bindings() {
+    ecmascript_var_loop_bindings(1);
+}
+#[test]
+fn package_javascript_var_loop_bindings() {
+    ecmascript_var_loop_bindings(2);
+}
+#[test]
+fn package_typescript_destructured_bindings() {
+    ecmascript_destructured_bindings(0);
+}
+#[test]
+fn package_typescript_tsx_destructured_bindings() {
+    ecmascript_destructured_bindings(1);
+}
+#[test]
+fn package_javascript_destructured_bindings() {
+    ecmascript_destructured_bindings(2);
+}
+
+fn ecmascript_parameter_block_shadow(variant: usize) {
+    const SOURCE: &str = "export function choose(value) { void value; { let value = 1; void value; { let value = 2; void value; } void value; } return value; }";
+    let typed = SOURCE.replace("choose(value)", "choose(value: number)");
+    let sources = if variant < 2 {
+        vec![SOURCE, typed.as_str()]
+    } else {
+        vec![SOURCE]
+    };
+    for source in sources {
+        ecmascript_shadow_publication(
+            variant,
+            source,
+            &[
+                ("value", 0, "choose/value%230"),
+                ("value = 1", 0, "choose/value%231"),
+                ("value = 2", 0, "choose/value%232"),
+            ],
+            &[
+                ("choose", "value", 1, "choose/value%230"),
+                ("choose", "value", 3, "choose/value%231"),
+                ("choose", "value", 5, "choose/value%232"),
+                ("choose", "value", 6, "choose/value%231"),
+                ("choose", "value", 7, "choose/value%230"),
+            ],
+        );
+    }
+}
+
+fn ecmascript_method_parameter_block_shadow(variant: usize) {
+    const SOURCE: &str =
+        "export const holder = { pick(value) { { let value = 1; void value; } return value; } };";
+    ecmascript_shadow_publication(
+        variant,
+        SOURCE,
+        &[
+            ("value", 0, "holder/pick/value%230"),
+            ("value = 1", 0, "holder/pick/value%231"),
+        ],
+        &[
+            ("holder/pick", "value", 2, "holder/pick/value%231"),
+            ("holder/pick", "value", 3, "holder/pick/value%230"),
+        ],
+    );
+}
+
+fn ecmascript_module_block_shadow(variant: usize) {
+    const SOURCE: &str = "const value = 1; { let value = 2; void value; { const value = 3; void value; } void value; } export const result = value;";
+    ecmascript_shadow_publication(
+        variant,
+        SOURCE,
+        &[
+            ("value = 1", 0, "value%230"),
+            ("value = 2", 0, "value%231"),
+            ("value = 3", 0, "value%232"),
+        ],
+        &[
+            ("", "value", 2, "value%231"),
+            ("", "value", 4, "value%232"),
+            ("", "value", 5, "value%231"),
+            ("result", "value", 6, "value%230"),
+        ],
+    );
+}
+
+fn ecmascript_shadow_publication(
+    variant: usize,
+    source: &str,
+    declarations: &[(&str, usize, &str)],
+    expected_reads: &[(&str, &str, usize, &str)],
+) {
+    let (shipped, language, path, selector) = [
+        (
+            ShippedLanguage::TypeScript,
+            "typescript",
+            "index.ts",
+            "types",
+        ),
+        (
+            ShippedLanguage::TypeScriptTsx,
+            "typescript:tsx",
+            "index.tsx",
+            "types",
+        ),
+        (
+            ShippedLanguage::JavaScript,
+            "javascript",
+            "index.mjs",
+            "main",
+        ),
+    ][variant];
+    for internal in [false, true] {
+        let entry = if internal {
+            "entry".to_owned() + &path[path.find('.').expect("extension")..]
+        } else {
+            path.to_owned()
+        };
+        let forwarding = format!("export * from './{path}';");
+        let sources = if internal {
+            vec![(entry.as_str(), forwarding.as_str()), (path, source)]
+        } else {
+            vec![(path, source)]
+        };
+        let metadata = format!(
+            r#"{{"name":"beacon","version":"1.0.0","type":"module","{selector}":"./{entry}"}}"#
+        );
+        let result = fixture::package_result_with_metadata(
+            shipped,
+            sources,
+            None,
+            Some(("package.json", &metadata)),
+        )
+        .expect("admitted shadows")
+        .publication()
+        .clone();
+        result.validate_facts().expect("valid shadow publication");
+        let suffix = if internal {
+            format!("/{path}")
+        } else {
+            String::new()
+        };
+        let module = format!("rift://symbol/npm/beacon/~/{language}/beacon{suffix}");
+        let actual = result
+            .declarations
+            .iter()
+            .filter(|row| {
+                row.source.starts_with("value")
+                    || row.source.starts_with("function value")
+                    || row.source.starts_with("class value")
+            })
+            .map(|row| {
+                (
+                    row.symbol.as_str().to_owned(),
+                    row.range.start,
+                    row.range.end,
+                    row.source.clone(),
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        let expected = declarations
+            .iter()
+            .map(|(text, occurrence, target)| {
+                let (start, end) = site(source, text, *occurrence);
+                (format!("{module}#{target}"), start, end, (*text).to_owned())
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(actual, expected, "{path} declarations, internal {internal}");
+        let expected = expected_reads
+            .iter()
+            .map(|(owner, name, occurrence, target)| {
+                let mut row = read(&module, owner, target, site(source, name, *occurrence));
+                if owner.is_empty() {
+                    row.0 = module.clone();
+                }
+                row
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            reads(&result),
+            expected,
+            "{path} reads, internal {internal}"
+        );
+    }
+}
+
+#[test]
+fn package_typescript_parameter_block_shadow() {
+    ecmascript_parameter_block_shadow(0);
+}
+#[test]
+fn package_typescript_tsx_parameter_block_shadow() {
+    ecmascript_parameter_block_shadow(1);
+}
+#[test]
+fn package_javascript_parameter_block_shadow() {
+    ecmascript_parameter_block_shadow(2);
+}
+#[test]
+fn package_typescript_module_block_shadow() {
+    ecmascript_module_block_shadow(0);
+}
+#[test]
+fn package_typescript_tsx_module_block_shadow() {
+    ecmascript_module_block_shadow(1);
+}
+#[test]
+fn package_javascript_module_block_shadow() {
+    ecmascript_module_block_shadow(2);
+}
+#[test]
+fn package_typescript_method_parameter_block_shadow() {
+    ecmascript_method_parameter_block_shadow(0);
+}
+#[test]
+fn package_typescript_tsx_method_parameter_block_shadow() {
+    ecmascript_method_parameter_block_shadow(1);
+}
+#[test]
+fn package_javascript_method_parameter_block_shadow() {
+    ecmascript_method_parameter_block_shadow(2);
+}
+
+#[test]
+fn package_typescript_shadow_1619_expression() {
+    ecmascript_shadow_publication(
+        0,
+        "export const choose = function (value) { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1619_expression() {
+    ecmascript_shadow_publication(
+        1,
+        "export const choose = function (value) { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1619_expression() {
+    ecmascript_shadow_publication(
+        2,
+        "export const choose = function (value) { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1619_arrow() {
+    ecmascript_shadow_publication(
+        0,
+        "export const choose = (value) => { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1619_arrow() {
+    ecmascript_shadow_publication(
+        1,
+        "export const choose = (value) => { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1619_arrow() {
+    ecmascript_shadow_publication(
+        2,
+        "export const choose = (value) => { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1619_default() {
+    ecmascript_shadow_publication(
+        0,
+        "export default function (value) { { let value = 1; void value; } return value; }",
+        &[
+            ("value", 0, "default/value%230"),
+            ("value = 1", 0, "default/value%231"),
+        ],
+        &[
+            ("default", "value", 2, "default/value%231"),
+            ("default", "value", 3, "default/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1619_default() {
+    ecmascript_shadow_publication(
+        1,
+        "export default function (value) { { let value = 1; void value; } return value; }",
+        &[
+            ("value", 0, "default/value%230"),
+            ("value = 1", 0, "default/value%231"),
+        ],
+        &[
+            ("default", "value", 2, "default/value%231"),
+            ("default", "value", 3, "default/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1619_default() {
+    ecmascript_shadow_publication(
+        2,
+        "export default function (value) { { let value = 1; void value; } return value; }",
+        &[
+            ("value", 0, "default/value%230"),
+            ("value = 1", 0, "default/value%231"),
+        ],
+        &[
+            ("default", "value", 2, "default/value%231"),
+            ("default", "value", 3, "default/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1619_object() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose({ value }) { { let value = 1; void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1619_object() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose({ value }) { { let value = 1; void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1619_object() {
+    ecmascript_shadow_publication(
+        2,
+        "export function choose({ value }) { { let value = 1; void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1619_array() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose([value]) { { let value = 1; void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1619_array() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose([value]) { { let value = 1; void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1619_array() {
+    ecmascript_shadow_publication(
+        2,
+        "export function choose([value]) { { let value = 1; void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1619_single_arrow() {
+    ecmascript_shadow_publication(
+        0,
+        "export const choose = value => { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1619_expression_object() {
+    ecmascript_shadow_publication(
+        0,
+        "export const choose = function ({ value }) { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1619_arrow_array() {
+    ecmascript_shadow_publication(
+        0,
+        "export const choose = ([value]) => { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1619_generator() {
+    ecmascript_shadow_publication(
+        0,
+        "export function* choose(value) { { let value = 1; void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1619_single_arrow() {
+    ecmascript_shadow_publication(
+        1,
+        "export const choose = value => { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1619_expression_object() {
+    ecmascript_shadow_publication(
+        1,
+        "export const choose = function ({ value }) { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1619_arrow_array() {
+    ecmascript_shadow_publication(
+        1,
+        "export const choose = ([value]) => { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1619_generator() {
+    ecmascript_shadow_publication(
+        1,
+        "export function* choose(value) { { let value = 1; void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1619_single_arrow() {
+    ecmascript_shadow_publication(
+        2,
+        "export const choose = value => { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1619_expression_object() {
+    ecmascript_shadow_publication(
+        2,
+        "export const choose = function ({ value }) { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1619_arrow_array() {
+    ecmascript_shadow_publication(
+        2,
+        "export const choose = ([value]) => { { let value = 1; void value; } return value; };",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1619_generator() {
+    ecmascript_shadow_publication(
+        2,
+        "export function* choose(value) { { let value = 1; void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1620_function() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose(value) { { function value() {} void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("function value() {}", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1620_function() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose(value) { { function value() {} void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("function value() {}", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1620_function() {
+    ecmascript_shadow_publication(
+        2,
+        "export function choose(value) { { function value() {} void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("function value() {}", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1620_class() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose(value) { { class value {} void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("class value {}", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1620_class() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose(value) { { class value {} void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("class value {}", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1620_class() {
+    ecmascript_shadow_publication(
+        2,
+        "export function choose(value) { { class value {} void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("class value {}", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1620_module_class() {
+    ecmascript_shadow_publication(
+        0,
+        "const value = 1; { class value {} void value; } export const result = value;",
+        &[
+            ("value = 1", 0, "value%230"),
+            ("class value {}", 0, "value%231"),
+        ],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 3, "value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1620_module_class() {
+    ecmascript_shadow_publication(
+        1,
+        "const value = 1; { class value {} void value; } export const result = value;",
+        &[
+            ("value = 1", 0, "value%230"),
+            ("class value {}", 0, "value%231"),
+        ],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 3, "value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1620_module_class() {
+    ecmascript_shadow_publication(
+        2,
+        "const value = 1; { class value {} void value; } export const result = value;",
+        &[
+            ("value = 1", 0, "value%230"),
+            ("class value {}", 0, "value%231"),
+        ],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 3, "value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1620_module_catch() {
+    ecmascript_shadow_publication(
+        0,
+        "const value = 1; try {} catch (value) { void value; } export const result = value;",
+        &[("value = 1", 0, "value%230"), ("value", 1, "value%231")],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 3, "value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1620_module_catch() {
+    ecmascript_shadow_publication(
+        1,
+        "const value = 1; try {} catch (value) { void value; } export const result = value;",
+        &[("value = 1", 0, "value%230"), ("value", 1, "value%231")],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 3, "value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1620_module_catch() {
+    ecmascript_shadow_publication(
+        2,
+        "const value = 1; try {} catch (value) { void value; } export const result = value;",
+        &[("value = 1", 0, "value%230"), ("value", 1, "value%231")],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 3, "value%230"),
+        ],
+    );
+}

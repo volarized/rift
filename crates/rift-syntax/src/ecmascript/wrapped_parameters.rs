@@ -94,6 +94,9 @@ pub(super) fn accepted_owner(kind: &str) -> bool {
             EcmaScriptNodeKind::FunctionDeclaration
                 | EcmaScriptNodeKind::GeneratorFunctionDeclaration
                 | EcmaScriptNodeKind::MethodDefinition
+                | EcmaScriptNodeKind::FunctionExpression
+                | EcmaScriptNodeKind::GeneratorFunction
+                | EcmaScriptNodeKind::ArrowFunction
         )
     )
 }

@@ -651,7 +651,7 @@ impl BindingDemands {
                 symbol.is_package_binding()
                     && document
                         .placement
-                        .logical_identity(&symbol.qualified_name)
+                        .logical_identity_for_symbol(symbol)
                         .is_some()
             }) {
                 let language = facts.language().name.as_str();

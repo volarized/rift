@@ -956,14 +956,12 @@ impl EcmaScriptKinds {
             })
     }
 
-    /// The `variable_declarator` a name inside a destructuring pattern binds
-    /// through: `major` in `const { major } = version`. `None` for a name
-    /// that no pattern of a declarator binds - a plain declarator name, a
-    /// pattern key, a default value, or a parameter pattern.
+    /// The declaration binding a name through a destructuring pattern, a loop
+    /// binding, or a catch parameter. Keys and default values bind no names.
     ///
     /// Each step reads one recorded parent, so the work is bounded by the
     /// tree's depth.
-    fn pattern_declarator<'walk, 'tree>(
+    fn pattern_declaration<'walk, 'tree>(
         &self,
         visited: Visited<'walk, 'tree>,
     ) -> Option<Visited<'walk, 'tree>> {
@@ -982,6 +980,13 @@ impl EcmaScriptKinds {
                     .is_some()
                     && self.child(parent.syntax_element(), EcmaScriptGrammarField::Left)
                         == Some(child.syntax_element()))
+                .then_some(parent);
+            }
+            if id == self.catch_clause {
+                return (parent
+                    .syntax_element()
+                    .child_by_field_id(self.parameter.get())
+                    == Some(child.syntax_element()))
                 .then_some(parent);
             }
             if id == self.variable_declarator {
@@ -1014,7 +1019,7 @@ impl EcmaScriptKinds {
     fn ordinary_parameter<'tree>(
         &self,
         visited: Visited<'_, 'tree>,
-    ) -> Option<(Node<'tree>, bool)> {
+    ) -> Option<(Node<'tree>, &'static str)> {
         let parameter = visited.syntax_element();
         let name = if parameter.kind_id() == self.identifier {
             parameter
@@ -1027,13 +1032,24 @@ impl EcmaScriptKinds {
             return None;
         }
         let list = visited.parent()?;
-        if list.syntax_element().kind() != EcmaScriptNodeKind::FormalParameters.as_str() {
-            return None;
-        }
-        let function = list.parent()?.syntax_element();
+        let function =
+            if list.syntax_element().kind() == EcmaScriptNodeKind::FormalParameters.as_str() {
+                list.parent()?.syntax_element()
+            } else if self
+                .function_values
+                .contains(&list.syntax_element().kind_id())
+                && list
+                    .syntax_element()
+                    .child_by_field_id(self.parameter.get())
+                    == Some(parameter)
+            {
+                list.syntax_element()
+            } else {
+                return None;
+            };
         let direct = function.kind_id() == self.function_declaration;
-        let generator = self.formal_parameter_kinds.is_empty()
-            && function.kind() == EcmaScriptNodeKind::GeneratorFunctionDeclaration.as_str();
+        let generator = self.receiver_resets.contains(&function.kind_id())
+            && !self.function_values.contains(&function.kind_id());
         let method = function.kind_id() == self.method_definition
             && !self.parameter_property_marked(parameter);
         let signature = matches!(
@@ -1044,14 +1060,30 @@ impl EcmaScriptKinds {
                     | EcmaScriptNodeKind::AbstractMethodSignature
             )
         );
-        if !(direct || generator || method || signature) {
+        let value = self.function_values.contains(&function.kind_id());
+        let held = value
+            && function.parent().is_some_and(|parent| {
+                (parent.kind_id() == self.variable_declarator
+                    && self.child(parent, EcmaScriptGrammarField::Value) == Some(function))
+                    || parent.kind_id() == self.export_statement
+            });
+        if !(direct || generator || method || signature || held) {
             return None;
         }
-        self.child(function, EcmaScriptGrammarField::Name)?;
+        if !held && self.child(function, EcmaScriptGrammarField::Name).is_none() {
+            return None;
+        }
         if !signature {
             self.child(function, EcmaScriptGrammarField::Body)?;
         }
-        Some((name, method && self.formal_parameter_kinds.is_empty()))
+        let kind = if self.formal_parameter_kinds.is_empty() && held {
+            EcmaScriptSyntheticKind::CallbackParameter
+        } else if method && self.formal_parameter_kinds.is_empty() {
+            EcmaScriptSyntheticKind::MethodParameter
+        } else {
+            EcmaScriptSyntheticKind::Parameter
+        };
+        Some((name, kind.as_str()))
     }
 
     /// The name a constructor parameter property declares: `name` in
@@ -1723,18 +1755,7 @@ impl EcmaScriptRules<'_> {
                         .map(|name| (name, Kind::TypedDestructuredParameter.as_str()))
                 }
             })
-            .or_else(|| {
-                self.kinds
-                    .ordinary_parameter(visited)
-                    .map(|(name, method)| {
-                        let kind = if method {
-                            Kind::MethodParameter.as_str()
-                        } else {
-                            Kind::Parameter.as_str()
-                        };
-                        (name, kind)
-                    })
-            })
+            .or_else(|| self.kinds.ordinary_parameter(visited))
     }
 
     fn parameter_declaration(&self, visited: Visited<'_, '_>, text: &str) -> Option<Declaration> {
@@ -1788,7 +1809,8 @@ impl EcmaScriptRules<'_> {
             return Ok(Some(parameter));
         }
         let parent = visited.parent().map(Visited::syntax_element);
-        let (name, kind, kinds) = if let Some(declarator) = self.kinds.pattern_declarator(visited) {
+        let (name, kind, kinds) = if let Some(declarator) = self.kinds.pattern_declaration(visited)
+        {
             let name = text.get(syntax_element.byte_range()).unwrap_or_default();
             let mut kinds = EcmaScriptSymbolKind::Variable.kinds();
             let named = self.exports.names.contains(name) && self.at_module_scope(declarator);
@@ -1796,16 +1818,6 @@ impl EcmaScriptRules<'_> {
                 kinds.push(SymbolKind::Public);
             }
             (name, EcmaScriptSymbolKind::Variable, kinds)
-        } else if parent.is_some_and(|parent| {
-            parent.kind_id() == self.kinds.catch_clause
-                && parent.child_by_field_id(self.kinds.parameter.get()) == Some(syntax_element)
-        }) {
-            let name = text.get(syntax_element.byte_range()).unwrap_or_default();
-            (
-                name,
-                EcmaScriptSymbolKind::Variable,
-                EcmaScriptSymbolKind::Variable.kinds(),
-            )
         } else if let Some(name) = self.kinds.parameter_property(visited, text) {
             let name = text.get(name.byte_range()).unwrap_or_default();
             (
@@ -2790,7 +2802,7 @@ fn take_parameters(symbols: &mut Vec<crate::SyntaxSymbol>) -> ParameterDeclarati
     candidates
 }
 
-/// An ordinary parameter adds no competing facet of an existing lexical declaration.
+/// Retains an ordinary parameter beside declarations in distinct lexical scopes.
 fn append_parameters(
     symbols: &mut Vec<crate::SyntaxSymbol>,
     parameters: Vec<crate::SyntaxSymbol>,
@@ -2800,11 +2812,15 @@ fn append_parameters(
     if parameters.is_empty() {
         return;
     }
-    let mut counts = BTreeMap::new();
-    for symbol in symbols.iter().chain(&parameters) {
-        *counts
-            .entry(symbol.qualified_name.as_str())
-            .or_insert(0_usize) += 1;
+    // Declarations of each qualified name, and how many of them are parameters.
+    let mut counts = BTreeMap::<&str, (usize, usize)>::new();
+    for symbol in symbols.iter() {
+        counts.entry(symbol.qualified_name.as_str()).or_default().0 += 1;
+    }
+    for parameter in &parameters {
+        let count = counts.entry(parameter.qualified_name.as_str()).or_default();
+        count.0 += 1;
+        count.1 += 1;
     }
     let signatures = symbols
         .iter()
@@ -2816,17 +2832,25 @@ fn append_parameters(
     let anchors = facts
         .parameters()
         .iter()
-        .filter_map(|parameter| Some((parameter.name, parameter.owner?)))
+        .map(|parameter| {
+            (
+                parameter.name,
+                parameter.owner.unwrap_or(parameter.function),
+            )
+        })
         .collect::<BTreeMap<_, _>>();
     let retained = parameters
         .iter()
         .filter(|symbol| {
-            counts.get(symbol.qualified_name.as_str()) == Some(&1)
+            let count = counts.get(symbol.qualified_name.as_str()).copied();
+            count.is_some_and(|(_, parameter_count)| parameter_count == 1)
+                && (count.is_some_and(|(declarations, _)| declarations == 1)
+                    || checked_parameters::distinct_binding(symbols, facts, symbol))
                 && symbol
                     .container
                     .as_deref()
                     .and_then(|owner| counts.get(owner))
-                    == Some(&1)
+                    .is_some_and(|&(declarations, _)| declarations == 1)
         })
         .filter(|symbol| rift_core::is_portable_name(&symbol.qualified_name))
         .filter(|symbol| {

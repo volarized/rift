@@ -72,6 +72,7 @@ text_enum! {
         True => "true",
         False => "false",
         Const => "const",
+        Var => "var",
         Null => "null",
     }
 }
