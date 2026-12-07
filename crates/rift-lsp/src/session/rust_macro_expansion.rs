@@ -5,7 +5,7 @@ use lsp_types::request::Request;
 use rift_core::{FileDigest, ProjectPath};
 use rift_error::RiftError;
 
-use super::EngineSession;
+use super::{EngineSession, batch::complete_batch};
 
 /// One Rust analyzer expansion response, separate from its authored source.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -49,6 +49,7 @@ impl EngineSession {
             .collect::<Result<Vec<_>, RiftError>>()?;
         self.request_batch::<ExpandRustMacro>(params)
             .await
+            .and_then(complete_batch)
             .map(Some)
     }
 }

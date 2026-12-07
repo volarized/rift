@@ -56,8 +56,11 @@ pub(super) struct Kinds {
     use_alias: u16,
     use_list: [u16; 3],
     let_declaration: u16,
-    value_path_statements: [u16; 2],
-    value_path_operands: [u16; 2],
+    else_token: u16,
+    expression_statement: u16,
+    value_path_parents: [u16; VALUE_PATH_PARENTS.len()],
+    value_path_items: [u16; VALUE_PATH_ITEMS.len()],
+    assignment_value: u16,
     local_value_struct: u16,
     ordered_value_fields: u16,
     local_type_items: [u16; 3],
@@ -92,6 +95,8 @@ pub(super) struct Kinds {
     path: u16,
     pattern: u16,
     match_pattern: u16,
+    range_pattern: u16,
+    binding_patterns: [u16; 9],
     or_pattern: u16,
     condition: u16,
     consequence: u16,
@@ -102,6 +107,7 @@ pub(super) struct Kinds {
     value_type: u16,
     return_type: u16,
     left: u16,
+    right: u16,
     body: u16,
 }
 
@@ -117,6 +123,63 @@ const BLOCK_TYPE_ITEMS: [K; 5] = [
     K::UnionItem,
     K::TraitItem,
     K::TypeItem,
+];
+
+/// Parents whose every `identifier` or `scoped_identifier` slot holds an expression, from
+/// tree-sitter-rust `node-types.json`. Arguments are recorded separately.
+const VALUE_PATH_PARENTS: [K; 28] = [
+    K::ArrayExpression,
+    K::ArrayType,
+    K::AwaitExpression,
+    K::BaseFieldInitializer,
+    K::BinaryExpression,
+    K::Block,
+    K::BreakExpression,
+    K::ClosureExpression,
+    K::CompoundAssignmentExpr,
+    K::ExpressionStatement,
+    K::FieldExpression,
+    K::FieldInitializer,
+    K::IfExpression,
+    K::IndexExpression,
+    K::LetChain,
+    K::MatchArm,
+    K::MatchExpression,
+    K::ParenthesizedExpression,
+    K::RangeExpression,
+    K::ReferenceExpression,
+    K::ReturnExpression,
+    K::ShorthandFieldInitializer,
+    K::TryExpression,
+    K::TupleExpression,
+    K::TypeCastExpression,
+    K::UnaryExpression,
+    K::WhileExpression,
+    K::YieldExpression,
+];
+
+/// Parents whose `value` field is their only expression slot for an `identifier` or
+/// `scoped_identifier`; their other slots name or bind.
+const VALUE_PATH_ITEMS: [K; 7] = [
+    K::ConstItem,
+    K::ConstParameter,
+    K::EnumVariant,
+    K::ForExpression,
+    K::LetCondition,
+    K::LetDeclaration,
+    K::StaticItem,
+];
+
+const BINDING_PATTERNS: [K; 9] = [
+    K::MatchPattern,
+    K::OrPattern,
+    K::TuplePattern,
+    K::TupleStructPattern,
+    K::SlicePattern,
+    K::RefPattern,
+    K::MutPattern,
+    K::ReferencePattern,
+    K::CapturedPattern,
 ];
 
 fn resolve_kinds() -> Kinds {
@@ -155,8 +218,11 @@ fn resolve_kinds() -> Kinds {
         use_alias: id(K::UseAsClause),
         use_list: [K::UseList, K::ScopedUseList, K::UseWildcard].map(K::id),
         let_declaration: id(K::LetDeclaration),
-        value_path_statements: [id(K::ReturnExpression), id(K::ExpressionStatement)],
-        value_path_operands: [K::BinaryExpression, K::UnaryExpression].map(K::id),
+        else_token: crate::rust::rust_grammar().id_for_node_kind(RustKeyword::Else.as_str(), false),
+        expression_statement: id(K::ExpressionStatement),
+        value_path_parents: VALUE_PATH_PARENTS.map(K::id),
+        value_path_items: VALUE_PATH_ITEMS.map(K::id),
+        assignment_value: id(K::AssignmentExpression),
         local_value_struct: id(K::StructItem),
         ordered_value_fields: id(K::OrderedFieldDeclarationList),
         local_type_items: [K::EnumItem, K::UnionItem, K::ModItem].map(K::id),
@@ -188,11 +254,10 @@ fn resolve_kinds() -> Kinds {
         assignment: [id(K::AssignmentExpression), id(K::CompoundAssignmentExpr)],
         scopes: [K::SourceFile, K::Block, K::DeclarationList].map(K::id),
         functions: [
-            K::FunctionItem,
-            K::FunctionSignatureItem,
-            K::ClosureExpression,
-        ]
-        .map(K::id),
+            id(K::FunctionItem),
+            id(K::FunctionSignatureItem),
+            id(K::ClosureExpression),
+        ],
         function: field("function"),
         value: field("value"),
         member: field("field"),
@@ -203,6 +268,8 @@ fn resolve_kinds() -> Kinds {
         path: field("path"),
         pattern: field("pattern"),
         match_pattern: id(K::MatchPattern),
+        range_pattern: id(K::RangePattern),
+        binding_patterns: BINDING_PATTERNS.map(K::id),
         or_pattern: id(K::OrPattern),
         condition: field("condition"),
         consequence: field("consequence"),
@@ -213,6 +280,7 @@ fn resolve_kinds() -> Kinds {
         value_type: field("type"),
         return_type: field("return_type"),
         left: field("left"),
+        right: field("right"),
         body: field("body"),
     }
 }
@@ -1073,6 +1141,7 @@ impl Kinds {
                 self.scoped_type_identifier,
                 self.type_identifier,
                 self.attribute,
+                self.range_pattern,
             ]
             .contains(&kind)
             {
