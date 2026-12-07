@@ -12,8 +12,8 @@ use rift_error::RiftError;
 use tree_sitter::Node;
 
 use super::{
-    StaticBinding, StaticBindingKind, StaticCallee, StaticFactsParts, StaticInherentImpl, binding,
-    call, enclosing, field, identifier,
+    RustPreludeMacros, StaticBinding, StaticBindingKind, StaticCallee, StaticFactsParts,
+    StaticInherentImpl, binding, call, enclosing, field, identifier,
 };
 use crate::extract::{Visited, byte_range};
 use crate::{ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustStdName};
@@ -329,7 +329,7 @@ impl Kinds {
                 facts.calls.push(call(syntax_element, callee, shape)?);
             }
         } else if id == self.use_declaration {
-            self.record_import(visited, facts, budget)?;
+            self.record_import(visited, source, facts, budget, macros)?;
         } else if id == self.extern_crate {
             self.record_extern_crate(visited, facts)?;
         } else if id == self.self_parameter
@@ -368,7 +368,7 @@ impl Kinds {
         {
             // A file-backed module can carry a macro_use inner attribute. Loading it
             // changes only the textual macro scope.
-            self.record_macro_scope_barrier(visited, false, facts)?;
+            self.record_macro_scope_barrier(visited, false, RustPreludeMacros::NONE, facts)?;
         } else if id == self.impl_item {
             self.record_impl(syntax_element, facts)?;
         } else if id == self.type_item {
@@ -565,8 +565,10 @@ impl Kinds {
                 let arguments = syntax_element
                     .named_child(0)
                     .and_then(|attribute| attribute.child_by_field_id(self.arguments));
-                let expands = !tool && attributes::expands(attribute, arguments, source, 0);
-                self.record_macro_attribute_barrier(visited, item, expands, facts)?;
+                let mut prelude = RustPreludeMacros::NONE;
+                let expands =
+                    !tool && attributes::expands(attribute, arguments, source, 0, &mut prelude);
+                self.record_macro_attribute_barrier(visited, item, expands, prelude, facts)?;
             }
         }
         Ok(())

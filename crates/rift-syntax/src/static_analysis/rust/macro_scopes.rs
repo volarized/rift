@@ -6,7 +6,8 @@ use tree_sitter::Node;
 use super::Kinds;
 use crate::extract::{Visited, byte_range};
 use crate::static_analysis::{
-    StaticFactsParts, StaticRustMacroBarrier, StaticRustMacroCall, StaticRustMacroDefinition,
+    RustPreludeMacros, StaticFactsParts, StaticRustMacroBarrier, StaticRustMacroCall,
+    StaticRustMacroDefinition,
 };
 
 impl Kinds {
@@ -44,7 +45,7 @@ impl Kinds {
             .parent()
             .filter(|parent| parent.syntax_element().kind_id() == self.expression_statement)
             .unwrap_or(visited);
-        self.record_macro_scope_barrier(statement, true, facts)?;
+        self.record_macro_scope_barrier(statement, true, RustPreludeMacros::NONE, facts)?;
 
         let Some(path) = invocation.child_by_field_id(self.macro_name) else {
             return Ok(());
@@ -74,11 +75,13 @@ impl Kinds {
     }
 
     /// Records an item with unknown macro effects. `expands` tells whether the
-    /// item can also write items or bindings into its scope.
+    /// item can also write items or bindings into its scope; `prelude` holds the
+    /// prelude macros that keep it from expanding.
     pub(super) fn record_macro_scope_barrier(
         &self,
         visited: Visited<'_, '_>,
         expands: bool,
+        prelude: RustPreludeMacros,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         if let Some(scope) = self.macro_scope(visited) {
@@ -86,6 +89,7 @@ impl Kinds {
                 item: byte_range(visited.syntax_element())?,
                 scope: byte_range(scope)?,
                 expands,
+                prelude,
             });
         }
         Ok(())
@@ -96,6 +100,7 @@ impl Kinds {
         attribute: Visited<'_, '_>,
         attributed_item: Node<'_>,
         expands: bool,
+        prelude: RustPreludeMacros,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         if attribute.syntax_element().kind_id() == self.inner_attribute {
@@ -104,16 +109,31 @@ impl Kinds {
                 .and_then(Visited::parent)
                 .filter(|module| module.syntax_element().kind_id() == self.local_type_items[2])
             {
-                self.record_macro_scope_barrier(module, expands, facts)?;
+                self.record_macro_scope_barrier(module, expands, prelude, facts)?;
             }
         } else if let Some(scope) = self.macro_scope(attribute) {
             facts.rust_macro_barriers.push(StaticRustMacroBarrier {
                 item: byte_range(attributed_item)?,
                 scope: byte_range(scope)?,
                 expands,
+                prelude,
             });
         }
         Ok(())
+    }
+
+    /// Lets every barrier expand whose prelude macros the file replaces by an
+    /// import or a local macro definition, wherever that appears in the file.
+    pub(in crate::static_analysis) fn expand_shadowed(
+        shadowed: RustPreludeMacros,
+        facts: &mut StaticFactsParts,
+    ) {
+        if shadowed == RustPreludeMacros::NONE {
+            return;
+        }
+        for barrier in &mut facts.rust_macro_barriers {
+            barrier.expands |= barrier.prelude.intersects(shadowed);
+        }
     }
 
     fn macro_scope<'tree>(&self, visited: Visited<'_, 'tree>) -> Option<Node<'tree>> {

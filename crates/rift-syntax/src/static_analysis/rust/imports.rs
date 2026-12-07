@@ -4,10 +4,11 @@ use rift_core::LoopBudget;
 use rift_error::{RiftError, errors};
 use tree_sitter::Node;
 
-use super::Kinds;
+use super::{Kinds, Macros};
+use crate::RustStdName;
 use crate::extract::{Visited, byte_range};
 use crate::static_analysis::{
-    StaticBindingKind, StaticFactsParts, StaticRustUse, binding, enclosing,
+    RustPreludeMacros, StaticBindingKind, StaticFactsParts, StaticRustUse, binding, enclosing,
 };
 
 impl Kinds {
@@ -43,8 +44,10 @@ impl Kinds {
     pub(super) fn record_import(
         &self,
         visited: Visited<'_, '_>,
+        source: &str,
         facts: &mut StaticFactsParts,
         budget: &mut LoopBudget,
+        macros: &mut Macros<'_>,
     ) -> Result<(), RiftError> {
         let element = visited.syntax_element();
         let Some(scope) = enclosing(visited, &self.scopes).map(Visited::syntax_element) else {
@@ -59,19 +62,21 @@ impl Kinds {
             .find(|child| child.kind_id() == self.visibility_modifier)
             .map(byte_range)
             .transpose()?;
-        let mut pending = vec![(argument, Vec::new())];
+        // The first group path names the crate of every leaf below it.
+        let mut pending = vec![(argument, Vec::new(), None)];
         let mut cursor = element.walk();
-        while let Some((element, mut prefix)) = pending.pop() {
+        while let Some((element, mut prefix, root)) = pending.pop() {
             if element.kind_id() == self.use_list[0] {
                 for child in element
                     .named_children(&mut cursor)
                     .filter(|child| !child.is_extra())
                 {
                     charge(budget, prefix.len().saturating_add(1))?;
-                    pending.push((child, prefix.clone()));
+                    pending.push((child, prefix.clone(), root));
                 }
             } else if element.kind_id() == self.use_list[1] {
-                if let Some(path) = element.child_by_field_id(self.path) {
+                let path = element.child_by_field_id(self.path);
+                if let Some(path) = path {
                     charge(budget, 1)?;
                     prefix.push(byte_range(path)?);
                 }
@@ -79,10 +84,16 @@ impl Kinds {
                     .named_children(&mut cursor)
                     .find(|child| child.kind_id() == self.use_list[0])
                 {
-                    pending.push((list, prefix));
+                    pending.push((list, prefix, root.or(path)));
                 }
             } else {
-                self.import_leaf(element, scope, prefix, visibility, facts, budget)?;
+                let leaf = Leaf {
+                    element,
+                    scope,
+                    root,
+                    visibility,
+                };
+                self.import_leaf(leaf, prefix, source, facts, budget, macros)?;
             }
         }
         Ok(())
@@ -90,12 +101,17 @@ impl Kinds {
 
     fn import_leaf(
         &self,
-        element: Node<'_>,
-        scope: Node<'_>,
+        Leaf {
+            element,
+            scope,
+            root,
+            visibility,
+        }: Leaf<'_>,
         mut prefix: Vec<crate::ByteRange>,
-        visibility: Option<crate::ByteRange>,
+        source: &str,
         facts: &mut StaticFactsParts,
         budget: &mut LoopBudget,
+        macros: &mut Macros<'_>,
     ) -> Result<(), RiftError> {
         let glob = element.kind_id() == self.use_list[2];
         let (path, name) = if element.kind_id() == self.use_alias {
@@ -146,6 +162,13 @@ impl Kinds {
             visibility,
         });
         if !glob {
+            // A prelude macro name imported from outside the standard crates replaces it.
+            if let Some(written) = source.get(name.byte_range())
+                && RustPreludeMacros::named(written) != RustPreludeMacros::NONE
+                && !self.standard_root(root.unwrap_or(path), source)
+            {
+                macros.shadow(written);
+            }
             facts.bindings.push(binding(
                 name,
                 scope,
@@ -154,6 +177,39 @@ impl Kinds {
             )?);
         }
         Ok(())
+    }
+}
+
+/// One import leaf with the use declaration context it needs.
+struct Leaf<'tree> {
+    element: Node<'tree>,
+    scope: Node<'tree>,
+    /// First group path above the leaf, if any.
+    root: Option<Node<'tree>>,
+    visibility: Option<crate::ByteRange>,
+}
+
+impl Kinds {
+    /// Whether the path starts at `std`, `core` or `alloc`.
+    fn standard_root(&self, mut path: Node<'_>, source: &str) -> bool {
+        while path.kind_id() == self.scoped_identifier {
+            let Some(next) = path
+                .child_by_field_id(self.path)
+                .or_else(|| path.child_by_field_id(self.name))
+            else {
+                return false;
+            };
+            path = next;
+        }
+        path.kind_id() == self.identifier
+            && source.get(path.byte_range()).is_some_and(|text| {
+                RustStdName::parse(text).is_some_and(|name| {
+                    matches!(
+                        name,
+                        RustStdName::Std | RustStdName::Core | RustStdName::Alloc
+                    )
+                })
+            })
     }
 }
 

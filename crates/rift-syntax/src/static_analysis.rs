@@ -100,6 +100,61 @@ pub struct StaticRustMacroBarrier {
     /// A module declaration and its `macro_use` or `path` attributes change only which
     /// macros are in textual scope.
     pub expands: bool,
+    /// Standard prelude macros that keep the item from expanding. An import or local
+    /// macro of the same name replaces them, and the item then expands.
+    pub prelude: RustPreludeMacros,
+}
+
+/// A set of standard prelude macros that Rust resolves by name, so an import or a local
+/// macro definition can replace them: `test`, `bench`, `global_allocator`, `derive` and
+/// the standard derives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct RustPreludeMacros(u16);
+
+impl RustPreludeMacros {
+    /// The empty set.
+    pub const NONE: Self = Self(0);
+    const DERIVES: u16 = 4;
+
+    /// The prelude macro behind one attribute, if any.
+    #[must_use]
+    pub fn attribute(attribute: crate::RustAttribute) -> Self {
+        use crate::RustAttribute as A;
+        Self(match attribute {
+            A::Test => 1,
+            A::Bench => 1 << 1,
+            A::GlobalAllocator => 1 << 2,
+            A::Derive => 1 << 3,
+            _ => 0,
+        })
+    }
+
+    /// The prelude macro behind one standard derive.
+    #[must_use]
+    pub fn derive(derive: crate::RustStandardDerive) -> Self {
+        Self(1 << (Self::DERIVES + derive as u16))
+    }
+
+    /// The prelude macro an authored name replaces, if any.
+    #[must_use]
+    pub fn named(name: &str) -> Self {
+        crate::RustAttribute::parse(name)
+            .map(Self::attribute)
+            .or_else(|| crate::RustStandardDerive::parse(name).map(Self::derive))
+            .unwrap_or(Self::NONE)
+    }
+
+    /// Adds every macro of `other`.
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Whether the two sets share a macro.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
 }
 
 /// One named field in a Rust struct literal or pattern.
@@ -2117,7 +2172,10 @@ impl<'source> Capture<'source> {
 
     pub(crate) fn finish(mut self) -> StaticFacts {
         match self.grammar {
-            Grammar::Rust(_, _, unread, _) => rust::Kinds::close_unread(unread, &mut self.facts.0),
+            Grammar::Rust(_, _, unread, macros) => {
+                rust::Kinds::close_unread(unread, &mut self.facts.0);
+                rust::Kinds::expand_shadowed(macros.shadowed(), &mut self.facts.0);
+            }
             Grammar::JavaScript(_, _) => {
                 javascript::settle_class_values(self.source, &mut self.facts.0);
             }

@@ -375,3 +375,61 @@ fn package_rust_pattern_macro_calls_keep_other_functions_exact() {
         assert_eq!(reads(&result, &format!("{ROOT}#m")), [], "{source}");
     }
 }
+
+const TEST: &str = "#[test]\nfn t() {\n    let a = 1;\n    a;\n}\n";
+
+#[test]
+fn package_rust_shadowed_prelude_attributes_keep_expansion_restrictions() {
+    for source in [
+        format!("use test_log::test;\n{TEST}{CHOOSE}"),
+        format!("{TEST}{CHOOSE}use test_log::test;\n"),
+        format!("use test_log::{{test, other}};\n{TEST}{CHOOSE}"),
+        format!("use ::test_log::test;\n{TEST}{CHOOSE}"),
+        format!("use crate::checks::check as test;\n{TEST}{CHOOSE}"),
+        format!("macro_rules! test {{\n    () => {{}};\n}}\n{TEST}{CHOOSE}"),
+        format!(
+            "macro_rules! derive {{\n    () => {{}};\n}}\n#[derive(Debug)] struct S;\n{TEST}{CHOOSE}"
+        ),
+        format!("use custom::Debug;\n#[derive(Clone, Debug)] struct S;\n{CHOOSE}"),
+        format!("use custom::Clone;\n#[cfg_attr(test, derive(Clone))] struct S;\n{CHOOSE}"),
+        format!("use custom::bench;\n#[bench]\n{CHOOSE}"),
+        format!("use custom::global_allocator;\n#[global_allocator] static A: u8 = 0;\n{CHOOSE}"),
+    ] {
+        let result = analyze(&[("src/lib.rs", &source)]);
+        for function in ["t", "choose"] {
+            let owner = format!("{ROOT}#{function}");
+            assert_eq!(locals(&result, &owner), [], "{source}");
+            assert_eq!(reads(&result, &owner), [], "{source}");
+        }
+    }
+}
+
+#[test]
+fn package_rust_standard_imports_of_prelude_names_keep_exact_locals_and_reads() {
+    for imports in [
+        "",
+        "use std::fmt::Debug;\n",
+        "use core::fmt::{Debug, Display};\n",
+        "use ::std::hash::Hash as Hash;\n",
+        "use alloc::fmt::Debug;\n",
+        "use test_log::other;\nuse custom::Serialize;\n",
+    ] {
+        let source = format!("{imports}#[derive(Debug, Hash)] struct S;\n{TEST}{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        assert_choose(&result, &source, &format!("{ROOT}#choose"));
+        let owner = format!("{ROOT}#t");
+        let a = at(&source, "a = 1");
+        let read = at(&source, "    a;\n") + 4;
+        let local = format!("{owner}/a%230");
+        assert_eq!(
+            locals(&result, &owner),
+            [(a, a + 1, local.clone())],
+            "{source}"
+        );
+        assert_eq!(
+            reads(&result, &owner),
+            [(read, read + 1, local)],
+            "{source}"
+        );
+    }
+}

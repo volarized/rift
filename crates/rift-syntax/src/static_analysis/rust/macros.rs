@@ -5,12 +5,27 @@ use std::collections::BTreeMap;
 use rift_error::RiftError;
 use tree_sitter::Node;
 
-use super::{Kinds, StaticBindingKind, StaticFactsParts, binding, enclosing};
+use super::{Kinds, RustPreludeMacros, StaticBindingKind, StaticFactsParts, binding, enclosing};
 use crate::extract::{Visited, byte_range};
 use crate::{ByteRange, RustGrammarSyntaxKind as K, RustKeyword};
 
 #[derive(Default)]
-pub(in crate::static_analysis) struct Macros<'source>(BTreeMap<&'source str, Vec<Definition>>);
+pub(in crate::static_analysis) struct Macros<'source> {
+    definitions: BTreeMap<&'source str, Vec<Definition>>,
+    /// Prelude macros that an import or a local macro definition replaces.
+    shadowed: RustPreludeMacros,
+}
+
+impl Macros<'_> {
+    /// Records that the file brings `name` into scope.
+    pub(super) fn shadow(&mut self, name: &str) {
+        self.shadowed.insert(RustPreludeMacros::named(name));
+    }
+
+    pub(in crate::static_analysis) fn shadowed(&self) -> RustPreludeMacros {
+        self.shadowed
+    }
+}
 
 struct Definition {
     scope: ByteRange,
@@ -37,7 +52,8 @@ impl Kinds {
             let binds_argument = !attributes && simple_binding(definition, source).is_some();
             let scope = byte_range(scope.syntax_element())?;
             let start = byte_range(definition)?.start;
-            let definitions = macros.0.entry(name).or_default();
+            macros.shadow(name);
+            let definitions = macros.definitions.entry(name).or_default();
             discard_ended(definitions, start);
             let definition = Definition {
                 scope,
@@ -81,7 +97,7 @@ impl Kinds {
         else {
             return Ok(());
         };
-        let Some(definitions) = macros.0.get_mut(name) else {
+        let Some(definitions) = macros.definitions.get_mut(name) else {
             return Ok(());
         };
         let range = byte_range(statement.syntax_element())?;
