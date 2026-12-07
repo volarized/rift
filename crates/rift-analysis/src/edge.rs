@@ -269,6 +269,7 @@ impl UnitDefinitions {
         let mut by_unit: BTreeMap<SourceUnitId, Vec<(u64, u64, SymbolFqdn)>> = BTreeMap::new();
         let mut namespaces = BTreeMap::<SourceUnitId, (SymbolFqdn, usize)>::new();
         let mut declared_edge_modules = BTreeMap::<SourceUnitId, SymbolFqdn>::new();
+        let rust = rift_syntax::ShippedLanguage::Rust.language();
         for position in positions {
             let Some((_, Some(identity))) = graph.record_state(position) else {
                 continue;
@@ -287,12 +288,17 @@ impl UnitDefinitions {
                         .clone()
                         .filter_map(|(_, facts)| facts)
                         .any(|facts| {
-                            facts.language().name == "python" && facts.kind().0 == "module"
+                            (facts.language().name == "python" && facts.kind().0 == "module")
+                                || (facts.language() == &rust
+                                    && rift_syntax::RustSymbolKind::Module.matches(&facts.kind().0)
+                                    && matches!(facts.qualified_name(), "." | ".."))
                         })
                 });
                 if *is_module {
                     // The module owns occurrences outside its declarations. An exact
                     // declaration keeps its owner when its range covers the whole unit.
+                    // Rust source modules use this path too: a function can occupy
+                    // exactly the same bytes as its source module.
                     declared_edge_modules.insert(binding.unit().clone(), identity.clone());
                     continue;
                 }

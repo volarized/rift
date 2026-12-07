@@ -214,6 +214,57 @@ fn package_rust_or_pattern_reads_keep_branch_scopes() {
 }
 
 #[test]
+fn package_rust_one_line_callable_reads_keep_their_owner() {
+    for (source, owner) in [
+        (
+            "pub fn choose() -> u16 { if let (left, right) = (2u16, 4u16) { return left + right; } 0 }",
+            "#choose",
+        ),
+        (
+            "pub struct Choice; impl Choice { pub fn choose() -> u16 { let (left, right) = (2u16, 4u16); left + right } }",
+            "#Choice/choose",
+        ),
+        (
+            "pub fn choose() -> u16 { let sum = |(left, right)| left + right; sum((2u16, 4u16)) }",
+            "#choose/sum",
+        ),
+        (
+            "pub fn choose() -> u16 { fn sum() -> u16 { let (left, right) = (2u16, 4u16); left + right } sum() }",
+            "#choose/sum",
+        ),
+    ] {
+        let padded = format!("\n{source}\n");
+        for source in [source, padded.as_str()] {
+            let result = analyze(source);
+            let left = declaration_at(&result, source, "left,");
+            let right = declaration_at(&result, source, "right)");
+            for (offset, target) in [(0, left), (7, right)] {
+                let start = position(source, "left + right") + offset;
+                let reads = result
+                    .edges
+                    .iter()
+                    .filter(|row| {
+                        row.kinds == [EdgeKind::Reads]
+                            && row.occurrence.as_ref().is_some_and(|site| {
+                                site.range.start == start
+                                    && site.range.end - start
+                                        == target.range.end - target.range.start
+                            })
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(reads.len(), 1, "one read in {source}");
+                assert_eq!(reads[0].to, target.symbol, "binding read in {source}");
+                assert!(
+                    reads[0].from.as_str().ends_with(owner),
+                    "read owner {} should end with {owner} in {source}",
+                    reads[0].from
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn package_rust_tuple_pattern_bindings_keep_their_tokens_and_reads() {
     for source in [
         "pub fn choose() -> u16 {\n    let (left, right) = (2u16, 4u16);\n    left + right\n}\n",
