@@ -83,7 +83,7 @@ pub(super) fn prepare(
         return super::PreparedModule::default();
     };
     let mut closed = true;
-    let (mut anchors, mut macro_items) = (BTreeMap::new(), BTreeMap::new());
+    let (mut anchors, mut macro_items, mut expansions) = Default::default();
     let (mut requested, mut globs) = (Vec::new(), reexports::Globs::default());
     let mut routes = shared::Routes::default();
     let mut declaring = BTreeMap::<String, Vec<(String, Declaring)>>::new();
@@ -117,7 +117,7 @@ pub(super) fn prepare(
             (input, file, &namespace, &admitted),
             statics,
             &configuration,
-            (&mut anchors, &mut macro_items),
+            (&mut anchors, &mut macro_items, &mut expansions),
             (&mut requested, &mut globs),
         );
         if !queue_module_children(
@@ -150,14 +150,14 @@ pub(super) fn prepare(
         &shared_rust_modules,
         &mut anchors,
     );
-    let rust_crates = file_crates(&assigned, &shared_rust_modules);
     let mut prepared = super::PreparedModule {
+        rust_crates: file_crates(&assigned, &shared_rust_modules),
         anchors,
         rust_macro_items: macro_items,
+        rust_macro_expansions: expansions,
         rust_modules,
         shared_rust_modules,
         outside_modules: target_paths(input, &inventory, &originals, &assigned, closed),
-        rust_crates,
         ..Default::default()
     };
     thread_locals::retain_public(&mut prepared);
@@ -220,9 +220,10 @@ fn retain_file_declarations(
     ),
     statics: Vec<rift_syntax::SyntaxSymbol>,
     configuration: &configuration::Configuration<'_>,
-    (anchors, macro_items): (
+    (anchors, macro_items, expansions): (
         &mut super::Anchors,
         &mut BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
+        &mut BTreeMap<SymbolFqdn, super::RustMacroExpansion>,
     ),
     (requested, globs): (
         &mut Vec<(Vec<String>, macros::Export)>,
@@ -238,7 +239,7 @@ fn retain_file_declarations(
         namespace,
         file,
         types,
-        &mut declared,
+        (&mut declared, expansions),
     ));
     if !retained.is_empty() {
         macro_items.insert(file.path.as_str().to_owned(), retained);

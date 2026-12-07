@@ -453,6 +453,7 @@ impl PackageAnalyzer {
             namespace.unresolved_exports,
             local_declaration_limit,
         )?;
+        attach_rust_macro_expansions(&mut publication, &namespace.rust_macro_expansions);
         publication
             .edges
             .sort_by(rift_protocol::index::StoredEdge::stored_order);
@@ -464,6 +465,39 @@ impl PackageAnalyzer {
             syntax_work,
             warnings,
         })
+    }
+}
+
+/// Names the invocation and selected definition on each statically expanded Rust macro object.
+fn attach_rust_macro_expansions(
+    publication: &mut PackagePublication,
+    expansions: &BTreeMap<SymbolFqdn, module::RustMacroExpansion>,
+) {
+    if expansions.is_empty() {
+        return;
+    }
+    let units = publication
+        .units
+        .iter()
+        .map(|unit| (unit.path.0.as_str(), &unit.unit))
+        .collect::<BTreeMap<_, _>>();
+    for object in &mut publication.objects {
+        let Some(expansion) = object.fqdn.as_ref().and_then(|id| expansions.get(id)) else {
+            continue;
+        };
+        let Some(unit) = units.get(expansion.path.as_str()) else {
+            continue;
+        };
+        object.extensions.0.insert(
+            rift_protocol::read::ExtensionKey(module::RUST_MACRO_EXPANSION.to_owned()),
+            rift_protocol::read::ExtensionValue {
+                data: serde_json::json!({
+                    "invocation": [expansion.invocation.start, expansion.invocation.end],
+                    "definition": [expansion.definition.start, expansion.definition.end],
+                    "definition_unit": unit,
+                }),
+            },
+        );
     }
 }
 

@@ -186,7 +186,10 @@ fn macro_targets<'a>(
     publication: &'a PackagePublication,
     paths: &BTreeSet<&str>,
 ) -> MacroTargets<'a> {
-    let proof = ExtensionKey("org.lsp.rust-macro-name".to_owned());
+    let proofs = [
+        ExtensionKey("org.lsp.rust-macro-name".to_owned()),
+        ExtensionKey(super::module::RUST_MACRO_EXPANSION.to_owned()),
+    ];
     let objects = publication
         .objects
         .iter()
@@ -202,7 +205,9 @@ fn macro_targets<'a>(
                         | RustSymbolKind::FIELD
                         | RustSymbolKind::CONSTANT
                 )
-                && object.extensions.0.contains_key(&proof))
+                && proofs
+                    .iter()
+                    .any(|proof| object.extensions.0.contains_key(proof)))
             .then_some((identity, object))
         })
         .collect::<BTreeMap<_, _>>();

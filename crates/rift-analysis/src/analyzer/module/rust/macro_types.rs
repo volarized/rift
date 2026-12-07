@@ -5,6 +5,7 @@
 //! arm token; no generated body is attributed to an authored span.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use rift_protocol::identity::{SymbolFqdn, SymbolPath};
 use rift_syntax::{
@@ -12,7 +13,7 @@ use rift_syntax::{
     SyntaxElement, SyntaxLimits, SyntaxProvider, SyntaxSource, SyntaxSymbol,
 };
 
-use super::super::SelectedFile;
+use super::super::{RustMacroExpansion, SelectedFile};
 use super::configuration::Configuration;
 use super::macros::{consume, group, inert_attribute, text_range};
 
@@ -31,8 +32,9 @@ fn tokens(source: &str, range: ByteRange, limits: SyntaxLimits) -> Option<Vec<To
     .then_some(result)
 }
 
-#[derive(Clone)]
 struct Rule<'a> {
+    /// Name of the selected definition.
+    definition: ByteRange,
     variable: &'a str,
     repeated: bool,
     output: Vec<Token<'a>>,
@@ -41,7 +43,7 @@ struct Rule<'a> {
     at_least_one: bool,
 }
 
-fn rule<'a>(tokens: &[Token<'a>], name: &str) -> Option<Rule<'a>> {
+fn rule<'a>(tokens: &[Token<'a>], name: &str, definition: ByteRange) -> Option<Rule<'a>> {
     let values = tokens.iter().map(|(_, text)| *text).collect::<Vec<_>>();
     let mut outer = values.as_slice();
     if !consume(&mut outer, &[RustKeyword::MACRO_RULES, "!", name]) {
@@ -56,7 +58,7 @@ fn rule<'a>(tokens: &[Token<'a>], name: &str) -> Option<Rule<'a>> {
         return None;
     }
     if let [variable, ":", RustKeyword::IDENT] = pattern {
-        return single(tokens, &values, arm, variable);
+        return single(tokens, &values, arm, (variable, definition));
     }
     let ["$", variable, ":", RustKeyword::IDENT] = group(&mut pattern, "(", ")")? else {
         return None;
@@ -86,6 +88,7 @@ fn rule<'a>(tokens: &[Token<'a>], name: &str) -> Option<Rule<'a>> {
         return None;
     }
     Some(Rule {
+        definition,
         variable,
         repeated: true,
         output: tokens
@@ -102,7 +105,7 @@ fn single<'a>(
     tokens: &[Token<'a>],
     values: &[&str],
     mut arm: &[&str],
-    variable: &'a str,
+    (variable, definition): (&'a str, ByteRange),
 ) -> Option<Rule<'a>> {
     if !consume(&mut arm, &["=", ">"]) {
         return None;
@@ -113,6 +116,7 @@ fn single<'a>(
         return None;
     }
     Some(Rule {
+        definition,
         variable,
         repeated: false,
         output: tokens
@@ -271,11 +275,11 @@ fn declarations(
 fn invocation<'a>(
     file: &SelectedFile<'a>,
     range: ByteRange,
-    definitions: &BTreeMap<&str, Option<Rule<'a>>>,
+    definitions: &BTreeMap<&str, Option<Rc<Rule<'a>>>>,
     module: &[&str],
     limits: SyntaxLimits,
     budget: &mut usize,
-) -> Option<Vec<SyntaxSymbol>> {
+) -> Option<(ByteRange, Vec<SyntaxSymbol>)> {
     let tokens = tokens(file.source, range, limits)?;
     let (_, name) = *tokens.first()?;
     let rule = definitions.get(name)?.as_ref()?;
@@ -325,7 +329,10 @@ fn invocation<'a>(
     }
     let output = expand(rule, &arguments, *budget)?;
     *budget = budget.checked_sub(output.len())?;
-    declarations(file, &output, module, limits)
+    Some((
+        rule.definition,
+        declarations(file, &output, module, limits)?,
+    ))
 }
 
 pub(super) fn collect(
@@ -370,15 +377,21 @@ pub(super) fn collect(
     if scan
         .result
         .iter()
-        .any(|(_, symbol)| !seen.insert(&symbol.qualified_name))
+        .any(|generated| !seen.insert(&generated.symbol.qualified_name))
     {
         return Vec::new();
     }
     scan.result
 }
 
-/// A generated declaration with the count of inline module names leading its qualified name.
-pub(super) type Generated = (usize, SyntaxSymbol);
+/// A generated declaration and the expansion that produced it.
+pub(super) struct Generated {
+    /// Count of inline module names leading the qualified name.
+    depth: usize,
+    symbol: SyntaxSymbol,
+    invocation: ByteRange,
+    definition: ByteRange,
+}
 
 /// Source-order cursors over one file while macro definitions follow their textual scope.
 struct Scan<'a, 'file> {
@@ -398,7 +411,7 @@ impl<'a> Scan<'a, '_> {
         &mut self,
         list: usize,
         module: &mut Vec<&'a str>,
-        mut definitions: BTreeMap<&'a str, Option<Rule<'a>>>,
+        mut definitions: BTreeMap<&'a str, Option<Rc<Rule<'a>>>>,
     ) {
         let (file, rows, children) = (self.file, self.rows, self.children);
         let mut attributes = Vec::new();
@@ -436,11 +449,11 @@ impl<'a> Scan<'a, '_> {
                 self.symbols = &self.symbols[self
                     .symbols
                     .partition_point(|symbol| symbol.item_range.start < row.range.start)..];
-                let Some(name) = self
+                let Some((name, definition)) = self
                     .symbols
                     .first()
                     .filter(|symbol| symbol.item_range == row.range)
-                    .map(|symbol| symbol.name.as_str())
+                    .and_then(|symbol| Some((symbol.name.as_str(), symbol.name_range?)))
                 else {
                     definitions.clear();
                     continue;
@@ -448,7 +461,8 @@ impl<'a> Scan<'a, '_> {
                 let checked = (plain && self.admitted(row.range))
                     .then(|| {
                         tokens(file.source, row.range, self.limits)
-                            .and_then(|tokens| rule(&tokens, name))
+                            .and_then(|tokens| rule(&tokens, name, definition))
+                            .map(Rc::new)
                     })
                     .flatten();
                 definitions.insert(name, checked);
@@ -468,19 +482,25 @@ impl<'a> Scan<'a, '_> {
                 let generated = site
                     .filter(|range| plain && self.admitted(*range))
                     .and_then(|range| {
-                        invocation(
+                        let (definition, symbols) = invocation(
                             file,
                             range,
                             &definitions,
                             module,
                             self.limits,
                             &mut self.budget,
-                        )
+                        )?;
+                        Some((range, definition, symbols))
                     });
-                if let Some(generated) = generated {
+                if let Some((invocation, definition, symbols)) = generated {
                     let depth = module.len();
                     self.result
-                        .extend(generated.into_iter().map(|symbol| (depth, symbol)));
+                        .extend(symbols.into_iter().map(|symbol| Generated {
+                            depth,
+                            symbol,
+                            invocation,
+                            definition,
+                        }));
                 } else {
                     definitions.clear();
                 }
@@ -507,7 +527,10 @@ pub(super) fn retain(
     namespace: &[String],
     file: &SelectedFile<'_>,
     symbols: Vec<Generated>,
-    declared: &mut BTreeMap<String, SymbolFqdn>,
+    (declared, expansions): (
+        &mut BTreeMap<String, SymbolFqdn>,
+        &mut BTreeMap<SymbolFqdn, RustMacroExpansion>,
+    ),
 ) -> Vec<SyntaxSymbol> {
     let written = file
         .syntax
@@ -518,12 +541,18 @@ pub(super) fn retain(
         .collect::<BTreeSet<_>>();
     if symbols
         .iter()
-        .any(|(_, generated)| written.contains(generated.qualified_name.as_str()))
+        .any(|generated| written.contains(generated.symbol.qualified_name.as_str()))
     {
         return Vec::new();
     }
     let mut retained = Vec::new();
-    for (depth, symbol) in symbols {
+    for Generated {
+        depth,
+        symbol,
+        invocation,
+        definition,
+    } in symbols
+    {
         let mut names = symbol.qualified_name.split("::").map(str::to_owned);
         let mut module = namespace.to_vec();
         module.extend(names.by_ref().take(depth));
@@ -531,6 +560,14 @@ pub(super) fn retain(
         if let Ok(identity) =
             SymbolFqdn::new(input.namespace().clone(), file.syntax.language(), &path)
         {
+            expansions.insert(
+                identity.clone(),
+                RustMacroExpansion {
+                    path: file.path.as_str().to_owned(),
+                    invocation,
+                    definition,
+                },
+            );
             declared.insert(symbol.qualified_name.clone(), identity);
             retained.push(symbol);
         }

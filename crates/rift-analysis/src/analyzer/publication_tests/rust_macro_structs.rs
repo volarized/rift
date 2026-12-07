@@ -101,12 +101,92 @@ fn assert_struct(publication: &PackagePublication, source: &str, macro_form: boo
             Some(K::IDENTIFIER)
         );
         assert!(declaration.signature_indices.is_empty());
+        assert_expansion(publication, source, &produced());
     }
     assert_eq!(
         edge_ranges(publication, EdgeKind::HasType),
         [range_of(source, "-> Produced", 3, "Produced".len())]
     );
     publication.validate_facts().expect("valid publication");
+}
+
+/// Asserts the invocation and selected definition named on one generated object.
+fn assert_expansion(publication: &PackagePublication, source: &str, identity: &str) {
+    let object = publication
+        .objects
+        .iter()
+        .find(|row| row.fqdn.as_ref().is_some_and(|id| id.as_str() == identity))
+        .expect("generated object");
+    let unit = publication
+        .units
+        .iter()
+        .find(|unit| unit.path.0 == "src/lib.rs")
+        .expect("library unit");
+    let invocation = range_of(source, "define_type!(Produced)", 0, 22);
+    let definition = range_of(source, "define_type {", 0, "define_type".len());
+    assert_eq!(
+        object.extensions.0
+            [&rift_protocol::read::ExtensionKey("org.rust.macro-expansion".to_owned())]
+            .data,
+        serde_json::json!({
+            "invocation": [invocation.0, invocation.1],
+            "definition": [definition.0, definition.1],
+            "definition_unit": unit.unit,
+        })
+    );
+}
+
+/// Asserts the exact objects under the generated struct and the edges that reach them.
+fn assert_generated(
+    publication: &PackagePublication,
+    objects: &[(&str, &str)],
+    edges: &[(EdgeKind, &str, &str, (u64, u64))],
+) {
+    let mut actual = publication
+        .objects
+        .iter()
+        .filter_map(|row| {
+            let id = row.fqdn.as_ref()?.as_str();
+            id.starts_with(&produced())
+                .then(|| (id.to_owned(), row.kind.0.clone()))
+        })
+        .collect::<Vec<_>>();
+    actual.sort();
+    assert_eq!(
+        actual,
+        objects
+            .iter()
+            .map(|(suffix, kind)| (format!("{}{suffix}", produced()), (*kind).to_owned()))
+            .collect::<Vec<_>>()
+    );
+    let mut actual = publication
+        .edges
+        .iter()
+        .filter(|edge| edge.to.as_str().starts_with(&produced()))
+        .map(|edge| {
+            let range = &edge.occurrence.as_ref().expect("written edge").range;
+            (
+                edge.kinds.clone(),
+                edge.from.as_str().to_owned(),
+                edge.to.as_str().to_owned(),
+                (range.start, range.end),
+            )
+        })
+        .collect::<Vec<_>>();
+    actual.sort();
+    let mut expected = edges
+        .iter()
+        .map(|(kind, from, to, range)| {
+            (
+                vec![*kind],
+                format!("{ROOT}{from}"),
+                format!("{}{to}", produced()),
+                *range,
+            )
+        })
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(actual, expected);
 }
 
 fn assert_unit(publication: &PackagePublication, source: &str, macro_form: bool) {
@@ -119,7 +199,33 @@ fn assert_unit(publication: &PackagePublication, source: &str, macro_form: bool)
 
 #[test]
 fn local_macro_unit_struct_keeps_written_uses() {
-    assert_unit(&analyze(UNIT), UNIT, true);
+    let publication = analyze(UNIT);
+    assert_unit(&publication, UNIT, true);
+    let name = "Produced".len();
+    assert_generated(
+        &publication,
+        &[("", RustSymbolKind::STRUCT)],
+        &[
+            (
+                EdgeKind::Contains,
+                "/api",
+                "",
+                range_of(UNIT, "define_type!(Produced)", 13, name),
+            ),
+            (
+                EdgeKind::HasType,
+                "/api#make",
+                "",
+                range_of(UNIT, "-> Produced", 3, name),
+            ),
+            (
+                EdgeKind::Reads,
+                "/api#make",
+                "",
+                range_of(UNIT, "{ Produced }", 2, name),
+            ),
+        ],
+    );
 }
 
 #[test]
@@ -134,19 +240,148 @@ fn written_unit_struct_keeps_written_uses() {
 }
 
 #[test]
-fn local_macro_tuple_struct_keeps_written_annotation() {
+fn local_macro_tuple_struct_keeps_written_uses() {
     let source = UNIT
         .replace("pub struct $name;", "pub struct $name(pub u8);")
         .replace("{ Produced }", "{ Produced(7) }");
-    assert_struct(&analyze(&source), &source, true);
+    let publication = analyze(&source);
+    assert_struct(&publication, &source, true);
+    let name = "Produced".len();
+    assert_generated(
+        &publication,
+        &[("", RustSymbolKind::STRUCT)],
+        &[
+            (
+                EdgeKind::Contains,
+                "/api",
+                "",
+                range_of(&source, "define_type!(Produced)", 13, name),
+            ),
+            (
+                EdgeKind::HasType,
+                "/api#make",
+                "",
+                range_of(&source, "-> Produced", 3, name),
+            ),
+            (
+                EdgeKind::Calls,
+                "/api#make",
+                "",
+                range_of(&source, "Produced(7)", 0, "Produced(7)".len()),
+            ),
+        ],
+    );
 }
 
 #[test]
-fn local_macro_named_struct_keeps_written_annotation() {
+fn local_macro_named_struct_keeps_written_fields_and_uses() {
     let source = UNIT
         .replace("pub struct $name;", "pub struct $name { pub value: u8 }")
         .replace("{ Produced }", "{ Produced { value: 7 } }");
-    assert_struct(&analyze(&source), &source, true);
+    let publication = analyze(&source);
+    assert_struct(&publication, &source, true);
+    let name = "Produced".len();
+    let field = range_of(&source, "value: u8", 0, "value".len());
+    assert_generated(
+        &publication,
+        &[
+            ("", RustSymbolKind::STRUCT),
+            ("/value", RustSymbolKind::FIELD),
+        ],
+        &[
+            (
+                EdgeKind::Contains,
+                "/api",
+                "",
+                range_of(&source, "define_type!(Produced)", 13, name),
+            ),
+            (EdgeKind::Contains, "/api#Produced", "/value", field),
+            (
+                EdgeKind::HasType,
+                "/api#make",
+                "",
+                range_of(&source, "-> Produced", 3, name),
+            ),
+            (
+                EdgeKind::Calls,
+                "/api#make",
+                "",
+                range_of(
+                    &source,
+                    "Produced { value: 7 }",
+                    0,
+                    "Produced { value: 7 }".len(),
+                ),
+            ),
+            (
+                EdgeKind::Writes,
+                "/api#make",
+                "/value",
+                range_of(&source, "value: 7", 0, "value".len()),
+            ),
+        ],
+    );
+    let value = format!("{}/value", produced());
+    let object = publication
+        .objects
+        .iter()
+        .find(|row| row.fqdn.as_ref().is_some_and(|id| id.as_str() == value))
+        .expect("generated field");
+    assert_eq!(
+        object.container.as_ref().map(SymbolFqdn::as_str),
+        Some(produced().as_str())
+    );
+    let declarations = publication
+        .declarations
+        .iter()
+        .filter(|row| row.symbol.as_str() == value)
+        .collect::<Vec<_>>();
+    assert_eq!(declarations.len(), 1, "one field declaration");
+    assert_eq!(
+        (declarations[0].range.start, declarations[0].range.end),
+        field
+    );
+    assert_eq!(declarations[0].source, "value");
+    assert_eq!(
+        declarations[0].syntax_element_kind.as_deref(),
+        Some(K::IDENTIFIER)
+    );
+    assert_expansion(&publication, &source, &value);
+}
+
+#[test]
+fn root_macro_generates_struct_inside_an_inline_module() {
+    let source = UNIT
+        .replace(
+            "pub mod api {\n    macro_rules! define_type {\n        ($name:ident) => { pub struct $name; };\n    }\n",
+            "macro_rules! define_type {\n    ($name:ident) => { pub struct $name; };\n}\npub mod api {\n",
+        );
+    assert!(source.starts_with("macro_rules!"));
+    let publication = analyze(&source);
+    assert_unit(&publication, &source, true);
+    assert!(publication.objects.iter().all(|row| {
+        row.fqdn
+            .as_ref()
+            .is_none_or(|id| id.as_str() != format!("{ROOT}#Produced"))
+    }));
+}
+
+#[test]
+fn inner_module_definition_does_not_shadow_the_outer_macro() {
+    let source = UNIT.replace(
+        "    define_type!(Produced);",
+        "    mod inner { macro_rules! define_type { ($name:ident) => {}; } }\n    define_type!(Produced);",
+    );
+    assert_unit(&analyze(&source), &source, true);
+}
+
+#[test]
+fn attributed_module_between_definition_and_invocation_publishes_no_struct() {
+    let source = UNIT.replace(
+        "    define_type!(Produced);",
+        "    #[cfg(test)] mod t {}\n    define_type!(Produced);",
+    );
+    assert_no_struct(&analyze(&source));
 }
 
 #[test]
@@ -155,7 +390,10 @@ fn shadowed_local_macro_publishes_no_struct() {
         "    define_type!(Produced);",
         "    macro_rules! define_type { ($name:ident) => {}; }\n    define_type!(Produced);",
     );
-    let publication = analyze(&source);
+    assert_no_struct(&analyze(&source));
+}
+
+fn assert_no_struct(publication: &PackagePublication) {
     assert!(
         publication
             .objects
