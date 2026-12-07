@@ -541,6 +541,7 @@ fn report_error(output: &Output, path: &str, error: &CliError) {
 
 fn cli_code(error: &rift_error::RiftError) -> String {
     match error.slug().as_str() {
+        "rift.mcp.election_already_serving" => "election_already_serving",
         "rift.cli.index_sync_failed" => "index_sync_failed",
         "rift.cli.index_sync_served" => "index_sync_served",
         "rift.cli.server_already_serving" => "server_already_serving",
@@ -733,6 +734,15 @@ mod tests {
 
     use super::{Cli, CliCommand, CliError, cli_code, cli_command, mcp};
     use clap::Parser;
+
+    #[test]
+    fn index_election_refusal_prints_its_registered_code_and_action() {
+        let error = CliError::Index(rift_error::errors::mcp::election_already_serving().error());
+        assert_eq!(
+            error.rendered(),
+            "rift: error[election_already_serving]: another process already serves this workspace; connect to the serving process or stop it before starting another\n"
+        );
+    }
 
     #[test]
     fn version_prints_the_package_version_alone() {
