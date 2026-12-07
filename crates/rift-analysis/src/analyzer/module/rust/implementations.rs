@@ -407,7 +407,7 @@ impl Types {
 
 /// The declarations whose innermost scope is the file or an inline module's body. A block
 /// of a function, constant, static, or any other declaration holds the rest.
-fn module_items<'source>(
+pub(super) fn module_items<'source>(
     file: &SelectedFile<'source>,
 ) -> impl Iterator<Item = &'source SyntaxSymbol> {
     let mut enclosing = Vec::<&SyntaxSymbol>::new();

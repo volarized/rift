@@ -1415,3 +1415,150 @@ impl Holder { pub fn keep(&self) -> &Self { self } }
             })
     }));
 }
+
+#[test]
+fn package_publishes_ancestor_visible_reexport_in_nested_inline_rust_modules() {
+    let source = r"
+mod aead {
+    mod aes {
+        mod ffi {
+            pub(in super::super) struct Counter;
+        }
+        pub(super) use ffi::Counter;
+    }
+}
+";
+    let analysis = analyze_rust_root(vec![("src/lib.rs", source)], MANIFEST);
+    assert_nested_rust_reexport(
+        &analysis,
+        "aead/aes",
+        "Counter",
+        "pub(super)",
+        "pub(super) use ffi::Counter;",
+    );
+}
+
+#[test]
+fn package_publishes_restricted_reexports_in_nested_inline_rust_modules() {
+    for depth in [2, 3] {
+        for visibility in [
+            "pub(super)",
+            "pub(crate)",
+            "pub(in crate::aead)",
+            "pub(self)",
+        ] {
+            for (import, name) in [
+                ("ffi::Counter", "Counter"),
+                ("ffi::Counter as Renamed", "Renamed"),
+                ("ffi::*", "Counter"),
+                ("ffi::{Counter, *}", "Counter"),
+                ("ffi::{Counter as Renamed, *}", "Renamed"),
+            ] {
+                let statement = format!("{visibility} use {import};");
+                let body = format!("mod ffi {{ pub(crate) struct Counter; }} {statement}");
+                let (inline, module, files) = if depth == 2 {
+                    (
+                        format!("mod aead {{ mod aes {{ {body} }} }}"),
+                        "aead/aes",
+                        vec![("src/lib.rs", "mod aead;"), ("src/aead/mod.rs", "mod aes;")],
+                    )
+                } else {
+                    (
+                        format!("mod aead {{ mod aes {{ mod engine {{ {body} }} }} }}"),
+                        "aead/aes/engine",
+                        vec![
+                            ("src/lib.rs", "mod aead;"),
+                            ("src/aead/mod.rs", "mod aes;"),
+                            ("src/aead/aes/mod.rs", "mod engine;"),
+                        ],
+                    )
+                };
+                let path = format!("src/{module}.rs");
+                let mut outlined = files;
+                outlined.push((&path, &body));
+                for sources in [vec![("src/lib.rs", inline.as_str())], outlined] {
+                    let analysis = analyze_rust_root(sources, MANIFEST);
+                    assert_nested_rust_reexport(&analysis, module, name, visibility, &statement);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn package_rust_reexports_keep_same_names_in_distinct_inline_and_file_modules() {
+    let source = r"
+mod aead {
+    mod aes {
+        mod ffi { pub(crate) struct Counter; }
+        pub(super) use ffi::Counter;
+        mod engine {
+            mod ffi { pub(crate) struct Counter; }
+            pub(super) use ffi::Counter;
+        }
+    }
+}
+mod outlined;
+";
+    let outlined = "mod ffi { pub(crate) struct Counter; } pub(super) use ffi::Counter;";
+    let analysis = analyze_rust_root(
+        vec![("src/lib.rs", source), ("src/outlined.rs", outlined)],
+        MANIFEST,
+    );
+    for module in ["aead/aes", "aead/aes/engine", "outlined"] {
+        assert_nested_rust_reexport(
+            &analysis,
+            module,
+            "Counter",
+            "pub(super)",
+            "pub(super) use ffi::Counter;",
+        );
+    }
+}
+
+fn assert_nested_rust_reexport(
+    analysis: &PackageAnalysis,
+    module: &str,
+    name: &str,
+    visibility: &str,
+    statement: &str,
+) {
+    use rift_protocol::read::{EdgeKind, SymbolKind};
+
+    let publication = analysis.publication();
+    let alias = format!("{ROOT}/{module}#{name}");
+    let binding = publication
+        .declarations
+        .iter()
+        .find(|row| row.symbol.as_str() == alias)
+        .unwrap_or_else(|| panic!("missing {alias}: {statement}"));
+    assert!(!binding.public);
+    assert_eq!(binding.source, statement);
+    assert!(binding.source_complete);
+    let object = publication
+        .objects
+        .iter()
+        .find(|row| row.fqdn.as_ref().is_some_and(|id| id.as_str() == alias))
+        .expect("alias object");
+    assert!(object.kinds.contains(&SymbolKind::Alias));
+    assert!(publication.edges.iter().any(|edge| {
+        edge.from.as_str() == alias
+            && edge.to.as_str() == format!("{ROOT}/{module}/ffi#Counter")
+            && edge.kinds == [EdgeKind::Aliases]
+            && edge
+                .occurrence
+                .as_ref()
+                .is_some_and(|site| site.unit == binding.unit && site.range == binding.range)
+    }));
+    let graph = analysis.semantics.graph();
+    assert!(
+        graph
+            .records()
+            .iter()
+            .filter(|record| record.identity().is_some_and(|id| id.as_str() == alias))
+            .flat_map(rift_core::SymbolRecord::contributions)
+            .filter_map(|key| graph.contribution(key))
+            .filter_map(|contribution| contribution.facts())
+            .any(|facts| facts.visibility_spelling() == Some(visibility))
+    );
+}
