@@ -263,6 +263,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.search.graph_limit_zero",
                 "rift.syntax.zero_limit",
                 "rift.tracing.log_queue_limit",
+                "rift.tracing.otlp_filter_invalid",
             ],
         ),
         (
@@ -286,6 +287,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.client.remote_failed",
                 "rift.client.response_invalid",
                 "rift.analysis.package_artifact_invalid",
+                "rift.cli.command_schema_invalid",
                 "rift.cli.update_binary_invalid",
                 "rift.cli.update_publish_copy_failed",
                 "rift.cli.update_publish_failed",
