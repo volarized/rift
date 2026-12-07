@@ -107,7 +107,7 @@ export function buildSphereIntake(
       .addScaledVector(VIEW_UP, radius * 1.12 * Math.cos(angle))
       .addScaledVector(VIEW_FORWARD, -radius * 1.32);
     rim.x += radius * 1.12 * Math.sin(angle);
-    const tangent = rim
+    const rimDirection = rim
       .clone()
       .sub(fork)
       .normalize()
@@ -121,14 +121,14 @@ export function buildSphereIntake(
       new CubicBezierCurve3(
         fork,
         fork.clone().addScaledVector(drive, Math.min(radius * 0.72, fork.distanceTo(rim) * 0.52)),
-        rim.clone().addScaledVector(tangent, -rimEntry),
+        rim.clone().addScaledVector(rimDirection, -rimEntry),
         rim,
       ),
     );
     approach.add(
       new CubicBezierCurve3(
         rim,
-        rim.clone().addScaledVector(tangent, rimExit),
+        rim.clone().addScaledVector(rimDirection, rimExit),
         seam.clone().addScaledVector(tangent, -handoff),
         seam,
       ),
