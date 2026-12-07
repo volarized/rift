@@ -375,7 +375,8 @@ async fn typescript_recorded_server_adds_facts_to_the_static_answer() -> TestRes
         counts,
         [
             ("calls", 6, 13),
-            ("references", 18, 23),
+            // The static answer reads the `for...of` binding `shape` in `each` too.
+            ("references", 19, 23),
             ("hasType", 2, 7),
             ("extends", 0, 0),
             ("implements", 2, 2),
