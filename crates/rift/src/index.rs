@@ -986,7 +986,6 @@ mod tests {
     #[test]
     fn index_stage_frames_fit_a_fixed_terminal_width() {
         use crate::progress::tests::RecordingTerminal;
-        use unicode_width::UnicodeWidthStr as _;
 
         let terminal = RecordingTerminal::new(40);
         let message = super::stage_line(
@@ -1014,10 +1013,13 @@ mod tests {
             .into_iter()
             .filter(|frame| !frame.is_empty())
             .collect();
-        assert!(!frames.is_empty());
-        for frame in frames {
-            assert_eq!(frame.width(), 40, "{frame:?}");
-        }
+        assert_eq!(
+            frames,
+            [
+                "📦 source  writing...  123,456,789 sym ⠁",
+                "📦 source  writing...  123,456,789 symbo",
+            ]
+        );
     }
 
     #[test]

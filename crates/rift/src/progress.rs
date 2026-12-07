@@ -7,15 +7,9 @@ use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use semver::Version;
 
 use crate::style::{
-    Format, Glyph, Output, OutputStyle, SPINNER_TICK, StatusLine, Stream, Verbosity, log_prefix,
+    Format, Glyph, Output, SPINNER_TICK, StatusLine, Stream, Verbosity, log_prefix,
 };
 use crate::update::{UpdateProgress, UpdateStage};
-
-/// Uses finished, unpadded lines when the terminal width cannot be measured.
-pub(crate) fn with_terminal_width(mut output: OutputStyle, width: Option<u16>) -> OutputStyle {
-    output.redraw &= width.is_some_and(|width| width > 0);
-    output
-}
 
 /// Download line drawn when the response declared the archive's size.
 const SIZED_DOWNLOAD_TEMPLATE: &str = "{msg}  [{bar}]  {bytes} / {total_bytes}";
@@ -371,7 +365,7 @@ pub(crate) mod tests {
 
     #[test]
     fn unknown_terminal_width_prints_finished_stages_without_padding() {
-        let stderr = super::with_terminal_width(
+        let stderr = crate::style::with_terminal_width(
             OutputStyle {
                 redraw: true,
                 ..OutputStyle::plain()
@@ -395,14 +389,14 @@ pub(crate) mod tests {
 
     #[test]
     fn a_measured_terminal_width_keeps_redraws_enabled() {
-        let stderr = super::with_terminal_width(
-            OutputStyle {
-                redraw: true,
-                ..OutputStyle::plain()
-            },
-            Some(WIDE_TERMINAL_WIDTH),
+        let expected = OutputStyle {
+            redraw: true,
+            ..OutputStyle::plain()
+        };
+        assert_eq!(
+            crate::style::with_terminal_width(expected, Some(WIDE_TERMINAL_WIDTH)),
+            expected
         );
-        assert!(stderr.redraw);
     }
 
     #[test]
