@@ -49,8 +49,10 @@ enum Scope {
 }
 
 /// Separates physical lexical groups by their first declaration ordinal. With `one_function`,
-/// only names whose declarations share a function (including its nested shadows)
-/// or the module qualify.
+/// only names whose declarations share one owner qualify: their container, which is any
+/// declaration with a body (a function, method, namespace, class or initializer) holding them
+/// at any callback depth, or for a module name the function or module around its outermost
+/// declaration.
 pub(in crate::analyzer::module::typescript) fn private_local_identities(
     file: &SelectedFile<'_>,
     anchors: &BTreeMap<String, SymbolFqdn>,
@@ -1379,8 +1381,9 @@ impl<'source> FileScopes<'source> {
     }
 
     /// Whether one owner holds every declaration, so its callbacks' locals split by lexical
-    /// scope. A name's container owns it: a named function or a namespace, whose body holds
-    /// the declarations at any callback depth. A module name belongs to the function, or the
+    /// scope. A name's container owns it: any declaration with a body (a function, method,
+    /// namespace, class or initializer), whose body holds the declarations at any callback
+    /// depth. A module name belongs to the function, or the
     /// module, around its outermost declaration, so its nested shadows share that owner while
     /// sibling module callbacks keep their separate owners.
     fn share_one_function(&self, syntax: &SyntaxFacts, declarations: &[&SyntaxSymbol]) -> bool {
