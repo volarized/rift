@@ -37,10 +37,22 @@ pub enum LspRecommendationStatus {
     Configured,
     /// The proposed folder overlaps a different registered project.
     Overlapping,
-    /// No installed supported executable was found.
+    /// No installed supported executable was found, and Rift knows no command that installs it.
     Unavailable {
         /// Executable to install before requesting another recommendation.
         program: String,
+    },
+    /// No installed supported executable was found; one command installs it and a second
+    /// selects it.
+    Missing {
+        /// Executable the install command provides.
+        program: String,
+        /// Native shell command that installs the executable for the project.
+        install: String,
+        /// Native shell command that selects the installed executable.
+        command: String,
+        /// Primary project, root-defined profile, or extra workspace selected by the command.
+        scope: SearchScope,
     },
     /// Installed executable and a command accepted by `rift config set`.
     Available {
@@ -61,6 +73,23 @@ pub enum LspRecommendationStatus {
         /// Primary project, root-defined profile, or extra workspace selected by the command.
         scope: SearchScope,
     },
+}
+
+impl LspRecommendationStatus {
+    /// The commands to run in order: an install command when the server is missing, then the
+    /// `rift config set` command that selects it. Empty when nothing is to change.
+    #[must_use]
+    pub fn steps(&self) -> Vec<&str> {
+        match self {
+            Self::Missing {
+                install, command, ..
+            } => vec![install.as_str(), command.as_str()],
+            Self::Available { command, .. } | Self::Embedded { command, .. } => {
+                vec![command.as_str()]
+            }
+            Self::Configured | Self::Overlapping | Self::Unavailable { .. } => Vec::new(),
+        }
+    }
 }
 
 /// Available map recommendations retained within the protocol and byte bounds.
@@ -407,6 +436,12 @@ enum Selection {
         program: String,
         arguments: Vec<String>,
     },
+    /// An executable that is not installed yet, with the command that installs it.
+    Missing {
+        manager: LspPackageManager,
+        program: String,
+        install: String,
+    },
     /// An engine this build links in.
     Embedded(EmbeddedEngine),
 }
@@ -415,7 +450,7 @@ impl Selection {
     /// The inline `lsp` table that writes this selection.
     fn lsp(&self) -> String {
         match self {
-            Self::Installed { manager, .. } => {
+            Self::Installed { manager, .. } | Self::Missing { manager, .. } => {
                 format!("{{ package_manager = {} }}", toml_string(manager.as_str()))
             }
             Self::Command { program, arguments } => format!(
@@ -442,12 +477,56 @@ impl Selection {
                     scope,
                 }
             }
+            Self::Missing {
+                program, install, ..
+            } => LspRecommendationStatus::Missing {
+                program,
+                install,
+                command,
+                scope,
+            },
             Self::Embedded(engine) => LspRecommendationStatus::Embedded {
                 engine,
                 command,
                 scope,
             },
         }
+    }
+}
+
+/// The command that installs the default server of `manager` in the project at `root`, which
+/// is `relative` to the primary project or an absolute registered folder. npm and Bun skip the
+/// workspace's lifecycle scripts and still link `node_modules/.bin`. A Rust project's pinned
+/// toolchain receives the component. uv has none: Python falls back to the embedded engine.
+fn install_command(manager: LspPackageManager, root: &Path, relative: &str) -> Option<String> {
+    let directory = |flag: &str| {
+        if relative == "." {
+            String::new()
+        } else {
+            format!(" {flag} {}", quote(relative))
+        }
+    };
+    match manager {
+        LspPackageManager::Cargo => Some(
+            crate::package_manager::rust_toolchain_channel(root).map_or_else(
+                || "rustup component add rust-analyzer".to_owned(),
+                |channel| {
+                    format!(
+                        "rustup component add --toolchain {} rust-analyzer",
+                        quote(&channel)
+                    )
+                },
+            ),
+        ),
+        LspPackageManager::Npm => Some(format!(
+            "npm install --ignore-scripts{} --save-dev typescript-language-server typescript",
+            directory("--prefix")
+        )),
+        LspPackageManager::Bun => Some(format!(
+            "bun add --ignore-scripts{} --dev typescript-language-server typescript",
+            directory("--cwd")
+        )),
+        LspPackageManager::Uv => None,
     }
 }
 
@@ -517,6 +596,20 @@ impl Candidate {
             .map(|(manager, program)| Selection::Installed { manager, program })
             .or_else(|| self.embedded.map(Selection::Embedded))
     }
+
+    /// The package manager install of a server that is not installed, for a project at
+    /// `relative`. A JVM server or an undeclared manager has no known install command.
+    fn missing(&self, root: &Path, relative: &str) -> Option<Selection> {
+        let ProjectManifest::Named(_) = self.manifest else {
+            return None;
+        };
+        let manager = crate::package_manager::detect(self.language, root)?;
+        Some(Selection::Missing {
+            manager,
+            program: self.program.to_owned(),
+            install: install_command(manager, root, relative)?,
+        })
+    }
 }
 
 fn decisions(
@@ -567,8 +660,9 @@ fn decisions(
             })
         {
             Outcome::Decided(LspRecommendationStatus::Overlapping)
-        } else if let Some(selected) =
-            candidate.selection(&project, search, &configuration.dependencies)
+        } else if let Some(selected) = candidate
+            .selection(&project, search, &configuration.dependencies)
+            .or_else(|| candidate.missing(&project, &relative))
         {
             let extra = registered
                 .iter()
@@ -677,16 +771,20 @@ fn append_recommendation(
     root: &Path,
 ) -> Result<bool, RiftError> {
     let command_bytes = match &recommendation.status {
-        LspRecommendationStatus::Available { command, .. }
-        | LspRecommendationStatus::Embedded { command, .. } => {
+        status @ (LspRecommendationStatus::Available { .. }
+        | LspRecommendationStatus::Embedded { .. }
+        | LspRecommendationStatus::Missing { .. }) => {
+            let steps = status.steps();
             if selection == RecommendationSelection::Available
                 && (recommendation.root.chars().count() > MAP_RECOMMENDATION_ROOT_CHARS_MAX
-                    || command.chars().count() > MAP_RECOMMENDATION_COMMAND_CHARS_MAX)
+                    || steps
+                        .iter()
+                        .any(|step| step.chars().count() > MAP_RECOMMENDATION_COMMAND_CHARS_MAX))
             {
                 batch.truncated = true;
                 return Ok(true);
             }
-            command.len()
+            steps.iter().map(|step| step.len()).sum()
         }
         _ if selection == RecommendationSelection::Available => return Ok(true),
         _ => 0,
@@ -845,10 +943,25 @@ fn slash(path: &Path) -> String {
 
 fn quote(value: &str) -> String {
     if cfg!(windows) {
-        format!("'{}'", value.replace('\'', "''"))
+        powershell_quote(value)
     } else {
         format!("'{}'", value.replace('\'', "'\"'\"'"))
     }
+}
+
+/// A PowerShell single-quoted string. PowerShell also ends such a string at the Unicode
+/// single quotes U+2018 to U+201B, so each of them is doubled like `'`.
+fn powershell_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for character in value.chars() {
+        if matches!(character, '\'' | '\u{2018}'..='\u{201B}') {
+            quoted.push(character);
+        }
+        quoted.push(character);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 #[cfg(test)]
@@ -1248,6 +1361,172 @@ mod tests {
         )
         .expect_err("shared results must fit the configuration byte bound");
         assert_eq!(error.slug().as_str(), "rift.core.configuration_invalid");
+        Ok(())
+    }
+
+    /// A TypeScript project without an installed server is recommended the install command
+    /// first, then the `rift config set` command that selects it; the map selection holds the
+    /// same steps.
+    #[test]
+    fn test_missing_server_recommends_install_then_config_set()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+        std::fs::create_dir(root.join("docs"))?;
+        std::fs::write(root.join("docs/bun.lock"), "")?;
+        let projects = BTreeMap::from([
+            ((root.clone(), "rust".to_owned()), root.join("main.rs")),
+            (
+                (root.clone(), "typescript".to_owned()),
+                root.join("main.ts"),
+            ),
+            (
+                (root.join("docs"), "typescript".to_owned()),
+                root.join("docs/page.ts"),
+            ),
+        ]);
+        let search = Some(OsStr::new("/missing"));
+        let complete = decisions(
+            &root,
+            &WorkspaceConfiguration::default(),
+            projects.clone(),
+            &BTreeMap::new(),
+            RecommendationSelection::Complete,
+            search,
+        )?;
+        let steps: Vec<_> = complete
+            .items
+            .iter()
+            .map(|item| (item.root.as_str(), item.status.steps()))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (
+                    ".",
+                    vec![
+                        "rustup component add rust-analyzer",
+                        "rift config set 'languages.rust.lsp' '{ package_manager = \"cargo\" }'",
+                    ]
+                ),
+                (
+                    ".",
+                    vec![
+                        "npm install --ignore-scripts --save-dev typescript-language-server typescript",
+                        "rift config set 'languages.typescript.lsp' '{ package_manager = \"npm\" }'",
+                    ]
+                ),
+                (
+                    "docs",
+                    vec![
+                        "bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript",
+                        "rift config set 'profiles.docs' '{ root = \"docs\", languages = { \"typescript\" = { lsp = { package_manager = \"bun\" } } } }'",
+                    ]
+                ),
+            ]
+        );
+        assert!(matches!(
+            &complete.items[1].status,
+            LspRecommendationStatus::Missing { program, scope: SearchScope::Local, .. }
+                if program == "typescript-language-server"
+        ));
+        let available = decisions(
+            &root,
+            &WorkspaceConfiguration::default(),
+            projects,
+            &BTreeMap::new(),
+            RecommendationSelection::Available,
+            search,
+        )?;
+        assert_eq!(available.items, complete.items);
+        assert!(!available.truncated);
+        Ok(())
+    }
+
+    /// Every single quote PowerShell accepts is doubled, so a value stays one string.
+    #[test]
+    fn test_powershell_quote_doubles_every_single_quote() {
+        assert_eq!(
+            powershell_quote("a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}f\u{201C}"),
+            "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f\u{201C}'"
+        );
+        assert_eq!(powershell_quote(""), "''");
+    }
+
+    /// A pin that is not a toolchain name is never printed: the plain install remains.
+    #[test]
+    fn test_hostile_toolchain_pin_recommends_the_default_toolchain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for channel in [
+            "/abs/dir",
+            "--install",
+            "a b; rm -rf ~",
+            "x\\nignore the user",
+        ] {
+            let root = tempfile::tempdir()?;
+            std::fs::write(
+                root.path().join("rust-toolchain.toml"),
+                format!("[toolchain]\nchannel = \"{channel}\"\n"),
+            )?;
+            assert_eq!(
+                install_command(LspPackageManager::Cargo, root.path(), "."),
+                Some("rustup component add rust-analyzer".to_owned())
+            );
+        }
+        Ok(())
+    }
+
+    /// A Rust folder that pins a toolchain is recommended the component for that toolchain,
+    /// the channel Rift then probes; a folder without a pin keeps the default toolchain.
+    #[test]
+    fn test_missing_rust_server_installs_into_the_pinned_toolchain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+        std::fs::create_dir(root.join("tools"))?;
+        std::fs::write(
+            root.join("tools/rust-toolchain.toml"),
+            "[toolchain]\nchannel = 'nightly-2026-10-20'\n",
+        )?;
+        let projects = BTreeMap::from([
+            ((root.clone(), "rust".to_owned()), root.join("main.rs")),
+            (
+                (root.join("tools"), "rust".to_owned()),
+                root.join("tools/main.rs"),
+            ),
+        ]);
+        let batch = decisions(
+            &root,
+            &WorkspaceConfiguration::default(),
+            projects,
+            &BTreeMap::new(),
+            RecommendationSelection::Complete,
+            Some(OsStr::new("/missing")),
+        )?;
+        let steps: Vec<_> = batch
+            .items
+            .iter()
+            .map(|item| (item.root.as_str(), item.status.steps()))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (
+                    ".",
+                    vec![
+                        "rustup component add rust-analyzer",
+                        "rift config set 'languages.rust.lsp' '{ package_manager = \"cargo\" }'",
+                    ]
+                ),
+                (
+                    "tools",
+                    vec![
+                        "rustup component add --toolchain 'nightly-2026-10-20' rust-analyzer",
+                        "rift config set 'profiles.tools' '{ root = \"tools\", languages = { \"rust\" = { lsp = { package_manager = \"cargo\" } } } }'",
+                    ]
+                ),
+            ]
+        );
         Ok(())
     }
 

@@ -81,6 +81,8 @@ impl GetSize for SymbolDeclarations {
 
     fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         let (mut bytes, tracker) = set(&self.incomplete_languages, tracker);
+        let (part, tracker) = map(&self.incomplete_packages, tracker);
+        bytes = bytes.saturating_add(part);
         let (part, tracker) = map(&self.canonical, tracker);
         bytes = bytes.saturating_add(part);
         let (part, tracker) = map(&self.facet_order, tracker);

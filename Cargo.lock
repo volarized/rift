@@ -4189,6 +4189,7 @@ dependencies = [
  "anstyle",
  "axum",
  "clap",
+ "console",
  "data-encoding",
  "digest-io",
  "flate2",

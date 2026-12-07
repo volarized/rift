@@ -67,8 +67,12 @@ impl RepositoryContent {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let connection = open_connection(&path, true)?;
-            connection.execute_batch(
+            let mut connection = open_connection(&path, true)?;
+            // One immediate transaction takes the write lock once per opener instead of once
+            // per schema statement. Concurrent openers then queue once through the busy handler,
+            // so repeated contention cannot starve a later schema statement past OPEN_WAIT.
+            let schema = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            schema.execute_batch(
                 "CREATE TABLE IF NOT EXISTS source_syntax (
                     key BLOB PRIMARY KEY,
                     analyzer TEXT NOT NULL,
@@ -76,7 +80,8 @@ impl RepositoryContent {
                 ) WITHOUT ROWID;
                 CREATE INDEX IF NOT EXISTS source_syntax_analyzer ON source_syntax(analyzer);",
             )?;
-            crate::repository_generation::initialize(&connection)?;
+            crate::repository_generation::initialize(&schema)?;
+            schema.commit()?;
             // The kept reader answers syntax lookups and waits only as long as a write.
             connection.busy_timeout(WRITE_WAIT)?;
             connection.pragma_update(None, "query_only", true)?;

@@ -65,6 +65,7 @@ pub struct WorkspaceSemantics {
     /// External occurrences by target, then position.
     external_occurrence_order: Vec<usize>,
     outside_modules: std::collections::BTreeSet<rift_core::SourceUnitId>,
+    rust_crates: std::collections::BTreeMap<rift_core::SourceUnitId, String>,
     captured_sources: captured::AdmittedSources,
     rust_module_cache: Option<Arc<crate::analyzer::module::RustModuleCache>>,
     typescript_module_cache: Option<Arc<crate::analyzer::module::TypeScriptModuleCache>>,
@@ -216,6 +217,7 @@ impl PreparedSemantics {
             static_occurrence_order: Arc::default(),
             external_occurrence_order: Vec::new(),
             outside_modules: std::collections::BTreeSet::new(),
+            rust_crates: std::collections::BTreeMap::new(),
             captured_sources: captured::AdmittedSources::default(),
             rust_module_cache: None,
             typescript_module_cache: None,
@@ -662,6 +664,12 @@ impl WorkspaceSemantics {
         self.outside_modules.contains(unit)
     }
 
+    /// The crate whose library namespace alone reaches the Rust `unit`, if one does.
+    #[must_use]
+    pub fn crate_of(&self, unit: &rift_core::SourceUnitId) -> Option<&str> {
+        self.rust_crates.get(unit).map(String::as_str)
+    }
+
     pub(crate) fn bind_package_release(
         &mut self,
         revision: &rift_protocol::revision::Revision,
@@ -827,6 +835,7 @@ impl WorkspaceSemantics {
             static_occurrence_order: Arc::default(),
             external_occurrence_order: Vec::new(),
             outside_modules: std::collections::BTreeSet::new(),
+            rust_crates: std::collections::BTreeMap::new(),
             captured_sources: captured::AdmittedSources::default(),
             rust_module_cache: None,
             typescript_module_cache: None,
@@ -967,6 +976,10 @@ impl get_size2::GetSize for WorkspaceSemantics {
         tracker = next;
         let (field, next) =
             get_size2::GetSize::get_heap_size_with_tracker(&self.outside_modules, tracker);
+        bytes = bytes.saturating_add(field);
+        tracker = next;
+        let (field, next) =
+            get_size2::GetSize::get_heap_size_with_tracker(&self.rust_crates, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
         let (captured, tracker) = self.captured_sources.retained_size(tracker);

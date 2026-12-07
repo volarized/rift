@@ -84,6 +84,9 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
                     recommendation.root,
                 ),
             )?;
+            if let Some(install) = &recommendation.install {
+                sections.entry(1, &format!("install once the user confirms: {install}"))?;
+            }
             sections.entry(1, &recommendation.command)?;
         }
     }

@@ -149,12 +149,14 @@ pub(super) fn prepare(
         &shared_rust_modules,
         &mut anchors,
     );
+    let rust_crates = file_crates(&assigned, &shared_rust_modules);
     let mut prepared = super::PreparedModule {
         anchors,
         rust_macro_items: macro_items,
         rust_modules,
         shared_rust_modules,
         outside_modules: target_paths(input, &inventory, &originals, &assigned, closed),
+        rust_crates,
         ..Default::default()
     };
     thread_locals::retain_public(&mut prepared);
@@ -169,6 +171,19 @@ pub(super) fn prepare(
     );
     retain_root_anchor(input, root, &inventory, &assigned, &mut prepared);
     prepared
+}
+
+/// The crate of each file one library namespace reaches: the first component of its
+/// module path. A file several crates share has no single crate and stays out.
+fn file_crates(
+    assigned: &BTreeMap<String, Vec<String>>,
+    shared: &BTreeMap<String, Vec<SharedRustModule>>,
+) -> BTreeMap<String, String> {
+    assigned
+        .iter()
+        .filter(|(path, _)| !shared.contains_key(path.as_str()))
+        .filter_map(|(path, namespace)| Some((path.clone(), namespace.first()?.clone())))
+        .collect()
 }
 
 /// Validates the path inventory before any namespace traversal can retain declarations.

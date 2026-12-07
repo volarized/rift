@@ -136,4 +136,30 @@ mod tests {
              \trust@1.98.1 (stdlib)\nNo indexed files.\n"
         );
     }
+
+    #[test]
+    fn map_text_lists_the_install_step_before_the_command() {
+        use rift_protocol::map::MapRecommendation;
+        let mut map = empty_map();
+        map.recommendations = vec![MapRecommendation {
+            language: rift_protocol::read::Language::from_identity_segment("typescript")
+                .expect("language identity"),
+            root: ".".to_owned(),
+            install: Some(
+                "npm install --ignore-scripts --save-dev typescript-language-server typescript"
+                    .to_owned(),
+            ),
+            command: "rift config set 'languages.typescript.lsp' '{ package_manager = \"npm\" }'"
+                .to_owned(),
+        }];
+        let answer = map_answer(MAP_URI, &map).expect("the map renders");
+        let (compact, _) = contents(&answer, MAP_URI);
+        assert_eq!(
+            compact,
+            "workspace map\nlanguage server recommendations:\n\ttypescript | .\n\t\tinstall once \
+             the user confirms: npm install --ignore-scripts --save-dev \
+             typescript-language-server typescript\n\t\trift config set \
+             'languages.typescript.lsp' '{ package_manager = \"npm\" }'\nNo indexed files.\n"
+        );
+    }
 }

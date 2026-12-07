@@ -135,15 +135,26 @@ impl OutputStyle {
             Stream::Stdout => io::stdout().is_terminal(),
             Stream::Stderr => io::stderr().is_terminal(),
         };
-        Self::decide(
+        let style = Self::decide(
             choice,
             format,
             verbosity,
             terminal,
             Platform::CURRENT,
             |name| std::env::var_os(name),
-        )
+        );
+        let term = match stream {
+            Stream::Stdout => console::Term::stdout(),
+            Stream::Stderr => console::Term::stderr(),
+        };
+        with_terminal_width(style, term.size_checked().map(|(_, width)| width))
     }
+}
+
+/// Uses finished, unpadded lines when the terminal width cannot be measured.
+pub(crate) fn with_terminal_width(mut output: OutputStyle, width: Option<u16>) -> OutputStyle {
+    output.redraw &= width.is_some_and(|width| width > 0);
+    output
 }
 
 /// The operating system whose terminal rule decides whether emoji draw.
@@ -541,7 +552,7 @@ impl Output {
         }
         let drawn = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr())
             .with_style(
-                ProgressStyle::with_template("{msg} {spinner}")
+                ProgressStyle::with_template("{wide_msg} {spinner}")
                     .unwrap_or_else(|_| ProgressStyle::default_spinner()),
             )
             .with_message(line.render(self.stderr));
@@ -763,6 +774,35 @@ mod tests {
             platform,
             environment(pairs),
         )
+    }
+
+    #[test]
+    fn a_spinner_frame_fits_a_fixed_terminal_width() {
+        use crate::progress::tests::RecordingTerminal;
+
+        let terminal = RecordingTerminal::new(40);
+        let output = super::Output {
+            stderr: OutputStyle {
+                redraw: true,
+                ..OutputStyle::plain()
+            },
+            ..super::Output::plain()
+        };
+        let spinner = output.spinner(
+            &StatusLine::new(Glyph::Wait)
+                .text("Waiting for a very long operation to finish in the workspace"),
+        );
+        let drawn = spinner.drawn.as_ref().expect("redrawing spinner");
+        drawn.disable_steady_tick();
+        drawn.set_style(drawn.style().tick_strings(&["*", "*"]));
+        drawn.set_draw_target(indicatif::ProgressDrawTarget::term_like(Box::new(
+            terminal.clone(),
+        )));
+        drawn.force_draw();
+        assert_eq!(
+            terminal.frames(),
+            ["⏳ Waiting for a very long operation t *"]
+        );
     }
 
     #[test]

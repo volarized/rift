@@ -137,13 +137,16 @@ fn read_text(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Reuses dependency discovery's toolchain file parser. rustup run without --install
-/// selects the explicit toolchain without inheriting `RUSTUP_TOOLCHAIN` or downloading it.
-/// At most the configuration parent bound is inspected; a deeper pin is not selected.
-fn cargo_command(root: &Path, search: Option<&OsStr>) -> Option<CommandInput> {
-    which::which_in("rustup", search, root).ok()?;
-    let channel = root
-        .ancestors()
+/// Longest toolchain name read from a repository's toolchain file.
+const TOOLCHAIN_NAME_BYTES_MAX: usize = 64;
+
+/// The toolchain channel pinned for `root` by the nearest `rust-toolchain.toml` or
+/// `rust-toolchain`, read with dependency discovery's toolchain file parser. At most the
+/// configuration parent bound is inspected; a deeper pin is not selected. The file is
+/// repository content, so the nearest channel counts only as a toolchain name (see
+/// [`is_toolchain_name`]); any other value selects the default toolchain.
+pub(crate) fn rust_toolchain_channel(root: &Path) -> Option<String> {
+    root.ancestors()
         .take(crate::configuration::CONFIGURATION_PARENTS_MAX)
         .find_map(|directory| {
             [("rust-toolchain.toml", false), ("rust-toolchain", true)]
@@ -154,7 +157,26 @@ fn cargo_command(root: &Path, search: Option<&OsStr>) -> Option<CommandInput> {
                         *legacy,
                     )
                 })
-        })?;
+        })
+        .filter(|channel| is_toolchain_name(channel))
+}
+
+/// A rustup toolchain name: 1 to 64 ASCII letters, digits, `.`, `_` or `-`, the first a
+/// letter or digit. It refuses a path, an option, whitespace and control characters, so the
+/// name stays one plain argument of `rustup run` and of the recommended install.
+fn is_toolchain_name(channel: &str) -> bool {
+    channel.len() <= TOOLCHAIN_NAME_BYTES_MAX
+        && channel.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && channel
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// rustup run without --install selects the pinned toolchain without inheriting
+/// `RUSTUP_TOOLCHAIN` or downloading it.
+fn cargo_command(root: &Path, search: Option<&OsStr>) -> Option<CommandInput> {
+    which::which_in("rustup", search, root).ok()?;
+    let channel = rust_toolchain_channel(root)?;
     Some(CommandInput::ProgramAndArguments(vec![
         "rustup".to_owned(),
         "run".to_owned(),
@@ -360,6 +382,83 @@ mod tests {
             command.arguments(),
             ["run", "nightly-2026-10-20", "rust-analyzer"]
         );
+        Ok(())
+    }
+
+    /// A toolchain file is repository content: only a toolchain name is a pin, in the TOML
+    /// and the legacy form alike, and anything else selects the default toolchain.
+    #[test]
+    fn toolchain_files_pin_only_toolchain_names() -> Result<(), Box<dyn std::error::Error>> {
+        let long = "a".repeat(TOOLCHAIN_NAME_BYTES_MAX + 1);
+        let table: [(&str, Option<&str>); 12] = [
+            ("/abs/dir", None),
+            ("--install", None),
+            ("a b", None),
+            ("x\ny", None),
+            ("", None),
+            ("..", None),
+            (&long, None),
+            ("stable'", None),
+            ("stable", Some("stable")),
+            ("1.85.0", Some("1.85.0")),
+            ("nightly-2026-01-01", Some("nightly-2026-01-01")),
+            (
+                "stable-x86_64-unknown-linux-gnu",
+                Some("stable-x86_64-unknown-linux-gnu"),
+            ),
+        ];
+        let mut toml = Vec::new();
+        let mut legacy = Vec::new();
+        for (value, _) in table {
+            let root = tempfile::tempdir()?;
+            let escaped = value.replace('\\', "\\\\").replace('\n', "\\n");
+            std::fs::write(
+                root.path().join("rust-toolchain.toml"),
+                format!("[toolchain]\nchannel = \"{escaped}\"\n"),
+            )?;
+            toml.push((value, rust_toolchain_channel(root.path())));
+            if !value.contains('\n') {
+                let root = tempfile::tempdir()?;
+                std::fs::write(root.path().join("rust-toolchain"), format!("{value}\n"))?;
+                legacy.push((value, rust_toolchain_channel(root.path())));
+            }
+        }
+        let expected: Vec<_> = table
+            .iter()
+            .map(|(value, channel)| (*value, channel.map(str::to_owned)))
+            .collect();
+        assert_eq!(toml, expected);
+        let expected: Vec<_> = expected
+            .into_iter()
+            .filter(|(value, _)| !value.contains('\n'))
+            .collect();
+        assert_eq!(legacy, expected);
+        Ok(())
+    }
+
+    /// A hostile pin never reaches `rustup run`: the Rust server is then the one on PATH.
+    #[cfg(unix)]
+    #[test]
+    fn cargo_ignores_a_pin_that_is_not_a_toolchain_name() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = tempfile::tempdir()?;
+        install(root.path(), "bin/rustup")?;
+        install(root.path(), "bin/rust-analyzer")?;
+        let search = root.path().join("bin");
+        for channel in ["/abs/dir", "--install"] {
+            std::fs::write(
+                root.path().join("rust-toolchain.toml"),
+                format!("[toolchain]\nchannel = '{channel}'\n"),
+            )?;
+            let command = installed_command(
+                LspPackageManager::Cargo,
+                root.path(),
+                Some(search.as_os_str()),
+            )
+            .ok_or("missing rust-analyzer")?;
+            assert_eq!(command.program(), "rust-analyzer");
+            assert!(command.arguments().is_empty());
+        }
         Ok(())
     }
 

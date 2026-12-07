@@ -220,8 +220,9 @@ fn skill_markdown(form: SkillForm) -> String {
     rendered.push_str(
         "Read `rift://map` first for the selected workspace's layout, served languages, and \
          language server recommendations. When preparing that workspace, run the relevant \
-         `rift config set` commands listed in the map from that workspace's root. Read its \
-         map again after a configuration update.\n\n\
+         `rift config set` commands listed in the map from that workspace's root. Ask the \
+         user before running an install step the map lists. Read its map again after a \
+         configuration update.\n\n\
          After creating a named profile, reconnect MCP to use its `local:name` scope. \
          Profiles are defined in the root `rift.toml`. The owner \
          `local@name` selects an extra workspace registered through `[mcp.extra]`, and \

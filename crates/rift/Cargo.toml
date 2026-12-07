@@ -22,6 +22,7 @@ anstyle.workspace = true
 digest-io.workspace = true
 data-encoding.workspace = true
 clap.workspace = true
+console.workspace = true
 fs4.workspace = true
 indicatif.workspace = true
 jiff.workspace = true

@@ -360,7 +360,7 @@ impl LocalSymbolViewInput {
             }
             if let Some(symbol) = index.object_by_identity(&identity)? {
                 write(&symbol, SymbolAddress::Established(&identity))?;
-            } else if !index.identity_coverage_complete(&identity.language()) {
+            } else if !index.exact_coverage_complete(&identity) {
                 return errors::server::search_coverage_unavailable()
                     .operation("graph symbol acquisition")
                     .fail();

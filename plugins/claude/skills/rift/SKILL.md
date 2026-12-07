@@ -9,7 +9,7 @@ Rift indexes this workspace's source and serves it over MCP: structured search, 
 
 Rift writes no source: apply a change with your own edit tools.
 
-Read `rift://map` first for the selected workspace's layout, served languages, and language server recommendations. When preparing that workspace, run the relevant `rift config set` commands listed in the map from that workspace's root. Read its map again after a configuration update.
+Read `rift://map` first for the selected workspace's layout, served languages, and language server recommendations. When preparing that workspace, run the relevant `rift config set` commands listed in the map from that workspace's root. Ask the user before running an install step the map lists. Read its map again after a configuration update.
 
 After creating a named profile, reconnect MCP to use its `local:name` scope. Profiles are defined in the root `rift.toml`. The owner `local@name` selects an extra workspace registered through `[mcp.extra]`, and `local@name:profile` selects a profile defined in that workspace's own `rift.toml`.
 

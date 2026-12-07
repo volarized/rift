@@ -32,7 +32,7 @@ pub(super) enum ConfigCommand {
         #[arg(long)]
         user: bool,
     },
-    /// Recommend installed language servers and commands that select them.
+    /// Print the commands that install and select a language server for each detected language.
     Recommend,
 }
 
@@ -102,8 +102,10 @@ pub(crate) enum RecommendationState {
     Configured,
     /// The proposed folder overlaps a different registered project.
     Overlapping,
-    /// No installed supported executable was found.
+    /// No installed supported executable was found, and Rift knows no install command.
     Unavailable,
+    /// No installed executable; the command that installs it and the command that selects it.
+    Missing,
     /// An installed executable, and the command that selects it.
     Available,
     /// An engine this build serves in process, and the command that selects it.
@@ -119,6 +121,8 @@ pub(crate) struct RecommendationDocument {
     state: RecommendationState,
     /// The executable or embedded engine; empty for `configured` and `overlapping`.
     server: String,
+    /// The command that installs a missing server, run before `command`.
+    install: Option<String>,
     /// The `rift config set` command that applies the recommendation.
     command: Option<String>,
 }
@@ -126,10 +130,10 @@ pub(crate) struct RecommendationDocument {
 impl RecommendationDocument {
     fn of(recommendation: &LspRecommendation) -> Self {
         let (state, server) = recommendation_state(&recommendation.status);
-        let command = match &recommendation.status {
-            LspRecommendationStatus::Available { command, .. }
-            | LspRecommendationStatus::Embedded { command, .. } => Some(command.clone()),
-            _ => None,
+        let (install, command) = match recommendation.status.steps().as_slice() {
+            [command] => (None, Some((*command).to_owned())),
+            [install, command] => (Some((*install).to_owned()), Some((*command).to_owned())),
+            _ => (None, None),
         };
         Self {
             language: recommendation.language.clone(),
@@ -137,6 +141,7 @@ impl RecommendationDocument {
             origin: recommendation.origin.clone(),
             state,
             server,
+            install,
             command,
         }
     }
@@ -148,6 +153,7 @@ impl RecommendationState {
             Self::Configured => "configured",
             Self::Overlapping => "overlapping",
             Self::Unavailable => "unavailable",
+            Self::Missing => "missing",
             Self::Available => "available",
             Self::Embedded => "embedded",
         }
@@ -161,6 +167,9 @@ fn recommendation_state(status: &LspRecommendationStatus) -> (RecommendationStat
         LspRecommendationStatus::Overlapping => (RecommendationState::Overlapping, String::new()),
         LspRecommendationStatus::Unavailable { program } => {
             (RecommendationState::Unavailable, program.clone())
+        }
+        LspRecommendationStatus::Missing { program, .. } => {
+            (RecommendationState::Missing, program.clone())
         }
         LspRecommendationStatus::Available { program, .. } => {
             (RecommendationState::Available, program.clone())
@@ -206,9 +215,9 @@ fn recommendation_lines(recommendations: &recommendations::Recommendations) -> V
         let role = match &recommendation.status {
             LspRecommendationStatus::Available { .. }
             | LspRecommendationStatus::Embedded { .. } => Some(Role::Success),
-            LspRecommendationStatus::Unavailable { .. } | LspRecommendationStatus::Overlapping => {
-                Some(Role::Warning)
-            }
+            LspRecommendationStatus::Missing { .. }
+            | LspRecommendationStatus::Unavailable { .. }
+            | LspRecommendationStatus::Overlapping => Some(Role::Warning),
             LspRecommendationStatus::Configured => None,
         };
         table.row(vec![
@@ -224,9 +233,16 @@ fn recommendation_lines(recommendations: &recommendations::Recommendations) -> V
     for recommendation in &recommendations.items {
         let language = format!("{}: ", recommendation.language);
         match &recommendation.status {
-            LspRecommendationStatus::Available { command, .. }
-            | LspRecommendationStatus::Embedded { command, .. } => {
-                lines.push(StatusLine::new(Glyph::Hint).text(language).command(command));
+            status @ (LspRecommendationStatus::Available { .. }
+            | LspRecommendationStatus::Embedded { .. }
+            | LspRecommendationStatus::Missing { .. }) => {
+                for step in status.steps() {
+                    lines.push(
+                        StatusLine::new(Glyph::Hint)
+                            .text(language.clone())
+                            .command(step),
+                    );
+                }
             }
             LspRecommendationStatus::Unavailable { program } => {
                 lines.push(StatusLine::new(Glyph::Warn).text(format!(

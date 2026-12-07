@@ -249,7 +249,7 @@ fn stage_style(template: &str) -> ProgressStyle {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io;
     use std::sync::{Arc, Mutex, PoisonError};
 
@@ -268,7 +268,7 @@ mod tests {
     /// `draw_to_term` call sent, and its total cell width is what a real
     /// terminal would show before wrapping.
     #[derive(Debug, Clone)]
-    struct RecordingTerminal {
+    pub(crate) struct RecordingTerminal {
         width: u16,
         frames: Arc<Mutex<Vec<String>>>,
         current_frame: Arc<Mutex<String>>,
@@ -276,7 +276,7 @@ mod tests {
 
     impl RecordingTerminal {
         /// A terminal `width` columns wide, with no frames drawn yet.
-        fn new(width: u16) -> Self {
+        pub(crate) fn new(width: u16) -> Self {
             Self {
                 width,
                 frames: Arc::new(Mutex::new(Vec::new())),
@@ -285,7 +285,7 @@ mod tests {
         }
 
         /// Every completed frame, oldest first.
-        fn frames(&self) -> Vec<String> {
+        pub(crate) fn frames(&self) -> Vec<String> {
             self.frames
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -361,6 +361,42 @@ mod tests {
         bar.set_position(position);
         bar.force_draw();
         terminal.drawn()
+    }
+
+    #[test]
+    fn unknown_terminal_width_prints_finished_stages_without_padding() {
+        let stderr = crate::style::with_terminal_width(
+            OutputStyle {
+                redraw: true,
+                ..OutputStyle::plain()
+            },
+            None,
+        );
+        let (progress, written) = recorded(Output {
+            stderr,
+            ..Output::plain()
+        });
+        progress.report(UpdateStage::ReleaseFound {
+            latest: Version::new(0, 0, 26),
+        });
+        let written = written.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(written.len(), 1);
+        assert_eq!(
+            written[0].split_once("] ").expect("timestamp").1,
+            "🔍 Latest release: v0.0.26\n"
+        );
+    }
+
+    #[test]
+    fn a_measured_terminal_width_keeps_redraws_enabled() {
+        let expected = OutputStyle {
+            redraw: true,
+            ..OutputStyle::plain()
+        };
+        assert_eq!(
+            crate::style::with_terminal_width(expected, Some(WIDE_TERMINAL_WIDTH)),
+            expected
+        );
     }
 
     #[test]

@@ -97,7 +97,7 @@ fn config_recommend_has_one_description() {
         .expect("config recommend");
     assert_eq!(
         command.about,
-        "Recommend installed language servers and commands that select them"
+        "Print the commands that install and select a language server for each detected language"
     );
     assert!(command.long_about.is_none());
 }

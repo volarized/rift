@@ -334,8 +334,6 @@ impl ReadService {
         &self,
         configuration: &rift_protocol::configuration::WorkspaceConfiguration,
     ) -> Result<Vec<rift_protocol::map::MapRecommendation>, RiftError> {
-        use rift_protocol::map::MapRecommendation;
-
         let Some(policy) = self.source_policy() else {
             return Ok(Vec::new());
         };
@@ -358,23 +356,7 @@ impl ReadService {
         Ok(batch
             .items
             .into_iter()
-            .filter_map(|recommendation| {
-                let (crate::LspRecommendationStatus::Available { command, .. }
-                | crate::LspRecommendationStatus::Embedded { command, .. }) = recommendation.status
-                else {
-                    return None;
-                };
-                if recommendation.root != "."
-                    && CoreProjectPath::new(recommendation.root.as_str()).is_err()
-                {
-                    return None;
-                }
-                Some(MapRecommendation {
-                    language: Language::from_identity_segment(&recommendation.language).ok()?,
-                    root: recommendation.root,
-                    command,
-                })
-            })
+            .filter_map(map_recommendation)
             .collect())
     }
 
@@ -1697,6 +1679,28 @@ fn hit_location(
             | SourceLocationKind::External,
         ) => (None, Some(source_unit_id(path))),
     }
+}
+
+/// The map entry of a recommendation with steps to run: the install step of a missing server,
+/// then the command that selects it. `None` when nothing is to run or the folder is not a
+/// project path.
+fn map_recommendation(
+    recommendation: crate::LspRecommendation,
+) -> Option<rift_protocol::map::MapRecommendation> {
+    let (install, command) = match recommendation.status.steps().as_slice() {
+        [command] => (None, (*command).to_owned()),
+        [install, command] => (Some((*install).to_owned()), (*command).to_owned()),
+        _ => return None,
+    };
+    if recommendation.root != "." && CoreProjectPath::new(recommendation.root.as_str()).is_err() {
+        return None;
+    }
+    Some(rift_protocol::map::MapRecommendation {
+        language: Language::from_identity_segment(&recommendation.language).ok()?,
+        root: recommendation.root,
+        install,
+        command,
+    })
 }
 
 #[cfg(test)]
@@ -5284,5 +5288,59 @@ pub(crate) mod tests {
         )?;
         repair_old_mtime_git_status(&root, &global_config, &source, old_time)?;
         check_case_only_rename(&root, &global_config, &source, &mut previous, &mut last)
+    }
+
+    /// A missing server becomes a map entry with its install step before the command that
+    /// selects it; an installed one carries the command alone, and a decided status none.
+    #[test]
+    fn test_map_recommendation_keeps_install_before_command() {
+        use crate::{LspRecommendation, LspRecommendationStatus};
+        use rift_protocol::map::MapRecommendation;
+
+        let install = "npm install --ignore-scripts --prefix 'docs' --save-dev typescript-language-server typescript";
+        let command = "rift config set 'profiles.docs' '{ root = \"docs\", languages = { \"typescript\" = { lsp = { package_manager = \"npm\" } } } }'";
+        let recommendation = |status| LspRecommendation {
+            language: "typescript".to_owned(),
+            root: "docs".to_owned(),
+            origin: "docs/page.ts".to_owned(),
+            status,
+        };
+        let scope = SearchScope::ProfileLocal {
+            name: "docs".to_owned(),
+        };
+        let typescript = Language::from_identity_segment("typescript").expect("language identity");
+        assert_eq!(
+            super::map_recommendation(recommendation(LspRecommendationStatus::Missing {
+                program: "typescript-language-server".to_owned(),
+                install: install.to_owned(),
+                command: command.to_owned(),
+                scope: scope.clone(),
+            })),
+            Some(MapRecommendation {
+                language: typescript.clone(),
+                root: "docs".to_owned(),
+                install: Some(install.to_owned()),
+                command: command.to_owned(),
+            })
+        );
+        assert_eq!(
+            super::map_recommendation(recommendation(LspRecommendationStatus::Available {
+                program: "node_modules/.bin/typescript-language-server".to_owned(),
+                command: command.to_owned(),
+                scope,
+            })),
+            Some(MapRecommendation {
+                language: typescript,
+                root: "docs".to_owned(),
+                install: None,
+                command: command.to_owned(),
+            })
+        );
+        assert_eq!(
+            super::map_recommendation(recommendation(LspRecommendationStatus::Unavailable {
+                program: "jdtls".to_owned(),
+            })),
+            None
+        );
     }
 }

@@ -95,9 +95,10 @@ pub struct WorkspaceMap {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 1_000))]
     pub packages: Vec<PackageContextEntry>,
-    /// Installed language servers not selected by this project's configuration, with
-    /// exact commands that select them. Sorted by project folder and language, at most
-    /// [`MAP_RECOMMENDATIONS_MAX`] entries. Absent when empty.
+    /// Language servers not selected by this project's configuration, with exact commands that
+    /// select them, and an install step for the user to confirm when the server is missing.
+    /// Sorted by project folder and language, at most [`MAP_RECOMMENDATIONS_MAX`] entries.
+    /// Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 100))]
     pub recommendations: Vec<MapRecommendation>,
@@ -192,7 +193,8 @@ pub enum LspState {
     Failed,
 }
 
-/// One installed language server the project can select explicitly.
+/// One language server the project can select explicitly, installed or with its install
+/// command.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MapRecommendation {
@@ -201,6 +203,13 @@ pub struct MapRecommendation {
     /// Folder relative to this map's project. `.` selects the project itself.
     #[schemars(length(min = 1, max = 1_000))]
     pub root: String,
+    /// Exact command that installs a missing server, quoted for this server's operating system.
+    /// A step for the user to confirm before it runs, never run unasked; it skips package
+    /// scripts but still fetches packages into the project. Precedes `command`. Absent when the
+    /// server is installed or embedded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 8_192))]
+    pub install: Option<String>,
     /// Exact `rift config set` command, quoted for this server's operating system.
     #[schemars(length(min = 1, max = 8_192))]
     pub command: String,
@@ -325,6 +334,7 @@ mod tests {
         snapshot.recommendations.push(MapRecommendation {
             language: Language::from_identity_segment("typescript").expect("language identity"),
             root: "docs".to_owned(),
+            install: None,
             command: command.to_owned(),
         });
         let mut value = serde_json::to_value(&snapshot).expect("map serializes");

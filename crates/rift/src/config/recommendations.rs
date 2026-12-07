@@ -119,6 +119,18 @@ fn render(root: &Path, recommendations: Vec<LspRecommendation>) -> Result<String
                 let _ = writeln!(output, "  embedded engine: {engine}\n  {command}");
                 write_scope(&mut output, &scope);
             }
+            LspRecommendationStatus::Missing {
+                program,
+                install,
+                command,
+                scope,
+            } => {
+                let _ = writeln!(
+                    output,
+                    "  executable missing: {program}\n  {install}\n  {command}"
+                );
+                write_scope(&mut output, &scope);
+            }
         }
         if output.len() as u64 > CONFIGURATION_FILE_BYTES_MAX {
             return Err(super::invalid(
@@ -264,6 +276,118 @@ mod tests {
         let configured = recommend(root.path())?.blocks;
         assert!(configured.contains("already configured"), "{configured}");
         assert!(!configured.contains("rift config set"), "{configured}");
+        Ok(())
+    }
+
+    /// An installed server prints the one `rift config set` command that selects it, and
+    /// `rift config set` accepts that command.
+    #[cfg(unix)]
+    #[test]
+    fn test_installed_server_prints_its_config_set_command()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("package.json"), "{}")?;
+        std::fs::write(root.path().join("main.ts"), "export const main = 1;")?;
+        let marker = local_executable(root.path(), "node_modules/.bin/typescript-language-server")?;
+        let output = recommend(root.path())?.blocks;
+        let command = "rift config set 'languages.typescript.lsp' '{ package_manager = \"npm\" }'";
+        assert_eq!(
+            output,
+            format!(
+                "typescript in .\n  origin: main.ts\n  executable: node_modules/.bin/typescript-language-server\n  {command}\n"
+            )
+        );
+        apply_recommendation(root.path(), command)?;
+        assert!(!marker.exists());
+        assert_eq!(
+            recommend(root.path())?.blocks,
+            "typescript in .\n  origin: main.ts\n  language server already configured\n"
+        );
+        Ok(())
+    }
+
+    /// A missing server prints its install command, then the `rift config set` command that
+    /// selects it; `rift config set` accepts every printed command.
+    #[cfg(unix)]
+    #[test]
+    fn test_missing_server_prints_install_then_config_set_command()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("docs"))?;
+        let missing = |language: &str, root: &str, origin: &str, install: &str, command: &str| {
+            LspRecommendation {
+                language: language.to_owned(),
+                root: root.to_owned(),
+                origin: origin.to_owned(),
+                status: LspRecommendationStatus::Missing {
+                    program: "typescript-language-server".to_owned(),
+                    install: install.to_owned(),
+                    command: command.to_owned(),
+                    scope: if root == "." {
+                        SearchScope::Local
+                    } else {
+                        SearchScope::ProfileLocal {
+                            name: root.to_owned(),
+                        }
+                    },
+                },
+            }
+        };
+        let primary = "rift config set 'languages.typescript.lsp' '{ package_manager = \"npm\" }'";
+        let profile = "rift config set 'profiles.docs' '{ root = \"docs\", languages = { \"typescript\" = { lsp = { package_manager = \"bun\" } } } }'";
+        let output = render(
+            root.path(),
+            vec![
+                missing(
+                    "typescript",
+                    ".",
+                    "main.ts",
+                    "npm install --ignore-scripts --save-dev typescript-language-server typescript",
+                    primary,
+                ),
+                missing(
+                    "typescript",
+                    "docs",
+                    "docs/page.ts",
+                    "bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript",
+                    profile,
+                ),
+            ],
+        )?;
+        assert_eq!(
+            output,
+            format!(
+                "typescript in .\n  origin: main.ts\n  executable missing: typescript-language-server\n  npm install --ignore-scripts --save-dev typescript-language-server typescript\n  {primary}\ntypescript in docs\n  origin: docs/page.ts\n  executable missing: typescript-language-server\n  bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript\n  {profile}\n  scope: local:docs\n  primary source excludes this project folder\n"
+            )
+        );
+        for command in output
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("rift config set "))
+        {
+            apply_recommendation(root.path(), command)?;
+        }
+        let package_manager = |folder: &Path| -> Result<_, Box<dyn std::error::Error>> {
+            let configuration = rift_server::load_configuration(folder)?;
+            let Some(rift_protocol::configuration::LanguageLspConfiguration::Inline(lsp)) =
+                &configuration.languages["typescript"].lsp
+            else {
+                return Err("the command writes an inline lsp table".into());
+            };
+            Ok(lsp.package_manager)
+        };
+        assert_eq!(
+            package_manager(root.path())?,
+            Some(rift_protocol::configuration::LspPackageManager::Npm)
+        );
+        assert_eq!(
+            rift_server::load_configuration(root.path())?.profiles["docs"].root,
+            "docs"
+        );
+        assert_eq!(
+            package_manager(&root.path().join("docs"))?,
+            Some(rift_protocol::configuration::LspPackageManager::Bun)
+        );
         Ok(())
     }
 

@@ -336,11 +336,14 @@ impl WorkspaceSymbolView {
     /// Whether the captured facts establish exact absence for this language.
     #[must_use]
     pub fn identity_coverage_complete(&self, language: &Language) -> bool {
-        self.identity_complete
-            && !self
-                .declarations
-                .incomplete_languages
-                .contains(&language.identity_segment())
+        self.identity_complete && self.declarations.language_complete(language)
+    }
+
+    /// Whether the captured facts establish exact absence for this one identity: its
+    /// language is whole, or only packages other than the identity's own are incomplete.
+    #[must_use]
+    pub fn exact_coverage_complete(&self, identity: &SymbolFqdn) -> bool {
+        self.identity_complete && self.declarations.exact_complete(identity)
     }
 
     /// Selects one page from immutable binding order and returns the complete binding count.

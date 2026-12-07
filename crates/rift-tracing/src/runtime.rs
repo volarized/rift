@@ -35,9 +35,11 @@ use crate::subscriptions::LogStream;
 pub(crate) const DEFAULT_TRACING_FILTER: &str =
     "rift=info,rift_mcp=info,rift_server=info,rift_index=warn,rift_tracing::runtime=info";
 /// Default stderr filter: the default targets, with only the stall reports of the table of
-/// operations in flight. The table's other records reach the capture under its own filter.
+/// operations in flight and no lock waits. Those records reach the capture under its own
+/// filter.
 pub(crate) const DEFAULT_STDERR_FILTER: &str = "rift=info,rift_mcp=info,rift_server=info,rift_index=warn,\
-                                     rift_tracing::runtime=warn,rift_tracing::flight=warn";
+                                     rift_tracing::runtime=warn,rift_tracing::flight=warn,\
+                                     rift_tracing::lock=warn";
 /// Stderr filter of a `--verbose` command: the default targets at `debug`, with only the
 /// stall reports of the table of operations in flight.
 pub(crate) const VERBOSE_STDERR_FILTER: &str = "rift=debug,rift_mcp=debug,rift_server=debug,\
@@ -617,6 +619,17 @@ mod tests {
         }
         assert!(super::VERBOSE_STDERR_FILTER.starts_with("rift=debug,"));
         assert!(super::VERBOSE_STDERR_FILTER.ends_with("rift_tracing::flight=warn"));
+    }
+
+    #[test]
+    fn default_stderr_filter_leaves_lock_waits_out_and_keeps_rift_info() {
+        let subscriber =
+            tracing_subscriber::registry().with(EnvFilter::new(super::DEFAULT_STDERR_FILTER));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!tracing::span_enabled!(target: "rift_tracing::lock", tracing::Level::INFO));
+            assert!(tracing::event_enabled!(target: "rift_tracing::lock", tracing::Level::WARN));
+            assert!(tracing::event_enabled!(target: "rift", tracing::Level::INFO));
+        });
     }
 
     #[test]

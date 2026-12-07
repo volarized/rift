@@ -3001,6 +3001,9 @@ const DIRECT_DECLARATIONS_MAX: usize = 4_096;
 #[derive(Debug, Default)]
 struct SymbolDeclarations {
     incomplete_languages: BTreeSet<String>,
+    /// Packages, by language segment, holding a declaration without identity in a file
+    /// whose package is known. Their language stays complete for the other packages.
+    incomplete_packages: BTreeMap<String, BTreeSet<String>>,
     canonical: BTreeMap<SymbolFqdn, Vec<(ProjectPath, usize)>>,
     facet_order: BTreeMap<SymbolFqdn, Vec<usize>>,
     provider: BTreeMap<String, Vec<(ProjectPath, usize)>>,
@@ -3008,6 +3011,51 @@ struct SymbolDeclarations {
     assembled: BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>>,
     facts: BTreeMap<(ProjectPath, usize), rift_protocol::symbol_read::SymbolFacet>,
     addresses: BTreeMap<(ProjectPath, usize), SymbolFqdn>,
+}
+
+impl SymbolDeclarations {
+    /// Records a declaration without identity: against its package when the file has
+    /// one, otherwise against its whole language.
+    fn record_incomplete(&mut self, language: String, package: Option<&str>) {
+        match package {
+            Some(package) => {
+                self.incomplete_packages
+                    .entry(language)
+                    .or_default()
+                    .insert(package.to_owned());
+            }
+            None => {
+                self.incomplete_languages.insert(language);
+            }
+        }
+    }
+
+    /// Whether no declaration of `language` lacks identity, in any package.
+    fn language_complete(&self, language: &Language) -> bool {
+        let segment = language.identity_segment();
+        !self.incomplete_languages.contains(&segment)
+            && !self.incomplete_packages.contains_key(&segment)
+    }
+
+    /// Whether exact absence of `identity` is decidable: its language has no file of
+    /// unknown package lacking identity, and its own package, the first path component of
+    /// a local identity, is not incomplete.
+    fn exact_complete(&self, identity: &SymbolFqdn) -> bool {
+        let (namespace, language, path) = identity.parts();
+        let segment = language.identity_segment();
+        if self.incomplete_languages.contains(&segment) {
+            return false;
+        }
+        self.incomplete_packages
+            .get(&segment)
+            .is_none_or(|packages| {
+                namespace.is_local()
+                    && path
+                        .as_components()
+                        .first()
+                        .is_some_and(|package| !packages.contains(package))
+            })
+    }
 }
 
 /// The assembled record one declaration belongs to, as the directory build already holds it.
@@ -5404,10 +5452,21 @@ impl WorkspaceIndex {
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
             .as_ref()
             .map_err(Clone::clone)?;
-        Ok(!self.inventory_partial()
-            && !declarations
-                .incomplete_languages
-                .contains(&language.identity_segment()))
+        Ok(!self.inventory_partial() && declarations.language_complete(language))
+    }
+
+    /// Whether retained declarations establish exact absence for this one identity: its
+    /// language is whole, or only packages other than the identity's own are incomplete.
+    ///
+    /// # Errors
+    /// Returns the captured provider failure if the immutable directory cannot be built.
+    pub fn exact_coverage_complete(&self, identity: &SymbolFqdn) -> Result<bool, RiftError> {
+        let declarations = self
+            .symbol_declarations
+            .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok(!self.inventory_partial() && declarations.exact_complete(identity))
     }
 
     /// The readable object of every identified record, each record assembled once. The
@@ -5438,18 +5497,9 @@ impl WorkspaceIndex {
             .collect()
     }
 
-    fn build_symbol_declarations(&self) -> Result<SymbolDeclarations, RiftError> {
+    /// Records every declaration without identity against its package or language.
+    fn record_unidentified(&self, declarations: &mut SymbolDeclarations) {
         let graph = self.semantics.graph();
-        let mut declarations = SymbolDeclarations {
-            objects: SymbolDeclarations::object_positions((0..graph.record_count()).map(
-                |position| {
-                    graph
-                        .record_state(position)
-                        .and_then(|(_, identity)| identity)
-                },
-            )),
-            ..SymbolDeclarations::default()
-        };
         for position in 0..graph.record_count() {
             if graph
                 .record_state(position)
@@ -5462,19 +5512,37 @@ impl WorkspaceIndex {
                         continue;
                     }
                     if let Some(facts) = facts {
-                        declarations
-                            .incomplete_languages
-                            .insert(facts.language().identity_segment());
+                        declarations.record_incomplete(
+                            facts.language().identity_segment(),
+                            binding.and_then(|source| self.semantics.crate_of(source.unit())),
+                        );
                     }
                 }
             }
         }
+    }
+
+    fn build_symbol_declarations(&self) -> Result<SymbolDeclarations, RiftError> {
+        let graph = self.semantics.graph();
+        let mut declarations = SymbolDeclarations {
+            objects: SymbolDeclarations::object_positions((0..graph.record_count()).map(
+                |position| {
+                    graph
+                        .record_state(position)
+                        .and_then(|(_, identity)| identity)
+                },
+            )),
+            ..SymbolDeclarations::default()
+        };
+        self.record_unidentified(&mut declarations);
         declarations.assembled = self.assembled_objects(&declarations.objects);
         for file in self.files() {
             if !file.syntax().left_out_symbols().is_empty() {
-                declarations
-                    .incomplete_languages
-                    .insert(file.syntax().language().identity_segment());
+                let unit = rift_core::SourceUnitId::for_project(file.path()).ok();
+                declarations.record_incomplete(
+                    file.syntax().language().identity_segment(),
+                    unit.as_ref().and_then(|unit| self.semantics.crate_of(unit)),
+                );
             }
             let starts = rift_core::line::line_starts(file.source());
             for index in 0..file.syntax().symbols().len() {
