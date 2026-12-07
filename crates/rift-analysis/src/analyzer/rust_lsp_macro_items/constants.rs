@@ -96,9 +96,11 @@ impl Owners<'_, '_> {
         let Some((symbol, _)) = item_identity(self.module, std::slice::from_ref(owner)) else {
             return false;
         };
-        if !self.objects.get(&symbol).is_some_and(|object| {
-            associated_members::nominal(&object.kind.0) && object.name == *owner
-        }) {
+        if !self
+            .objects
+            .get(&symbol)
+            .is_some_and(|object| RustSymbolKind::nominal(&object.kind.0) && object.name == *owner)
+        {
             return false;
         }
         let mut retained = self.existing.iter().filter(|row| {
@@ -106,7 +108,7 @@ impl Owners<'_, '_> {
                 && row.origin.source_kind == SourceKind::Authored
                 && matches!(
                     row.syntax_element_kind.as_deref(),
-                    Some(K::STRUCT_ITEM | K::ENUM_ITEM | K::UNION_ITEM)
+                    Some(K::STRUCT_ITEM | K::ENUM_ITEM | K::UNION_ITEM | K::EXTERN_TYPE_ITEM)
                 )
                 && (row.range.end <= invocation.start() || row.range.start >= invocation.end())
         });

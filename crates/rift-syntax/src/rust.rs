@@ -155,6 +155,14 @@ impl RustSymbolKind {
         self.as_str() == text
     }
 
+    /// Whether `text` is the kind word of a nominal type, one an inherent `impl` names.
+    #[must_use]
+    pub fn nominal(text: &str) -> bool {
+        [Self::Struct, Self::Enum, Self::Union, Self::ExternType]
+            .iter()
+            .any(|kind| kind.matches(text))
+    }
+
     /// Portable kinds for this kind, before visibility adds `Public`.
     fn kinds(self) -> Vec<SymbolKind> {
         match self {
@@ -359,7 +367,7 @@ grammar_kinds! {
     /// `type_item` declaration.
     TypeItem => "type_item",
     /// Opaque type under an extern block.
-    ExternTypeItem => "extern_type_item",
+    ExternTypeItem(EXTERN_TYPE_ITEM) => "extern_type_item",
     /// `visibility_modifier` marker on one declaration.
     VisibilityModifier => "visibility_modifier",
     /// `field_declaration`: one named field.

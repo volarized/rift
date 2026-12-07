@@ -8,8 +8,8 @@ use rift_protocol::{
     read::{SourceKind, SymbolKind},
 };
 use rift_syntax::{
-    ByteRange, RustGrammarSyntaxKind as K, RustKeyword, RustQuery, RustSymbolKind,
-    RustSyntaxProvider, SyntaxDocument, SyntaxElement, SyntaxLimits, SyntaxSource,
+    ByteRange, RustGrammarSyntaxKind as K, RustQuery, RustSymbolKind, RustSyntaxProvider,
+    SyntaxDocument, SyntaxElement, SyntaxLimits, SyntaxSource,
 };
 
 use super::{Candidate, ItemKind, Objects, bytes, parse_item_source, range, text_at};
@@ -53,7 +53,8 @@ pub(super) fn owner<'a>(
             && row.range.end == implementation.range.end
             && objects.get(&row.symbol).is_some_and(|object| {
                 object.kinds.contains(&SymbolKind::MemberContainer)
-                    && (nominal(&object.kind.0) || RustSymbolKind::Impl.matches(&object.kind.0))
+                    && (RustSymbolKind::nominal(&object.kind.0)
+                        || RustSymbolKind::Impl.matches(&object.kind.0))
                     && object.name == implementation.name
             })
     });
@@ -61,13 +62,6 @@ pub(super) fn owner<'a>(
         return None;
     };
     Some(owner)
-}
-
-pub(super) fn nominal(kind: &str) -> bool {
-    matches!(
-        RustSymbolKind::parse(kind),
-        Some(RustSymbolKind::Struct | RustSymbolKind::Enum | RustSymbolKind::Union)
-    )
 }
 
 pub(super) fn candidates(

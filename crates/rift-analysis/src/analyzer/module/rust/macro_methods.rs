@@ -35,10 +35,8 @@ pub(super) fn retain(
             continue;
         };
         for symbol in file.syntax.symbols() {
-            if matches!(
-                symbol.kind,
-                RustSymbolKind::STRUCT | RustSymbolKind::ENUM | RustSymbolKind::UNION
-            ) && let Some(identity) = anchors.get(&symbol.qualified_name)
+            if RustSymbolKind::nominal(symbol.kind)
+                && let Some(identity) = anchors.get(&symbol.qualified_name)
             {
                 nominal.insert(identity.clone());
             }

@@ -1464,7 +1464,7 @@ fn collect_names<'a>(
             continue;
         };
         let only_type_witness = if let Some(object) = objects.get(&symbol) {
-            if !associated_members::nominal(name.kind.exact)
+            if !RustSymbolKind::nominal(name.kind.exact)
                 || !RustSymbolKind::Impl.matches(&object.kind.0)
             {
                 continue;
@@ -2701,7 +2701,7 @@ mod shadow {
     }
 
     #[test]
-    fn macro_members_publish_under_retained_struct_and_union_owners() {
+    fn macro_members_publish_under_every_retained_nominal_owner() {
         let fixture = DependencyCase::new();
         let path = &fixture.unit;
         let limits = fixture.limits;
@@ -2709,7 +2709,11 @@ mod shadow {
             name: ProducerName::parse("rust-analyzer").expect("producer"),
             revision: ProducerRevision::parse("1").expect("revision"),
         };
-        for declaration in ["pub struct SomeUnion;", "pub union SomeUnion { value: u8 }"] {
+        for declaration in [
+            "pub struct SomeUnion;",
+            "pub union SomeUnion { value: u8 }",
+            "unsafe extern { pub type SomeUnion; }",
+        ] {
             let source = format!(
                 "{declaration}\n\
                  macro_rules! publish {{ ($name:ident) => {{}}; }}\n\
@@ -2786,11 +2790,11 @@ mod shadow {
                 (2, 1),
                 "method, receiver, and associated constant: {declaration}"
             );
-            assert_nominal_member_publication(&graph);
+            assert_nominal_member_publication(&graph, declaration.contains("value"));
         }
     }
 
-    fn assert_nominal_member_publication(graph: &PackagePublication) {
+    fn assert_nominal_member_publication(graph: &PackagePublication, field: bool) {
         let owner = graph
             .objects
             .iter()
@@ -2803,10 +2807,25 @@ mod shadow {
                 .find(|row| row.name == name)
                 .expect("published associated member");
             assert_eq!(object.container, owner.fqdn);
-            let symbol = object.fqdn.as_ref().expect("member identity");
-            assert!(symbol.as_str().ends_with(&format!("#SomeUnion/{name}")));
-            assert!(graph.declarations.iter().any(|row| &row.symbol == symbol));
         }
+        let mut declared = graph
+            .declarations
+            .iter()
+            .map(|row| row.symbol.as_str())
+            .filter(|symbol| {
+                symbol.starts_with("rift://symbol/cargo/beacon/~/rust/beacon#SomeUnion/")
+            })
+            .collect::<Vec<_>>();
+        declared.sort_unstable();
+        let mut expected = vec![
+            "rift://symbol/cargo/beacon/~/rust/beacon#SomeUnion/C",
+            "rift://symbol/cargo/beacon/~/rust/beacon#SomeUnion/f",
+            "rift://symbol/cargo/beacon/~/rust/beacon#SomeUnion/f/self%23parameter0",
+        ];
+        if field {
+            expected.push("rift://symbol/cargo/beacon/~/rust/beacon#SomeUnion/value");
+        }
+        assert_eq!(declared, expected);
         graph
             .validate_facts()
             .expect("valid nominal member publication");

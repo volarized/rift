@@ -295,13 +295,7 @@ impl Types {
             if admitted == Some(false) {
                 continue;
             }
-            let nominal = matches!(
-                symbol.kind,
-                RustSymbolKind::STRUCT
-                    | RustSymbolKind::ENUM
-                    | RustSymbolKind::UNION
-                    | RustSymbolKind::EXTERN_TYPE
-            );
+            let nominal = RustSymbolKind::nominal(symbol.kind);
             let declared = self.declared.entry(path).or_insert(Declared {
                 nominal,
                 admitted: false,
