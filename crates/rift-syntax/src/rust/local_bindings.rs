@@ -11,12 +11,14 @@ use crate::{
     ByteRange, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind, SyntaxElement, SyntaxSymbol,
 };
 
+use super::RustGrammarField;
+
 /// The physical identifier of a supported let statement or value parameter.
 pub(super) fn pattern(item: Node<'_>) -> Option<Node<'_>> {
     if item.has_error() {
         return None;
     }
-    if item.kind_id() == K::ShorthandFieldIdentifier.id() {
+    if item.kind_id() == K::ShorthandFieldIdentifier.id() || item.kind_id() == K::Identifier.id() {
         return Some(item);
     }
     if matches!(
@@ -37,6 +39,51 @@ pub(super) fn pattern(item: Node<'_>) -> Option<Node<'_>> {
         _ => false,
     };
     (eligible && pattern.kind_id() == K::Identifier.id()).then_some(pattern)
+}
+
+/// A tuple element uses the existing pattern facts for availability and lexical scope.
+pub(super) fn tuple_name<'source>(
+    visited: Visited<'_, '_>,
+    source: &'source str,
+) -> Option<&'source str> {
+    let mut pattern = visited;
+    let mut parent = pattern.parent()?;
+    if parent.syntax_element().kind_id() != K::TuplePattern.id() {
+        return None;
+    }
+    let name = source.get(visited.syntax_element().byte_range())?;
+    if !plain_name(name) {
+        return None;
+    }
+    while parent.syntax_element().kind_id() == K::TuplePattern.id() {
+        pattern = parent;
+        parent = pattern.parent()?;
+    }
+    let item = parent.syntax_element();
+    if item.has_error() {
+        return None;
+    }
+    match K::from_id(item.kind_id()) {
+        Some(K::LetDeclaration | K::Parameter | K::ForExpression)
+            if item.child_by_field_name(RustGrammarField::Pattern.as_str())
+                == Some(pattern.syntax_element()) => {}
+        Some(K::ClosureParameters) => {}
+        // The match wrapper's pattern is an unnamed child in the Rust grammar.
+        Some(K::MatchPattern)
+            if parent.parent().is_some_and(|arm| {
+                arm.syntax_element().kind_id() == K::MatchArm.id()
+            }) => {}
+        _ => return None,
+    }
+    let mut ancestor = Some(parent);
+    while let Some(outer) = ancestor {
+        match K::from_id(outer.syntax_element().kind_id()) {
+            Some(K::FunctionItem) => return Some(name),
+            Some(K::AsyncBlock | K::ConstBlock | K::ConstItem | K::StaticItem) => return None,
+            _ => ancestor = outer.parent(),
+        }
+    }
+    None
 }
 
 /// The written `self` token, including the token in a typed receiver.

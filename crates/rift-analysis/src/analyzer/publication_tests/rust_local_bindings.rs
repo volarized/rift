@@ -55,6 +55,72 @@ fn declaration_at<'publication>(
 }
 
 #[test]
+fn package_rust_tuple_pattern_bindings_keep_their_tokens_and_reads() {
+    for source in [
+        "pub fn choose() -> u16 {\n    let (left, right) = (2u16, 4u16);\n    left + right\n}\n",
+        "pub fn choose() -> u16 {\n    let ((left, _), right) = ((2u16, 0), 4u16);\n    left + right\n}\n",
+        "pub fn choose((left, right): (u16, u16)) -> u16 {\n    left + right\n}\n",
+        "pub fn choose() -> u16 {\n    for (left, right) in [(2u16, 4u16)] {\n        return left + right\n    } 0 }\n",
+        "pub fn choose() -> u16 {\n    match (2u16, 4u16) { (left, right) => left + right } }\n",
+        "pub fn choose() -> u16 {\n    (|(left, right)| {\n    left + right\n})((2u16, 4u16)) }\n",
+    ] {
+        let result = analyze(source);
+        let left = declaration_at(&result, source, "left,");
+        let right = declaration_at(&result, source, "right)");
+        assert_ne!(left.symbol, right.symbol);
+        assert_eq!(left.range.end - left.range.start, 4);
+        assert_eq!(right.range.end - right.range.start, 5);
+        assert_eq!(
+            left.symbol
+                .as_str()
+                .rsplit_once('/')
+                .map(|(owner, _)| owner),
+            right
+                .symbol
+                .as_str()
+                .rsplit_once('/')
+                .map(|(owner, _)| owner)
+        );
+        assert!(!left.public && !right.public);
+        for (offset, target) in [(0, left), (7, right)] {
+            assert!(
+                result.edges.iter().any(|row| {
+                    row.kinds == [EdgeKind::Reads]
+                        && row.to == target.symbol
+                        && row.from.as_str().ends_with("#choose")
+                        && row.occurrence.as_ref().is_some_and(|site| {
+                            site.range.start == position(source, "left + right") + offset
+                                && site.range.end - site.range.start
+                                    == target.range.end - target.range.start
+                        })
+                }),
+                "read of {} in {source}\n",
+                target.symbol
+            );
+        }
+    }
+}
+
+#[test]
+fn package_rust_tuple_pattern_reads_follow_their_lexical_scope() {
+    let source = "pub fn choose() -> u16 { let (left, right) = (2u16, 4u16); { let (left, right) = (6u16, 8u16); let _ = left + right; } left + right }";
+    let result = analyze(source);
+    let outer = declaration_at(&result, source, "left, right) = (2");
+    let inner = declaration_at(&result, source, "left, right) = (6");
+    assert_ne!(outer.symbol, inner.symbol);
+    for (written, target) in [("left + right;", inner), ("left + right }", outer)] {
+        assert!(result.edges.iter().any(|row| {
+            row.kinds == [EdgeKind::Reads]
+                && row.to == target.symbol
+                && row
+                    .occurrence
+                    .as_ref()
+                    .is_some_and(|site| site.range.start == position(source, written))
+        }));
+    }
+}
+
+#[test]
 fn package_rust_let_reads_follow_their_physical_shadowing_scope() {
     const BODY: &str = "pub fn choose(parameter: u16) -> u16 {\n    let local = parameter;\n    let nested = { let local = 7u16; local };\n    local + nested\n}\n";
     let original = analyze(BODY);

@@ -221,6 +221,8 @@ macro_rules! grammar_kinds {
 }
 
 grammar_kinds! {
+    /// A tuple destructuring pattern.
+    TuplePattern => "tuple_pattern",
     /// `let_declaration` binding.
     LetDeclaration => "let_declaration",
     /// `parameter` in a function's parameter list.
@@ -470,6 +472,7 @@ impl RustGrammarSyntaxKind {
 
     const fn symbol_kind(self) -> Option<RustSymbolKind> {
         match self {
+            Self::Identifier => Some(RustSymbolKind::LocalBinding),
             Self::LetDeclaration => Some(RustSymbolKind::Closure),
             Self::ShorthandFieldIdentifier => Some(RustSymbolKind::ShorthandBinding),
             Self::Parameter | Self::SelfParameter => Some(RustSymbolKind::ParameterBinding),
@@ -925,7 +928,8 @@ impl GrammarRules for RustGrammarRules {
             .child_by_field_name(RustGrammarField::Name.as_str())
             .or_else(|| local_bindings::receiver(syntax_element))
             .or_else(|| {
-                (syntax_element.kind_id() == RustGrammarSyntaxKind::ShorthandFieldIdentifier.id())
+                (syntax_element.kind_id() == RustGrammarSyntaxKind::ShorthandFieldIdentifier.id()
+                    || syntax_element.kind_id() == RustGrammarSyntaxKind::Identifier.id())
                     .then_some(syntax_element)
             })
             .or_else(|| {
@@ -957,7 +961,9 @@ impl GrammarRules for RustGrammarRules {
         else {
             return Ok(None);
         };
-        let name = if kind == RustSymbolKind::ParameterBinding {
+        let name = if kind == RustSymbolKind::LocalBinding {
+            local_bindings::tuple_name(visited, text).map(str::to_owned)
+        } else if kind == RustSymbolKind::ParameterBinding {
             local_bindings::parameter_name(visited, text).map(str::to_owned)
         } else if kind == RustSymbolKind::ShorthandBinding {
             local_bindings::shorthand_name(visited, text).map(str::to_owned)
