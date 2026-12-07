@@ -1505,6 +1505,10 @@ impl StaticFacts {
         imports
             && conditional
             && self.rust_value_reads().iter().all(|read| valid(read.range))
+            && self
+                .rust_value_reads()
+                .windows(2)
+                .all(|pair| pair[0].range.start < pair[1].range.start)
             && self.rust_argument_value_reads().iter().copied().all(valid)
             && self
                 .rust_generic_references()

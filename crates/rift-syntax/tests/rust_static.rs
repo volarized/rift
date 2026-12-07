@@ -643,6 +643,7 @@ fn test_rust_value_paths_record_every_expression_position_once() {
     let expected = [
         "AA",
         "BB",
+        "l = ",
         "CC",
         "xx",
         "DD",
@@ -653,6 +654,7 @@ fn test_rust_value_paths_record_every_expression_position_once() {
         "II",
         "KK",
         "NN",
+        "OO",
         "PP",
         "QQ",
         "RR",
@@ -663,11 +665,11 @@ fn test_rust_value_paths_record_every_expression_position_once() {
     let mut offset = 0;
     let expected = expected.map(|text| {
         let start = offset + source[offset..].find(text).expect("value path");
-        offset = start + text.len();
+        offset = start + if text == "l = " { 1 } else { text.len() };
         (
             u64::try_from(start).expect("start"),
             u64::try_from(offset).expect("end"),
-            false,
+            matches!(text, "l = " | "OO"),
         )
     });
     assert_eq!(

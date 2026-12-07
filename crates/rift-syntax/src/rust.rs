@@ -519,6 +519,8 @@ grammar_kinds! {
     AwaitExpression => "await_expression",
     /// Grammar node `match_expression`.
     MatchExpression => "match_expression",
+    /// A pattern bounded by constant expressions.
+    RangePattern(RANGE_PATTERN) => "range_pattern",
     /// Grammar node `range_expression`.
     RangeExpression => "range_expression",
     /// Grammar node `break_expression`.

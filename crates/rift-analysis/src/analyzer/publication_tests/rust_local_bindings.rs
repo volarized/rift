@@ -140,6 +140,129 @@ fn package_rust_single_alternative_pattern_bindings_publish_exact_reads() {
     }
 }
 
+#[test]
+fn package_rust_constants_in_patterns_publish_exact_reads() {
+    for statement in [
+        "match x { LIMIT => 1, _ => 0 }",
+        "match x { LIMIT => LIMIT, _ => 0 }",
+        "match x { crate::LIMIT => 1, _ => 0 }",
+        "match x { 0..=LIMIT => 1, _ => 0 }",
+        "match x { LIMIT..=9 => 1, _ => 0 }",
+        "match x { LIMIT..=LIMIT => 1, _ => 0 }",
+        "match Some(x) { Some(LIMIT) => 1, _ => 0 }",
+        "match (x,) { (LIMIT,) => 1, _ => 0 }",
+        "match [x] { [LIMIT] => 1, _ => 0 }",
+        "match x { LIMIT | 3 => 1, _ => 0 }",
+        "if let LIMIT = x { 1 } else { 0 }",
+        "let LIMIT = x else { return 0; }; 1",
+    ] {
+        let source =
+            format!("pub const LIMIT: i32 = 2; pub fn pick(x: i32) -> i32 {{ {statement} }}");
+        let result = analyze(&source);
+        let expected = source
+            .match_indices("LIMIT")
+            .skip(1)
+            .map(|(start, _)| {
+                let start = u64::try_from(start).expect("offset");
+                (
+                    start,
+                    start + 5,
+                    format!("{ROOT}#pick"),
+                    format!("{ROOT}#LIMIT"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let actual = result
+            .edges
+            .iter()
+            .filter(|row| {
+                row.kinds == [EdgeKind::Reads] && row.to.as_str() == format!("{ROOT}#LIMIT")
+            })
+            .map(|row| {
+                let site = row.occurrence.as_ref().expect("physical read");
+                (
+                    site.range.start,
+                    site.range.end,
+                    row.from.to_string(),
+                    row.to.to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{source}");
+        assert_eq!(
+            result
+                .declarations
+                .iter()
+                .filter(|row| expected
+                    .iter()
+                    .any(|(start, _, _, _)| row.range.start == *start))
+                .count(),
+            0,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn package_rust_pattern_names_resolve_imports_statics_and_new_bindings() {
+    for (prefix, name, target) in [
+        ("const limit: i32 = 2;", "limit", "#limit"),
+        ("static LIMIT: i32 = 2;", "LIMIT", "#LIMIT"),
+        (
+            "mod limits { pub const LIMIT: i32 = 2; } use limits::LIMIT as limit;",
+            "limit",
+            "/limits#LIMIT",
+        ),
+    ] {
+        let source =
+            format!("{prefix} pub fn pick(x: i32) -> i32 {{ match x {{ {name} => 1, _ => 0 }} }}");
+        let result = analyze(&source);
+        let start = position(&source, &format!("{name} =>"));
+        let end = start + u64::try_from(name.len()).expect("name width");
+        let actual = result
+            .edges
+            .iter()
+            .filter(|row| {
+                row.kinds == [EdgeKind::Reads] && row.to.as_str() == format!("{ROOT}{target}")
+            })
+            .map(|row| {
+                let site = row.occurrence.as_ref().expect("physical read");
+                (site.range.start, site.range.end, row.from.to_string())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, [(start, end, format!("{ROOT}#pick"))], "{source}");
+        assert_eq!(
+            result
+                .declarations
+                .iter()
+                .filter(|row| row.range.start == start)
+                .count(),
+            0,
+            "{source}"
+        );
+    }
+    let source = "pub fn pick(x: i32) -> i32 { match x { found => found + found } }";
+    let result = analyze(source);
+    let binding = declaration_at(&result, source, "found =>");
+    let start = position(source, "found + found");
+    let reads = result
+        .edges
+        .iter()
+        .filter(|row| row.kinds == [EdgeKind::Reads] && row.to == binding.symbol)
+        .map(|row| {
+            let site = row.occurrence.as_ref().expect("physical read");
+            (site.range.start, site.range.end, row.from.to_string())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reads,
+        [
+            (start, start + 5, format!("{ROOT}#pick")),
+            (start + 8, start + 13, format!("{ROOT}#pick"))
+        ]
+    );
+}
+
 const OR_PATTERN_TUPLES: [&str; 10] = [
     "match r { Ok((a, b)) | Err((a, b)) => a + b }",
     "let (Ok((a, b)) | Err((b, a))) = r; a + b",

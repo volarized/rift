@@ -118,15 +118,19 @@ impl Kinds {
             return Ok(());
         };
         let id = parent.kind_id();
-        let terminal_pattern = [self.scoped_identifier, self.scoped_type_identifier]
-            .contains(&element.kind_id())
-            && ((id == self.match_pattern
-                && parent.child_by_field_id(self.condition) != Some(element))
-                || (self.named_value_patterns.contains(&id)
-                    && parent.child_by_field_id(self.value_type) == Some(element)));
+        let in_field = |field| parent.child_by_field_id(field) == Some(element);
+        let terminal_pattern = (self.binding_patterns.contains(&id)
+            && !(id == self.match_pattern && in_field(self.condition))
+            && !(self.named_value_patterns.contains(&id) && in_field(self.value_type)))
+            || id == self.range_pattern
+            || (id == self.field_pattern && in_field(self.pattern))
+            || ([self.let_declaration, self.conditional[0]].contains(&id)
+                && in_field(self.pattern))
+            || (self.named_value_patterns.contains(&id)
+                && in_field(self.value_type)
+                && element.kind_id() != self.identifier);
         // A path is read where its grammar slot holds an expression. Names, patterns, call
         // and macro targets, paths, types and assignment targets hold none.
-        let in_field = |field| parent.child_by_field_id(field) == Some(element);
         let value = element.kind_id() != self.scoped_type_identifier
             && (self.value_path_parents.contains(&id)
                 || (self.value_path_items.contains(&id) && in_field(self.value))

@@ -301,14 +301,23 @@ fn package_rust_value_receivers_and_operands_respect_local_shadowing() {
                 let source =
                     format!("{declaration} pub fn read() -> i32 {{ {binding} {expression} }}");
                 let publication = analyze(&source, MANIFEST);
-                assert!(
-                    !publication
-                        .edges
-                        .iter()
-                        .any(|row| row.kinds == [EdgeKind::Reads]
-                            && row.to.as_str() == "rift://symbol/cargo/beacon/~/rust/beacon#VALUE"),
-                    "local shadows module value: {source}"
-                );
+                let expected = if binding == "let VALUE = 3;" {
+                    source
+                        .match_indices("VALUE")
+                        .skip(1)
+                        .map(|(start, _)| {
+                            let start = u64::try_from(start).expect("value offset");
+                            (
+                                "rift://symbol/cargo/beacon/~/rust/beacon#read",
+                                start,
+                                start + 5,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(value_reads(&publication), expected, "{source}");
                 publication.validate_facts().expect("valid publication");
             }
         }
@@ -443,7 +452,23 @@ fn package_rust_value_reads_in_every_position_respect_local_shadowing() {
                 let source =
                     format!("{declaration} pub fn read() -> i32 {{ {binding} {expression} }}");
                 let publication = analyze(&source, MANIFEST);
-                assert_eq!(value_reads(&publication), [], "{source}");
+                let expected = if binding == "let VALUE = 3;" {
+                    source
+                        .match_indices("VALUE")
+                        .skip(1)
+                        .map(|(start, _)| {
+                            let start = u64::try_from(start).expect("value offset");
+                            (
+                                "rift://symbol/cargo/beacon/~/rust/beacon#read",
+                                start,
+                                start + 5,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(value_reads(&publication), expected, "{source}");
                 publication.validate_facts().expect("valid publication");
             }
             let source = format!("{declaration} pub fn read(VALUE: i32) -> i32 {{ {expression} }}");

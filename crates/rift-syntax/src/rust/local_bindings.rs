@@ -89,7 +89,12 @@ pub(super) fn pattern_name<'source>(
         pattern = parent;
         parent = pattern.parent()?;
     }
-    if !composite {
+    if !composite
+        && !matches!(
+            K::from_id(parent.syntax_element().kind_id()),
+            Some(K::MatchPattern | K::LetCondition)
+        )
+    {
         return None;
     }
     let name = source.get(visited.syntax_element().byte_range())?;

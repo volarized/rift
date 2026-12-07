@@ -66,17 +66,9 @@ impl<'source> Index<'source> {
         if reads.peek().is_none() {
             return;
         }
-        let mut local_values: BTreeMap<&str, Vec<ByteRange>> = BTreeMap::new();
-        for &(name, scope) in file.facts.rust_local_values() {
-            if !work.charge() {
-                return;
-            }
-            if !file.inactive(name, work)
-                && let Some(name) = file.text(name)
-            {
-                local_values.entry(name).or_default().push(scope);
-            }
-        }
+        let Some(local_values) = file.rust_value_scopes(work) else {
+            return;
+        };
         for read in reads {
             if !work.charge() {
                 return;
@@ -92,69 +84,74 @@ impl<'source> Index<'source> {
                 result.record_unit_kind(file.document.placement.unit(), None, EdgeKind::Reads);
                 continue;
             };
+            let mut pattern_lookup = read.pattern;
             let bare = match parts.as_slice() {
                 [name] => {
-                    let binding = file.binding(name, position, shadows_value, work);
+                    let (binding, pattern) =
+                        file.rust_pattern_value_binding(name, position, read.pattern, work);
+                    pattern_lookup = pattern;
                     let narrowed = match &binding {
                         Binding::Found(binding) => Some(binding.scope),
                         _ => None,
                     };
                     // A hoisted block item shadows a module value or import. An established
                     // binding in a strictly inner block still supplies its own value.
-                    if local_values.get(*name).is_some_and(|scopes| {
-                        scopes.iter().any(|scope| {
-                            !work.charge()
-                                || (scope.contains(position)
-                                    && narrowed.is_none_or(|inner| {
-                                        *scope == inner || !scope.encloses(inner)
-                                    }))
+                    if !pattern_lookup
+                        && local_values.get(*name).is_some_and(|scopes| {
+                            scopes.iter().any(|scope| {
+                                !work.charge()
+                                    || (scope.contains(position)
+                                        && narrowed.is_none_or(|inner| {
+                                            *scope == inner || !scope.encloses(inner)
+                                        }))
+                            })
                         })
-                    }) {
+                    {
                         continue;
                     }
                     Some(binding)
                 }
                 _ => None,
             };
+            let read = StaticRustValueRead {
+                pattern: pattern_lookup,
+                ..read
+            };
             let target = match bare.as_ref() {
                 Some(Binding::Found(binding)) if binding.kind == StaticBindingKind::Local => {
                     // Declarations inside initializers sometimes have the same stored name
                     // as module items, but their lexical bounds still stop at the block.
-                    if self.rust().module_scope(file, position, work) != Some(binding.scope) {
+                    if !pattern_lookup
+                        && self.rust().module_scope(file, position, work) != Some(binding.scope)
+                    {
                         continue;
                     }
                     let Some(value) = file.target_at(binding.name).filter(|target| {
-                        file.is_module_item(target.symbol)
+                        (pattern_lookup || file.is_module_item(target.symbol))
                             && self.rust().available(*target)
                             && !file.conditional(target.symbol.item_range, work)
                     }) else {
                         continue;
                     };
-                    match value.symbol.kind {
-                        text if RustSymbolKind::Constant.matches(text) => Some(value),
-                        text if RustSymbolKind::Static.matches(text) && !read.pattern => {
-                            Some(value)
-                        }
-                        text if RustSymbolKind::Struct.matches(text)
-                            && !read.pattern
-                            && value_constructor(value) =>
-                        {
-                            Some(value)
-                        }
-                        text if RustSymbolKind::Function.matches(text) && !read.pattern => {
-                            Namespaces::local_callable(file, binding.name, work)
-                        }
-                        _ => None,
-                    }
+                    Self::rust_bound_value_target(file, value, binding.name, pattern_lookup, work)
                 }
                 Some(Binding::Found(binding))
                     if !matches!(binding.kind, StaticBindingKind::RustUse { .. }) =>
                 {
                     continue;
                 }
-                _ => self
-                    .rust()
-                    .value_read_target(file, read, &parts, bare, work),
+                _ => {
+                    let missing = matches!(bare, Some(Binding::Missing));
+                    let target = self
+                        .rust()
+                        .value_read_target(file, read, &parts, bare, work);
+                    // A bare pattern name that names no visible constant introduces a
+                    // binding, so it and the uses of that binding are not reads.
+                    if target.is_none() && pattern_lookup && missing {
+                        continue;
+                    }
+                    target
+                }
             };
             let occurrence = target.and_then(|target| {
                 let terminal = text.as_bytes().subslice_range(parts.last()?.as_bytes())?;
@@ -165,6 +162,29 @@ impl<'source> Index<'source> {
                 self.occurrence(file, range, range, ReferenceRole::Read, target)
             });
             result.record_unit_kind(file.document.placement.unit(), occurrence, EdgeKind::Reads);
+        }
+    }
+
+    fn rust_bound_value_target(
+        file: &File<'source>,
+        value: Target<'source>,
+        name: ByteRange,
+        pattern_lookup: bool,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        match value.symbol.kind {
+            text if RustSymbolKind::Constant.matches(text) => Some(value),
+            text if RustSymbolKind::Static.matches(text) => Some(value),
+            text if RustSymbolKind::Struct.matches(text)
+                && !pattern_lookup
+                && value_constructor(value) =>
+            {
+                Some(value)
+            }
+            text if RustSymbolKind::Function.matches(text) && !pattern_lookup => {
+                Namespaces::local_callable(file, name, work)
+            }
+            _ => None,
         }
     }
 }
@@ -217,8 +237,7 @@ impl<'source> Namespaces<'source> {
         };
         if let Some(target) = self.lookup(file, position, &path, Namespace::ConstantOrStatic, work)
         {
-            return (!read.pattern || RustSymbolKind::Constant.matches(target.symbol.kind))
-                .then_some(target);
+            return Some(target);
         }
         if !read.pattern
             && let Some(target) = self
@@ -270,6 +289,61 @@ fn value_constructor(target: Target<'_>) -> bool {
 }
 
 impl<'source> File<'source> {
+    fn rust_value_scopes(&self, work: &mut Work) -> Option<BTreeMap<&'source str, Vec<ByteRange>>> {
+        let mut local_values: BTreeMap<&str, Vec<ByteRange>> = BTreeMap::new();
+        for &(name, scope) in self.facts.rust_local_values() {
+            if !work.charge() {
+                return None;
+            }
+            if !self.inactive(name, work)
+                && let Some(name) = self.text(name)
+            {
+                local_values.entry(name).or_default().push(scope);
+            }
+        }
+        Some(local_values)
+    }
+
+    /// Whether `name` is a bare pattern identifier, which may name a constant instead of
+    /// introducing a binding. Value reads are recorded in source order.
+    fn rust_pattern_name(&self, name: ByteRange) -> bool {
+        let reads = self.facts.rust_value_reads();
+        reads
+            .binary_search_by_key(&name.start, |read| read.range.start)
+            .is_ok_and(|index| reads[index].pattern && reads[index].range == name)
+    }
+
+    fn rust_pattern_value_binding(
+        &self,
+        name: &str,
+        position: u64,
+        mut pattern: bool,
+        work: &mut Work,
+    ) -> (Binding<'source>, bool) {
+        let binding = self.binding(name, position, shadows_value, work);
+        if let Binding::Found(candidate) = &binding {
+            if self
+                .target_at(candidate.name)
+                .is_some_and(|target| target.symbol.is_rust_local_binding())
+            {
+                return (binding, false);
+            }
+            pattern |= self.rust_pattern_name(candidate.name);
+        }
+        if !pattern {
+            return (binding, false);
+        }
+        // A syntactic identifier pattern can name an enclosing constant instead of
+        // introducing a binding. Resolve past those candidate declarations first.
+        let binding = self.binding_where(
+            name,
+            position,
+            |binding| shadows_value(binding.kind) && !self.rust_pattern_name(binding.name),
+            work,
+        );
+        (binding, true)
+    }
+
     pub(in crate::static_resolution) fn rust_macro_statics(
         &self,
     ) -> impl Iterator<Item = &'source rift_syntax::SyntaxSymbol> {

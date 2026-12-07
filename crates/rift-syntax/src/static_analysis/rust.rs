@@ -94,6 +94,8 @@ pub(super) struct Kinds {
     path: u16,
     pattern: u16,
     match_pattern: u16,
+    range_pattern: u16,
+    binding_patterns: [u16; 9],
     or_pattern: u16,
     condition: u16,
     consequence: u16,
@@ -165,6 +167,18 @@ const VALUE_PATH_ITEMS: [K; 7] = [
     K::LetCondition,
     K::LetDeclaration,
     K::StaticItem,
+];
+
+const BINDING_PATTERNS: [K; 9] = [
+    K::MatchPattern,
+    K::OrPattern,
+    K::TuplePattern,
+    K::TupleStructPattern,
+    K::SlicePattern,
+    K::RefPattern,
+    K::MutPattern,
+    K::ReferencePattern,
+    K::CapturedPattern,
 ];
 
 fn resolve_kinds() -> Kinds {
@@ -253,6 +267,8 @@ fn resolve_kinds() -> Kinds {
         path: field("path"),
         pattern: field("pattern"),
         match_pattern: id(K::MatchPattern),
+        range_pattern: id(K::RangePattern),
+        binding_patterns: BINDING_PATTERNS.map(K::id),
         or_pattern: id(K::OrPattern),
         condition: field("condition"),
         consequence: field("consequence"),
@@ -1124,6 +1140,7 @@ impl Kinds {
                 self.scoped_type_identifier,
                 self.type_identifier,
                 self.attribute,
+                self.range_pattern,
             ]
             .contains(&kind)
             {
