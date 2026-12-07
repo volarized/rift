@@ -1325,6 +1325,12 @@ fn place_namespace(
             .clone()
             .with_shared_identity_anchors(assigned, None)
             .with_module(namespace.rust_modules.remove(held.file.path().as_str()))
+            .with_rust_replaced_scopes(
+                namespace
+                    .rust_replaced_scopes
+                    .remove(held.file.path().as_str())
+                    .unwrap_or_default(),
+            )
             .with_logical_declarations(
                 namespace
                     .mappings

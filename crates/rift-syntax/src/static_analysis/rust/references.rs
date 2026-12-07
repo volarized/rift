@@ -5,6 +5,7 @@ use rift_error::RiftError;
 
 use super::Kinds;
 use crate::extract::{Visited, byte_range};
+use crate::rust::local_bindings;
 use crate::static_analysis::{
     StaticFactsParts, StaticReference, StaticRustFieldSite, StaticRustValueRead, enclosing,
 };
@@ -119,8 +120,10 @@ impl Kinds {
         };
         let id = parent.kind_id();
         let in_field = |field| parent.child_by_field_id(field) == Some(element);
-        let plain_let = id == self.let_declaration
+        let let_pattern = id == self.let_declaration
             && in_field(self.pattern)
+            && !local_bindings::explicit_mut(parent);
+        let plain_let = let_pattern
             && element.kind_id() == self.identifier
             && !(0..parent.child_count()).any(|index| {
                 parent
@@ -132,8 +135,8 @@ impl Kinds {
             && !(self.named_value_patterns.contains(&id) && in_field(self.value_type)))
             || id == self.range_pattern
             || (id == self.field_pattern && in_field(self.pattern))
-            || ([self.let_declaration, self.conditional[0]].contains(&id)
-                && in_field(self.pattern))
+            || let_pattern
+            || (id == self.conditional[0] && in_field(self.pattern))
             || (self.named_value_patterns.contains(&id)
                 && in_field(self.value_type)
                 && element.kind_id() != self.identifier))
