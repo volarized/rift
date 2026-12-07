@@ -1349,21 +1349,41 @@ fn nested_children(
     }
 }
 
-/// Prelude macros that the macro definitions of `file` within `range` replace. The
-/// symbols are in source order, so one range query finds them.
+/// Prelude macros that the items of `file` within `range` bring into textual scope:
+/// macro definitions by name, and every prelude macro for a body-less `macro_use`
+/// module, whose exports this query does not prove. Symbols are sorted by item start,
+/// so one range query finds them.
 fn defined_prelude(file: &SelectedFile<'_>, range: ByteRange) -> RustPreludeMacros {
     let symbols = file.syntax.symbols();
-    let first = symbols.partition_point(|symbol| symbol.range.start < range.start);
+    let first = symbols.partition_point(|symbol| symbol.item_range.start < range.start);
     let mut prelude = RustPreludeMacros::NONE;
     for symbol in symbols[first..]
         .iter()
-        .take_while(|symbol| symbol.range.start < range.end)
+        .take_while(|symbol| symbol.item_range.start < range.end)
     {
         if symbol.kind == RustSymbolKind::MACRO {
             prelude.insert(RustPreludeMacros::named(&symbol.name));
+        } else if symbol.kind == RustSymbolKind::MODULE
+            && symbol.body_range.is_none()
+            && imports_macros(file, symbol)
+        {
+            return RustPreludeMacros::ALL;
         }
     }
     prelude
+}
+
+/// Whether the attributes of a module item name `macro_use`, possibly under `cfg_attr`,
+/// or cannot be read.
+fn imports_macros(file: &SelectedFile<'_>, symbol: &SyntaxSymbol) -> bool {
+    let prefix = ByteRange {
+        start: symbol.range.start,
+        end: symbol.item_range.start,
+    };
+    file.syntax
+        .syntax_limits()
+        .and_then(|limits| chain::token_texts(file.source, prefix, limits))
+        .is_none_or(|tokens| tokens.contains(&RustAttribute::MACRO_USE))
 }
 
 fn top_level(file: &SelectedFile<'_>, range: ByteRange) -> bool {

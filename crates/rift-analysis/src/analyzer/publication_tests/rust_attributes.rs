@@ -692,8 +692,13 @@ fn package_rust_files_under_inline_modules_inherit_prelude_shadowing() {
         "#[macro_use] extern crate custom;\nmod outer {\n    mod child;\n}\n".to_owned(),
         format!("{TEST_MACRO}mod outer {{\n    mod child;\n}}\n"),
         format!("mod outer {{\n    {TEST_MACRO}    mod child;\n}}\n"),
+        "mod outer {\n    #[macro_use]\n    mod defs;\n    mod child;\n}\n".to_owned(),
     ] {
-        let result = analyze(&[("src/lib.rs", &root), ("src/outer/child.rs", CHILD_TEST)]);
+        let result = analyze(&[
+            ("src/lib.rs", &root),
+            ("src/outer/defs.rs", TEST_MACRO),
+            ("src/outer/child.rs", CHILD_TEST),
+        ]);
         let owner = format!("{ROOT}/outer/child#choose");
         assert_eq!(locals(&result, &owner), [], "{root}");
         assert_eq!(reads(&result, &owner), [], "{root}");
