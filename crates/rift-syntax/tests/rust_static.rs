@@ -643,7 +643,6 @@ fn test_rust_value_paths_record_every_expression_position_once() {
     let expected = [
         "AA",
         "BB",
-        "l = ",
         "CC",
         "xx",
         "DD",
@@ -665,11 +664,11 @@ fn test_rust_value_paths_record_every_expression_position_once() {
     let mut offset = 0;
     let expected = expected.map(|text| {
         let start = offset + source[offset..].find(text).expect("value path");
-        offset = start + if text == "l = " { 1 } else { text.len() };
+        offset = start + text.len();
         (
             u64::try_from(start).expect("start"),
             u64::try_from(offset).expect("end"),
-            matches!(text, "l = " | "OO"),
+            text == "OO",
         )
     });
     assert_eq!(
@@ -680,4 +679,54 @@ fn test_rust_value_paths_record_every_expression_position_once() {
             .collect::<Vec<_>>(),
         expected
     );
+}
+
+#[test]
+fn test_rust_pattern_reads_only_in_refutable_positions() {
+    let path = ProjectPath::new("src/lib.rs").expect("path");
+    for (statement, refutable) in [
+        ("let LIMIT = x;", false),
+        ("let (LIMIT,) = (x,);", false),
+        ("let Some(LIMIT) = x;", false),
+        ("let ref LIMIT = x;", false),
+        ("for LIMIT in x {}", false),
+        ("let closure = |LIMIT| 0;", false),
+        ("match x { LIMIT => 0 }", true),
+        ("match x { Some(Some(LIMIT)) => 0, _ => 1 }", true),
+        ("if let Some(LIMIT) = x {}", true),
+        ("while let Some(LIMIT) = x {}", true),
+        ("let LIMIT = x else { return; };", true),
+        ("let Some(LIMIT) = x else { return; };", true),
+    ] {
+        let source = format!("fn f(x: u8) {{ {statement} }}");
+        let document = RustSyntaxProvider::default()
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: &source,
+                },
+                SyntaxLimits::default(),
+            )
+            .expect("syntax");
+        let actual = document
+            .facts()
+            .static_facts()
+            .expect("static facts")
+            .rust_value_reads()
+            .iter()
+            .filter(|read| read.pattern)
+            .map(|read| (read.range.start, read.range.end))
+            .collect::<Vec<_>>();
+        let expected = source
+            .match_indices("LIMIT")
+            .filter(|_| refutable)
+            .map(|(start, name)| {
+                (
+                    u64::try_from(start).expect("start"),
+                    u64::try_from(start + name.len()).expect("end"),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{source}");
+    }
 }

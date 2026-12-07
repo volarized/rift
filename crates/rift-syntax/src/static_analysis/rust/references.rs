@@ -119,7 +119,7 @@ impl Kinds {
         };
         let id = parent.kind_id();
         let in_field = |field| parent.child_by_field_id(field) == Some(element);
-        let terminal_pattern = (self.binding_patterns.contains(&id)
+        let terminal_pattern = ((self.binding_patterns.contains(&id)
             && !(id == self.match_pattern && in_field(self.condition))
             && !(self.named_value_patterns.contains(&id) && in_field(self.value_type)))
             || id == self.range_pattern
@@ -128,7 +128,8 @@ impl Kinds {
                 && in_field(self.pattern))
             || (self.named_value_patterns.contains(&id)
                 && in_field(self.value_type)
-                && element.kind_id() != self.identifier);
+                && element.kind_id() != self.identifier))
+            && self.refutable_pattern(visited);
         // A path is read where its grammar slot holds an expression. Names, patterns, call
         // and macro targets, paths, types and assignment targets hold none.
         let value = element.kind_id() != self.scoped_type_identifier
@@ -147,6 +148,32 @@ impl Kinds {
             facts.rust_argument_value_reads.push(byte_range(element)?);
         }
         Ok(())
+    }
+
+    /// Only refutable positions can interpret an identifier as a constant pattern.
+    fn refutable_pattern(&self, visited: Visited<'_, '_>) -> bool {
+        let mut ancestor = visited.parent();
+        while let Some(current) = ancestor {
+            let element = current.syntax_element();
+            let id = element.kind_id();
+            if id == self.match_pattern || id == self.conditional[0] {
+                return true;
+            }
+            if id == self.let_declaration {
+                return element
+                    .children(&mut element.walk())
+                    .any(|child| child.kind_id() == self.else_token);
+            }
+            if !(self.binding_patterns.contains(&id)
+                || self.named_patterns.contains(&id)
+                || id == self.range_pattern
+                || id == self.field_pattern)
+            {
+                return false;
+            }
+            ancestor = current.parent();
+        }
+        false
     }
 
     fn record_field_site(
