@@ -23,6 +23,7 @@ mod inline_import_types;
 mod internal_modules;
 mod mixed_shorthand;
 mod module_imports;
+mod namespace_var_scope;
 mod overload_parameters;
 mod returned_callables;
 mod rust_attributes;
