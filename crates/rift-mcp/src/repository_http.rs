@@ -1369,10 +1369,9 @@ mod tests {
         Ok(())
     }
 
-    /// A workspace whose index database was refused has no database to stop, and its stop
-    /// still succeeds and releases the store lease.
+    /// A workspace whose repository index cannot open is refused, never served.
     #[tokio::test]
-    async fn a_workspace_without_an_index_database_stops_and_releases_its_lease()
+    async fn a_workspace_whose_repository_index_cannot_open_is_refused()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = committed_workspace(directory.path())?;
@@ -1381,21 +1380,17 @@ mod tests {
             .ok_or("repository index path")?;
         std::fs::create_dir_all(index)?;
         let registry = unserved_registry(&root)?;
-        let workspace = registry
-            .build_workspace(root.clone())
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        assert!(
-            workspace.database.is_none(),
-            "a directory is not a database"
-        );
 
-        let deadline = tokio::time::Instant::now() + STEP_MAX;
-        super::stop_repository_workspace(&workspace, deadline).await?;
+        let Err(refused) = registry.build_workspace(root.clone()).await else {
+            return Err("a directory is not a database, so the workspace is refused".into());
+        };
 
-        assert!(
-            workspace.lease.lock().await.is_none(),
-            "a stop that succeeded releases the store lease"
+        assert_eq!(
+            refused,
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "workspace build failed"
+            )
         );
         Ok(())
     }

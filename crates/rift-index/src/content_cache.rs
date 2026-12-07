@@ -95,31 +95,15 @@ impl WorkspaceContentCache {
     /// # Errors
     /// Returns repository discovery or database errors. An unversioned root uses memory only.
     pub fn for_workspace(&self, root: &Path) -> Result<Self, RiftError> {
-        let (cache, failure) = self.for_workspace_with_memory_fallback(root)?;
-        failure.map_or(Ok(cache), Err)
-    }
-
-    /// Attaches the workspace's Git location, retaining an in-memory cache if storage fails.
-    /// The second value reports the storage failure so each caller can decide whether to serve.
-    ///
-    /// # Errors
-    /// Returns repository discovery errors. An unversioned root uses memory only.
-    pub fn for_workspace_with_memory_fallback(
-        &self,
-        root: &Path,
-    ) -> Result<(Self, Option<RiftError>), RiftError> {
         let repository = match rift_history::Repository::open(root) {
             Ok(repository) => repository,
             Err(error) if error.slug() == errors::history::unversioned::SLUG => {
-                return Ok((
-                    Self {
-                        repository: None,
-                        generation_location: None,
-                        replay: None,
-                        ..self.clone()
-                    },
-                    None,
-                ));
+                return Ok(Self {
+                    repository: None,
+                    generation_location: None,
+                    replay: None,
+                    ..self.clone()
+                });
             }
             Err(error) => return Err(error),
         };
@@ -139,16 +123,13 @@ impl WorkspaceContentCache {
         let cached = if let Some(cached) = repositories.get(&path).and_then(Weak::upgrade) {
             cached
         } else {
-            let cached = match RepositoryContent::open(path.clone()) {
-                Ok(content) => Arc::new(content),
-                Err(error) => return Ok((cache, Some(error))),
-            };
+            let cached = Arc::new(RepositoryContent::open(path.clone())?);
             repositories.retain(|_, repository| repository.strong_count() > 0);
             repositories.insert(path, Arc::downgrade(&cached));
             cached
         };
         cache.repository = Some(cached);
-        Ok((cache, None))
+        Ok(cache)
     }
 
     pub(crate) fn has_repository_location(&self) -> bool {

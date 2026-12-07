@@ -1819,29 +1819,11 @@ impl RiftMcp {
         {
             let repository_root = root.clone();
             let content_cache = blocking.content_cache();
-            let failure = match blocking
+            blocking.content_cache = blocking
                 .run("repository index open", move || {
-                    content_cache.for_workspace_with_memory_fallback(&repository_root)
+                    content_cache.for_workspace(&repository_root)
                 })
-                .await
-            {
-                Ok((cache, failure)) => {
-                    blocking.content_cache = cache;
-                    failure
-                }
-                Err(error) => Some(error),
-            };
-            if let Some(error) = failure {
-                if options.one_shot {
-                    return Err(error);
-                }
-                rift_tracing::warn!(
-                    component = "storage",
-                    operation = "index.repository.open",
-                    error = %error,
-                    "the repository index could not open"
-                );
-            }
+                .await?;
         }
         let files_max = startup_configuration.index_limits(limits)?.files_max();
         let (validation, invalidations) = if options.one_shot {
@@ -8557,15 +8539,6 @@ done
 
     #[tokio::test]
     async fn a_shared_git_workspace_refuses_a_read_behind_the_observed_epoch() -> TestResult {
-        Box::pin(git_workspace_refuses_outdated_read(false)).await
-    }
-
-    #[tokio::test]
-    async fn a_git_workspace_served_from_memory_still_refuses_an_outdated_read() -> TestResult {
-        Box::pin(git_workspace_refuses_outdated_read(true)).await
-    }
-
-    async fn git_workspace_refuses_outdated_read(block_shared_store: bool) -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let init = std::process::Command::new("git")
@@ -8574,9 +8547,6 @@ done
             .status()?;
         assert!(init.success(), "initialize the Git workspace fixture");
         let db = root.join(".git/.rift/index");
-        if block_shared_store {
-            fs::create_dir_all(&db)?;
-        }
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         super::hermetic_workspace(root, "")?;
         let assembled = RiftMcp::assemble_settled(
@@ -8600,7 +8570,7 @@ done
                 .has_git_repository(),
             "the fixture must be recognized as a Git checkout"
         );
-        assert_eq!(db.is_file(), !block_shared_store);
+        assert!(db.is_file());
         let current = run_search(server, "beacon").await?;
         assert!(
             !current.results.is_empty(),
@@ -12228,48 +12198,24 @@ done
     }
 
     #[tokio::test]
-    async fn a_revision_search_never_consults_the_search_index() -> TestResult {
-        let (_recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    async fn server_refuses_an_unopenable_repository_index() -> TestResult {
         let directory = tempfile::tempdir()?;
-        rift_history::fixture::init(directory.path());
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        rift_history::fixture::commit_all(directory.path(), "introduce beacon");
-        super::hermetic_workspace(directory.path(), "")?;
-        // A directory at the repository index path exhausts the open retry, so the handle is
-        // absent and a current-tree search says so. A revision search must stay silent about it.
-        let index = rift_index::WorkspaceContentCache::repository_database_path(directory.path())?
+        let root = directory.path().canonicalize()?;
+        rift_history::fixture::init(&root);
+        super::hermetic_workspace(&root, "")?;
+        let index = rift_index::WorkspaceContentCache::repository_database_path(&root)?
             .ok_or("repository index path")?;
-        fs::create_dir_all(index)?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        assert!(server.search_index.is_none());
-        let current = run_search(&server, "beacon").await?;
+        fs::create_dir_all(&index)?;
+
+        let refused = RiftMcp::build(&root, WorkspaceIndexLimits::default())
+            .await
+            .expect_err("repository index storage must open before serving");
+
+        assert_eq!(refused.slug(), errors::index::database_failed::SLUG);
         assert!(
-            current
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::LexicalRankingUnavailable { .. })),
-            "a current-tree search must report the absent index: {current:#?}"
-        );
-        let params: SearchParams = serde_json::from_value(
-            json!({"query": "beacon", "revision": "rift://revision/git/main"}),
-        )?;
-        let answer = server.answered_search(Parameters(params)).await?.0;
-        assert!(
-            !answer.results.is_empty(),
-            "a revision search must still answer: {answer:#?}"
-        );
-        let reported = answer.revision.as_ref().map(ToString::to_string);
-        assert!(
-            reported.as_deref().is_some_and(|revision| {
-                revision.starts_with("rift://revision/git/") && revision.len() == 60
-            }),
-            "a revision search reports the commit main resolved to: {reported:?}"
-        );
-        assert_eq!(
-            answer.warnings,
-            Vec::new(),
-            "a revision search passes no ranked units and consults no index: {answer:#?}"
+            refused
+                .context()
+                .any(|(key, value)| key == "path" && value == index.display().to_string())
         );
         Ok(())
     }
