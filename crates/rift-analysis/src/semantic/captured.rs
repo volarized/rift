@@ -183,6 +183,7 @@ pub struct PreparedProjectSemantics<'source> {
     placements: Vec<PlacedFacts<'source>>,
     admitted: Vec<SourceAdmission>,
     outside_modules: BTreeSet<rift_core::SourceUnitId>,
+    rust_crates: BTreeMap<rift_core::SourceUnitId, String>,
     rust_module_cache: Option<Arc<RustModuleCache>>,
     typescript_module_cache: Option<Arc<TypeScriptModuleCache>>,
     held_definitions: Option<(
@@ -312,6 +313,7 @@ impl PreparedProjectSemantics<'_> {
         let mut built =
             prepared.build_with_external(edges_max, previous, None, static_inputs, artifacts)?;
         built.semantics.outside_modules = self.outside_modules;
+        built.semantics.rust_crates = self.rust_crates;
         built.semantics.rust_module_cache = self.rust_module_cache;
         built.semantics.typescript_module_cache = self.typescript_module_cache;
         if !resolve_static && admitted_all {
@@ -464,7 +466,7 @@ impl WorkspaceSemantics {
         let prior_sources = previous
             .map(|previous| &previous.captured_sources)
             .filter(|sources| sources.owner.as_ref() == Some(input.namespace()));
-        let (placed, outside_modules) = rift_tracing::traced!(
+        let (placed, outside_modules, rust_crates) = rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.project_placements",
             {
@@ -528,6 +530,7 @@ impl WorkspaceSemantics {
             placements: placed,
             admitted,
             outside_modules,
+            rust_crates,
             rust_module_cache,
             typescript_module_cache,
             held_definitions: previous.and_then(|prior| {
@@ -548,7 +551,7 @@ fn project_placements<'source>(
     declarations_max: usize,
     capture: crate::static_resolution::ReexportCapture<'_>,
     previous: Option<&AdmittedSources>,
-) -> Result<(Vec<PlacedFacts<'source>>, BTreeSet<rift_core::SourceUnitId>), RiftError> {
+) -> Result<ProjectPlacements<'source>, RiftError> {
     let placed = documents
         .iter()
         .map(|document| {
@@ -576,12 +579,16 @@ fn project_placements<'source>(
         || errors::analysis::package_input_identity_invalid().error(),
     )?;
     let mut outside_modules = BTreeSet::new();
+    let mut rust_crates = BTreeMap::new();
     let placed = placed
         .into_iter()
         .map(|document| {
             let path = document.path.as_str();
             if namespace.outside_modules.contains(path) {
                 outside_modules.insert(document.placement.unit().clone());
+            }
+            if let Some(name) = namespace.rust_crates.remove(path) {
+                rust_crates.insert(document.placement.unit().clone(), name);
             }
             let placement = document
                 .placement
@@ -598,8 +605,15 @@ fn project_placements<'source>(
             }
         })
         .collect();
-    Ok((placed, outside_modules))
+    Ok((placed, outside_modules, rust_crates))
 }
+
+/// The placed documents, the units no namespace reaches, and the crate of each Rust unit.
+type ProjectPlacements<'source> = (
+    Vec<PlacedFacts<'source>>,
+    BTreeSet<rift_core::SourceUnitId>,
+    BTreeMap<rift_core::SourceUnitId, String>,
+);
 
 /// The selected documents, each one an admitted source of the input named once.
 fn selected_sources<'source>(

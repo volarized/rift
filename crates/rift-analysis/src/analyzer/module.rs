@@ -79,6 +79,9 @@ pub(crate) struct PreparedModule {
     /// Original file paths no module reaches by construction: their declarations carry
     /// no identity because the language assigns none there, not because analysis failed.
     pub(crate) outside_modules: BTreeSet<String>,
+    /// The crate of each Rust file one library namespace reaches. A file several crates
+    /// share, or one no library walk reaches, has no entry.
+    pub(crate) rust_crates: BTreeMap<String, String>,
 }
 
 impl PreparedModule {
@@ -270,6 +273,7 @@ fn finish_context(
     prepared.alias_visibilities.extend(rust.alias_visibilities);
     prepared.unresolved_exports |= rust.unresolved_exports;
     prepared.outside_modules.extend(rust.outside_modules);
+    prepared.rust_crates = rust.rust_crates;
     let mut roots = input.import_roots().to_vec();
     for root in python::import_roots(input) {
         if !roots.iter().any(|accepted| {

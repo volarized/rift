@@ -235,7 +235,7 @@ impl ReadService {
 }
 
 fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolFqdn) -> bool {
-    if !index.identity_coverage_complete(&identity.language()) {
+    if !index.exact_coverage_complete(identity) {
         return false;
     }
     if identity.language().name != "javascript" || !identity.namespace().is_local() {

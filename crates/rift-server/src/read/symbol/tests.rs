@@ -506,6 +506,95 @@ fn a_rust_miss_with_a_library_file_that_failed_analysis_stays_unavailable() -> T
     Ok(())
 }
 
+/// The `beacon` package beside a package `other` whose library root failed analysis.
+fn rust_package_beside_a_broken_package(directory: &std::path::Path) -> TestResult {
+    rust_package(directory, "pub mod config;\n")?;
+    std::fs::create_dir_all(directory.join("other/src"))?;
+    std::fs::write(
+        directory.join("other/Cargo.toml"),
+        "[package]\nname = 'other'\nversion = '0.1.0'\nedition = '2024'\n",
+    )?;
+    std::fs::write(directory.join("other/src/lib.rs"), "pub fn broken( {}\n")?;
+    Ok(())
+}
+
+// A file that failed analysis in another package leaves this package's coverage whole: an
+// exact miss here is a definite miss, not a refusal.
+#[test]
+fn a_rust_miss_beside_a_broken_package_answers_missing() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package_beside_a_broken_package(directory.path())?;
+    let service = build(directory.path())?;
+    let result = rust_miss(&service)?;
+    let ExactSymbolResult::Missing {
+        symbol_not_found, ..
+    } = result
+    else {
+        return Err(format!("a miss in a whole package is definite: {result:?}").into());
+    };
+    assert_eq!(
+        symbol_not_found
+            .alternatives
+            .iter()
+            .map(|alternative| alternative.fqdn.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "rift://symbol/local/~/rust/beacon/config#load_config",
+            "rift://symbol/local/~/rust/beacon/config",
+        ]
+    );
+    Ok(())
+}
+
+// The broken package itself cannot establish absence.
+#[test]
+fn a_rust_miss_inside_the_broken_package_stays_unavailable() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package_beside_a_broken_package(directory.path())?;
+    let service = build(directory.path())?;
+    let params = request(SymbolFqdn::parse(
+        "rift://symbol/local/~/rust/other#missing",
+    )?);
+    let result = service.exact_symbol(&params, true)?;
+    assert!(
+        matches!(
+            result,
+            ExactSymbolResult::Unavailable {
+                reason: SymbolUnavailableReason::InsufficientCoverage,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+// A broken Rust file no package reaches cannot be charged to one package, so it keeps every
+// Rust miss unavailable.
+#[test]
+fn a_broken_rust_file_under_no_manifest_keeps_every_rust_miss_unavailable() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package(directory.path(), "pub mod config;\n")?;
+    std::fs::create_dir_all(directory.path().join("stray"))?;
+    std::fs::write(
+        directory.path().join("stray/broken.rs"),
+        "pub fn broken( {}\n",
+    )?;
+    let service = build(directory.path())?;
+    let result = rust_miss(&service)?;
+    assert!(
+        matches!(
+            result,
+            ExactSymbolResult::Unavailable {
+                reason: SymbolUnavailableReason::InsufficientCoverage,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    Ok(())
+}
+
 // A module file whose declaring library file failed analysis is reached by no library
 // namespace. The binary declares that same library file, so the binary does not reach the
 // module either: its declarations may be library items.
