@@ -686,15 +686,18 @@ impl PreviousCapture {
     }
 }
 
+/// How a stale answer names a publication the tree has moved past.
+const PUBLISHED_BEHIND: &str = "published behind";
+
 /// Why an answer is served from a publication the request-time capture found behind the
 /// tree.
 enum StaleIndexReason<'a> {
     /// The rebuild recorded past that publication failed.
     RebuildFailed(&'a RecordedRebuildFailure),
-    /// An index capture was superseded, while it ran or at publication, while the
-    /// request's own captures found the tree moving.
+    /// The publication is behind the observation, or an index capture was superseded,
+    /// while the request's own captures found the tree moving.
     RebuildSuperseded {
-        /// The superseded capture's filesystem epoch.
+        /// The filesystem epoch no publication answers yet.
         epoch: u64,
         /// What this request's exact capture found ahead of the publication.
         changes: &'a PathChanges,
@@ -725,9 +728,10 @@ impl StaleIndexReason<'_> {
                     || "the configuration file moved".to_owned(),
                     |named| format!("{named} moved"),
                 );
+                let behind = changes.paths().count();
                 format!(
-                    "an index capture at epoch {epoch} was superseded before \
-                     publication; the request-time capture found {found}{served}; \
+                    "the index is {PUBLISHED_BEHIND} {behind} changed files at epoch \
+                     {epoch}; the request-time capture found {found}{served}; \
                      the index supervisor keeps rebuilding the changed files"
                 )
             }
@@ -9436,10 +9440,10 @@ done
     }
 
     /// Whether a stale answer names a tree that kept moving: either the read spent its
-    /// attempt budget, or a slower rebuild was superseded by the next move first.
+    /// attempt budget, or a slower rebuild published behind the next move first.
     fn moving_tree_detail(detail: &str) -> bool {
         detail.contains("bounded reconciliation attempts")
-            || detail.contains("superseded before publication")
+            || detail.contains(super::PUBLISHED_BEHIND)
     }
 
     /// A tree that moves on every attempt spends the read's whole attempt budget, and the
@@ -9808,7 +9812,7 @@ done
         assert_eq!(index, published.reads.tree_revision());
         assert_ne!(index, captured_revision);
         assert!(detail.contains("lib.rs moved"), "{detail}");
-        assert!(detail.contains("superseded before publication"), "{detail}");
+        assert!(detail.contains(super::PUBLISHED_BEHIND), "{detail}");
         assert!(
             !detail.contains("bounded reconciliation attempts"),
             "{detail}"
@@ -10017,7 +10021,7 @@ done
         assert_eq!(index, published.reads.tree_revision());
         assert_ne!(index, captured_revision);
         assert!(detail.contains("other.rs"), "{detail}");
-        assert!(detail.contains("superseded before publication"), "{detail}");
+        assert!(detail.contains(super::PUBLISHED_BEHIND), "{detail}");
         Ok(())
     }
 
