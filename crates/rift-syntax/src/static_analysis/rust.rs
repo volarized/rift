@@ -15,7 +15,7 @@ use super::{
     enclosing, field, identifier,
 };
 use crate::extract::{Visited, byte_range};
-use crate::{ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword};
+use crate::{ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustStdName};
 
 /// Most names one unread place can bind; a place with more costs its scope.
 const UNREAD_NAMES_MAX: usize = 64;
@@ -748,15 +748,15 @@ impl Kinds {
             };
             let name = name.rsplit("::").next().unwrap_or(name).trim();
             if ![
-                RustKeyword::Box,
-                RustKeyword::Rc,
-                RustKeyword::Arc,
-                RustKeyword::Pin,
+                RustStdName::Box,
+                RustStdName::Rc,
+                RustStdName::Arc,
+                RustStdName::Pin,
             ]
             .iter()
             .any(|keyword| keyword.matches(name))
                 || (reference_implementation
-                    && (RustKeyword::Box.matches(name) || RustKeyword::Pin.matches(name)))
+                    && (RustStdName::Box.matches(name) || RustStdName::Pin.matches(name)))
             {
                 return false;
             }

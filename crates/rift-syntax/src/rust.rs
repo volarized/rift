@@ -19,7 +19,7 @@ use crate::provider::{SOURCE_BYTES_MAX_DEFAULT, SyntaxLimits, SyntaxProvider, Sy
 mod generics;
 mod keywords;
 pub(crate) mod local_bindings;
-pub use keywords::{RustAttribute, RustKeyword};
+pub use keywords::{RustAttribute, RustKeyword, RustMacroName, RustStdName};
 
 /// Rust declaration kind emitted by the Tree-sitter provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::VariantArray)]
@@ -73,6 +73,19 @@ pub enum RustSymbolKind {
 }
 
 impl RustSymbolKind {
+    /// Authored symbol-kind spelling for patterns.
+    pub const MACRO: &'static str = Self::Macro.as_str();
+    /// Authored symbol-kind spelling for patterns.
+    pub const MODULE: &'static str = Self::Module.as_str();
+    /// Authored symbol-kind spelling for patterns.
+    pub const FUNCTION: &'static str = Self::Function.as_str();
+    /// Authored symbol-kind spelling for patterns.
+    pub const STRUCT: &'static str = Self::Struct.as_str();
+    /// Authored symbol-kind spelling for patterns.
+    pub const ENUM: &'static str = Self::Enum.as_str();
+    /// Authored symbol-kind spelling for patterns.
+    pub const UNION: &'static str = Self::Union.as_str();
+
     /// The kind word this declaration kind carries on the wire.
     #[must_use]
     #[inline]
@@ -107,10 +120,20 @@ impl RustSymbolKind {
     /// Parses a declaration kind carried on the wire.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
-        Self::VARIANTS
-            .iter()
-            .copied()
-            .find(|kind| kind.matches(text))
+        const TABLE: [(&str, RustSymbolKind); RustSymbolKind::VARIANTS.len()] = {
+            let mut table = [("", RustSymbolKind::Function); RustSymbolKind::VARIANTS.len()];
+            let mut index = 0;
+            while index < table.len() {
+                let kind = RustSymbolKind::VARIANTS[index];
+                table[index] = (kind.as_str(), kind);
+                index += 1;
+            }
+            crate::text::sorted_text_table(table)
+        };
+        TABLE
+            .binary_search_by_key(&text, |&(spelling, _)| spelling)
+            .ok()
+            .map(|index| TABLE[index].1)
     }
 
     /// Compares one declaration kind without classifying unrelated text.
@@ -189,7 +212,7 @@ impl RustSymbolKind {
 /// only the ones this module reads are listed, so conversion from an
 /// arbitrary kind string is fallible.
 macro_rules! grammar_kinds {
-    ($($(#[$doc:meta])* $variant:ident => $text:literal),+ $(,)?) => {
+    ($($(#[$doc:meta])* $variant:ident $(($constant:ident))? => $text:literal),+ $(,)?) => {
         /// Tree-sitter Rust node kinds interpreted during resolution.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray)]
         pub enum RustGrammarSyntaxKind {
@@ -197,6 +220,11 @@ macro_rules! grammar_kinds {
         }
 
         impl RustGrammarSyntaxKind {
+            $($(
+                /// Pinned spelling for token and node-kind patterns.
+                pub const $constant: &'static str = Self::$variant.as_str();
+            )?)+
+
             /// Returns the pinned grammar spelling.
             #[must_use]
             #[inline]
@@ -207,7 +235,8 @@ macro_rules! grammar_kinds {
             /// Parses a recognized node kind.
             #[must_use]
             pub fn parse(text: &str) -> Option<Self> {
-                match text { $($text => Some(Self::$variant),)+ _ => None }
+                const TABLE: &[(&str, RustGrammarSyntaxKind)] = &crate::text::sorted_text_table([$(($text, RustGrammarSyntaxKind::$variant),)+]);
+                TABLE.binary_search_by_key(&text, |&(spelling, _)| spelling).ok().map(|index| TABLE[index].1)
             }
 
             /// Compares one kind without classifying unrelated text.
@@ -254,22 +283,22 @@ grammar_kinds! {
     /// `enum_variant` inside an enum's variant list.
     EnumVariant => "enum_variant",
     /// `function_item` declaration.
-    FunctionItem => "function_item",
+    FunctionItem(FUNCTION_ITEM) => "function_item",
     /// `function_signature_item`: a function without a body, in a trait or
     /// an `extern` block.
     FunctionSignatureItem => "function_signature_item",
     /// `impl_item` block.
-    ImplItem => "impl_item",
+    ImplItem(IMPL_ITEM) => "impl_item",
     /// `macro_definition` declaration.
-    MacroDefinition => "macro_definition",
+    MacroDefinition(MACRO_DEFINITION) => "macro_definition",
     /// `mod_item` declaration.
-    ModItem => "mod_item",
+    ModItem(MOD_ITEM) => "mod_item",
     /// `static_item` declaration.
     StaticItem => "static_item",
     /// `struct_item` declaration.
     StructItem => "struct_item",
     /// `trait_item` declaration.
-    TraitItem => "trait_item",
+    TraitItem(TRAIT_ITEM) => "trait_item",
     /// `type_item` declaration.
     TypeItem => "type_item",
     /// Opaque type under an extern block.
@@ -283,7 +312,7 @@ grammar_kinds! {
     /// `associated_type`: `type Unit;` inside a trait.
     AssociatedType => "associated_type",
     /// `declaration_list`: the item list of a trait, an impl, or a module.
-    DeclarationList => "declaration_list",
+    DeclarationList(DECLARATION_LIST) => "declaration_list",
     /// `field_declaration_list`: the named fields of a struct, union, or
     /// variant.
     FieldDeclarationList => "field_declaration_list",
@@ -296,7 +325,7 @@ grammar_kinds! {
     /// Grammar node `async_block`.
     AsyncBlock => "async_block",
     /// Grammar node `attribute_item`.
-    AttributeItem => "attribute_item",
+    AttributeItem(ATTRIBUTE_ITEM) => "attribute_item",
     /// Grammar node `block`.
     Block => "block",
     /// Grammar node `call_expression`.
@@ -310,7 +339,7 @@ grammar_kinds! {
     /// Grammar node `crate`.
     Crate => "crate",
     /// Grammar node `expression_statement`.
-    ExpressionStatement => "expression_statement",
+    ExpressionStatement(EXPRESSION_STATEMENT) => "expression_statement",
     /// Grammar node `extern_crate_declaration`.
     ExternCrateDeclaration => "extern_crate_declaration",
     /// Grammar node `field_expression`.
@@ -334,7 +363,7 @@ grammar_kinds! {
     /// Grammar node `generic_type`.
     GenericType => "generic_type",
     /// Grammar node `identifier`.
-    Identifier => "identifier",
+    Identifier(IDENTIFIER) => "identifier",
     /// Grammar node `if_expression`.
     IfExpression => "if_expression",
     /// Grammar node `inner_attribute_item`.
@@ -344,7 +373,7 @@ grammar_kinds! {
     /// Grammar node `lifetime`.
     Lifetime => "lifetime",
     /// Grammar node `macro_invocation`.
-    MacroInvocation => "macro_invocation",
+    MacroInvocation(MACRO_INVOCATION) => "macro_invocation",
     /// Grammar node `match_arm`.
     MatchArm => "match_arm",
     /// Grammar node `match_pattern`.
@@ -374,7 +403,7 @@ grammar_kinds! {
     /// Grammar node `shorthand_field_initializer`.
     ShorthandFieldInitializer => "shorthand_field_initializer",
     /// Grammar node `source_file`.
-    SourceFile => "source_file",
+    SourceFile(SOURCE_FILE) => "source_file",
     /// Grammar node `struct_expression`.
     StructExpression => "struct_expression",
     /// Grammar node `struct_pattern`.
@@ -527,6 +556,7 @@ fn grammar_kind_ids() -> &'static (Vec<u16>, Vec<Option<RustGrammarSyntaxKind>>)
                             | RustGrammarSyntaxKind::Colon
                     ),
                 );
+                assert_ne!(id, 0, "unknown Rust grammar kind: {}", kind.as_str());
                 by_id[usize::from(id)] = Some(*kind);
                 id
             })
@@ -1403,7 +1433,7 @@ fn is_file_scope(visited: Visited<'_, '_>) -> bool {
 /// entrypoint - so [`SymbolKind::Entrypoint`] applies. A `main` nested in
 /// a `mod`, an `impl`, a `trait`, or another `fn` never qualifies.
 fn is_entrypoint(visited: Visited<'_, '_>, kind: RustSymbolKind, name: &str) -> bool {
-    kind == RustSymbolKind::Function && RustKeyword::Main.matches(name) && is_file_scope(visited)
+    kind == RustSymbolKind::Function && RustStdName::Main.matches(name) && is_file_scope(visited)
 }
 
 /// The implementation part of one declaration: its grammar `body` or `value`

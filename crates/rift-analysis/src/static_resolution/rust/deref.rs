@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
 use rift_syntax::{
-    ByteRange, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind, StaticBindingKind,
-    StaticCall, StaticCallee, StaticInherentImpl, SyntaxSymbol,
+    ByteRange, RustGrammarSyntaxKind as K, RustKeyword, RustStdName, RustSymbolKind,
+    StaticBindingKind, StaticCall, StaticCallee, StaticInherentImpl, SyntaxSymbol,
 };
 
 use super::references::{ReceiverOwner, callee_parameters, source_text};
@@ -29,7 +29,7 @@ pub(super) fn trait_headers<'source>(
 ) -> Option<TraitHeaders<'source>> {
     let mut traits = BTreeMap::new();
     if file.document.facts.has_errors()
-        || !file.document.source.contains(RustKeyword::Deref.as_str())
+        || !file.document.source.contains(RustStdName::Deref.as_str())
     {
         return Some(traits);
     }
@@ -39,8 +39,8 @@ pub(super) fn trait_headers<'source>(
         }
         let name = file.text(edge.target)?.rsplit("::").next()?.trim();
         let mutable = match name {
-            text if RustKeyword::Deref.matches(text) => false,
-            text if RustKeyword::DerefMut.matches(text) => true,
+            text if RustStdName::Deref.matches(text) => false,
+            text if RustStdName::DerefMut.matches(text) => true,
             _ => continue,
         };
         traits
@@ -78,7 +78,7 @@ impl<'source> Namespaces<'source> {
         }) {
             return;
         }
-        wrapper_path.push(RustKeyword::Target.as_str().to_owned());
+        wrapper_path.push(RustStdName::Target.as_str().to_owned());
         let target = self.members.get(&wrapper_path).copied().flatten();
         let proof =
             self.deref_implementation(file, implementation, target, *trait_range, name, work);
@@ -106,8 +106,8 @@ impl<'source> Namespaces<'source> {
         let [library, module, trait_name] = written.as_slice() else {
             return None;
         };
-        if !matches!(library.as_str(), "core" | "std")
-            || !RustKeyword::Ops.matches(module)
+        if !matches!(library.as_str(), RustStdName::CORE | RustStdName::STD)
+            || !RustStdName::Ops.matches(module)
             || trait_name != name
         {
             return None;
@@ -134,7 +134,7 @@ impl<'source> Namespaces<'source> {
         }) {
             return None;
         }
-        let target = if RustKeyword::Deref.matches(name) {
+        let target = if RustStdName::Deref.matches(name) {
             let target = target?;
             if target.file.path != file.document.path
                 || !implementation.range.encloses(target.symbol.item_range)
@@ -247,7 +247,7 @@ fn deref_target<'source>(
         .split_once('=')?;
     if declaration
         .split_whitespace()
-        .ne([RustKeyword::Type.as_str(), RustKeyword::Target.as_str()])
+        .ne([RustKeyword::Type.as_str(), RustStdName::Target.as_str()])
     {
         return None;
     }

@@ -24,6 +24,7 @@ pub mod registry;
 mod rust;
 mod static_analysis;
 mod tailwind;
+mod text;
 mod toml;
 mod typescript;
 mod web_component;
@@ -59,8 +60,8 @@ pub use markdown::{
 pub use provider::{SyntaxBound, SyntaxLimits, SyntaxProvider, SyntaxSource};
 pub use python::{PythonKeyword, PythonNodeKind, PythonSyntaxProvider};
 pub use rust::{
-    RustAttribute, RustGrammarSyntaxKind, RustKeyword, RustQuery, RustQueryCapture, RustSymbolKind,
-    RustSyntaxProvider,
+    RustAttribute, RustGrammarSyntaxKind, RustKeyword, RustMacroName, RustQuery, RustQueryCapture,
+    RustStdName, RustSymbolKind, RustSyntaxProvider,
 };
 pub use static_analysis::{
     HeritageEdge, PythonDeletion, PythonPosition, StaticAssignedCall, StaticAssignedObject,
