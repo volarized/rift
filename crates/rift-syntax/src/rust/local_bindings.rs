@@ -580,6 +580,7 @@ fn prepare_direct_reads(source: &str, facts: &mut StaticFacts, retained: &BTreeS
         .iter()
         .filter(|read| !read.pattern)
         .map(|read| read.range)
+        .chain(facts.rust_argument_value_reads().iter().copied())
         .filter(|&range| {
             source_name(source, Some(range)).is_some_and(|name| retained.contains(name))
         })

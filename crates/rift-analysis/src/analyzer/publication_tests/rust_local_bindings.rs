@@ -55,6 +55,30 @@ fn declaration_at<'publication>(
 }
 
 #[test]
+fn package_rust_match_scrutinee_call_arguments_publish_exact_local_reads() {
+    for scrutinee in ["Some(x)", "Some(Some(x))"] {
+        let source = format!("pub fn choose() {{ let x = 1; match {scrutinee} {{ _ => () }} }}");
+        let result = analyze(&source);
+        let binding = declaration_at(&result, &source, "x = 1");
+        let start = position(&source, "x)");
+        let reads = result
+            .edges
+            .iter()
+            .filter(|row| row.kinds == [EdgeKind::Reads] && row.to == binding.symbol)
+            .map(|row| {
+                let site = row.occurrence.as_ref().expect("physical read");
+                (site.range.start, site.range.end, row.from.to_string())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reads,
+            [(start, start + 1, format!("{ROOT}#choose"))],
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn package_rust_single_alternative_pattern_bindings_publish_exact_reads() {
     for (input, statement, token) in [
         (
