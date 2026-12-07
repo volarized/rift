@@ -1367,6 +1367,27 @@ impl<'source> FileScopes<'source> {
     /// Whether every declaration shares a physical function or the module. The outermost
     /// declaration's function also owns its same-named shadows inside nested callbacks.
     fn share_one_function(&self, syntax: &SyntaxFacts, declarations: &[&SyntaxSymbol]) -> bool {
+        // A named callable owns its sibling callbacks, while anonymous module callbacks
+        // retain their separate physical owners.
+        if declarations
+            .first()
+            .and_then(|symbol| symbol.container.as_deref())
+            .is_some_and(|container| {
+                syntax.symbols().iter().any(|owner| {
+                    owner.qualified_name == container
+                        && owner.kinds.contains(&SymbolKind::Callable)
+                        && owner.body_range.is_some()
+                        && declarations.iter().all(|symbol| {
+                            symbol
+                                .name_range
+                                .and_then(|name| self.bound.get(&name))
+                                .is_some_and(|scope| owner.item_range.encloses(*scope))
+                        })
+                })
+            })
+        {
+            return true;
+        }
         let facts = syntax.static_facts();
         let anchor = declarations
             .iter()

@@ -3071,3 +3071,53 @@ fn package_tsx_function_nested_callback_outer_local_1630_1650() {
 fn package_javascript_function_nested_callback_outer_local_1630_1650() {
     ecmascript_nested_callback_outer_local(2, true);
 }
+
+fn ecmascript_sibling_callback_locals(variant: usize, ternary: bool) {
+    let source = if ternary {
+        "export const choose = () => true ? [1].map(() => { let value = 1; return value; }) : [2].map(() => { let value = 2; return value; });"
+    } else {
+        "export const choose = () => { [1].map(() => { let value = 1; return value; }); return [2].map(() => { let value = 2; return value; }); };"
+    };
+    ecmascript_shadow_publication(
+        variant,
+        source,
+        &[
+            ("value = 1", 0, "choose/value%230"),
+            ("value = 2", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 1, "choose/value%230"),
+            ("choose", "value", 3, "choose/value%231"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_sibling_callbacks_1655() {
+    ecmascript_sibling_callback_locals(0, false);
+}
+
+#[test]
+fn package_typescript_ternary_callbacks_1655() {
+    ecmascript_sibling_callback_locals(0, true);
+}
+
+#[test]
+fn package_tsx_sibling_callbacks_1655() {
+    ecmascript_sibling_callback_locals(1, false);
+}
+
+#[test]
+fn package_tsx_ternary_callbacks_1655() {
+    ecmascript_sibling_callback_locals(1, true);
+}
+
+#[test]
+fn package_javascript_sibling_callbacks_1655() {
+    ecmascript_sibling_callback_locals(2, false);
+}
+
+#[test]
+fn package_javascript_ternary_callbacks_1655() {
+    ecmascript_sibling_callback_locals(2, true);
+}
