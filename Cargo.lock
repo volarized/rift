@@ -6359,6 +6359,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-kotlin-ng"
 version = "1.1.0+rift.1"
+source = "git+https://github.com/volarized/tree-sitter-kotlin?rev=924f026058a537ab687631a4b3172f566948e3e8#924f026058a537ab687631a4b3172f566948e3e8"
 dependencies = [
  "cc",
  "flate2",

@@ -31,7 +31,7 @@ const GRAMMAR_PREFIX: &str = "tree-sitter";
 ///
 /// Naming single files here was not enough. A grammar rule set in `rift-syntax` changes
 /// what a publication holds while `extract.rs` and `analyzer.rs` stay byte-identical.
-pub(super) const ANALYZED_SOURCES: [&str; 44] = [
+pub(super) const ANALYZED_SOURCES: [&str; 36] = [
     "crates/rift-core/src",
     "crates/rift-analysis/src",
     "crates/rift-dependency/src",
@@ -45,14 +45,6 @@ pub(super) const ANALYZED_SOURCES: [&str; 44] = [
     "crates/rift-ranking/src",
     "crates/rift-server/src/read.rs",
     "crates/rift-syntax/src",
-    "vendor/tree-sitter-kotlin-ng/Cargo.toml",
-    "vendor/tree-sitter-kotlin-ng/bindings/rust",
-    "vendor/tree-sitter-kotlin-ng/grammar.js",
-    "vendor/tree-sitter-kotlin-ng/src/node-types.json",
-    "vendor/tree-sitter-kotlin-ng/src/parser.c.gz",
-    "vendor/tree-sitter-kotlin-ng/src/scanner.c",
-    "vendor/tree-sitter-kotlin-ng/src/tree_sitter/parser.h",
-    "vendor/tree-sitter-kotlin-ng/tree-sitter.json",
     "vendor/tree-sitter-typescript/Cargo.toml",
     "vendor/tree-sitter-typescript/bindings/rust",
     "vendor/tree-sitter-typescript/common/define-grammar.js",
@@ -412,8 +404,6 @@ mod tests {
             "crates/rift-syntax/src/rust.rs",
             "crates/rift-syntax/src/rust/attachment.rs",
             "crates/rift-syntax/src/typescript.rs",
-            "vendor/tree-sitter-kotlin-ng/src/parser.c.gz",
-            "vendor/tree-sitter-kotlin-ng/src/scanner.c",
             "vendor/tree-sitter-typescript/common/define-grammar.js",
             "vendor/tree-sitter-typescript/common/scanner.h",
             "vendor/tree-sitter-typescript/tsx/src/parser.c",
