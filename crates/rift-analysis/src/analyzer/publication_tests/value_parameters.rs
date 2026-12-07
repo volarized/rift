@@ -2631,3 +2631,42 @@ fn package_tsx_defaulted_patterns_1638() {
 fn package_javascript_defaulted_patterns_1638() {
     ecmascript_defaulted_patterns(2);
 }
+
+#[test]
+fn package_typescript_defaulted_methods_1638() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose(value = { value() { return 1; } }) { return value; }\nexport class Box { pick(value = { get value() { return 1; } }) { return value; } }\n",
+        &[("value", 0, "choose/value"), ("value", 3, "Box/pick/value")],
+        &[
+            ("choose", "value", 2, "choose/value"),
+            ("Box/pick", "value", 5, "Box/pick/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_defaulted_methods_1638() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose(value = { value() { return 1; } }) { return value; }\nexport class Box { pick(value = { get value() { return 1; } }) { return value; } }\n",
+        &[("value", 0, "choose/value"), ("value", 3, "Box/pick/value")],
+        &[
+            ("choose", "value", 2, "choose/value"),
+            ("Box/pick", "value", 5, "Box/pick/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_defaulted_methods_1638() {
+    ecmascript_shadow_publication(
+        2,
+        "export function choose(value = { value() { return 1; } }) { return value; }\nexport class Box { pick(value = { get value() { return 1; } }) { return value; } }\n",
+        &[("value", 0, "choose/value"), ("value", 3, "Box/pick/value")],
+        &[
+            ("choose", "value", 2, "choose/value"),
+            ("Box/pick", "value", 5, "Box/pick/value"),
+        ],
+    );
+}

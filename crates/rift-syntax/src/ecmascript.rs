@@ -1061,12 +1061,15 @@ impl EcmaScriptKinds {
         None
     }
 
-    /// Whether an object literal property is written in a parameter's default value, where it
-    /// names no member of the function: `value` in `({ value } = { value: 1 })`. The walk stops
+    /// Whether an object literal property or method is written in a parameter's default value,
+    /// where it names no member of the function: `value` in `({ value } = { value: 1 })`. The walk stops
     /// at the nearest function or declaration, so it is bounded by the literal's depth.
     fn is_default_value_property(&self, visited: Visited<'_, '_>) -> bool {
         let id = visited.syntax_element().kind_id();
-        if id != self.pair && id != self.shorthand_property_identifier {
+        if id != self.pair
+            && id != self.shorthand_property_identifier
+            && id != self.method_definition
+        {
             return false;
         }
         let mut ancestor = visited.parent();
