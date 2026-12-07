@@ -424,6 +424,8 @@ pub(crate) struct EcmaScriptKinds {
     pattern: Option<NonZeroU16>,
     /// `...name`, a rest parameter's pattern.
     rest_pattern: u16,
+    /// A function's parameter list.
+    formal_parameters: u16,
     variable_declarator: u16,
     binding_patterns: Vec<u16>,
     pair_pattern: u16,
@@ -581,6 +583,7 @@ impl EcmaScriptKinds {
             readonly_token: None,
             pattern: None,
             rest_pattern: node_id(Kind::RestPattern),
+            formal_parameters: node_id(Kind::FormalParameters),
             variable_declarator: node_id(Kind::VariableDeclarator),
             binding_patterns: BINDING_PATTERN_KINDS.iter().copied().map(node_id).collect(),
             pair_pattern: node_id(Kind::PairPattern),
@@ -1056,6 +1059,35 @@ impl EcmaScriptKinds {
             child = parent;
         }
         None
+    }
+
+    /// Whether an object literal property is written in a parameter's default value, where it
+    /// names no member of the function: `value` in `({ value } = { value: 1 })`. The walk stops
+    /// at the nearest function or declaration, so it is bounded by the literal's depth.
+    fn is_default_value_property(&self, visited: Visited<'_, '_>) -> bool {
+        let id = visited.syntax_element().kind_id();
+        if id != self.pair && id != self.shorthand_property_identifier {
+            return false;
+        }
+        let mut ancestor = visited.parent();
+        while let Some(parent) = ancestor {
+            let element = parent.syntax_element();
+            let id = element.kind_id();
+            if id == self.formal_parameters {
+                return true;
+            }
+            if self.function_values.contains(&id)
+                || self.receiver_resets.contains(&id)
+                || id == self.expression_statement
+                || self
+                    .symbol_kind(element)
+                    .is_some_and(|kind| kind != EcmaScriptSymbolKind::Property)
+            {
+                return false;
+            }
+            ancestor = parent.parent();
+        }
+        false
     }
 
     /// The pattern a TypeScript formal parameter writes, through a rest
@@ -2175,7 +2207,9 @@ impl GrammarRules for EcmaScriptRules<'_> {
         let Some(kind) = self.kinds.symbol_kind(syntax_element) else {
             return self.bound_declaration(visited, text);
         };
-        if self.kinds.is_type_literal_member(visited) {
+        if self.kinds.is_type_literal_member(visited)
+            || self.kinds.is_default_value_property(visited)
+        {
             return Ok(None);
         }
         let Some(name) = self.declaration_name(syntax_element, kind, text) else {

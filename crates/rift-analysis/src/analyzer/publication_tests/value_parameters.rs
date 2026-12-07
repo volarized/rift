@@ -2579,3 +2579,55 @@ fn package_tsx_rest_parameters_1637() {
 fn package_javascript_rest_parameters_1637() {
     ecmascript_rest_parameters(2);
 }
+
+/// A destructured or plain parameter with a default value declares the names
+/// it binds under every function form; the default value's object literal
+/// declares nothing, and its reads of outer names bind from the function.
+fn ecmascript_defaulted_patterns(variant: usize) {
+    let annotation = if variant < 2 {
+        ": { value?: number }"
+    } else {
+        ""
+    };
+    let parameters = [
+        format!("{{ value }}{annotation} = {{ value: fallback }}"),
+        format!("{{ value = fallback }}{annotation} = {{ other: fallback }}"),
+        "[value] = [fallback]".to_owned(),
+        "value = { value: fallback }".to_owned(),
+    ];
+    for parameter in &parameters {
+        for (form, owner) in PARAMETER_FORMS {
+            let source = format!("const fallback = 1;\n{}", form.replace("{P}", parameter));
+            let value = format!("{owner}/value");
+            let body_read = source.matches("value").count() - 1;
+            let mut expected = vec![(*owner, "value", body_read, value.as_str())];
+            expected.extend(
+                (1..source.matches("fallback").count())
+                    .map(|occurrence| (*owner, "fallback", occurrence, "fallback")),
+            );
+            ecmascript_shadow_publication(variant, &source, &[("value", 0, &value)], &expected);
+        }
+    }
+    ecmascript_shadow_publication(
+        variant,
+        "export function choose() {\n  const g = ({ value } = { value: 1 }) => value;\n  return g;\n}\n",
+        &[("value", 0, "choose/g/value")],
+        &[
+            ("choose/g", "value", 2, "choose/g/value"),
+            ("choose", "g", 1, "choose/g"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_defaulted_patterns_1638() {
+    ecmascript_defaulted_patterns(0);
+}
+#[test]
+fn package_tsx_defaulted_patterns_1638() {
+    ecmascript_defaulted_patterns(1);
+}
+#[test]
+fn package_javascript_defaulted_patterns_1638() {
+    ecmascript_defaulted_patterns(2);
+}
