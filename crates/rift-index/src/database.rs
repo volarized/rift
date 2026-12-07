@@ -477,55 +477,73 @@ impl WorkspaceDatabase {
         )
         .await
         .map_err(|source| name.failed(database_path, source))?;
-        let database = builder
-            .build(SqliteThreadDriver::new(sqlite, Arc::clone(&thread)))
+        let opened = async {
+            let database = builder
+                .build(SqliteThreadDriver::new(sqlite, Arc::clone(&thread)))
+                .await
+                .map_err(|source| name.failed(database_path, source))?;
+            let mut connection = database
+                .connection()
+                .await
+                .map_err(|source| name.failed(database_path, source))?;
+            configure_journal(
+                &mut connection,
+                name,
+                database_path,
+                Duration::from_millis(u64::from(pool.busy_timeout_ms())),
+            )
+            .await?;
+            configure_connection(
+                &mut connection,
+                name,
+                database_path,
+                pool,
+                ConnectionAccess::Write,
+            )
+            .await?;
+            prepare_layout(&mut connection, name, database_path).await?;
+            drop(connection);
+            drop(open_lock);
+            checkpoint_at_open(&database, name, database_path, pool).await;
+            let queue_length = thread.observe_queue_length();
+            let transactions_active = thread.observe_transactions_active();
+            let sizes = database_path.to_owned();
+            let file_sizes =
+                FILE_SIZE.observe(move |observation| observe_file_sizes(name, &sizes, observation));
+            let pages = database_path.to_owned();
+            let page_counts = PAGE_COUNT
+                .observe(move |observation| observe_page_counts(name, &pages, observation));
+            let opened = Self {
+                name,
+                path: database_path.to_owned(),
+                database,
+                pool,
+                thread: Arc::clone(&thread),
+                writes: Mutex::new(()),
+                checkpointed: AtomicBool::new(false),
+                readings: Arc::new(DatabaseReadings {
+                    _guards: [file_sizes, page_counts, queue_length, transactions_active],
+                }),
+            };
+            opened.record_pool();
+            Ok(Arc::new(opened))
+        }
+        .await;
+        if opened.is_err() {
+            let _ = thread.stop_before_serving().await;
+        }
+        opened
+    }
+
+    /// Closes storage for a workspace that was refused before serving.
+    ///
+    /// # Errors
+    /// Returns an index database failure if the worker panicked while stopping.
+    pub async fn shutdown_before_serving(&self) -> Result<(), RiftError> {
+        self.thread
+            .stop_before_serving()
             .await
-            .map_err(|source| name.failed(database_path, source))?;
-        let mut connection = database
-            .connection()
-            .await
-            .map_err(|source| name.failed(database_path, source))?;
-        configure_journal(
-            &mut connection,
-            name,
-            database_path,
-            Duration::from_millis(u64::from(pool.busy_timeout_ms())),
-        )
-        .await?;
-        configure_connection(
-            &mut connection,
-            name,
-            database_path,
-            pool,
-            ConnectionAccess::Write,
-        )
-        .await?;
-        prepare_layout(&mut connection, name, database_path).await?;
-        drop(connection);
-        drop(open_lock);
-        checkpoint_at_open(&database, name, database_path, pool).await;
-        let queue_length = thread.observe_queue_length();
-        let transactions_active = thread.observe_transactions_active();
-        let sizes = database_path.to_owned();
-        let file_sizes =
-            FILE_SIZE.observe(move |observation| observe_file_sizes(name, &sizes, observation));
-        let pages = database_path.to_owned();
-        let page_counts =
-            PAGE_COUNT.observe(move |observation| observe_page_counts(name, &pages, observation));
-        let opened = Self {
-            name,
-            path: database_path.to_owned(),
-            database,
-            pool,
-            thread,
-            writes: Mutex::new(()),
-            checkpointed: AtomicBool::new(false),
-            readings: Arc::new(DatabaseReadings {
-                _guards: [file_sizes, page_counts, queue_length, transactions_active],
-            }),
-        };
-        opened.record_pool();
-        Ok(Arc::new(opened))
+            .map_err(|source| self.failed(source))
     }
 
     /// Records the pool's connections, its bound, and its waiting checkouts.

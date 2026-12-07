@@ -409,6 +409,27 @@ impl DatabaseThread {
         }
     }
 
+    /// Stops and joins a worker whose workspace never started serving. No serving
+    /// request can own a connection, so refusal waits for the owner to be released.
+    pub(crate) async fn stop_before_serving(&self) -> Result<(), toasty_core::Error> {
+        let mut state = self.join.lock().await;
+        if matches!(*state, JoinState::Thread(_)) {
+            let (reply, _answer) = oneshot::channel();
+            let _ = self.sender.send(Command::Shutdown { reply }).await;
+            start_join(&mut state);
+        }
+        let result = match &mut *state {
+            JoinState::Task(join) => match join.await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            },
+            JoinState::Complete(result) => result.clone(),
+            JoinState::Thread(_) => unreachable!("the worker join has started"),
+        };
+        *state = JoinState::Complete(result.clone());
+        result.map_err(|error| worker_error(&error))
+    }
+
     /// [`Self::stop`] with either failure as its driver error.
     #[cfg(test)]
     pub(crate) async fn shutdown(&self, deadline: Instant) -> Result<(), toasty_core::Error> {

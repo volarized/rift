@@ -702,6 +702,17 @@ impl LogStore {
         Ok(*self.closed.get_or_init(|| closed))
     }
 
+    /// Closes an unserved workspace's writer and waits until its owner is released.
+    ///
+    /// # Errors
+    /// Returns a log store failure if the writer refuses the close or has stopped.
+    pub async fn shutdown_before_serving(&self) -> Result<(), RiftError> {
+        let (reply, answer) = oneshot::channel();
+        self.request(Command::Close { reply }, answer, "close")
+            .await
+            .map(|_| ())
+    }
+
     /// Holds the writer thread at the start of its next close, as a test holds a close
     /// that outlasts its deadline: the receiver answers once the thread holds,
     /// and the thread resumes once the sender fires or drops.
@@ -750,6 +761,7 @@ impl MetricsWriter {
         let mut writer = match Self::open(path) {
             Ok(writer) => writer,
             Err(error) => {
+                drop(owner);
                 let _ = ready.send(Err(error));
                 return;
             }

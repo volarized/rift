@@ -101,13 +101,29 @@ impl WorkspaceStorage {
             owner
         });
         let logs = open_log_store(&directory, owner.clone()).await;
-        let database = open_index_database(root, &directory, owner).await?;
+        let database = match open_index_database(root, &directory, owner).await {
+            Ok(database) => database,
+            Err(error) => {
+                if let Some(logs) = logs {
+                    let _ = logs.shutdown_before_serving().await;
+                }
+                return Err(error);
+            }
+        };
         Ok(Self {
             owner: owner_identity,
             database,
             logs,
             election,
         })
+    }
+
+    /// Releases an unserved workspace's workers before answering its refusal.
+    pub(crate) async fn shutdown_before_serving(self) {
+        let _ = self.database.shutdown_before_serving().await;
+        if let Some(logs) = self.logs {
+            let _ = logs.shutdown_before_serving().await;
+        }
     }
 
     pub(crate) fn validate_owner(

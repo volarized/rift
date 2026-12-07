@@ -493,15 +493,18 @@ impl RepositoryWorkspaceRegistry {
             .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"))?;
         let database = storage.database();
         let logs = storage.logs();
-        let server = RiftMcp::build_with_storage_and_executor(
+        let Ok(server) = RiftMcp::build_with_storage_and_executor(
             &root,
             self.limits,
-            storage,
+            storage.clone(),
             self.checkout,
             self.blocking.clone(),
         )
         .await
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"))?;
+        else {
+            storage.shutdown_before_serving().await;
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"));
+        };
         let settings_changed = server.server_configuration().await != self.server_configuration;
         let supervisor = server.index_supervisor();
         let engines = server.engine_hold();
@@ -1392,14 +1395,8 @@ mod tests {
                 "workspace build failed"
             )
         );
-        // The storage threads hold the lease until they end, shortly after the refusal.
-        let released = tokio::time::timeout(STEP_MAX, async {
-            while super::claim(&root).is_err() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        assert!(released.is_ok(), "a refused build releases the store lease");
+        let _lease =
+            super::claim(&root).expect("a refused build releases the store lease before answering");
         Ok(())
     }
 
