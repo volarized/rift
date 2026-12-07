@@ -1983,23 +1983,19 @@ impl RiftMcp {
 
     /// Reads publication progress without capturing files or scheduling a rebuild.
     pub(crate) async fn index_status(&self) -> rift_protocol::lock::ServerIndexStatus {
-        let state = self.published.read().await;
-        let preparation = state.current.preparation.as_ref();
+        let (current, failure) = read_published(&self.published).await.snapshot();
+        let preparation = current.preparation.as_ref();
         let observed = self.validation.observed_epoch();
-        let failed = state
-            .failure
-            .as_ref()
-            .is_some_and(|(epoch, _)| *epoch == observed);
+        let failed = failure.is_some_and(|(epoch, _)| epoch == observed);
         let committing = self.lexical.as_ref().is_some_and(|lane| {
             matches!(
-                lane.commit_report(state.current.reads.tree_revision())
-                    .state,
+                lane.commit_report(current.reads.tree_revision()).state,
                 LexicalCommitState::Committing
             )
         });
         rift_protocol::lock::ServerIndexStatus {
             indexing: committing
-                || (!failed && (preparation.is_some() || state.current.epoch != observed)),
+                || (!failed && (preparation.is_some() || current.epoch != observed)),
             prepared: preparation
                 .map(|progress| u64::try_from(progress.prepared).unwrap_or(u64::MAX)),
             total: preparation

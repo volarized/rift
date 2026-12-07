@@ -38,9 +38,11 @@ executable when a newer release is available. The reference comes from the comma
 ### rift index info
 
 `rift index info` lists the root project, extra projects, their profiles and worktrees. Each path
-shows its index size, symbol and edge counts, and current indexing state. While a server indexes,
-the command reads its status once and shows file progress or the last completed sync step when
-available. The header totals include every listed path and each shared repository index once.
+shows its index size, symbol and edge counts, and current indexing state. The command reads the
+status of each path's running server once, all paths at the same time, and shows file progress or
+the last completed sync step when the server reports one, as in `indexing (3/10 files)`. A path
+with no running server reads `indexing` only while a `rift index sync` process holds its index.
+The header totals include every listed path and each shared repository index once.
 
 <CliCommand path="index info" />
 

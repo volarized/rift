@@ -1,6 +1,5 @@
 //! Local index commands and their terminal output.
 
-use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -248,7 +247,8 @@ pub(super) async fn run(
     }
 }
 
-/// Reads disk receipts, then takes one bounded status snapshot per live project.
+/// Reads disk receipts, then takes one bounded status snapshot per live project. The
+/// snapshots run at once, so the command waits one status bound however many servers live.
 async fn info_report() -> Result<InfoReport, RiftError> {
     let root = Path::new(".");
     let home = std::env::home_dir();
@@ -256,13 +256,25 @@ async fn info_report() -> Result<InfoReport, RiftError> {
         super::update::run_blocking(move || index_management::served_info(root, home.as_deref()))
             .await?;
     let mut report = InfoReport::from(info);
-    for path in &mut report.paths {
-        let root = path.path.clone();
-        let lock = super::update::run_blocking(move || Ok(rift_mcp::read_serving(&root))).await?;
+    let roots: Vec<_> = report.paths.iter().map(|path| path.path.clone()).collect();
+    let locks = super::update::run_blocking(move || {
+        Ok(roots
+            .iter()
+            .map(|root| rift_mcp::read_serving(root))
+            .collect::<Vec<_>>())
+    })
+    .await?;
+    let mut reads = tokio::task::JoinSet::new();
+    for (row, lock) in locks.into_iter().enumerate() {
         if let Some(lock) = lock {
-            path.sync = rift_mcp::request_status(&lock)
-                .await
-                .and_then(|status| status.index);
+            reads.spawn(async move { (row, rift_mcp::request_status(&lock).await) });
+        }
+    }
+    while let Some(joined) = reads.join_next().await {
+        if let Ok((row, Some(status))) = joined
+            && let Some(path) = report.paths.get_mut(row)
+        {
+            path.sync = status.index;
             path.syncing |= path.sync.is_some_and(|sync| sync.indexing);
         }
     }
@@ -899,28 +911,34 @@ impl InfoReport {
 }
 
 impl PathReport {
+    /// The row's state, with the server's file progress and last completed sync step in one
+    /// parenthetical when it reports them: `indexing (3/10 files, source prepared)`.
     fn sync_text(&self) -> String {
-        let mut text = if self.syncing { "indexing" } else { "idle" }.to_owned();
-        if let Some(sync) = self.sync {
-            if let Some(prepared) = sync.prepared {
-                match sync.total {
-                    Some(total) => {
-                        let _ = write!(text, " ({prepared}/{total} files)");
-                    }
-                    None => {
-                        let _ = write!(text, " ({prepared} files)");
-                    }
-                }
-            }
-            if let Some(step) = sync.step {
-                text.push_str(match step {
-                    IndexSyncStep::SourcePrepared => " (source prepared)",
-                    IndexSyncStep::DocumentationWritten => " (documentation written)",
-                    IndexSyncStep::SourceIndexed => " (source indexed)",
-                });
-            }
+        let state = if self.syncing { "indexing" } else { "idle" };
+        let Some(sync) = self.sync else {
+            return state.to_owned();
+        };
+        let mut details = Vec::new();
+        match (sync.prepared, sync.total) {
+            (Some(prepared), Some(total)) => details.push(format!("{prepared}/{total} files")),
+            (Some(prepared), None) => details.push(format!("{prepared} files")),
+            (None, _) => {}
         }
-        text
+        if let Some(step) = sync.step {
+            details.push(
+                match step {
+                    IndexSyncStep::SourcePrepared => "source prepared",
+                    IndexSyncStep::DocumentationWritten => "documentation written",
+                    IndexSyncStep::SourceIndexed => "source indexed",
+                }
+                .to_owned(),
+            );
+        }
+        if details.is_empty() {
+            state.to_owned()
+        } else {
+            format!("{state} ({})", details.join(", "))
+        }
     }
 }
 

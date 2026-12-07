@@ -269,7 +269,7 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
     assert!(output.status.success(), "{output:?}");
     let table = String::from_utf8(output.stdout)?;
     assert!(
-        table.contains("indexing (3/10 files) (source prepared)"),
+        table.contains("indexing (3/10 files, source prepared)"),
         "{table}"
     );
     assert_eq!(reads.load(Ordering::SeqCst), 2);
