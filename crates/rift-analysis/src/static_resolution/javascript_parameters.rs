@@ -255,7 +255,7 @@ impl<'source> Index<'source> {
             || (inferred && binding.available_from > range.start)
             || !scope_matches
             || !binding.scope.encloses(range)
-            || (role == ReferenceRole::Read && !owner.symbol.body_range?.encloses(range))
+            || (role == ReferenceRole::Read && !owner.symbol.item_range.encloses(range))
         {
             return None;
         }
@@ -326,7 +326,7 @@ impl<'source> Index<'source> {
         let owner = file.qualified_target(symbol.container.as_deref()?)?;
         if binding.kind != StaticBindingKind::Shadow
             || owner.symbol.body_range != Some(binding.scope)
-            || !bodies.get(&binding.scope)?.encloses(range)
+            || !(bodies.contains_key(&binding.scope) && binding.scope.encloses(range))
         {
             return None;
         }
@@ -365,7 +365,7 @@ impl<'source> Index<'source> {
             || parameter.symbol.is_javascript_shorthand_parameter()
         {
             let owner = file.target_at(parameter.site.owner?)?;
-            if owner.symbol.item_range != binding.scope || !owner.symbol.body_range?.encloses(range)
+            if owner.symbol.item_range != binding.scope || !owner.symbol.item_range.encloses(range)
             {
                 return None;
             }
@@ -426,7 +426,7 @@ impl<'source> Index<'source> {
         if site.function != binding.scope
             || !owner.symbol.item_range.encloses(site.function)
             || parameter.symbol.container.as_deref() != Some(owner.symbol.qualified_name.as_str())
-            || !owner.symbol.body_range?.encloses(range)
+            || !owner.symbol.item_range.encloses(range)
             || scopes.callable(file, range.start, range.end)?.item_range != owner.symbol.item_range
             || scopes
                 .function_values

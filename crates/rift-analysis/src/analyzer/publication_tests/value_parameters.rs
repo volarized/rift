@@ -2670,3 +2670,60 @@ fn package_javascript_defaulted_methods_1638() {
         ],
     );
 }
+
+fn ecmascript_parameter_default_reads(variant: usize) {
+    for parameter in [
+        "value, other = value",
+        "{ value }, [other, last = value]",
+        "[value, other = value]",
+    ] {
+        for (form, owner) in PARAMETER_FORMS {
+            let source = form.replace("{P}", parameter);
+            let target = format!("{owner}/value");
+            ecmascript_shadow_publication(
+                variant,
+                &source,
+                &[("value", 0, &target)],
+                &[(owner, "value", 1, &target), (owner, "value", 2, &target)],
+            );
+        }
+    }
+    for (form, owner) in PARAMETER_FORMS {
+        let source = format!(
+            "const fallback = 1;\n{}",
+            form.replace("{P}", "value = fallback")
+        );
+        let target = format!("{owner}/value");
+        ecmascript_shadow_publication(
+            variant,
+            &source,
+            &[("value", 0, &target)],
+            &[
+                (owner, "fallback", 1, "fallback"),
+                (owner, "value", 1, &target),
+            ],
+        );
+    }
+    ecmascript_shadow_publication(
+        variant,
+        "const fallback = 1;\nexport function choose(value = fallback) { const fallback = 2; return value; }\n",
+        &[("value", 0, "choose/value")],
+        &[
+            ("choose", "fallback", 1, "fallback"),
+            ("choose", "value", 1, "choose/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_parameter_default_reads_1617() {
+    ecmascript_parameter_default_reads(0);
+}
+#[test]
+fn package_tsx_parameter_default_reads_1617() {
+    ecmascript_parameter_default_reads(1);
+}
+#[test]
+fn package_javascript_parameter_default_reads_1617() {
+    ecmascript_parameter_default_reads(2);
+}
