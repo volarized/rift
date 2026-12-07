@@ -415,9 +415,6 @@ impl<'a> ImportedOwners<'a> {
                         .or_insert(Some(unit.unit.as_str()));
                 }
             }
-            if !unit.source.contains(RustAttribute::MacroUse.as_str()) {
-                continue;
-            }
             let Some(original) = parse(&path, &unit.source, limits) else {
                 continue;
             };
@@ -604,15 +601,21 @@ fn macro_use(
     prefix: ByteRange,
     limits: SyntaxLimits,
 ) -> bool {
-    original.syntax_elements().iter().any(|element| {
-        if !K::AttributeItem.matches(element.kind) || !prefix.encloses(element.range) {
-            return false;
-        }
-        let mut expected = ["#", "[", RustAttribute::MACRO_USE, "]"].into_iter();
-        rift_syntax::tokens(source, element.range, limits, |token| {
-            range(token).and_then(|span| text_at(source, span)) == expected.next()
-        }) && expected.next().is_none()
-    })
+    // Pre-order keeps syntax element starts sorted: visit only the attribute prefix.
+    let elements = original.syntax_elements();
+    let first = elements.partition_point(|element| element.range.start < prefix.start);
+    elements[first..]
+        .iter()
+        .take_while(|element| element.range.start < prefix.end)
+        .any(|element| {
+            if !K::AttributeItem.matches(element.kind) || !prefix.encloses(element.range) {
+                return false;
+            }
+            let mut expected = ["#", "[", RustAttribute::MACRO_USE, "]"].into_iter();
+            rift_syntax::tokens(source, element.range, limits, |token| {
+                range(token).and_then(|span| text_at(source, span)) == expected.next()
+            }) && expected.next().is_none()
+        })
 }
 
 #[cfg(test)]
