@@ -2,8 +2,8 @@
 
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, PythonKeyword, PythonPosition, StaticBinding, StaticBindingKind, StaticCall,
-    StaticCallee,
+    ByteRange, PythonBuiltin, PythonKeyword, PythonModule, PythonPosition, StaticBinding,
+    StaticBindingKind, StaticCall, StaticCallee,
 };
 
 use super::super::{File, Index, PythonAppends, Target, Work};
@@ -26,12 +26,12 @@ enum Container {
 }
 
 /// Containers of the `builtins` module.
-const BUILTIN_CONTAINERS: [NamedContainer; 5] = [
-    (PythonKeyword::List, Container::Sequence),
-    (PythonKeyword::Set, Container::Sequence),
-    (PythonKeyword::Frozenset, Container::Sequence),
-    (PythonKeyword::Dict, Container::Mapping),
-    (PythonKeyword::Tuple, Container::Tuple),
+const BUILTIN_CONTAINERS: [(PythonBuiltin, Container); 5] = [
+    (PythonBuiltin::List, Container::Sequence),
+    (PythonBuiltin::Set, Container::Sequence),
+    (PythonBuiltin::Frozenset, Container::Sequence),
+    (PythonBuiltin::Dict, Container::Mapping),
+    (PythonBuiltin::Tuple, Container::Tuple),
 ];
 
 /// A container's name in its module.
@@ -81,10 +81,10 @@ const COLLECTIONS_CONTAINERS: [NamedContainer; 3] = [
 ];
 
 /// Containers of the standard library, by the modules that provide them.
-const LIBRARY_CONTAINERS: [(&[PythonKeyword], &[NamedContainer]); 3] = [
+const LIBRARY_CONTAINERS: [(&[PythonModule], &[NamedContainer]); 3] = [
     (&TYPING_MODULES, &TYPING_CONTAINERS),
-    (&[PythonKeyword::CollectionsAbc], &ABSTRACT_CONTAINERS),
-    (&[PythonKeyword::Collections], &COLLECTIONS_CONTAINERS),
+    (&[PythonModule::CollectionsAbc], &ABSTRACT_CONTAINERS),
+    (&[PythonModule::Collections], &COLLECTIONS_CONTAINERS),
 ];
 
 /// A type that a source file states.
@@ -479,7 +479,9 @@ impl<'source> Index<'source> {
                 continue;
             };
             if file.text(receiver) != Some(name)
-                || file.text(member).and_then(PythonKeyword::parse) != Some(PythonKeyword::Append)
+                || file
+                    .text(member)
+                    .is_none_or(|text| !PythonKeyword::Append.matches(text))
             {
                 continue;
             }
@@ -507,7 +509,7 @@ impl<'source> Index<'source> {
             let text = annotation_text(written);
             let mut alternatives = top_level_parts(text, '|', work)?
                 .into_iter()
-                .filter(|part| PythonKeyword::parse(part) != Some(PythonKeyword::None));
+                .filter(|part| !PythonKeyword::None.matches(part));
             let (Some(text), None) = (alternatives.next(), alternatives.next()) else {
                 return None;
             };
@@ -516,7 +518,7 @@ impl<'source> Index<'source> {
                 self.python_container(file, slice_range(annotation, written, head.trim())?, work)?;
             let members = top_level_parts(inner, ',', work)?;
             let repeated =
-                container == Container::Tuple && matches!(members.as_slice(), [_, repeated] if PythonKeyword::parse(repeated) == Some(PythonKeyword::Ellipsis));
+                container == Container::Tuple && matches!(members.as_slice(), [_, repeated] if PythonKeyword::Ellipsis.matches(repeated));
             let expected = match container {
                 Container::Sequence => members.len() == 1,
                 Container::Mapping => members.len() == 2,
@@ -543,10 +545,9 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Container> {
         let text = file.text(head)?;
-        let keyword = PythonKeyword::parse(text);
         if let Some((_, container)) = BUILTIN_CONTAINERS
             .iter()
-            .find(|(name, _)| Some(*name) == keyword)
+            .find(|(name, _)| name.matches(text))
         {
             return (!file.by_name.contains_key(text)
                 && !file.blocked(head.start, work)
@@ -558,7 +559,7 @@ impl<'source> Index<'source> {
         }
         let qualified = self.python_library_name(file, head, work)?;
         let (module, name) = qualified.rsplit_once('.')?;
-        let module = PythonKeyword::parse(module)?;
+        let module = PythonModule::parse(module)?;
         let name = PythonKeyword::parse(name)?;
         LIBRARY_CONTAINERS
             .iter()

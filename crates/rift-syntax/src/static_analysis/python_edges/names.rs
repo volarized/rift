@@ -248,8 +248,7 @@ impl Names<'_> {
             if binding.kind == StaticBindingKind::PythonGlobal {
                 global.insert((binding.scope, name));
             }
-            star |=
-                PythonKeyword::parse(name) == Some(PythonKeyword::Star) && binding.scope == module;
+            star |= PythonKeyword::Star.matches(name) && binding.scope == module;
             if held(&binding.scope) || shares(binding.kind) {
                 shared.insert(name);
             }

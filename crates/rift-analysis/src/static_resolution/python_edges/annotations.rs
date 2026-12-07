@@ -3,7 +3,9 @@
 use rift_core::ReferenceRole;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::SymbolKind;
-use rift_syntax::{ByteRange, PythonKeyword, PythonNodeKind, SyntaxSymbol};
+use rift_syntax::{
+    ByteRange, PythonBuiltin, PythonKeyword, PythonModule, PythonNodeKind, SyntaxSymbol,
+};
 
 use super::super::{File, Index, StaticResolution, Target, Work};
 use super::{Value, edge_python_binding};
@@ -20,7 +22,7 @@ impl<'source> Index<'source> {
         let mut alternatives = text
             .split('|')
             .map(str::trim)
-            .filter(|name| PythonKeyword::parse(name) != Some(PythonKeyword::None));
+            .filter(|name| !PythonKeyword::None.matches(name));
         let name = alternatives.next()?;
         if alternatives.next().is_some() {
             return None;
@@ -76,8 +78,7 @@ impl<'source> Index<'source> {
             || self
                 .python_library_name(file, head, work)
                 .as_deref()
-                .and_then(PythonKeyword::parse)
-                == Some(PythonKeyword::TypesModuleType)
+                .is_some_and(|text| PythonKeyword::TypesModuleType.matches(text))
             || self
                 .python_type(file, head, work)
                 .is_some_and(|target| target.symbol.kinds.contains(&SymbolKind::Type))
@@ -122,10 +123,7 @@ impl<'source> Index<'source> {
         } else if self.python_typing_name(file, head, PythonKeyword::Union, work) {
             let mut members = top_level_parts(inner, ',', work)?
                 .into_iter()
-                .filter(|member| {
-                    PythonKeyword::parse(member.trim_matches(['\'', '"']))
-                        != Some(PythonKeyword::None)
-                });
+                .filter(|member| !PythonKeyword::None.matches(member.trim_matches(['\'', '"'])));
             let member = members.next()?;
             if members.next().is_some() {
                 return None;
@@ -184,32 +182,32 @@ impl<'source> Index<'source> {
             return false;
         };
         if matches!(
-            PythonKeyword::parse(name),
+            PythonBuiltin::parse(name),
             Some(
-                PythonKeyword::Dict
-                    | PythonKeyword::Frozenset
-                    | PythonKeyword::List
-                    | PythonKeyword::Set
-                    | PythonKeyword::Tuple
-                    | PythonKeyword::Type
+                PythonBuiltin::Dict
+                    | PythonBuiltin::Frozenset
+                    | PythonBuiltin::List
+                    | PythonBuiltin::Set
+                    | PythonBuiltin::Tuple
+                    | PythonBuiltin::Type
             )
         ) {
             return self.external_type(file, range, work)
                 .and_then(|target| SymbolFqdn::parse(target.as_str()).ok())
                 .is_some_and(|identity| {
                     matches!(identity.namespace(), SymbolNamespace::Runtime { runtime } if runtime == "cpython")
-                        && identity.qualified_path().iter().map(String::as_str).eq([PythonKeyword::Builtins.as_str(), name])
+                        && identity.qualified_path().iter().map(String::as_str).eq([PythonModule::Builtins.as_str(), name])
                 });
         }
         self.python_library_name(file, range, work)
             .is_some_and(|qualified| {
                 qualified.rsplit_once('.').is_some_and(|(module, name)| {
                     matches!(
-                        PythonKeyword::parse(module),
+                        PythonModule::parse(module),
                         Some(
-                            PythonKeyword::Typing
-                                | PythonKeyword::TypingExtensions
-                                | PythonKeyword::CollectionsAbc
+                            PythonModule::Typing
+                                | PythonModule::TypingExtensions
+                                | PythonModule::CollectionsAbc
                         )
                     ) && matches!(
                         PythonKeyword::parse(name),
@@ -244,8 +242,7 @@ fn assignment_type_path(
     let assignment = symbol.item_range;
     if symbol
         .syntax_element_kind
-        .and_then(PythonNodeKind::from_kind)
-        != Some(PythonNodeKind::Assignment)
+        .is_none_or(|text| !PythonNodeKind::Assignment.matches(text))
         || name.start != assignment.start
     {
         return None;

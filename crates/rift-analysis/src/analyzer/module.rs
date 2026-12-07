@@ -617,7 +617,10 @@ fn python_module_with_inventory(
             }
             *first = module;
         }
-        if parts.last() == Some(&"__init__") {
+        if parts
+            .last()
+            .is_some_and(|part| rift_syntax::PythonName::DunderInit.matches(part))
+        {
             parts.pop();
         }
         if parts.is_empty() || !parts.iter().all(|part| python_identifier_is_valid(part)) {

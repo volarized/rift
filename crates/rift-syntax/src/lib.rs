@@ -58,7 +58,9 @@ pub use markdown::{
     MarkdownLinkFact, MarkdownLinkKind, MarkdownReferenceCandidate, MarkdownSyntaxProvider,
 };
 pub use provider::{SyntaxBound, SyntaxLimits, SyntaxProvider, SyntaxSource};
-pub use python::{PythonKeyword, PythonNodeKind, PythonSyntaxProvider};
+pub use python::{
+    PythonBuiltin, PythonKeyword, PythonModule, PythonName, PythonNodeKind, PythonSyntaxProvider,
+};
 pub use rust::{
     RustAttribute, RustGrammarSyntaxKind, RustKeyword, RustMacroName, RustQuery, RustQueryCapture,
     RustStdName, RustSymbolKind, RustSyntaxProvider,
