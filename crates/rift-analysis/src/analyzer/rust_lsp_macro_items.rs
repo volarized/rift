@@ -398,20 +398,11 @@ impl PackageAnalyzer {
             dependencies,
             limits,
         );
-        let imports = if matches!(observed, ExpansionFiles::Foreign(_))
-            || selected.values().flatten().any(|(file, _)| {
-                file.expansions
-                    .iter()
-                    .any(|expansion| expansion.definition.path != file.path)
-            }) {
-            foreign_declarations::ImportedOwners::capture(
-                publication,
-                &declarations,
-                limits.syntax(),
-            )
-        } else {
-            foreign_declarations::ImportedOwners::default()
-        };
+        let imports = foreign_declarations::ImportedOwners::capture(
+            publication,
+            &declarations,
+            limits.syntax(),
+        );
         for unit in &publication.units {
             let Some((file, tokens)) = selected.get(unit.path.0.as_str()).copied().flatten() else {
                 continue;
@@ -1545,19 +1536,7 @@ fn selected_in_scope(
     if !bare {
         return false;
     }
-    let qualified_path = definition.identity.qualified_path();
-    let Some((_, declaring_module)) = qualified_path.split_last() else {
-        return false;
-    };
-    let invoking_module = owner.symbol.qualified_path();
-    if definition.unit.unit == owner.unit {
-        return definition.item_end <= site.invocation.start()
-            && invoking_module.starts_with(declaring_module);
-    }
-    !declaring_module.is_empty()
-        && declaring_module.len() < invoking_module.len()
-        && invoking_module.starts_with(declaring_module)
-        && imports.allows_textual(definition, site, owner)
+    imports.allows_textual(definition, site, owner)
 }
 
 fn retained_macro<'publication>(
@@ -3194,6 +3173,119 @@ mod shadow {
     }
 
     #[test]
+    fn foreign_macro_publication_checks_same_file_scope_shadows() {
+        same_file_foreign_shadows(0);
+    }
+
+    #[test]
+    fn foreign_macro_publication_checks_same_file_inline_shadows() {
+        same_file_foreign_shadows(1);
+        same_file_foreign_shadows(2);
+    }
+
+    fn same_file_foreign_shadows(depth: usize) {
+        let written = if depth == 2 {
+            format!("pub mod deeper {{ {FOREIGN_WRITTEN} }}")
+        } else {
+            FOREIGN_WRITTEN.to_owned()
+        };
+        for imported in [false, true] {
+            let shadow = if imported {
+                format!("#[macro_use] mod definitions {{ {FOREIGN_DEFINITION} }}")
+            } else {
+                FOREIGN_DEFINITION.to_owned()
+            };
+            for before in [true, false] {
+                let body = if before {
+                    format!("{shadow} {written}")
+                } else {
+                    format!("{written} {shadow}")
+                };
+                let body = if depth > 0 {
+                    format!("pub mod inner {{ {body} }}")
+                } else {
+                    body
+                };
+                let source = format!("{FOREIGN_DEFINITION} {body}");
+                let declared = foreign_module_publication(
+                    vec![("src/lib.rs", &source)],
+                    "src/lib.rs",
+                    "src/lib.rs",
+                    !before,
+                );
+                let owner = match depth {
+                    0 => "",
+                    1 => "/inner",
+                    _ => "/inner/deeper",
+                };
+                let expected = if before {
+                    vec![]
+                } else {
+                    [
+                        "first",
+                        "first/item%23parameter0",
+                        "second",
+                        "second/item%23parameter0",
+                    ]
+                    .map(|name| format!("rift://symbol/cargo/beacon/~/rust/beacon{owner}#{name}"))
+                    .to_vec()
+                };
+                assert_eq!(declared, expected, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn macro_constant_publication_checks_same_file_shadows() {
+        same_file_item_shadows(false);
+    }
+
+    #[test]
+    fn macro_trait_publication_checks_same_file_shadows() {
+        same_file_item_shadows(true);
+    }
+
+    fn same_file_item_shadows(trait_method: bool) {
+        const DEFINITION: &str =
+            "macro_rules! declare_items { ($($tokens:tt)*) => { $($tokens)* }; }";
+        let written = if trait_method {
+            "pub trait Reader { declare_items! { read } }"
+        } else {
+            "declare_items! { VALUE }"
+        };
+        for inline in [false, true] {
+            for imported in [false, true] {
+                let shadow = if imported {
+                    format!("#[macro_use] mod definitions {{ {DEFINITION} }}")
+                } else {
+                    DEFINITION.to_owned()
+                };
+                for before in [true, false] {
+                    let body = if before {
+                        format!("{shadow} {written}")
+                    } else {
+                        format!("{written} {shadow}")
+                    };
+                    let body = if inline {
+                        format!("pub mod inner {{ {body} }}")
+                    } else {
+                        body
+                    };
+                    let source = format!("{DEFINITION} {body}");
+                    item_publication(
+                        vec![("src/lib.rs", &source)],
+                        "src/lib.rs",
+                        "src/lib.rs",
+                        if inline { "/inner" } else { "" },
+                        !before,
+                        trait_method,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn macro_constant_and_trait_publications_check_ancestor_order_and_shadowing() {
         const DEFINITION: &str =
             "macro_rules! declare_items { ($($tokens:tt)*) => { $($tokens)* }; }";
@@ -3227,31 +3319,53 @@ mod shadow {
         authorized: bool,
         trait_method: bool,
     ) {
-        let (source, emitted, name) = if trait_method {
-            (
-                "pub trait Reader { declare_items! { read } }",
-                "fn read(&self) -> u8 { 1 }",
-                "read",
-            )
+        item_publication(
+            vec![
+                ("src/lib.rs", root),
+                ("src/branch.rs", branch),
+                (
+                    "src/branch/deeper.rs",
+                    if trait_method {
+                        "pub trait Reader { declare_items! { read } }"
+                    } else {
+                        "declare_items! { VALUE }"
+                    },
+                ),
+            ],
+            "src/branch/deeper.rs",
+            selected,
+            "/branch/deeper",
+            authorized,
+            trait_method,
+        );
+    }
+
+    fn item_publication(
+        files: Vec<(&str, &str)>,
+        consumer: &str,
+        selected: &str,
+        module: &str,
+        authorized: bool,
+        trait_method: bool,
+    ) {
+        let source = files
+            .iter()
+            .find(|(path, _)| *path == consumer)
+            .expect("consumer")
+            .1;
+        let defining_source = files
+            .iter()
+            .find(|(path, _)| *path == selected)
+            .expect("definition")
+            .1;
+        let (emitted, name) = if trait_method {
+            ("fn read(&self) -> u8 { 1 }", "read")
         } else {
-            (
-                "declare_items! { VALUE }",
-                "pub const VALUE: u8 = 1;",
-                "VALUE",
-            )
+            ("pub const VALUE: u8 = 1;", "VALUE")
         };
-        let mut graph = authored_macro_fixture(vec![
-            ("src/lib.rs", root),
-            ("src/branch.rs", branch),
-            ("src/branch/deeper.rs", source),
-        ]);
-        let path = ProjectPath::new("src/branch/deeper.rs").expect("consumer");
+        let mut graph = authored_macro_fixture(files);
+        let path = ProjectPath::new(consumer).expect("consumer");
         let defining = ProjectPath::new(selected).expect("definition");
-        let defining_source = if selected == "src/lib.rs" {
-            root
-        } else {
-            branch
-        };
         let token = |text: &str, name: &str| {
             let start = text.find(name).expect("written token") as u64;
             SourceRange::new(start, start + name.len() as u64).expect("range")
@@ -3307,12 +3421,12 @@ mod shadow {
         assert_eq!(
             report.admitted,
             usize::from(authorized),
-            "{selected}: {root} / {branch}"
+            "{selected}: {source}"
         );
         let target = if trait_method {
-            "rift://symbol/cargo/beacon/~/rust/beacon/branch/deeper#Reader/read"
+            format!("rift://symbol/cargo/beacon/~/rust/beacon{module}#Reader/read")
         } else {
-            "rift://symbol/cargo/beacon/~/rust/beacon/branch/deeper#VALUE"
+            format!("rift://symbol/cargo/beacon/~/rust/beacon{module}#VALUE")
         };
         let declared = graph
             .declarations
@@ -3320,8 +3434,12 @@ mod shadow {
             .map(|row| row.symbol.as_str())
             .filter(|symbol| symbol.ends_with(name))
             .collect::<Vec<_>>();
-        let expected = if authorized { vec![target] } else { vec![] };
-        assert_eq!(declared, expected, "{selected}: {root} / {branch}");
+        let expected = if authorized {
+            vec![target.as_str()]
+        } else {
+            vec![]
+        };
+        assert_eq!(declared, expected, "{selected}: {source}");
         graph.validate_facts().expect("valid publication");
     }
 
@@ -3639,7 +3757,7 @@ mod shadow {
         consumer: &str,
         definition: &str,
         authorized: bool,
-    ) {
+    ) -> Vec<String> {
         let source = files
             .iter()
             .find(|(path, _)| *path == consumer)
@@ -3692,7 +3810,7 @@ mod shadow {
             name: ProducerName::parse("rust-analyzer").expect("producer"),
             revision: ProducerRevision::parse("1").expect("revision"),
         };
-        assert_foreign_labels(&base, file, authorized, &producer, limits);
+        assert_foreign_labels(&base, file, authorized, &producer, limits)
     }
 
     fn assert_foreign_labels(
@@ -3701,13 +3819,14 @@ mod shadow {
         authorized: bool,
         producer: &FactProducer,
         limits: ExactPackageLimits,
-    ) {
+    ) -> Vec<String> {
         let mut missing = file.declarations.to_vec();
         missing.pop();
         let mut duplicate = file.declarations.to_vec();
         duplicate.push(file.declarations[1]);
         let mut wrong_role = file.declarations.to_vec();
         wrong_role[0].1 = false;
+        let mut declared = Vec::new();
         for (labels, accepted) in [
             (file.declarations, 4),
             (&missing, 2),
@@ -3728,6 +3847,14 @@ mod shadow {
             assert_eq!(admission.admitted, if authorized { accepted } else { 0 });
             assert_eq!(graph.edges, base.edges);
             graph.validate_facts().expect("valid authored graph");
+            if accepted == 4 {
+                declared = graph
+                    .declarations
+                    .iter()
+                    .filter(|row| !base.declarations.contains(row))
+                    .map(|row| row.symbol.to_string())
+                    .collect();
+            }
             if authorized && accepted == 4 {
                 let names = graph
                     .declarations
@@ -3747,6 +3874,8 @@ mod shadow {
                 );
             }
         }
+        declared.sort();
+        declared
     }
 
     fn assert_foreign_capacity(
