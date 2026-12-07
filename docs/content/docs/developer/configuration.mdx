@@ -751,7 +751,19 @@ rift config recommend
 ```
 
 [`rift config recommend`](/docs/cli#rift-config-recommend) identifies Cargo, Bun, npm, and uv
-projects from their manifests and lockfiles. It prints `rift config set` commands for languages the configuration does not already provide.
+projects from their manifests and lockfiles. It prints the commands to run, ready to copy, one
+`rift config set <property> <value>` command per language or profile, with a table value where
+the property takes a table. When the server is missing and Rift knows its install command, that
+install command comes first, then the `rift config set` command that selects the server:
+
+```sh
+rustup component add rust-analyzer
+rift config set 'languages.rust.lsp' '{ package_manager = "cargo" }'
+```
+
+Rift installs `rust-analyzer` with `rustup component add`, and `typescript-language-server` with
+`npm install --save-dev` or `bun add --dev` in the project folder. A language whose
+configuration already selects a server is listed as already configured, with no command.
 The command reads visible files and installed executables, leaves `rift.toml` unchanged, and
 starts no language server or package installation.
 
@@ -760,8 +772,8 @@ Bun and npm select the installed native TypeScript language server, then
 `typescript-language-server` from `node_modules/.bin` before `PATH`. uv selects `ty`, then
 `pyright-langserver`, from the project's `.venv` before `PATH`. Without either executable,
 Python selects the [embedded engine](#language-engines) the build carries, with
-`{ embedded = 'ty' }`. For any other language, a missing executable leaves the recommendation
-unavailable.
+`{ embedded = 'ty' }`. For Java, Kotlin, or a project that declares another package manager, a
+missing executable leaves the recommendation unavailable, with no command.
 
 For Java and Kotlin, Rift recognizes Maven by `pom.xml` and Gradle by `settings.gradle`,
 `settings.gradle.kts`, `build.gradle`, or `build.gradle.kts`. A Gradle settings file sets the
@@ -779,7 +791,8 @@ visible files. Registered names must resolve to distinct directories, each diffe
 primary project root.
 
 The [map](/docs/mcp#resource-map) lists actionable recommendations in `recommendations`,
-with each entry's `language`, `root`, and `command`. Once the matching configuration is accepted,
+with each entry's `language`, `root`, `command`, and, for a missing server, the `install`
+command to run first. Both answers come from one source, so they print the same commands. Once the matching configuration is accepted,
 the next map publication leaves that recommendation out.
 
 Select a package manager for a language by setting its `lsp` table:

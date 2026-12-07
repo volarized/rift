@@ -359,10 +359,10 @@ impl ReadService {
             .items
             .into_iter()
             .filter_map(|recommendation| {
-                let (crate::LspRecommendationStatus::Available { command, .. }
-                | crate::LspRecommendationStatus::Embedded { command, .. }) = recommendation.status
-                else {
-                    return None;
+                let (install, command) = match recommendation.status.steps().as_slice() {
+                    [command] => (None, (*command).to_owned()),
+                    [install, command] => (Some((*install).to_owned()), (*command).to_owned()),
+                    _ => return None,
                 };
                 if recommendation.root != "."
                     && CoreProjectPath::new(recommendation.root.as_str()).is_err()
@@ -372,6 +372,7 @@ impl ReadService {
                 Some(MapRecommendation {
                     language: Language::from_identity_segment(&recommendation.language).ok()?,
                     root: recommendation.root,
+                    install,
                     command,
                 })
             })

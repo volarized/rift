@@ -37,10 +37,22 @@ pub enum LspRecommendationStatus {
     Configured,
     /// The proposed folder overlaps a different registered project.
     Overlapping,
-    /// No installed supported executable was found.
+    /// No installed supported executable was found, and Rift knows no command that installs it.
     Unavailable {
         /// Executable to install before requesting another recommendation.
         program: String,
+    },
+    /// No installed supported executable was found; one command installs it and a second
+    /// selects it.
+    Missing {
+        /// Executable the install command provides.
+        program: String,
+        /// Native shell command that installs the executable for the project.
+        install: String,
+        /// Native shell command that selects the installed executable.
+        command: String,
+        /// Primary project, root-defined profile, or extra workspace selected by the command.
+        scope: SearchScope,
     },
     /// Installed executable and a command accepted by `rift config set`.
     Available {
@@ -61,6 +73,23 @@ pub enum LspRecommendationStatus {
         /// Primary project, root-defined profile, or extra workspace selected by the command.
         scope: SearchScope,
     },
+}
+
+impl LspRecommendationStatus {
+    /// The commands to run in order: an install command when the server is missing, then the
+    /// `rift config set` command that selects it. Empty when nothing is to change.
+    #[must_use]
+    pub fn steps(&self) -> Vec<&str> {
+        match self {
+            Self::Missing {
+                install, command, ..
+            } => vec![install.as_str(), command.as_str()],
+            Self::Available { command, .. } | Self::Embedded { command, .. } => {
+                vec![command.as_str()]
+            }
+            Self::Configured | Self::Overlapping | Self::Unavailable { .. } => Vec::new(),
+        }
+    }
 }
 
 /// Available map recommendations retained within the protocol and byte bounds.
@@ -407,6 +436,12 @@ enum Selection {
         program: String,
         arguments: Vec<String>,
     },
+    /// An executable that is not installed yet, with the command that installs it.
+    Missing {
+        manager: LspPackageManager,
+        program: String,
+        install: String,
+    },
     /// An engine this build links in.
     Embedded(EmbeddedEngine),
 }
@@ -415,7 +450,7 @@ impl Selection {
     /// The inline `lsp` table that writes this selection.
     fn lsp(&self) -> String {
         match self {
-            Self::Installed { manager, .. } => {
+            Self::Installed { manager, .. } | Self::Missing { manager, .. } => {
                 format!("{{ package_manager = {} }}", toml_string(manager.as_str()))
             }
             Self::Command { program, arguments } => format!(
@@ -442,12 +477,44 @@ impl Selection {
                     scope,
                 }
             }
+            Self::Missing {
+                program, install, ..
+            } => LspRecommendationStatus::Missing {
+                program,
+                install,
+                command,
+                scope,
+            },
             Self::Embedded(engine) => LspRecommendationStatus::Embedded {
                 engine,
                 command,
                 scope,
             },
         }
+    }
+}
+
+/// The command that installs the default server of `manager` in the project at `relative`,
+/// a folder relative to the primary project or an absolute registered folder.
+fn install_command(manager: LspPackageManager, relative: &str) -> String {
+    let directory = |flag: &str| {
+        if relative == "." {
+            String::new()
+        } else {
+            format!(" {flag} {}", quote(relative))
+        }
+    };
+    match manager {
+        LspPackageManager::Cargo => "rustup component add rust-analyzer".to_owned(),
+        LspPackageManager::Npm => format!(
+            "npm install{} --save-dev typescript-language-server typescript",
+            directory("--prefix")
+        ),
+        LspPackageManager::Bun => format!(
+            "bun add{} --dev typescript-language-server typescript",
+            directory("--cwd")
+        ),
+        LspPackageManager::Uv => format!("uv add{} --dev ty", directory("--directory")),
     }
 }
 
@@ -517,6 +584,20 @@ impl Candidate {
             .map(|(manager, program)| Selection::Installed { manager, program })
             .or_else(|| self.embedded.map(Selection::Embedded))
     }
+
+    /// The package manager install of a server that is not installed, for a project at
+    /// `relative`. A JVM server or an undeclared manager has no known install command.
+    fn missing(&self, root: &Path, relative: &str) -> Option<Selection> {
+        let ProjectManifest::Named(_) = self.manifest else {
+            return None;
+        };
+        let manager = crate::package_manager::detect(self.language, root)?;
+        Some(Selection::Missing {
+            manager,
+            program: self.program.to_owned(),
+            install: install_command(manager, relative),
+        })
+    }
 }
 
 fn decisions(
@@ -567,8 +648,9 @@ fn decisions(
             })
         {
             Outcome::Decided(LspRecommendationStatus::Overlapping)
-        } else if let Some(selected) =
-            candidate.selection(&project, search, &configuration.dependencies)
+        } else if let Some(selected) = candidate
+            .selection(&project, search, &configuration.dependencies)
+            .or_else(|| candidate.missing(&project, &relative))
         {
             let extra = registered
                 .iter()
@@ -677,16 +759,20 @@ fn append_recommendation(
     root: &Path,
 ) -> Result<bool, RiftError> {
     let command_bytes = match &recommendation.status {
-        LspRecommendationStatus::Available { command, .. }
-        | LspRecommendationStatus::Embedded { command, .. } => {
+        status @ (LspRecommendationStatus::Available { .. }
+        | LspRecommendationStatus::Embedded { .. }
+        | LspRecommendationStatus::Missing { .. }) => {
+            let steps = status.steps();
             if selection == RecommendationSelection::Available
                 && (recommendation.root.chars().count() > MAP_RECOMMENDATION_ROOT_CHARS_MAX
-                    || command.chars().count() > MAP_RECOMMENDATION_COMMAND_CHARS_MAX)
+                    || steps
+                        .iter()
+                        .any(|step| step.chars().count() > MAP_RECOMMENDATION_COMMAND_CHARS_MAX))
             {
                 batch.truncated = true;
                 return Ok(true);
             }
-            command.len()
+            steps.iter().map(|step| step.len()).sum()
         }
         _ if selection == RecommendationSelection::Available => return Ok(true),
         _ => 0,
@@ -1248,6 +1334,85 @@ mod tests {
         )
         .expect_err("shared results must fit the configuration byte bound");
         assert_eq!(error.slug().as_str(), "rift.core.configuration_invalid");
+        Ok(())
+    }
+
+    /// A TypeScript project without an installed server is recommended the install command
+    /// first, then the `rift config set` command that selects it; the map selection holds the
+    /// same steps.
+    #[test]
+    fn test_missing_server_recommends_install_then_config_set()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+        std::fs::create_dir(root.join("docs"))?;
+        std::fs::write(root.join("docs/bun.lock"), "")?;
+        let projects = BTreeMap::from([
+            ((root.clone(), "rust".to_owned()), root.join("main.rs")),
+            (
+                (root.clone(), "typescript".to_owned()),
+                root.join("main.ts"),
+            ),
+            (
+                (root.join("docs"), "typescript".to_owned()),
+                root.join("docs/page.ts"),
+            ),
+        ]);
+        let search = Some(OsStr::new("/missing"));
+        let complete = decisions(
+            &root,
+            &WorkspaceConfiguration::default(),
+            projects.clone(),
+            &BTreeMap::new(),
+            RecommendationSelection::Complete,
+            search,
+        )?;
+        let steps: Vec<_> = complete
+            .items
+            .iter()
+            .map(|item| (item.root.as_str(), item.status.steps()))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (
+                    ".",
+                    vec![
+                        "rustup component add rust-analyzer",
+                        "rift config set 'languages.rust.lsp' '{ package_manager = \"cargo\" }'",
+                    ]
+                ),
+                (
+                    ".",
+                    vec![
+                        "npm install --save-dev typescript-language-server typescript",
+                        "rift config set 'languages.typescript.lsp' '{ package_manager = \"npm\" }'",
+                    ]
+                ),
+                (
+                    "docs",
+                    vec![
+                        "bun add --cwd 'docs' --dev typescript-language-server typescript",
+                        "rift config set 'profiles.docs' '{ root = \"docs\", languages = { \"typescript\" = { lsp = { package_manager = \"bun\" } } } }'",
+                    ]
+                ),
+            ]
+        );
+        assert!(matches!(
+            &complete.items[1].status,
+            LspRecommendationStatus::Missing { program, scope: SearchScope::Local, .. }
+                if program == "typescript-language-server"
+        ));
+        let available = decisions(
+            &root,
+            &WorkspaceConfiguration::default(),
+            projects,
+            &BTreeMap::new(),
+            RecommendationSelection::Available,
+            search,
+        )?;
+        assert_eq!(available.items, complete.items);
+        assert!(!available.truncated);
         Ok(())
     }
 
