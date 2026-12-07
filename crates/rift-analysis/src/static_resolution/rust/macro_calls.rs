@@ -4,7 +4,9 @@ use std::{cmp::Reverse, collections::BTreeMap};
 
 use rift_core::ReferenceRole;
 use rift_protocol::read::EdgeKind;
-use rift_syntax::{ByteRange, RustKeyword, RustSymbolKind, StaticRustMacroDefinition};
+use rift_syntax::{
+    ByteRange, RustKeyword, RustSymbolKind, StaticRustMacroBarrier, StaticRustMacroDefinition,
+};
 
 use super::{Namespaces, namespace_visible};
 use crate::static_resolution::{File, Index, StaticOccurrence, StaticResolution, Target, Work};
@@ -174,7 +176,7 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         self.module(file, definition.item.start, work)?;
-        for &(item, scope) in file.facts.rust_macro_barriers() {
+        for &StaticRustMacroBarrier { item, scope, .. } in file.facts.rust_macro_barriers() {
             if !work.charge()
                 || (scope.encloses(site)
                     && item.start < position

@@ -190,6 +190,16 @@ impl<'source> Index<'source> {
                 file: file.document,
                 symbol,
             };
+            if self.rust().imported_pattern(file, range, work) {
+                if let Some(identity) = file
+                    .document
+                    .placement
+                    .logical_identity(&symbol.qualified_name)
+                {
+                    result.rust_pattern_locals.insert(identity.clone());
+                }
+                continue;
+            }
             if let Some(occurrence) =
                 self.rust_edge(file, range, EdgeKind::Contains, parent, target)
             {

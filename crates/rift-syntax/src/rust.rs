@@ -19,7 +19,9 @@ use crate::provider::{SOURCE_BYTES_MAX_DEFAULT, SyntaxLimits, SyntaxProvider, Sy
 mod generics;
 mod keywords;
 pub(crate) mod local_bindings;
-pub use keywords::{RustAttribute, RustKeyword, RustMacroName, RustStdName};
+pub use keywords::{
+    RustAttribute, RustKeyword, RustMacroName, RustStandardDerive, RustStdName, RustToolNamespace,
+};
 
 /// Rust declaration kind emitted by the Tree-sitter provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::VariantArray)]
@@ -567,6 +569,8 @@ grammar_kinds! {
     CloseParen => ")",
     /// Grammar node `:`.
     Colon => ":",
+    /// A separator between path segments.
+    PathSeparator => "::",
     /// An assignment token.
     Equals => "=",
     /// A statement terminator.
@@ -643,6 +647,7 @@ fn grammar_kind_ids() -> &'static (Vec<u16>, Vec<Option<RustGrammarSyntaxKind>>)
                             | RustGrammarSyntaxKind::OpenParen
                             | RustGrammarSyntaxKind::CloseParen
                             | RustGrammarSyntaxKind::Colon
+                            | RustGrammarSyntaxKind::PathSeparator
                             | RustGrammarSyntaxKind::MacroRules
                     ),
                 );

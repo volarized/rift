@@ -63,7 +63,8 @@ pub use python::{
 };
 pub use rust::{
     RustAttribute, RustGrammarSyntaxKind, RustKeyword, RustMacroName, RustQuery, RustQueryCapture,
-    RustSourceModule, RustStdName, RustSymbolKind, RustSyntaxProvider,
+    RustSourceModule, RustStandardDerive, RustStdName, RustSymbolKind, RustSyntaxProvider,
+    RustToolNamespace,
 };
 pub use static_analysis::{
     HeritageEdge, PythonDeletion, PythonPosition, StaticAssignedCall, StaticAssignedObject,
@@ -72,7 +73,7 @@ pub use static_analysis::{
     StaticDeclaredReturn, StaticFacts, StaticFactsParts, StaticFunctionContext, StaticInherentImpl,
     StaticMember, StaticMemberAlias, StaticMemberCallback, StaticMemberCopy, StaticParameter,
     StaticPythonInitializer, StaticPythonInitializerField, StaticReexport, StaticReference,
-    StaticRustFieldSite, StaticRustGenericReference, StaticRustMacroCall,
+    StaticRustFieldSite, StaticRustGenericReference, StaticRustMacroBarrier, StaticRustMacroCall,
     StaticRustMacroDefinition, StaticRustUse, StaticRustValueRead, StaticTypeUnionBranch,
 };
 pub use toml::TomlSyntaxProvider;

@@ -5,7 +5,9 @@ use tree_sitter::Node;
 
 use super::Kinds;
 use crate::extract::{Visited, byte_range};
-use crate::static_analysis::{StaticFactsParts, StaticRustMacroCall, StaticRustMacroDefinition};
+use crate::static_analysis::{
+    StaticFactsParts, StaticRustMacroBarrier, StaticRustMacroCall, StaticRustMacroDefinition,
+};
 
 impl Kinds {
     pub(super) fn record_textual_macro_definition(
@@ -42,7 +44,7 @@ impl Kinds {
             .parent()
             .filter(|parent| parent.syntax_element().kind_id() == self.expression_statement)
             .unwrap_or(visited);
-        self.record_macro_scope_barrier(statement, facts)?;
+        self.record_macro_scope_barrier(statement, true, facts)?;
 
         let Some(path) = invocation.child_by_field_id(self.macro_name) else {
             return Ok(());
@@ -71,15 +73,20 @@ impl Kinds {
         Ok(())
     }
 
+    /// Records an item with unknown macro effects. `expands` tells whether the
+    /// item can also write items or bindings into its scope.
     pub(super) fn record_macro_scope_barrier(
         &self,
         visited: Visited<'_, '_>,
+        expands: bool,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         if let Some(scope) = self.macro_scope(visited) {
-            facts
-                .rust_macro_barriers
-                .push((byte_range(visited.syntax_element())?, byte_range(scope)?));
+            facts.rust_macro_barriers.push(StaticRustMacroBarrier {
+                item: byte_range(visited.syntax_element())?,
+                scope: byte_range(scope)?,
+                expands,
+            });
         }
         Ok(())
     }
@@ -88,6 +95,7 @@ impl Kinds {
         &self,
         attribute: Visited<'_, '_>,
         attributed_item: Node<'_>,
+        expands: bool,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         if attribute.syntax_element().kind_id() == self.inner_attribute {
@@ -96,12 +104,14 @@ impl Kinds {
                 .and_then(Visited::parent)
                 .filter(|module| module.syntax_element().kind_id() == self.local_type_items[2])
             {
-                self.record_macro_scope_barrier(module, facts)?;
+                self.record_macro_scope_barrier(module, expands, facts)?;
             }
         } else if let Some(scope) = self.macro_scope(attribute) {
-            facts
-                .rust_macro_barriers
-                .push((byte_range(attributed_item)?, byte_range(scope)?));
+            facts.rust_macro_barriers.push(StaticRustMacroBarrier {
+                item: byte_range(attributed_item)?,
+                scope: byte_range(scope)?,
+                expands,
+            });
         }
         Ok(())
     }

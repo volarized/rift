@@ -9,7 +9,7 @@
 
 use std::sync::OnceLock;
 
-use super::{RustAttribute, RustGrammarSyntaxKind as K};
+use super::{RustAttribute, RustGrammarSyntaxKind as K, RustToolNamespace};
 
 use crate::ByteRange;
 use crate::extract::{self, Visited};
@@ -270,7 +270,7 @@ fn rustfmt_skip(attribute: Node<'_>, text: &str) -> bool {
             .filter(|node| node.kind_id() == K::Identifier.id())
             .and_then(|node| text.get(node.byte_range()))
     };
-    component("path") == Some(RustAttribute::Rustfmt.as_str())
+    component("path") == Some(RustToolNamespace::Rustfmt.as_str())
         && component("name") == Some(RustAttribute::Skip.as_str())
 }
 
