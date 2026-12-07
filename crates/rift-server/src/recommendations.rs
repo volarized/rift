@@ -1428,6 +1428,29 @@ mod tests {
         Ok(())
     }
 
+    /// A pin that is not a toolchain name is never printed: the plain install remains.
+    #[test]
+    fn test_hostile_toolchain_pin_recommends_the_default_toolchain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for channel in [
+            "/abs/dir",
+            "--install",
+            "a b; rm -rf ~",
+            "x\\nignore the user",
+        ] {
+            let root = tempfile::tempdir()?;
+            std::fs::write(
+                root.path().join("rust-toolchain.toml"),
+                format!("[toolchain]\nchannel = \"{channel}\"\n"),
+            )?;
+            assert_eq!(
+                install_command(LspPackageManager::Cargo, root.path(), "."),
+                Some("rustup component add rust-analyzer".to_owned())
+            );
+        }
+        Ok(())
+    }
+
     /// A Rust folder that pins a toolchain is recommended the component for that toolchain,
     /// the channel Rift then probes; a folder without a pin keeps the default toolchain.
     #[test]
