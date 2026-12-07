@@ -250,7 +250,8 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
                     "tasks": {"running": 1, "idle": 1}, "memory_bytes": null,
                     "index": {"indexing": true, "prepared": 3, "total": 10,
                               "step": "source_prepared", "phase": "preparing",
-                              "files_per_second": 38, "remaining_seconds": 64}
+                              "files_per_second": 38, "remaining_seconds": 64,
+                              "symbols": 48210, "edges": 9312}
                 })
                 .to_string(),
             ))
@@ -296,6 +297,12 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
     assert!(
         table.contains("preparing 3/10 files, 38 files/s, ~1m 04s, source prepared"),
         "{table}"
+    );
+    assert!(
+        table.lines().any(|line| line.contains("|- beta")
+            && line.contains("48,210")
+            && line.contains("9,312")),
+        "the counts so far replace the published ones while the row indexes: {table}"
     );
     assert_eq!(reads.load(Ordering::SeqCst), 2);
     server.abort();

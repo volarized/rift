@@ -562,12 +562,57 @@ pub(crate) struct LocalIndexPreparation {
     pub(crate) other_paths: Arc<Vec<ProjectPath>>,
     pub(crate) map_source_paths: Arc<Vec<(ProjectPath, rift_protocol::read::Language)>>,
     pub(crate) map_text_paths: Arc<Vec<ProjectPath>>,
-    /// The preparation's live file count: files found while discovering, then files
-    /// prepared. It moves per file between publications.
-    pub(crate) progress: Arc<AtomicUsize>,
+    /// The preparation's live counts: files found while discovering, then files
+    /// prepared, and the symbols and edges counted so far. They move between publications.
+    pub(crate) progress: Arc<rift_index::PreparationProgress>,
+}
+
+/// What a status request reads of a running preparation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveStatus {
+    pub(crate) phase: rift_protocol::lock::IndexPhase,
+    pub(crate) files: u64,
+    pub(crate) total: Option<u64>,
+    pub(crate) rate: Option<progress_rate::RateReading>,
+    pub(crate) symbols: Option<u64>,
+    pub(crate) edges: Option<u64>,
 }
 
 impl LocalIndexPreparation {
+    /// The live counts at `now`, added to `sampler`'s rate window.
+    ///
+    /// Once every file of the batch this publication is heading for is read, the batch
+    /// assembles: the phase reads `assembling` with no rate or time left, since the count
+    /// waits for the assembly rather than for files.
+    pub(crate) fn live_status(
+        &self,
+        sampler: &mut PreparationSampler,
+        now: std::time::Instant,
+    ) -> LiveStatus {
+        use rift_protocol::lock::IndexPhase;
+        let files = self.progress.files();
+        let rate = sampler.sample(now, self.total.is_none(), files, self.total);
+        let phase = match self.total {
+            None => IndexPhase::Discovering,
+            Some(total)
+                if rift_index::checkpoint_after(self.prepared, total)
+                    .is_some_and(|checkpoint| files >= checkpoint) =>
+            {
+                IndexPhase::Assembling
+            }
+            Some(_) => IndexPhase::Preparing,
+        };
+        let wide = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+        LiveStatus {
+            phase,
+            files: wide(files),
+            total: self.total.map(wide),
+            rate: rate.filter(|_| phase == IndexPhase::Preparing),
+            symbols: self.progress.symbols(),
+            edges: self.progress.edges(),
+        }
+    }
+
     pub(crate) fn warning(&self) -> Option<ReadWarning> {
         if self.total.is_some_and(|total| self.prepared >= total) {
             return None;

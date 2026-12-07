@@ -13,7 +13,7 @@ use std::fs;
 use std::io::Read as _;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator, ParallelSlice};
@@ -1832,8 +1832,82 @@ pub struct WorkspaceIndexPreparation {
     source_position: usize,
     text_position: usize,
     lockfile_position: usize,
-    /// Files found while discovery runs, then files prepared; advanced per file.
-    progress: Arc<AtomicUsize>,
+    /// Live counts, read while the preparation runs.
+    progress: Arc<PreparationProgress>,
+}
+
+/// Counts of one running preparation, read without waiting for it.
+///
+/// `files` counts files found while discovery runs, then files prepared, per file.
+/// `symbols` grows per parsed batch by the batch's syntax symbols. Each assembled snapshot
+/// sets `files`, `symbols` and `edges` to its own true values; edges exist only once a
+/// snapshot resolved them.
+#[derive(Debug)]
+pub struct PreparationProgress {
+    files: AtomicUsize,
+    symbols: AtomicU64,
+    edges: AtomicU64,
+}
+
+/// The `edges` value before any snapshot was assembled.
+const EDGES_UNCOUNTED: u64 = u64::MAX;
+
+impl Default for PreparationProgress {
+    fn default() -> Self {
+        Self {
+            files: AtomicUsize::new(0),
+            symbols: AtomicU64::new(0),
+            edges: AtomicU64::new(EDGES_UNCOUNTED),
+        }
+    }
+}
+
+impl PreparationProgress {
+    /// Files found while discovery runs, then files prepared.
+    #[must_use]
+    pub fn files(&self) -> usize {
+        self.files.load(Ordering::Relaxed)
+    }
+
+    /// Symbols counted so far; `None` before anything was counted.
+    #[must_use]
+    pub fn symbols(&self) -> Option<u64> {
+        let symbols = self.symbols.load(Ordering::Relaxed);
+        (symbols > 0 || self.edges().is_some()).then_some(symbols)
+    }
+
+    /// Edges of the last assembled snapshot; `None` before the first one.
+    #[must_use]
+    pub fn edges(&self) -> Option<u64> {
+        let edges = self.edges.load(Ordering::Relaxed);
+        (edges != EDGES_UNCOUNTED).then_some(edges)
+    }
+
+    fn found_file(&self) {
+        self.files.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn set_files(&self, files: usize) {
+        self.files.store(files, Ordering::Relaxed);
+    }
+
+    fn add_symbols(&self, symbols: usize) {
+        self.symbols.fetch_add(
+            u64::try_from(symbols).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Takes the true counts of an assembled snapshot.
+    fn assembled(&self, index: &WorkspaceIndex) {
+        let wide = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+        self.symbols.store(
+            wide(index.normalized_graph().record_count()),
+            Ordering::Relaxed,
+        );
+        self.edges
+            .store(wide(index.edges().edges().count()), Ordering::Relaxed);
+    }
 }
 
 impl fmt::Debug for WorkspaceIndexPreparation {
@@ -1910,10 +1984,11 @@ impl WorkspaceIndexPreparation {
         })
     }
 
-    /// The live file count: files found while discovery runs, then files prepared. It
-    /// moves per file, between the publications that [`Self::prepared`] counts.
+    /// The live counts: files found while discovery runs, then files prepared, and the
+    /// symbols and edges counted so far. They move between the publications that
+    /// [`Self::prepared`] counts.
     #[must_use]
-    pub fn progress(&self) -> Arc<AtomicUsize> {
+    pub fn progress(&self) -> Arc<PreparationProgress> {
         Arc::clone(&self.progress)
     }
 
@@ -1974,7 +2049,7 @@ impl WorkspaceIndexPreparation {
             &self.progress,
             cancelled,
         )?);
-        self.progress.store(self.prepared(), Ordering::Relaxed);
+        self.progress.set_files(self.prepared());
         Ok(self.total().expect("discovery has completed"))
     }
 
@@ -2324,10 +2399,12 @@ impl WorkspaceIndexPreparation {
                     self.advance_lockfiles(&paths, target, cancelled)?;
                 }
             }
-            self.snapshot(previous, target == total)
+            let index = self.snapshot(previous, target == total)?;
+            self.progress.assembled(&index);
+            Ok(index)
         })();
         self.discovered = Some(paths);
-        self.progress.store(self.prepared(), Ordering::Relaxed);
+        self.progress.set_files(self.prepared());
         advanced
     }
 
@@ -2345,7 +2422,7 @@ impl WorkspaceIndexPreparation {
             &mut self.workspace_bytes,
             None,
             &self.content_cache,
-            (&self.progress, cancelled),
+            (&*self.progress, cancelled),
         );
         self.source_position += batch_completed(&completed);
         completed.map(|_| ()).map_err(|(_, error)| error)
@@ -2363,7 +2440,7 @@ impl WorkspaceIndexPreparation {
             &paths.text[self.text_position..end],
             (self.limits, &self.read),
             &mut self.workspace_bytes,
-            (&self.progress, cancelled),
+            (&*self.progress, cancelled),
         );
         self.text_position += batch_completed(&completed);
         completed.map(|_| ()).map_err(|(_, error)| error)
@@ -2381,7 +2458,7 @@ impl WorkspaceIndexPreparation {
             &paths.lockfiles[self.lockfile_position..end],
             (self.limits, &self.read),
             &mut self.workspace_bytes,
-            (&self.progress, cancelled),
+            (&*self.progress, cancelled),
         );
         self.lockfile_position += batch_completed(&completed);
         completed.map(|_| ()).map_err(|(_, error)| error)
@@ -2654,7 +2731,7 @@ impl IndexContents {
                 workspace_bytes,
                 previous,
                 content_cache,
-                (&AtomicUsize::new(0), cancelled),
+                (&PreparationProgress::default(), cancelled),
             )
             .map_err(|(_, error)| error)?;
         }
@@ -2673,7 +2750,7 @@ impl IndexContents {
         workspace_bytes: &mut usize,
         previous: Option<&WorkspaceIndex>,
         content_cache: &WorkspaceContentCache,
-        (files_read, cancelled): (&AtomicUsize, &(dyn Fn() -> bool + Sync)),
+        (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
         let read: Vec<Result<IndexRead<ParsedSource>, RiftError>> = sources
             .par_iter()
@@ -2687,11 +2764,12 @@ impl IndexContents {
                     previous,
                     content_cache,
                 );
-                files_read.fetch_add(1, Ordering::Relaxed);
+                progress.found_file();
                 parsed
             })
             .collect();
         let mut completed = 0;
+        let mut symbols = 0_usize;
         for ((path, _), read) in sources.iter().zip(read) {
             if let Err(error) = check_cancelled(cancelled) {
                 return Err((completed, error));
@@ -2715,12 +2793,16 @@ impl IndexContents {
                             return Err((completed, error));
                         }
                     };
+                    if let IndexRead::Included(file) = &parsed {
+                        symbols += file.syntax().symbols().len();
+                    }
                     self.hold_parsed_source(text_file, parsed);
                 }
                 IndexRead::Skipped(warning) => self.leave_out(warning),
             }
             completed += 1;
         }
+        progress.add_symbols(symbols);
         Ok(completed)
     }
 
@@ -2740,7 +2822,7 @@ impl IndexContents {
                 batch,
                 limits,
                 workspace_bytes,
-                (&AtomicUsize::new(0), cancelled),
+                (&PreparationProgress::default(), cancelled),
             )
             .map_err(|(_, error)| error)?;
         }
@@ -2753,14 +2835,14 @@ impl IndexContents {
         texts: &[PathBuf],
         (limits, read): (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
-        (files_read, cancelled): (&AtomicUsize, &(dyn Fn() -> bool + Sync)),
+        (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
         let read: Vec<Result<IndexRead<TextSourceFile>, RiftError>> = texts
             .par_iter()
             .map(|path| {
                 check_cancelled(cancelled)?;
                 let file = catalog_file(root, path, limits, read);
-                files_read.fetch_add(1, Ordering::Relaxed);
+                progress.found_file();
                 file
             })
             .collect();
@@ -2805,7 +2887,7 @@ impl IndexContents {
             lockfiles,
             limits,
             workspace_bytes,
-            (&AtomicUsize::new(0), cancelled),
+            (&PreparationProgress::default(), cancelled),
         )
         .map(|_| ())
         .map_err(|(_, error)| error)
@@ -2817,11 +2899,11 @@ impl IndexContents {
         lockfiles: &[PathBuf],
         (limits, read): (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
-        (files_read, cancelled): (&AtomicUsize, &(dyn Fn() -> bool + Sync)),
+        (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
         let mut completed = 0;
         for path in lockfiles {
-            files_read.fetch_add(1, Ordering::Relaxed);
+            progress.found_file();
             if let Err(error) = check_cancelled(cancelled) {
                 return Err((completed, error));
             }
@@ -6766,7 +6848,7 @@ fn discover_cancellable(
         limits,
         visibility,
         language,
-        &AtomicUsize::new(0),
+        &PreparationProgress::default(),
         cancelled,
     )
 }
@@ -6777,7 +6859,7 @@ fn discover_counted(
     limits: WorkspaceIndexLimits,
     visibility: &SourceVisibility,
     language: &WorkspaceLanguagePolicy,
-    found: &AtomicUsize,
+    found: &PreparationProgress,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<DiscoveredPaths, RiftError> {
     let matcher = Arc::new(PathMatcher::build_with_force_include(
@@ -6816,7 +6898,7 @@ fn discover_counted(
         }
         let class = language.classifies(path);
         if matches!(class, Ok(Some(_))) {
-            found.fetch_add(1, Ordering::Relaxed);
+            found.found_file();
         }
         class
     })?;
@@ -8506,7 +8588,8 @@ fn read_text_file(
 const SOURCE_BATCH_FILES: usize = 512;
 
 /// The publication count that follows `prepared` of `total` selected files.
-fn checkpoint_after(prepared: usize, total: usize) -> Option<usize> {
+#[must_use]
+pub fn checkpoint_after(prepared: usize, total: usize) -> Option<usize> {
     if prepared == total {
         None
     } else if prepared == 0 {
@@ -9618,7 +9701,7 @@ mod tests {
             &TextFileInclusion::default(),
         )
         .expect("language policy");
-        let found = AtomicUsize::new(0);
+        let found = PreparationProgress::default();
         discover_counted(
             &root,
             WorkspaceIndexLimits::default(),
@@ -9628,17 +9711,49 @@ mod tests {
             &|| false,
         )
         .expect("selected paths");
-        assert_eq!(found.load(Ordering::Relaxed), total);
+        assert_eq!(found.files(), total);
         let progress = preparation.progress();
-        assert_eq!(
-            progress.load(Ordering::Relaxed),
-            0,
-            "preparation counts anew"
-        );
+        assert_eq!(progress.files(), 0, "preparation counts anew");
+        assert_eq!((progress.symbols(), progress.edges()), (None, None));
         for target in [100, 300, SOURCE_BATCH_FILES + 1, total] {
-            preparation.advance_to(target, &|| false).expect("prepared");
-            assert_eq!(progress.load(Ordering::Relaxed), target);
+            let index = preparation.advance_to(target, &|| false).expect("prepared");
+            assert_eq!(progress.files(), target);
+            let symbols = u64::try_from(index.normalized_graph().record_count()).expect("count");
+            let edges = u64::try_from(index.edges().edges().count()).expect("count");
+            assert!(symbols > 0);
+            assert_eq!(progress.symbols(), Some(symbols), "true counts at {target}");
+            assert_eq!(progress.edges(), Some(edges), "true counts at {target}");
         }
+    }
+
+    #[test]
+    fn a_parsed_batch_adds_its_symbols_before_assembly() {
+        let (_directory, preparation, _) = prepared_fixture();
+        let source = preparation
+            .discovered
+            .as_ref()
+            .expect("discovered")
+            .source
+            .first()
+            .cloned()
+            .expect("the fixture source");
+        let progress = PreparationProgress::default();
+        let mut contents = IndexContents::default();
+        let mut bytes = 0;
+        contents
+            .hold_parsed_sources_progress(
+                &preparation.root,
+                std::slice::from_ref(&source),
+                (preparation.limits, &BuildRead::default()),
+                &mut bytes,
+                None,
+                &WorkspaceContentCache::default(),
+                (&progress, &|| false),
+            )
+            .expect("parsed batch");
+        assert_eq!(progress.files(), 1);
+        assert_eq!(progress.symbols(), Some(1), "the batch's syntax symbols");
+        assert_eq!(progress.edges(), None, "edges wait for assembly");
     }
 
     fn assert_empty_and_selected(preparation: &WorkspaceIndexPreparation, total: usize) {

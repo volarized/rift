@@ -85,6 +85,11 @@ pub struct ServerIndexStatus {
     /// Seconds until every selected file is prepared at the recent rate, once the total is
     /// known and the rate is positive.
     pub remaining_seconds: Option<u64>,
+    /// Symbols counted so far while the index work runs, once any were counted.
+    pub symbols: Option<u64>,
+    /// Edges of the last assembled part of the index while the work runs, once one was
+    /// assembled.
+    pub edges: Option<u64>,
 }
 
 /// What a server's index work does now.
@@ -95,6 +100,8 @@ pub enum IndexPhase {
     Discovering,
     /// Reading and analyzing the selected files.
     Preparing,
+    /// Assembling the files read so far into the index.
+    Assembling,
     /// Publishing prepared rows: a rebuild or a search index commit.
     Publishing,
 }

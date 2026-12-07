@@ -113,7 +113,7 @@ impl PreparationSampler {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
@@ -220,14 +220,14 @@ mod tests {
             .expect("selected paths");
         assert_eq!(total, FILES);
         assert_eq!(
-            sampler.sample(start, false, progress.load(Ordering::Relaxed), Some(total)),
+            sampler.sample(start, false, progress.files(), Some(total)),
             None
         );
         // 100 files every 3 seconds for 21 seconds: the count moves past the first
         // publication checkpoint (512) and the rate stays present after the first window.
         for (step, target) in (1_u64..).zip((100..=FILES).step_by(100)) {
             preparation.advance_to(target, &|| false).expect("prepared");
-            let count = progress.load(Ordering::Relaxed);
+            let count = progress.files();
             assert_eq!(count, target);
             let now = start + Duration::from_secs(3 * step);
             let reading = sampler
@@ -238,5 +238,73 @@ mod tests {
             assert_eq!(reading.remaining_seconds, Some((left * 3).div_ceil(100)));
         }
         assert_eq!(preparation.prepared(), FILES);
+    }
+
+    #[test]
+    fn a_status_read_counts_symbols_and_edges_so_far_and_reads_the_batch_assembly() {
+        use rift_protocol::lock::IndexPhase;
+        const FILES: usize = 600;
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        std::fs::create_dir(directory.path().join("src")).expect("source folder");
+        for file in 0..FILES {
+            std::fs::write(
+                directory.path().join(format!("src/f{file:04}.rs")),
+                format!("pub fn f{file}() {{ f{}() }}\n", (file + 1) % FILES),
+            )
+            .expect("fixture file");
+        }
+        let mut preparation = WorkspaceIndexPreparation::new(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation configuration");
+        let total = preparation
+            .discover(&SourceVisibility::default(), &|| false)
+            .expect("selected paths");
+        let progress = preparation.progress();
+        let published = |prepared: usize| crate::validation::LocalIndexPreparation {
+            prepared,
+            total: Some(total),
+            source_paths: Arc::default(),
+            other_paths: Arc::default(),
+            map_source_paths: Arc::default(),
+            map_text_paths: Arc::default(),
+            progress: Arc::clone(&progress),
+        };
+        let start = Instant::now();
+        let mut sampler = PreparationSampler::default();
+        let before = published(0).live_status(&mut sampler, start);
+        assert_eq!(before.phase, IndexPhase::Preparing);
+        assert_eq!(
+            (before.files, before.symbols, before.edges),
+            (0, None, None)
+        );
+
+        preparation.advance_to(100, &|| false).expect("prepared");
+        let preparing = published(0).live_status(&mut sampler, start + Duration::from_secs(2));
+        assert_eq!(preparing.phase, IndexPhase::Preparing);
+        assert_eq!(preparing.files, 100);
+        let symbols = preparing.symbols.expect("symbols counted so far");
+        assert!(symbols >= 100, "{preparing:?}");
+        assert!(preparing.edges.is_some(), "{preparing:?}");
+        assert_eq!(
+            preparing.rate.map(|rate| rate.files_per_second),
+            Some(50),
+            "{preparing:?}"
+        );
+
+        // Every file of the first publication batch is read: the batch assembles, and the
+        // time left does not read as done.
+        preparation.advance_to(512, &|| false).expect("prepared");
+        let assembling = published(0).live_status(&mut sampler, start + Duration::from_secs(4));
+        assert_eq!(assembling.phase, IndexPhase::Assembling);
+        assert_eq!(assembling.rate, None);
+        assert!(assembling.symbols > Some(symbols), "{assembling:?}");
+        // Once that batch is published, the files past it are being prepared again.
+        let next = published(512).live_status(&mut sampler, start + Duration::from_secs(5));
+        assert_eq!(next.phase, IndexPhase::Preparing);
+        assert!(next.rate.is_some(), "{next:?}");
     }
 }

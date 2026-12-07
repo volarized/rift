@@ -1,5 +1,6 @@
 //! Local index commands and their terminal output.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -811,7 +812,10 @@ impl InfoReport {
         let recorded: Vec<_> = self
             .paths
             .iter()
-            .filter_map(|row| row.symbols.zip(row.edges))
+            .filter_map(|row| {
+                let (symbols, edges) = row.counts();
+                symbols.zip(edges)
+            })
             .collect();
         (!recorded.is_empty()).then(|| {
             recorded.iter().fold(
@@ -882,8 +886,8 @@ impl InfoReport {
             table.row(vec![
                 (row.label(), None),
                 (size(row.bytes), None),
-                known(row.symbols),
-                known(row.edges),
+                known(row.counts().0),
+                known(row.counts().1),
                 if row.syncing {
                     (row.sync_text(thousands), Some(Role::Warning))
                 } else {
@@ -916,12 +920,16 @@ impl InfoReport {
         };
         for path in &self.paths {
             let mut row = format!("{} | {}", path.label(), size(path.bytes));
-            match path.symbols.zip(path.edges) {
-                Some((symbols, edges)) => {
+            match path.counts() {
+                (Some(symbols), Some(edges)) => {
                     row.push_str(" | ");
                     row.push_str(&counts_text(symbols, edges));
                 }
-                None => row.push_str(" | totals unknown"),
+                (Some(symbols), None) => {
+                    let suffix = if symbols == 1 { "" } else { "s" };
+                    let _ = write!(row, " | {symbols} symbol{suffix}, edges unknown");
+                }
+                _ => row.push_str(" | totals unknown"),
             }
             if path.syncing {
                 row.push_str(" | ");
@@ -937,6 +945,17 @@ impl InfoReport {
 }
 
 impl PathReport {
+    /// The symbol and edge counts the row shows: while its server indexes and has counted
+    /// any, the counts so far; otherwise the last published totals.
+    fn counts(&self) -> (Option<u64>, Option<u64>) {
+        match self.sync {
+            Some(sync) if self.syncing && (sync.symbols.is_some() || sync.edges.is_some()) => {
+                (sync.symbols, sync.edges)
+            }
+            _ => (self.symbols, self.edges),
+        }
+    }
+
     /// The project folder's path, or `|- name` for a project the current project serves.
     fn label(&self) -> String {
         match &self.name {
@@ -958,6 +977,7 @@ impl PathReport {
         let phase = sync.phase.map_or("indexing", |phase| match phase {
             IndexPhase::Discovering => "discovering",
             IndexPhase::Preparing => "preparing",
+            IndexPhase::Assembling => "assembling",
             IndexPhase::Publishing => "publishing",
         });
         let mut parts = vec![match (sync.prepared, sync.total) {
@@ -1427,6 +1447,8 @@ mod tests {
             phase: Some(IndexPhase::Preparing),
             files_per_second: Some(38),
             remaining_seconds: Some(64),
+            symbols: None,
+            edges: None,
         };
         let info = IndexOutcome::Info(super::InfoReport {
             bytes: 14_200_000,
@@ -1473,6 +1495,66 @@ mod tests {
     }
 
     #[test]
+    fn rows_that_index_show_the_symbols_and_edges_counted_so_far() {
+        let counted = |phase, prepared, symbols, edges| ServerIndexStatus {
+            indexing: true,
+            prepared: Some(prepared),
+            total: Some(2_944),
+            step: None,
+            phase: Some(phase),
+            files_per_second: (phase == IndexPhase::Preparing).then_some(38),
+            remaining_seconds: (phase == IndexPhase::Preparing).then_some(64),
+            symbols,
+            edges,
+        };
+        let mut parent = served("project", 9_800_000, Some((18_234, 40_112)), None);
+        parent.name = None;
+        parent.syncing = true;
+        parent.sync = Some(counted(
+            IndexPhase::Assembling,
+            2_944,
+            Some(48_210),
+            Some(9_312),
+        ));
+        let info = IndexOutcome::Info(super::InfoReport {
+            bytes: 14_200_000,
+            shared_index_bytes: None,
+            syncing: true,
+            paths: vec![
+                parent,
+                served("docs", 2_100_000, Some((1_204, 2_410)), None),
+                served(
+                    "tools",
+                    2_300_000,
+                    None,
+                    Some(counted(IndexPhase::Preparing, 512, Some(120), None)),
+                ),
+            ],
+        });
+        let terminal = OutputStyle {
+            terminal: true,
+            ..OutputStyle::plain()
+        };
+        assert_eq!(
+            printed(&info, terminal),
+            [
+                "PATH                 SIZE  SYMBOLS    EDGES  SYNC",
+                "/home/dev/project  9.8 MB   48,210    9,312  assembling 2,944/2,944 files",
+                "|- docs            2.1 MB    1,204    2,410  idle",
+                "|- tools           2.3 MB      120  unknown  preparing 512/2,944 files, 38 files/s, ~1m 04s",
+            ]
+        );
+        assert_eq!(
+            printed(&info, OutputStyle::plain()),
+            [
+                "/home/dev/project | 9.8 MB | 48210 symbols, 9312 edges | assembling 2944/2944 files",
+                "|- docs | 2.1 MB | 1204 symbols, 2410 edges",
+                "|- tools | 2.3 MB | 120 symbols, edges unknown | preparing 512/2944 files, 38 files/s, ~1m 04s",
+            ]
+        );
+    }
+
+    #[test]
     fn sync_cell_reads_the_phase_progress_rate_and_time_left() {
         let text = |sync: ServerIndexStatus| {
             served("tools", 0, None, Some(sync)).sync_text(crate::style::thousands)
@@ -1485,6 +1567,8 @@ mod tests {
             phase: Some(IndexPhase::Discovering),
             files_per_second: None,
             remaining_seconds: None,
+            symbols: None,
+            edges: None,
         };
         assert_eq!(text(status), "discovering 1,204 files");
         assert_eq!(

@@ -1622,19 +1622,13 @@ async fn sample_preparation(published: Arc<RwLock<IndexState>>, validation: Arc<
         }
         let (current, _) = read_published(&published).await.snapshot();
         if let Some(preparation) = current.preparation.as_ref() {
-            let count = preparation
-                .progress
-                .load(std::sync::atomic::Ordering::Relaxed);
-            validation
-                .preparation_rate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .sample(
-                    std::time::Instant::now(),
-                    preparation.total.is_none(),
-                    count,
-                    preparation.total,
-                );
+            preparation.live_status(
+                &mut validation
+                    .preparation_rate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                std::time::Instant::now(),
+            );
         }
     }
 }
@@ -2070,37 +2064,30 @@ impl RiftMcp {
             LexicalCommitState::Committing
         );
         let rebuilding = !failed && current.epoch != observed;
-        let phase = match preparation {
-            Some(progress) if !failed => Some(if progress.total.is_none() {
-                IndexPhase::Discovering
-            } else {
-                IndexPhase::Preparing
-            }),
-            _ if committing || rebuilding => Some(IndexPhase::Publishing),
-            _ => None,
-        };
-        let counted = preparation.map(|progress| {
-            (
-                progress.progress.load(std::sync::atomic::Ordering::Relaxed),
-                progress.total,
+        let live = preparation.filter(|_| !failed).map(|preparation| {
+            preparation.live_status(
+                &mut self
+                    .validation
+                    .preparation_rate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                std::time::Instant::now(),
             )
         });
-        let rate = counted.and_then(|(count, total)| {
-            self.validation
-                .preparation_rate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .sample(std::time::Instant::now(), total.is_none(), count, total)
-        });
-        let wide = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+        let phase = live
+            .map(|live| live.phase)
+            .or_else(|| (committing || rebuilding).then_some(IndexPhase::Publishing));
+        let rate = live.and_then(|live| live.rate);
         rift_protocol::lock::ServerIndexStatus {
-            indexing: committing || rebuilding || (!failed && preparation.is_some()),
-            prepared: counted.map(|(count, _)| wide(count)),
-            total: counted.and_then(|(_, total)| total).map(wide),
+            indexing: committing || rebuilding || live.is_some(),
+            prepared: live.map(|live| live.files),
+            total: live.and_then(|live| live.total),
             step: None,
             phase,
             files_per_second: rate.map(|rate| rate.files_per_second),
             remaining_seconds: rate.and_then(|rate| rate.remaining_seconds),
+            symbols: live.and_then(|live| live.symbols),
+            edges: live.and_then(|live| live.edges),
         }
     }
 

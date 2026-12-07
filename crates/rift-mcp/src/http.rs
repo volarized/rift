@@ -2210,6 +2210,8 @@ mod tests {
                 phase: Some(rift_protocol::lock::IndexPhase::Publishing),
                 files_per_second: Some(u64::MAX),
                 remaining_seconds: Some(u64::MAX),
+                symbols: Some(u64::MAX),
+                edges: Some(u64::MAX),
             }),
             tasks: rift_protocol::lock::ServerTasks {
                 running: u64::MAX,
