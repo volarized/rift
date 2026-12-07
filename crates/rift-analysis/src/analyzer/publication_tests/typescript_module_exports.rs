@@ -78,7 +78,11 @@ impl Placement {
     }
 
     /// The declarations and `Contains` owners the fixture publishes.
-    fn publish(self, source: &str) -> (Vec<Declaration>, BTreeSet<(String, String)>) {
+    fn publish(
+        self,
+        source: &str,
+        exports: &BTreeSet<String>,
+    ) -> (Vec<Declaration>, BTreeSet<(String, String)>) {
         let entry = format!("index.{}", self.extension);
         let internal = format!("lib/n.{}", self.extension);
         let manifest = format!(r#"{{"name":"beacon","version":"1.0.0","exports":"./{entry}"}}"#);
@@ -91,10 +95,27 @@ impl Placement {
             ]
         };
         let found = analyze(&manifest, &files);
+        let path = if self.entry { &entry } else { &internal };
+        let file = found
+            .files()
+            .iter()
+            .find(|file| file.file().path().as_str() == path)
+            .expect("fixture file")
+            .file();
+        assert_eq!(
+            crate::analyzer::public_qualified_names(
+                file.syntax().language(),
+                path,
+                source,
+                file.syntax(),
+            ),
+            *exports,
+            "source exports of {self:?}",
+        );
         let publication = found.publication();
         publication.validate_facts().expect("valid module facts");
         let language = match self.extension {
-            "ts" | "mts" | "cts" => "typescript",
+            "ts" | "mts" | "cts" | "d.ts" | "d.mts" | "d.cts" => "typescript",
             "tsx" => "typescript:tsx",
             _ => "javascript",
         };
@@ -160,8 +181,18 @@ fn assert_published(
     rows: &[(&str, &str, bool)],
     contained: &[(&str, &str)],
 ) {
+    let exports = rows
+        .iter()
+        .filter(|(_, _, public)| *public)
+        .map(|(identity, _, _)| {
+            identity
+                .strip_prefix('#')
+                .expect("local declaration")
+                .replace('/', ".")
+        })
+        .collect();
     for placement in placements {
-        let (declarations, published_owners) = placement.publish(source);
+        let (declarations, published_owners) = placement.publish(source, &exports);
         let rows = rows
             .iter()
             .map(|(identity, written, public)| (*identity, *written, *public && placement.entry))
@@ -400,4 +431,76 @@ fn an_ambient_module_with_an_export_list_exports_only_what_it_names() {
             "declarations of {placement:?}"
         );
     }
+}
+
+#[test]
+fn a_declaration_file_namespace_uses_its_body_export_rule() {
+    for declare in ["declare ", ""] {
+        for (export, b_public) in [
+            (" export { a };", false),
+            (" export = a;", false),
+            ("", true),
+        ] {
+            let namespace = format!("namespace N {{ const a: number; const b: number;{export} }}");
+            let source = format!("{declare}{namespace}\nconst top: number;\nexport {{}};\n");
+            assert_published(
+                &Placement::all(&["d.ts", "d.mts", "d.cts"]),
+                &source,
+                &[
+                    ("#N", &namespace, true),
+                    ("#N/a", "a: number", true),
+                    ("#N/b", "b: number", b_public),
+                    ("#top", "top: number", true),
+                ],
+                &[("#N", "#N/a"), ("#N", "#N/b")],
+            );
+        }
+    }
+}
+
+#[test]
+fn an_ambient_export_import_keeps_implicit_exports() {
+    let namespace = "namespace N { export import A = B.C; const a: number; const b: number; }";
+    for (extensions, prefix) in [
+        (["ts", "tsx"].as_slice(), "export declare "),
+        (["d.ts", "d.mts", "d.cts"].as_slice(), "declare "),
+        (["d.ts", "d.mts", "d.cts"].as_slice(), ""),
+    ] {
+        let source = format!("{prefix}{namespace}\nexport {{}};\n");
+        assert_published(
+            &Placement::all(extensions),
+            &source,
+            &[
+                ("#N", namespace, true),
+                ("#N/a", "a: number", true),
+                ("#N/b", "b: number", true),
+            ],
+            &[("#N", "#N/a"), ("#N", "#N/b")],
+        );
+    }
+}
+
+#[test]
+fn ambient_namespace_export_lists_keep_names_in_their_body() {
+    let n = "namespace N { const a: number; const b: number; export { a }; }";
+    let m = "namespace M { const a: string; const b: string; export { b }; }";
+    let source = format!("export declare {n}\nexport declare {m}\n");
+    assert_published(
+        &Placement::all(&["ts", "tsx", "d.ts"]),
+        &source,
+        &[
+            ("#N", n, true),
+            ("#N/a", "a: number", true),
+            ("#N/b", "b: number", false),
+            ("#M", m, true),
+            ("#M/a", "a: string", false),
+            ("#M/b", "b: string", true),
+        ],
+        &[
+            ("#N", "#N/a"),
+            ("#N", "#N/b"),
+            ("#M", "#M/a"),
+            ("#M", "#M/b"),
+        ],
+    );
 }

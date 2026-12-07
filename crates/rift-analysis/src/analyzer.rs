@@ -3902,9 +3902,9 @@ impl<'facts> PythonExports<'facts> {
 /// An ES module, a file with an import or export statement or a `.mts` or `.cts` source,
 /// exports only what it names, as a JavaScript module does: a top-level declaration is public
 /// when an `export` wraps or names it. A script declares in the global scope, so each of its
-/// top-level declarations stays public, and so does each one of a declaration file, whose
-/// implicit exports this rule does not model. An ambient module named by a string (`declare
-/// module "m"`) and a `declare global` block stay public wherever they stand.
+/// top-level declarations stays public, and so does each one of a declaration file.
+/// An ambient module named by a string (`declare module "m"`) and a `declare global` block
+/// stay public wherever they stand.
 ///
 /// A member of a namespace or module body is public when its body is public and exports it:
 /// by an `export` on the member, or implicitly, as an ambient body with no export list or
@@ -3912,7 +3912,6 @@ impl<'facts> PythonExports<'facts> {
 /// enum, is public when its container is and no `private` or `protected` modifier hides it.
 struct TypeScriptExports<'facts> {
     module: bool,
-    declaration_file: bool,
     by_name: BTreeMap<&'facts str, &'facts SyntaxSymbol>,
 }
 
@@ -3928,7 +3927,6 @@ impl<'facts> TypeScriptExports<'facts> {
                     .is_some_and(rift_syntax::StaticFacts::has_javascript_module_statement));
         Self {
             module,
-            declaration_file,
             by_name: facts
                 .symbols()
                 .iter()
@@ -3963,10 +3961,7 @@ impl<'facts> TypeScriptExports<'facts> {
             else {
                 return !self.module;
             };
-            if is_module_body(owner)
-                && !self.declaration_file
-                && !is_exported(current)
-                && !current.ecmascript_implicit_export
+            if is_module_body(owner) && !is_exported(current) && !current.ecmascript_implicit_export
             {
                 return false;
             }
