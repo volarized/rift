@@ -438,6 +438,54 @@ fn ecmascript_loop_bindings(variant: usize) {
     );
 }
 
+fn ecmascript_destructured_bindings(variant: usize) {
+    const SOURCE: &str = concat!(
+        "export function choose() {\n",
+        "  const { a, b: c, ...rest } = o; void a; void c; void rest;\n",
+        "  const [x, , y = 1] = q; void x; void y;\n",
+        "  { const { a, nest: { deep }, arr: [item] } = o; void a; void deep; void item; } void a;\n",
+        "  try {} catch ({ message, cause: { detail }, ...extra }) { void message; void detail; void extra; }\n",
+        "  try {} catch ([message = 1]) { void message; }\n",
+        "  for (const { piece } of values) { void piece; }\n",
+        "}\n",
+    );
+    ecmascript_binding_publication(
+        variant,
+        SOURCE,
+        &[
+            ("a", 0, "a%230"),
+            ("c", 0, "c"),
+            ("rest", 0, "rest"),
+            ("x", 0, "x"),
+            ("y", 0, "y"),
+            ("a", 2, "a%231"),
+            ("deep", 0, "deep"),
+            ("item", 0, "item"),
+            ("message", 0, "message%230"),
+            ("detail", 0, "detail"),
+            ("extra", 0, "extra"),
+            ("message", 2, "message%231"),
+            ("piece", 0, "piece"),
+        ],
+        &[
+            ("a", 1, "a%230"),
+            ("c", 1, "c"),
+            ("rest", 1, "rest"),
+            ("x", 1, "x"),
+            ("y", 1, "y"),
+            ("a", 3, "a%231"),
+            ("deep", 1, "deep"),
+            ("item", 1, "item"),
+            ("a", 4, "a%230"),
+            ("message", 1, "message%230"),
+            ("detail", 1, "detail"),
+            ("extra", 1, "extra"),
+            ("message", 3, "message%231"),
+            ("piece", 1, "piece"),
+        ],
+    );
+}
+
 #[test]
 fn package_typescript_loop_bindings() {
     ecmascript_loop_bindings(0);
@@ -449,4 +497,16 @@ fn package_typescript_tsx_loop_bindings() {
 #[test]
 fn package_javascript_loop_bindings() {
     ecmascript_loop_bindings(2);
+}
+#[test]
+fn package_typescript_destructured_bindings() {
+    ecmascript_destructured_bindings(0);
+}
+#[test]
+fn package_typescript_tsx_destructured_bindings() {
+    ecmascript_destructured_bindings(1);
+}
+#[test]
+fn package_javascript_destructured_bindings() {
+    ecmascript_destructured_bindings(2);
 }

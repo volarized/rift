@@ -956,14 +956,12 @@ impl EcmaScriptKinds {
             })
     }
 
-    /// The `variable_declarator` a name inside a destructuring pattern binds
-    /// through: `major` in `const { major } = version`. `None` for a name
-    /// that no pattern of a declarator binds - a plain declarator name, a
-    /// pattern key, a default value, or a parameter pattern.
+    /// The declaration binding a name through a destructuring pattern, a loop
+    /// binding, or a catch parameter. Keys and default values bind no names.
     ///
     /// Each step reads one recorded parent, so the work is bounded by the
     /// tree's depth.
-    fn pattern_declarator<'walk, 'tree>(
+    fn pattern_declaration<'walk, 'tree>(
         &self,
         visited: Visited<'walk, 'tree>,
     ) -> Option<Visited<'walk, 'tree>> {
@@ -982,6 +980,13 @@ impl EcmaScriptKinds {
                     .is_some()
                     && self.child(parent.syntax_element(), EcmaScriptGrammarField::Left)
                         == Some(child.syntax_element()))
+                .then_some(parent);
+            }
+            if id == self.catch_clause {
+                return (parent
+                    .syntax_element()
+                    .child_by_field_id(self.parameter.get())
+                    == Some(child.syntax_element()))
                 .then_some(parent);
             }
             if id == self.variable_declarator {
@@ -1788,7 +1793,8 @@ impl EcmaScriptRules<'_> {
             return Ok(Some(parameter));
         }
         let parent = visited.parent().map(Visited::syntax_element);
-        let (name, kind, kinds) = if let Some(declarator) = self.kinds.pattern_declarator(visited) {
+        let (name, kind, kinds) = if let Some(declarator) = self.kinds.pattern_declaration(visited)
+        {
             let name = text.get(syntax_element.byte_range()).unwrap_or_default();
             let mut kinds = EcmaScriptSymbolKind::Variable.kinds();
             let named = self.exports.names.contains(name) && self.at_module_scope(declarator);
@@ -1796,16 +1802,6 @@ impl EcmaScriptRules<'_> {
                 kinds.push(SymbolKind::Public);
             }
             (name, EcmaScriptSymbolKind::Variable, kinds)
-        } else if parent.is_some_and(|parent| {
-            parent.kind_id() == self.kinds.catch_clause
-                && parent.child_by_field_id(self.kinds.parameter.get()) == Some(syntax_element)
-        }) {
-            let name = text.get(syntax_element.byte_range()).unwrap_or_default();
-            (
-                name,
-                EcmaScriptSymbolKind::Variable,
-                EcmaScriptSymbolKind::Variable.kinds(),
-            )
         } else if let Some(name) = self.kinds.parameter_property(visited, text) {
             let name = text.get(name.byte_range()).unwrap_or_default();
             (

@@ -2235,7 +2235,11 @@ impl Kinds {
             let start = facts.bindings.len();
             self.record_destructured(name, syntax_element, facts)?;
             if !self.record_required_names(name, syntax_element, scope, source, facts)? {
+                let start = facts.bindings.len();
                 self.record_parameter(name, scope, facts)?;
+                for binding in &mut facts.bindings[start..] {
+                    binding.kind = StaticBindingKind::Local;
+                }
             }
             if !is_var && scope.kind_id() == self.scopes[0] {
                 facts.javascript_module_syntax |= facts.bindings[start..].iter().any(|binding| {
