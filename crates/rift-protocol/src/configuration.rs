@@ -21,19 +21,19 @@ use crate::search::path_pattern_violation;
 use crate::source::SourceConfiguration;
 
 mod archive;
-mod mcp;
 mod package;
 mod profiles;
+mod projects;
 
 #[cfg(test)]
 mod collection_tests;
 
 pub use archive::*;
-pub use mcp::McpConfiguration;
 pub use package::PackageConfiguration;
 pub use profiles::{
     PROFILE_COUNT_MAX, PROFILE_ROOT_DEPTH_MAX, ProfileConfiguration, subtree_pattern,
 };
+pub use projects::ProjectsConfiguration;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
@@ -509,8 +509,8 @@ pub struct WorkspaceConfiguration {
     pub server: ServerConfiguration,
     /// Whether package reads use the configured global REST API and its request bounds.
     pub global: GlobalConfiguration,
-    /// Named local projects registered by the primary project's MCP connection.
-    pub mcp: McpConfiguration,
+    /// Other local projects served under this root, by registration name and path.
+    pub projects: ProjectsConfiguration,
     /// Named profiles below this root. Each profile uses this file and its own project folder.
     pub profiles: BTreeMap<String, ProfileConfiguration>,
     /// Bounds and switches for the built-in providers.
@@ -587,7 +587,7 @@ impl WorkspaceConfiguration {
         self.server
             .violation()
             .or_else(|| self.global.violation())
-            .or_else(|| self.mcp.violation())
+            .or_else(|| self.projects.violation())
             .or_else(|| profiles::violation(self))
             .or_else(|| self.execution.violation())
             .or_else(|| self.providers.history.violation())
@@ -2452,8 +2452,8 @@ pub use failure::configuration_violation_error;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigurationViolation {
-    /// An `mcp.extra` entry has an invalid registration name or path.
-    McpRegistrationInvalid {
+    /// A `projects` entry or profile has an invalid registration name or path.
+    RegistrationInvalid {
         /// Configuration table carrying the entry.
         field: &'static str,
         /// Registration name carrying the entry.
@@ -2671,11 +2671,11 @@ impl ConfigurationViolation {
     #[must_use]
     pub fn evidence(&self) -> Vec<(&'static str, String)> {
         match self {
-            Self::McpRegistrationInvalid {
+            Self::RegistrationInvalid {
                 field,
                 name,
                 detail,
-            } => mcp::registration_evidence(field, name, detail),
+            } => projects::registration_evidence(field, name, detail),
             Self::LimitOutOfRange {
                 field,
                 value,

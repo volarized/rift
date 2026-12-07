@@ -261,16 +261,17 @@ async fn concurrent_source_history_and_workspace_open_the_same_fresh_wal_databas
 }
 
 #[test]
-fn current_info_lists_the_project_and_its_extra_projects_by_name_without_worktrees() -> TestResult {
+fn current_info_lists_the_project_and_its_registered_projects_by_name_without_worktrees()
+-> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("project");
     let worktree = directory.path().join("linked");
-    let extra = directory.path().join("docs");
+    let registered = directory.path().join("docs");
     fs::create_dir(&root)?;
-    fs::create_dir(&extra)?;
+    fs::create_dir(&registered)?;
     init(&root);
     fs::write(root.join(".gitignore"), ".rift/\n")?;
-    fs::write(root.join("rift.toml"), "[mcp.extra]\ndocs = \"../docs\"\n")?;
+    fs::write(root.join("rift.toml"), "[projects]\ndocs = \"../docs\"\n")?;
     commit_all(&root, "configuration");
     git(
         &root,
@@ -289,16 +290,16 @@ fn current_info_lists_the_project_and_its_extra_projects_by_name_without_worktre
             .collect::<Vec<_>>()
     };
     let root = root.canonicalize()?;
-    let extra = extra.canonicalize()?;
+    let registered = registered.canonicalize()?;
     assert_eq!(
         rows(super::current_info(&root, None)?),
         [
             (root.clone(), None),
-            (extra.clone(), Some("docs".to_owned()))
+            (registered.clone(), Some("docs".to_owned()))
         ]
     );
     let all = rows(super::served_info(&root, None)?);
     assert!(all.contains(&(worktree.canonicalize()?, None)), "{all:?}");
-    assert!(all.contains(&(extra, None)), "{all:?}");
+    assert!(all.contains(&(registered, None)), "{all:?}");
     Ok(())
 }

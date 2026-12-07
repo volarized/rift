@@ -121,7 +121,7 @@ pub(super) struct InfoReport {
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 struct PathReport {
     path: std::path::PathBuf,
-    /// The registration name of an extra project or profile the current project serves.
+    /// The registration name of a project or profile the current project serves.
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     bytes: u64,
@@ -1438,7 +1438,7 @@ mod tests {
     }
 
     #[test]
-    fn info_lists_the_current_project_and_its_extra_projects_as_child_rows() {
+    fn info_lists_the_current_project_and_its_registered_projects_as_child_rows() {
         let preparing = ServerIndexStatus {
             indexing: true,
             prepared: Some(512),

@@ -31,8 +31,8 @@
 #[cfg(unix)]
 #[path = "mcp_proxy/dependency_query.rs"]
 mod dependency_query;
-#[path = "mcp_proxy/extra_profiles.rs"]
-mod extra_profiles;
+#[path = "mcp_proxy/project_profiles.rs"]
+mod project_profiles;
 use crate::global_api;
 use crate::harness;
 use crate::live_engine_gate;

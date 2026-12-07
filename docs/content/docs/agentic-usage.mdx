@@ -233,9 +233,9 @@ default. A worktree generation inherits source and search facts and records repl
 deletions. Git history retains up to three additional first-parent commits from each live worktree
 outside the default branch's history, or selects releases when configured to do so.
 [`rift index info`](/docs/cli#rift-index-info) lists the project of the current folder, then
-each profile and `[mcp.extra]` project it serves as a child row named by its registration name.
+each profile and project it serves as a child row named by its registration name.
 `rift index info --all` lists every project folder `rift mcp` serves from the current folder: the
-workspace, its worktrees, its profiles, each `[mcp.extra]` project, and that project's worktrees
+workspace, its worktrees, its profiles, each `[projects]` entry, and that project's worktrees
 and profiles. Each row shows the server's indexing phase (`discovering`, `preparing`, or
 `assembling`), file progress, recent rate and time left when the server reports them, the size of
 every file in the folder's `.rift/` state except the worktrees Rift checks out under

@@ -102,8 +102,8 @@ for the accepted project and dependency contexts. `:paths "src/**"` selects one 
 glob, equivalent to `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts
 `include` and `exclude` lists for several globs. `:packages` and `:change` carry their
 structured values as `rdf:JSON` literals. `:rev` selects a supported
-committed revision. Accepted `local@name` and `local@name:profile` contexts select an extra
-project or profile. `SERVICE :flows` reads `local`.
+committed revision. Accepted `local@name` and `local@name:profile` contexts select a
+registered project or one of its profiles. `SERVICE :flows` reads `local`.
 
 `:packages` names releases beside the ones the workspace depends on. Each entry names its
 `manager`, `registry`, and `name`, and an optional exact `version`. Without one, the newest
@@ -290,8 +290,8 @@ later declarations. The server refuses a tree revision once the index serves ano
 
 <span id="symbols-scope" />
 
-A named local identity such as `rift://symbol/local@sdk/~/rust/docs_sdk#load_config` selects an
-extra project accepted by the connection.
+A named local identity such as `rift://symbol/local@sdk/~/rust/docs_sdk#load_config` selects a
+project registered under `[projects]` and accepted by the connection.
 
 A package or runtime identity names a symbol across releases. Use
 `:registry "npmjs.org"` inside `SERVICE :search` to select that registry. To read a

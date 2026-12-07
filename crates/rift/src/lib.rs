@@ -60,10 +60,10 @@ enum CliCommand {
         /// Forwards text and structured tool answers with `all`, and text alone with `text`.
         #[arg(long, value_enum, default_value_t = mcp::OutputMode::Text, value_name = "MODE")]
         output: mcp::OutputMode,
-        /// Adds a local project for this connection as `name=path`, replacing a saved
-        /// registration of the same name.
-        #[arg(long, value_name = "NAME=PATH")]
-        extra: Vec<String>,
+        /// Adds a project for this connection as `name=path`, replacing a saved `[projects]`
+        /// entry of the same name.
+        #[arg(long = "project", value_name = "NAME=PATH")]
+        projects: Vec<String>,
     },
     /// Build and inspect the local workspace index.
     Index {
@@ -689,12 +689,12 @@ async fn run(
                 .map(Some)
                 .map_err(CliError::Config)
         }
-        Some(CliCommand::Mcp { output, extra }) => {
+        Some(CliCommand::Mcp { output, projects }) => {
             rift_mcp::serve_proxy(
                 Path::new("."),
                 BUILD_CHECKOUT,
                 output.into(),
-                &extra,
+                &projects,
                 std::env::home_dir().as_deref(),
             )
             .await

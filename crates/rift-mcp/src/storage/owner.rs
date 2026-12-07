@@ -135,16 +135,16 @@ mod tests {
         let profile = SymbolNamespace::ProfileLocal {
             name: "docs".to_owned(),
         };
-        let extra = SymbolNamespace::NamedLocal {
+        let named = SymbolNamespace::NamedLocal {
             name: "docs".to_owned(),
         };
         assert_ne!(
             workspace_state_directory(root.path(), &profile).expect("profile storage"),
-            workspace_state_directory(root.path(), &extra).expect("extra storage"),
+            workspace_state_directory(root.path(), &named).expect("named storage"),
         );
         assert_ne!(
             workspace_identity(root.path(), &profile).expect("profile history"),
-            workspace_identity(root.path(), &extra).expect("extra history"),
+            workspace_identity(root.path(), &named).expect("named history"),
         );
         for owner in [
             SymbolNamespace::Runtime {

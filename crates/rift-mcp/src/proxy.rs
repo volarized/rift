@@ -69,8 +69,8 @@ mod candidates;
 mod identity;
 mod query;
 pub(crate) use candidates::normalized_params;
-mod extra;
 mod http_client;
+mod projects;
 pub(crate) use candidates::captured_expiry;
 pub(crate) use http_client::encode_bounded;
 
@@ -105,7 +105,7 @@ pub async fn serve_proxy(
     root: &Path,
     checkout: BuildCheckout,
     output: OutputPolicy,
-    extra: &[String],
+    projects: &[String],
     home: Option<&Path>,
 ) -> Result<(), RiftError> {
     rift_tracing::info!(
@@ -115,8 +115,9 @@ pub async fn serve_proxy(
         "MCP proxy starting"
     );
     let configuration = rift_server::load_configuration(root)?;
-    let registrations = extra::Registrations::accept(root, &configuration.mcp, extra, home)?
-        .with_profiles(root, &configuration)?;
+    let registrations =
+        projects::Registrations::accept(root, &configuration.projects, projects, home)?
+            .with_profiles(root, &configuration)?;
     let identity = crate::identity::product_identity(checkout)
         .await
         .map_err(|error| errors::mcp::proxy_identity_failed().source(error).error())?;
@@ -129,7 +130,7 @@ pub async fn serve_proxy(
 }
 
 /// The projects a proxy started at `root` serves besides `root` itself, by registration
-/// name: the primary project's profiles, each saved extra project, and each extra project's
+/// name: the primary project's profiles, each saved registered project, and each registered project's
 /// own profiles, ordered by name.
 ///
 /// # Errors
@@ -140,7 +141,7 @@ pub(crate) fn served_projects(
     home: Option<&Path>,
 ) -> Result<Vec<(String, std::path::PathBuf)>, RiftError> {
     let configuration = rift_server::load_configuration(root)?;
-    let registrations = extra::Registrations::accept(root, &configuration.mcp, &[], home)?
+    let registrations = projects::Registrations::accept(root, &configuration.projects, &[], home)?
         .with_profiles(root, &configuration)?;
     Ok(registrations
         .entries()
@@ -235,7 +236,7 @@ struct RiftProxy {
     /// here, not on the upstream slot, so a reconnect keeps it.
     output: OutputPolicy,
     /// Named roots retained for this connection, including reconnects.
-    extra: Arc<extra::Registrations>,
+    registrations: Arc<projects::Registrations>,
     backends: Arc<BTreeMap<String, RiftProxy>>,
     candidate_views: Arc<candidates::CandidateViews>,
     query_routes: Arc<query::QueryRoutes>,
@@ -337,9 +338,9 @@ impl RiftProxy {
             identity,
             output,
             &server,
-            extra::Registrations::accept(
+            projects::Registrations::accept(
                 root,
-                &rift_protocol::configuration::McpConfiguration::default(),
+                &rift_protocol::configuration::ProjectsConfiguration::default(),
                 &[],
                 None,
             )
@@ -352,9 +353,9 @@ impl RiftProxy {
         identity: ProductIdentity,
         output: OutputPolicy,
         server: &ServerConfiguration,
-        extra: extra::Registrations,
+        registrations: projects::Registrations,
     ) -> Self {
-        let backends = extra
+        let backends = registrations
             .entries()
             .map(|(name, root)| {
                 let mut backend = Self::for_owner(
@@ -375,8 +376,8 @@ impl RiftProxy {
             output,
             forward_budget(server),
         );
-        proxy.accepted_root = extra.primary_root().map(Arc::from);
-        proxy.extra = Arc::new(extra);
+        proxy.accepted_root = registrations.primary_root().map(Arc::from);
+        proxy.registrations = Arc::new(registrations);
         proxy.backends = Arc::new(backends);
         proxy
     }
@@ -397,7 +398,7 @@ impl RiftProxy {
             advertised: Arc::new(std::sync::Mutex::new(None)),
             forward_budget,
             output,
-            extra: Arc::new(extra::Registrations::default()),
+            registrations: Arc::new(projects::Registrations::default()),
             backends: Arc::new(BTreeMap::new()),
             candidate_views: Arc::new(candidates::CandidateViews::default()),
             query_routes: Arc::new(query::QueryRoutes::default()),
@@ -458,7 +459,7 @@ impl RiftProxy {
         }
         if traversal.is_none()
             && matches!(scope, Some(rift_protocol::read::SearchScope::All))
-            && self.extra.names().next().is_some()
+            && self.registrations.names().next().is_some()
         {
             return errors::server::read_unavailable()
                 .operation(request.name.as_ref())
@@ -479,7 +480,7 @@ impl RiftProxy {
                 }
                 self.backends
                     .get(&name)
-                    .ok_or_else(|| self.extra.refusal(&name, &request.name, "scope"))
+                    .ok_or_else(|| self.registrations.refusal(&name, &request.name, "scope"))
             }
             _ => Ok(self),
         }
@@ -4019,24 +4020,27 @@ mod tests {
         Ok(())
     }
 
-    fn named_proxy(root: &std::path::Path, extra_root: &std::path::Path) -> TestResult<RiftProxy> {
-        let mut saved = rift_protocol::configuration::McpConfiguration::default();
-        saved.extra.insert(
+    fn named_proxy(
+        root: &std::path::Path,
+        registered_root: &std::path::Path,
+    ) -> TestResult<RiftProxy> {
+        let mut saved = rift_protocol::configuration::ProjectsConfiguration::default();
+        saved.insert(
             "sample".to_owned(),
-            extra_root.to_string_lossy().into_owned(),
+            registered_root.to_string_lossy().into_owned(),
         );
-        let extra = super::extra::Registrations::accept(root, &saved, &[], None)?;
+        let registrations = super::projects::Registrations::accept(root, &saved, &[], None)?;
         Ok(RiftProxy::with_configuration(
             root,
             test_identity(),
             OutputPolicy::All,
             &rift_protocol::configuration::ServerConfiguration::default(),
-            extra,
+            registrations,
         ))
     }
 
     #[tokio::test]
-    async fn an_extra_project_with_a_published_index_stays_readable_while_root_prepares_again()
+    async fn a_registered_project_with_a_published_index_stays_readable_while_root_prepares_again()
     -> TestResult {
         use rmcp::ServiceExt as _;
         let primary = tempfile::tempdir()?;
@@ -4047,14 +4051,14 @@ mod tests {
         )
         .await?;
         let root_control = preparing.clone();
-        let extra = tempfile::tempdir()?;
-        crate::server::hermetic_workspace(extra.path(), "")?;
+        let registered = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(registered.path(), "")?;
         std::fs::write(
-            extra.path().join("index.ts"),
+            registered.path().join("index.ts"),
             "export function known() { return 1; }\n",
         )?;
         let server = crate::server::RiftMcp::build_settled(
-            extra.path(),
+            registered.path(),
             rift_index::WorkspaceIndexLimits::default(),
         )
         .await?;
@@ -4062,7 +4066,7 @@ mod tests {
         // lexical commit lands; until then they answer that the index is preparing.
         root_control.lexical_committed().await?;
         server.lexical_committed().await?;
-        let proxy = named_proxy(primary.path(), extra.path())?;
+        let proxy = named_proxy(primary.path(), registered.path())?;
         let (root_half, root_client) = tokio::io::duplex(64 * 1024);
         let (root_serving, root_running) = tokio::join!(
             Box::pin(preparing.serve(root_half)),
@@ -4073,21 +4077,21 @@ mod tests {
             running: root_running?,
             generation: 0,
         });
-        let (extra_half, extra_client) = tokio::io::duplex(64 * 1024);
-        let (extra_serving, extra_running) = tokio::join!(
-            Box::pin(server.serve(extra_half)),
-            Box::pin(().serve(extra_client))
+        let (project_half, project_client) = tokio::io::duplex(64 * 1024);
+        let (project_serving, project_running) = tokio::join!(
+            Box::pin(server.serve(project_half)),
+            Box::pin(().serve(project_client))
         );
-        let extra_serving = extra_serving?;
+        let project_serving = project_serving?;
         proxy
             .backends
             .get("sample")
-            .ok_or("extra backend")?
+            .ok_or("registered backend")?
             .upstream
             .lock()
             .await
             .connected = Some(Upstream {
-            running: extra_running?,
+            running: project_running?,
             generation: 0,
         });
         let request =
@@ -4113,26 +4117,26 @@ mod tests {
                 assert_eq!(&value, previous);
             }
             previous = Some(value);
-            assert_extra_reads(&proxy, known).await?;
+            assert_project_reads(&proxy, known).await?;
             // Control: the root itself is preparing, so its own read answers unavailable.
             let value = root_search(&proxy).await?;
             if again {
                 assert_eq!(
                     value,
                     json!({"outcome": "unavailable", "reason": "index_preparing"}),
-                    "the root reads its preparation while the extra project answers"
+                    "the root reads its preparation while the registered project answers"
                 );
             } else {
                 assert_ne!(value["outcome"], "unavailable", "{value}");
             }
         }
         root_serving.cancel().await?;
-        extra_serving.cancel().await?;
+        project_serving.cancel().await?;
         Ok(())
     }
 
-    /// Asserts the extra project's edges and search answer for `known` through `proxy`.
-    async fn assert_extra_reads(proxy: &RiftProxy, known: &str) -> TestResult {
+    /// Asserts the registered project's edges and search answer for `known` through `proxy`.
+    async fn assert_project_reads(proxy: &RiftProxy, known: &str) -> TestResult {
         for (tool, arguments) in [
             ("edges", json!({"fqdn": known})),
             (
@@ -4188,14 +4192,15 @@ mod tests {
         std::fs::create_dir(root.join("docs"))?;
         let configuration: rift_protocol::configuration::WorkspaceConfiguration =
             serde_json::from_value(json!({"profiles":{"docs":{"root":"docs"}}}))?;
-        let extra = super::extra::Registrations::accept(root, &configuration.mcp, &[], None)?
-            .with_profiles(root, &configuration)?;
+        let registrations =
+            super::projects::Registrations::accept(root, &configuration.projects, &[], None)?
+                .with_profiles(root, &configuration)?;
         Ok(RiftProxy::with_configuration(
             root,
             test_identity(),
             OutputPolicy::All,
             &configuration.server,
-            extra,
+            registrations,
         ))
     }
 
@@ -4278,10 +4283,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extra_pattern_search_retains_identity_and_source() -> TestResult {
+    async fn project_pattern_search_retains_identity_and_source() -> TestResult {
         let primary = tempfile::tempdir()?;
-        let extra = tempfile::tempdir()?;
-        let proxy = named_proxy(primary.path(), extra.path())?;
+        let registered = tempfile::tempdir()?;
+        let proxy = named_proxy(primary.path(), registered.path())?;
         let upstream = connect_selected_upstream(&proxy, "sample").await?;
         let request = selected_pattern("beacon", "local@sample")?;
         let CallToolResponse::Complete(answer) = proxy
@@ -4349,11 +4354,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extra_pattern_search_refuses_successful_text_without_structured_result() -> TestResult
+    async fn project_pattern_search_refuses_successful_text_without_structured_result() -> TestResult
     {
         let primary = tempfile::tempdir()?;
-        let extra = tempfile::tempdir()?;
-        let proxy = named_proxy(primary.path(), extra.path())?;
+        let registered = tempfile::tempdir()?;
+        let proxy = named_proxy(primary.path(), registered.path())?;
         let upstream = connect_selected_upstream(&proxy, "sample").await?;
         let request = selected_pattern("plain", "local@sample")?;
         let error = proxy
@@ -4371,30 +4376,31 @@ mod tests {
         Ok(())
     }
 
-    /// A primary proxy with one extra project `sample` whose own `rift.toml` defines `docs`.
-    fn extra_profile_proxy(
+    /// A primary proxy with one registered project `sample` whose own `rift.toml` defines `docs`.
+    fn project_profile_proxy(
         root: &std::path::Path,
-        extra_root: &std::path::Path,
+        registered_root: &std::path::Path,
     ) -> TestResult<RiftProxy> {
-        std::fs::create_dir_all(extra_root.join(".git"))?;
-        std::fs::create_dir_all(extra_root.join("docs"))?;
+        std::fs::create_dir_all(registered_root.join(".git"))?;
+        std::fs::create_dir_all(registered_root.join("docs"))?;
         std::fs::write(
-            extra_root.join("rift.toml"),
+            registered_root.join("rift.toml"),
             "[profiles.docs]\nroot = 'docs'\n",
         )?;
         let mut configuration = rift_protocol::configuration::WorkspaceConfiguration::default();
-        configuration.mcp.extra.insert(
+        configuration.projects.insert(
             "sample".to_owned(),
-            extra_root.to_string_lossy().into_owned(),
+            registered_root.to_string_lossy().into_owned(),
         );
-        let extra = super::extra::Registrations::accept(root, &configuration.mcp, &[], None)?
-            .with_profiles(root, &configuration)?;
+        let registrations =
+            super::projects::Registrations::accept(root, &configuration.projects, &[], None)?
+                .with_profiles(root, &configuration)?;
         Ok(RiftProxy::with_configuration(
             root,
             test_identity(),
             OutputPolicy::All,
             &configuration.server,
-            extra,
+            registrations,
         ))
     }
 
@@ -4404,8 +4410,8 @@ mod tests {
     #[tokio::test]
     async fn a_package_syntax_elements_symbol_reaches_the_primary_server_unchanged() -> TestResult {
         let primary = tempfile::tempdir()?;
-        let extra = tempfile::tempdir()?;
-        let proxy = extra_profile_proxy(primary.path(), extra.path())?;
+        let registered = tempfile::tempdir()?;
+        let proxy = project_profile_proxy(primary.path(), registered.path())?;
         for id in [
             "rift://symbol/cargo/demo/~/rust/demo#beacon",
             "rift://symbol/stdlib/cpython/~/python/builtins#len",
@@ -4428,8 +4434,8 @@ mod tests {
     async fn a_syntax_elements_symbol_selects_its_owner_backend_and_dispatches_a_local_identity()
     -> TestResult {
         let primary = tempfile::tempdir()?;
-        let extra = tempfile::tempdir()?;
-        let proxy = extra_profile_proxy(primary.path(), extra.path())?;
+        let registered = tempfile::tempdir()?;
+        let proxy = project_profile_proxy(primary.path(), registered.path())?;
         let id = "rift://symbol/local@sample:docs/~/rust/app#beacon";
         let request = CallToolRequestParams::new("facets").with_arguments(serde_json::from_value(
             json!({"fqdn": id, "page": 2, "max_results": 10}),
@@ -4440,7 +4446,7 @@ mod tests {
 
         assert_eq!(
             backend.root.as_ref(),
-            extra.path().join("docs").canonicalize()?.as_path()
+            registered.path().join("docs").canonicalize()?.as_path()
         );
         let arguments = upstream.arguments.ok_or("dispatched arguments")?;
         assert_eq!(
@@ -4471,17 +4477,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extra_profile_scope_and_identity_select_the_profile_backend() -> TestResult {
+    async fn project_profile_scope_and_identity_select_the_profile_backend() -> TestResult {
         let primary = tempfile::tempdir()?;
-        let extra = tempfile::tempdir()?;
-        let proxy = extra_profile_proxy(primary.path(), extra.path())?;
+        let registered = tempfile::tempdir()?;
+        let proxy = project_profile_proxy(primary.path(), registered.path())?;
         let scoped = CallToolRequestParams::new("search").with_arguments(serde_json::from_value(
             json!({"scope": "local@sample:docs"}),
         )?);
         let backend = proxy.call_backend(&scoped)?;
         assert_eq!(
             backend.root.as_ref(),
-            extra.path().join("docs").canonicalize()?.as_path()
+            registered.path().join("docs").canonicalize()?.as_path()
         );
         assert_eq!(
             backend.owner,
@@ -4491,7 +4497,7 @@ mod tests {
             .with_arguments(serde_json::from_value(json!({"scope": "local@sample"}))?);
         assert_eq!(
             proxy.call_backend(&primary_scope)?.root.as_ref(),
-            extra.path().canonicalize()?.as_path()
+            registered.path().canonicalize()?.as_path()
         );
         let owner = rift_protocol::identity::SymbolNamespace::NamedProfileLocal {
             project: "sample".to_owned(),
@@ -4554,16 +4560,16 @@ mod tests {
         for backend in proxy.backends.values() {
             assert_eq!(backend.upstream.lock().await.generation_next, 0);
         }
-        assert!(!extra.path().join(".rift").exists());
+        assert!(!registered.path().join(".rift").exists());
         Ok(())
     }
 
     #[tokio::test]
-    async fn extra_profile_pattern_search_qualifies_identities_with_the_profile_owner() -> TestResult
-    {
+    async fn project_profile_pattern_search_qualifies_identities_with_the_profile_owner()
+    -> TestResult {
         let primary = tempfile::tempdir()?;
-        let extra = tempfile::tempdir()?;
-        let proxy = extra_profile_proxy(primary.path(), extra.path())?;
+        let registered = tempfile::tempdir()?;
+        let proxy = project_profile_proxy(primary.path(), registered.path())?;
         let upstream = connect_selected_upstream(&proxy, "sample:docs").await?;
         let request = selected_pattern("beacon", "local@sample:docs")?;
         let CallToolResponse::Complete(answer) = proxy
@@ -4592,9 +4598,9 @@ mod tests {
     {
         for (scope, key) in [("local@sample", "sample"), ("local:docs", ":docs")] {
             let primary = tempfile::tempdir()?;
-            let extra = tempfile::tempdir()?;
+            let registered = tempfile::tempdir()?;
             let mut proxy = if key == "sample" {
-                named_proxy(primary.path(), extra.path())?
+                named_proxy(primary.path(), registered.path())?
             } else {
                 profile_proxy(primary.path())?
             };
@@ -4645,14 +4651,14 @@ mod tests {
     #[tokio::test]
     async fn named_backend_retains_root_owner_and_independent_connection_state() -> TestResult {
         let primary = tempfile::tempdir()?;
-        let extra = tempfile::tempdir()?;
-        let proxy = named_proxy(primary.path(), extra.path())?;
+        let registered = tempfile::tempdir()?;
+        let proxy = named_proxy(primary.path(), registered.path())?;
         let request = CallToolRequestParams::new("search")
             .with_arguments(serde_json::from_value(json!({"scope": "local@sample"}))?);
         let backend = proxy.call_backend(&request)?;
         assert_eq!(
             backend.root.as_ref(),
-            extra.path().canonicalize()?.as_path()
+            registered.path().canonicalize()?.as_path()
         );
         assert_eq!(
             backend.owner,
@@ -4664,7 +4670,7 @@ mod tests {
         assert_eq!(proxy.upstream.lock().await.generation_next, 0);
         assert_eq!(backend.upstream.lock().await.generation_next, 0);
         assert!(!primary.path().join(".rift").exists());
-        assert!(!extra.path().join(".rift").exists());
+        assert!(!registered.path().join(".rift").exists());
         Ok(())
     }
 
@@ -4712,14 +4718,14 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn named_get_keeps_typed_ids_and_the_accepted_root_after_extra_root_retargets()
+    async fn named_get_keeps_typed_ids_and_the_accepted_root_after_registered_root_retargets()
     -> TestResult {
         use std::os::unix::fs::symlink;
         use tokio::io::AsyncWriteExt as _;
         let primary = tempfile::tempdir()?;
         let first = tempfile::tempdir()?;
         let second = tempfile::tempdir()?;
-        let registration_path = primary.path().join("extra");
+        let registration_path = primary.path().join("registered");
         symlink(first.path(), &registration_path)?;
         let mut proxy = named_proxy(primary.path(), &registration_path)?;
         let backend = proxy.backends.get("sample").ok_or("accepted backend")?;
@@ -4809,8 +4815,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn named_walk_keeps_order_and_the_accepted_root_after_extra_root_retargets() -> TestResult
-    {
+    async fn named_walk_keeps_order_and_the_accepted_root_after_registered_root_retargets()
+    -> TestResult {
         use std::os::unix::fs::symlink;
         use tokio::io::AsyncWriteExt as _;
         let primary = tempfile::tempdir()?;
@@ -4899,8 +4905,8 @@ mod tests {
     #[tokio::test]
     async fn unknown_or_conflicting_named_scope_never_leases_a_backend() -> TestResult {
         let primary = tempfile::tempdir()?;
-        let extra = tempfile::tempdir()?;
-        let proxy = named_proxy(primary.path(), extra.path())?;
+        let registered = tempfile::tempdir()?;
+        let proxy = named_proxy(primary.path(), registered.path())?;
         let id = rift_protocol::identity::SymbolFqdn::new(
             rift_protocol::identity::SymbolNamespace::Local,
             &rift_protocol::read::Language::from_identity_segment("rust")
@@ -4931,7 +4937,7 @@ mod tests {
             0
         );
         assert!(!primary.path().join(".rift").exists());
-        assert!(!extra.path().join(".rift").exists());
+        assert!(!registered.path().join(".rift").exists());
         Ok(())
     }
 

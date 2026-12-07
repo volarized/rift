@@ -1,4 +1,4 @@
-//! Profiles an extra project defines in its own `rift.toml`, through the binary MCP proxy.
+//! Profiles a registered project defines in its own `rift.toml`, through the binary MCP proxy.
 
 use std::collections::BTreeMap;
 
@@ -14,7 +14,7 @@ use crate::harness::{
 };
 
 const PRIMARY_SOURCE: &str = "pub fn beacon() -> u32 { 11 }";
-const EXTRA_SOURCE: &str = "pub fn beacon() -> u32 { 22 }";
+const PROJECT_SOURCE: &str = "pub fn beacon() -> u32 { 22 }";
 const PROFILE_SOURCE: &str = "pub fn beacon() -> u32 { 33 }";
 const MANIFEST: &str =
     "[package]\nname=\"profile_fixture\"\nversion=\"1.0.0\"\n[lib]\npath=\"lib.rs\"\n";
@@ -72,21 +72,24 @@ async fn require_unregistered_scope(
     Ok(())
 }
 
-/// One extra project registration serves its primary tree and each of its own profiles.
+/// One project registration serves its primary tree and each of its own profiles.
 #[tokio::test]
-async fn extra_project_profiles_serve_distinct_scopes_through_one_connection() -> TestResult {
-    let extra = laid_out_workspace(
+async fn project_profiles_serve_distinct_scopes_through_one_connection() -> TestResult {
+    let registered = laid_out_workspace(
         &[
             ("Cargo.toml", MANIFEST),
-            ("lib.rs", &format!("{EXTRA_SOURCE}\n")),
+            ("lib.rs", &format!("{PROJECT_SOURCE}\n")),
             ("docs/Cargo.toml", MANIFEST),
             ("docs/lib.rs", &format!("{PROFILE_SOURCE}\n")),
         ],
         "[profiles.docs]\nroot = 'docs'\n",
     )?;
-    let extra_root = extra.path().canonicalize()?;
-    let docs = extra_root.join("docs");
-    let registration = format!("[mcp.extra]\nother = '{}'\n", extra_root.to_string_lossy());
+    let registered_root = registered.path().canonicalize()?;
+    let docs = registered_root.join("docs");
+    let registration = format!(
+        "[projects]\nother = '{}'\n",
+        registered_root.to_string_lossy()
+    );
     let primary = laid_out_workspace(
         &[
             ("Cargo.toml", MANIFEST),
@@ -96,9 +99,9 @@ async fn extra_project_profiles_serve_distinct_scopes_through_one_connection() -
     )?;
     let root = primary.path();
     let _primary_stop = StopOnDrop::new(root);
-    let _extra_stop = StopOnDrop::new(&extra_root);
+    let _registered_stop = StopOnDrop::new(&registered_root);
     let _docs_stop = StopOnDrop::new(&docs);
-    for project in [&extra_root, &docs] {
+    for project in [&registered_root, &docs] {
         let warm = proxy_client(project).await?;
         await_workspace_ready(&warm).await?;
         warm.cancel().await?;
@@ -106,13 +109,16 @@ async fn extra_project_profiles_serve_distinct_scopes_through_one_connection() -
     let client = proxy_client(root).await?;
     await_workspace_ready(&client).await?;
 
-    let extra_hits = beacons(&client, "local@other").await?;
+    let project_hits = beacons(&client, "local@other").await?;
     assert_eq!(
-        extra_hits.keys().collect::<Vec<_>>(),
+        project_hits.keys().collect::<Vec<_>>(),
         ["local@other"],
-        "the extra project leaves its profile folder to the profile"
+        "the registered project leaves its profile folder to the profile"
     );
-    assert_eq!(extra_hits["local@other"].1.as_deref(), Some(EXTRA_SOURCE));
+    assert_eq!(
+        project_hits["local@other"].1.as_deref(),
+        Some(PROJECT_SOURCE)
+    );
     let profile_hits = beacons(&client, "local@other:docs").await?;
     let (profile_id, profile_source) = &profile_hits["local@other:docs"];
     assert_eq!(profile_hits.len(), 1);
@@ -184,7 +190,7 @@ async fn assert_exact_profile_reads(
     let found = proxied_call(client, "symbols", &json!({"fqdn":profile_id})).await?;
     let found: SymbolResult = serde_json::from_value(found)?;
     let SymbolResult::Found(found) = found else {
-        return Err("extra profile symbol unavailable".into());
+        return Err("project profile symbol unavailable".into());
     };
     let symbol = &found.symbol;
     let declarations = &found.declarations;

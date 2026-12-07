@@ -51,7 +51,7 @@ pub enum LspRecommendationStatus {
         install: String,
         /// Native shell command that selects the installed executable.
         command: String,
-        /// Primary project, root-defined profile, or extra workspace selected by the command.
+        /// Primary project, root-defined profile, or project selected by the command.
         scope: SearchScope,
     },
     /// Installed executable and a command accepted by `rift config set`.
@@ -60,7 +60,7 @@ pub enum LspRecommendationStatus {
         program: String,
         /// Native shell command that applies the recommendation.
         command: String,
-        /// Primary project, root-defined profile, or extra workspace selected by the command.
+        /// Primary project, root-defined profile, or project selected by the command.
         scope: SearchScope,
     },
     /// No installed supported executable was found, and this build links in an engine for
@@ -70,7 +70,7 @@ pub enum LspRecommendationStatus {
         engine: EmbeddedEngine,
         /// Native shell command that applies the recommendation.
         command: String,
-        /// Primary project, root-defined profile, or extra workspace selected by the command.
+        /// Primary project, root-defined profile, or project selected by the command.
         scope: SearchScope,
     },
 }
@@ -287,7 +287,7 @@ fn registration_roots(
     let path = root.join("rift.toml");
     let mut roots = BTreeMap::new();
     let mut seen = BTreeSet::new();
-    for (name, saved) in &configuration.mcp.extra {
+    for (name, saved) in &configuration.projects {
         let project = registered_project_root(root, saved)?;
         if project == root || !project.is_dir() || !seen.insert(project.clone()) {
             return Err(invalid(
@@ -301,7 +301,7 @@ fn registration_roots(
         if !seen.insert(project.clone()) {
             return Err(invalid(
                 &path,
-                "profiles and extra projects must name distinct folders",
+                "profiles and registered projects must name distinct folders",
             ));
         }
         roots.insert(format!("#{name}"), project);
@@ -664,19 +664,19 @@ fn decisions(
             .selection(&project, search, &configuration.dependencies)
             .or_else(|| candidate.missing(&project, &relative))
         {
-            let extra = registered
+            let named = registered
                 .iter()
                 .find(|(name, path)| !name.starts_with('#') && **path == project);
             let scope = if relative == "." {
                 SearchScope::Local
-            } else if let Some((name, _)) = extra {
+            } else if let Some((name, _)) = named {
                 SearchScope::NamedLocal { name: name.clone() }
             } else {
                 SearchScope::ProfileLocal {
                     name: profile_name(&relative, &mut registrations),
                 }
             };
-            let directory = extra.map(|_| project.clone());
+            let directory = named.map(|_| project.clone());
             Outcome::Selected {
                 selected,
                 scope,
@@ -990,17 +990,17 @@ mod tests {
     }
 
     #[test]
-    fn profile_and_extra_registration_keep_same_name_distinct_and_refuse_shared_root()
+    fn profile_and_project_registration_keep_same_name_distinct_and_refuse_shared_root()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let extra = tempfile::tempdir()?;
+        let registered = tempfile::tempdir()?;
         std::fs::create_dir(root.path().join("docs"))?;
         let profile_root = root.path().join("docs").canonicalize()?;
-        let extra_root = extra.path().canonicalize()?;
+        let registered_root = registered.path().canonicalize()?;
         let mut configuration: WorkspaceConfiguration =
             serde_json::from_value(serde_json::json!({
                 "profiles":{"docs":{"root":"docs"}},
-                "mcp":{"extra":{"docs":extra_root.to_string_lossy()}}
+                "projects":{"docs":registered_root.to_string_lossy()}
             }))?;
         configuration
             .validate()
@@ -1010,20 +1010,23 @@ mod tests {
             inputs.registered_projects().get("#docs"),
             Some(&profile_root)
         );
-        assert_eq!(inputs.registered_projects().get("docs"), Some(&extra_root));
+        assert_eq!(
+            inputs.registered_projects().get("docs"),
+            Some(&registered_root)
+        );
         assert_eq!(inputs.registered_projects().len(), 2);
-        configuration.mcp.extra.insert(
+        configuration.projects.insert(
             "docs".to_owned(),
             profile_root.to_string_lossy().into_owned(),
         );
         let error = LspRecommendationInputs::new(root.path(), configuration)
             .err()
-            .ok_or("profile and extra must not share one root")?;
+            .ok_or("profile and project must not share one root")?;
         assert_eq!(error.slug(), errors::core::configuration_invalid::SLUG);
         let context: BTreeMap<_, _> = error.context().collect();
         assert_eq!(
             context.get("detail").map(String::as_str),
-            Some("profiles and extra projects must name distinct folders")
+            Some("profiles and registered projects must name distinct folders")
         );
         Ok(())
     }

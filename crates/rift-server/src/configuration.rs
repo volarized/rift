@@ -91,7 +91,7 @@ fn accept_root(
 ) -> Result<WorkspaceConfiguration, RiftError> {
     let configuration = accept_workspace(document, environment)?;
     validate_profile_roots(root, &configuration)?;
-    let nested = nested_extra_folders(root, &configuration);
+    let nested = nested_project_folders(root, &configuration);
     let configuration = configuration
         .with_profile_exclusions()
         .with_folder_exclusions(&nested);
@@ -158,7 +158,7 @@ pub fn profile_roots(
         {
             return Err(profile_invalid(
                 name,
-                "profile root crosses a repository boundary; register the project in mcp.extra",
+                "profile root crosses a repository boundary; register the project under [projects]",
             ));
         }
         if roots
@@ -175,15 +175,14 @@ pub fn profile_roots(
     Ok(roots)
 }
 
-/// Folders of saved `[mcp.extra]` registrations that lie below the primary root.
+/// Folders of saved `[projects]` registrations that lie below the primary root.
 ///
 /// The primary project leaves these folders to their registrations, so each source
 /// file is served once. A registration whose path does not resolve holds no folder
 /// below the root; the proxy refuses it when it registers the connection.
-fn nested_extra_folders(root: &Path, configuration: &WorkspaceConfiguration) -> Vec<String> {
+fn nested_project_folders(root: &Path, configuration: &WorkspaceConfiguration) -> Vec<String> {
     configuration
-        .mcp
-        .extra
+        .projects
         .values()
         .filter_map(|saved| {
             let canonical = crate::recommendations::registered_project_root(root, saved).ok()?;
@@ -713,7 +712,7 @@ mod profile_tests {
             "[profiles.docs]\nroot = 'docs'\n",
         )?;
         let error =
-            load_configuration(root.path()).expect_err("nested repository must use mcp.extra");
+            load_configuration(root.path()).expect_err("nested repository must use projects");
         assert!(error.to_string().contains("repository boundary"), "{error}");
         Ok(())
     }
@@ -763,7 +762,7 @@ mod profile_tests {
     }
 
     #[test]
-    fn primary_leaves_nested_extra_folders_to_their_registrations()
+    fn primary_leaves_nested_project_folders_to_their_registrations()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().join("primary");
@@ -774,7 +773,7 @@ mod profile_tests {
         std::fs::write(
             root.join("rift.toml"),
             format!(
-                "[mcp.extra]\nnested = 'vendor/app'\nsame = '{}'\noutside = '../outside'\nmissing = 'gone'\n",
+                "[projects]\nnested = 'vendor/app'\nsame = '{}'\noutside = '../outside'\nmissing = 'gone'\n",
                 absolute.display()
             ),
         )?;

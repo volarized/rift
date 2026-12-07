@@ -99,7 +99,7 @@ impl WorkspaceConfiguration {
         let profile = self.profiles.get(name)?;
         let mut selected = self.clone();
         selected.profiles.clear();
-        selected.mcp.extra.clear();
+        selected.projects.clear();
         selected.server.port = None;
         selected.server.port_range = None;
         selected.source = profile.source.clone();
@@ -162,7 +162,7 @@ pub(super) fn violation(configuration: &WorkspaceConfiguration) -> Option<Config
             None
         };
         if let Some(detail) = detail {
-            return Some(ConfigurationViolation::McpRegistrationInvalid {
+            return Some(ConfigurationViolation::RegistrationInvalid {
                 field: "profiles",
                 name: name.clone(),
                 detail,
@@ -238,7 +238,7 @@ mod tests {
         input["profiles"]
             .as_object_mut()
             .expect("profile declarations")
-            .insert("extra".to_owned(), serde_json::json!({"root": "extra"}));
+            .insert("surplus".to_owned(), serde_json::json!({"root": "surplus"}));
         let configuration: WorkspaceConfiguration = serde_json::from_value(input.clone())?;
         assert!(matches!(
             configuration.validate(),
@@ -451,8 +451,7 @@ mod tests {
         configuration.telemetry.disabled = true;
         configuration.server.port = Some(39123);
         configuration
-            .mcp
-            .extra
+            .projects
             .insert("tools".to_owned(), "../tools".to_owned());
         let mut profile = ProfileConfiguration {
             root: "docs".to_owned(),
@@ -467,7 +466,7 @@ mod tests {
         assert!(!selected.languages.contains_key("rust"));
         assert!(selected.languages.contains_key("typescript"));
         assert!(selected.profiles.is_empty());
-        assert!(selected.mcp.extra.is_empty());
+        assert!(selected.projects.is_empty());
         assert!(selected.telemetry.disabled);
         assert_eq!(selected.server.port, None);
         assert_eq!(selected.server.port_range, None);

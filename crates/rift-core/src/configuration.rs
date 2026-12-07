@@ -9,7 +9,7 @@
 //! refuses a configured program with, to the engine launch in `rift-lsp`.
 
 #[cfg(test)]
-mod mcp_registration_tests;
+mod project_registration_tests;
 
 pub use rift_protocol::configuration::is_absolute_program;
 use rift_protocol::configuration::{

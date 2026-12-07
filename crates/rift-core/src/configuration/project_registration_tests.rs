@@ -6,18 +6,18 @@ use crate::configuration::configuration_violation_error;
 #[test]
 fn saved_registration_table_passes_existing_configuration_acceptance() {
     let accepted = accept_configuration::<WorkspaceConfiguration>(
-        Some("[mcp.extra]\ncloud = '../rift-cloud'\n"),
+        Some("[projects]\ncloud = '../api'\n"),
         &ConfigurationEnvironment::default(),
     )
     .expect("existing configuration admission accepts the table");
     accepted.configuration().validate().expect("valid mapping");
-    assert_eq!(accepted.configuration().mcp.extra["cloud"], "../rift-cloud");
+    assert_eq!(accepted.configuration().projects["cloud"], "../api");
 }
 
 #[test]
 fn invalid_registration_uses_registered_configuration_error_with_entry_context() {
     let accepted = accept_configuration::<WorkspaceConfiguration>(
-        Some("[mcp.extra]\nlocal = '../app'\n"),
+        Some("[projects]\nlocal = '../app'\n"),
         &ConfigurationEnvironment::default(),
     )
     .expect("document shape accepted before value validation");
@@ -31,7 +31,7 @@ fn invalid_registration_uses_registered_configuration_error_with_entry_context()
     assert!(
         evidence
             .iter()
-            .any(|(key, value)| *key == "field" && value == "mcp.extra")
+            .any(|(key, value)| *key == "field" && value == "projects")
     );
     assert!(
         evidence

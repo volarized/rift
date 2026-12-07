@@ -23,7 +23,7 @@ pub fn configuration_violation_error(violation: &ConfigurationViolation) -> Rift
         }};
     }
     match violation {
-        ConfigurationViolation::McpRegistrationInvalid { .. }
+        ConfigurationViolation::RegistrationInvalid { .. }
         | ConfigurationViolation::LspPackageManagerLanguageInvalid { .. } => mcp_error(violation),
         ConfigurationViolation::LimitOutOfRange { .. } => {
             build!(errors::core::configuration_limit_out_of_range())
