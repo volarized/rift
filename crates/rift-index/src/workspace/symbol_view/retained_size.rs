@@ -200,13 +200,6 @@ impl WorkspaceIndex {
                 (_, tracker) = framework.get_heap_size_with_tracker(tracker);
             }
         }
-        let documents = self
-            .symbol_documents
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for file in documents.values() {
-            (_, tracker) = rift_protocol::retained_arc_slice_material(&file.documents, tracker);
-        }
         if let Some(view) = self.cached_symbol_view() {
             (_, tracker) = arc(view, tracker);
         }

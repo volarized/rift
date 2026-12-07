@@ -9,7 +9,6 @@ mod database_thread;
 mod documentation;
 mod documentation_store;
 mod language;
-mod lazy_database;
 mod lexical;
 mod located_syntax_element;
 mod producer;
@@ -21,7 +20,6 @@ mod trigram_store;
 
 mod edge;
 mod revision;
-mod vector;
 mod workspace;
 pub use workspace::WorkspaceSymbolView;
 
@@ -35,7 +33,6 @@ pub use database::{
 };
 pub use edge::{EDGES_MAX, Edge, EdgeStore};
 pub use language::{EffectiveLanguage, WorkspaceLanguagePolicy};
-pub use lazy_database::LazyDatabase;
 pub use lexical::{
     LexicalChange, LexicalIndexLimits, LexicalMatch, LexicalRanking, LexicalSearchIndex,
     LexicalStamp, PublishedIndex, RevisionScoped, is_connection_unavailable,
@@ -58,7 +55,6 @@ pub use rift_analysis::{
 };
 pub use rift_error::RiftError;
 pub use trigram_store::{PatternCandidate, PatternCandidates, TrigramBatch, UnindexedRows};
-pub use vector::{StoredVector, VectorStore};
 pub use workspace::{
     IndexRead, IndexedFile, IndexedFileSyntax, ReadableSymbol, SymbolMatch, TextSourceFile,
     TreeCapture, WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexPreparation,

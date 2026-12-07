@@ -244,7 +244,7 @@ pub struct HttpServer {
     pub(crate) repository_workspaces: Option<Arc<RepositoryWorkspaceRegistry>>,
 }
 
-/// The index and vectors databases and the metrics database of a stopped server, closed
+/// The index database and the metrics database of a stopped server, closed
 /// after its serving stopped.
 ///
 /// A caller with a log drain closes them in two steps around the drain's final flush:
@@ -259,7 +259,7 @@ pub struct DeferredDatabaseShutdown(
 );
 
 impl DeferredDatabaseShutdown {
-    /// Closes the index database, and the vectors database when it opened, then the
+    /// Closes the index database, then the
     /// metrics database, all by the shared stop deadline.
     ///
     /// # Errors
@@ -272,7 +272,7 @@ impl DeferredDatabaseShutdown {
         search.and(logs)
     }
 
-    /// Closes the index database, and the vectors database when it opened, by `deadline`.
+    /// Closes the index database by `deadline`.
     ///
     /// A failure is recorded as a `warn` record of the `storage` component, operation
     /// `database.close`, so a log drain still running writes it to the metrics database.
@@ -297,7 +297,7 @@ impl DeferredDatabaseShutdown {
                     component = "storage",
                     operation = "database.close",
                     %error,
-                    "the index or vectors database did not close"
+                    "the index database did not close"
                 );
                 errors::mcp::http_serve_failed()
                     .operation("SQLite worker shutdown")
@@ -2487,168 +2487,6 @@ mod tests {
         Ok(())
     }
 
-    /// A search index whose vectors database is still in its first open at the deadline
-    /// fails `close_search` as a SQLite worker shutdown, and records the failure as a
-    /// `database.close` warning. The test holds the open lock the open waits on, so
-    /// the open stays in flight past the deadline on every run.
-    #[tokio::test]
-    async fn a_search_close_that_outlasts_the_vectors_first_open_fails_and_records_it()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::task::{Context, Waker};
-
-        use rift_index::{DatabaseName, DatabasePool, LazyDatabase, WorkspaceDatabase};
-
-        let directory = tempfile::tempdir()?;
-        let state_directory = directory.path().join(".rift");
-        std::fs::create_dir_all(&state_directory)?;
-        let index_path = DatabaseName::Index.path(&state_directory);
-        let pool = DatabasePool::new(4, 60_000);
-        let database = WorkspaceDatabase::open(&index_path, DatabaseName::Index, pool).await?;
-        let vectors_path = DatabaseName::Vectors.path(&state_directory);
-        let vectors = Arc::new(LazyDatabase::new(
-            &vectors_path,
-            DatabaseName::Vectors,
-            None,
-        ));
-        let open_lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(DatabaseName::Vectors.open_lock_path(&state_directory))?;
-        open_lock.try_lock()?;
-        let mut opening = Box::pin(vectors.resolve(pool));
-        let first_poll =
-            std::future::Future::poll(opening.as_mut(), &mut Context::from_waker(Waker::noop()));
-        assert!(
-            first_poll.is_pending(),
-            "the held open lock keeps the open waiting"
-        );
-        let limits = rift_search::SearchIndexLimits::default();
-        let search = rift_search::SearchIndex::attached(database, Arc::clone(&vectors), limits)?;
-        let mut shutdown =
-            super::DeferredDatabaseShutdown(Some(Arc::new(search)), None, Vec::new(), None);
-        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-
-        let deadline = Instant::now() + Duration::from_millis(200);
-        let refusal = shutdown
-            .close_search(deadline)
-            .await
-            .expect_err("an open in flight outlasts the close deadline");
-        drop(recorder);
-
-        assert_eq!(refusal.slug(), errors::mcp::http_serve_failed::SLUG);
-        let rendered = refusal.to_string();
-        assert!(rendered.contains("SQLite worker shutdown"), "{rendered}");
-        let records = drain.queued_records();
-        let failed = records
-            .iter()
-            .find(|record| record.message() == "the index or vectors database did not close")
-            .ok_or("the failed close is recorded")?;
-        assert_eq!(failed.level(), "warn");
-        assert_eq!(failed.operation(), "database.close");
-        drop(opening);
-        drop(open_lock);
-        Ok(())
-    }
-
-    /// An opened vectors database keeps its file and page readings through deferred shutdown.
-    #[tokio::test]
-    async fn an_open_vectors_database_keeps_file_and_page_readings_until_shutdown_owner_drops()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use rift_index::{DatabaseName, DatabasePool, LazyDatabase, WorkspaceDatabase};
-
-        let (recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        let directory = tempfile::tempdir()?;
-        let state_directory = directory.path().join(".rift");
-        std::fs::create_dir_all(&state_directory)?;
-        let pool = DatabasePool::new(4, 60_000);
-        let database = WorkspaceDatabase::open(
-            &DatabaseName::Index.path(&state_directory),
-            DatabaseName::Index,
-            pool,
-        )
-        .await?;
-        let vectors = Arc::new(LazyDatabase::new(
-            &DatabaseName::Vectors.path(&state_directory),
-            DatabaseName::Vectors,
-            None,
-        ));
-        let opened = vectors.resolve(pool).await?;
-        assert_eq!(opened.name(), DatabaseName::Vectors);
-        drop(opened);
-
-        let search = rift_search::SearchIndex::attached(
-            database,
-            vectors,
-            rift_search::SearchIndexLimits::default(),
-        )?;
-        let mut shutdown =
-            super::DeferredDatabaseShutdown(Some(Arc::new(search)), None, Vec::new(), None);
-        shutdown
-            .close_search(Instant::now() + Duration::from_secs(5))
-            .await?;
-
-        let metrics = recorder.metrics();
-        let file_size = metrics
-            .find(
-                "sqlite.file.size",
-                &[
-                    ("db.namespace", "vectors"),
-                    ("sqlite.file.type", "database"),
-                ],
-            )
-            .ok_or("the deferred owner keeps the vectors file reading registered")?;
-        assert!(matches!(
-            file_size.value(),
-            rift_tracing::SeriesValue::Sum(bytes) if *bytes > 0.0
-        ));
-        let used_pages = metrics
-            .find(
-                "sqlite.page.count",
-                &[("db.namespace", "vectors"), ("sqlite.page.state", "used")],
-            )
-            .ok_or("the deferred owner keeps vectors used-page reading registered")?;
-        assert!(matches!(
-            used_pages.value(),
-            rift_tracing::SeriesValue::Sum(pages) if *pages > 0.0
-        ));
-        let free_pages = metrics
-            .find(
-                "sqlite.page.count",
-                &[("db.namespace", "vectors"), ("sqlite.page.state", "free")],
-            )
-            .ok_or("the deferred owner keeps vectors free-page reading registered")?;
-        assert!(matches!(
-            free_pages.value(),
-            rift_tracing::SeriesValue::Sum(pages) if *pages >= 0.0
-        ));
-
-        drop(shutdown);
-        let metrics = recorder.metrics();
-        assert!(
-            metrics
-                .find(
-                    "sqlite.file.size",
-                    &[
-                        ("db.namespace", "vectors"),
-                        ("sqlite.file.type", "database"),
-                    ],
-                )
-                .is_none(),
-            "dropping deferred shutdown releases vectors file reading"
-        );
-        assert!(
-            metrics
-                .find(
-                    "sqlite.page.count",
-                    &[("db.namespace", "vectors"), ("sqlite.page.state", "used")],
-                )
-                .is_none(),
-            "dropping deferred shutdown releases vectors page reading"
-        );
-        Ok(())
-    }
-
     /// A stop failure of the index database lands in the metrics database: another
     /// connection holds the write lock on `.rift/index` while a lexical write waits on it
     /// past the index close, so the worker's stop outlasts its deadline, and the drain's
@@ -2661,8 +2499,7 @@ mod tests {
     async fn an_index_close_behind_a_held_write_lock_is_recorded_in_the_metrics_database()
     -> Result<(), Box<dyn std::error::Error>> {
         use rift_index::{
-            DatabaseName, DatabasePool, LazyDatabase, LexicalIndexLimits, LexicalSearchIndex,
-            WorkspaceDatabase,
+            DatabaseName, DatabasePool, LexicalIndexLimits, LexicalSearchIndex, WorkspaceDatabase,
         };
 
         /// Failure bound on one wait in this case; never a way to order two events.
@@ -2704,16 +2541,8 @@ mod tests {
         })
         .await
         .map_err(|_elapsed| "the lexical write never took the write turn")?;
-        let vectors = Arc::new(LazyDatabase::new(
-            &DatabaseName::Vectors.path(&state_directory),
-            DatabaseName::Vectors,
-            None,
-        ));
-        let search = rift_search::SearchIndex::attached(
-            database,
-            vectors,
-            rift_search::SearchIndexLimits::default(),
-        )?;
+        let search =
+            rift_search::SearchIndex::attached(database, rift_index::LexicalIndexLimits::default());
         let mut shutdown =
             super::DeferredDatabaseShutdown(Some(Arc::new(search)), None, Vec::new(), None);
 

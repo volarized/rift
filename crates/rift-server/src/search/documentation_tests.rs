@@ -5,7 +5,7 @@ use rift_index::{LexicalIndexLimits, WorkspaceIndexLimits};
 use rift_protocol::configuration::{HistoryConfiguration, RankingConfiguration};
 use rift_protocol::read::{ReadWarning, SearchHit, SearchParams, SearchResult, SymbolLookupParams};
 use rift_ranking::{ParsedQuery, QueryPhase, RankingInput, RankingWeights};
-use rift_search::{RevisionScoped, SearchIndex, SearchIndexLimits};
+use rift_search::{RevisionScoped, SearchIndex};
 use serde_json::json;
 
 use super::{ReadService, SearchHitTarget, StoreAnswer};
@@ -30,13 +30,7 @@ fn service(root: &std::path::Path) -> TestResult<ReadService> {
 async fn stored(root: &std::path::Path, service: &ReadService) -> TestResult<SearchIndex> {
     let state = root.join("search.db");
     std::fs::create_dir_all(&state)?;
-    let store = SearchIndex::open(
-        &state,
-        SearchIndexLimits::builder(LexicalIndexLimits::default())
-            .disable_vector()
-            .build(),
-    )
-    .await?;
+    let store = SearchIndex::open(&state, LexicalIndexLimits::default()).await?;
     store
         .replace_lexical_with_documentation(
             &service.index_documents(),
@@ -53,13 +47,7 @@ async fn stored_without_documentation(
 ) -> TestResult<SearchIndex> {
     let state = root.join("baseline.db");
     std::fs::create_dir_all(&state)?;
-    let store = SearchIndex::open(
-        &state,
-        SearchIndexLimits::builder(LexicalIndexLimits::default())
-            .disable_vector()
-            .build(),
-    )
-    .await?;
+    let store = SearchIndex::open(&state, LexicalIndexLimits::default()).await?;
     store
         .replace_lexical(&service.index_documents(), service.tree_revision())
         .await?;

@@ -1226,12 +1226,6 @@ impl ReadService {
         self.index.index_documents()
     }
 
-    /// Symbol documents grouped by file for vector population.
-    #[must_use]
-    pub fn symbol_index_documents_by_file(&self) -> Vec<Arc<[rift_ranking::IndexDocument]>> {
-        self.index.symbol_index_documents_by_file()
-    }
-
     /// Shares this captured tree's validated documentation metadata for atomic publication.
     #[must_use]
     pub fn documentation_snapshot(&self) -> Arc<rift_index::DocumentationCollection> {

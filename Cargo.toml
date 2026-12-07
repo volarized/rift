@@ -55,9 +55,6 @@ prettyplease = "0.2.37"
 proc-macro-crate = "=3.5.0"
 quote = "1.0.47"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
-candle-core = { version = "0.11.1", default-features = false }
-candle-nn = { version = "0.11.1", default-features = false }
-candle-transformers = { version = "0.11.1", default-features = false }
 clap = { version = "4.6.5", features = ["derive"] }
 cpu-time = "=1.0.0"
 data-encoding = "2.6.0"
@@ -139,8 +136,6 @@ regex-automata = { version = "0.4.18", default-features = false, features = [
     "unicode",
 ] }
 regex-syntax = "0.8.11"
-rig-core = { version = "=0.47.1", default-features = false }
-rig-reqwest = { version = "=0.47.1", default-features = false }
 # The index and history store link the same bundled SQLite.
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
 rmcp = { version = "=3.11.0", default-features = false, features = ["macros", "server", "transport-io"] }
@@ -159,7 +154,6 @@ tar = "0.4.46"
 toasty = { version = "=0.11.0", default-features = false, features = ["migration"] }
 toasty-core = "=0.11.0"
 toasty-driver-sqlite = { version = "=0.11.0", path = "vendor/toasty-driver-sqlite" }
-tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 toml_edit = { version = "=0.25.15", default-features = false, features = ["parse", "display"] }
 toml = { version = "1.1.4", default-features = false, features = ["parse", "serde"] }
 syn = { version = "3.0.3", features = ["full"] }
@@ -280,10 +274,3 @@ opt-level = 3
 [profile.dev.package.globset]
 opt-level = 3
 
-# gemm-common's `vmulq_f16` is an `#[inline]` fp16 `asm!` without a `target_feature`
-# of its own: it assembles only once inlined into an fp16 caller. At opt-level 0 it is
-# emitted alone, and aarch64 Linux and Windows reject it ("instruction requires:
-# fullfp16"); Apple targets enable fp16 by default. The native checks build every
-# workspace target in this profile on both.
-[profile.dev.package.gemm-f16]
-opt-level = 3

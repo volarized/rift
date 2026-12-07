@@ -230,23 +230,18 @@ def fail_test_targets(packages: list[dict[str, Any]]) -> None:
 
 # rift-ranking states the retrieval decisions every index shares, and an
 # external adapter must be able to build it with no storage and no model
-# runtime. These are the crates that would make that false: the SQLite stack,
-# the embedding runtime, and the HTTP client. A dependency reaching any of
-# them means an algorithm moved back behind a storage boundary.
+# runtime. These are the crates that would make that false: the SQLite stack
+# and the HTTP client. A dependency reaching any of them means an algorithm
+# moved back behind a storage boundary.
 STORAGE_INDEPENDENT = "rift-ranking"
 STORAGE_CRATES = frozenset(
     {
-        "candle-core",
-        "candle-nn",
-        "candle-transformers",
         "libsqlite3-sys",
         "reqwest",
-        "rig-core",
         "rusqlite",
         "toasty",
         "toasty-core",
         "toasty-driver-sqlite",
-        "tokenizers",
     }
 )
 

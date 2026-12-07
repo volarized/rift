@@ -1751,10 +1751,7 @@ mod tests {
     #[tokio::test]
     async fn each_database_worker_is_named_for_its_database() {
         let directory = tempfile::tempdir().expect("fixture directory must open");
-        for (name, expected) in [
-            (DatabaseName::Index, "rift-db-index"),
-            (DatabaseName::Vectors, "rift-db-vectors"),
-        ] {
+        for (name, expected) in [(DatabaseName::Index, "rift-db-index")] {
             let actor = DatabaseThread::spawn(
                 name,
                 Arc::new(Sqlite::open(name.path(directory.path()))),
