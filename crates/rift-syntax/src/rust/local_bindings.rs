@@ -472,13 +472,19 @@ fn opaque_macro_scopes(
         .iter()
         .map(|call| call.range)
         .collect::<BTreeSet<_>>();
-    // The same occurrence can also be recorded as a possible binding. Other
-    // unsupported patterns retain the file-wide guard.
-    if facts
-        .unsupported_bindings()
-        .iter()
-        .any(|range| !hazards.contains(range))
-    {
+    // The same occurrence can also be recorded as a possible binding, and a call in a
+    // pattern records the binding scope around it, which lies inside the call's
+    // function. Other unsupported patterns retain the file-wide guard.
+    if facts.unsupported_bindings().iter().any(|range| {
+        let from = ByteRange {
+            start: range.start,
+            end: range.start,
+        };
+        hazards
+            .range(from..)
+            .next()
+            .is_none_or(|call| !range.encloses(*call))
+    }) {
         return None;
     }
     // Module loading changes only the textual macro scope, whose calls are hazards above.

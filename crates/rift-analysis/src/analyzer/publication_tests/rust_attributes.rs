@@ -1,4 +1,4 @@
-//! Rust local bindings in files with compiler attributes and standard derives.
+//! Rust local bindings in files with compiler attributes, standard derives and macro calls.
 
 use rift_core::ProjectPath;
 use rift_protocol::index::PackagePublication;
@@ -357,5 +357,21 @@ fn package_rust_other_qualified_attributes_keep_expansion_restrictions() {
         let result = analyze(&[("src/lib.rs", &source)]);
         assert_eq!(locals(&result, &format!("{ROOT}#choose")), [], "{source}");
         assert_eq!(reads(&result, &format!("{ROOT}#choose")), [], "{source}");
+    }
+}
+
+#[test]
+fn package_rust_pattern_macro_calls_keep_other_functions_exact() {
+    let definition = "macro_rules! three {\n    () => {\n        3\n    };\n}\n";
+    for function in [
+        "pub fn m(v: u8) -> u8 {\n    match v {\n        three!() => 0,\n        other => other,\n    }\n}\n",
+        "pub fn m(v: u8) -> u8 {\n    let three!() = v;\n    v\n}\n",
+        "pub fn m(v: u8) -> u8 {\n    if let three!() = v { 0 } else { v }\n}\n",
+    ] {
+        let source = format!("{definition}{function}{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        assert_choose(&result, &source, &format!("{ROOT}#choose"));
+        assert_eq!(locals(&result, &format!("{ROOT}#m")), [], "{source}");
+        assert_eq!(reads(&result, &format!("{ROOT}#m")), [], "{source}");
     }
 }
