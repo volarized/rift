@@ -911,8 +911,10 @@ fn shadowed_scopes(
     syntax: &SyntaxFacts,
     prelude: rift_syntax::RustPreludeMacros,
 ) -> Vec<rift_syntax::ByteRange> {
-    let mut scopes = syntax
-        .static_facts()
+    let facts = syntax.static_facts();
+    // The file's own imports and definitions replace a prelude macro like the crate's.
+    let prelude = facts.map_or(prelude, |facts| prelude.union(facts.rust_file_prelude()));
+    let mut scopes = facts
         .into_iter()
         .flat_map(rift_syntax::StaticFacts::rust_macro_barriers)
         .filter(|barrier| !barrier.expands && barrier.prelude.intersects(prelude))

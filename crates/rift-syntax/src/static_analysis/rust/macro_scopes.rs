@@ -122,20 +122,6 @@ impl Kinds {
         Ok(())
     }
 
-    /// Lets every barrier expand whose prelude macros the file replaces by an
-    /// import or a local macro definition, wherever that appears in the file.
-    pub(in crate::static_analysis) fn expand_shadowed(
-        shadowed: RustPreludeMacros,
-        facts: &mut StaticFactsParts,
-    ) {
-        if shadowed == RustPreludeMacros::NONE {
-            return;
-        }
-        for barrier in &mut facts.rust_macro_barriers {
-            barrier.expands |= barrier.prelude.intersects(shadowed);
-        }
-    }
-
     fn macro_scope<'tree>(&self, visited: Visited<'_, 'tree>) -> Option<Node<'tree>> {
         visited
             .parent()

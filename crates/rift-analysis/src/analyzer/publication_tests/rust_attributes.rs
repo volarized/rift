@@ -801,6 +801,58 @@ fn package_rust_cross_file_shadowing_keeps_the_same_explicit_locals() {
 }
 
 #[test]
+fn package_rust_same_file_shadowing_restricts_only_the_attribute_scope() {
+    let body = "pub fn outside(x: u8) -> u8 {\n    let mut m = x;\n    let p = m;\n    p\n}\nmod tests {\n    #[test]\n    fn t() {\n        let a = 1;\n        let mut b = a;\n        b;\n    }\n}\npub fn around(x: u8) -> u8 {\n    let before = x;\n    let mut w = before;\n    {\n        #[test]\n        fn probe() {}\n        let inside = w;\n        let mut n = inside;\n        n;\n    }\n    let after = w;\n    after\n}\n";
+    let functions = ["#outside", "/tests#t", "#around"];
+    let textual = format!("{TEST_MACRO}mod child;\n");
+    let cross = analyze(&[("src/lib.rs", textual.as_str()), ("src/child.rs", body)]);
+    let expected =
+        functions.map(|function| relative(&cross, &format!("{ROOT}/child{function}"), 0));
+    let symbols = |rows: &[Vec<(u64, u64, String)>; 2]| {
+        rows.clone()
+            .map(|rows| rows.into_iter().map(|row| row.2).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        symbols(&expected[0]),
+        [
+            vec!["/x%23parameter0", "/m%230", "/p%230"],
+            vec!["/x%23parameter0", "/m%230", "/p%230"],
+        ]
+        .map(|rows| rows.into_iter().map(str::to_owned).collect::<Vec<_>>())
+    );
+    assert_eq!(
+        symbols(&expected[1]),
+        [vec!["/b%23explicit0".to_owned()], vec![]]
+    );
+    assert_eq!(
+        symbols(&expected[2]),
+        [
+            vec![
+                "/x%23parameter0",
+                "/before%230",
+                "/w%230",
+                "/probe",
+                "/n%23explicit0",
+                "/after%230",
+            ],
+            vec![
+                "/x%23parameter0",
+                "/before%230",
+                "/w%230",
+                "/w%230",
+                "/after%230"
+            ],
+        ]
+        .map(|rows| rows.into_iter().map(str::to_owned).collect::<Vec<_>>())
+    );
+    let same = format!("{TEST_MACRO}{body}");
+    let result = analyze(&[("src/lib.rs", &same)]);
+    let actual =
+        functions.map(|function| relative(&result, &format!("{ROOT}{function}"), TEST_MACRO.len()));
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn package_rust_shared_projections_keep_the_same_shadowed_explicit_locals() {
     let body = "#[test]\npub fn choose(x: u8) -> u8 {\n    let z = x;\n    let mut y = z;\n    let mut y = y;\n    y\n}\n";
     let primary = analyze(&[

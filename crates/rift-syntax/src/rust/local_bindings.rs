@@ -405,7 +405,8 @@ pub(super) fn prepare(
     let scopes = (!opaque_file)
         .then(|| opaque_macro_scopes(elements, symbols, facts, has_errors))
         .flatten();
-    // Another file of the crate can replace these attributes; only the crate knows.
+    // This file or another one of the crate can replace these attributes; the crate
+    // applies both to the attribute's own scope.
     let replaceable = !established_explicit
         && facts
             .rust_macro_barriers()
