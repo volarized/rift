@@ -24,10 +24,9 @@ const SYNC_REVISIONS_DEFAULT: u64 = 3;
 pub(super) enum IndexCommand {
     /// Build source and documentation indexes and analyze recent Git revisions. When a
     /// server serves the workspace, the sync runs in that server and the command follows it.
-    #[command(group(clap::ArgGroup::new("mode").required(true).args(["initial", "full"])))]
     Sync {
-        /// Reuse existing rows while building the workspace baseline.
-        #[arg(long)]
+        /// Reuse existing rows while building the workspace baseline (default).
+        #[arg(long, conflicts_with = "full")]
         initial: bool,
         /// Rewrite the index and reanalyze the selected revisions.
         #[arg(long)]
@@ -58,7 +57,7 @@ pub(super) enum IndexCommand {
     },
     /// Compact the workspace and repository indexes.
     Compact,
-    /// Show index sizes, worktree totals, and sync status.
+    /// Show index sizes, totals, and sync status of every served project folder.
     Info,
 }
 
@@ -98,7 +97,7 @@ pub(super) enum IndexOutcome {
         bytes_before: u64,
         bytes_after: u64,
     },
-    /// Sizes, totals, and sync status of every worktree's index.
+    /// Sizes, totals, and sync status of every served project folder's index.
     Info(InfoReport),
 }
 
@@ -108,12 +107,12 @@ pub(super) struct InfoReport {
     bytes: u64,
     shared_index_bytes: u64,
     syncing: bool,
-    worktrees: Vec<WorktreeReport>,
+    paths: Vec<PathReport>,
 }
 
-/// One worktree's row of `rift index info`.
+/// One project folder's row of `rift index info`.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
-struct WorktreeReport {
+struct PathReport {
     path: std::path::PathBuf,
     bytes: u64,
     symbols: Option<u64>,
@@ -133,10 +132,10 @@ impl From<IndexInfo> for InfoReport {
             bytes,
             shared_index_bytes: info.shared_index_bytes,
             syncing: info.workspaces.iter().any(|workspace| workspace.syncing),
-            worktrees: info
+            paths: info
                 .workspaces
                 .into_iter()
-                .map(|workspace| WorktreeReport {
+                .map(|workspace| PathReport {
                     path: workspace.root,
                     bytes: workspace.bytes,
                     symbols: workspace.counts.as_ref().map(|counts| counts.symbols),
@@ -161,7 +160,7 @@ pub(super) async fn run(
     let root = Path::new(".");
     match command {
         IndexCommand::Sync {
-            initial,
+            initial: _,
             full,
             max_revisions,
             background,
@@ -169,7 +168,6 @@ pub(super) async fn run(
             let mode = if full {
                 SyncMode::Full
             } else {
-                debug_assert!(initial);
                 SyncMode::Initial
             };
             if let Some(lock) = rift_mcp::read_serving(root) {
@@ -242,9 +240,14 @@ pub(super) async fn run(
                 bytes_after,
             })
         }
-        IndexCommand::Info => super::update::run_blocking(move || index_management::info(root))
+        IndexCommand::Info => {
+            let home = std::env::home_dir();
+            super::update::run_blocking(move || {
+                index_management::served_info(root, home.as_deref())
+            })
             .await
-            .map(|info| IndexOutcome::Info(info.into())),
+            .map(|info| IndexOutcome::Info(info.into()))
+        }
     }
 }
 
@@ -753,20 +756,20 @@ impl Report for IndexOutcome {
 }
 
 impl InfoReport {
-    /// The indexed totals across the worktrees that recorded them, and how many did.
+    /// The indexed totals across the project folders that recorded them, and how many did.
     fn totals(&self) -> Option<(u64, u64, usize)> {
         let recorded: Vec<_> = self
-            .worktrees
+            .paths
             .iter()
-            .filter_map(|worktree| worktree.symbols.zip(worktree.edges))
+            .filter_map(|row| row.symbols.zip(row.edges))
             .collect();
         (!recorded.is_empty()).then(|| {
             recorded.iter().fold(
                 (0_u64, 0_u64, 0_usize),
-                |(symbols, edges, counted), (worktree_symbols, worktree_edges)| {
+                |(symbols, edges, counted), (row_symbols, row_edges)| {
                     (
-                        symbols.saturating_add(*worktree_symbols),
-                        edges.saturating_add(*worktree_edges),
+                        symbols.saturating_add(*row_symbols),
+                        edges.saturating_add(*row_edges),
                         counted + 1,
                     )
                 },
@@ -784,16 +787,16 @@ impl InfoReport {
                 .text("Index ")
                 .value(size(self.bytes))
                 .text(" across ")
-                .value(self.worktrees.len().to_string())
-                .text(" worktrees, index sync ")
+                .value(self.paths.len().to_string())
+                .text(" paths, index sync ")
                 .value(self.sync_state()),
         ];
         let totals = match self.totals() {
             Some((symbols, edges, counted)) => format!(
-                "{}, {} ({counted}/{} worktrees)",
+                "{}, {} ({counted}/{} paths)",
                 counted_symbols(symbols),
                 counted_edges(edges),
-                self.worktrees.len()
+                self.paths.len()
             ),
             None => "unknown".to_owned(),
         };
@@ -811,7 +814,7 @@ impl InfoReport {
         );
         lines.push(StatusLine::bare());
         let mut table = Table::new(&[
-            ("WORKTREE", false),
+            ("PATH", false),
             ("SIZE", true),
             ("SYMBOLS", true),
             ("EDGES", true),
@@ -821,13 +824,13 @@ impl InfoReport {
             Some(value) => (thousands(value), None),
             None => ("unknown".to_owned(), Some(Role::Muted)),
         };
-        for worktree in &self.worktrees {
+        for row in &self.paths {
             table.row(vec![
-                (worktree.path.display().to_string(), None),
-                (size(worktree.bytes), None),
-                known(worktree.symbols),
-                known(worktree.edges),
-                if worktree.syncing {
+                (row.path.display().to_string(), None),
+                (size(row.bytes), None),
+                known(row.symbols),
+                known(row.edges),
+                if row.syncing {
                     ("syncing".to_owned(), Some(Role::Warning))
                 } else {
                     ("idle".to_owned(), None)
@@ -842,28 +845,28 @@ impl InfoReport {
     fn piped_lines(&self) -> Vec<StatusLine> {
         let mut lines: Vec<String> = vec![
             format!("Index: {}", size(self.bytes)),
-            format!("Worktrees: {}", self.worktrees.len()),
+            format!("Paths: {}", self.paths.len()),
             format!("Index sync: {}", self.sync_state()),
             match self.totals() {
                 Some((symbols, edges, counted)) => format!(
-                    "Indexed totals: {} ({counted}/{} worktrees)",
+                    "Indexed totals: {} ({counted}/{} paths)",
                     counts_text(symbols, edges),
-                    self.worktrees.len()
+                    self.paths.len()
                 ),
                 None => "Indexed totals: unknown".to_owned(),
             },
             format!("Shared repository index: {}", size(self.shared_index_bytes)),
         ];
-        for worktree in &self.worktrees {
-            let mut row = format!("{} | {}", worktree.path.display(), size(worktree.bytes));
-            match worktree.symbols.zip(worktree.edges) {
+        for path in &self.paths {
+            let mut row = format!("{} | {}", path.path.display(), size(path.bytes));
+            match path.symbols.zip(path.edges) {
                 Some((symbols, edges)) => {
                     row.push_str(" | ");
                     row.push_str(&counts_text(symbols, edges));
                 }
                 None => row.push_str(" | totals unknown"),
             }
-            if worktree.syncing {
+            if path.syncing {
                 row.push_str(" | syncing");
             }
             lines.push(row);
@@ -978,7 +981,19 @@ mod tests {
     }
 
     #[test]
-    fn sync_requires_one_mode_and_defaults_to_three_revisions() {
+    fn sync_defaults_to_initial_and_three_revisions() {
+        let default = Cli::try_parse_from(["rift", "index", "sync"]).expect("default sync");
+        assert!(matches!(
+            default.command,
+            Some(CliCommand::Index {
+                command: IndexCommand::Sync {
+                    initial: false,
+                    full: false,
+                    max_revisions: 3,
+                    background: false,
+                }
+            })
+        ));
         let initial =
             Cli::try_parse_from(["rift", "index", "sync", "--initial"]).expect("initial sync");
         assert!(matches!(
@@ -1013,8 +1028,8 @@ mod tests {
             })
         ));
         for flags in [
-            vec![],
             vec!["--initial", "--full"],
+            vec!["--full", "--initial"],
             vec!["--full", "--max-revisions=0"],
         ] {
             assert!(
@@ -1160,15 +1175,15 @@ mod tests {
             bytes: 412_600_000,
             shared_index_bytes: 398_100_000,
             syncing: true,
-            worktrees: vec![
-                super::WorktreeReport {
+            paths: vec![
+                super::PathReport {
                     path: "/home/dev/project".into(),
                     bytes: 9_800_000,
                     symbols: Some(18_234),
                     edges: Some(40_112),
                     syncing: false,
                 },
-                super::WorktreeReport {
+                super::PathReport {
                     path: "/home/dev/project-spike".into(),
                     bytes: 2_300_000,
                     symbols: None,
@@ -1181,9 +1196,9 @@ mod tests {
             printed(&info, OutputStyle::plain()),
             [
                 "Index: 412.6 MB",
-                "Worktrees: 2",
+                "Paths: 2",
                 "Index sync: running",
-                "Indexed totals: 18234 symbols, 40112 edges (1/2 worktrees)",
+                "Indexed totals: 18234 symbols, 40112 edges (1/2 paths)",
                 "Shared repository index: 398.1 MB",
                 "/home/dev/project | 9.8 MB | 18234 symbols, 40112 edges",
                 "/home/dev/project-spike | 2.3 MB | totals unknown | syncing",
@@ -1196,11 +1211,11 @@ mod tests {
         assert_eq!(
             printed(&info, terminal),
             [
-                "🔍 Index 412.6 MB across 2 worktrees, index sync running",
-                "   Indexed totals           18,234 symbols, 40,112 edges (1/2 worktrees)",
+                "🔍 Index 412.6 MB across 2 paths, index sync running",
+                "   Indexed totals           18,234 symbols, 40,112 edges (1/2 paths)",
                 "   Shared repository index  398.1 MB",
                 "",
-                "WORKTREE                   SIZE  SYMBOLS    EDGES  SYNC",
+                "PATH                       SIZE  SYMBOLS    EDGES  SYNC",
                 "/home/dev/project        9.8 MB   18,234   40,112  idle",
                 "/home/dev/project-spike  2.3 MB  unknown  unknown  syncing",
             ]

@@ -27,6 +27,22 @@ fn info_observes_only_the_held_sync_lock_and_never_creates_state() -> TestResult
     Ok(())
 }
 
+/// The summed length of the regular files below `directory`.
+fn files_bytes(directory: &Path) -> Result<u64, std::io::Error> {
+    fs::read_dir(directory)?.try_fold(0, |total, entry| {
+        let entry = entry?;
+        let data = entry.metadata()?;
+        let bytes = if data.is_dir() {
+            files_bytes(&entry.path())?
+        } else if data.is_file() {
+            data.len()
+        } else {
+            0
+        };
+        Ok(total + bytes)
+    })
+}
+
 #[tokio::test]
 async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResult {
     let repository = tempfile::tempdir()?;
@@ -56,7 +72,7 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
     let mut indexed = info(root)?;
     assert!(indexed.shared_index_bytes > 0);
     let workspace = indexed.workspaces.remove(0);
-    assert_eq!(workspace.bytes, 0);
+    assert_eq!(workspace.bytes, files_bytes(&root.join(".rift"))?);
     assert_eq!(workspace.counts, Some(first.counts));
     assert!(!workspace.syncing);
     let reused = sync(

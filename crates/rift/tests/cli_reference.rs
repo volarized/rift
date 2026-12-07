@@ -88,6 +88,21 @@ fn every_command_and_argument_appears_once() {
 }
 
 #[test]
+fn config_recommend_has_one_description() {
+    let reference = rift::reference::reference();
+    let command = reference
+        .commands
+        .iter()
+        .find(|command| command.path == ["config", "recommend"])
+        .expect("config recommend");
+    assert_eq!(
+        command.about,
+        "Recommend installed language servers and commands that select them"
+    );
+    assert!(command.long_about.is_none());
+}
+
+#[test]
 fn the_reference_lists_commands_arguments_and_descriptions_only() -> TestResult {
     let document = serde_json::to_value(rift::reference::reference())?;
     for member in ["glyphs", "roles", "exit_codes"] {
@@ -97,9 +112,25 @@ fn the_reference_lists_commands_arguments_and_descriptions_only() -> TestResult 
         );
     }
     for command in document["commands"].as_array().ok_or("a command list")? {
-        for member in ["errors", "examples"] {
+        let members: Vec<&str> = command
+            .as_object()
+            .ok_or("a command object")?
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for member in &members {
             assert!(
-                command.get(member).is_none(),
+                [
+                    "path",
+                    "about",
+                    "long_about",
+                    "usage",
+                    "hidden",
+                    "group",
+                    "arguments",
+                    "outcome_schema",
+                ]
+                .contains(member),
                 "`rift {}` holds `{member}`",
                 command["path"]
             );
@@ -158,12 +189,12 @@ fn the_docs_page_documents_every_visible_leaf_and_names_no_other() -> TestResult
 }
 
 #[test]
-fn public_leaves_carry_an_outcome_schema_except_mcp_and_steer() {
+fn public_leaves_carry_an_outcome_schema_except_mcp() {
     let reference = rift::reference::reference();
     for command in &reference.commands {
         let public_leaf = !command.group && !command.path.is_empty() && !command.hidden;
         let path = command.path.join(" ");
-        let expected = public_leaf && !matches!(path.as_str(), "mcp" | "steer");
+        let expected = public_leaf && path != "mcp";
         assert_eq!(command.outcome_schema.is_some(), expected, "{path}");
     }
 }

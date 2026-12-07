@@ -2,7 +2,7 @@ import { Tab, Tabs } from "fumadocs-ui/components/tabs";
 import defaultMdxComponents from "fumadocs-ui/mdx";
 import type { MDXComponents } from "mdx/types";
 import { AgentTabs } from "@/components/agent-tabs";
-import { CliCommandIndex, CliCommandReference, CliEnvironment } from "@/components/cli-reference";
+import { CliCommandReference, CliEnvironment } from "@/components/cli-reference";
 import { McpToolReference } from "@/components/mcp-tool-reference";
 import { PlatformTabs } from "@/components/platform-tabs";
 import { VersionBadge } from "@/components/version-badge";
@@ -20,7 +20,6 @@ export function getMDXComponents(components?: MDXComponents): MDXComponents {
       ...defaultMdxComponents,
       AgentTabs,
       CliCommand: CliCommandReference,
-      CliCommandIndex,
       CliEnvironment,
       McpTool: McpToolReference,
       PlatformTabs,
