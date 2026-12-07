@@ -10,7 +10,7 @@ use rift_syntax::{
 
 use super::super::SelectedFile;
 use super::configuration::Configuration;
-use super::macros::{consume, group, text_range};
+use super::macros::{consume, group, inert_attribute, module_shadows_macros, text_range};
 
 type Token<'a> = (ByteRange, &'a str);
 
@@ -31,6 +31,8 @@ struct Rule<'a> {
     variable: &'a str,
     output: Vec<Token<'a>>,
     trailing: bool,
+    separator: Option<&'a str>,
+    at_least_one: bool,
 }
 
 fn rule<'a>(tokens: &[Token<'a>], name: &str) -> Option<Rule<'a>> {
@@ -50,9 +52,21 @@ fn rule<'a>(tokens: &[Token<'a>], name: &str) -> Option<Rule<'a>> {
     let ["$", variable, ":", RustKeyword::IDENT] = group(&mut pattern, "(", ")")? else {
         return None;
     };
-    if !consume(&mut pattern, &[",", "+"]) {
+    let separator = if pattern
+        .first()
+        .is_some_and(|text| !matches!(*text, "+" | "*"))
+    {
+        let (&separator, rest) = pattern.split_first()?;
+        pattern = rest;
+        Some(separator)
+    } else {
+        None
+    };
+    let [repeat @ ("+" | "*"), rest @ ..] = pattern else {
         return None;
-    }
+    };
+    pattern = rest;
+    let at_least_one = *repeat == "+";
     let trailing = consume(&mut pattern, &["$", "(", ",", ")", "?"]);
     if !pattern.is_empty() || !consume(&mut arm, &["=", ">"]) {
         return None;
@@ -68,6 +82,8 @@ fn rule<'a>(tokens: &[Token<'a>], name: &str) -> Option<Rule<'a>> {
             .get(start..start.checked_add(output.len())?)?
             .to_vec(),
         trailing,
+        separator,
+        at_least_one,
     })
 }
 
@@ -81,11 +97,23 @@ fn expand<'a>(rule: &Rule<'a>, arguments: &[Token<'a>], limit: usize) -> Option<
             let values = rest.iter().map(|(_, text)| *text).collect::<Vec<_>>();
             let mut tail = values.as_slice();
             let body = group(&mut tail, "(", ")")?;
-            if !consume(&mut tail, &["+"]) {
+            let separator = if tail.first().is_some_and(|text| !matches!(*text, "+" | "*")) {
+                let separator = rest[values.len() - tail.len()];
+                tail = &tail[1..];
+                Some(separator)
+            } else {
+                None
+            };
+            let (&repeat, remaining) = tail.split_first()?;
+            if !matches!(repeat, "+" | "*") || repeat == "+" && arguments.is_empty() {
                 return None;
             }
+            tail = remaining;
             let body_tokens = &rest[1..=body.len()];
-            for &argument in arguments {
+            for (argument_index, &argument) in arguments.iter().enumerate() {
+                if let Some(separator) = separator.filter(|_| argument_index != 0) {
+                    result.push(separator);
+                }
                 let mut body = body_tokens;
                 while let Some((&token, remaining)) = body.split_first() {
                     body = remaining;
@@ -124,9 +152,6 @@ fn declarations(
     let mut source = String::new();
     let mut provenance = BTreeMap::new();
     for &(original, text) in output {
-        if text == "#" {
-            return None;
-        }
         if source.len().checked_add(text.len())?.checked_add(1)? > limits.source_bytes_max() {
             return None;
         }
@@ -153,7 +178,13 @@ fn declarations(
             limits,
         )
         .ok()?;
-    if document.has_errors() || document.left_out_declaration_count() != 0 {
+    if document.has_errors()
+        || document.left_out_declaration_count() != 0
+        || document.syntax_elements().iter().any(|row| {
+            matches!(row.kind, K::ATTRIBUTE_ITEM | K::INNER_ATTRIBUTE_ITEM)
+                && !inert_attribute(&source, row.range)
+        })
+    {
         return None;
     }
     let mut result = Vec::new();
@@ -203,16 +234,28 @@ fn invocation<'a>(
     if !rest.is_empty() && rest != [";"] {
         return None;
     }
-    if body.is_empty() || body.len() % 2 == 0 && !rule.trailing {
+    let body = if rule.trailing && body.last() == Some(&",") {
+        &body[..body.len() - 1]
+    } else {
+        body
+    };
+    if body.is_empty() && rule.at_least_one {
         return None;
     }
     let mut arguments = Vec::new();
-    for (index, text) in body.iter().enumerate() {
-        if index % 2 == 0 {
-            super::source_identifier(text)?;
-            arguments.push(tokens[index + 3]);
-        } else if *text != "," {
-            return None;
+    let mut index = 0;
+    while index < body.len() {
+        super::source_identifier(body[index])?;
+        arguments.push(tokens[index + 3]);
+        index += 1;
+        if index == body.len() {
+            break;
+        }
+        if let Some(separator) = rule.separator {
+            if body[index] != separator || index + 1 == body.len() {
+                return None;
+            }
+            index += 1;
         }
     }
     let output = expand(rule, &arguments, *budget)?;
@@ -242,27 +285,40 @@ pub(super) fn collect(
     };
     let mut definitions = BTreeMap::new();
     let mut result = Vec::new();
-    let mut attributed = false;
+    let mut attributes = Vec::new();
+    let mut symbols = file.syntax.symbols();
+    let mut invocations = file.syntax.macro_invocations().unwrap_or_default();
     let mut budget = limits.syntax_elements_max();
-    for row in document
+    for (index, row) in document
         .syntax_elements()
         .iter()
-        .filter(|row| row.parent == Some(0))
+        .enumerate()
+        .filter(|(_, row)| row.parent == Some(0))
     {
         if matches!(row.kind, K::LINE_COMMENT | K::BLOCK_COMMENT) {
             continue;
         }
         if row.kind == K::ATTRIBUTE_ITEM {
-            attributed = true;
+            attributes.push(row.range);
             continue;
         }
-        let plain = !std::mem::take(&mut attributed);
+        let has_attributes = !attributes.is_empty();
+        let plain = attributes
+            .iter()
+            .all(|range| inert_attribute(file.source, *range));
+        attributes.clear();
+        if row.kind == K::MOD_ITEM
+            && module_shadows_macros(document.syntax_elements(), index, has_attributes)
+        {
+            definitions.clear();
+            continue;
+        }
         if row.kind == K::MACRO_DEFINITION {
-            let Some(name) = file
-                .syntax
-                .symbols()
-                .iter()
-                .find(|symbol| symbol.item_range == row.range)
+            symbols = &symbols
+                [symbols.partition_point(|symbol| symbol.item_range.start < row.range.start)..];
+            let Some(name) = symbols
+                .first()
+                .filter(|symbol| symbol.item_range == row.range)
                 .map(|symbol| symbol.name.as_str())
             else {
                 definitions.clear();
@@ -274,12 +330,14 @@ pub(super) fn collect(
             .flatten();
             definitions.insert(name, checked);
         } else if matches!(row.kind, K::MACRO_INVOCATION | K::EXPRESSION_STATEMENT) {
-            let site = file
-                .syntax
-                .macro_invocations()
-                .unwrap_or_default()
-                .iter()
-                .find(|(range, _, _)| row.range.encloses(*range))
+            if definitions.is_empty() {
+                continue;
+            }
+            invocations = &invocations
+                [invocations.partition_point(|(range, _, _)| range.start < row.range.start)..];
+            let site = invocations
+                .first()
+                .filter(|(range, _, _)| row.range.encloses(*range))
                 .map(|(range, _, _)| *range);
             let generated = site
                 .filter(|_| plain)
@@ -311,12 +369,17 @@ pub(super) fn retain(
     symbols: Vec<SyntaxSymbol>,
     declared: &mut BTreeMap<String, SymbolFqdn>,
 ) -> Vec<SyntaxSymbol> {
-    if symbols.iter().any(|generated| {
-        file.syntax.symbols().iter().any(|written| {
-            written.qualified_name == generated.qualified_name
-                && !RustSymbolKind::Impl.matches(written.kind)
-        })
-    }) {
+    let written = file
+        .syntax
+        .symbols()
+        .iter()
+        .filter(|symbol| !RustSymbolKind::Impl.matches(symbol.kind))
+        .map(|symbol| symbol.qualified_name.as_str())
+        .collect::<BTreeSet<_>>();
+    if symbols
+        .iter()
+        .any(|generated| written.contains(generated.qualified_name.as_str()))
+    {
         return Vec::new();
     }
     let mut retained = Vec::new();

@@ -26,6 +26,10 @@ impl Default for Input {
 ";
 
 fn analyze(source: &str) -> PackagePublication {
+    analyze_with_module(source, None)
+}
+
+fn analyze_with_module(source: &str, module: Option<&str>) -> PackagePublication {
     let mut package = fixture::identity();
     package.name = "neutral-enum-pair".to_owned();
     let owner = package.namespace().expect("package owner");
@@ -33,7 +37,11 @@ fn analyze(source: &str) -> PackagePublication {
     let origin = fixture::origin(&package);
     let root = ProjectPath::new("src/lib.rs").expect("library path");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let sources = [PackageSource::new(&root, source)];
+    let module_path = ProjectPath::new("src/m.rs").expect("module path");
+    let mut sources = vec![PackageSource::new(&root, source)];
+    if let Some(module) = module {
+        sources.push(PackageSource::new(&module_path, module));
+    }
     let metadata = [PackageSource::new(
         &manifest,
         "[package]\nname='neutral-enum-pair'\nversion='1.0.0'\nedition='2024'\n",
@@ -43,7 +51,10 @@ fn analyze(source: &str) -> PackagePublication {
         &language,
         &origin,
         &sources,
-        ExactPackageLimits::new(2, 1 << 20),
+        ExactPackageLimits::new(
+            u32::try_from(sources.len() + metadata.len()).expect("fixture file count"),
+            1 << 20,
+        ),
     )
     .expect("bounded package")
     .with_framework_context(&metadata, &[])
@@ -130,17 +141,30 @@ fn repeated_macro_arguments_allow_the_selected_trailing_comma() {
 
 #[test]
 fn repeated_macro_arguments_respect_textual_definition_shadowing() {
-    let source = MACRO.replace(
+    let source = format!("{}{USES}", MACRO.replace(
         "define_pair!(Red, Blue);",
         "macro_rules! define_pair { ($($variant:ident),+ $(,)?) => {}; } define_pair!(Red, Blue);",
-    );
-    let publication = analyze(&source);
+    ));
+    assert_no_pair(&analyze(&source));
+}
+
+fn assert_no_pair(publication: &PackagePublication) {
     assert!(
         publication
             .objects
             .iter()
             .all(|object| !object.kinds.contains(&SymbolKind::Variant))
     );
+    assert!(publication.objects.iter().all(|object| {
+        !object.fqdn.as_ref().is_some_and(|id| {
+            ["#Output", "#Input"]
+                .iter()
+                .any(|suffix| id.as_str().ends_with(suffix))
+        }) || object.kind.0 != RustSymbolKind::ENUM
+    }));
+    assert!(publication.edges.iter().all(|edge| {
+        !edge.kinds.contains(&EdgeKind::Calls) || !edge.to.as_str().ends_with("#Output/Red")
+    }));
     publication
         .validate_facts()
         .expect("valid shadowed publication");
@@ -182,6 +206,25 @@ fn assert_enum_owners(
                 .any(|row| row.syntax_element_kind.as_deref() == Some(K::IMPL_ITEM)),
             implementations
         );
+        let declaration = facets
+            .iter()
+            .find(|row| row.syntax_element_kind.as_deref() != Some(K::IMPL_ITEM))
+            .expect("enum declaration facet");
+        if macro_form {
+            let start = source
+                .find(&format!("enum {owner}"))
+                .expect("template owner") as u64
+                + 5;
+            assert_eq!(
+                (declaration.range.start, declaration.range.end),
+                (start, start + owner.len() as u64)
+            );
+            assert_eq!(declaration.source, owner);
+            assert_eq!(
+                declaration.syntax_element_kind.as_deref(),
+                Some(K::IDENTIFIER)
+            );
+        }
         for variant in ["Red", "Blue"] {
             let suffix = format!("#{owner}/{variant}");
             let declarations = publication
@@ -219,4 +262,285 @@ fn assert_enum_owners(
             }
         }
     }
+}
+
+#[test]
+fn repeated_macro_arguments_accept_star_matcher() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace("($($variant:ident),+ $(,)?)", "($($variant:ident),* $(,)?)")
+    );
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_separatorless_plus_matcher() {
+    let source = format!(
+        "{}{USES}",
+        MACRO
+            .replace("($($variant:ident),+ $(,)?)", "($($variant:ident)+)")
+            .replace("Red, Blue);", "Red Blue);")
+    );
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_separatorless_star_matcher() {
+    let source = format!(
+        "{}{USES}",
+        MACRO
+            .replace("($($variant:ident),+ $(,)?)", "($($variant:ident)*)")
+            .replace("Red, Blue);", "Red Blue);")
+    );
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_star_transcriber() {
+    let source = format!("{}{USES}", MACRO.replace(")+", ")*"));
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_separated_plus_transcriber() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace(
+            "pub enum Output { $($variant(u8),)+ }",
+            "pub enum Output { $($variant(u8)),+ }"
+        )
+    );
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_separated_star_transcriber() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace(
+            "pub enum Output { $($variant(u8),)+ }",
+            "pub enum Output { $($variant(u8)),* }"
+        )
+    );
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_output_derive() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace("pub enum", "#[derive(Debug)] pub enum")
+    );
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_output_doc() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace("pub enum", "#[doc = \"generated\"] pub enum")
+    );
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_output_allow() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace("pub enum", "#[allow(dead_code)] pub enum")
+    );
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_output_expect() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace("pub enum", "#[expect(dead_code)] pub enum")
+    );
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_output_warn() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace("pub enum", "#[warn(dead_code)] pub enum")
+    );
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_output_deny() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace("pub enum", "#[deny(dead_code)] pub enum")
+    );
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_output_forbid() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace("pub enum", "#[forbid(dead_code)] pub enum")
+    );
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_output_repr() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace("pub enum", "#[repr(u8)] pub enum")
+    );
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_definition_macro_export() {
+    let source = format!("{}{MACRO}{USES}", "#[macro_export] ");
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_definition_doc() {
+    let source = format!("{}{MACRO}{USES}", "#[doc = \"definition\"] ");
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_clear_definitions_after_inline_macro_use_module() {
+    let source = format!("{}{USES}", MACRO.replace("define_pair!(Red, Blue);", "#[macro_use] mod m { macro_rules! define_pair { ($($variant:ident),+ $(,)?) => {}; } } define_pair!(Red, Blue);"));
+    assert_no_pair(&analyze(&source));
+}
+
+#[test]
+fn repeated_macro_arguments_clear_definitions_after_file_macro_use_module() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace(
+            "define_pair!(Red, Blue);",
+            "#[macro_use] mod m; define_pair!(Red, Blue);"
+        )
+    );
+    assert_no_pair(&analyze_with_module(
+        &source,
+        Some("macro_rules! define_pair { ($($variant:ident),+ $(,)?) => {}; }"),
+    ));
+}
+
+#[test]
+fn repeated_macro_arguments_refuse_output_cfg() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace("pub enum", "#[cfg(any())] pub enum")
+    );
+    assert_no_pair(&analyze(&source));
+}
+
+#[test]
+fn repeated_macro_arguments_refuse_output_cfg_attr() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace("pub enum", "#[cfg_attr(all(), repr(u8))] pub enum")
+    );
+    assert_no_pair(&analyze(&source));
+}
+
+#[test]
+fn repeated_macro_arguments_accept_semicolon_separator() {
+    let source = format!(
+        "{}{USES}",
+        MACRO
+            .replace("($($variant:ident),+ $(,)?)", "($($variant:ident);+)")
+            .replace("Red, Blue);", "Red; Blue);")
+    );
+    assert_pair(&analyze(&source), &source, true, true);
+}
+
+#[test]
+fn repeated_macro_arguments_accept_empty_star_repetition() {
+    for arguments in ["", ","] {
+        let source = MACRO
+            .replace("($($variant:ident),+ $(,)?)", "($($variant:ident),* $(,)?)")
+            .replace(")+", ")*")
+            .replace("Red, Blue", arguments);
+        let publication = analyze(&source);
+        let mut enums = publication
+            .objects
+            .iter()
+            .filter(|object| object.kind.0 == RustSymbolKind::ENUM)
+            .map(|object| object.fqdn.as_ref().expect("enum identity").as_str())
+            .collect::<Vec<_>>();
+        enums.sort_unstable();
+        assert_eq!(enums, [format!("{ROOT}#Input"), format!("{ROOT}#Output")]);
+        assert!(
+            publication
+                .objects
+                .iter()
+                .all(|object| !object.kinds.contains(&SymbolKind::Variant))
+        );
+        for owner in ["Output", "Input"] {
+            let facets = publication
+                .declarations
+                .iter()
+                .filter(|row| row.symbol.as_str() == format!("{ROOT}#{owner}"))
+                .collect::<Vec<_>>();
+            assert_eq!(facets.len(), 1);
+            let start = source
+                .find(&format!("enum {owner}"))
+                .expect("template owner") as u64
+                + 5;
+            assert_eq!(
+                (facets[0].range.start, facets[0].range.end),
+                (start, start + owner.len() as u64)
+            );
+            assert_eq!(facets[0].source, owner);
+            assert_eq!(
+                facets[0].syntax_element_kind.as_deref(),
+                Some(K::IDENTIFIER)
+            );
+        }
+        publication.validate_facts().expect("valid empty enums");
+    }
+}
+
+#[test]
+fn repeated_macro_arguments_refuse_empty_plus_repetition() {
+    let source = format!("{}{USES}", MACRO.replace("Red, Blue", ""));
+    assert_no_pair(&analyze(&source));
+}
+
+#[test]
+fn repeated_macro_arguments_refuse_definition_cfg() {
+    let source = format!("#[cfg(any())] {MACRO}{USES}");
+    assert_no_pair(&analyze(&source));
+}
+
+#[test]
+fn repeated_macro_arguments_refuse_definition_cfg_attr() {
+    let source = format!("#[cfg_attr(all(), macro_export)] {MACRO}{USES}");
+    assert_no_pair(&analyze(&source));
+}
+
+#[test]
+fn repeated_macro_arguments_refuse_inner_output_cfg() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace("pub enum Output", "#![cfg(any())] pub enum Output")
+    );
+    assert_no_pair(&analyze(&source));
+}
+
+#[test]
+fn repeated_macro_arguments_refuse_inner_output_cfg_attr() {
+    let source = format!(
+        "{}{USES}",
+        MACRO.replace(
+            "pub enum Output",
+            "#![cfg_attr(all(), repr(u8))] pub enum Output"
+        )
+    );
+    assert_no_pair(&analyze(&source));
 }

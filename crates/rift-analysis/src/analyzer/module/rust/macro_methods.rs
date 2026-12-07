@@ -12,7 +12,7 @@ use rift_syntax::{
 
 use super::super::{PreparedModule, SelectedFile};
 use super::configuration::Configurations;
-use super::macros::{consume, group, text_range};
+use super::macros::{consume, group, inert_attribute, text_range};
 use super::{Modules, source_identifier};
 
 pub(super) fn retain(
@@ -291,30 +291,6 @@ fn method_owner(
     supported
         .then(|| SymbolFqdn::parse(owner.as_str()).ok())
         .flatten()
-}
-
-fn inert_attribute(source: &str, range: ByteRange) -> bool {
-    let Some(value) = text_range(source, range).and_then(super::macros::tokens) else {
-        return false;
-    };
-    matches!(
-        value.as_slice(),
-        [
-            "#",
-            "[",
-            RustAttribute::DOC
-                | RustAttribute::ALLOW
-                | RustAttribute::EXPECT
-                | RustAttribute::WARN
-                | RustAttribute::DENY
-                | RustAttribute::FORBID
-                | RustAttribute::INLINE
-                | RustAttribute::MUST_USE
-                | RustAttribute::DEPRECATED,
-            ..,
-            "]"
-        ]
-    )
 }
 
 fn rule<'source>(
