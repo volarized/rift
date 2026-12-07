@@ -247,7 +247,7 @@ pub(super) fn parameter_name<'source>(
 }
 
 /// Whether this let writes a mutable binding rather than a named pattern path.
-pub(super) fn explicit_mut(item: Node<'_>) -> bool {
+pub(crate) fn explicit_mut(item: Node<'_>) -> bool {
     item.kind_id() == K::LetDeclaration.id()
         && item
             .named_children(&mut item.walk())
@@ -405,7 +405,8 @@ pub(super) fn prepare(
     let scopes = (!opaque_file)
         .then(|| opaque_macro_scopes(elements, symbols, facts, has_errors))
         .flatten();
-    // Another file of the crate can replace these attributes; only the crate knows.
+    // This file or another one of the crate can replace these attributes; the crate
+    // applies both to the attribute's own scope.
     let replaceable = !established_explicit
         && facts
             .rust_macro_barriers()
@@ -429,17 +430,21 @@ pub(super) fn prepare(
                 || symbol.is_rust_generic_parameter()
                 || symbol.is_rust_explicit_local_binding();
         }
-        if !established_explicit && symbol.is_rust_explicit_local_binding() {
-            symbol.kind = RustSymbolKind::LocalBinding.as_str();
-            if replaceable {
-                mutable.push(symbol.item_range);
-            }
+        if replaceable && symbol.is_rust_explicit_local_binding() {
+            mutable.push(symbol.item_range);
         }
         true
     });
     facts.set_rust_mutable_locals(mutable);
     if symbols.iter().any(SyntaxSymbol::is_rust_local_binding) {
-        prepare_bindings(source, elements, symbols, facts, scopes.is_none());
+        prepare_bindings(
+            source,
+            elements,
+            symbols,
+            facts,
+            scopes.is_none(),
+            established_explicit,
+        );
     }
 }
 
@@ -557,6 +562,7 @@ fn prepare_bindings(
     symbols: &mut Vec<SyntaxSymbol>,
     facts: &mut StaticFacts,
     opaque_scope: bool,
+    established_explicit: bool,
 ) {
     let opaque = if opaque_scope {
         BTreeSet::new()
@@ -610,12 +616,13 @@ fn prepare_bindings(
         let Some(name) = source_name(source, symbol.name_range) else {
             return false;
         };
-        let Some(owner) = symbol.container.as_deref() else {
-            return false;
-        };
         if !receiver && !generic && !explicit && opaque.contains(name) {
             return false;
         }
+        let explicit = prepare_mutable_binding(symbol, established_explicit);
+        let Some(owner) = symbol.container.as_deref() else {
+            return false;
+        };
         let ordinal = same_name
             .entry((owner.to_owned(), name, symbol.kind))
             .or_insert(0_usize);
@@ -653,6 +660,15 @@ fn prepare_bindings(
             .filter_map(|element| receiver_reference(element, elements));
         facts.add_rust_local_references(reads.collect());
     }
+}
+
+/// Written `mut` establishes a binding even when an item has the same name. Keep
+/// that evidence through the ambiguity check before assigning its identity.
+fn prepare_mutable_binding(symbol: &mut SyntaxSymbol, established_explicit: bool) -> bool {
+    if symbol.is_rust_explicit_local_binding() && !established_explicit {
+        symbol.kind = RustSymbolKind::LocalBinding.as_str();
+    }
+    symbol.is_rust_explicit_local_binding()
 }
 
 fn prepare_direct_reads(source: &str, facts: &mut StaticFacts, retained: &BTreeSet<&str>) {

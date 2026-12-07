@@ -34,6 +34,28 @@ pub(super) use imports::Imports;
 pub(super) use members::PreparedMembers;
 pub(super) use returns::PreparedReturns;
 
+/// Whether an item that a replaced prelude attribute adds to a block can take the path
+/// written at `path`. Such an item captures only the first segment of a relative path:
+/// a path that starts at the crate root, `self`, `super`, `Self` or an extern crate
+/// names the same item either way. A module cannot gain a second item of a name it
+/// declares, so only blocks make a use unproved.
+pub(super) fn replaced_item_use(file: &File<'_>, path: ByteRange) -> bool {
+    file.document.placement.rust_replaced_block_encloses(path)
+        && file.text(path).is_none_or(|text| {
+            let text = text.trim_start();
+            let first = text.split("::").next().unwrap_or(text).trim_end();
+            ![
+                RustKeyword::Crate,
+                RustKeyword::SelfValue,
+                RustKeyword::Super,
+                RustKeyword::SelfType,
+            ]
+            .iter()
+            .any(|keyword| keyword.matches(first))
+                && !first.is_empty()
+        })
+}
+
 pub(super) enum ExternCallee<'source> {
     Local(Target<'source>),
     Runtime(Vec<String>),
@@ -132,7 +154,7 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if file.conditional(range, work) {
+        if file.conditional(range, work) || replaced_item_use(file, range) {
             return None;
         }
         self.module(file, range.start, work)?;
@@ -812,7 +834,7 @@ impl<'source> Namespaces<'source> {
         if depth == 0 {
             return None;
         }
-        if file.conditional(call.range, work) {
+        if file.conditional(call.range, work) || replaced_item_use(file, call.callee_range) {
             return None;
         }
         self.module(file, call.range.start, work)?;

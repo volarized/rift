@@ -644,6 +644,69 @@ pub struct DocumentPlacement {
     module_path: Vec<String>,
     aliases: Vec<PlacedAlias>,
     logical_declarations: BTreeMap<String, LogicalDeclaration>,
+    /// Rust scopes where the crate replaces a prelude attribute macro.
+    rust_replaced_scopes: RustReplacedScopes,
+}
+
+/// Scopes of one Rust file where its crate replaces a prelude attribute macro, so the
+/// attributed item expands there like any other attribute macro.
+///
+/// Scopes are syntax nodes, so they nest or are disjoint: each sorted union answers a
+/// range with one search.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RustReplacedScopes {
+    all: Vec<crate::ByteRange>,
+    blocks: Vec<crate::ByteRange>,
+}
+
+impl RustReplacedScopes {
+    /// Collects scopes, each with whether it is a block rather than a module or the file.
+    #[must_use]
+    pub fn new(scopes: impl Iterator<Item = (crate::ByteRange, bool)>) -> Self {
+        let (mut all, mut blocks) = (Vec::new(), Vec::new());
+        for (scope, block) in scopes {
+            all.push(scope);
+            if block {
+                blocks.push(scope);
+            }
+        }
+        Self {
+            all: Self::union(all),
+            blocks: Self::union(blocks),
+        }
+    }
+
+    fn union(mut scopes: Vec<crate::ByteRange>) -> Vec<crate::ByteRange> {
+        scopes.sort_unstable();
+        let mut merged = Vec::<crate::ByteRange>::with_capacity(scopes.len());
+        for scope in scopes {
+            match merged.last_mut() {
+                Some(last) if scope.start <= last.end => last.end = last.end.max(scope.end),
+                _ => merged.push(scope),
+            }
+        }
+        merged
+    }
+
+    fn encloses(scopes: &[crate::ByteRange], range: crate::ByteRange) -> bool {
+        scopes
+            .partition_point(|scope| scope.start <= range.start)
+            .checked_sub(1)
+            .and_then(|index| scopes.get(index))
+            .is_some_and(|scope| scope.encloses(range))
+    }
+
+    /// Whether the file has no such scope.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+
+    /// Every scope, sorted and disjoint.
+    #[must_use]
+    pub fn all(&self) -> &[crate::ByteRange] {
+        &self.all
+    }
 }
 
 impl DocumentPlacement {
@@ -664,6 +727,7 @@ impl DocumentPlacement {
             module_path: Vec::new(),
             aliases: Vec::new(),
             logical_declarations: BTreeMap::new(),
+            rust_replaced_scopes: RustReplacedScopes::default(),
         }
     }
 
@@ -910,6 +974,30 @@ impl DocumentPlacement {
             .map_or_else(Vec::new, |module| module.path().module().to_vec());
         self.module = module.filter(|_| !self.module_path.is_empty());
         self
+    }
+
+    /// Supplies the Rust scopes where this placement's crate replaces a prelude
+    /// attribute macro, so the attributed item expands there.
+    #[must_use]
+    pub fn with_rust_replaced_scopes(mut self, scopes: RustReplacedScopes) -> Self {
+        self.rust_replaced_scopes = scopes;
+        self
+    }
+
+    /// Whether a scope where a replaced prelude attribute expands encloses `range`. An
+    /// item the expansion adds can take any name there, so reads of locals inside are
+    /// unproved.
+    #[must_use]
+    pub fn rust_replaced_scope_encloses(&self, range: crate::ByteRange) -> bool {
+        RustReplacedScopes::encloses(&self.rust_replaced_scopes.all, range)
+    }
+
+    /// Whether a block where a replaced prelude attribute expands encloses `range`. An
+    /// item the expansion adds to a block can take a name that the block reads from an
+    /// enclosing scope. A module cannot gain a second item of a name it declares.
+    #[must_use]
+    pub fn rust_replaced_block_encloses(&self, range: crate::ByteRange) -> bool {
+        RustReplacedScopes::encloses(&self.rust_replaced_scopes.blocks, range)
     }
 
     /// The established module of the document.

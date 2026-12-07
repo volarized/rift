@@ -836,7 +836,7 @@ fn child_path(name: &str, directory: &str, inventory: &Inventory<'_>) -> Option<
     admitted.next().is_none().then_some(path)
 }
 
-fn child_directory(path: &str) -> &str {
+pub(super) fn child_directory(path: &str) -> &str {
     path.strip_suffix("/mod.rs")
         .or_else(|| path.strip_suffix(".rs"))
         .unwrap_or(path)

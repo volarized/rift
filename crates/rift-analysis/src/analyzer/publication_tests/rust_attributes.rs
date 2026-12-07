@@ -6,11 +6,17 @@ use rift_protocol::read::EdgeKind;
 use rift_syntax::ShippedLanguage;
 
 use super::fixture;
-use crate::{ExactPackageInput, ExactPackageLimits, PackageAnalyzer, PackageSource};
+use crate::{
+    ExactPackageInput, ExactPackageLimits, PackageAnalysis, PackageAnalyzer, PackageSource,
+};
 
 const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
 
 fn analyze(files: &[(&str, &str)]) -> PackagePublication {
+    analyze_files(files).into_parts().0
+}
+
+fn analyze_files(files: &[(&str, &str)]) -> PackageAnalysis {
     let package = fixture::identity();
     let owner = package.namespace().expect("package owner");
     let language = fixture::language(ShippedLanguage::Rust);
@@ -34,10 +40,7 @@ fn analyze(files: &[(&str, &str)]) -> PackagePublication {
         .expect("bounded package input")
         .with_framework_context(&metadata, &[])
         .expect("captured Cargo manifest");
-    PackageAnalyzer::analyze(input, 1)
-        .expect("admitted Rust package")
-        .into_parts()
-        .0
+    PackageAnalyzer::analyze(input, 1).expect("admitted Rust package")
 }
 
 /// Local declarations of `function` as `(start, end, symbol)` rows.
@@ -795,4 +798,317 @@ fn package_rust_cross_file_shadowing_keeps_the_same_explicit_locals() {
         let owner = format!("{ROOT}/child#choose");
         assert_eq!(relative(&result, &owner, 0), expected, "{files:?}");
     }
+}
+
+#[test]
+fn package_rust_shadowed_mutable_locals_shadow_lowercase_items() {
+    let body = "#[test]\npub fn choose() {\n    let mut y = 1;\n    y;\n}\n";
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for item in ["const y: u8 = 0;", "static y: u8 = 0;", "struct y;"] {
+        let child = format!("{item}\n{body}");
+        let same = format!("{TEST_MACRO}{child}");
+        let textual = format!("{TEST_MACRO}mod child;\n");
+        for (files, module, offset) in [
+            (
+                vec![("src/lib.rs", same.as_str())],
+                ROOT.to_owned(),
+                TEST_MACRO.len(),
+            ),
+            (
+                vec![
+                    ("src/lib.rs", textual.as_str()),
+                    ("src/child.rs", child.as_str()),
+                ],
+                format!("{ROOT}/child"),
+                0,
+            ),
+            (
+                vec![
+                    ("src/lib.rs", "#[macro_use]\nmod defs;\nmod child;\n"),
+                    ("src/defs.rs", TEST_MACRO),
+                    ("src/child.rs", child.as_str()),
+                ],
+                format!("{ROOT}/child"),
+                0,
+            ),
+            (
+                vec![
+                    (
+                        "src/lib.rs",
+                        "#[macro_use] extern crate custom;\nmod child;\n",
+                    ),
+                    ("src/child.rs", child.as_str()),
+                ],
+                format!("{ROOT}/child"),
+                0,
+            ),
+        ] {
+            let result = analyze(&files);
+            let owner = format!("{module}#choose");
+            let offset = u64::try_from(offset).expect("source offset");
+            let rows = [locals(&result, &owner), reads(&result, &owner)].map(|rows| {
+                rows.into_iter()
+                    .map(|(start, end, symbol)| {
+                        let symbol = symbol.strip_prefix(&module).expect("module symbol");
+                        (start - offset, end - offset, symbol.to_owned())
+                    })
+                    .collect::<Vec<_>>()
+            });
+            actual.push((item, offset, rows));
+            let declaration = at(&child, "y = 1");
+            // The declaration shadows the item; it cannot also be a read of that item.
+            expected.push((
+                item,
+                offset,
+                [
+                    vec![(
+                        declaration,
+                        declaration + 1,
+                        "#choose/y%23explicit0".to_owned(),
+                    )],
+                    vec![],
+                ],
+            ));
+        }
+    }
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn package_rust_same_file_shadowing_restricts_only_the_attribute_scope() {
+    let body = "pub fn outside(x: u8) -> u8 {\n    let mut m = x;\n    let p = m;\n    p\n}\nmod tests {\n    #[test]\n    fn t() {\n        let a = 1;\n        let mut b = a;\n        b;\n    }\n}\npub fn around(x: u8) -> u8 {\n    let before = x;\n    let mut w = before;\n    {\n        #[test]\n        fn probe() {}\n        let inside = w;\n        let seen = x;\n        let mut n = inside;\n        n;\n    }\n    let after = w;\n    after\n}\n";
+    let functions = ["#outside", "/tests#t", "#around"];
+    let textual = format!("{TEST_MACRO}mod child;\n");
+    let cross = analyze(&[("src/lib.rs", textual.as_str()), ("src/child.rs", body)]);
+    let expected =
+        functions.map(|function| relative(&cross, &format!("{ROOT}/child{function}"), 0));
+    let symbols = |rows: &[Vec<(u64, u64, String)>; 2]| {
+        rows.clone()
+            .map(|rows| rows.into_iter().map(|row| row.2).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        symbols(&expected[0]),
+        [
+            vec!["/x%23parameter0", "/m%230", "/p%230"],
+            vec!["/x%23parameter0", "/m%230", "/p%230"],
+        ]
+        .map(|rows| rows.into_iter().map(str::to_owned).collect::<Vec<_>>())
+    );
+    assert_eq!(
+        symbols(&expected[1]),
+        [vec!["/b%23explicit0".to_owned()], vec![]]
+    );
+    assert_eq!(
+        symbols(&expected[2]),
+        [
+            vec![
+                "/x%23parameter0",
+                "/before%230",
+                "/w%230",
+                "/probe",
+                "/n%23explicit0",
+                "/after%230",
+            ],
+            // Reads of `w` and `x` inside the block are unproved: an item the replaced
+            // attribute adds there can take the name.
+            vec!["/x%23parameter0", "/before%230", "/w%230", "/after%230"],
+        ]
+        .map(|rows| rows.into_iter().map(str::to_owned).collect::<Vec<_>>())
+    );
+    let same = format!("{TEST_MACRO}{body}");
+    let result = analyze(&[("src/lib.rs", &same)]);
+    let actual =
+        functions.map(|function| relative(&result, &format!("{ROOT}{function}"), TEST_MACRO.len()));
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn package_rust_replaced_attribute_scopes_drop_unproved_item_uses() {
+    let uses = "    c;\n    s;\n    helper;\n    helper();\n    Unit;\n    let _: Unit;\n";
+    let body = format!(
+        "const c: u8 = 0;\nstatic s: u8 = 0;\nfn helper() {{}}\nstruct Unit;\npub fn around() {{\n{uses}    {{\n        #[test]\n        fn probe() {{}}\n{uses}    }}\n{uses}}}\n"
+    );
+    let same = format!("{TEST_MACRO}{body}");
+    let textual = format!("{TEST_MACRO}mod child;\n");
+    for (files, module, offset) in [
+        (
+            vec![("src/lib.rs", same.as_str())],
+            ROOT.to_owned(),
+            TEST_MACRO.len(),
+        ),
+        (
+            vec![
+                ("src/lib.rs", textual.as_str()),
+                ("src/child.rs", body.as_str()),
+            ],
+            format!("{ROOT}/child"),
+            0,
+        ),
+        (
+            vec![
+                ("src/lib.rs", "#[macro_use]\nmod defs;\nmod child;\n"),
+                ("src/defs.rs", TEST_MACRO),
+                ("src/child.rs", body.as_str()),
+            ],
+            format!("{ROOT}/child"),
+            0,
+        ),
+    ] {
+        let result = analyze(&files);
+        let starts = body
+            .match_indices(uses)
+            .map(|(start, _)| start + offset)
+            .collect::<Vec<_>>();
+        for (kind, target, token) in [
+            (EdgeKind::Reads, "c", "c;"),
+            (EdgeKind::Reads, "s", "s;"),
+            (EdgeKind::Reads, "helper", "helper;"),
+            (EdgeKind::Calls, "helper", "helper()"),
+            (EdgeKind::Reads, "Unit", "Unit;"),
+            (EdgeKind::HasType, "Unit", "Unit;\n"),
+        ] {
+            let token_offset = if kind == EdgeKind::HasType {
+                uses.rfind(token).expect("type use")
+            } else {
+                uses.find(token).expect("value use")
+            };
+            let expected = [starts[0], starts[2]]
+                .map(|start| u64::try_from(start + token_offset).expect("source offset"));
+            let mut actual = result
+                .edges
+                .iter()
+                .filter(|edge| {
+                    edge.kinds == [kind] && edge.to.as_str() == format!("{module}#{target}")
+                })
+                .filter_map(|edge| edge.occurrence.as_ref().map(|site| site.range.start))
+                .collect::<Vec<_>>();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{module}: {kind:?} {target}");
+        }
+    }
+}
+
+/// How many `kind` edges of the publication reach `target`.
+fn uses(publication: &PackagePublication, kind: EdgeKind, target: &str) -> usize {
+    publication
+        .edges
+        .iter()
+        .filter(|edge| edge.kinds == [kind] && edge.to.as_str() == target)
+        .count()
+}
+
+#[test]
+fn package_rust_replaced_block_scopes_keep_anchored_item_paths() {
+    let body = "const c: u8 = 0;\nfn helper() {}\npub struct Unit;\npub fn around() {\n    {\n        #[test]\n        fn probe() {}\n        c;\n        helper();\n        let _: Unit;\n        crate::child::c;\n        self::helper();\n        let _: self::Unit;\n    }\n}\npub mod inner {\n    pub fn deep() {\n        {\n            #[test]\n            fn probe() {}\n            super::c;\n            super::helper();\n            let _: super::Unit;\n        }\n    }\n}\n";
+    let textual = format!("{TEST_MACRO}mod child;\n");
+    for (root, each) in [(textual.as_str(), 2), ("mod child;\n", 3)] {
+        let result = analyze(&[("src/lib.rs", root), ("src/child.rs", body)]);
+        for (kind, target) in [
+            (EdgeKind::Reads, "c"),
+            (EdgeKind::Calls, "helper"),
+            (EdgeKind::HasType, "Unit"),
+        ] {
+            let target = format!("{ROOT}/child#{target}");
+            assert_eq!(uses(&result, kind, &target), each, "{root}: {target}");
+        }
+    }
+}
+
+#[test]
+fn package_rust_replaced_module_scopes_keep_item_uses() {
+    let body = "const c: u8 = 0;\nfn helper() {}\npub struct Unit;\n#[derive(Debug)]\npub struct Derived;\npub fn f() {\n    c;\n    helper();\n    let _: Unit;\n}\n";
+    for root in [
+        "#[macro_use] extern crate custom;\nmod child;\n",
+        "mod child;\n",
+    ] {
+        let result = analyze(&[("src/lib.rs", root), ("src/child.rs", body)]);
+        for (kind, target) in [
+            (EdgeKind::Reads, "c"),
+            (EdgeKind::Calls, "helper"),
+            (EdgeKind::HasType, "Unit"),
+        ] {
+            let target = format!("{ROOT}/child#{target}");
+            assert_eq!(uses(&result, kind, &target), 1, "{root}: {target}");
+        }
+    }
+}
+
+#[test]
+fn package_rust_shared_projections_keep_the_same_shadowed_explicit_locals() {
+    let body = "#[test]\npub fn choose(x: u8) -> u8 {\n    let z = x;\n    let mut y = z;\n    let mut y = y;\n    y\n}\n";
+    let primary = analyze(&[
+        (
+            "src/lib.rs",
+            "#[macro_use] extern crate custom;\n#[path = \"shared.rs\"]\npub mod left;\n",
+        ),
+        ("src/shared.rs", body),
+    ]);
+    let expected = relative(&primary, &format!("{ROOT}/left#choose"), 0)[0].clone();
+    let first = at(body, "y = z");
+    let second = at(body, "y = y");
+    assert_eq!(
+        expected,
+        [
+            (first, first + 1, "/y%23explicit0".to_owned()),
+            (second, second + 1, "/y%23explicit1".to_owned()),
+        ]
+    );
+    let mut actual_rows = Vec::new();
+    let mut expected_rows = Vec::new();
+    for (prelude, definitions) in [
+        ("#[macro_use] extern crate custom;\n", ""),
+        (TEST_MACRO, ""),
+        ("#[macro_use]\nmod defs;\n", TEST_MACRO),
+    ] {
+        let primary_root = format!("{prelude}#[path = \"shared.rs\"]\npub mod left;\n");
+        let primary = analyze(&[
+            ("src/lib.rs", &primary_root),
+            ("src/defs.rs", definitions),
+            ("src/shared.rs", body),
+        ]);
+        assert_eq!(
+            relative(&primary, &format!("{ROOT}/left#choose"), 0)[0],
+            expected,
+            "{prelude}"
+        );
+        let shared_root = format!("{primary_root}#[path = \"shared.rs\"]\npub mod right;\n");
+        let (_, files, _, _) = analyze_files(&[
+            ("src/lib.rs", &shared_root),
+            ("src/defs.rs", definitions),
+            ("src/shared.rs", body),
+        ])
+        .into_parts();
+        let shared = files
+            .iter()
+            .find(|file| file.file().path().as_str() == "src/shared.rs")
+            .expect("shared source");
+        assert_eq!(shared.shared_rust_placements.len(), 2);
+        for placement in &shared.shared_rust_placements {
+            let owner = format!("{}#choose", placement.module().expect("module owner"));
+            let mut actual = shared
+                .file()
+                .syntax()
+                .symbols()
+                .iter()
+                .filter(|symbol| symbol.is_rust_local_binding())
+                .filter_map(|symbol| {
+                    let identity = placement.logical_identity_for_symbol(symbol)?;
+                    Some((
+                        symbol.item_range.start,
+                        symbol.item_range.end,
+                        identity
+                            .as_str()
+                            .strip_prefix(&owner)
+                            .expect("owned local")
+                            .to_owned(),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            actual.sort();
+            actual_rows.push((prelude, owner.clone(), actual));
+            expected_rows.push((prelude, owner, expected.clone()));
+        }
+    }
+    assert_eq!(actual_rows, expected_rows);
 }
