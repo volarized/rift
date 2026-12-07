@@ -83,8 +83,7 @@ pub(super) fn prepare(
         return super::PreparedModule::default();
     };
     let (mut closed, mut routes) = (true, shared::Routes::default());
-    let (mut anchors, mut macro_items, mut expansions, mut rest) = Default::default();
-    let (mut requested, mut globs) = (Vec::new(), reexports::Globs::default());
+    let mut files = FileProducts::default();
     let mut declaring = BTreeMap::<String, Vec<(String, Declaring)>>::new();
     while let Some((path, namespace, directory, scope, library)) = pending.pop_front() {
         let Some(file) = original_file(&inventory, &originals, &path) else {
@@ -111,14 +110,13 @@ pub(super) fn prepare(
         routes.record(file, &namespace, &ordinary, &children);
         let prelude = file_prelude(&crate_preludes, &namespace, textual, defined);
         closed &= module_traversal_is_closed(file, &ordinary, &admitted, input.syntax());
-        requested.extend(reexports::qualify(&namespace, exports));
+        files.request(&namespace, exports);
         record_module_declarations(&mut declaring, &path, ordinary, conditioned, &configuration);
         retain_file_declarations(
             (input, file, &namespace, (&admitted, prelude)),
             statics,
             &configuration,
-            (&mut anchors, &mut macro_items, &mut expansions),
-            (&mut requested, &mut globs, &mut rest),
+            &mut files,
         );
         if !queue_module_children(
             input.namespace(),
@@ -148,17 +146,18 @@ pub(super) fn prepare(
         &configurations,
         &admitted,
         &shared_rust_modules,
-        &mut anchors,
+        &mut files.anchors,
     );
     let mut prepared = super::PreparedModule {
         rust_crates: file_crates(&assigned, &shared_rust_modules),
-        anchors,
-        rust_macro_items: macro_items,
-        rust_macro_expansions: expansions,
+        anchors: files.anchors,
+        rust_macro_items: files.macro_items,
+        rust_macro_expansions: files.expansions,
+        rust_replaced_scopes: files.replaced,
         rust_modules,
         shared_rust_modules,
         outside_modules: target_paths(input, &inventory, &originals, &assigned, closed),
-        ..rest
+        ..Default::default()
     };
     thread_locals::retain_public(&mut prepared);
     module_sources::retain(input, &inventory, &declaring, &admitted, &mut prepared);
@@ -166,7 +165,7 @@ pub(super) fn prepare(
     local_exports(
         input,
         selected,
-        (&requested, &globs),
+        (&files.requested, &files.globs),
         &admitted,
         &mut prepared,
     );
@@ -210,10 +209,29 @@ fn original_file<'a, 'source>(
         .filter(|file| original_source_is_valid(file, originals))
 }
 
+/// What the module walk collects from each file it reaches.
+#[derive(Default)]
+struct FileProducts {
+    anchors: super::Anchors,
+    macro_items: BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
+    expansions: BTreeMap<SymbolFqdn, super::RustMacroExpansion>,
+    /// Scopes of each file where its crate replaces a prelude attribute macro.
+    replaced: BTreeMap<String, Vec<rift_syntax::ByteRange>>,
+    requested: Vec<(Vec<String>, macros::Export)>,
+    globs: reexports::Globs,
+}
+
+impl FileProducts {
+    /// Queues the macro exports a file of `namespace` asks its crate to re-export.
+    fn request(&mut self, namespace: &[String], exports: Vec<macros::Export>) {
+        self.requested
+            .extend(reexports::qualify(namespace, exports));
+    }
+}
+
 /// Retains one file's ordinary and verified macro declarations before collecting exports.
-/// `rest` receives the products that no later step of the walk reads.
 fn retain_file_declarations(
-    (input, file, namespace, admitted): (
+    (input, file, namespace, (admitted, prelude)): (
         &ModulePlacementInput<'_>,
         &super::SelectedFile<'_>,
         &[String],
@@ -224,23 +242,10 @@ fn retain_file_declarations(
     ),
     statics: Vec<rift_syntax::SyntaxSymbol>,
     configuration: &configuration::Configuration<'_>,
-    (anchors, macro_items, expansions): (
-        &mut super::Anchors,
-        &mut BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
-        &mut BTreeMap<SymbolFqdn, super::RustMacroExpansion>,
-    ),
-    (requested, globs, rest): (
-        &mut Vec<(Vec<String>, macros::Export)>,
-        &mut reexports::Globs,
-        &mut super::PreparedModule,
-    ),
+    files: &mut FileProducts,
 ) {
-    let declared = file_anchors(input, file.syntax, namespace, admitted);
-    let scopes = shadowed_scopes(file.syntax, admitted.1);
-    if !scopes.is_empty() {
-        let path = file.path.as_str().to_owned();
-        rest.rust_replaced_scopes.insert(path, scopes);
-    }
+    let replaced = shadowed_scopes(file.syntax, prelude);
+    let declared = file_anchors(input, file.syntax, namespace, (admitted, &replaced));
     let mut declared = super::retain_valid_declarations(input, file, declared);
     let mut retained = thread_locals::retain(input, namespace, file, statics, &mut declared);
     let types = macro_types::collect(file, configuration, input.syntax());
@@ -249,13 +254,23 @@ fn retain_file_declarations(
         namespace,
         file,
         types,
-        (&mut declared, expansions),
+        (&mut declared, &mut files.expansions),
     ));
+    let path = file.path.as_str();
     if !retained.is_empty() {
-        macro_items.insert(file.path.as_str().to_owned(), retained);
+        files.macro_items.insert(path.to_owned(), retained);
     }
-    reexports::collect(file, namespace, &declared, requested, globs);
-    anchors.insert(file.path.as_str().to_owned(), declared.into());
+    if !replaced.is_empty() {
+        files.replaced.insert(path.to_owned(), replaced);
+    }
+    reexports::collect(
+        file,
+        namespace,
+        &declared,
+        &mut files.requested,
+        &mut files.globs,
+    );
+    files.anchors.insert(path.to_owned(), declared.into());
 }
 
 fn record_module_declarations(
@@ -955,14 +970,14 @@ fn encloses(scopes: &[rift_syntax::ByteRange], range: rift_syntax::ByteRange) ->
 /// the plain identity. As in a file that holds the macro itself, they keep their
 /// explicit identity there, numbered per owner and name, and the others are dropped.
 struct LocalComponents<'syntax> {
-    shadowed: Vec<rift_syntax::ByteRange>,
+    shadowed: &'syntax [rift_syntax::ByteRange],
     mutable: &'syntax [rift_syntax::ByteRange],
     explicit: BTreeMap<(&'syntax str, &'syntax str), usize>,
 }
 
 impl<'syntax> LocalComponents<'syntax> {
-    fn new(syntax: &'syntax SyntaxFacts, prelude: rift_syntax::RustPreludeMacros) -> Self {
-        let shadowed = shadowed_scopes(syntax, prelude);
+    /// `shadowed` holds the scopes of `syntax` that [`shadowed_scopes`] finds.
+    fn new(syntax: &'syntax SyntaxFacts, shadowed: &'syntax [rift_syntax::ByteRange]) -> Self {
         let mutable = syntax
             .static_facts()
             .filter(|_| !shadowed.is_empty())
@@ -987,7 +1002,7 @@ impl<'syntax> LocalComponents<'syntax> {
         if symbol.is_rust_receiver_binding()
             || symbol.is_rust_generic_parameter()
             || symbol.is_rust_explicit_local_binding()
-            || !encloses(&self.shadowed, symbol.item_range)
+            || !encloses(self.shadowed, symbol.item_range)
         {
             return symbol.rust_local_binding_component().map(str::to_owned);
         }
@@ -999,12 +1014,12 @@ fn file_anchors(
     input: &ModulePlacementInput<'_>,
     syntax: &SyntaxFacts,
     namespace: &[String],
-    (admitted, prelude): (
+    (admitted, shadowed): (
         &std::collections::BTreeSet<rift_syntax::ByteRange>,
-        rift_syntax::RustPreludeMacros,
+        &[rift_syntax::ByteRange],
     ),
 ) -> BTreeMap<String, SymbolFqdn> {
-    let mut locals = LocalComponents::new(syntax, prelude);
+    let mut locals = LocalComponents::new(syntax, shadowed);
     let supported = |symbol: &rift_syntax::SyntaxSymbol| {
         let Some(invocations) = syntax.macro_invocations() else {
             return true;

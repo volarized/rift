@@ -7,7 +7,8 @@ use rift_protocol::identity::SymbolNamespace;
 use rift_syntax::{ByteRange, RustModulePath, RustSymbolKind};
 
 use super::{
-    ChildModulePath, file_anchors, file_prelude, macros, module_identity, source_is_valid,
+    ChildModulePath, file_anchors, file_prelude, macros, module_identity, shadowed_scopes,
+    source_is_valid,
 };
 use crate::analyzer::module::SelectedFile;
 use crate::{EnclosingDefinitions, ModulePlacementInput};
@@ -190,7 +191,9 @@ impl Routes {
                 );
                 let prelude =
                     file_prelude(crate_preludes, &scope, textual.prelude_macros(), defined);
-                let anchors = file_anchors(input, file.syntax, &scope, (&BTreeSet::new(), prelude));
+                let replaced = shadowed_scopes(file.syntax, prelude);
+                let anchors =
+                    file_anchors(input, file.syntax, &scope, (&BTreeSet::new(), &replaced));
                 placed.push(SharedRustModule {
                     module: module_identity(input, &scope)?,
                     provider_suffix: scope.join("::"),
