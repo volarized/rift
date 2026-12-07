@@ -409,6 +409,7 @@ fn package_rust_top_level_and_path_qualified_pattern_macro_calls_keep_file_restr
     let definition = "macro_rules! three {\n    () => {\n        3\n    };\n}\n";
     for item in [
         "pub const C: u8 = match 3 {\n    three!() => 0,\n    _ => 1,\n};\n",
+        "pub const F: fn(u8) -> u8 = |three!(): u8| 0;\n",
         "pub fn m(v: u8) -> u8 {\n    match v {\n        other::three!() => 0,\n        x => x,\n    }\n}\n",
     ] {
         let source = format!("{definition}{item}{CHOOSE}");
@@ -529,6 +530,34 @@ fn package_rust_macro_use_extern_crates_shadow_prelude_attributes() {
 }
 
 #[test]
+fn package_rust_standard_crate_aliases_shadow_prelude_attributes() {
+    for alias in ["std", "core", "alloc"] {
+        for import in [format!("use {alias}::*;"), format!("use {alias}::test;")] {
+            let source = format!("extern crate custom as {alias};\n{import}\n#[test]\n{CHOOSE}");
+            let result = analyze(&[("src/lib.rs", &source)]);
+            let owner = format!("{ROOT}#choose");
+            assert_eq!(locals(&result, &owner), [], "{source}");
+            assert_eq!(reads(&result, &owner), [], "{source}");
+        }
+    }
+}
+
+#[test]
+fn package_rust_macro_use_external_modules_shadow_prelude_attributes() {
+    for import in [
+        "#[macro_use] mod m;",
+        "#[macro_use(test)] mod m;",
+        "#[macro_use] #[allow(unused)] mod m;",
+    ] {
+        let source = format!("{import}\n#[test]\n{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        let owner = format!("{ROOT}#choose");
+        assert_eq!(locals(&result, &owner), [], "{source}");
+        assert_eq!(reads(&result, &owner), [], "{source}");
+    }
+}
+
+#[test]
 fn package_rust_standard_and_local_globs_keep_prelude_attributes_exact() {
     for import in [
         "use std::*;",
@@ -540,6 +569,11 @@ fn package_rust_standard_and_local_globs_keep_prelude_attributes_exact() {
         "use crate::*;",
         "use super::{nested::{*}};",
         "extern crate custom;",
+        "extern crate std as core;",
+        "#[macro_use] extern crate std;",
+        "#[macro_use] extern crate core;",
+        "#[macro_use] extern crate alloc;",
+        "#[macro_use] mod m {}",
     ] {
         let source =
             format!("mod imports {{ {import} }}\n#[derive(Debug)] struct S;\n{TEST}{CHOOSE}");

@@ -15,7 +15,9 @@ impl Kinds {
     pub(super) fn record_extern_crate(
         &self,
         visited: Visited<'_, '_>,
+        source: &str,
         facts: &mut StaticFactsParts,
+        macros: &mut Macros<'_>,
     ) -> Result<(), RiftError> {
         let declaration = visited.syntax_element();
         let Some(scope) = enclosing(visited, &self.scopes).map(Visited::syntax_element) else {
@@ -29,6 +31,9 @@ impl Kinds {
             .unwrap_or(crate_name);
         if declaration.has_error() || crate_name.is_missing() || name.is_missing() {
             return Ok(());
+        }
+        if self.standard_root(name, source) && !self.standard_root(crate_name, source) {
+            macros.shadow_all();
         }
         facts.bindings.push(binding(
             name,
@@ -212,7 +217,7 @@ impl Kinds {
     }
 
     /// Whether the path starts at `std`, `core` or `alloc`.
-    fn standard_root(&self, path: Node<'_>, source: &str) -> bool {
+    pub(super) fn standard_root(&self, path: Node<'_>, source: &str) -> bool {
         self.import_root(path).is_some_and(|root| {
             root.kind_id() == self.identifier
                 && source.get(root.byte_range()).is_some_and(|text| {

@@ -331,7 +331,7 @@ impl Kinds {
         } else if id == self.use_declaration {
             self.record_import(visited, source, facts, budget, macros)?;
         } else if id == self.extern_crate {
-            self.record_extern_crate(visited, facts)?;
+            self.record_extern_crate(visited, source, facts, macros)?;
         } else if id == self.self_parameter
             || (id == self.parameter
                 && syntax_element
@@ -556,7 +556,14 @@ impl Kinds {
             next
         };
         if let Some(item) = conditional {
-            if attribute == Some(RustAttribute::MacroUse) && item.kind_id() == self.extern_crate {
+            if attribute == Some(RustAttribute::MacroUse)
+                && ((item.kind_id() == self.extern_crate
+                    && !item
+                        .child_by_field_id(self.name)
+                        .is_some_and(|name| self.standard_root(name, source)))
+                    || (K::from_id(item.kind_id()) == Some(K::ModItem)
+                        && item.child_by_field_id(self.body).is_none()))
+            {
                 macros.shadow_all();
             }
             if conditional_attribute {
