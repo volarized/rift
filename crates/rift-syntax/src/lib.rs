@@ -57,7 +57,7 @@ pub use markdown::{
 pub use provider::{SyntaxBound, SyntaxLimits, SyntaxProvider, SyntaxSource};
 pub use python::{PythonKeyword, PythonNodeKind, PythonSyntaxProvider};
 pub use rust::{
-    RustGrammarSyntaxKind, RustKeyword, RustQuery, RustQueryCapture, RustSymbolKind,
+    RustAttribute, RustGrammarSyntaxKind, RustKeyword, RustQuery, RustQueryCapture, RustSymbolKind,
     RustSyntaxProvider,
 };
 pub use static_analysis::{

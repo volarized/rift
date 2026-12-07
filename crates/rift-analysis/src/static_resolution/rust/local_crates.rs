@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rift_core::ProjectPath;
-use rift_syntax::{RustKeyword, StaticCall};
+use rift_syntax::{RustAttribute, StaticCall};
 
 use super::{File, Namespaces, Target, Work};
 use crate::ModulePlacementInput;
@@ -71,7 +71,7 @@ impl LocalCrates {
                 || files.get(root.as_str()).is_some_and(|file| {
                     file.document
                         .source
-                        .contains(RustKeyword::NoImplicitPrelude.as_str())
+                        .contains(RustAttribute::NoImplicitPrelude.as_str())
                 })
             {
                 continue;
@@ -128,7 +128,7 @@ impl<'source> Namespaces<'source> {
         if file
             .document
             .source
-            .contains(RustKeyword::NoImplicitPrelude.as_str())
+            .contains(RustAttribute::NoImplicitPrelude.as_str())
         {
             return None;
         }

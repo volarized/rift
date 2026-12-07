@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
 use rift_syntax::{
-    ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticCall, StaticCallee,
-    StaticInherentImpl, SyntaxSymbol,
+    ByteRange, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind, StaticBindingKind,
+    StaticCall, StaticCallee, StaticInherentImpl, SyntaxSymbol,
 };
 
 use super::references::{ReceiverOwner, callee_parameters, source_text};
@@ -106,7 +106,10 @@ impl<'source> Namespaces<'source> {
         let [library, module, trait_name] = written.as_slice() else {
             return None;
         };
-        if !matches!(library.as_str(), "core" | "std") || module != "ops" || trait_name != name {
+        if !matches!(library.as_str(), "core" | "std")
+            || !RustKeyword::Ops.matches(module)
+            || trait_name != name
+        {
             return None;
         }
         let source = file.document.source;
@@ -373,7 +376,8 @@ fn typed_argument(
         .find(|(range, _)| work.charge() && *range == call.range)?;
     let first = arguments.first()?;
     if arguments.len() != parameters.len()
-        || between(file.document.source, call.callee_range.end, first.start)?.trim() != "("
+        || between(file.document.source, call.callee_range.end, first.start)?.trim()
+            != K::OpenParen.as_str()
     {
         return None;
     }

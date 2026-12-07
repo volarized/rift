@@ -85,7 +85,7 @@ fn empty_supertrait_colon(node: tree_sitter::Node<'_>, text: &str) -> Option<Ran
         .filter(|child| child.kind_id() == K::Colon.id())?;
     let keyword = bounds.child(1).filter(tree_sitter::Node::is_error)?;
     (colon.start_byte() == node.start_byte()
-        && text.get(colon.byte_range()) == Some(":")
+        && text.get(colon.byte_range()) == Some(K::Colon.as_str())
         && text.get(keyword.byte_range()) == Some(RustKeyword::Where.as_str()))
     .then_some(colon.byte_range())
 }

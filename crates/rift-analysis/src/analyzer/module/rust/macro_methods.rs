@@ -6,8 +6,8 @@ use std::sync::Arc;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, RustSyntaxProvider, SyntaxElement, SyntaxLimits, SyntaxProvider, SyntaxSource,
-    SyntaxSymbol,
+    ByteRange, RustAttribute, RustSyntaxProvider, SyntaxElement, SyntaxLimits, SyntaxProvider,
+    SyntaxSource, SyntaxSymbol,
 };
 
 use super::super::{PreparedModule, SelectedFile};
@@ -301,15 +301,15 @@ fn inert_attribute(source: &str, range: ByteRange) -> bool {
         [
             "#",
             "[",
-            "doc"
-                | "allow"
-                | "expect"
-                | "warn"
-                | "deny"
-                | "forbid"
-                | "inline"
-                | "must_use"
-                | "deprecated",
+            RustAttribute::DOC
+                | RustAttribute::ALLOW
+                | RustAttribute::EXPECT
+                | RustAttribute::WARN
+                | RustAttribute::DENY
+                | RustAttribute::FORBID
+                | RustAttribute::INLINE
+                | RustAttribute::MUST_USE
+                | RustAttribute::DEPRECATED,
             ..,
             "]"
         ]
@@ -423,7 +423,12 @@ fn method_output(
         if !matches!(
             attribute,
             [
-                "doc" | "allow" | "expect" | "inline" | "must_use" | "deprecated",
+                RustAttribute::DOC
+                    | RustAttribute::ALLOW
+                    | RustAttribute::EXPECT
+                    | RustAttribute::INLINE
+                    | RustAttribute::MUST_USE
+                    | RustAttribute::DEPRECATED,
                 ..
             ]
         ) || attribute.contains(&"$")
@@ -607,7 +612,12 @@ fn invocation_heads<'source>(
                 if !matches!(
                     attribute,
                     [
-                        "doc" | "allow" | "expect" | "inline" | "must_use" | "deprecated",
+                        RustAttribute::DOC
+                            | RustAttribute::ALLOW
+                            | RustAttribute::EXPECT
+                            | RustAttribute::INLINE
+                            | RustAttribute::MUST_USE
+                            | RustAttribute::DEPRECATED,
                         ..
                     ]
                 ) {

@@ -15,7 +15,7 @@ use super::{
     enclosing, field, identifier,
 };
 use crate::extract::{Visited, byte_range};
-use crate::{ByteRange, RustGrammarSyntaxKind as K, RustKeyword};
+use crate::{ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword};
 
 /// Most names one unread place can bind; a place with more costs its scope.
 const UNREAD_NAMES_MAX: usize = 64;
@@ -439,19 +439,19 @@ impl Kinds {
             .named_child(0)
             .and_then(|attribute| attribute.named_child(0));
         let name = name.and_then(|name| source.get(name.byte_range()));
-        let conditional_attribute = name.is_some_and(|name| RustKeyword::Cfg.matches(name))
-            || (name.is_some_and(|name| RustKeyword::CfgAttr.matches(name))
+        let conditional_attribute = name.is_some_and(|name| RustAttribute::Cfg.matches(name))
+            || (name.is_some_and(|name| RustAttribute::CfgAttr.matches(name))
                 && self.contains_cfg(syntax_element, source));
         let opaque_macro_attribute = !matches!(
-            name.and_then(RustKeyword::parse),
+            name.and_then(RustAttribute::parse),
             Some(
-                RustKeyword::Allow
-                    | RustKeyword::Cfg
-                    | RustKeyword::Deny
-                    | RustKeyword::Doc
-                    | RustKeyword::Forbid
-                    | RustKeyword::MacroExport
-                    | RustKeyword::Warn
+                RustAttribute::Allow
+                    | RustAttribute::Cfg
+                    | RustAttribute::Deny
+                    | RustAttribute::Doc
+                    | RustAttribute::Forbid
+                    | RustAttribute::MacroExport
+                    | RustAttribute::Warn
             )
         );
         if !conditional_attribute && !opaque_macro_attribute {
@@ -495,7 +495,7 @@ impl Kinds {
             if element.kind_id() == self.identifier
                 && source
                     .get(element.byte_range())
-                    .is_some_and(|text| RustKeyword::Cfg.matches(text))
+                    .is_some_and(|text| RustAttribute::Cfg.matches(text))
             {
                 return true;
             }

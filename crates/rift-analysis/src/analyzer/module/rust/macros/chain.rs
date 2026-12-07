@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_syntax::{ByteRange, SyntaxLimits};
+use rift_syntax::{ByteRange, RustAttribute, RustKeyword, SyntaxLimits};
 
 use super::{consume, group};
 
@@ -113,7 +113,7 @@ pub(crate) fn modules<'a>(tokens: &[&'a str], depth: usize) -> Option<ModuleBran
             return None;
         }
         let attribute = group(&mut body, "[", "]")?;
-        let ["cfg", "(", predicate @ .., ")"] = attribute else {
+        let [RustAttribute::CFG, "(", predicate @ .., ")"] = attribute else {
             return None;
         };
         let metas = metas(predicate)?;
@@ -165,15 +165,39 @@ pub(super) fn is_captured_predicate_definition(tokens: &[&str], name: &str) -> b
     else {
         return false;
     };
-    let Some(body) = body.strip_prefix(&["$", "(", "#", "[", "cfg", "(", "$", predicate, ")", "]"])
-    else {
+    let Some(body) = body.strip_prefix(&[
+        "$",
+        "(",
+        "#",
+        "[",
+        RustAttribute::CFG,
+        "(",
+        "$",
+        predicate,
+        ")",
+        "]",
+    ]) else {
         return false;
     };
     // This exact documentation attribute leaves the emitted item and its guard unchanged.
     let body = body
         .strip_prefix(&[
-            "#", "[", "cfg_attr", "(", "docsrs", ",", "doc", "(", "cfg", "(", "$", predicate, ")",
-            ")", ")", "]",
+            "#",
+            "[",
+            RustAttribute::CFG_ATTR,
+            "(",
+            RustKeyword::DOCSRS,
+            ",",
+            RustAttribute::DOC,
+            "(",
+            RustAttribute::CFG,
+            "(",
+            "$",
+            predicate,
+            ")",
+            ")",
+            ")",
+            "]",
         ])
         .unwrap_or(body);
     predicate != item
@@ -311,7 +335,9 @@ fn branch_modules<'a>(
             complete &= globs.insert(*name);
         } else if let Some(named) = super::scope::named_imports(input, depth) {
             for name in named {
-                complete &= name != "cfg" && name != "cfg_attr" && bindings.insert(name);
+                complete &= name != RustAttribute::CFG
+                    && name != RustAttribute::CFG_ATTR
+                    && bindings.insert(name);
             }
         } else {
             complete = false;

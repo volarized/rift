@@ -19,7 +19,7 @@ use crate::provider::{SOURCE_BYTES_MAX_DEFAULT, SyntaxLimits, SyntaxProvider, Sy
 mod generics;
 mod keywords;
 pub(crate) mod local_bindings;
-pub use keywords::RustKeyword;
+pub use keywords::{RustAttribute, RustKeyword};
 
 /// Rust declaration kind emitted by the Tree-sitter provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::VariantArray)]
@@ -445,6 +445,10 @@ grammar_kinds! {
     CloseParen => ")",
     /// Grammar node `:`.
     Colon => ":",
+    /// An assignment token.
+    Equals => "=",
+    /// A statement terminator.
+    Semicolon => ";",
     /// A separator in a tuple type.
     Comma => ",",
 }
@@ -502,7 +506,9 @@ fn grammar_kind_ids() -> &'static (Vec<u16>, Vec<Option<RustGrammarSyntaxKind>>)
                     kind.as_str(),
                     !matches!(
                         kind,
-                        RustGrammarSyntaxKind::Comma
+                        RustGrammarSyntaxKind::Equals
+                            | RustGrammarSyntaxKind::Semicolon
+                            | RustGrammarSyntaxKind::Comma
                             | RustGrammarSyntaxKind::OpenParen
                             | RustGrammarSyntaxKind::CloseParen
                             | RustGrammarSyntaxKind::Colon

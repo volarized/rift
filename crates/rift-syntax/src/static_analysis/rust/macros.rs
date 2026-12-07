@@ -7,7 +7,7 @@ use tree_sitter::Node;
 
 use super::{Kinds, StaticBindingKind, StaticFactsParts, binding, enclosing};
 use crate::extract::{Visited, byte_range};
-use crate::{ByteRange, RustKeyword};
+use crate::{ByteRange, RustGrammarSyntaxKind as K, RustKeyword};
 
 #[derive(Default)]
 pub(in crate::static_analysis) struct Macros<'source>(BTreeMap<&'source str, Vec<Definition>>);
@@ -138,9 +138,9 @@ fn simple_binding(definition: Node<'_>, source: &str) -> Option<()> {
         .is_some_and(|text| RustKeyword::Ident.matches(text))
         && written(expansion.child(1)?, source).is_some_and(|text| RustKeyword::Let.matches(text))
         && written(expansion.child(2)?, source) == Some(variable)
-        && written(expansion.child(3)?, source) == Some("=")
+        && written(expansion.child(3)?, source) == Some(K::Equals.as_str())
         && expansion.child(4)?.kind_id() == crate::RustGrammarSyntaxKind::Identifier.id()
-        && written(expansion.child(5)?, source) == Some(";"))
+        && written(expansion.child(5)?, source) == Some(K::Semicolon.as_str()))
     .then_some(())
 }
 

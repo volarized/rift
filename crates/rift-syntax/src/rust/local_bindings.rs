@@ -524,36 +524,33 @@ fn receiver_reference(
     element: &SyntaxElement,
     elements: &[SyntaxElement],
 ) -> Option<StaticReference> {
-    if element.kind != "self" {
+    if !K::SelfValue.matches(element.kind) {
         return None;
     }
     let parent = elements.get(element.parent?)?;
     // The same token is also a qualifier in paths and imports. Its immediate expression
     // parent identifies written receiver uses.
-    matches!(
-        parent.kind,
-        "field_expression"
-            | "arguments"
-            | "binary_expression"
-            | "unary_expression"
-            | "reference_expression"
-            | "parenthesized_expression"
-            | "cast_expression"
-            | "return_expression"
-            | "expression_statement"
-            | "let_declaration"
-            | "block"
-            | "tuple_expression"
-            | "array_expression"
-            | "index_expression"
-            | "try_expression"
-            | "await_expression"
-            | "field_initializer"
-    )
-    .then_some(StaticReference {
-        target: element.range,
-        role: ReferenceRole::Read,
-    })
+    (K::FieldExpression.matches(parent.kind)
+        || K::Arguments.matches(parent.kind)
+        || K::BinaryExpression.matches(parent.kind)
+        || K::UnaryExpression.matches(parent.kind)
+        || K::ReferenceExpression.matches(parent.kind)
+        || K::ParenthesizedExpression.matches(parent.kind)
+        || K::ReturnExpression.matches(parent.kind)
+        || K::ExpressionStatement.matches(parent.kind)
+        || K::LetDeclaration.matches(parent.kind)
+        || K::Block.matches(parent.kind)
+        || K::TupleExpression.matches(parent.kind)
+        || K::ArrayExpression.matches(parent.kind)
+        || K::IndexExpression.matches(parent.kind)
+        || K::TryExpression.matches(parent.kind)
+        || K::AwaitExpression.matches(parent.kind)
+        || K::FieldInitializer.matches(parent.kind)
+        || parent.kind == "cast_expression")
+        .then_some(StaticReference {
+            target: element.range,
+            role: ReferenceRole::Read,
+        })
 }
 
 fn opaque_names<'source>(

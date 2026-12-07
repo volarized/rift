@@ -7,7 +7,7 @@
 //! go-to-definition do: replacing or inserting beside a symbol must not
 //! splice between its documentation and its item.
 
-use super::{RustGrammarSyntaxKind as K, RustKeyword};
+use super::{RustAttribute, RustGrammarSyntaxKind as K, RustKeyword};
 use std::sync::OnceLock;
 
 use crate::ByteRange;
@@ -107,8 +107,8 @@ pub(super) fn exports_macro(visited: Visited<'_, '_>, text: &str) -> bool {
         };
         if item.has_error()
             || !matches!(
-                semantic_attribute_name(attribute, text).and_then(RustKeyword::parse),
-                Some(RustKeyword::MacroExport | RustKeyword::RawMacroExport)
+                semantic_attribute_name(attribute, text).and_then(RustAttribute::parse),
+                Some(RustAttribute::MacroExport | RustAttribute::RawMacroExport)
             )
             || attribute.child_by_field_name("value").is_some()
         {
@@ -122,7 +122,7 @@ pub(super) fn exports_macro(visited: Visited<'_, '_>, text: &str) -> bool {
             .children(&mut cursor)
             .filter(|child| !child.is_extra())
             .map(|child| text.get(child.byte_range()).unwrap_or_default());
-        if tokens.next() != Some("(")
+        if tokens.next() != Some(K::OpenParen.as_str())
             || !matches!(
                 tokens.next().and_then(RustKeyword::parse),
                 Some(RustKeyword::LocalInnerMacros | RustKeyword::RawLocalInnerMacros)
@@ -131,10 +131,10 @@ pub(super) fn exports_macro(visited: Visited<'_, '_>, text: &str) -> bool {
             return false;
         }
         let mut close = tokens.next();
-        if close == Some(",") {
+        if close == Some(K::Comma.as_str()) {
             close = tokens.next();
         }
-        close == Some(")") && tokens.next().is_none()
+        close == Some(K::CloseParen.as_str()) && tokens.next().is_none()
     })
 }
 
@@ -170,19 +170,19 @@ pub(super) fn module_path(
             else {
                 return Ok(crate::RustModulePath::Unknown);
             };
-            match semantic_attribute_name(attribute, text).and_then(RustKeyword::parse) {
+            match semantic_attribute_name(attribute, text).and_then(RustAttribute::parse) {
                 Some(
-                    RustKeyword::Cfg
-                    | RustKeyword::Doc
-                    | RustKeyword::Allow
-                    | RustKeyword::Expect
-                    | RustKeyword::Warn
-                    | RustKeyword::Deny
-                    | RustKeyword::Forbid
-                    | RustKeyword::Deprecated
-                    | RustKeyword::NoImplicitPrelude,
+                    RustAttribute::Cfg
+                    | RustAttribute::Doc
+                    | RustAttribute::Allow
+                    | RustAttribute::Expect
+                    | RustAttribute::Warn
+                    | RustAttribute::Deny
+                    | RustAttribute::Forbid
+                    | RustAttribute::Deprecated
+                    | RustAttribute::NoImplicitPrelude,
                 ) => {}
-                Some(RustKeyword::CfgAttr) if documentation_cfg_attribute(attribute, text) => {}
+                Some(RustAttribute::CfgAttr) if documentation_cfg_attribute(attribute, text) => {}
                 _ => return Ok(crate::RustModulePath::Unknown),
             }
         }
@@ -203,8 +203,8 @@ pub(super) fn module_path(
         let Some(name) = semantic_attribute_name(attribute, text) else {
             return Ok(crate::RustModulePath::Unknown);
         };
-        match RustKeyword::parse(name) {
-            Some(RustKeyword::Path) if state == crate::RustModulePath::Absent => {
+        match RustAttribute::parse(name) {
+            Some(RustAttribute::Path) if state == crate::RustModulePath::Absent => {
                 paths.push(extract::byte_range(syntax_element)?);
                 state = literal_path(attribute, text)?;
                 if state == crate::RustModulePath::Unknown {
@@ -212,21 +212,21 @@ pub(super) fn module_path(
                 }
             }
             Some(
-                RustKeyword::Cfg
-                | RustKeyword::MacroUse
-                | RustKeyword::Doc
-                | RustKeyword::Allow
-                | RustKeyword::Expect
-                | RustKeyword::Warn
-                | RustKeyword::Deny
-                | RustKeyword::Forbid
-                | RustKeyword::Deprecated
-                | RustKeyword::NoImplicitPrelude,
+                RustAttribute::Cfg
+                | RustAttribute::MacroUse
+                | RustAttribute::Doc
+                | RustAttribute::Allow
+                | RustAttribute::Expect
+                | RustAttribute::Warn
+                | RustAttribute::Deny
+                | RustAttribute::Forbid
+                | RustAttribute::Deprecated
+                | RustAttribute::NoImplicitPrelude,
             ) => {}
-            Some(RustKeyword::CfgAttr)
+            Some(RustAttribute::CfgAttr)
                 if documentation_cfg_attribute(attribute, text)
                     || test_deprecation_attribute(attribute, text) => {}
-            Some(RustKeyword::CfgAttr)
+            Some(RustAttribute::CfgAttr)
                 if visited
                     .syntax_element()
                     .child_by_field_name("body")
@@ -237,7 +237,7 @@ pub(super) fn module_path(
                             !arguments.has_error()
                                 && text
                                     .get(arguments.byte_range())
-                                    .is_some_and(|text| text.contains("path"))
+                                    .is_some_and(|text| text.contains(RustAttribute::Path.as_str()))
                         }) =>
             {
                 paths.push(extract::byte_range(syntax_element)?);
@@ -269,8 +269,8 @@ fn rustfmt_skip(attribute: Node<'_>, text: &str) -> bool {
             .filter(|node| node.kind_id() == K::Identifier.id())
             .and_then(|node| text.get(node.byte_range()))
     };
-    component("path") == Some(RustKeyword::Rustfmt.as_str())
-        && component("name") == Some(RustKeyword::Skip.as_str())
+    component("path") == Some(RustAttribute::Rustfmt.as_str())
+        && component("name") == Some(RustAttribute::Skip.as_str())
 }
 
 fn semantic_attribute_name<'source>(
@@ -306,25 +306,25 @@ fn test_deprecation_attribute(attribute: Node<'_>, text: &str) -> bool {
         return false;
     };
     arguments.child_count() == 7
-        && token(arguments, 0) == Some("(")
+        && token(arguments, 0) == Some(K::OpenParen.as_str())
         && token(arguments, 1) == Some(RustKeyword::Not.as_str())
-        && token(arguments, 3) == Some(",")
-        && token(arguments, 4) == Some(RustKeyword::Deprecated.as_str())
-        && token(arguments, 6) == Some(")")
+        && token(arguments, 3) == Some(K::Comma.as_str())
+        && token(arguments, 4) == Some(RustAttribute::Deprecated.as_str())
+        && token(arguments, 6) == Some(K::CloseParen.as_str())
         && guard.kind_id() == K::TokenTree.id()
         && guard.child_count() == 3
-        && token(guard, 0) == Some("(")
-        && token(guard, 1) == Some(RustKeyword::Test.as_str())
-        && token(guard, 2) == Some(")")
+        && token(guard, 0) == Some(K::OpenParen.as_str())
+        && token(guard, 1) == Some(RustAttribute::Test.as_str())
+        && token(guard, 2) == Some(K::CloseParen.as_str())
         && deprecation.kind_id() == K::TokenTree.id()
         && deprecation.child_count() == 5
-        && token(deprecation, 0) == Some("(")
+        && token(deprecation, 0) == Some(K::OpenParen.as_str())
         && token(deprecation, 1) == Some(RustKeyword::Note.as_str())
-        && token(deprecation, 2) == Some("=")
+        && token(deprecation, 2) == Some(K::Equals.as_str())
         && deprecation.child(3).is_some_and(|value| {
             value.kind_id() == K::StringLiteral.id() || value.kind_id() == K::RawStringLiteral.id()
         })
-        && token(deprecation, 4) == Some(")")
+        && token(deprecation, 4) == Some(K::CloseParen.as_str())
 }
 
 fn documentation_cfg_attribute(attribute: Node<'_>, text: &str) -> bool {
@@ -338,8 +338,8 @@ fn documentation_cfg_attribute(attribute: Node<'_>, text: &str) -> bool {
     };
     let comma = match arguments.child_count() {
         6 if token(1) == Some(RustKeyword::Docsrs.as_str()) => 2,
-        8 if token(1) == Some(RustKeyword::Feature.as_str())
-            && token(2) == Some("=")
+        8 if token(1) == Some(RustAttribute::Feature.as_str())
+            && token(2) == Some(K::Equals.as_str())
             && arguments.child(3).is_some_and(|value| {
                 value.kind_id() == K::StringLiteral.id()
                     || value.kind_id() == K::RawStringLiteral.id()
@@ -349,10 +349,10 @@ fn documentation_cfg_attribute(attribute: Node<'_>, text: &str) -> bool {
         }
         _ => return false,
     };
-    if token(0) != Some("(")
-        || token(comma) != Some(",")
-        || token(comma + 1) != Some(RustKeyword::Doc.as_str())
-        || token(comma + 3) != Some(")")
+    if token(0) != Some(K::OpenParen.as_str())
+        || token(comma) != Some(K::Comma.as_str())
+        || token(comma + 1) != Some(RustAttribute::Doc.as_str())
+        || token(comma + 3) != Some(K::CloseParen.as_str())
     {
         return false;
     }
@@ -367,7 +367,7 @@ fn documentation_cfg_attribute(attribute: Node<'_>, text: &str) -> bool {
             || documentation
                 .child(1)
                 .and_then(|token| text.get(token.byte_range()))
-                != Some(RustKeyword::Cfg.as_str())
+                != Some(RustAttribute::Cfg.as_str())
             || documentation
                 .child(2)
                 .is_none_or(|condition| condition.kind_id() != K::TokenTree.id()))

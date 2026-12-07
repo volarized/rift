@@ -6,7 +6,7 @@ mod scope;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rift_syntax::{ByteRange, RustQuery, SyntaxSymbol};
+use rift_syntax::{ByteRange, RustAttribute, RustKeyword, RustQuery, SyntaxSymbol};
 
 use super::super::SelectedFile;
 
@@ -73,9 +73,14 @@ impl Scope {
             .is_some_and(|(end, limits)| {
                 let whole = ByteRange { start: 0, end };
                 chain::token_texts(file.source, whole, limits).is_some_and(|tokens| {
-                    !tokens
-                        .iter()
-                        .any(|token| ["no_std", "no_implicit_prelude", "macro_use"].contains(token))
+                    !tokens.iter().any(|token| {
+                        [
+                            RustAttribute::NO_STD,
+                            RustAttribute::NO_IMPLICIT_PRELUDE,
+                            RustAttribute::MACRO_USE,
+                        ]
+                        .contains(token)
+                    })
                 })
             });
         let standard = match (standard_crate, prelude) {
@@ -243,10 +248,12 @@ fn cfg_attribute(input: &[&str]) -> bool {
     {
         return false;
     }
-    if *name == "cfg" {
+    if *name == RustAttribute::CFG {
         return true;
     }
-    if *name != "cfg_attr" || !body.starts_with(&["docsrs", ",", "doc", "("]) {
+    if *name != RustAttribute::CFG_ATTR
+        || !body.starts_with(&[RustKeyword::DOCSRS, ",", RustAttribute::DOC, "("])
+    {
         return false;
     }
     let mut documentation = &body[3..];
@@ -266,7 +273,7 @@ fn transparent_definition(source: &str, symbol: &SyntaxSymbol, scope: &Scope) ->
         let Some(attribute) = attribute(&mut prefix) else {
             return false;
         };
-        if !attribute.starts_with(&["doc", "("]) || attribute.last() != Some(&")") {
+        if !attribute.starts_with(&[RustAttribute::DOC, "("]) || attribute.last() != Some(&")") {
             return false;
         }
     }
@@ -367,7 +374,7 @@ pub(super) fn configured_with_flags(
         return None;
     }
     match input {
-        ["test"] => Some(flag(input).map_or_else(
+        [RustAttribute::TEST] => Some(flag(input).map_or_else(
             || {
                 if library {
                     Condition::Known(false)
@@ -382,11 +389,13 @@ pub(super) fn configured_with_flags(
         [name] if super::crate_name_is_valid(name) => {
             Some(flag(input).map_or(Condition::Unknown, Condition::Known))
         }
-        ["feature", "=", value] if value.starts_with('"') && value.ends_with('"') => Some(
-            flag(input)
-                .or_else(|| feature(value))
-                .map_or(Condition::Unknown, Condition::Known),
-        ),
+        [RustAttribute::FEATURE, "=", value] if value.starts_with('"') && value.ends_with('"') => {
+            Some(
+                flag(input)
+                    .or_else(|| feature(value))
+                    .map_or(Condition::Unknown, Condition::Known),
+            )
+        }
         [name, "=", value]
             if super::crate_name_is_valid(name)
                 && value.starts_with('"')
@@ -468,12 +477,12 @@ fn macro_use(
     let mut condition = Condition::Known(true);
     while !input.is_empty() {
         let value = attribute(&mut input)?;
-        if value == ["macro_use"] {
+        if value == [RustAttribute::MACRO_USE] {
             if imported {
                 return None;
             }
             imported = true;
-        } else if let ["cfg", "(", predicate @ .., ")"] = value {
+        } else if let [RustAttribute::CFG, "(", predicate @ .., ")"] = value {
             condition = match (condition, cfg(predicate, library, depth_max)?) {
                 (Condition::Known(false), _) | (_, Condition::Known(false)) => {
                     Condition::Known(false)
@@ -482,7 +491,7 @@ fn macro_use(
                 _ => Condition::Unknown,
             };
         } else if !cfg_attribute(value)
-            && (!value.starts_with(&["doc", "("]) || value.last() != Some(&")"))
+            && (!value.starts_with(&[RustAttribute::DOC, "("]) || value.last() != Some(&")"))
         {
             return None;
         }
@@ -1445,7 +1454,15 @@ impl Context<'_, '_> {
                         cfg_attribute(attribute)
                             || matches!(
                                 attribute,
-                                ["doc" | "allow" | "warn" | "deny" | "forbid" | "expect", ..]
+                                [
+                                    RustAttribute::DOC
+                                        | RustAttribute::ALLOW
+                                        | RustAttribute::WARN
+                                        | RustAttribute::DENY
+                                        | RustAttribute::FORBID
+                                        | RustAttribute::EXPECT,
+                                    ..
+                                ]
                             )
                     })
                 })

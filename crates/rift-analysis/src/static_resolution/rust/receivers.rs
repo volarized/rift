@@ -295,9 +295,9 @@ impl<'source> Namespaces<'source> {
                 Some(element) => (element, true),
                 None => (inner.0, false),
             };
-            let kind = if array { "array" } else { "slice" };
+            let kind = if array { RustKeyword::ARRAY } else { "slice" };
             let element = if bracketed(element).is_some_and(|inner| inner.1.is_some()) {
-                "array"
+                RustKeyword::ARRAY
             } else {
                 let path = element.split('<').next().unwrap_or_default().trim();
                 path.rsplit("::").next().unwrap_or_default()
@@ -485,7 +485,7 @@ fn bracketed(written: &str) -> Option<(&str, Option<&str>)> {
 /// The type a written standard type dereferences to; an array unsizes to its slice.
 fn dereferenced(names: &[String], written: &str) -> Option<String> {
     match names.first()?.as_str() {
-        "array" => Some(format!("[{}]", bracketed(written)?.1?)),
+        RustKeyword::ARRAY => Some(format!("[{}]", bracketed(written)?.1?)),
         "vec::Vec" => Some(format!("[{}]", first_type_argument(written)?)),
         "string::String" => Some("str".to_owned()),
         "path::PathBuf" => Some("std::path::Path".to_owned()),
