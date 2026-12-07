@@ -2388,3 +2388,59 @@ fn package_tsx_type_literal_1613_named_types() {
         &[],
     );
 }
+
+#[test]
+fn package_typescript_arrow_1618_pattern_parameters() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose() {\n  const g = ({ value }: any) => value;\n  const k = ({ value }) => value;\n  return [g, k];\n}\n",
+        &[
+            ("value", 0, "choose/g/value"),
+            ("value", 2, "choose/k/value"),
+        ],
+        &[
+            ("choose/g", "value", 1, "choose/g/value"),
+            ("choose/k", "value", 3, "choose/k/value"),
+            ("choose", "g", 1, "choose/g"),
+            ("choose", "k", 1, "choose/k"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_arrow_1624_plain_parameters() {
+    ecmascript_shadow_publication(
+        0,
+        "export const choose = (value: number) => value;\n",
+        &[("value", 0, "choose/value")],
+        &[("choose", "value", 1, "choose/value")],
+    );
+}
+
+#[test]
+fn package_tsx_arrow_1618_pattern_parameters() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose() {\n  const g = ({ value }: any) => value;\n  const k = ({ value }) => value;\n  return [g, k];\n}\n",
+        &[
+            ("value", 0, "choose/g/value"),
+            ("value", 2, "choose/k/value"),
+        ],
+        &[
+            ("choose/g", "value", 1, "choose/g/value"),
+            ("choose/k", "value", 3, "choose/k/value"),
+            ("choose", "g", 1, "choose/g"),
+            ("choose", "k", 1, "choose/k"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_arrow_1624_plain_parameters() {
+    ecmascript_shadow_publication(
+        1,
+        "export const choose = (value: number) => value;\n",
+        &[("value", 0, "choose/value")],
+        &[("choose", "value", 1, "choose/value")],
+    );
+}
