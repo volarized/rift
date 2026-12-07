@@ -325,7 +325,7 @@ fn insert_value(table: &mut toml::Table, path: &[String], value: toml::Value) {
 /// Reads the documented shape out of one document, refusing an oversized one.
 ///
 /// A refusal names the complete path, its source location, and the expected
-/// TOML type or a short list of accepted keys.
+/// TOML type or a short list of accepted keys, and an example value.
 /// The parser's own account is not carried: it speaks of Rust types and serde
 /// grammar, which name nothing the operator can write.
 fn accept_document<Model: DeserializeOwned>(raw: &str, schema: &Value) -> Result<Model, RiftError> {
@@ -465,6 +465,7 @@ fn malformed_document(
         .maybe_location(location)
         .maybe_key(key)
         .maybe_accepted(accepted)
+        .maybe_example(shape.example().map(std::string::ToString::to_string))
         .error()
 }
 
@@ -685,7 +686,10 @@ mod tests {
             context_value(&error, "accepted").as_deref(),
             Some("all, global, local")
         );
-        assert!(context_value(&error, "example").is_none());
+        assert_eq!(
+            context_value(&error, "example").as_deref(),
+            Some("\"local\"")
+        );
     }
 
     #[test]

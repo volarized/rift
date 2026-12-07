@@ -1411,8 +1411,9 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[search.vector]\ndisabled = false\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape\n",
-                "`-> `search.vector` at rift.toml line 1 column 9 is not a documented key\n\n",
+                "[error] workspace configuration does not match its documented shape: accepted busy_timeout, default_scope, journal_size_limit, lexical, pattern_candidate_rows, pattern_compiled_size, pattern_matches_per_file, pattern_verified_size, pool_slots, query, ranking, results, symbol_alternatives_lowercase_work, symbol_alternatives_work, text, example {\"query\":{\"local_symbol_inventory\":true,\"page_limit\":\"4mb\",\"retained_views\":256,\"retained_size\":\"8gb\"},\"default_scope\":\"local\",\"results\":1000,\"symbol_alternatives_work\":16777216,\"symbol_alternatives_lowercase_work\":12,\"text\":{\"include\":[\"**\"],\"max_chunk\":\"1mb\",\"large_files\":\"split\",\"excluded_lockfiles\":[\"Cargo.lock\",\"uv.lock\",\"package-lock.json\",\"bun.lock\",\"pnpm-lock.yaml\",\"yarn.lock\",\"poetry.lock\",\"Pipfile.lock\",\"composer.lock\",\"Gemfile.lock\",\"go.sum\",\"deno.lock\"]},\"lexical\":{\"max_content\":\"16mb\",\"max_matches\":1000,\"max_documentation\":\"256mb\",\"units_max\":1000000,\"transaction_units\":5000,\"transaction_size\":\"16mb\",\"mmap_size\":\"1gb\"},\"ranking\":{\"identifier_weight\":0.35,\"lexical_weight\":0.35},\"pool_slots\":4,\"busy_timeout\":\"5s\",\"journal_size_limit\":\"64mb\",\"pattern_compiled_size\":\"1mb\",\"pattern_candidate_rows\":10000,\"pattern_verified_size\":\"128mb\",\"pattern_matches_per_file\":1000}, key search.vector, location line 1 column 9\n",
+                "`-> `search.vector` at rift.toml line 1 column 9 is not a documented key\n",
+                "\n",
                 "    code: configuration_invalid\n",
                 "    hint: remove `search.vector` or rename it to a documented key\n",
             )
@@ -1424,9 +1425,10 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[telemetry]\nmisspelled = false\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape\n",
+                "[error] workspace configuration does not match its documented shape: accepted disabled, example {\"disabled\":false}, key telemetry.misspelled, location line 2 column 1\n",
                 "|-> `telemetry.misspelled` at rift.toml line 2 column 1 is not a documented key\n",
-                "`-> accepted: disabled\n\n",
+                "`-> accepted: disabled\n",
+                "\n",
                 "    code: configuration_invalid\n",
                 "    hint: remove `telemetry.misspelled` or rename it to a documented key\n",
             )
@@ -1438,8 +1440,9 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[search]\nresults = false\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape\n",
-                "`-> `search.results` at rift.toml line 2 column 11 has the wrong type: expected integer, found boolean\n\n",
+                "[error] workspace configuration does not match its documented shape: example 1000, key search.results, location line 2 column 11\n",
+                "`-> `search.results` at rift.toml line 2 column 11 has the wrong type: expected integer, found boolean\n",
+                "\n",
                 "    code: configuration_invalid\n",
                 "    hint: set `search.results` to an accepted value, then retry\n",
             )
@@ -1463,9 +1466,43 @@ mod tests {
             text,
             concat!(
                 "[error] workspace configuration does not match\n",
-                "        its documented shape\n",
+                "        its documented shape: accepted\n",
+                "        busy_timeout, default_scope,\n",
+                "        journal_size_limit, lexical,\n",
+                "        pattern_candidate_rows,\n",
+                "        pattern_compiled_size,\n",
+                "        pattern_matches_per_file,\n",
+                "        pattern_verified_size, pool_slots,\n",
+                "        query, ranking, results,\n",
+                "        symbol_alternatives_lowercase_work,\n",
+                "        symbol_alternatives_work, text, example\n",
+                "        {\"query\":{\"local_symbol_inventory\":true,\n",
+                "        \"page_limit\":\"4mb\",\"retained_views\":256,\n",
+                "        \"retained_size\":\"8gb\"},\"default_scope\":\"\n",
+                "        local\",\"results\":1000,\"symbol_alternativ\n",
+                "        es_work\":16777216,\"symbol_alternatives_l\n",
+                "        owercase_work\":12,\"text\":{\"include\":[\"**\n",
+                "        \"],\"max_chunk\":\"1mb\",\"large_files\":\"spli\n",
+                "        t\",\"excluded_lockfiles\":[\"Cargo.lock\",\"u\n",
+                "        v.lock\",\"package-lock.json\",\"bun.lock\",\"\n",
+                "        pnpm-lock.yaml\",\"yarn.lock\",\"poetry.lock\n",
+                "        \",\"Pipfile.lock\",\"composer.lock\",\"Gemfil\n",
+                "        e.lock\",\"go.sum\",\"deno.lock\"]},\"lexical\"\n",
+                "        :{\"max_content\":\"16mb\",\"max_matches\":100\n",
+                "        0,\"max_documentation\":\"256mb\",\"units_max\n",
+                "        \":1000000,\"transaction_units\":5000,\"tran\n",
+                "        saction_size\":\"16mb\",\"mmap_size\":\"1gb\"},\n",
+                "        \"ranking\":{\"identifier_weight\":0.35,\"lex\n",
+                "        ical_weight\":0.35},\"pool_slots\":4,\"busy_\n",
+                "        timeout\":\"5s\",\"journal_size_limit\":\"64mb\n",
+                "        \",\"pattern_compiled_size\":\"1mb\",\"pattern\n",
+                "        _candidate_rows\":10000,\"pattern_verified\n",
+                "        _size\":\"128mb\",\"pattern_matches_per_file\n",
+                "        \":1000}, key search.vector, location\n",
+                "        line 1 column 9\n",
                 "`-> `search.vector` at rift.toml line 1 column 9\n",
-                "    is not a documented key\n\n",
+                "    is not a documented key\n",
+                "\n",
                 "    code: configuration_invalid\n",
                 "    hint: remove `search.vector` or rename it to\n",
                 "    a documented key\n",
@@ -1479,9 +1516,10 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[search]\ndefault_scope = \"everything\"\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape\n",
+                "[error] workspace configuration does not match its documented shape: accepted all, global, local, example \"local\", key search.default_scope, location line 2 column 17\n",
                 "|-> `search.default_scope` at rift.toml line 2 column 17 has an invalid value: expected string\n",
-                "`-> accepted: all, global, local\n\n",
+                "`-> accepted: all, global, local\n",
+                "\n",
                 "    code: configuration_invalid\n",
                 "    hint: set `search.default_scope` to an accepted value, then retry\n",
             )
@@ -1493,8 +1531,9 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[search\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape\n",
-                "`-> invalid TOML document at rift.toml line 1 column 8\n\n",
+                "[error] workspace configuration does not match its documented shape: accepted dependencies, documentation, execution, global, languages, logs, lsp, mcp, package, profiles, providers, search, server, source, telemetry, location line 1 column 8\n",
+                "`-> invalid TOML document at rift.toml line 1 column 8\n",
+                "\n",
                 "    code: configuration_invalid\n",
                 "    hint: correct the TOML syntax, then retry\n",
             )
@@ -1508,7 +1547,7 @@ mod tests {
             serde_json::to_value(error.document("index info")).expect("error serializes");
         assert_eq!(
             document["error"]["message"],
-            "workspace configuration does not match its documented shape; remove `telemetry.misspelled` or rename it to a documented key"
+            "workspace configuration does not match its documented shape: accepted disabled, example {\"disabled\":false}, key telemetry.misspelled, location line 2 column 1; remove `telemetry.misspelled` or rename it to a documented key"
         );
         assert_eq!(
             document["error"]["causes"],
@@ -1535,9 +1574,38 @@ mod tests {
             super::style::rendered(&error.lines(style), style),
             concat!(
                 "\x1b[1m\x1b[31m× workspace configuration does not match its\x1b[0m\n",
-                "  \x1b[1m\x1b[31mdocumented shape\x1b[0m\n",
+                "  \x1b[1m\x1b[31mdocumented shape: accepted busy_timeout,\x1b[0m\n",
+                "  \x1b[1m\x1b[31mdefault_scope, journal_size_limit, lexical,\x1b[0m\n",
+                "  \x1b[1m\x1b[31mpattern_candidate_rows, pattern_compiled_size,\x1b[0m\n",
+                "  \x1b[1m\x1b[31mpattern_matches_per_file,\x1b[0m\n",
+                "  \x1b[1m\x1b[31mpattern_verified_size, pool_slots, query,\x1b[0m\n",
+                "  \x1b[1m\x1b[31mranking, results,\x1b[0m\n",
+                "  \x1b[1m\x1b[31msymbol_alternatives_lowercase_work,\x1b[0m\n",
+                "  \x1b[1m\x1b[31msymbol_alternatives_work, text, example\x1b[0m\n",
+                "  \x1b[1m\x1b[31m{\"query\":{\"local_symbol_inventory\":true,\"page_\x1b[0m\n",
+                "  \x1b[1m\x1b[31mlimit\":\"4mb\",\"retained_views\":256,\"retained_si\x1b[0m\n",
+                "  \x1b[1m\x1b[31mze\":\"8gb\"},\"default_scope\":\"local\",\"results\":1\x1b[0m\n",
+                "  \x1b[1m\x1b[31m000,\"symbol_alternatives_work\":16777216,\"symbo\x1b[0m\n",
+                "  \x1b[1m\x1b[31ml_alternatives_lowercase_work\":12,\"text\":{\"inc\x1b[0m\n",
+                "  \x1b[1m\x1b[31mlude\":[\"**\"],\"max_chunk\":\"1mb\",\"large_files\":\"\x1b[0m\n",
+                "  \x1b[1m\x1b[31msplit\",\"excluded_lockfiles\":[\"Cargo.lock\",\"uv.\x1b[0m\n",
+                "  \x1b[1m\x1b[31mlock\",\"package-lock.json\",\"bun.lock\",\"pnpm-loc\x1b[0m\n",
+                "  \x1b[1m\x1b[31mk.yaml\",\"yarn.lock\",\"poetry.lock\",\"Pipfile.loc\x1b[0m\n",
+                "  \x1b[1m\x1b[31mk\",\"composer.lock\",\"Gemfile.lock\",\"go.sum\",\"de\x1b[0m\n",
+                "  \x1b[1m\x1b[31mno.lock\"]},\"lexical\":{\"max_content\":\"16mb\",\"ma\x1b[0m\n",
+                "  \x1b[1m\x1b[31mx_matches\":1000,\"max_documentation\":\"256mb\",\"u\x1b[0m\n",
+                "  \x1b[1m\x1b[31mnits_max\":1000000,\"transaction_units\":5000,\"tr\x1b[0m\n",
+                "  \x1b[1m\x1b[31mansaction_size\":\"16mb\",\"mmap_size\":\"1gb\"},\"ran\x1b[0m\n",
+                "  \x1b[1m\x1b[31mking\":{\"identifier_weight\":0.35,\"lexical_weigh\x1b[0m\n",
+                "  \x1b[1m\x1b[31mt\":0.35},\"pool_slots\":4,\"busy_timeout\":\"5s\",\"j\x1b[0m\n",
+                "  \x1b[1m\x1b[31mournal_size_limit\":\"64mb\",\"pattern_compiled_si\x1b[0m\n",
+                "  \x1b[1m\x1b[31mze\":\"1mb\",\"pattern_candidate_rows\":10000,\"patt\x1b[0m\n",
+                "  \x1b[1m\x1b[31mern_verified_size\":\"128mb\",\"pattern_matches_pe\x1b[0m\n",
+                "  \x1b[1m\x1b[31mr_file\":1000}, key search.vector, location\x1b[0m\n",
+                "  \x1b[1m\x1b[31mline 1 column 9\x1b[0m\n",
                 "╰─▶ `search.vector` at rift.toml line 1 column 9\n",
-                "    is not a documented key\n\n",
+                "    is not a documented key\n",
+                "\n",
                 "    code: configuration_invalid\n",
                 "    \x1b[32mhint: remove `search.vector` or rename it to\x1b[0m\n",
                 "    \x1b[32ma documented key\x1b[0m\n",

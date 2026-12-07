@@ -233,11 +233,12 @@ error_namespace! {
         message = "workspace configuration does not match its documented shape",
         action = "{remedy}",
         fields = {
-            accepted: optional(string, hidden),
+            accepted: optional(string),
             diagnostic: required(source, hidden),
+            example: optional(string),
             file: required(string, hidden),
-            key: optional(string, hidden),
-            location: optional(string, hidden),
+            key: optional(string),
+            location: optional(string),
             remedy: required(string),
         },
     }
