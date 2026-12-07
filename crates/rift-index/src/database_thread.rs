@@ -1440,8 +1440,21 @@ mod tests {
         );
     }
 
+    /// Sends on the held channel when the worker thread drops it as it ends.
+    struct ExitSignal(std::sync::Mutex<Option<oneshot::Sender<()>>>);
+
+    impl Drop for ExitSignal {
+        fn drop(&mut self) {
+            if let Some(exited) = self.0.lock().ok().and_then(|mut sender| sender.take()) {
+                let _ = exited.send(());
+            }
+        }
+    }
+
     /// A held worker that outlasts the stop's deadline answers a deadline failure, and a
-    /// worker that panicked answers a failure of its own whatever the deadline.
+    /// worker that panicked answers a failure of its own whatever the deadline. The stop of
+    /// the panicked worker starts once the worker has unwound and dropped its owner, so
+    /// a slow panic hook cannot spend the join's deadline.
     #[tokio::test]
     async fn a_stop_tells_a_worker_past_its_deadline_from_a_failed_one() {
         let directory = tempfile::tempdir().expect("fixture directory must open");
@@ -1461,13 +1474,24 @@ mod tests {
             .await
             .expect("a released worker stops");
 
-        let (panicked, _panicked_driver) =
-            driver(&directory.path().join("panicked"), Duration::from_secs(1)).await;
+        let (exited, has_exited) = oneshot::channel();
+        let panicked = DatabaseThread::spawn(
+            DatabaseName::Index,
+            Arc::new(Sqlite::open(directory.path().join("panicked"))),
+            1,
+            Duration::from_secs(1),
+            Some(Arc::new(ExitSignal(std::sync::Mutex::new(Some(exited))))),
+        )
+        .await
+        .expect("SQLite worker must start");
         panicked
             .sender
             .send(Command::Panic)
             .await
             .expect("panic command must queue");
+        has_exited
+            .await
+            .expect("panicked worker must drop its owner");
 
         let failed = panicked.stop(Instant::now() + Duration::from_secs(1)).await;
 
