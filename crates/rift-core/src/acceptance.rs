@@ -30,9 +30,6 @@ pub const ENVIRONMENT_PREFIX: &str = "RIFT";
 /// Bytes one variable naming a configuration key may hold, at most.
 const VARIABLE_VALUE_BYTES_MAX: usize = 64 << 10;
 
-/// Accepted names shown as a short diagnostic cause, at most.
-const ACCEPTED_NAMES_MAX: usize = 8;
-
 /// The variables a configuration may be overridden from: every variable whose
 /// name starts with `RIFT_`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -184,7 +181,7 @@ where
     let mut table = match document {
         Some(raw) => raw
             .parse::<toml::Table>()
-            .map_err(|error| malformed_document(raw, error.span(), &[], &schema))?,
+            .map_err(|error| malformed_toml(raw, &error))?,
         None => toml::Table::new(),
     };
     for applied in &overrides {
@@ -326,8 +323,8 @@ fn insert_value(table: &mut toml::Table, path: &[String], value: toml::Value) {
 ///
 /// A refusal names the complete path, its source location, and the expected
 /// TOML type or a short list of accepted keys, and an example value.
-/// The parser's own account is not carried: it speaks of Rust types and serde
-/// grammar, which name nothing the operator can write.
+/// Shape refusals describe TOML types rather than Rust types or serde grammar.
+/// Syntax refusals carry the parser's message and source location.
 fn accept_document<Model: DeserializeOwned>(raw: &str, schema: &Value) -> Result<Model, RiftError> {
     let bytes = raw.len() as u64;
     if bytes > CONFIGURATION_FILE_BYTES_MAX {
@@ -339,7 +336,7 @@ fn accept_document<Model: DeserializeOwned>(raw: &str, schema: &Value) -> Result
     }
     let deserializer = match toml::Deserializer::parse(raw) {
         Ok(deserializer) => deserializer,
-        Err(error) => return malformed_document(raw, error.span(), &[], schema).fail(),
+        Err(error) => return malformed_toml(raw, &error).fail(),
     };
     serde_path_to_error::deserialize(deserializer).map_err(|refused| {
         let steps = document_steps(refused.path());
@@ -409,20 +406,16 @@ fn malformed_document(
     });
     let location = span.map(|span| position_of(raw, span.start));
     let accepted = (!shape.accepted().is_empty()).then(|| shape.accepted().join(", "));
-    let mut address = WORKSPACE_CONFIGURATION_FILE.to_owned();
-    if let Some(location) = &location {
-        let _ = write!(address, " {location}");
-    }
     let (problem, remedy) = match key.as_deref() {
-        Some(key) if shape.followed() < steps.len() => (
-            format!("`{key}` at {address} is not a documented key"),
-            format!("remove `{key}` or rename it to a documented key"),
+        Some(_) if shape.followed() < steps.len() => (
+            "not a documented key".to_owned(),
+            "remove the unknown key or rename it to a documented key".to_owned(),
         ),
-        Some(key) => {
+        Some(_) => {
             let mut problem = if wrong_type.is_some() {
-                format!("`{key}` at {address} has the wrong type")
+                "wrong type".to_owned()
             } else {
-                format!("`{key}` at {address} has an invalid value")
+                "invalid value".to_owned()
             };
             if !shape.expected_type().is_empty() {
                 let expected = shape
@@ -438,55 +431,63 @@ fn malformed_document(
             }
             (
                 problem,
-                format!("set `{key}` to an accepted value, then retry"),
+                "set the key to an accepted value, then retry".to_owned(),
             )
         }
         None => (
-            format!("invalid TOML document at {address}"),
+            "invalid configuration document".to_owned(),
             "correct the TOML syntax, then retry".to_owned(),
         ),
     };
-    let diagnostic = ConfigurationDiagnostic {
-        message: problem,
-        source: accepted
-            .as_ref()
-            .filter(|_| shape.accepted().len() <= ACCEPTED_NAMES_MAX)
-            .map(|accepted| {
-                Box::new(ConfigurationDiagnostic {
-                    message: format!("accepted: {accepted}"),
-                    source: None,
-                })
-            }),
-    };
+    let example = shape.example().map(|example| {
+        if shape.followed() < steps.len()
+            && let Value::Object(table) = example
+        {
+            // One documented member is enough to demonstrate the table's shape.
+            Value::Object(
+                table
+                    .iter()
+                    .take(1)
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            )
+            .to_string()
+        } else {
+            example.to_string()
+        }
+    });
     errors::core::configuration_malformed()
-        .diagnostic(diagnostic)
+        .diagnostic(ConfigurationDiagnostic(problem))
         .remedy(remedy)
         .file(WORKSPACE_CONFIGURATION_FILE)
         .maybe_location(location)
         .maybe_key(key)
         .maybe_accepted(accepted)
-        .maybe_example(shape.example().map(std::string::ToString::to_string))
+        .maybe_example(example)
         .error()
 }
 
-/// Shape details form the error's cause chain without carrying CLI layout.
-#[derive(Debug)]
-struct ConfigurationDiagnostic {
-    message: String,
-    source: Option<Box<Self>>,
+/// A syntax refusal has no addressed key or accepted values.
+fn malformed_toml(raw: &str, error: &toml::de::Error) -> RiftError {
+    errors::core::configuration_malformed()
+        .diagnostic(ConfigurationDiagnostic(error.message().to_owned()))
+        .remedy("correct the TOML syntax, then retry")
+        .file(WORKSPACE_CONFIGURATION_FILE)
+        .maybe_location(error.span().map(|span| position_of(raw, span.start)))
+        .error()
 }
+
+/// The precise problem complements the fields displayed in the headline.
+#[derive(Debug)]
+struct ConfigurationDiagnostic(String);
 
 impl std::fmt::Display for ConfigurationDiagnostic {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
+        formatter.write_str(&self.0)
     }
 }
 
-impl std::error::Error for ConfigurationDiagnostic {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_deref().map(|source| source as _)
-    }
-}
+impl std::error::Error for ConfigurationDiagnostic {}
 
 /// One refusal of a variable's value, described against its key's schema.
 fn variable_malformed(variable: &str, key: &DeclaredKey, schema: &Value) -> RiftError {
@@ -798,6 +799,56 @@ mod tests {
             let error = accept(Some(raw), &[]).expect_err("invalid shape");
             assert_eq!(context_value(&error, "key").as_deref(), Some(key));
         }
+    }
+
+    #[test]
+    fn configuration_refusal_reports_each_detail_once() {
+        for (raw, cause) in [
+            ("[telemetry]\nmisspelled = false\n", "not a documented key"),
+            (
+                "[search]\nresults = false\n",
+                "wrong type: expected integer, found boolean",
+            ),
+            (
+                "[search]\ndefault_scope = \"everything\"\n",
+                "invalid value: expected string",
+            ),
+        ] {
+            let error = accept(Some(raw), &[]).expect_err("invalid shape");
+            let diagnostic = std::error::Error::source(&error).expect("precise diagnostic");
+            assert_eq!(diagnostic.to_string(), cause);
+            assert!(diagnostic.source().is_none());
+        }
+    }
+
+    #[test]
+    fn configuration_unknown_key_shows_a_short_table_sample() {
+        let error =
+            accept(Some("[search.vector]\ndisabled = false\n"), &[]).expect_err("unknown key");
+        let example = context_value(&error, "example").expect("table sample");
+        let sample: serde_json::Value = serde_json::from_str(&example).expect("JSON sample");
+        assert_eq!(sample.as_object().expect("table").len(), 1);
+        assert!(example.len() < 160, "{example}");
+    }
+
+    #[test]
+    fn configuration_syntax_refusal_has_only_location_and_parser_message() {
+        let raw = "[search\n";
+        let parser = toml::Deserializer::parse(raw).err().expect("invalid TOML");
+        let error = accept(Some(raw), &[]).expect_err("invalid TOML");
+        assert_eq!(
+            context_value(&error, "location").as_deref(),
+            Some("line 1 column 8")
+        );
+        for field in ["key", "accepted", "example"] {
+            assert!(context_value(&error, field).is_none(), "{field}: {error}");
+        }
+        assert_eq!(
+            std::error::Error::source(&error)
+                .expect("parser message")
+                .to_string(),
+            parser.message(),
+        );
     }
 
     #[test]
