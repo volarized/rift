@@ -556,7 +556,7 @@ impl CapturedFile {
         held: Option<HeldRecord<'_>>,
         proof: CaptureProof<'_>,
     ) -> Result<CapturedPath, RiftError> {
-        let (bytes, stat) = Self::read_bytes(path, limits, || {})?;
+        let (bytes, stat) = Self::read_bytes(path, limits, || after_capture_read(path))?;
         let within_bound = bytes.len() <= limits.file_bytes_max();
         let verdict = if !within_bound || bytes.contains(&0) || std::str::from_utf8(&bytes).is_err()
         {
@@ -635,6 +635,88 @@ impl CapturedFile {
         Ok((bytes, stat))
     }
 }
+
+/// The read a test hook waits for.
+#[cfg(any(test, feature = "fixtures"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ReadSeam {
+    /// The read that takes a file's bytes into an index.
+    Catalog,
+    /// The read that compares a file with the bytes a publication holds.
+    Capture,
+}
+
+/// What a test runs once under one read.
+#[cfg(any(test, feature = "fixtures"))]
+pub type ReadHook = Box<dyn FnOnce() + Send>;
+
+/// Hooks tests installed, by the read and the canonical path each one waits for.
+#[cfg(any(test, feature = "fixtures"))]
+static READ_HOOKS: std::sync::Mutex<std::collections::BTreeMap<(ReadSeam, PathBuf), ReadHook>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(any(test, feature = "fixtures"))]
+fn on_read(seam: ReadSeam, path: &Path, hook: ReadHook) {
+    let path = fs::canonicalize(path).expect("a hooked path exists");
+    READ_HOOKS
+        .lock()
+        .expect("read hooks")
+        .insert((seam, path), hook);
+}
+
+#[cfg(any(test, feature = "fixtures"))]
+fn after_read(seam: ReadSeam, path: &Path) {
+    let hook = READ_HOOKS
+        .lock()
+        .expect("read hooks")
+        .remove(&(seam, path.to_path_buf()));
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Runs `hook` once, after the next capture has read the bytes of `path` and before it
+/// checks that the path still names what it read. A test uses it to move a file under one
+/// capture read without a second thread.
+///
+/// # Panics
+///
+/// Panics when `path` cannot be canonicalized or the hook registry is poisoned.
+#[cfg(any(test, feature = "fixtures"))]
+pub fn on_capture_read(path: &Path, hook: ReadHook) {
+    on_read(ReadSeam::Capture, path, hook);
+}
+
+/// Runs `hook` once, after the next index read has taken the bytes of `path`: a startup
+/// or rebuild read, before it records the file's stat after the read.
+///
+/// # Panics
+///
+/// Panics when `path` cannot be canonicalized or the hook registry is poisoned.
+#[cfg(any(test, feature = "fixtures"))]
+pub fn on_catalog_read(path: &Path, hook: ReadHook) {
+    on_read(ReadSeam::Catalog, path, hook);
+}
+
+/// Runs and drops the hook a test installed for the capture read of `path`, if any.
+#[cfg(any(test, feature = "fixtures"))]
+fn after_capture_read(path: &Path) {
+    after_read(ReadSeam::Capture, path);
+}
+
+#[cfg(not(any(test, feature = "fixtures")))]
+#[inline]
+const fn after_capture_read(_path: &Path) {}
+
+/// Runs and drops the hook a test installed for the index read of `path`, if any.
+#[cfg(any(test, feature = "fixtures"))]
+pub(crate) fn after_catalog_read(path: &Path) {
+    after_read(ReadSeam::Catalog, path);
+}
+
+#[cfg(not(any(test, feature = "fixtures")))]
+#[inline]
+pub(crate) const fn after_catalog_read(_path: &Path) {}
 
 /// Why one capture read refused: the path named a regular file before and after the read,
 /// and the file's stat moved in between. The read raises it as the source of

@@ -24,6 +24,8 @@ mod workspace;
 pub use workspace::WorkspaceSymbolView;
 
 pub use capture::LastCapture;
+#[cfg(any(test, feature = "fixtures"))]
+pub use capture::{ReadHook, on_capture_read, on_catalog_read};
 pub use change_set::{
     ChangeSet, FileDigest, FileRecord, PathChange, PathChanges, WorkspaceDigests,
 };

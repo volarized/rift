@@ -62,7 +62,8 @@ use crate::capture::recheck_denied_capture;
 use crate::capture::{
     CaptureBoundary, CaptureProof, CaptureSelection, CapturedFile, CapturedPath, DiscoveryInputs,
     HeldRecord, LastCapture, RootIdentity, SelectionInputs, StatusChangeTime, Verdict,
-    capture_io_error, capture_path, path_was_removed, rewritten_path, root_identity,
+    after_catalog_read, capture_io_error, capture_path, path_was_removed, rewritten_path,
+    root_identity,
 };
 use crate::change_set::{FileDigest, FileRecord, PathChange, PathChanges, WorkspaceDigests};
 use crate::chunk::text_chunks;
@@ -8846,6 +8847,7 @@ fn catalog_file(
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
     let bytes = read_file_bytes(&mut handle, path, limits)?;
+    after_catalog_read(path);
     let after = handle
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
@@ -9828,73 +9830,40 @@ mod tests {
         (directory, preparation, total)
     }
 
-    /// Runs `work` while another thread rewrites `path` with bodies of changing length.
-    fn while_rewriting<Answer>(path: &Path, work: impl FnOnce() -> Answer) -> Answer {
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let mut round = 0_usize;
-                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    round += 1;
-                    let body = format!("pub fn moving{round}() {{}}\n").repeat(1 + round % 7);
-                    fs::write(path, body).expect("the moving source must land");
-                }
-            });
-            let answer = work();
-            stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            answer
-        })
+    /// Rewrites `path` once under its next index read.
+    fn rewrite_under_the_next_index_read(path: &Path) {
+        let rewritten = path.to_path_buf();
+        crate::capture::on_catalog_read(
+            path,
+            Box::new(move || {
+                fs::write(&rewritten, "pub fn rewritten_under_the_read() {}\n")
+                    .expect("rewrite under the read");
+            }),
+        );
     }
 
     #[test]
     fn preparation_startup_read_accepts_a_file_rewritten_under_it() {
-        for _ in 0..16 {
-            let (directory, mut preparation, total) = moving_file_fixture();
-            let moving = directory.path().join("moving.rs");
-            let index = while_rewriting(&moving, || preparation.advance_to(total, &|| false))
-                .expect("a rewritten file does not refuse the startup read");
-            assert!(
-                index
-                    .file(&ProjectPath::new("lib.rs").expect("path"))
-                    .is_some()
-            );
-            assert_eq!(preparation.prepared(), total);
-            assert!(preparation.pending_paths().expect("paths").is_empty());
-        }
-    }
-
-    #[test]
-    fn preparation_capture_leaves_a_rewritten_file_pending() {
         let (directory, mut preparation, total) = moving_file_fixture();
         let moving = directory.path().join("moving.rs");
+        rewrite_under_the_next_index_read(&moving);
+
         let index = preparation
             .advance_to(total, &|| false)
-            .expect("complete index");
-        let pending = while_rewriting(&moving, || {
-            for _ in 0..2000 {
-                let (captured, _) = preparation
-                    .capture_prepared_paths(&index, &LastCapture::default(), &|| false)
-                    .expect("a rewritten file does not refuse the capture");
-                assert!(
-                    captured
-                        .get(&ProjectPath::new("lib.rs").expect("path"))
-                        .is_none()
-                );
-                let pending = preparation.pending_paths().expect("paths");
-                if !pending.is_empty() {
-                    return pending;
-                }
-            }
-            Vec::new()
-        });
-        assert_eq!(pending, [ProjectPath::new("moving.rs").expect("path")]);
-        // The pending file is read no more: a later capture answers for the rest.
-        let (captured, _) = while_rewriting(&moving, || {
-            preparation.capture_prepared_paths(&index, &LastCapture::default(), &|| false)
-        })
-        .expect("the pending file is left out");
-        assert!(captured.is_current());
+            .expect("a rewritten file does not refuse the startup read");
+
+        assert_eq!(
+            fs::read_to_string(&moving).expect("moving source"),
+            "pub fn rewritten_under_the_read() {}\n",
+            "the read ran the hook"
+        );
+        assert!(
+            index
+                .file(&ProjectPath::new("moving.rs").expect("path"))
+                .is_some()
+        );
         assert_eq!(preparation.prepared(), total);
+        assert!(preparation.pending_paths().expect("paths").is_empty());
     }
 
     #[test]
@@ -9910,19 +9879,61 @@ mod tests {
             .expect("capture of a stable tree");
         let changes = captured.into_changes();
         assert_eq!(changes.len(), 1);
-        while_rewriting(&moving, || {
-            for _ in 0..16 {
-                let rebuilt = index
-                    .rebuilt_cancellable(&changes, &|| false)
-                    .expect("a rewritten file does not refuse the rebuild");
-                assert!(
-                    rebuilt
-                        .file(&ProjectPath::new("lib.rs").expect("path"))
-                        .is_some()
-                );
-            }
-        });
+        rewrite_under_the_next_index_read(&moving);
+
+        let rebuilt = index
+            .rebuilt_cancellable(&changes, &|| false)
+            .expect("a rewritten file does not refuse the rebuild");
+
+        assert_eq!(
+            fs::read_to_string(&moving).expect("moving source"),
+            "pub fn rewritten_under_the_read() {}\n",
+            "the read ran the hook"
+        );
+        assert!(
+            rebuilt
+                .file(&ProjectPath::new("moving.rs").expect("path"))
+                .is_some()
+        );
         assert!(preparation.pending_paths().expect("paths").is_empty());
+    }
+
+    #[test]
+    fn preparation_capture_leaves_a_rewritten_file_pending() {
+        let (directory, mut preparation, total) = moving_file_fixture();
+        let moving = directory.path().join("moving.rs");
+        let lib = ProjectPath::new("lib.rs").expect("path");
+        let index = preparation
+            .advance_to(total, &|| false)
+            .expect("complete index");
+        // A changed stat makes the capture read the file, and the hook rewrites it under
+        // that read.
+        fs::write(&moving, "pub fn moved() {}\npub fn again() {}\n").expect("stable rewrite");
+        let rewritten = moving.clone();
+        crate::capture::on_capture_read(
+            &moving,
+            Box::new(move || {
+                fs::write(&rewritten, "pub fn rewritten_under_the_read() {}\n")
+                    .expect("rewrite under the read");
+            }),
+        );
+
+        let (captured, _) = preparation
+            .capture_prepared_paths(&index, &LastCapture::default(), &|| false)
+            .expect("a rewritten file does not refuse the capture");
+
+        assert!(captured.is_current(), "the capture answers for the rest");
+        assert!(captured.get(&lib).is_none());
+        assert_eq!(
+            preparation.pending_paths().expect("paths"),
+            [ProjectPath::new("moving.rs").expect("path")]
+        );
+        assert_eq!(preparation.prepared(), total);
+        // The pending file differs from the held bytes and is read no more.
+        let (later, _) = preparation
+            .capture_prepared_paths(&index, &LastCapture::default(), &|| false)
+            .expect("the pending file is left out");
+        assert!(later.is_current());
     }
 
     #[test]

@@ -5017,9 +5017,21 @@ fn publish_preparation(
     // the state lock, so no read meets this publication as current.
     let observed_epoch = if selection_moved {
         pending.escalate();
-        validation
-            .observe_locked(&mut pending, WATCH_ROUTE_WHOLE_WORKSPACE)
-            .unwrap_or(observed_epoch)
+        match validation.observe_locked(&mut pending, WATCH_ROUTE_WHOLE_WORKSPACE) {
+            Ok(epoch) => epoch,
+            Err(error) => {
+                // The publication stands; the failed observation has already escalated
+                // the pending work, and this is its only trace.
+                rift_tracing::warn!(
+                    component = "index",
+                    operation = "index.build",
+                    error.slug = error.slug().as_str(),
+                    error = %error,
+                    "whole-workspace observation after a moved selection failed"
+                );
+                observed_epoch
+            }
+        }
     } else {
         observed_epoch
     };
@@ -9776,9 +9788,9 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A selected file is rewritten for as long as the complete batch runs. The batch
-    /// still publishes what it prepared under its own epoch, and the supervisor's next
-    /// rebuild folds in whatever the file held last.
+    /// A selected file is rewritten under the batch's capture read. The batch still
+    /// publishes what it prepared under its own epoch, behind the observation of that
+    /// file, and the supervisor's next rebuild folds in what the file holds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_file_rewritten_throughout_preparation_leaves_the_batch_published() -> TestResult {
         let directory = pinned_workspace()?;
@@ -9792,34 +9804,47 @@ pub(crate) mod tests {
             .await?
             .ok_or("initial discovery was cancelled")?;
         let epoch = validation.observed_epoch();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stopped = Arc::clone(&stop);
         let moving = root.join("moving.rs");
-        let writer = std::thread::spawn(move || {
-            let mut round = 0_u64;
-            while !stopped.load(Ordering::SeqCst) {
-                round += 1;
-                let body =
-                    format!("pub fn moving{round}() {{}}\n").repeat(1 + (round % 7) as usize);
-                fs::write(&moving, body).expect("the moving source must land");
-            }
-        });
+        let rewrites = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rewritten = Arc::clone(&rewrites);
+        // The startup read is rewritten under too, so the capture meets a moved stat and
+        // reads the file; the second rewrite lands under that capture read.
+        let first = moving.clone();
+        rift_index::on_catalog_read(
+            &moving,
+            Box::new(move || {
+                fs::write(&first, "pub fn moved() {}\npub fn again() {}\n")
+                    .expect("the rewrite under the startup read must land");
+            }),
+        );
+        let second = moving.clone();
+        rift_index::on_capture_read(
+            &moving,
+            Box::new(move || {
+                fs::write(&second, "pub fn settled() {}\n")
+                    .expect("the rewrite under the capture read must land");
+                rewritten.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
         let batch = complete_initial_batch(&context, initial);
         let cancellation = validation.cancellation.clone();
         let prepared =
             tokio::task::spawn_blocking(move || super::prepare_initial_batch(&cancellation, batch))
                 .await?;
-        stop.store(true, Ordering::SeqCst);
-        writer.join().map_err(|_| "the writer must end")?;
         let outcome = prepared?.2;
+        assert_eq!(
+            rewrites.load(Ordering::SeqCst),
+            1,
+            "the capture read the file"
+        );
         assert_eq!(outcome, RebuildOutcome::Published);
         let current = Arc::clone(&state.read().await.current);
-        // The batch publishes its own epoch. When the bytes it holds for the moving file
-        // are the bytes on disk at publication, it answers the observation of that file
-        // and publishes under that epoch.
-        assert!(
-            (epoch..=validation.observed_epoch()).contains(&current.epoch),
-            "the batch publishes no epoch it did not capture"
+        assert_eq!(current.epoch, epoch, "the batch publishes its own epoch");
+        assert!(validation.observed_epoch() > epoch, "the file is observed");
+        assert_eq!(
+            validation.superseded_after(current.epoch),
+            Some(validation.observed_epoch()),
+            "the publication is marked behind"
         );
         assert!(current.preparation.is_none(), "the batch is complete");
         assert_eq!(declarations_named(&current, "Beacon")?, 1);

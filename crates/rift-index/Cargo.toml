@@ -11,6 +11,10 @@ autotests = false
 [lints]
 workspace = true
 
+[features]
+# Test seams for crates that drive this one in their own tests.
+fixtures = []
+
 [dependencies]
 data-encoding.workspace = true
 fs4.workspace = true
