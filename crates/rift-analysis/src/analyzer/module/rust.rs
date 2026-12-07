@@ -21,6 +21,7 @@ mod implementations;
 mod macro_methods;
 mod macros;
 mod module_sources;
+mod reexports;
 mod shared;
 
 pub(crate) use shared::SharedRustModule;
@@ -85,7 +86,7 @@ pub(super) fn prepare(
     };
     let mut closed = true;
     let mut anchors = BTreeMap::new();
-    let mut requested = Vec::new();
+    let (mut requested, mut globs) = (Vec::new(), reexports::Globs::default());
     let mut routes = shared::Routes::default();
     let mut declaring = BTreeMap::<String, Vec<(String, Declaring)>>::new();
     while let Some((path, namespace, directory, scope, library)) = pending.pop_front() {
@@ -115,17 +116,12 @@ pub(super) fn prepare(
             (library, &ordinary, &configurations),
         );
         closed &= module_traversal_is_closed(file, &ordinary, &admitted, input.syntax());
-        requested.extend(
-            exports
-                .into_iter()
-                .map(|export| (namespace.clone(), export)),
-        );
+        requested.extend(reexports::qualify(&namespace, exports));
         record_module_declarations(&mut declaring, &path, ordinary, conditioned, &configuration);
         let declared = file_anchors(input, file.syntax, &namespace, &admitted);
-        anchors.insert(
-            path.clone(),
-            super::retain_valid_declarations(input, file, declared).into(),
-        );
+        let declared = super::retain_valid_declarations(input, file, declared);
+        reexports::collect(file, &namespace, &declared, &mut requested, &mut globs);
+        anchors.insert(path.clone(), declared.into());
         if !queue_module_children(
             input.namespace(),
             file.syntax.language(),
@@ -165,7 +161,13 @@ pub(super) fn prepare(
     };
     module_sources::retain(input, &inventory, &declaring, &admitted, &mut prepared);
     macro_methods::retain(input, selected, &configurations, &admitted, &mut prepared);
-    local_exports(input, selected, &requested, &admitted, &mut prepared);
+    local_exports(
+        input,
+        selected,
+        (&requested, &globs),
+        &admitted,
+        &mut prepared,
+    );
     retain_root_anchor(input, root, &inventory, &assigned, &mut prepared);
     prepared
 }
@@ -1128,19 +1130,16 @@ struct CargoLibrary {
 fn local_exports(
     input: &ModulePlacementInput<'_>,
     selected: &[super::SelectedFile<'_>],
-    requested: &[(Vec<String>, macros::Export)],
+    (requested, globs): (&[(Vec<String>, macros::Export)], &reexports::Globs),
     admitted: &BTreeMap<String, Option<bool>>,
     prepared: &mut super::PreparedModule,
 ) {
-    let Some(work_max) = input
-        .syntax()
-        .syntax_elements_max()
-        .checked_mul(input.syntax().syntax_depth_max())
-    else {
-        prepared.unresolved_exports = !requested.is_empty();
+    prepared.unresolved_exports |= !globs.is_empty();
+    let Some(work_max) = reexports::work_max(input.syntax()) else {
+        prepared.unresolved_exports = !requested.is_empty() || !globs.is_empty();
         return;
     };
-    let mut work = 0usize;
+    let (mut work, mut export_paths) = (0usize, ExportPaths::default());
     let configurations = configuration::Configurations::new(input);
     let files = selected
         .iter()
@@ -1150,14 +1149,25 @@ fn local_exports(
         configurations: &configurations,
         admitted,
     };
-    let refused = conflicting_requests(input, &files, requested, &modules);
-    // Build declaration and identity lookups once for every later binding and pass.
-    let mut declarations = None;
-    let mut export_paths = ExportPaths::default();
+    if requested.is_empty() && globs.is_empty() {
+        return;
+    }
+    let Some(declarations) =
+        local_declarations(selected, &prepared.anchors, &modules, &mut work, work_max)
+    else {
+        prepared.unresolved_exports = true;
+        return;
+    };
+    let mut requested = requested.to_vec();
+    if reexports::expand(globs, &declarations, &mut requested, &mut work, work_max).is_none() {
+        prepared.unresolved_exports = true;
+        return;
+    }
+    let refused = conflicting_requests(input, &files, &requested, &modules);
     let mut completed = std::collections::BTreeSet::new();
     'passes: for _ in 0..requested.len() {
         let before = prepared.exports.len();
-        for request in requested {
+        for request in &requested {
             let (namespace, (path, range, name, _, _)) = request;
             let Some(next) = work.checked_add(1) else {
                 break 'passes;
@@ -1180,19 +1190,13 @@ fn local_exports(
             }
             // Captured conditional declarations do not establish export completeness.
             prepared.unresolved_exports = true;
-            let declarations = declarations.get_or_insert_with(|| {
-                local_declarations(selected, &prepared.anchors, &modules, &mut work, work_max)
-            });
-            let Some(declarations) = declarations else {
-                break 'passes;
-            };
             let visibility = request
                 .1
                 .4
                 .and_then(|range| macros::text_range(file.source, range));
             let target = export_target(
                 input,
-                declarations,
+                &declarations,
                 (prepared, &mut export_paths),
                 (&modules, visibility),
                 request,

@@ -1537,14 +1537,15 @@ fn selected_in_scope(
     if !bare {
         return false;
     }
-    if definition.unit.unit == invocation_unit.unit {
-        return definition.item_end <= site.invocation.start();
-    }
     let qualified_path = definition.identity.qualified_path();
     let Some((_, declaring_module)) = qualified_path.split_last() else {
         return false;
     };
     let invoking_module = module.qualified_path();
+    if definition.unit.unit == invocation_unit.unit {
+        return definition.item_end <= site.invocation.start()
+            && invoking_module.starts_with(declaring_module);
+    }
     !declaring_module.is_empty()
         && declaring_module.len() < invoking_module.len()
         && invoking_module.starts_with(declaring_module)
@@ -3181,6 +3182,289 @@ mod shadow {
                 assert_foreign_capacity(&base, file, &producer, limits);
             }
         }
+    }
+
+    #[test]
+    fn foreign_macro_publication_keeps_path_selected_modules() {
+        for (root, definition, authorized) in [
+            (
+                "#[path = \"actual_owner.rs\"] #[macro_use] mod definitions; pub mod api;",
+                "src/actual_owner.rs",
+                true,
+            ),
+            (
+                "#[macro_use] #[path = \"actual_owner.rs\"] mod definitions; pub mod api;",
+                "src/actual_owner.rs",
+                true,
+            ),
+            (
+                "#[path = \"actual_owner.rs\"] #[macro_use] mod definitions; pub mod api;",
+                "src/definitions.rs",
+                false,
+            ),
+            (
+                "#[path = \"missing.rs\"] #[macro_use] mod definitions; pub mod api;",
+                "src/definitions.rs",
+                false,
+            ),
+            (
+                "#[path = \"actual_owner.rs\"] #[path = \"definitions.rs\"] #[macro_use] mod definitions; pub mod api;",
+                "src/actual_owner.rs",
+                false,
+            ),
+            (
+                "#[unknown] #[path = \"actual_owner.rs\"] #[macro_use] mod definitions; pub mod api;",
+                "src/actual_owner.rs",
+                false,
+            ),
+        ] {
+            foreign_module_publication(
+                vec![
+                    ("src/lib.rs", root),
+                    ("src/actual_owner.rs", FOREIGN_DEFINITION),
+                    ("src/definitions.rs", FOREIGN_DEFINITION),
+                    ("src/api.rs", FOREIGN_WRITTEN),
+                ],
+                "src/api.rs",
+                definition,
+                authorized,
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_macro_publication_keeps_nested_outline_modules() {
+        foreign_module_publication(
+            vec![
+                (
+                    "src/lib.rs",
+                    "#[macro_use] mod definitions; pub mod branch;",
+                ),
+                ("src/definitions.rs", FOREIGN_DEFINITION),
+                ("src/branch/mod.rs", "pub mod deeper;"),
+                ("src/branch/deeper/mod.rs", "pub mod api;"),
+                ("src/branch/deeper/api.rs", FOREIGN_WRITTEN),
+            ],
+            "src/branch/deeper/api.rs",
+            "src/definitions.rs",
+            true,
+        );
+    }
+
+    #[test]
+    fn foreign_macro_publication_checks_module_chains_and_selected_sources() {
+        let inline = format!("pub mod branch {{ pub mod deeper {{ {FOREIGN_WRITTEN} }} }}");
+        let inline_definition =
+            format!("#[macro_use] mod definitions {{ {FOREIGN_DEFINITION} }} pub mod api;");
+        let shadowed = format!("{FOREIGN_DEFINITION} pub mod deeper;");
+        let root_shadowed =
+            format!("#[macro_use] mod definitions; {FOREIGN_DEFINITION} pub mod branch;");
+        for (root, branch, consumer, definition, authorized) in [
+            (
+                "#[macro_use] mod definitions; #[macro_use] mod other; pub mod branch;",
+                "pub mod deeper;",
+                "src/branch/deeper.rs",
+                "src/definitions.rs",
+                false,
+            ),
+            (
+                "#[macro_use] mod definitions;",
+                "pub mod deeper;",
+                "src/branch/deeper.rs",
+                "src/definitions.rs",
+                false,
+            ),
+            (
+                "#[macro_use] mod definitions; pub mod branch; pub mod branch;",
+                "pub mod deeper;",
+                "src/branch/deeper.rs",
+                "src/definitions.rs",
+                false,
+            ),
+            (
+                "#[macro_use] mod definitions; pub mod branch;",
+                "pub mod deeper;",
+                "src/branch/deeper.rs",
+                "src/definitions.rs",
+                true,
+            ),
+            (
+                "#[macro_use] mod definitions; pub mod branch;",
+                "pub mod deeper;",
+                "src/branch/deeper.rs",
+                "src/unselected.rs",
+                false,
+            ),
+            (
+                "#[macro_use] mod definitions; pub mod branch;",
+                shadowed.as_str(),
+                "src/branch/deeper.rs",
+                "src/definitions.rs",
+                false,
+            ),
+            (
+                root_shadowed.as_str(),
+                "pub mod deeper;",
+                "src/branch/deeper.rs",
+                "src/definitions.rs",
+                false,
+            ),
+            (
+                "pub mod branch; #[macro_use] mod definitions;",
+                "pub mod deeper;",
+                "src/branch/deeper.rs",
+                "src/definitions.rs",
+                false,
+            ),
+            (
+                "#[macro_use] mod definitions; pub mod branch;",
+                inline.as_str(),
+                "src/branch.rs",
+                "src/definitions.rs",
+                true,
+            ),
+            (
+                inline_definition.as_str(),
+                "",
+                "src/api.rs",
+                "src/lib.rs",
+                true,
+            ),
+        ] {
+            let mut files = vec![
+                ("src/lib.rs", root),
+                ("src/definitions.rs", FOREIGN_DEFINITION),
+                ("src/unselected.rs", FOREIGN_DEFINITION),
+                ("src/other.rs", FOREIGN_DEFINITION),
+            ];
+            if consumer == "src/branch.rs" {
+                files.push((consumer, branch));
+            } else {
+                files.push(("src/branch.rs", branch));
+                files.push((consumer, FOREIGN_WRITTEN));
+            }
+            foreign_module_publication(files, consumer, definition, authorized);
+        }
+    }
+
+    #[test]
+    fn foreign_macro_publication_checks_nested_paths_and_inline_owners() {
+        foreign_module_publication(
+            vec![
+                (
+                    "src/lib.rs",
+                    "#[macro_use] mod definitions; #[path = \"chosen/branch.rs\"] pub mod branch;",
+                ),
+                ("src/definitions.rs", FOREIGN_DEFINITION),
+                ("src/chosen/branch.rs", "pub mod deeper;"),
+                ("src/chosen/branch/deeper.rs", FOREIGN_WRITTEN),
+                ("src/branch.rs", FOREIGN_WRITTEN),
+            ],
+            "src/chosen/branch/deeper.rs",
+            "src/definitions.rs",
+            true,
+        );
+        for (attribute, authorized) in [("#[macro_use]", true), ("", false)] {
+            let root =
+                format!("{attribute} mod definitions {{ {FOREIGN_DEFINITION} }} {FOREIGN_WRITTEN}");
+            foreign_module_publication(
+                vec![("src/lib.rs", root.as_str())],
+                "src/lib.rs",
+                "src/lib.rs",
+                authorized,
+            );
+            let root = format!(
+                "{attribute} mod definitions {{ {FOREIGN_DEFINITION} }} pub mod api {{ {FOREIGN_WRITTEN} }}"
+            );
+            foreign_module_publication(
+                vec![("src/lib.rs", root.as_str())],
+                "src/lib.rs",
+                "src/lib.rs",
+                authorized,
+            );
+        }
+        // The importing scope is the nested a::b module.
+        foreign_module_publication(
+            vec![
+                ("src/lib.rs", "pub mod a;"),
+                ("src/a.rs", "pub mod b;"),
+                (
+                    "src/a/b.rs",
+                    "#[path = \"owner.rs\"] #[macro_use] mod definitions; pub mod child;",
+                ),
+                ("src/a/owner.rs", FOREIGN_DEFINITION),
+                ("src/a/b/child.rs", FOREIGN_WRITTEN),
+            ],
+            "src/a/b/child.rs",
+            "src/a/owner.rs",
+            true,
+        );
+    }
+
+    const FOREIGN_DEFINITION: &str =
+        "macro_rules! declare_abi { ($($tokens:tt)*) => { unsafe extern \"C\" { $($tokens)* } }; }";
+    const FOREIGN_WRITTEN: &str =
+        "declare_abi! { pub fn first(item: u32) -> i32; pub fn second(item: u8) -> i32; }";
+
+    fn foreign_module_publication(
+        files: Vec<(&str, &str)>,
+        consumer: &str,
+        definition: &str,
+        authorized: bool,
+    ) {
+        let source = files
+            .iter()
+            .find(|(path, _)| *path == consumer)
+            .expect("consumer")
+            .1;
+        let definition_source = files
+            .iter()
+            .find(|(path, _)| *path == definition)
+            .expect("definition")
+            .1;
+        let base = authored_macro_fixture(files);
+        let path = ProjectPath::new(consumer).expect("consumer path");
+        let defining = ProjectPath::new(definition).expect("definition path");
+        let limits = ExactPackageLimits::new(16, 2 * 1024 * 1024);
+        let site = PackageAnalyzer::rust_lsp_macro_sites(&path, source, limits.syntax())[0];
+        let offset = u64::try_from(definition_source.find("declare_abi").expect("macro name"))
+            .expect("offset");
+        let emitted =
+            "unsafe extern \"C\" { pub fn first(item:u32)->i32; pub fn second(item:u8)->i32; }";
+        let expansions = [RustLspMacroItems {
+            site,
+            definition: RustLspMacroDefinition {
+                path: &defining,
+                digest: FileDigest::of(definition_source.as_bytes()),
+                range: SourceRange::new(offset, offset + 11).expect("definition range"),
+            },
+            expansion: emitted,
+            names: &[],
+        }];
+        let exact = foreign_declarations::candidates(
+            &path,
+            source,
+            site.invocation,
+            emitted,
+            limits.syntax(),
+        )
+        .into_iter()
+        .map(|(range, (role, _))| (range, role == foreign_declarations::Role::Function))
+        .collect::<Vec<_>>();
+        assert_eq!(exact.len(), 4);
+        let file = RustLspForeignDeclarationFile {
+            macros: RustLspMacroFile {
+                path: &path,
+                digest: FileDigest::of(source.as_bytes()),
+                expansions: &expansions,
+            },
+            declarations: &exact,
+        };
+        let producer = FactProducer {
+            name: ProducerName::parse("rust-analyzer").expect("producer"),
+            revision: ProducerRevision::parse("1").expect("revision"),
+        };
+        assert_foreign_labels(&base, file, authorized, &producer, limits);
     }
 
     fn assert_foreign_labels(
