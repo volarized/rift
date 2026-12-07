@@ -305,6 +305,57 @@ impl<'input> PackageFiles<'input> {
         self.unversioned_types(metadata)
     }
 
+    /// Captured redirects of the types entry across compiler-version ranges.
+    /// No compiler version is selected, so each range can load augmentations.
+    pub(super) fn versioned_types(
+        &self,
+        metadata: &PackageMetadata,
+        entry: &ProjectPath,
+    ) -> Vec<ProjectPath> {
+        let Some(versions) = metadata
+            .types_versions
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+        else {
+            return Vec::new();
+        };
+        versions
+            .values()
+            .filter_map(|version| {
+                let paths = version.as_object()?;
+                let (targets, matched) = if let Some(targets) = paths.get(entry.as_str()) {
+                    (targets, "")
+                } else {
+                    paths
+                        .iter()
+                        .filter_map(|(pattern, targets)| {
+                            let (prefix, suffix) = pattern.split_once('*')?;
+                            let matched =
+                                entry.as_str().strip_prefix(prefix)?.strip_suffix(suffix)?;
+                            (!suffix.contains('*')).then_some((
+                                prefix.len(),
+                                suffix.len(),
+                                targets,
+                                matched,
+                            ))
+                        })
+                        .max_by_key(|(prefix, suffix, _, _)| (*prefix, *suffix))
+                        .map(|(_, _, targets, matched)| (targets, matched))?
+                };
+                let candidates = targets
+                    .as_array()?
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter_map(|target| types_candidates(&target.replace('*', matched)))
+                    .flatten();
+                match self.first(candidates) {
+                    Entry::File(path) => Some(path),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// The TypeScript entry before compiler-version redirects.
     pub(super) fn unversioned_types(&self, metadata: &PackageMetadata) -> Entry {
         if let Some(types) = metadata.types.as_deref().or(metadata.typings.as_deref()) {

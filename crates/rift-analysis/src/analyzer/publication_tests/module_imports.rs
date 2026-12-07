@@ -6834,6 +6834,7 @@ fn typescript_relative_reexports_keep_checked_declarations_beside_runtime_wildca
 fn typescript_relative_imports_keep_checked_declarations_beside_runtime_wildcards() {
     const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","type":"module","exports":{".":{"types":"./index.d.ts","default":"./index.js"},"./*.js":"./*.js","./*":"./*.js"}}"#;
     const ROOT: &str = concat!(
+        "import './side-effect.js';\n",
         "import type { Chosen } from './detail.js';\n",
         "import type * as settings from './options.js';\n",
         "import type { Missing } from './missing.js';\n",
@@ -6848,6 +6849,7 @@ fn typescript_relative_imports_keep_checked_declarations_beside_runtime_wildcard
         vec![
             ("index.d.ts", ROOT),
             ("index.js", "export const kept = 1;"),
+            ("side-effect.d.ts", "export interface SideEffect {}"),
             ("detail.d.ts", DETAIL),
             ("detail.js", "export const kept = 2;"),
             ("options.d.ts", "export interface Options { value: number }"),
@@ -6871,6 +6873,14 @@ fn typescript_relative_imports_keep_checked_declarations_beside_runtime_wildcard
     .expect("checked package");
     let publication = result.publication();
     publication.validate_facts().expect("valid package facts");
+    assert!(
+        publication.declarations.iter().any(|row| {
+            row.symbol
+                .as_str()
+                .ends_with("/beacon/side-effect.d.ts#SideEffect")
+        }),
+        "a side-effect import retains the declaration beside a runtime wildcard"
+    );
     let unit = |path| {
         publication
             .units

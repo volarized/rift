@@ -845,3 +845,59 @@ fn unreached_typescript_ambient_scripts_keep_their_public_declarations() {
         );
     }
 }
+
+#[test]
+fn types_versions_entries_load_their_typescript_augmentations() {
+    let manifest = r#"{"name":"beacon","version":"1.0.0","types":"index.d.ts","typesVersions":{"<=5.6":{"*":["ts5.6/*"]}}}"#;
+    let found = analyze(
+        manifest,
+        &[
+            ("index.d.ts", "import './aug';\n"),
+            (
+                "aug.d.ts",
+                "export {}; declare module \"beacon/sub\" { interface X {} }\n",
+            ),
+            ("ts5.6/index.d.ts", "import './aug';\n"),
+            (
+                "ts5.6/aug.d.ts",
+                "export {}; declare module \"beacon/versioned\" { interface Y {} }\n",
+            ),
+        ],
+    );
+    found
+        .publication()
+        .validate_facts()
+        .expect("valid augmentation facts");
+    for (module, name, file) in [
+        ("beacon/sub", "X", "aug.d.ts"),
+        ("beacon/versioned", "Y", "ts5.6/aug.d.ts"),
+    ] {
+        assert_eq!(public(&found, &[module, name], file), Some(true), "{file}");
+    }
+}
+
+#[test]
+fn an_unreached_augmentation_keeps_the_files_own_exports_public() {
+    let found = analyze(
+        r#"{"name":"beacon","version":"1.0.0","types":"index.d.ts"}"#,
+        &[
+            ("index.d.ts", "export {};\n"),
+            (
+                "lib/x.d.ts",
+                "export interface Foo {}\ndeclare module \"beacon/sub\" { interface X {} }\n",
+            ),
+        ],
+    );
+    found
+        .publication()
+        .validate_facts()
+        .expect("valid mixed module facts");
+    assert_eq!(
+        public(&found, &["beacon/lib/x.d.ts", "Foo"], "lib/x.d.ts"),
+        Some(true)
+    );
+    assert_eq!(
+        public(&found, &["beacon/sub", "X"], "lib/x.d.ts"),
+        Some(false)
+    );
+}

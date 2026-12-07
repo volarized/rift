@@ -38,7 +38,7 @@ pub(super) fn prepare(
     let scopes = private_imports::package_scopes(input);
     let private =
         private_imports::reached_modules(input, files, selected, &foreign, metadata, &scopes);
-    let reached = entry_imported_modules(files, entries, selected, &foreign);
+    let reached = entry_imported_modules(files, metadata, entries, selected, &foreign);
     let mut modules = held_modules(prepared);
     let relative_types = metadata
         .exports
@@ -111,33 +111,60 @@ pub(super) fn prepare(
             &class_members,
             commonjs,
         );
+        let ambient_public = script || reached.contains(file.path);
         if prepare_anchors(input, file, &module, anchors, class_members, prepared) {
             if !physical.is_empty() {
                 let anchors = prepared.scoped_anchors.entry(path.to_owned()).or_default();
                 std::sync::Arc::make_mut(anchors).extend(physical);
             }
             modules.insert((language.name.clone(), module), Some(path.to_owned()));
-            let ambient_public = script || reached.contains(file.path);
             if metadata.exports.is_some()
                 || script
                 || private.contains(file.path)
                 || (!ambient.is_empty() && !ambient_public)
             {
-                let names = if ambient_public {
-                    ambient.into_keys().collect()
-                } else {
-                    BTreeSet::new()
-                };
+                let names = retained_names(
+                    file,
+                    &ambient,
+                    ambient_public,
+                    metadata.exports.is_none() && !script && !private.contains(file.path),
+                );
                 prepared.unreached_modules.insert(path.to_owned(), names);
             }
         }
     }
 }
 
+/// Keep deep-importable names independent of an unreached augmentation in the same file.
+fn retained_names(
+    file: &SelectedFile<'_>,
+    ambient: &BTreeMap<String, SymbolFqdn>,
+    ambient_public: bool,
+    deep_importable: bool,
+) -> BTreeSet<String> {
+    let mut names = if ambient_public {
+        ambient.keys().cloned().collect()
+    } else {
+        BTreeSet::new()
+    };
+    if deep_importable {
+        names.extend(
+            file.syntax
+                .symbols()
+                .iter()
+                .map(|symbol| &symbol.qualified_name)
+                .filter(|name| !ambient.contains_key(*name))
+                .cloned(),
+        );
+    }
+    names
+}
+
 /// Only imports and re-exports rooted in package entries load module augmentations.
 /// Script-level ambient modules do not depend on this walk.
 fn entry_imported_modules(
     files: &PackageFiles<'_>,
+    metadata: &PackageMetadata,
     entries: &BTreeSet<(&str, ProjectPath)>,
     selected: &[SelectedFile<'_>],
     foreign: &BTreeSet<String>,
@@ -156,6 +183,12 @@ fn entry_imported_modules(
         .filter(|(language, _)| *language == EcmaScriptLanguage::TypeScript.as_str())
         .map(|(_, path)| path.clone())
         .collect::<Vec<_>>();
+    if metadata.exports.is_none()
+        && let Entry::File(path) = files.unversioned_types(metadata)
+    {
+        pending.extend(files.versioned_types(metadata, &path));
+        pending.push(path);
+    }
     let mut reached = BTreeSet::new();
     while let Some(path) = pending.pop() {
         let Some(file) = available.get(&path) else {
