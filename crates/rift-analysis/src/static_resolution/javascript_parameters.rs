@@ -428,18 +428,19 @@ impl<'source> Index<'source> {
             || parameter.symbol.container.as_deref() != Some(owner.symbol.qualified_name.as_str())
             || !owner.symbol.item_range.encloses(range)
             || scopes
-                .function_values
-                .resolve(range.start, range.end)
-                .is_some_and(|nested| *nested != site.function && site.function.encloses(*nested))
-            || scopes
                 .class(file, range.start, range.end)
                 .is_some_and(|nested| site.function.encloses(nested.item_range))
         {
             return None;
         }
-        // A nested function declaration reads the outer parameter when it runs.
-        let nested =
-            scopes.callable(file, range.start, range.end)?.item_range != owner.symbol.item_range;
+        // A nested function declaration or function value reads the outer parameter
+        // when it runs: its nearest named holder is the reader.
+        let nested = scopes.callable(file, range.start, range.end)?.item_range
+            != owner.symbol.item_range
+            || scopes
+                .function_values
+                .resolve(range.start, range.end)
+                .is_some_and(|nested| *nested != site.function && site.function.encloses(*nested));
         let from = if nested {
             self.javascript_call_from(file, range, work)?
         } else {

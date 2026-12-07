@@ -2906,3 +2906,58 @@ fn package_tsx_nested_declaration_outer_parameter_1623() {
 fn package_javascript_nested_declaration_outer_parameter_1623() {
     ecmascript_nested_declaration_outer_parameter(2);
 }
+
+/// Anonymous function values read the enclosing function's parameter: a
+/// returned arrow, an arrow held by a `const`, and a callback argument whose
+/// block local shadows the parameter only inside its block.
+fn ecmascript_anonymous_arrow_outer_parameter(variant: usize) {
+    ecmascript_shadow_publication(
+        variant,
+        "export function choose(value) { const h = () => value; void h; return () => value; }",
+        &[("value", 0, "choose/value")],
+        &[
+            ("choose/h", "value", 1, "choose/value"),
+            ("choose", "value", 2, "choose/value"),
+            ("choose", "h", 1, "choose/h"),
+        ],
+    );
+    ecmascript_shadow_publication(
+        variant,
+        "export function choose(value) { return [value].map(() => value); }",
+        &[("value", 0, "choose/value")],
+        &[
+            ("choose", "value", 1, "choose/value"),
+            ("choose", "value", 2, "choose/value"),
+        ],
+    );
+    // An internal module publishes no parameter of this arrow (#1650); the entry pins the reads.
+    ecmascript_shadow_modules(
+        variant,
+        "export const choose = (value) => [value].map(() => { { let value = 1; void value; } return value; });",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 1, "choose/value%230"),
+            ("choose", "value", 3, "choose/value%231"),
+            ("choose", "value", 4, "choose/value%230"),
+        ],
+        &[false],
+    );
+}
+
+#[test]
+fn package_typescript_anonymous_arrow_outer_parameter_1628() {
+    ecmascript_anonymous_arrow_outer_parameter(0);
+}
+
+#[test]
+fn package_tsx_anonymous_arrow_outer_parameter_1628() {
+    ecmascript_anonymous_arrow_outer_parameter(1);
+}
+
+#[test]
+fn package_javascript_anonymous_arrow_outer_parameter_1628() {
+    ecmascript_anonymous_arrow_outer_parameter(2);
+}
