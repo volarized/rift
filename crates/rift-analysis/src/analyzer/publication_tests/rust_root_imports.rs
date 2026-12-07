@@ -1417,6 +1417,92 @@ impl Holder { pub fn keep(&self) -> &Self { self } }
 }
 
 #[test]
+fn package_rust_glob_reexports_resolve_root_imports_types_and_calls() {
+    let analysis = analyze_rust_root(
+        vec![
+            ("src/lib.rs", "mod e; pub use e::*; mod a;"),
+            ("src/e.rs", "pub struct Ev; pub fn go() {} struct Hidden;"),
+            ("src/a.rs", "use crate::Ev; pub fn x(_: Ev) { crate::go() }"),
+        ],
+        MANIFEST,
+    );
+    let publication = analysis.publication();
+    publication.validate_facts().expect("valid glob reexports");
+    for (kind, from, to) in [
+        (EdgeKind::Aliases, "#Ev", "/e#Ev"),
+        (EdgeKind::Aliases, "#go", "/e#go"),
+        (EdgeKind::Imports, "/a", "/e#Ev"),
+        (EdgeKind::HasType, "/a#x", "/e#Ev"),
+        (EdgeKind::Calls, "/a#x", "/e#go"),
+    ] {
+        assert!(
+            publication.edges.iter().any(|edge| {
+                edge.kinds == [kind]
+                    && edge.from.as_str() == format!("{ROOT}{from}")
+                    && edge.to.as_str() == format!("{ROOT}{to}")
+            }),
+            "missing {kind:?} from {from} to {to}"
+        );
+    }
+    for name in ["Ev", "go"] {
+        assert!(
+            publication
+                .declarations
+                .iter()
+                .any(|row| { row.symbol.as_str() == format!("{ROOT}#{name}") && row.public })
+        );
+    }
+    assert!(
+        publication
+            .declarations
+            .iter()
+            .all(|row| { row.symbol.as_str() != format!("{ROOT}#Hidden") })
+    );
+}
+
+#[test]
+fn package_rust_explicit_items_take_precedence_over_root_glob_reexports() {
+    for (explicit, target) in [
+        ("pub use other::{Ev, go};", "/other"),
+        ("pub struct Ev; pub fn go() {}", ""),
+    ] {
+        let root = format!("mod e; pub use e::*; mod a; mod other; {explicit}");
+        let analysis = analyze_rust_root(
+            vec![
+                ("src/lib.rs", &root),
+                ("src/e.rs", "pub struct Ev; pub fn go() {}"),
+                ("src/other.rs", "pub struct Ev; pub fn go() {}"),
+                ("src/a.rs", "use crate::Ev; pub fn x(_: Ev) { crate::go() }"),
+            ],
+            MANIFEST,
+        );
+        let publication = analysis.publication();
+        publication.validate_facts().expect("valid explicit items");
+        for (kind, from, name) in [
+            (EdgeKind::Imports, "/a", "Ev"),
+            (EdgeKind::HasType, "/a#x", "Ev"),
+            (EdgeKind::Calls, "/a#x", "go"),
+        ] {
+            assert!(
+                publication.edges.iter().any(|edge| {
+                    edge.kinds == [kind]
+                        && edge.from.as_str() == format!("{ROOT}{from}")
+                        && edge.to.as_str() == format!("{ROOT}{target}#{name}")
+                }),
+                "explicit item {explicit}: missing {kind:?} to {target}#{name}"
+            );
+        }
+        assert!(!publication.edges.iter().any(|edge| {
+            edge.kinds == [EdgeKind::Aliases]
+                && ["Ev", "go"]
+                    .iter()
+                    .any(|name| edge.from.as_str() == format!("{ROOT}#{name}"))
+                && edge.to.as_str().starts_with(&format!("{ROOT}/e#"))
+        }));
+    }
+}
+
+#[test]
 fn package_publishes_ancestor_visible_reexport_in_nested_inline_rust_modules() {
     let source = r"
 mod aead {
