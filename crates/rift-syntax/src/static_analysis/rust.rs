@@ -11,8 +11,8 @@ use rift_error::RiftError;
 use tree_sitter::Node;
 
 use super::{
-    StaticBindingKind, StaticCallee, StaticFactsParts, StaticInherentImpl, binding, call,
-    enclosing, field, identifier,
+    StaticBinding, StaticBindingKind, StaticCallee, StaticFactsParts, StaticInherentImpl, binding,
+    call, enclosing, field, identifier,
 };
 use crate::extract::{Visited, byte_range};
 use crate::{ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustStdName};
@@ -92,6 +92,7 @@ pub(super) struct Kinds {
     pattern: u16,
     match_pattern: u16,
     condition: u16,
+    consequence: u16,
     type_arguments: u16,
     named_patterns: [u16; 3],
     field_pattern: u16,
@@ -108,9 +109,8 @@ pub(super) fn kinds() -> &'static Kinds {
 }
 
 fn resolve_kinds() -> Kinds {
-    let grammar = crate::rust::rust_grammar();
     let id = K::id;
-    let field = |name| field(&grammar, name);
+    let field = |name| field(&crate::rust::rust_grammar(), name);
     Kinds {
         crate_value: id(K::Crate),
         super_value: id(K::Super),
@@ -199,6 +199,7 @@ fn resolve_kinds() -> Kinds {
         pattern: field("pattern"),
         match_pattern: id(K::MatchPattern),
         condition: field("condition"),
+        consequence: field("consequence"),
         type_arguments: field("type_arguments"),
         named_patterns: [K::StructPattern, K::TupleStructPattern, K::GenericPattern].map(K::id),
         field_pattern: id(K::FieldPattern),
@@ -1035,7 +1036,16 @@ impl Kinds {
             } else {
                 byte_range(scope)?.start
             };
-        self.bind_pattern(pattern, scope, available_from, facts)
+        let mut binding_scope = byte_range(scope)?;
+        if scope.kind_id() == self.conditional[3] {
+            let Some(consequence) = scope.child_by_field_id(self.consequence) else {
+                return Ok(());
+            };
+            // Later let-chain operands can read the binding, but an else branch cannot.
+            // Keep the pattern inside its scope so stored binding facts remain valid.
+            binding_scope.end = byte_range(consequence)?.end;
+        }
+        self.bind_pattern(pattern, binding_scope, available_from, facts)
     }
 
     /// Binds every name a pattern introduces in `scope`: identifiers and `{ name }`
@@ -1044,7 +1054,7 @@ impl Kinds {
     fn bind_pattern(
         &self,
         pattern: Node<'_>,
-        scope: Node<'_>,
+        scope: ByteRange,
         available_from: u64,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
@@ -1063,16 +1073,16 @@ impl Kinds {
                 continue;
             }
             if kind == self.edge_macro {
-                facts.unsupported_bindings.push(byte_range(scope)?);
+                facts.unsupported_bindings.push(scope);
                 return Ok(());
             }
             if kind == self.identifier || kind == self.shorthand_field {
-                facts.bindings.push(binding(
-                    element,
+                facts.bindings.push(StaticBinding {
+                    name: byte_range(element)?,
                     scope,
                     available_from,
-                    StaticBindingKind::Shadow,
-                )?);
+                    kind: StaticBindingKind::Shadow,
+                });
                 continue;
             }
             // A match arm guard is an expression evaluated with the arm's bindings; it
@@ -1119,7 +1129,8 @@ impl Kinds {
             if pattern.is_missing() {
                 continue;
             }
-            self.bind_pattern(pattern, scope, byte_range(scope)?.start, facts)?;
+            let scope = byte_range(scope)?;
+            self.bind_pattern(pattern, scope, scope.start, facts)?;
         }
         Ok(())
     }

@@ -197,6 +197,100 @@ fn package_rust_conditional_tuple_reads_keep_outer_bindings_separate() {
 }
 
 #[test]
+fn package_rust_if_let_else_reads_the_outer_parameter() {
+    let source =
+        "pub fn choose(x: u8, o: Option<u8>) -> u8 { if let Some(x) = o { x } else { x } }";
+    let result = analyze(source);
+    let parameter = declaration_at(&result, source, "x: u8");
+    let start = position(source, "else { x }") + 7;
+    let reads = result
+        .edges
+        .iter()
+        .filter(|row| {
+            row.kinds == [EdgeKind::Reads]
+                && row
+                    .occurrence
+                    .as_ref()
+                    .is_some_and(|site| site.range.start == start)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reads.len(), 1, "one else read of the outer parameter");
+    assert_eq!(reads[0].to, parameter.symbol);
+}
+
+#[test]
+fn package_rust_conditional_pattern_reads_follow_branch_scopes() {
+    for (body, expected) in [
+        (
+            "if let Some((x,)) = first { x + 1 } else { x + 2 }",
+            vec![("x + 1", "x,)) = first"), ("x + 2", "x: u8")],
+        ),
+        (
+            "if let Some((x,)) = first { x + 1 } else if x > 0 && let Some((x,)) = second { x + 2 } else { x + 3 }",
+            vec![
+                ("x + 1", "x,)) = first"),
+                ("x > 0", "x: u8"),
+                ("x + 2", "x,)) = second"),
+                ("x + 3", "x: u8"),
+            ],
+        ),
+        (
+            "if let Some((x,)) = first && x > 0 { x + 1 } else { x + 2 }",
+            vec![
+                ("x > 0", "x,)) = first"),
+                ("x + 1", "x,)) = first"),
+                ("x + 2", "x: u8"),
+            ],
+        ),
+        (
+            "while let Some((x,)) = first { let _ = x + 1; break; } x + 2",
+            vec![("x + 1", "x,)) = first"), ("x + 2", "x: u8")],
+        ),
+        (
+            "while let Some((x,)) = first && x > 0 { let _ = x + 1; break; } x + 2",
+            vec![
+                ("x > 0", "x,)) = first"),
+                ("x + 1", "x,)) = first"),
+                ("x + 2", "x: u8"),
+            ],
+        ),
+        (
+            "match first { Some((x,)) if x > 0 => x + 1, _ => x + 2 }",
+            vec![
+                ("x > 0", "x,)) if"),
+                ("x + 1", "x,)) if"),
+                ("x + 2", "x: u8"),
+            ],
+        ),
+    ] {
+        let source = format!(
+            "pub fn choose(x: u8, first: Option<(u8,)>, second: Option<(u8,)>) -> u8 {{ {body} }}"
+        );
+        let result = analyze(&source);
+        for (written, binding) in expected {
+            let target = declaration_at(&result, &source, binding);
+            let start = position(&source, written);
+            let reads = result
+                .edges
+                .iter()
+                .filter(|row| {
+                    row.kinds == [EdgeKind::Reads]
+                        && row
+                            .occurrence
+                            .as_ref()
+                            .is_some_and(|site| site.range.start == start)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(reads.len(), 1, "one read of {written} in {source}");
+            assert_eq!(
+                reads[0].to, target.symbol,
+                "binding of {written} in {source}"
+            );
+        }
+    }
+}
+
+#[test]
 fn package_rust_tuple_pattern_reads_follow_their_lexical_scope() {
     let source = "pub fn choose() -> u16 { let (left, right) = (2u16, 4u16); { let (left, right) = (6u16, 8u16); let _ = left + right; } left + right }";
     let result = analyze(source);
