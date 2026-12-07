@@ -12,8 +12,8 @@ use rift_error::RiftError;
 use tree_sitter::Node;
 
 use super::{
-    StaticBinding, StaticBindingKind, StaticCallee, StaticFactsParts, StaticInherentImpl, binding,
-    call, enclosing, field, identifier,
+    RustPreludeMacros, StaticBinding, StaticBindingKind, StaticCallee, StaticFactsParts,
+    StaticInherentImpl, binding, call, enclosing, field, identifier,
 };
 use crate::extract::{Visited, byte_range};
 use crate::{ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustStdName};
@@ -329,9 +329,9 @@ impl Kinds {
                 facts.calls.push(call(syntax_element, callee, shape)?);
             }
         } else if id == self.use_declaration {
-            self.record_import(visited, facts, budget)?;
+            self.record_import(visited, source, facts, budget, macros)?;
         } else if id == self.extern_crate {
-            self.record_extern_crate(visited, facts)?;
+            self.record_extern_crate(visited, source, facts, macros)?;
         } else if id == self.self_parameter
             || (id == self.parameter
                 && syntax_element
@@ -368,7 +368,7 @@ impl Kinds {
         {
             // A file-backed module can carry a macro_use inner attribute. Loading it
             // changes only the textual macro scope.
-            self.record_macro_scope_barrier(visited, false, facts)?;
+            self.record_macro_scope_barrier(visited, false, RustPreludeMacros::NONE, facts)?;
         } else if id == self.impl_item {
             self.record_impl(syntax_element, facts)?;
         } else if id == self.type_item {
@@ -384,7 +384,7 @@ impl Kinds {
         } else if id == self.type_parameter || id == self.where_predicate {
             self.record_bounds(visited, facts)?;
         } else if id == self.attribute || id == self.inner_attribute {
-            self.record_attribute(visited, source, facts)?;
+            self.record_attribute(visited, source, facts, macros)?;
         } else if self.conditional[..3].contains(&id) {
             let scope = if id == self.conditional[0] {
                 enclosing(visited, &self.conditional[3..])
@@ -511,6 +511,7 @@ impl Kinds {
         visited: Visited<'_, '_>,
         source: &str,
         facts: &mut StaticFactsParts,
+        macros: &mut Macros<'_>,
     ) -> Result<(), RiftError> {
         let syntax_element = visited.syntax_element();
         let name = syntax_element
@@ -555,6 +556,16 @@ impl Kinds {
             next
         };
         if let Some(item) = conditional {
+            if attribute == Some(RustAttribute::MacroUse)
+                && ((item.kind_id() == self.extern_crate
+                    && !item
+                        .child_by_field_id(self.name)
+                        .is_some_and(|name| self.standard_root(name, source)))
+                    || (K::from_id(item.kind_id()) == Some(K::ModItem)
+                        && item.child_by_field_id(self.body).is_none()))
+            {
+                macros.shadow_all();
+            }
             if conditional_attribute {
                 facts.conditional_items.push(super::StaticConditionalItem {
                     range: byte_range(item)?,
@@ -565,8 +576,10 @@ impl Kinds {
                 let arguments = syntax_element
                     .named_child(0)
                     .and_then(|attribute| attribute.child_by_field_id(self.arguments));
-                let expands = !tool && attributes::expands(attribute, arguments, source, 0);
-                self.record_macro_attribute_barrier(visited, item, expands, facts)?;
+                let mut prelude = RustPreludeMacros::NONE;
+                let expands =
+                    !tool && attributes::expands(attribute, arguments, source, 0, &mut prelude);
+                self.record_macro_attribute_barrier(visited, item, expands, prelude, facts)?;
             }
         }
         Ok(())
@@ -1132,7 +1145,9 @@ impl Kinds {
 
     /// Binds every name a pattern introduces in `scope`: identifiers and `{ name }`
     /// shorthand fields, never the type path of a struct or tuple struct pattern. A macro
-    /// in the pattern leaves the scope's bindings unsupported.
+    /// in the pattern stops the binding: the walk visits the invocation itself and records
+    /// it as an unsupported range and a macro call, which keep every binding the expansion
+    /// could introduce unproved.
     fn bind_pattern(
         &self,
         pattern: Node<'_>,
@@ -1156,7 +1171,6 @@ impl Kinds {
                 continue;
             }
             if kind == self.edge_macro {
-                facts.unsupported_bindings.push(scope);
                 return Ok(());
             }
             if kind == self.identifier || kind == self.shorthand_field {

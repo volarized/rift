@@ -550,6 +550,49 @@ fn test_rust_supported_syntax_keeps_only_the_unread_macro_range() {
 }
 
 #[test]
+fn test_rust_pattern_macro_records_only_its_own_call() {
+    // The walk reaches a macro in every pattern position, so the call itself is the only
+    // unsupported range and a textual macro call.
+    for source in [
+        "fn m(v: u8) -> u8 { match v { three!() => 0, other => other } }",
+        "fn m(v: u8) -> u8 { match v { 0 | three!() => 0, other => other } }",
+        "fn m(v: u8) { let three!() = v; }",
+        "fn m(v: u8) { let three!() = v else { return }; }",
+        "fn m(v: u8) { if let three!() = v {} }",
+        "fn m(v: u8) { while let three!() = v {} }",
+        "fn m(v: &[u8]) { for three!() in v {} }",
+        "fn m() { let f = |three!(): u8| 0; }",
+        "fn m() { let f = |(a, three!())| a; }",
+        "fn m(three!(): u8) {}",
+        "fn m(v: Option<(u8, [u8; 1])>) { if let Some((a, [three!()])) = v {} }",
+        "fn m(v: P) { match v { P { x: Some(three!()), .. } => {} _ => {} } }",
+    ] {
+        let path = ProjectPath::new("src/lib.rs").expect("path");
+        let document = RustSyntaxProvider::default()
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: source,
+                },
+                SyntaxLimits::default(),
+            )
+            .expect("syntax");
+        assert!(!document.has_errors(), "{source}");
+        let facts = document.facts().static_facts().expect("static facts");
+        let calls = facts
+            .rust_textual_macro_calls()
+            .iter()
+            .map(|call| {
+                &source[usize::try_from(call.range.start).expect("start")
+                    ..usize::try_from(call.range.end).expect("end")]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(calls, ["three!()"], "{source}");
+        assert_eq!(unsupported(source), ["three!()"], "{source}");
+    }
+}
+
+#[test]
 fn test_rust_self_cast_operand_records_receiver_read() {
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "enum Id { One } impl Id { fn raw(self) -> u64 { self as u64 } }";
