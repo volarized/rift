@@ -160,8 +160,9 @@ fn contextual_names(
             return None;
         }
         let kind = node.kind();
+        let parsed = EcmaScriptNodeKind::parse(kind);
         if matches!(
-            EcmaScriptNodeKind::parse(kind),
+            parsed,
             Some(
                 EcmaScriptNodeKind::ExportClause
                     | EcmaScriptNodeKind::ExportSpecifier
@@ -176,21 +177,21 @@ fn contextual_names(
             pending[first..].reverse();
         } else if !node.is_missing() && !node.is_extra() {
             if matches!(
-                EcmaScriptNodeKind::parse(kind),
+                parsed,
                 Some(EcmaScriptNodeKind::Comma | EcmaScriptNodeKind::CloseBrace)
             ) {
                 names.extend(name.take());
             }
             name = (after_separator
                 && matches!(
-                    EcmaScriptNodeKind::parse(kind),
+                    parsed,
                     Some(EcmaScriptNodeKind::Type | EcmaScriptNodeKind::Typeof)
                 )
                 && !node.is_named()
                 && source.get(node.byte_range()) == Some(kind))
             .then_some(node.start_byte());
             after_separator = matches!(
-                EcmaScriptNodeKind::parse(kind),
+                parsed,
                 Some(EcmaScriptNodeKind::OpenBrace | EcmaScriptNodeKind::Comma)
             );
         }
@@ -214,15 +215,15 @@ fn open_before_first_error(root: Node<'_>) -> Option<u64> {
                 return open.last().copied().flatten();
             }
             if node.child_count() == 0 {
-                match EcmaScriptNodeKind::parse(node.kind()) {
-                    Some(EcmaScriptNodeKind::OpenBrace) => {
-                        open.push(Some(node.start_byte() as u64));
-                    }
-                    Some(EcmaScriptNodeKind::TemplateSubstitution) => open.push(None),
-                    Some(EcmaScriptNodeKind::CloseBrace) => {
-                        open.pop();
-                    }
-                    _ => {}
+                // Every leaf of the tree passes here: three single compares,
+                // not a parse through the whole node vocabulary.
+                let kind = node.kind();
+                if EcmaScriptNodeKind::OpenBrace.matches(kind) {
+                    open.push(Some(node.start_byte() as u64));
+                } else if EcmaScriptNodeKind::TemplateSubstitution.matches(kind) {
+                    open.push(None);
+                } else if EcmaScriptNodeKind::CloseBrace.matches(kind) {
+                    open.pop();
                 }
             }
             if cursor.goto_first_child() {
