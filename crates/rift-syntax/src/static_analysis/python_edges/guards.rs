@@ -5,7 +5,7 @@ use tree_sitter::{Language, Node};
 
 use crate::extract::{Visited, byte_range};
 use crate::static_analysis::{StaticBinding, StaticBindingKind, StaticFactsParts, field, kind};
-use crate::{PythonKeyword, PythonNodeKind};
+use crate::{PythonBuiltin, PythonKeyword, PythonNodeKind};
 
 pub(super) struct TypeGuards {
     statement: u16,
@@ -112,9 +112,7 @@ impl TypeGuards {
             } else if condition.kind_id() == self.boolean
                 && condition
                     .child_by_field_id(self.operator)
-                    .is_some_and(|operator| {
-                        PythonNodeKind::from_kind(operator.kind()) == Some(PythonNodeKind::And)
-                    })
+                    .is_some_and(|operator| PythonNodeKind::And.matches(operator.kind()))
             {
                 pending.extend(condition.child_by_field_id(self.right));
                 pending.extend(condition.child_by_field_id(self.left));
@@ -131,11 +129,11 @@ impl TypeGuards {
             return Some(condition);
         }
         if condition.kind_id() != self.comparison
-            || PythonNodeKind::from_kind(
+            || !PythonNodeKind::IsNot.matches(
                 condition
                     .child_by_field_id(self.comparison_operators)?
                     .kind(),
-            ) != Some(PythonNodeKind::IsNot)
+            )
         {
             return None;
         }
@@ -164,7 +162,7 @@ impl TypeGuards {
         while condition.kind_id() == self.parenthesized || condition.kind_id() == self.boolean {
             condition = if condition.kind_id() == self.boolean {
                 let operator = statement_text(condition.child_by_field_id(self.operator)?, source)?;
-                if PythonKeyword::parse(operator) != Some(PythonKeyword::Or) {
+                if !PythonKeyword::Or.matches(operator) {
                     return None;
                 }
                 condition.child_by_field_id(self.left)?
@@ -178,11 +176,10 @@ impl TypeGuards {
             return None;
         }
         let call = condition.child_by_field_id(self.argument)?;
-        if PythonKeyword::parse(statement_text(
+        if !PythonBuiltin::Isinstance.matches(statement_text(
             call.child_by_field_id(self.function)?,
             source,
-        )?) != Some(PythonKeyword::Isinstance)
-        {
+        )?) {
             return None;
         }
         let arguments = call.child_by_field_id(self.arguments)?;

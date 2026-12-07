@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 use rift_core::FileDigest;
 use rift_protocol::read::Language;
 
+use crate::rust::{RustGrammarSyntaxKind, RustSymbolKind};
+
 use crate::{
     ByteRange, MarkdownBlockFact, MarkdownHeadingFact, MarkdownLinkFact,
     MarkdownReferenceCandidate, ShippedLanguage, SyntaxExportKind, SyntaxFacts, SyntaxLimits,
@@ -557,10 +559,10 @@ fn validate_module_path(
         return Ok(());
     };
     if language != &ShippedLanguage::Rust.language()
-        || symbol.kind != "module"
+        || !RustSymbolKind::Module.matches(symbol.kind)
         || symbol
             .syntax_element_kind
-            .is_some_and(|kind| kind != "mod_item")
+            .is_some_and(|kind| !RustGrammarSyntaxKind::ModItem.matches(kind))
     {
         return Err(errors::syntax::facts_structure_invalid().error());
     }
@@ -1185,8 +1187,9 @@ fn validate_scope(
                     .iter()
                     .chain(&parts.left_out_symbols)
                     .any(|symbol| {
-                        symbol.kind == "module"
-                            && symbol.syntax_element_kind == Some("mod_item")
+                        RustSymbolKind::Module.matches(symbol.kind)
+                            && symbol.syntax_element_kind
+                                == Some(RustGrammarSyntaxKind::ModItem.as_str())
                             && symbol.body_range == Some(*scope)
                     }))
         {

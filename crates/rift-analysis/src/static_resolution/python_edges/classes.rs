@@ -8,116 +8,119 @@ use rift_protocol::read::SymbolKind;
 use super::super::{Binding, File, FileWork, Index, Target, Work};
 use super::star_imports::StarName;
 use super::{Value, edge_python_binding};
-use rift_syntax::{ByteRange, PythonKeyword, StaticBinding, StaticBindingKind, SyntaxSymbol};
+use rift_syntax::{
+    ByteRange, PythonBuiltin, PythonKeyword, PythonModule, PythonName, StaticBinding,
+    StaticBindingKind, SyntaxSymbol,
+};
 
 /// Classes the Python `builtins` module provides, which a module may name without binding.
-const BUILTIN_CLASSES: [PythonKeyword; 96] = [
-    PythonKeyword::ArithmeticError,
-    PythonKeyword::AssertionError,
-    PythonKeyword::AttributeError,
-    PythonKeyword::BaseException,
-    PythonKeyword::BaseExceptionGroup,
-    PythonKeyword::BlockingIOError,
-    PythonKeyword::BrokenPipeError,
-    PythonKeyword::BufferError,
-    PythonKeyword::BytesWarning,
-    PythonKeyword::ChildProcessError,
-    PythonKeyword::ConnectionAbortedError,
-    PythonKeyword::ConnectionError,
-    PythonKeyword::ConnectionRefusedError,
-    PythonKeyword::ConnectionResetError,
-    PythonKeyword::DeprecationWarning,
-    PythonKeyword::EOFError,
-    PythonKeyword::EncodingWarning,
-    PythonKeyword::EnvironmentError,
-    PythonKeyword::Exception,
-    PythonKeyword::ExceptionGroup,
-    PythonKeyword::FileExistsError,
-    PythonKeyword::FileNotFoundError,
-    PythonKeyword::FloatingPointError,
-    PythonKeyword::FutureWarning,
-    PythonKeyword::GeneratorExit,
-    PythonKeyword::IOError,
-    PythonKeyword::ImportError,
-    PythonKeyword::ImportWarning,
-    PythonKeyword::IndentationError,
-    PythonKeyword::IndexError,
-    PythonKeyword::InterruptedError,
-    PythonKeyword::IsADirectoryError,
-    PythonKeyword::KeyError,
-    PythonKeyword::KeyboardInterrupt,
-    PythonKeyword::LookupError,
-    PythonKeyword::MemoryError,
-    PythonKeyword::ModuleNotFoundError,
-    PythonKeyword::NameError,
-    PythonKeyword::NotADirectoryError,
-    PythonKeyword::NotImplementedError,
-    PythonKeyword::OSError,
-    PythonKeyword::OverflowError,
-    PythonKeyword::PendingDeprecationWarning,
-    PythonKeyword::PermissionError,
-    PythonKeyword::ProcessLookupError,
-    PythonKeyword::PythonFinalizationError,
-    PythonKeyword::RecursionError,
-    PythonKeyword::ReferenceError,
-    PythonKeyword::ResourceWarning,
-    PythonKeyword::RuntimeError,
-    PythonKeyword::RuntimeWarning,
-    PythonKeyword::StopAsyncIteration,
-    PythonKeyword::StopIteration,
-    PythonKeyword::SyntaxError,
-    PythonKeyword::SyntaxWarning,
-    PythonKeyword::SystemError,
-    PythonKeyword::SystemExit,
-    PythonKeyword::TabError,
-    PythonKeyword::TimeoutError,
-    PythonKeyword::TypeError,
-    PythonKeyword::UnboundLocalError,
-    PythonKeyword::UnicodeDecodeError,
-    PythonKeyword::UnicodeEncodeError,
-    PythonKeyword::UnicodeError,
-    PythonKeyword::UnicodeTranslateError,
-    PythonKeyword::UnicodeWarning,
-    PythonKeyword::UserWarning,
-    PythonKeyword::ValueError,
-    PythonKeyword::Warning,
-    PythonKeyword::ZeroDivisionError,
-    PythonKeyword::Bool,
-    PythonKeyword::Bytearray,
-    PythonKeyword::Bytes,
-    PythonKeyword::Classmethod,
-    PythonKeyword::Complex,
-    PythonKeyword::Dict,
-    PythonKeyword::Enumerate,
-    PythonKeyword::Filter,
-    PythonKeyword::Float,
-    PythonKeyword::Frozenset,
-    PythonKeyword::Int,
-    PythonKeyword::List,
-    PythonKeyword::Map,
-    PythonKeyword::Memoryview,
-    PythonKeyword::Object,
-    PythonKeyword::Property,
-    PythonKeyword::Range,
-    PythonKeyword::Reversed,
-    PythonKeyword::Set,
-    PythonKeyword::Slice,
-    PythonKeyword::Staticmethod,
-    PythonKeyword::Str,
-    PythonKeyword::Super,
-    PythonKeyword::Tuple,
-    PythonKeyword::Type,
-    PythonKeyword::Zip,
+const BUILTIN_CLASSES: [&str; 96] = [
+    PythonBuiltin::ArithmeticError.as_str(),
+    PythonBuiltin::AssertionError.as_str(),
+    PythonBuiltin::AttributeError.as_str(),
+    PythonBuiltin::BaseException.as_str(),
+    PythonBuiltin::BaseExceptionGroup.as_str(),
+    PythonBuiltin::BlockingIOError.as_str(),
+    PythonBuiltin::BrokenPipeError.as_str(),
+    PythonBuiltin::BufferError.as_str(),
+    PythonBuiltin::BytesWarning.as_str(),
+    PythonBuiltin::ChildProcessError.as_str(),
+    PythonBuiltin::ConnectionAbortedError.as_str(),
+    PythonBuiltin::ConnectionError.as_str(),
+    PythonBuiltin::ConnectionRefusedError.as_str(),
+    PythonBuiltin::ConnectionResetError.as_str(),
+    PythonBuiltin::DeprecationWarning.as_str(),
+    PythonBuiltin::EOFError.as_str(),
+    PythonBuiltin::EncodingWarning.as_str(),
+    PythonBuiltin::EnvironmentError.as_str(),
+    PythonBuiltin::Exception.as_str(),
+    PythonBuiltin::ExceptionGroup.as_str(),
+    PythonBuiltin::FileExistsError.as_str(),
+    PythonBuiltin::FileNotFoundError.as_str(),
+    PythonBuiltin::FloatingPointError.as_str(),
+    PythonBuiltin::FutureWarning.as_str(),
+    PythonBuiltin::GeneratorExit.as_str(),
+    PythonBuiltin::IOError.as_str(),
+    PythonBuiltin::ImportError.as_str(),
+    PythonBuiltin::ImportWarning.as_str(),
+    PythonBuiltin::IndentationError.as_str(),
+    PythonBuiltin::IndexError.as_str(),
+    PythonBuiltin::InterruptedError.as_str(),
+    PythonBuiltin::IsADirectoryError.as_str(),
+    PythonBuiltin::KeyError.as_str(),
+    PythonBuiltin::KeyboardInterrupt.as_str(),
+    PythonBuiltin::LookupError.as_str(),
+    PythonBuiltin::MemoryError.as_str(),
+    PythonBuiltin::ModuleNotFoundError.as_str(),
+    PythonBuiltin::NameError.as_str(),
+    PythonBuiltin::NotADirectoryError.as_str(),
+    PythonBuiltin::NotImplementedError.as_str(),
+    PythonBuiltin::OSError.as_str(),
+    PythonBuiltin::OverflowError.as_str(),
+    PythonBuiltin::PendingDeprecationWarning.as_str(),
+    PythonBuiltin::PermissionError.as_str(),
+    PythonBuiltin::ProcessLookupError.as_str(),
+    PythonBuiltin::PythonFinalizationError.as_str(),
+    PythonBuiltin::RecursionError.as_str(),
+    PythonBuiltin::ReferenceError.as_str(),
+    PythonBuiltin::ResourceWarning.as_str(),
+    PythonBuiltin::RuntimeError.as_str(),
+    PythonBuiltin::RuntimeWarning.as_str(),
+    PythonBuiltin::StopAsyncIteration.as_str(),
+    PythonBuiltin::StopIteration.as_str(),
+    PythonBuiltin::SyntaxError.as_str(),
+    PythonBuiltin::SyntaxWarning.as_str(),
+    PythonBuiltin::SystemError.as_str(),
+    PythonBuiltin::SystemExit.as_str(),
+    PythonBuiltin::TabError.as_str(),
+    PythonBuiltin::TimeoutError.as_str(),
+    PythonBuiltin::TypeError.as_str(),
+    PythonBuiltin::UnboundLocalError.as_str(),
+    PythonBuiltin::UnicodeDecodeError.as_str(),
+    PythonBuiltin::UnicodeEncodeError.as_str(),
+    PythonBuiltin::UnicodeError.as_str(),
+    PythonBuiltin::UnicodeTranslateError.as_str(),
+    PythonBuiltin::UnicodeWarning.as_str(),
+    PythonBuiltin::UserWarning.as_str(),
+    PythonBuiltin::ValueError.as_str(),
+    PythonBuiltin::Warning.as_str(),
+    PythonBuiltin::ZeroDivisionError.as_str(),
+    PythonBuiltin::Bool.as_str(),
+    PythonBuiltin::Bytearray.as_str(),
+    PythonBuiltin::Bytes.as_str(),
+    PythonName::Classmethod.as_str(),
+    PythonBuiltin::Complex.as_str(),
+    PythonBuiltin::Dict.as_str(),
+    PythonBuiltin::Enumerate.as_str(),
+    PythonBuiltin::Filter.as_str(),
+    PythonBuiltin::Float.as_str(),
+    PythonBuiltin::Frozenset.as_str(),
+    PythonBuiltin::Int.as_str(),
+    PythonBuiltin::List.as_str(),
+    PythonBuiltin::Map.as_str(),
+    PythonBuiltin::Memoryview.as_str(),
+    PythonBuiltin::Object.as_str(),
+    PythonName::Property.as_str(),
+    PythonBuiltin::Range.as_str(),
+    PythonBuiltin::Reversed.as_str(),
+    PythonBuiltin::Set.as_str(),
+    PythonBuiltin::Slice.as_str(),
+    PythonName::Staticmethod.as_str(),
+    PythonBuiltin::Str.as_str(),
+    PythonBuiltin::Super.as_str(),
+    PythonBuiltin::Tuple.as_str(),
+    PythonBuiltin::Type.as_str(),
+    PythonBuiltin::Zip.as_str(),
 ];
 
 /// Modules that provide the typing names.
-pub(super) const TYPING_MODULES: [PythonKeyword; 2] =
-    [PythonKeyword::Typing, PythonKeyword::TypingExtensions];
+pub(super) const TYPING_MODULES: [PythonModule; 2] =
+    [PythonModule::Typing, PythonModule::TypingExtensions];
 
 fn typing_name(qualified: &str, expected: PythonKeyword) -> bool {
     qualified.rsplit_once('.').is_some_and(|(module, name)| {
-        PythonKeyword::parse(name) == Some(expected)
-            && PythonKeyword::parse(module).is_some_and(|module| TYPING_MODULES.contains(&module))
+        expected.matches(name)
+            && PythonModule::parse(module).is_some_and(|module| TYPING_MODULES.contains(&module))
     })
 }
 
@@ -392,8 +395,8 @@ impl<'source> Index<'source> {
             });
         let mut parts = text.split('.').map(str::trim);
         let name = parts.next().filter(|_| named)?;
-        if library.and_then(PythonKeyword::parse) == Some(PythonKeyword::BuiltinsObject)
-            || (PythonKeyword::parse(text) == Some(PythonKeyword::Object)
+        if library.is_some_and(|text| PythonKeyword::BuiltinsObject.matches(text))
+            || (PythonBuiltin::Object.matches(text)
                 && matches!(
                     self.python_binding(file, name, range.start, work),
                     Binding::Missing
@@ -447,10 +450,7 @@ impl<'source> Index<'source> {
             }
             let Some(bindings) = file.by_name.get(name) else {
                 // Python resolves a name no scope binds among the builtins.
-                if dotted
-                    || PythonKeyword::parse(name)
-                        .is_none_or(|name| !BUILTIN_CLASSES.contains(&name))
-                {
+                if dotted || BUILTIN_CLASSES.binary_search(&name).is_err() {
                     return false;
                 }
                 continue;
@@ -880,14 +880,14 @@ impl<'source> Index<'source> {
         let written = file.text(annotation)?;
         let inner = written
             .trim()
-            .strip_prefix(PythonKeyword::Type.as_str())?
+            .strip_prefix(PythonBuiltin::Type.as_str())?
             .strip_prefix('[')?
             .strip_suffix(']')?
             .trim();
-        if file.by_name.contains_key(PythonKeyword::Type.as_str())
+        if file.by_name.contains_key(PythonBuiltin::Type.as_str())
             || file.blocked(annotation.start, work)
             || !matches!(
-                self.python_star(file, PythonKeyword::Type.as_str(), annotation.start, work),
+                self.python_star(file, PythonBuiltin::Type.as_str(), annotation.start, work),
                 StarName::None
             )
         {
@@ -927,15 +927,10 @@ impl<'source> Index<'source> {
         else {
             return None;
         };
-        if PythonKeyword::parse(file.text(decorator)?) != Some(PythonKeyword::Property)
+        if !PythonName::Property.matches(file.text(decorator)?)
             || file.blocked(decorator.start, work)
             || !matches!(
-                self.python_star(
-                    file,
-                    PythonKeyword::Property.as_str(),
-                    decorator.start,
-                    work
-                ),
+                self.python_star(file, PythonName::Property.as_str(), decorator.start, work),
                 StarName::None
             )
         {
@@ -943,7 +938,7 @@ impl<'source> Index<'source> {
         }
         for binding in file
             .by_name
-            .get(PythonKeyword::Property.as_str())
+            .get(PythonName::Property.as_str())
             .into_iter()
             .flatten()
         {
@@ -1086,19 +1081,16 @@ fn python_property_accessor(file: &File<'_>, getter: Target<'_>, binding: &Stati
     let name = getter.symbol.name.as_str();
     facet.symbol.kinds.contains(&SymbolKind::Property)
         && facet.symbol.qualified_name == getter.symbol.qualified_name
-        && [
-            PythonKeyword::Setter.as_str(),
-            PythonKeyword::Deleter.as_str(),
-        ]
-        .iter()
-        .any(|accessor| {
-            decorators
-                .strip_prefix('@')
-                .and_then(|rest| rest.strip_prefix(name))
-                .and_then(|rest| rest.strip_prefix('.'))
-                .and_then(|rest| rest.strip_prefix(accessor))
-                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        })
+        && [PythonName::Setter.as_str(), PythonName::Deleter.as_str()]
+            .iter()
+            .any(|accessor| {
+                decorators
+                    .strip_prefix('@')
+                    .and_then(|rest| rest.strip_prefix(name))
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .and_then(|rest| rest.strip_prefix(accessor))
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+            })
 }
 
 /// The first property facet of `target` when every binding the class body holds for the
@@ -1341,6 +1333,11 @@ impl<'source> Merge<'source> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn python_builtin_classes_are_sorted() {
+        assert!(BUILTIN_CLASSES.windows(2).all(|pair| pair[0] < pair[1]));
+    }
 
     const NAMES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
 

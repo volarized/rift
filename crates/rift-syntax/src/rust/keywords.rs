@@ -1,8 +1,10 @@
 //! Keywords and terms interpreted by Rust resolution.
 
+use crate::text::sorted_text_table;
+
 macro_rules! terms {
-    ($name:ident; $($variant:ident $(($constant:ident))? => $text:literal),+ $(,)?) => {
-        /// Rust language constructs interpreted during resolution.
+    ($(#[$meta:meta])* $name:ident; $($variant:ident $(($constant:ident))? => $text:literal),+ $(,)?) => {
+        $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray)]
         pub enum $name {
             $(#[doc = concat!("The `", $text, "` term.")] $variant),+
@@ -24,7 +26,9 @@ macro_rules! terms {
             /// Parses a recognized keyword or term.
             #[must_use]
             pub fn parse(text: &str) -> Option<Self> {
-                match text { $($text => Some(Self::$variant),)+ _ => None }
+                const TABLE: &[(&str, $name)] = &sorted_text_table([$(($text, $name::$variant),)+]);
+                TABLE.binary_search_by_key(&text, |&(spelling, _)| spelling)
+                    .ok().map(|index| TABLE[index].1)
             }
 
             /// Compares one term without classifying unrelated text.
@@ -37,48 +41,110 @@ macro_rules! terms {
     };
 }
 
-terms! { RustKeyword;
-    Crate => "crate",
-    SelfValue => "self",
-    Super => "super",
-    SelfType => "Self",
-    Pub => "pub",
+terms! {
+    /// Rust keywords and language terms interpreted during resolution.
+    RustKeyword;
+    Crate(CRATE) => "crate",
+    SelfValue(SELF_VALUE) => "self",
+    Super(SUPER) => "super",
+    SelfType(SELF_TYPE) => "Self",
+    Pub(PUB) => "pub",
+    Placeholder(PLACEHOLDER) => "_",
+    Ident(IDENT) => "ident",
+    Const(CONST) => "const",
+    Impl(IMPL) => "impl",
+    Trait(TRAIT) => "trait",
+    Move => "move",
+    Unsafe(UNSAFE) => "unsafe",
+    Where(WHERE) => "where",
+    Type(TYPE) => "type",
+    PubCrate => "pub(crate)",
+    PubSuper => "pub(super)",
+    PubSelf => "pub(self)",
+    Private(PRIVATE) => "private",
+    Mut(MUT) => "mut",
+    As(AS) => "as",
+    PubIn => "pub(in ",
+    Let(LET) => "let",
+    Str => "str",
+    Use(USE) => "use",
+    Extern(EXTERN) => "extern",
+    Mod(MOD) => "mod",
+    Fn(FN) => "fn",
+    PubFn => "pub fn",
+    Await(AWAIT) => "await",
+    Break(BREAK) => "break",
+    Continue(CONTINUE) => "continue",
+    Default(DEFAULT) => "default",
+    For(FOR) => "for",
+    Gen(GEN) => "gen",
+    Loop(LOOP) => "loop",
+    Match(MATCH) => "match",
+    Return(RETURN) => "return",
+    While(WHILE) => "while",
+    Struct(STRUCT) => "struct",
+    Enum(ENUM) => "enum",
+    Union(UNION) => "union",
+    Static(STATIC) => "static",
+    Async(ASYNC) => "async",
+    MacroRules(MACRO_RULES) => "macro_rules",
+    If(IF) => "if",
+    Else(ELSE) => "else",
+    In(IN) => "in",
+    True(TRUE) => "true",
+    False(FALSE) => "false",
+    Meta(META) => "meta",
+    Item(ITEM) => "item",
+    Literal(LITERAL) => "literal",
+    Ty(TY) => "ty",
+}
+
+terms! {
+    /// Standard library names interpreted during resolution.
+    RustStdName;
     Main => "main",
-    Placeholder => "_",
     Box => "Box",
     Rc => "Rc",
     Arc => "Arc",
     Pin => "Pin",
-    Ident => "ident",
-    Const => "const",
-    Impl => "impl",
-    Trait => "trait",
-    Move => "move",
-    Unsafe => "unsafe",
-    Where => "where",
     Deref => "Deref",
     DerefMut => "DerefMut",
     Target => "Target",
-    Type => "type",
     Clone => "clone",
-    PubCrate => "pub(crate)",
-    PubSuper => "pub(super)",
-    PubSelf => "pub(self)",
-    Private => "private",
-    LocalInnerMacros(LOCAL_INNER_MACROS) => "local_inner_macros",
-    RawLocalInnerMacros => "r#local_inner_macros",
-    Not => "not",
-    Note => "note",
-    Docsrs(DOCSRS) => "docsrs",
-    Mut => "mut",
-    As => "as",
-    PubIn => "pub(in ",
-    Let => "let",
     Ops => "ops",
-    Array(ARRAY) => "array",
+    Std(STD) => "std",
+    Core(CORE) => "core",
+    Alloc(ALLOC) => "alloc",
+    Vec(VEC) => "vec::Vec",
+    String(STRING) => "string::String",
+    PathBuf(PATH_BUF) => "path::PathBuf",
+    OsString(OS_STRING) => "ffi::OsString",
+    CString(C_STRING) => "ffi::CString",
+    StdPath => "std::path::Path",
+    StdOsStr => "std::ffi::OsStr",
+    StdCStr => "std::ffi::CStr",
 }
 
-terms! { RustAttribute;
+terms! {
+    /// Built-in and standard macro names interpreted during resolution.
+    RustMacroName;
+    Cfg(CFG) => "cfg",
+    CfgIf(CFG_IF) => "cfg_if",
+    IncludeStr(INCLUDE_STR) => "include_str",
+    ThreadLocal(THREAD_LOCAL) => "thread_local",
+    CompileError(COMPILE_ERROR) => "compile_error",
+    Panic(PANIC) => "panic",
+}
+
+terms! {
+    /// Attribute names and attribute arguments interpreted during resolution.
+    RustAttribute;
+    LocalInnerMacros(LOCAL_INNER_MACROS) => "local_inner_macros",
+    RawLocalInnerMacros => "r#local_inner_macros",
+    Not(NOT) => "not",
+    Docsrs(DOCSRS) => "docsrs",
+    All(ALL) => "all",
+    Any(ANY) => "any",
     Cfg(CFG) => "cfg",
     CfgAttr(CFG_ATTR) => "cfg_attr",
     Allow(ALLOW) => "allow",
@@ -90,6 +156,7 @@ terms! { RustAttribute;
     RawMacroExport(RAW_MACRO_EXPORT) => "r#macro_export",
     Expect(EXPECT) => "expect",
     Deprecated(DEPRECATED) => "deprecated",
+    Note => "note",
     NoImplicitPrelude(NO_IMPLICIT_PRELUDE) => "no_implicit_prelude",
     Path(PATH) => "path",
     MacroUse(MACRO_USE) => "macro_use",
@@ -113,8 +180,27 @@ terms! { RustAttribute;
 
 #[cfg(test)]
 mod tests {
-    use super::{RustAttribute, RustKeyword};
+    use super::{RustAttribute, RustKeyword, RustMacroName, RustStdName};
     use strum::VariantArray;
+
+    #[test]
+    fn rust_standard_names_round_trip_and_reject_unknown() {
+        for name in RustStdName::VARIANTS {
+            assert_eq!(RustStdName::parse(name.as_str()), Some(*name));
+            assert!(name.matches(name.as_str()));
+            assert_eq!(RustKeyword::parse(name.as_str()), None);
+        }
+        assert_eq!(RustStdName::parse("unknown Rust standard name"), None);
+    }
+
+    #[test]
+    fn rust_macro_names_round_trip_and_reject_unknown() {
+        for name in RustMacroName::VARIANTS {
+            assert_eq!(RustMacroName::parse(name.as_str()), Some(*name));
+            assert!(name.matches(name.as_str()));
+        }
+        assert_eq!(RustMacroName::parse("unknown Rust macro"), None);
+    }
 
     #[test]
     fn rust_attributes_round_trip_and_reject_unknown() {

@@ -24,8 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, PythonKeyword, StaticBinding, StaticBindingKind, StaticCall, StaticCallee,
-    SyntaxSymbol,
+    ByteRange, PythonBuiltin, PythonKeyword, StaticBinding, StaticBindingKind, StaticCall,
+    StaticCallee, SyntaxSymbol,
 };
 
 pub(super) use self::star_imports::Read;
@@ -356,7 +356,7 @@ impl<'source> Index<'source> {
     ) -> Option<Target<'source>> {
         for binding in file
             .by_name
-            .get(PythonKeyword::Super.as_str())
+            .get(PythonBuiltin::Super.as_str())
             .into_iter()
             .flatten()
         {
@@ -365,7 +365,7 @@ impl<'source> Index<'source> {
             }
         }
         if !matches!(
-            self.python_read(file, PythonKeyword::Super.as_str(), receiver.start, work),
+            self.python_read(file, PythonBuiltin::Super.as_str(), receiver.start, work),
             Read::Missing
         ) {
             return None;
@@ -545,8 +545,9 @@ impl<'source> Index<'source> {
                 else {
                     continue;
                 };
-                if file.text(binding.name).and_then(PythonKeyword::parse)
-                    != Some(PythonKeyword::Star)
+                if file
+                    .text(binding.name)
+                    .is_none_or(|text| !PythonKeyword::Star.matches(text))
                     || file
                         .text(module)
                         .is_none_or(|name| name.bytes().all(|byte| byte == b'.'))
@@ -945,7 +946,7 @@ impl<'source> File<'source> {
 }
 
 fn is_super(text: &str) -> bool {
-    text.strip_prefix(PythonKeyword::Super.as_str())
+    text.strip_prefix(PythonBuiltin::Super.as_str())
         .and_then(|rest| rest.trim().strip_prefix('('))
         .and_then(|rest| rest.trim().strip_suffix(')'))
         .is_some_and(|arguments| arguments.trim().is_empty())
@@ -1106,7 +1107,7 @@ impl<'source> Index<'source> {
             && file.python_guard_available(selected, position, work)
             && (!guard
                 || matches!(
-                    self.python_star(file, PythonKeyword::Isinstance.as_str(), position, work),
+                    self.python_star(file, PythonBuiltin::Isinstance.as_str(), position, work),
                     StarName::None
                 )))
         .then_some(selected)
@@ -1326,7 +1327,7 @@ impl File<'_> {
         }
         let shadowed = self
             .by_name
-            .get(PythonKeyword::Isinstance.as_str())
+            .get(PythonBuiltin::Isinstance.as_str())
             .into_iter()
             .flatten()
             .any(|binding| !work.charge() || binding.scope.contains(selected.name.start));

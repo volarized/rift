@@ -18,7 +18,7 @@ use super::{
 };
 use crate::ByteRange;
 use crate::extract::{Visited, byte_range};
-use crate::{PythonKeyword, PythonNodeKind};
+use crate::{PythonKeyword, PythonName, PythonNodeKind};
 
 /// Where a target stands in the target of its statement.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -299,9 +299,9 @@ impl EdgePythonKinds {
             // type variables has the starred default form.
             names.invalid_type_parameter_default |= source.as_bytes().get(value.start_byte())
                 == Some(&b'*')
-                && parameter.child(0).is_none_or(|prefix| {
-                    PythonNodeKind::from_kind(prefix.kind()) != Some(PythonNodeKind::Star)
-                });
+                && parameter
+                    .child(0)
+                    .is_none_or(|prefix| !PythonNodeKind::Star.matches(prefix.kind()));
         }
         Ok(())
     }
@@ -653,8 +653,7 @@ impl EdgePythonKinds {
                     .get(expression.byte_range())?
                     .rsplit('.')
                     .next()
-                    .and_then(PythonKeyword::parse)
-                    == Some(PythonKeyword::Staticmethod)
+                    .is_some_and(|text| PythonName::Staticmethod.matches(text))
                 {
                     return None;
                 }
@@ -721,8 +720,9 @@ impl EdgePythonKinds {
             if id == self.string_content
                 && let Some(base) = item.named_child(0)
                 && source.get(base.byte_range()).is_some_and(|name| {
-                    name.rsplit('.').next().and_then(PythonKeyword::parse)
-                        == Some(PythonKeyword::Literal)
+                    name.rsplit('.')
+                        .next()
+                        .is_some_and(|text| PythonKeyword::Literal.matches(text))
                 })
             {
                 return Ok(());

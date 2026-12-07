@@ -6,10 +6,10 @@ use rift_error::RiftError;
 use tree_sitter::Node;
 
 use super::EdgePythonKinds;
-use crate::PythonKeyword;
 use crate::extract::byte_range;
 use crate::static_analysis::StaticFactsParts;
 use crate::{ByteRange, StaticBinding, StaticBindingKind};
+use crate::{PythonBuiltin, PythonKeyword};
 
 /// List methods after which the elements are the ones appended so far.
 const METHODS: [PythonKeyword; 9] = [
@@ -133,8 +133,7 @@ impl EdgePythonKinds {
             && function.is_some_and(|function| {
                 source
                     .get(function.byte_range())
-                    .and_then(PythonKeyword::parse)
-                    == Some(PythonKeyword::Len)
+                    .is_some_and(|text| PythonBuiltin::Len.matches(text))
             })
     }
 }

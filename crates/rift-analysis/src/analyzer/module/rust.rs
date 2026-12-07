@@ -6,7 +6,11 @@ use rift_core::{FileDigest, ProjectPath};
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_protocol::read::Language;
-use rift_syntax::{RustKeyword, ShippedLanguage, SyntaxFacts, SyntaxLimits};
+use rift_syntax::{
+    RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind, ShippedLanguage, SyntaxFacts,
+    SyntaxLimits,
+};
+
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
@@ -403,7 +407,7 @@ fn module_traversal_is_closed(
         return false;
     }
     let modules_resolved = file.syntax.symbols().iter().all(|symbol| {
-        symbol.kind != "module"
+        !RustSymbolKind::Module.matches(symbol.kind)
             || if symbol.body_range.is_some() {
                 module_has_default_path(symbol)
             } else {
@@ -652,8 +656,8 @@ fn source_is_valid(syntax: &SyntaxFacts, source: &str) -> bool {
 }
 
 fn module_has_default_path(symbol: &rift_syntax::SyntaxSymbol) -> bool {
-    symbol.kind == "module"
-        && matches!(symbol.syntax_element_kind, None | Some("mod_item"))
+    RustSymbolKind::Module.matches(symbol.kind)
+        && matches!(symbol.syntax_element_kind, None | Some(K::MOD_ITEM))
         && symbol.module_path == Some(rift_syntax::RustModulePath::Absent)
 }
 
@@ -697,9 +701,9 @@ fn module_paths(
         .collect::<BTreeMap<_, _>>();
     let mut children = Vec::new();
     for symbol in syntax.symbols() {
-        if symbol.kind != "module"
+        if !RustSymbolKind::Module.matches(symbol.kind)
             || invalid.contains(&symbol.item_range)
-            || !matches!(symbol.syntax_element_kind, None | Some("mod_item"))
+            || !matches!(symbol.syntax_element_kind, None | Some(K::MOD_ITEM))
             || symbol.body_range.is_some()
             || !source_identifier(&symbol.name).is_some_and(|name| crate_name_is_valid(&name))
         {
@@ -864,7 +868,7 @@ fn file_anchors(
         if structural {
             owners.insert(base, names.clone());
         }
-        if symbol.kind == "module" {
+        if RustSymbolKind::Module.matches(symbol.kind) {
             modules.insert(names.clone());
         }
         let path = rust_symbol_path(namespace, &modules, &names);
@@ -1027,7 +1031,15 @@ pub(crate) fn cargo_library_target(
 
 fn source_identifier(name: &str) -> Option<String> {
     let name = if let Some(raw) = name.strip_prefix("r#") {
-        if ["_", "crate", "self", "Self", "super"].contains(&raw) {
+        if [
+            RustKeyword::PLACEHOLDER,
+            RustKeyword::CRATE,
+            RustKeyword::SELF_VALUE,
+            RustKeyword::SELF_TYPE,
+            RustKeyword::SUPER,
+        ]
+        .contains(&raw)
+        {
             return None;
         }
         raw
@@ -1508,13 +1520,13 @@ fn external_target(
 /// crate does.
 fn requested_path(namespace: &[String], target: &[String]) -> Option<Vec<String>> {
     let (head, tail) = target.split_first()?;
-    let (mut path, mut remaining) = match RustKeyword::parse(head) {
-        Some(RustKeyword::Crate) => (vec![namespace.first()?.clone()], tail),
-        Some(RustKeyword::SelfValue) => (namespace.to_vec(), tail),
+    let (mut path, mut remaining) = match head.as_str() {
+        RustKeyword::CRATE => (vec![namespace.first()?.clone()], tail),
+        RustKeyword::SELF_VALUE => (namespace.to_vec(), tail),
         _ => (namespace.to_vec(), target),
     };
     while let Some((head, tail)) = remaining.split_first() {
-        if RustKeyword::parse(head) != Some(RustKeyword::Super) {
+        if !RustKeyword::Super.matches(head) {
             break;
         }
         path.pop()?;
@@ -1530,15 +1542,12 @@ fn requested_path(namespace: &[String], target: &[String]) -> Option<Vec<String>
 /// Whether a `use` target starts with a path keyword, which never names an
 /// external crate.
 fn is_path_keyword(target: &[String]) -> bool {
-    target
-        .first()
-        .and_then(|head| RustKeyword::parse(head))
-        .is_some_and(|keyword| {
-            matches!(
-                keyword,
-                RustKeyword::Crate | RustKeyword::SelfValue | RustKeyword::Super
-            )
-        })
+    target.first().is_some_and(|head| {
+        matches!(
+            head.as_str(),
+            RustKeyword::CRATE | RustKeyword::SELF_VALUE | RustKeyword::SUPER
+        )
+    })
 }
 
 /// One admitted declaration: its file, its syntax facts, and its identity.
@@ -1575,7 +1584,7 @@ fn local_declarations<'input>(
             continue;
         };
         for symbol in file.syntax.symbols() {
-            if symbol.kind == "impl_item" || symbol.is_rust_local_binding() {
+            if RustSymbolKind::Impl.matches(symbol.kind) || symbol.is_rust_local_binding() {
                 continue;
             }
             *work = work.checked_add(1)?;
@@ -1639,7 +1648,7 @@ fn reexport_allowed(
     namespace: &[String],
     reexport: Option<&str>,
 ) -> bool {
-    if declared == Some("pub") {
+    if declared == Some(RustKeyword::PUB) {
         return true;
     }
     let Some(reexport) = reexport else {
@@ -1662,12 +1671,17 @@ fn visible_within(visibility: Option<&str>, module: &[String]) -> Option<Vec<Str
             .filter(|character| !character.is_whitespace())
             .collect::<String>()
     });
-    match spelled.as_deref() {
-        None | Some("pub(self)") => Some(module.to_vec()),
-        Some("pub(crate)") => Some(vec![module.first()?.clone()]),
-        Some("pub(super)") => Some(module.split_last()?.1.to_vec()),
-        Some(spelled) => {
-            let path = spelled.strip_prefix("pub(in")?.strip_suffix(')')?;
+    // An item without a visibility modifier is visible as if it were `pub(self)`.
+    let spelled = spelled.as_deref().unwrap_or(RustKeyword::PubSelf.as_str());
+    match spelled {
+        _ if RustKeyword::PubSelf.matches(spelled) => Some(module.to_vec()),
+        _ if RustKeyword::PubCrate.matches(spelled) => Some(vec![module.first()?.clone()]),
+        _ if RustKeyword::PubSuper.matches(spelled) => Some(module.split_last()?.1.to_vec()),
+        _ => {
+            // Whitespace is gone from the spelling, so the prefix drops its trailing space.
+            let path = spelled
+                .strip_prefix(RustKeyword::PubIn.as_str().trim_end())?
+                .strip_suffix(')')?;
             let segments = path.split("::").map(str::to_owned).collect::<Vec<_>>();
             let resolved = requested_path(module, &segments)?;
             // The path names an ancestor of the item's module, or the module itself.

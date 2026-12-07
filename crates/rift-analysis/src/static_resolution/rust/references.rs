@@ -6,8 +6,8 @@ use rift_core::ReferenceRole;
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_syntax::{
-    ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticCall, StaticCallee,
-    StaticRustUse, SyntaxSymbol,
+    ByteRange, RustKeyword, RustStdName, RustSymbolKind, StaticBindingKind, StaticCall,
+    StaticCallee, StaticRustUse, SyntaxSymbol,
 };
 
 use super::receivers::split_references;
@@ -1212,7 +1212,7 @@ impl<'source> Namespaces<'source> {
             return None;
         };
         let written = file.text(call.range)?;
-        if !RustKeyword::Clone.matches(file.text(member)?)
+        if !RustStdName::Clone.matches(file.text(member)?)
             || !written
                 .chars()
                 .filter(|character| !character.is_whitespace())
@@ -1227,7 +1227,7 @@ impl<'source> Namespaces<'source> {
             return None;
         };
         let mut path = self.field_owner(owner).admitted_path()?;
-        path.push(RustKeyword::Clone.as_str().to_owned());
+        path.push(RustStdName::Clone.as_str().to_owned());
         (!self.methods.contains_key(&path) && !self.members.contains_key(&path)).then_some(owner)
     }
 

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::identity::SymbolNamespace;
-use rift_syntax::{ByteRange, RustModulePath};
+use rift_syntax::{ByteRange, RustModulePath, RustSymbolKind};
 
 use super::{ChildModulePath, file_anchors, module_identity, source_is_valid};
 use crate::analyzer::module::SelectedFile;
@@ -181,7 +181,7 @@ fn leaf(file: &SelectedFile<'_>, configuration: &super::configuration::Configura
         || file.syntax.left_out_declaration_count() != 0
         || file.syntax.static_facts().is_none()
         || file.syntax.symbols().iter().any(|symbol| {
-            symbol.kind == "module"
+            RustSymbolKind::Module.matches(symbol.kind)
                 && configuration.admitted(file.syntax, file.source, symbol.item_range)
                     != Some(false)
         })
@@ -192,7 +192,7 @@ fn leaf(file: &SelectedFile<'_>, configuration: &super::configuration::Configura
         file.syntax
             .symbols()
             .iter()
-            .filter(|symbol| symbol.kind == "function")
+            .filter(|symbol| RustSymbolKind::Function.matches(symbol.kind))
             .filter_map(|symbol| symbol.body_range)
             .map(|range| (range.start, range.end, ())),
     );

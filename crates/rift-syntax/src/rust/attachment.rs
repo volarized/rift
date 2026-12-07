@@ -7,8 +7,9 @@
 //! go-to-definition do: replacing or inserting beside a symbol must not
 //! splice between its documentation and its item.
 
-use super::{RustAttribute, RustGrammarSyntaxKind as K, RustKeyword};
 use std::sync::OnceLock;
+
+use super::{RustAttribute, RustGrammarSyntaxKind as K};
 
 use crate::ByteRange;
 use crate::extract::{self, Visited};
@@ -124,8 +125,8 @@ pub(super) fn exports_macro(visited: Visited<'_, '_>, text: &str) -> bool {
             .map(|child| text.get(child.byte_range()).unwrap_or_default());
         if tokens.next() != Some(K::OpenParen.as_str())
             || !matches!(
-                tokens.next().and_then(RustKeyword::parse),
-                Some(RustKeyword::LocalInnerMacros | RustKeyword::RawLocalInnerMacros)
+                tokens.next().and_then(RustAttribute::parse),
+                Some(RustAttribute::LocalInnerMacros | RustAttribute::RawLocalInnerMacros)
             )
         {
             return false;
@@ -307,7 +308,7 @@ fn test_deprecation_attribute(attribute: Node<'_>, text: &str) -> bool {
     };
     arguments.child_count() == 7
         && token(arguments, 0) == Some(K::OpenParen.as_str())
-        && token(arguments, 1) == Some(RustKeyword::Not.as_str())
+        && token(arguments, 1) == Some(RustAttribute::Not.as_str())
         && token(arguments, 3) == Some(K::Comma.as_str())
         && token(arguments, 4) == Some(RustAttribute::Deprecated.as_str())
         && token(arguments, 6) == Some(K::CloseParen.as_str())
@@ -319,7 +320,7 @@ fn test_deprecation_attribute(attribute: Node<'_>, text: &str) -> bool {
         && deprecation.kind_id() == K::TokenTree.id()
         && deprecation.child_count() == 5
         && token(deprecation, 0) == Some(K::OpenParen.as_str())
-        && token(deprecation, 1) == Some(RustKeyword::Note.as_str())
+        && token(deprecation, 1) == Some(RustAttribute::Note.as_str())
         && token(deprecation, 2) == Some(K::Equals.as_str())
         && deprecation.child(3).is_some_and(|value| {
             value.kind_id() == K::StringLiteral.id() || value.kind_id() == K::RawStringLiteral.id()
@@ -337,7 +338,7 @@ fn documentation_cfg_attribute(attribute: Node<'_>, text: &str) -> bool {
             .and_then(|syntax_element| text.get(syntax_element.byte_range()))
     };
     let comma = match arguments.child_count() {
-        6 if token(1) == Some(RustKeyword::Docsrs.as_str()) => 2,
+        6 if token(1) == Some(RustAttribute::Docsrs.as_str()) => 2,
         8 if token(1) == Some(RustAttribute::Feature.as_str())
             && token(2) == Some(K::Equals.as_str())
             && arguments.child(3).is_some_and(|value| {

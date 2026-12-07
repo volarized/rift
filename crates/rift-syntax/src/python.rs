@@ -49,7 +49,7 @@ mod property;
 mod scoped_aliases;
 mod text;
 
-pub use text::{PythonKeyword, PythonNodeKind};
+pub use text::{PythonBuiltin, PythonKeyword, PythonModule, PythonName, PythonNodeKind};
 mod variable_scopes;
 
 pub(crate) use assignment_expressions::{
@@ -127,16 +127,15 @@ const DECLARING_CLAUSE_KINDS: [PythonNodeKind; 4] = [
 ];
 
 /// Decorators that bind a method to its class rather than an instance.
-const STATIC_DECORATORS: [PythonKeyword; 2] =
-    [PythonKeyword::Staticmethod, PythonKeyword::Classmethod];
+const STATIC_DECORATORS: [PythonName; 2] = [PythonName::Staticmethod, PythonName::Classmethod];
 /// Decorators that make a method read like a field.
-const PROPERTY_DECORATORS: [PythonKeyword; 6] = [
-    PythonKeyword::Property,
-    PythonKeyword::CachedProperty,
-    PythonKeyword::Abstractproperty,
-    PythonKeyword::Getter,
-    PythonKeyword::Setter,
-    PythonKeyword::Deleter,
+const PROPERTY_DECORATORS: [PythonName; 6] = [
+    PythonName::Property,
+    PythonName::CachedProperty,
+    PythonName::Abstractproperty,
+    PythonName::Getter,
+    PythonName::Setter,
+    PythonName::Deleter,
 ];
 /// String prefix letter that makes a literal a formatted string.
 const FORMATTED_PREFIXES: [char; 2] = ['f', 'F'];
@@ -192,6 +191,12 @@ struct PythonKinds {
     variadic_parameters: [u16; 2],
     string_start: u16,
     import_from: u16,
+    node_parameters: u16,
+    lambda_parameters: u16,
+    import_statement: u16,
+    dotted_name: u16,
+    pass_statement: u16,
+    ellipsis: u16,
     aliased_import: u16,
     if_statement: u16,
     target_patterns: Vec<u16>,
@@ -258,6 +263,12 @@ impl PythonKinds {
             ],
             string_start: kind_id(language, PythonNodeKind::StringStart.as_str()),
             import_from: kind_id(language, PythonNodeKind::ImportFromStatement.as_str()),
+            node_parameters: kind_id(language, PythonNodeKind::Parameters.as_str()),
+            lambda_parameters: kind_id(language, PythonNodeKind::LambdaParameters.as_str()),
+            import_statement: kind_id(language, PythonNodeKind::ImportStatement.as_str()),
+            dotted_name: kind_id(language, PythonNodeKind::DottedName.as_str()),
+            pass_statement: kind_id(language, PythonNodeKind::PassStatement.as_str()),
+            ellipsis: kind_id(language, PythonNodeKind::Ellipsis.as_str()),
             aliased_import: kind_id(language, PythonNodeKind::AliasedImport.as_str()),
             if_statement: kind_id(language, PythonNodeKind::IfStatement.as_str()),
             target_patterns: TARGET_PATTERN_KINDS
@@ -564,22 +575,21 @@ impl PythonRules {
         if self
             .field_name(visited.syntax_element(), text)
             .as_deref()
-            .and_then(PythonKeyword::parse)
-            == Some(PythonKeyword::DunderInit)
+            .is_some_and(|text| PythonName::DunderInit.matches(text))
         {
             kinds.push(SymbolKind::Constructor);
         }
         let decorators = self.decorator_names(visited, text);
         if decorators
             .iter()
-            .filter_map(|name| PythonKeyword::parse(name))
+            .filter_map(|name| PythonName::parse(name))
             .any(|name| STATIC_DECORATORS.contains(&name))
         {
             kinds.push(SymbolKind::Static);
         }
         if decorators
             .iter()
-            .filter_map(|name| PythonKeyword::parse(name))
+            .filter_map(|name| PythonName::parse(name))
             .any(|name| PROPERTY_DECORATORS.contains(&name))
         {
             kinds.push(SymbolKind::Property);
@@ -954,8 +964,7 @@ fn assigned_docs(
             && object.kind_id() == kinds.identifier
             && text
                 .get(attribute.byte_range())
-                .and_then(PythonKeyword::parse)
-                == Some(PythonKeyword::DunderDoc)
+                .is_some_and(|text| PythonName::DunderDoc.matches(text))
             && right.kind_id() == kinds.string;
         if !documents {
             continue;

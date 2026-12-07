@@ -3,7 +3,9 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_syntax::{ByteRange, RustAttribute, RustKeyword};
+use rift_syntax::{
+    ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustMacroName, RustStdName,
+};
 
 use super::{Scope, SelectedFile, consume, group};
 use crate::analyzer::module::rust::configuration::{Configuration, split};
@@ -147,7 +149,7 @@ impl<'a> Tokens<'a> {
             .iter()
             .filter(|symbol| {
                 symbol.container.is_none()
-                    && symbol.syntax_element_kind == Some("mod_item")
+                    && symbol.syntax_element_kind == Some(K::MOD_ITEM)
                     && symbol.body_range.is_some()
                     && !blocked.contains(&symbol.item_range)
             })
@@ -200,7 +202,7 @@ impl<'a> Tokens<'a> {
             .collect::<Vec<_>>();
         let function_prefixes = symbols
             .iter()
-            .filter(|symbol| symbol.syntax_element_kind == Some("function_item"))
+            .filter(|symbol| symbol.syntax_element_kind == Some(K::FUNCTION_ITEM))
             .map(|symbol| (symbol.item_range, symbol.range.start))
             .collect::<BTreeMap<_, _>>();
         let mut effects = definitions
@@ -224,7 +226,7 @@ impl<'a> Tokens<'a> {
         }
         let mut modules = Vec::new();
         for symbol in symbols.iter().filter(|symbol| {
-            symbol.container.is_none() && symbol.syntax_element_kind == Some("mod_item")
+            symbol.container.is_none() && symbol.syntax_element_kind == Some(K::MOD_ITEM)
         }) {
             let Some(body) = symbol.body_range else {
                 continue;
@@ -299,10 +301,10 @@ impl<'a> Tokens<'a> {
         }
         if imported {
             // The checked import must be the only `thread_local` binding of the module.
-            if !invoked.is_empty() && bindings.contains("thread_local") {
+            if !invoked.is_empty() && bindings.contains(RustMacroName::THREAD_LOCAL) {
                 return None;
             }
-            bindings.insert("thread_local".to_owned());
+            bindings.insert(RustMacroName::THREAD_LOCAL.to_owned());
         }
         (!name.is_some_and(|name| bindings.contains(name))).then_some(bindings)
     }
@@ -337,12 +339,12 @@ impl<'a> Tokens<'a> {
         }
         if !scope.complete
             || scope.standard < super::Standard::Crate
-            || self.bindings.contains("std")
+            || self.bindings.contains(RustStdName::STD)
             || child
                 .syntax
                 .symbols()
                 .iter()
-                .any(|symbol| symbol.container.is_none() && symbol.name == "std")
+                .any(|symbol| symbol.container.is_none() && symbol.name == RustStdName::STD)
         {
             return None;
         }
@@ -353,11 +355,11 @@ impl<'a> Tokens<'a> {
         if bare
             && !imported
             && !(scope.standard == super::Standard::Prelude
-                && self.implicit_prelude("thread_local", scope, library))
+                && self.implicit_prelude(RustMacroName::THREAD_LOCAL, scope, library))
         {
             return None;
         }
-        (!bare || !scope.contains_key("thread_local")).then_some((imported, invoked))
+        (!bare || !scope.contains_key(RustMacroName::THREAD_LOCAL)).then_some((imported, invoked))
     }
 
     fn outward_item(
@@ -380,20 +382,31 @@ impl<'a> Tokens<'a> {
         }
         visibility(&mut input)?;
         match input {
-            ["use", ..] => {
+            [RustKeyword::USE, ..] => {
                 bindings.extend(named_imports(input, self.depth)?);
                 Some(())
             }
-            ["macro_rules", "!", rest @ ..] => {
+            [RustKeyword::MACRO_RULES, "!", rest @ ..] => {
                 let mut rest = rest;
                 bindings.insert(identifier(&mut rest)?);
                 Some(())
             }
-            ["extern", "crate", ..] => None,
+            [RustKeyword::EXTERN, RustKeyword::CRATE, ..] => None,
             []
             | [
-                "mod" | "fn" | "impl" | "struct" | "enum" | "union" | "trait" | "type" | "const"
-                | "static" | "unsafe" | "async" | "extern",
+                RustKeyword::MOD
+                | RustKeyword::FN
+                | RustKeyword::IMPL
+                | RustKeyword::STRUCT
+                | RustKeyword::ENUM
+                | RustKeyword::UNION
+                | RustKeyword::TRAIT
+                | RustKeyword::TYPE
+                | RustKeyword::CONST
+                | RustKeyword::STATIC
+                | RustKeyword::UNSAFE
+                | RustKeyword::ASYNC
+                | RustKeyword::EXTERN,
                 ..,
             ] => Some(()),
             _ => None,
@@ -436,7 +449,7 @@ impl<'a> Tokens<'a> {
         configuration: Option<&Configuration<'_>>,
     ) -> bool {
         visibility(&mut input).is_some()
-            && input.first() == Some(&"use")
+            && input.first() == Some(&RustKeyword::USE)
             && input.last() == Some(&";")
             && input.contains(&"*")
             && self.configured_item(range, configuration) == Some(false)
@@ -449,7 +462,7 @@ impl<'a> Tokens<'a> {
         configuration: Option<&Configuration<'_>>,
     ) -> bool {
         if visibility(&mut input).is_none()
-            || !consume(&mut input, &["extern", "crate"])
+            || !consume(&mut input, &[RustKeyword::EXTERN, RustKeyword::CRATE])
             || identifier(&mut input).is_none()
             || input != [";"]
         {
@@ -528,7 +541,7 @@ impl<'a> Tokens<'a> {
                     | [
                         RustAttribute::MACRO_EXPORT,
                         "(",
-                        RustKeyword::LOCAL_INNER_MACROS,
+                        RustAttribute::LOCAL_INNER_MACROS,
                         ")"
                     ]
             ) && !exported
@@ -550,19 +563,19 @@ impl<'a> Tokens<'a> {
             }
         }
         visibility(&mut input)?;
-        if exported && !input.starts_with(&["macro_rules", "!"]) {
+        if exported && !input.starts_with(&[RustKeyword::MACRO_RULES, "!"]) {
             self.complete = false;
         }
-        if consume(&mut input, &["use"]) {
+        if consume(&mut input, &[RustKeyword::USE]) {
             if imports(&mut input, None, &mut self.bindings, self.depth).is_none()
                 || !consume(&mut input, &[";"])
                 || !input.is_empty()
             {
                 self.complete = false;
             }
-        } else if input.starts_with(&["extern", "crate"]) {
+        } else if input.starts_with(&[RustKeyword::EXTERN, RustKeyword::CRATE]) {
             self.complete = false;
-        } else if consume(&mut input, &["macro_rules", "!"]) {
+        } else if consume(&mut input, &[RustKeyword::MACRO_RULES, "!"]) {
             self.bindings.insert(identifier(&mut input)?);
         }
         Some(())
@@ -621,9 +634,15 @@ impl<'a> Tokens<'a> {
                 (!validate || library) && self.derives(names, scope, validate)
             }
             // The built-in doc attribute only takes the included text as its value.
-            [RustAttribute::DOC, "=", "include_str", "!", "(", path, ")"] => {
-                path.starts_with('"') && path.ends_with('"')
-            }
+            [
+                RustAttribute::DOC,
+                "=",
+                RustMacroName::INCLUDE_STR,
+                "!",
+                "(",
+                path,
+                ")",
+            ] => path.starts_with('"') && path.ends_with('"'),
             [RustAttribute::DOC, rest @ ..] => !rest.contains(&"!"),
             [
                 RustAttribute::ALLOW
@@ -756,7 +775,7 @@ impl<'a> Tokens<'a> {
                 return None;
             }
         }
-        if !consume(&mut input, &["macro_rules", "!", name, "{"]) {
+        if !consume(&mut input, &[RustKeyword::MACRO_RULES, "!", name, "{"]) {
             return None;
         }
         if !group(&mut input, "(", ")")?.is_empty() || !consume(&mut input, &["=", ">"]) {
@@ -837,7 +856,7 @@ impl<'a> Tokens<'a> {
                 return Some(());
             }
         }
-        if input.first() != Some(&"pub") {
+        if input.first() != Some(&RustKeyword::PUB) {
             return Some(());
         }
         let prefix = input;
@@ -851,7 +870,7 @@ impl<'a> Tokens<'a> {
         } else {
             None
         };
-        if !consume(&mut input, &["use"]) {
+        if !consume(&mut input, &[RustKeyword::USE]) {
             return Some(());
         }
         let range = self.module_range(item)?;
@@ -900,7 +919,7 @@ impl<'a> Tokens<'a> {
         }
         visibility(&mut input)?;
         let module = input;
-        if !consume(&mut input, &["mod"]) {
+        if !consume(&mut input, &[RustKeyword::MOD]) {
             return None;
         }
         let name = identifier(&mut input)?;
@@ -1030,7 +1049,8 @@ impl<'a> Tokens<'a> {
         let Some(tokens) = self.range(range) else {
             return false;
         };
-        compile_error_tokens(&tokens) && self.implicit_prelude("compile_error", scope, library)
+        compile_error_tokens(&tokens)
+            && self.implicit_prelude(RustMacroName::COMPILE_ERROR, scope, library)
     }
 
     fn implicit_prelude(&self, name: &str, scope: &Scope, library: bool) -> bool {
@@ -1056,16 +1076,16 @@ impl<'a> Tokens<'a> {
         depth: usize,
         validate: bool,
     ) -> Option<()> {
-        if !consume(input, &[RustAttribute::CFG, "!"]) {
+        if !consume(input, &[RustMacroName::CFG, "!"]) {
             return None;
         }
         let predicate = group(input, "(", ")")?;
         self.charge(predicate.len().checked_mul(depth)?)?;
         super::cfg(predicate, library, depth)?;
-        if self.bindings.contains(RustAttribute::CFG) || scope.contains_key(RustAttribute::CFG) {
+        if self.bindings.contains(RustMacroName::CFG) || scope.contains_key(RustMacroName::CFG) {
             return None;
         }
-        (!validate || self.implicit_prelude(RustAttribute::CFG, scope, library)).then_some(())
+        (!validate || self.implicit_prelude(RustMacroName::CFG, scope, library)).then_some(())
     }
 
     fn item_tokens(
@@ -1095,16 +1115,16 @@ impl<'a> Tokens<'a> {
             return Some(());
         }
         visibility(&mut input)?;
-        if exported && !input.starts_with(&["macro_rules", "!"]) {
+        if exported && !input.starts_with(&[RustKeyword::MACRO_RULES, "!"]) {
             return None;
         }
-        if input.first() == Some(&"use") {
+        if input.first() == Some(&RustKeyword::USE) {
             for name in named_imports(input, depth)? {
                 scope.insert(name, false);
             }
             return Some(());
         }
-        if consume(&mut input, &["macro_rules", "!"]) {
+        if consume(&mut input, &[RustKeyword::MACRO_RULES, "!"]) {
             let name = identifier(&mut input)?;
             group(&mut input, "{", "}")?;
             let _ = consume(&mut input, &[";"]);
@@ -1115,7 +1135,7 @@ impl<'a> Tokens<'a> {
             return Some(());
         }
         let module = input;
-        if consume(&mut input, &["mod"]) {
+        if consume(&mut input, &[RustKeyword::MOD]) {
             identifier(&mut input)?;
             if !consume(&mut input, &[";"]) || !input.is_empty() {
                 return None;
@@ -1126,15 +1146,14 @@ impl<'a> Tokens<'a> {
             return Some(());
         }
         if compile_error_tokens(input) {
-            if self.bindings.contains("compile_error") || scope.contains_key("compile_error") {
+            let name = RustMacroName::COMPILE_ERROR;
+            if self.bindings.contains(name) || scope.contains_key(name) {
                 return None;
             }
             if !validate {
                 return Some(());
             }
-            return self
-                .implicit_prelude("compile_error", scope, library)
-                .then_some(());
+            return self.implicit_prelude(name, scope, library).then_some(());
         }
         let mut probe = input;
         if let Some(name) = identifier(&mut probe)
@@ -1151,14 +1170,24 @@ impl<'a> Tokens<'a> {
             return self.body(body, scope, library, depth - 1, validate, modules);
         }
         if ![
-            "mod", "fn", "impl", "struct", "enum", "union", "trait", "type", "const", "static",
-            "unsafe", "async",
+            RustKeyword::MOD,
+            RustKeyword::FN,
+            RustKeyword::IMPL,
+            RustKeyword::STRUCT,
+            RustKeyword::ENUM,
+            RustKeyword::UNION,
+            RustKeyword::TRAIT,
+            RustKeyword::TYPE,
+            RustKeyword::CONST,
+            RustKeyword::STATIC,
+            RustKeyword::UNSAFE,
+            RustKeyword::ASYNC,
         ]
         .contains(input.first()?)
         {
             return None;
         }
-        if input.first() == Some(&"fn")
+        if input.first() == Some(&RustKeyword::FN)
             && self
                 .function(input, scope, library, depth, validate)
                 .is_some()
@@ -1197,7 +1226,7 @@ impl<'a> Tokens<'a> {
     fn local_imports(&self, mut input: &[&str], scope: &mut Scope, depth: usize) -> Option<()> {
         self.charge(input.len())?;
         while !input.is_empty() {
-            if consume(&mut input, &["use"]) {
+            if consume(&mut input, &[RustKeyword::USE]) {
                 let mut bindings = BTreeSet::new();
                 imports(&mut input, None, &mut bindings, depth)?;
                 if !consume(&mut input, &[";"]) {
@@ -1221,10 +1250,10 @@ impl<'a> Tokens<'a> {
         depth: usize,
         validate: bool,
     ) -> Option<()> {
-        if !consume(input, &["panic", "!"])
-            || self.bindings.contains("panic")
-            || scope.contains_key("panic")
-            || (validate && !self.implicit_prelude("panic", scope, library))
+        if !consume(input, &[RustMacroName::PANIC, "!"])
+            || self.bindings.contains(RustMacroName::PANIC)
+            || scope.contains_key(RustMacroName::PANIC)
+            || (validate && !self.implicit_prelude(RustMacroName::PANIC, scope, library))
         {
             return None;
         }
@@ -1264,7 +1293,7 @@ impl<'a> Tokens<'a> {
                     return None;
                 }
             } else {
-                if local && consume(&mut input, &["use"]) {
+                if local && consume(&mut input, &[RustKeyword::USE]) {
                     let mut bindings = BTreeSet::new();
                     imports(&mut input, None, &mut bindings, depth)?;
                     if !consume(&mut input, &[";"]) {
@@ -1273,7 +1302,7 @@ impl<'a> Tokens<'a> {
                     previous = None;
                     continue;
                 }
-                if local && input.starts_with(&["panic", "!"]) {
+                if local && input.starts_with(&[RustMacroName::PANIC, "!"]) {
                     if previous == Some(":") {
                         return None;
                     }
@@ -1281,7 +1310,7 @@ impl<'a> Tokens<'a> {
                     previous = Some(")");
                     continue;
                 }
-                if input.starts_with(&[RustAttribute::CFG, "!", "("]) {
+                if input.starts_with(&[RustMacroName::CFG, "!", "("]) {
                     if previous == Some(":") {
                         return None;
                     }
@@ -1297,11 +1326,11 @@ impl<'a> Tokens<'a> {
                     return None;
                 }
                 if [
-                    "macro_rules",
+                    RustKeyword::MACRO_RULES,
                     RustAttribute::MACRO_EXPORT,
-                    "use",
-                    "extern",
-                    "mod",
+                    RustKeyword::USE,
+                    RustKeyword::EXTERN,
+                    RustKeyword::MOD,
                 ]
                 .contains(&input[0])
                     && input.len() != 1
@@ -1337,18 +1366,19 @@ impl<'a> Tokens<'a> {
 /// Whether one module item only imports the standard library `thread_local` macro.
 fn standard_thread_local_import(mut input: &[&str]) -> bool {
     visibility(&mut input).is_some()
-        && consume(&mut input, &["use"])
-        && (consume(&mut input, &[":", ":", "std"]) || consume(&mut input, &["std"]))
-        && input == [":", ":", "thread_local", ";"]
+        && consume(&mut input, &[RustKeyword::USE])
+        && (consume(&mut input, &[":", ":", RustStdName::STD])
+            || consume(&mut input, &[RustStdName::STD]))
+        && input == [":", ":", RustMacroName::THREAD_LOCAL, ";"]
 }
 
 /// The static declarations of one `thread_local` invocation item, in the forms the
 /// standard library macro accepts. `Some(true)` when the item names the macro without a
 /// path, `Some(false)` through the `std` crate.
 pub(super) fn thread_local_statics(mut input: &[&str], depth: usize) -> Option<bool> {
-    let bare = !consume(&mut input, &[":", ":", "std", ":", ":"])
-        && !consume(&mut input, &["std", ":", ":"]);
-    if !consume(&mut input, &["thread_local", "!"]) {
+    let bare = !consume(&mut input, &[":", ":", RustStdName::STD, ":", ":"])
+        && !consume(&mut input, &[RustStdName::STD, ":", ":"]);
+    if !consume(&mut input, &[RustMacroName::THREAD_LOCAL, "!"]) {
         return None;
     }
     let close = match *input.first()? {
@@ -1385,7 +1415,7 @@ pub(super) fn thread_local_statics(mut input: &[&str], depth: usize) -> Option<b
             }
         }
         visibility(&mut declaration)?;
-        if !consume(&mut declaration, &["static"]) {
+        if !consume(&mut declaration, &[RustKeyword::STATIC]) {
             return None;
         }
         identifier(&mut declaration)?;
@@ -1398,7 +1428,7 @@ pub(super) fn thread_local_statics(mut input: &[&str], depth: usize) -> Option<b
         if equals == 0 || initializer.is_empty() {
             return None;
         }
-        if consume(&mut initializer, &["const"]) {
+        if consume(&mut initializer, &[RustKeyword::CONST]) {
             group(&mut initializer, "{", "}")?;
             return initializer.is_empty().then_some(());
         }
@@ -1408,7 +1438,9 @@ pub(super) fn thread_local_statics(mut input: &[&str], depth: usize) -> Option<b
 }
 
 fn compile_error_tokens(mut input: &[&str]) -> bool {
-    if identifier(&mut input).as_deref() != Some("compile_error") || !consume(&mut input, &["!"]) {
+    if identifier(&mut input).as_deref() != Some(RustMacroName::COMPILE_ERROR)
+        || !consume(&mut input, &["!"])
+    {
         return false;
     }
     let Some((open, close)) = input.first().and_then(|token| match *token {
@@ -1478,21 +1510,28 @@ fn constant(mut input: &[&str]) -> Option<bool> {
         group(&mut input, "[", "]")?;
     }
     visibility(&mut input)?;
-    if !consume(&mut input, &["const"]) || input.first() == Some(&"fn") {
+    if !consume(&mut input, &[RustKeyword::CONST]) || input.first() == Some(&RustKeyword::FN) {
         return Some(false);
     }
-    if !consume(&mut input, &["_"]) {
+    if !consume(&mut input, &[RustKeyword::PLACEHOLDER]) {
         identifier(&mut input)?;
     }
     Some(consume(&mut input, &[":"]))
 }
 
 pub(super) fn visibility(input: &mut &[&str]) -> Option<()> {
-    if consume(input, &["pub"]) && input.first() == Some(&"(") {
+    if consume(input, &[RustKeyword::PUB]) && input.first() == Some(&"(") {
         let value = group(input, "(", ")")?;
         if value.is_empty()
             || value.iter().any(|token| {
-                !["crate", "self", "super", "in", ":"].contains(token)
+                ![
+                    RustKeyword::CRATE,
+                    RustKeyword::SELF_VALUE,
+                    RustKeyword::SUPER,
+                    RustKeyword::IN,
+                    ":",
+                ]
+                .contains(token)
                     && !super::super::crate_name_is_valid(token)
             })
         {
@@ -1523,7 +1562,7 @@ fn within_module(isolated: &[ByteRange], range: ByteRange) -> bool {
 
 /// Exact names an ordinary, fully bounded use item can introduce.
 pub(super) fn named_imports(mut input: &[&str], depth: usize) -> Option<BTreeSet<String>> {
-    if !consume(&mut input, &["use"]) {
+    if !consume(&mut input, &[RustKeyword::USE]) {
         return None;
     }
     let mut bindings = BTreeSet::new();
@@ -1572,7 +1611,7 @@ fn imports_path(
             return Some(());
         }
         let name = identifier(input)?;
-        if name == "self" && !input.starts_with(&[":", ":"]) {
+        if name == RustKeyword::SELF_VALUE && !input.starts_with(&[":", ":"]) {
             path.last()?;
         } else {
             path.push(name);
@@ -1582,8 +1621,8 @@ fn imports_path(
         }
     }
     let mut name = path.last()?.clone();
-    if consume(input, &["as"]) {
-        if consume(input, &["_"]) {
+    if consume(input, &[RustKeyword::AS]) {
+        if consume(input, &[RustKeyword::PLACEHOLDER]) {
             return Some(());
         }
         name = identifier(input)?;
