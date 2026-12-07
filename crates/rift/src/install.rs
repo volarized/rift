@@ -57,6 +57,7 @@ pub(super) enum Agent {
     Codex,
     Zed,
     Copilot,
+    Omnigent,
 }
 
 /// Where an agent reads the skill and its MCP servers in a project.
@@ -91,6 +92,11 @@ impl Agent {
                 skills: ".github/skills",
                 mcp: DEFAULT_MCP_FILE,
                 format: McpFormat::Json(JsonShape::McpServers),
+            },
+            Self::Omnigent => AgentLocations {
+                skills: DEFAULT_SKILLS_DIR,
+                mcp: "tools/mcp/rift.yaml",
+                format: McpFormat::OmnigentYaml,
             },
         }
     }
@@ -300,6 +306,9 @@ enum McpFormat {
     Json(JsonShape),
     /// TOML with servers under `[mcp_servers]`: Codex's `config.toml`.
     CodexToml,
+    /// One YAML file per server, `tools/mcp/<name>.yaml` in an Omnigent agent
+    /// folder: the whole file is the `rift` entry, and removing it deletes the file.
+    OmnigentYaml,
 }
 
 impl McpFormat {
@@ -320,8 +329,35 @@ impl McpFormat {
         match self {
             Self::Json(shape) => shape.merge(text, change),
             Self::CodexToml => merge_toml(text, change),
+            Self::OmnigentYaml => Ok(merge_omnigent(text, change)),
         }
     }
+
+    /// Whether the file holds the `rift` entry alone, so removing the entry
+    /// deletes the file.
+    const fn is_entry_file(self) -> bool {
+        matches!(self, Self::OmnigentYaml)
+    }
+}
+
+/// The `rift` entry as an Omnigent `tools/mcp/rift.yaml` server file.
+const OMNIGENT_ENTRY: &str = "name: rift\ntransport: stdio\ncommand: rift\nargs:\n  - mcp\n";
+
+/// Writes or deletes Omnigent's `rift` server file. The file is the entry, so
+/// any other text in it is replaced.
+fn merge_omnigent(text: &str, change: Change) -> Merged {
+    let action = match change {
+        Change::Write if text == OMNIGENT_ENTRY => McpAction::Unchanged,
+        Change::Write if text.is_empty() => McpAction::Created,
+        Change::Write => McpAction::Updated,
+        Change::Remove if text.is_empty() => McpAction::Absent,
+        Change::Remove => McpAction::Removed,
+    };
+    let rendered = match change {
+        Change::Write => OMNIGENT_ENTRY.to_owned(),
+        Change::Remove => String::new(),
+    };
+    Merged { rendered, action }
 }
 
 /// The merged text of a configuration file and what the merge did.
@@ -736,8 +772,10 @@ fn install_mcp(
         .collect::<Result<Vec<_>, _>>()?;
     let mut files = Vec::with_capacity(plans.len());
     for plan in plans {
-        if plan.merged.action.changes_file() {
-            write_config(&plan.target, &plan.merged.rendered)?;
+        match plan.merged.action {
+            McpAction::Removed if plan.format.is_entry_file() => remove_config(&plan.target)?,
+            action if action.changes_file() => write_config(&plan.target, &plan.merged.rendered)?,
+            _ => {}
         }
         files.push(McpFile {
             path: shown(&plan.path),
@@ -753,6 +791,7 @@ struct McpPlan {
     path: PathBuf,
     /// The path with its symlinks resolved, inside the allowed folder.
     target: PathBuf,
+    format: McpFormat,
     merged: Merged,
 }
 
@@ -784,6 +823,7 @@ fn plan_mcp(
     Ok(McpPlan {
         path,
         target,
+        format,
         merged,
     })
 }
@@ -800,13 +840,25 @@ fn write_config(target: &Path, rendered: &str) -> Result<(), RiftError> {
     write_atomic(target, rendered)
 }
 
+/// Deletes the resolved `target`, a file that holds the `rift` entry alone.
+fn remove_config(target: &Path) -> Result<(), RiftError> {
+    fs::remove_file(target).map_err(|source| {
+        errors::cli::install_write_failed()
+            .path(target)
+            .source(source)
+            .error()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use serde_json::{Value, json};
 
-    use super::{Change, JsonShape, McpAction, McpFormat, merge_toml, shown, strip_jsonc};
+    use super::{
+        Change, JsonShape, McpAction, McpFormat, OMNIGENT_ENTRY, merge_toml, shown, strip_jsonc,
+    };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -981,6 +1033,27 @@ mod tests {
             shown(&Path::new(r"C:\Users\u").join(".claude")),
             "C:/Users/u/.claude"
         );
+    }
+
+    #[test]
+    fn omnigent_merge_owns_the_whole_server_file() -> TestResult {
+        let format = McpFormat::OmnigentYaml;
+        let created = format.merge("", Change::Write)?;
+        assert_eq!(created.action, McpAction::Created);
+        assert_eq!(created.rendered, OMNIGENT_ENTRY);
+        assert_eq!(
+            format.merge(OMNIGENT_ENTRY, Change::Write)?.action,
+            McpAction::Unchanged
+        );
+        let stale = format.merge("name: rift\ntransport: http\n", Change::Write)?;
+        assert_eq!(stale.action, McpAction::Updated);
+        assert_eq!(stale.rendered, OMNIGENT_ENTRY);
+        assert_eq!(
+            format.merge(OMNIGENT_ENTRY, Change::Remove)?.action,
+            McpAction::Removed
+        );
+        assert_eq!(format.merge("", Change::Remove)?.action, McpAction::Absent);
+        Ok(())
     }
 
     #[test]

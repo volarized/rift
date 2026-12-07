@@ -95,7 +95,7 @@ fn install_skill_writes_each_agents_folder_once() -> TestResult {
             "install",
             "skill",
             "--agent",
-            "claude,codex,zed,copilot",
+            "claude,codex,zed,copilot,omnigent",
         ],
     )?;
     require_success(&output, "install skill --agent")?;
@@ -114,7 +114,7 @@ fn install_skill_writes_each_agents_folder_once() -> TestResult {
             ".agents/skills/rift",
             ".github/skills/rift"
         ]),
-        "codex and zed share .agents/skills: {document}"
+        "codex, zed and omnigent share .agents/skills: {document}"
     );
     Ok(())
 }
@@ -229,7 +229,7 @@ fn install_mcp_writes_each_agents_configuration() -> TestResult {
             "install",
             "mcp",
             "--agent",
-            "claude,codex,zed,copilot",
+            "claude,codex,zed,copilot,omnigent",
         ],
     )?;
     require_success(&output, "install mcp --agent")?;
@@ -240,8 +240,13 @@ fn install_mcp_writes_each_agents_configuration() -> TestResult {
             {"path": ".mcp.json", "action": "created"},
             {"path": ".codex/config.toml", "action": "created"},
             {"path": ".zed/settings.json", "action": "created"},
+            {"path": "tools/mcp/rift.yaml", "action": "created"},
         ]),
         "claude and copilot share .mcp.json: {document}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("tools/mcp/rift.yaml"))?,
+        "name: rift\ntransport: stdio\ncommand: rift\nargs:\n  - mcp\n"
     );
     assert_eq!(
         read_json(&root.join(".mcp.json"))?,
@@ -259,6 +264,53 @@ fn install_mcp_writes_each_agents_configuration() -> TestResult {
     assert!(
         codex.ends_with("[mcp_servers.rift]\ncommand = \"rift\"\nargs = [\"mcp\"]\n"),
         "{codex}"
+    );
+    Ok(())
+}
+
+#[test]
+fn install_mcp_remove_deletes_only_omnigents_rift_server_file() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let servers = root.join("tools/mcp");
+    fs::create_dir_all(&servers)?;
+    fs::write(servers.join("docs.yaml"), "name: docs\n")?;
+    fs::write(servers.join("rift.yaml"), "name: rift\ntransport: http\n")?;
+    let updated = rift(root, &["--json", "install", "mcp", "--agent", "omnigent"])?;
+    require_success(&updated, "install mcp --agent omnigent")?;
+    let document: Value = serde_json::from_slice(&updated.stdout)?;
+    assert_eq!(
+        document["files"],
+        json!([{"path": "tools/mcp/rift.yaml", "action": "updated"}])
+    );
+    let removed = rift(
+        root,
+        &[
+            "--json", "install", "mcp", "--agent", "omnigent", "--remove",
+        ],
+    )?;
+    require_success(&removed, "install mcp --agent omnigent --remove")?;
+    let document: Value = serde_json::from_slice(&removed.stdout)?;
+    assert_eq!(
+        document["files"],
+        json!([{"path": "tools/mcp/rift.yaml", "action": "removed"}])
+    );
+    assert!(!servers.join("rift.yaml").exists());
+    assert_eq!(
+        fs::read_to_string(servers.join("docs.yaml"))?,
+        "name: docs\n"
+    );
+    let absent = rift(
+        root,
+        &[
+            "--json", "install", "mcp", "--agent", "omnigent", "--remove",
+        ],
+    )?;
+    require_success(&absent, "a second --remove")?;
+    let document: Value = serde_json::from_slice(&absent.stdout)?;
+    assert_eq!(
+        document["files"],
+        json!([{"path": "tools/mcp/rift.yaml", "action": "absent"}])
     );
     Ok(())
 }
