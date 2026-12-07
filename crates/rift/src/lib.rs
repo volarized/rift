@@ -740,7 +740,7 @@ mod tests {
         let error = CliError::Index(rift_error::errors::mcp::election_already_serving().error());
         assert_eq!(
             error.rendered(),
-            "rift: error[election_already_serving]: another process already serves this workspace; connect to the serving process or stop it before starting another\n"
+            "[error] another process already serves this workspace\n\n    code: election_already_serving\n    hint: connect to the serving process or stop it before starting another\n"
         );
     }
 
