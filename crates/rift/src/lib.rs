@@ -359,35 +359,57 @@ impl CliError {
         }
     }
 
-    /// The failure as the operator reads it: the registry line, then each
-    /// cause below it on its own line.
-    ///
-    /// The outer line names what was refused; the causes name why, down to
-    /// the store's or the provider's own words. The walk is bounded by
-    /// [`rift_error::CAUSE_DEPTH_MAX`]. A pipe reads the plain form, `rift:
-    /// error[<code>]: <message>`; a terminal, or `--color always`, reads it led by
-    /// the error glyph, with the code in the failure role and the causes muted.
+    /// The failure headline, its bounded cause chain, and the registry code and action.
+    /// A pipe or a terminal without glyph support reads ASCII branches and `[error]`.
     fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
-        let code = self.code();
-        let terminal = style.color || style.terminal;
-        let mut lines = vec![if terminal {
-            StatusLine::new(Glyph::Error)
-                .plain("rift: ")
-                .styled(Role::Failure, format!("error[{code}]"))
-                .plain(format!(": {self}"))
+        let error = self.registered();
+        let glyphs = style.terminal && style.glyphs;
+        let color = style.terminal && style.color;
+        let headline = if glyphs {
+            format!("× {}", error.detail())
         } else {
-            StatusLine::bare().plain(format!("rift: error[{code}]: {self}"))
+            format!("[{}] {}", Glyph::Error.name(), error.detail())
+        };
+        let mut lines = vec![if color {
+            StatusLine::bare().styled(Role::Failure, headline)
+        } else {
+            StatusLine::bare().plain(headline)
         }];
-        for cause in rift_error::causes(self) {
-            lines.push(StatusLine::bare().styled(Role::Muted, format!("  caused by: {cause}")));
+        let causes = rift_error::causes(self);
+        for (index, cause) in causes.iter().enumerate() {
+            let last = index + 1 == causes.len();
+            let branch = match (glyphs, last) {
+                (true, false) => "├─▶",
+                (true, true) => "╰─▶",
+                (false, false) => "|->",
+                (false, true) => "`->",
+            };
+            lines.push(StatusLine::bare().plain(format!("{branch} {cause}")));
         }
-        if style.verbosity == Verbosity::Verbose {
-            lines.push(StatusLine::bare().styled(Role::Muted, format!("  slug: {}", self.slug())));
-        }
-        if terminal && let Some(hint) = error_hint(&code) {
-            lines.push(hint);
+        lines.push(StatusLine::bare());
+        lines.push(StatusLine::bare().plain(format!("    code: {}", self.code())));
+        if !error.action().is_empty() {
+            let hint = format!("hint: {}", error.action());
+            lines.push(if color {
+                StatusLine::bare().plain("    ").styled(Role::Success, hint)
+            } else {
+                StatusLine::bare().plain(format!("    {hint}"))
+            });
         }
         lines
+    }
+
+    /// The registered failure, including its detail and suggested action.
+    fn registered(&self) -> &rift_error::RiftError {
+        match self {
+            Self::Mcp(error) => error.registered(),
+            Self::Config(error)
+            | Self::Index(error)
+            | Self::Server(error)
+            | Self::Update(error)
+            | Self::Install(error)
+            | Self::Skill(error) => error,
+        }
     }
 
     /// The plain form a pipe reads, with its line endings.
@@ -483,16 +505,6 @@ fn plain_help() -> String {
 pub(crate) enum HelpDocument {
     /// The help text.
     Help { help: String },
-}
-
-/// The follow-up command a terminal reads after a failure with `code`, when one helps.
-fn error_hint(code: &str) -> Option<StatusLine> {
-    match code {
-        "server_start_failed" | "server_start_timed_out" | "server_stop_failed" => {
-            Some(StatusLine::new(Glyph::Hint).command("rift server logs --level error --tail 20"))
-        }
-        _ => None,
-    }
 }
 
 /// Writes a completed command's outcome on stdout in the selected format.
@@ -946,7 +958,7 @@ mod tests {
         assert!(
             error
                 .rendered()
-                .starts_with("rift: error[update_release_invalid]: ")
+                .starts_with("[error] release tag `vinvalid` is invalid:")
         );
         assert!(error.source().is_some());
     }
@@ -1303,147 +1315,169 @@ mod tests {
         assert!(error.source().is_some());
     }
 
-    /// The wrapped server error renders the same text as the CLI error over it, so
-    /// the chain below the registry line starts at the first cause that says more.
-    #[test]
-    fn a_rendered_error_prints_each_cause_on_its_own_line() {
-        let election = rift_error::errors::mcp::election_storage_failed()
-            .operation("publish lock document")
-            .path("/workspace/.rift/server.json")
-            .source(std::io::Error::other("the disk is full"))
-            .error();
-        let error = CliError::Server(election);
+    #[derive(Debug)]
+    struct ErrorCause {
+        message: &'static str,
+        source: Option<Box<Self>>,
+    }
 
-        let rendered = error.rendered();
+    impl std::fmt::Display for ErrorCause {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(self.message)
+        }
+    }
 
-        let lines: Vec<&str> = rendered.lines().collect();
-        assert_eq!(lines.len(), 2, "{rendered}");
-        assert!(
-            lines[0].starts_with("rift: error[storage_failure]: "),
-            "{rendered}"
-        );
-        assert!(lines[0].contains("publish lock document"), "{rendered}");
-        assert_eq!(lines[1], "  caused by: the disk is full");
+    impl std::error::Error for ErrorCause {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source.as_deref().map(|source| source as _)
+        }
+    }
+
+    fn tree_error(causes: bool, hint: bool) -> CliError {
+        let fields = if causes {
+            vec![rift_error::ErrorContext::with_flags(
+                "source",
+                rift_error::ErrorValue::source(ErrorCause {
+                    message: "Another process is already serving this workspace.",
+                    source: Some(Box::new(ErrorCause {
+                        message: "Could not acquire exclusive server lock.",
+                        source: None,
+                    })),
+                }),
+                false,
+                false,
+            )]
+        } else {
+            vec![]
+        };
+        CliError::Index(rift_error::RiftError::new(
+            rift_error::ErrorSlug::new("rift.cli.index_sync_failed"),
+            "Failed to synchronize workspace",
+            if hint {
+                "Connect to the running server or stop it first."
+            } else {
+                ""
+            },
+            fields,
+        ))
+    }
+
+    fn terminal_error_style() -> super::OutputStyle {
+        super::OutputStyle {
+            color: true,
+            terminal: true,
+            ..super::OutputStyle::plain()
+        }
     }
 
     #[test]
-    fn a_rendered_error_without_causes_is_one_line() {
-        let error = CliError::Server(
-            rift_error::errors::cli::server_stop_timed_out()
-                .waited(std::time::Duration::ZERO)
-                .error(),
+    fn a_terminal_error_tree_has_two_causes_code_and_hint() {
+        let style = terminal_error_style();
+        assert_eq!(
+            super::style::rendered(&tree_error(true, true).lines(style), style),
+            concat!(
+                "\x1b[1m\x1b[31m× Failed to synchronize workspace\x1b[0m\n",
+                "├─▶ Another process is already serving this workspace.\n",
+                "╰─▶ Could not acquire exclusive server lock.\n\n",
+                "    code: index_sync_failed\n",
+                "    \x1b[32mhint: Connect to the running server or stop it first.\x1b[0m\n",
+            )
         );
-        let rendered = error.rendered();
-        assert_eq!(rendered.lines().count(), 1, "{rendered}");
-        assert!(rendered.ends_with('\n'));
+    }
+
+    #[test]
+    fn an_error_tree_without_causes_keeps_code_and_hint() {
+        assert_eq!(
+            tree_error(false, true).rendered(),
+            concat!(
+                "[error] Failed to synchronize workspace\n\n",
+                "    code: index_sync_failed\n",
+                "    hint: Connect to the running server or stop it first.\n",
+            )
+        );
+    }
+
+    #[test]
+    fn an_error_tree_without_a_hint_ends_at_the_code() {
+        assert_eq!(
+            tree_error(false, false).rendered(),
+            concat!(
+                "[error] Failed to synchronize workspace\n\n",
+                "    code: index_sync_failed\n",
+            )
+        );
+    }
+
+    #[test]
+    fn an_error_tree_uses_the_glyph_fallback() {
+        let style = super::OutputStyle {
+            glyphs: false,
+            color: false,
+            ..terminal_error_style()
+        };
+        assert_eq!(
+            super::style::rendered(&tree_error(true, true).lines(style), style),
+            concat!(
+                "[error] Failed to synchronize workspace\n",
+                "|-> Another process is already serving this workspace.\n",
+                "`-> Could not acquire exclusive server lock.\n\n",
+                "    code: index_sync_failed\n",
+                "    hint: Connect to the running server or stop it first.\n",
+            )
+        );
+    }
+
+    #[test]
+    fn a_piped_error_tree_is_ascii_even_with_forced_color() {
+        let expected = concat!(
+            "[error] Failed to synchronize workspace\n",
+            "|-> Another process is already serving this workspace.\n",
+            "`-> Could not acquire exclusive server lock.\n\n",
+            "    code: index_sync_failed\n",
+            "    hint: Connect to the running server or stop it first.\n",
+        );
+        let error = tree_error(true, true);
+        assert_eq!(error.rendered(), expected);
+        let style = super::OutputStyle {
+            color: true,
+            ..super::OutputStyle::plain()
+        };
+        assert_eq!(super::style::rendered(&error.lines(style), style), expected);
+    }
+
+    #[test]
+    fn a_verbose_error_tree_has_no_debug_fields() {
+        let style = super::OutputStyle {
+            verbosity: super::Verbosity::Verbose,
+            ..super::OutputStyle::plain()
+        };
+        let error = tree_error(true, true);
+        assert_eq!(
+            super::style::rendered(&error.lines(style), style),
+            error.rendered()
+        );
+    }
+
+    #[test]
+    fn a_json_error_document_is_unchanged() {
+        let error = tree_error(true, true);
+        assert_eq!(
+            serde_json::to_string(&error.document("index sync")).expect("a document"),
+            r#"{"command":"index sync","error":{"code":"index_sync_failed","slug":"rift.cli.index_sync_failed","message":"Failed to synchronize workspace; Connect to the running server or stop it first.","causes":["Another process is already serving this workspace.","Could not acquire exclusive server lock."]}}"#
+        );
     }
 
     #[test]
     fn an_invalid_update_archive_prints_one_action() {
         let error =
             CliError::Update(rift_error::errors::cli::update_archive_contents_invalid().error());
-        let rendered = error.rendered();
-        assert!(
-            rendered.starts_with("rift: error[update_archive_invalid]: "),
-            "{rendered}"
-        );
         assert_eq!(
-            rendered.matches("retry `rift update`").count(),
-            1,
-            "{rendered}"
-        );
-    }
-
-    #[test]
-    fn a_terminal_reads_the_error_glyph_the_failure_role_and_muted_causes() {
-        let error = CliError::Server(
-            rift_error::errors::mcp::election_storage_failed()
-                .operation("publish lock document")
-                .path("/workspace/.rift/server.json")
-                .source(std::io::Error::other("the disk is full"))
-                .error(),
-        );
-        let terminal = super::OutputStyle {
-            color: true,
-            terminal: true,
-            ..super::OutputStyle::plain()
-        };
-        let lines: Vec<String> = error
-            .lines(terminal)
-            .iter()
-            .map(|line| line.render(terminal))
-            .collect();
-        assert!(
-            lines[0].starts_with("❌ rift: \u{1b}[1m\u{1b}[31merror[storage_failure]\u{1b}[0m: "),
-            "{lines:?}"
-        );
-        assert_eq!(lines[1], "\u{1b}[2m  caused by: the disk is full\u{1b}[0m");
-        let watched_without_color = super::OutputStyle {
-            terminal: true,
-            ..super::OutputStyle::plain()
-        };
-        assert!(
-            error.lines(watched_without_color)[0]
-                .render(watched_without_color)
-                .starts_with("❌ rift: error[storage_failure]: ")
-        );
-    }
-
-    #[test]
-    fn a_verbose_error_adds_its_registry_slug() {
-        let error = CliError::Server(
-            rift_error::errors::cli::server_stop_timed_out()
-                .waited(std::time::Duration::ZERO)
-                .error(),
-        );
-        let verbose = super::OutputStyle {
-            verbosity: super::Verbosity::Verbose,
-            ..super::OutputStyle::plain()
-        };
-        let lines = error.lines(verbose);
-        assert_eq!(
-            lines.last().map(|line| line.render(verbose)).as_deref(),
-            Some("  slug: rift.cli.server_stop_timed_out")
-        );
-        assert_eq!(error.lines(super::OutputStyle::plain()).len(), 1);
-    }
-
-    #[test]
-    fn a_server_failure_hints_at_its_error_records_on_a_terminal_alone() {
-        let error = CliError::Server(
-            rift_error::errors::cli::server_stop_timed_out()
-                .waited(std::time::Duration::ZERO)
-                .error(),
-        );
-        let terminal = super::OutputStyle {
-            terminal: true,
-            ..super::OutputStyle::plain()
-        };
-        let lines = error.lines(terminal);
-        assert_eq!(
-            lines.last().map(|line| line.render(terminal)).as_deref(),
-            Some("💡 rift server logs --level error --tail 20")
-        );
-        assert_eq!(error.lines(super::OutputStyle::plain()).len(), 1);
-    }
-
-    #[test]
-    fn a_json_error_names_the_command_code_slug_message_and_causes() {
-        let error = CliError::Server(
-            rift_error::errors::mcp::election_storage_failed()
-                .operation("publish lock document")
-                .path("/workspace/.rift/server.json")
-                .source(std::io::Error::other("the disk is full"))
-                .error(),
-        );
-        let document = serde_json::to_value(error.document("server stop")).expect("a document");
-        assert_eq!(document["command"], "server stop");
-        assert_eq!(document["error"]["code"], "storage_failure");
-        assert_eq!(document["error"]["slug"], error.slug());
-        assert_eq!(document["error"]["message"], error.to_string());
-        assert_eq!(
-            document["error"]["causes"],
-            serde_json::json!(["the disk is full"])
+            error.rendered(),
+            concat!(
+                "[error] release archive contents are invalid: expected exactly one binary, README.md, and LICENSE.md member\n\n",
+                "    code: update_archive_invalid\n",
+                "    hint: retry `rift update`\n",
+            )
         );
     }
 

@@ -1028,11 +1028,14 @@ mod tests {
         assert_eq!(crate::cli_code(&refused), "index_sync_served");
         let error = crate::CliError::Index(refused);
         let rendered = error.rendered();
-        assert!(
-            rendered.starts_with("rift: error[index_sync_served]: "),
-            "{rendered}"
+        assert_eq!(
+            rendered,
+            concat!(
+                "[error] a rift server serves this workspace and did not take the sync: detail the server is starting and has not published its address yet\n\n",
+                "    code: index_sync_served\n",
+                "    hint: wait until `rift server status` reports serving and retry, or run `rift server stop` and sync again\n",
+            )
         );
-        assert!(rendered.contains("`rift server stop`"), "{rendered}");
         let other = errors::mcp::election_storage_failed()
             .operation("read")
             .path(root.path())

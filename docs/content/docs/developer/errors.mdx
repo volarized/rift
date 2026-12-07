@@ -42,6 +42,29 @@ server did not answer within the proxy's budget, and a server that is still buil
 start. A resource read refusal, such as an unknown resource URI, carries a code and a message and
 no `data`.
 
+## CLI failures
+
+Human CLI failures go to stderr. A terminal shows a red `×` headline and one branch per
+cause: `├─▶`, then `╰─▶` for the last cause. A blank line separates the tree from the
+indented `code:` line and the green `hint:` line. The hint uses the error's registered
+action and is omitted when the action is empty.
+
+Piped and other non-terminal output uses `[error]`, ASCII branches, and no color,
+including with `--color always`. Terminals without glyph support also use the ASCII form:
+
+```text
+[error] Failed to synchronize workspace
+|-> Another process is already serving this workspace.
+`-> Could not acquire exclusive server lock.
+
+    code: index_sync_failed
+    hint: Connect to the running server or stop it first.
+```
+
+Errors without causes omit the branches. Verbose output uses the same tree, without debug
+fields or stack traces. JSON failures keep the existing document with `command` and
+`error` fields, including the code, slug, message, and causes.
+
 ## Registry
 
 <ErrorRegistry />

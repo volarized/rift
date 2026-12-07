@@ -93,7 +93,8 @@ impl McpFailure {
     }
 
     /// The registered error this failure carries.
-    pub(crate) fn registered(&self) -> &RiftError {
+    #[must_use]
+    pub fn registered(&self) -> &RiftError {
         &self.error
     }
 
