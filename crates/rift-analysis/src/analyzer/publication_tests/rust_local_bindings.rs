@@ -56,8 +56,17 @@ fn declaration_at<'publication>(
 
 #[test]
 fn package_rust_match_scrutinee_call_arguments_publish_exact_local_reads() {
-    for scrutinee in ["Some(x)", "Some(Some(x))"] {
-        let source = format!("pub fn choose() {{ let x = 1; match {scrutinee} {{ _ => () }} }}");
+    for statement in [
+        "match Some(x) { _ => () }",
+        "match Some(Some(x)) { _ => () }",
+        "match Some(take(x)) { _ => () }",
+        "if let Some(_) = Some(x) {}",
+        "while let Some(_) = Some(x) { break; }",
+        "take(x);",
+    ] {
+        let source = format!(
+            "pub fn take(_: i32) -> i32 {{ 0 }} pub fn choose() {{ let x = 1; {statement} }}"
+        );
         let result = analyze(&source);
         let binding = declaration_at(&result, &source, "x = 1");
         let start = position(&source, "x)");

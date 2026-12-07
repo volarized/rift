@@ -90,15 +90,14 @@ impl<'source> Index<'source> {
                 result.record_unit_kind(file.document.placement.unit(), None, EdgeKind::Reads);
                 continue;
             };
-            let mut pattern_lookup = read.pattern;
+            let (mut pattern_lookup, mut plain_let) = (read.pattern, false);
             let bare = match parts.as_slice() {
                 [name] => {
-                    let (binding, pattern) = if let Some(Some(binding)) = plain_binding {
-                        (binding, true)
-                    } else {
-                        file.rust_pattern_value_binding(name, position, read.pattern, work)
+                    let binding;
+                    (binding, pattern_lookup, plain_let) = match plain_binding {
+                        Some(Some(binding)) => (binding, true, true),
+                        _ => file.rust_pattern_value_binding(name, position, read.pattern, work),
                     };
-                    pattern_lookup = pattern;
                     let narrowed = match &binding {
                         Binding::Found(binding) => Some(binding.scope),
                         _ => None,
@@ -154,9 +153,9 @@ impl<'source> Index<'source> {
                     let target = self
                         .rust()
                         .value_read_target(file, read, &parts, bare, work);
-                    // A bare pattern name that names no visible constant introduces a
-                    // binding, so it and the uses of that binding are not reads.
-                    if target.is_none() && pattern_lookup && missing {
+                    // A bare pattern or plain let name that names no visible constant binds,
+                    // so it and the uses of that binding are not reads.
+                    if target.is_none() && pattern_lookup && (missing || plain_let) {
                         continue;
                     }
                     target
@@ -362,32 +361,34 @@ impl<'source> File<'source> {
         (read.pattern && read.range == name).then_some(read)
     }
 
+    /// The binding a bare value name reads, whether it was looked up as a pattern, and
+    /// whether a plain let name led to it.
     fn rust_pattern_value_binding(
         &self,
         name: &str,
         position: u64,
         mut pattern: bool,
         work: &mut Work,
-    ) -> (Binding<'source>, bool) {
+    ) -> (Binding<'source>, bool, bool) {
         let binding = self.binding(name, position, shadows_value, work);
         if let Binding::Found(candidate) = &binding {
             if self
                 .target_at(candidate.name)
                 .is_some_and(|target| target.symbol.is_rust_local_binding())
             {
-                return (binding, false);
+                return (binding, false, false);
             }
             let read = self.rust_pattern_read(candidate.name);
             if read.is_some_and(|read| read.plain_let) {
                 return match self.rust_plain_let_binding(name, candidate.name.start, work) {
-                    Some(value) => (value, true),
-                    None => (binding, false),
+                    Some(value) => (value, true, true),
+                    None => (binding, false, false),
                 };
             }
             pattern |= read.is_some();
         }
         if !pattern {
-            return (binding, false);
+            return (binding, false, false);
         }
         // A syntactic identifier pattern can name an enclosing constant instead of
         // introducing a binding. Resolve past those candidate declarations first.
@@ -402,7 +403,7 @@ impl<'source> File<'source> {
             },
             work,
         );
-        (binding, true)
+        (binding, true, false)
     }
 
     pub(in crate::static_resolution) fn rust_macro_statics(
