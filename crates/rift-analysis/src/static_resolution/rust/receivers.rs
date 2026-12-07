@@ -7,6 +7,8 @@
 
 mod standard;
 
+use std::collections::BTreeMap;
+
 use rift_syntax::{ByteRange, RustKeyword, RustStdName, RustSymbolKind, StaticBindingKind};
 
 use super::references::split_top_level;
@@ -107,8 +109,15 @@ impl<'source> Namespaces<'source> {
                 continue;
             }
             let mut admits = true;
+            let mut bindings = BTreeMap::new();
             for (&argument, &parameter) in arguments.iter().zip(&parameters) {
-                if !self.same_argument((site.0, argument), (declared, parameter), work)? {
+                if !self.same_argument(
+                    (site.0, argument),
+                    (declared, parameter),
+                    &mut bindings,
+                    work,
+                    RECEIVER_DEPTH_MAX,
+                )? {
                     admits = false;
                     break;
                 }
@@ -120,39 +129,92 @@ impl<'source> Namespaces<'source> {
         selected
     }
 
-    fn same_argument(
-        &self,
-        site: (&File<'source>, ByteRange),
-        declared: (&File<'source>, ByteRange),
+    /// Match type structure, binding each impl parameter to one concrete site type.
+    fn same_argument<'index>(
+        &'index self,
+        site: (&'index File<'source>, ByteRange),
+        declared: (&'index File<'source>, ByteRange),
+        bindings: &mut BTreeMap<String, (&'index File<'source>, ByteRange)>,
         work: &mut Work,
+        depth: usize,
     ) -> Option<bool> {
-        let arguments = argument_tokens(site.0, site.1, work)?;
-        // Unknown arguments cannot select even a blanket implementation.
-        for &argument in &arguments {
-            let text = site.0.text(argument)?;
-            if RustKeyword::Placeholder.matches(text) || type_parameter(site.0, argument, work) {
-                return None;
+        if depth == 0 || !work.charge() {
+            return None;
+        }
+        let normalized = self.argument_type(site, work)?;
+        // Unknown arguments cannot select even a blanket implementation, including when
+        // an alias would erase an unknown argument from the written type.
+        for (file, range) in [site, normalized] {
+            for argument in argument_tokens(file, range, work)? {
+                let text = file.text(argument)?;
+                if RustKeyword::Placeholder.matches(text) || type_parameter(file, argument, work) {
+                    return None;
+                }
             }
         }
+        let site = normalized;
+        let declared = self.argument_type(declared, work)?;
         if type_parameter(declared.0, declared.1, work) {
+            let name = declared.0.text(declared.1)?.to_owned();
+            if let Some(previous) = bindings.get(&name).copied() {
+                return self.same_argument(site, previous, bindings, work, depth - 1);
+            }
+            bindings.insert(name, site);
             return Some(true);
         }
-        let parameters = argument_tokens(declared.0, declared.1, work)?;
+        let (left_refs, left) = split_references(site.0.text(site.1)?);
+        let (right_refs, right) = split_references(declared.0.text(declared.1)?);
+        if left_refs != right_refs {
+            return Some(false);
+        }
+        if !left_refs.is_empty() {
+            return self.same_argument(
+                (site.0, subrange(site.0, site.1, left)?),
+                (declared.0, subrange(declared.0, declared.1, right)?),
+                bindings,
+                work,
+                depth - 1,
+            );
+        }
+        let arguments = argument_structure(site.0, site.1, work)?;
+        let parameters = argument_structure(declared.0, declared.1, work)?;
         if arguments.len() != parameters.len() {
             return Some(false);
         }
-        for (&argument, &parameter) in arguments.iter().zip(&parameters) {
-            if !work.charge() {
-                return None;
-            }
-            let left = self.edge_type_target(site.0, argument, work);
-            let right = self.edge_type_target(declared.0, parameter, work);
-            let equal = match (left, right) {
-                (Some(left), Some(right)) => {
-                    left.file.path == right.file.path
-                        && left.symbol.item_range == right.symbol.item_range
+        for (argument, parameter) in arguments.iter().zip(&parameters) {
+            let equal = match (argument, parameter) {
+                (ArgumentPart::Group(left, arguments), ArgumentPart::Group(right, parameters)) => {
+                    if left != right || arguments.len() != parameters.len() {
+                        false
+                    } else {
+                        let mut equal = true;
+                        for (&argument, &parameter) in arguments.iter().zip(parameters) {
+                            if !self.same_argument(
+                                (site.0, argument),
+                                (declared.0, parameter),
+                                bindings,
+                                work,
+                                depth - 1,
+                            )? {
+                                equal = false;
+                                break;
+                            }
+                        }
+                        equal
+                    }
                 }
-                (None, None) => site.0.text(argument)? == declared.0.text(parameter)?,
+                (ArgumentPart::Token(argument), ArgumentPart::Token(parameter)) => {
+                    let left = self.edge_type_target(site.0, *argument, work);
+                    let right = self.edge_type_target(declared.0, *parameter, work);
+                    match (left, right) {
+                        (Some(left), Some(right)) => {
+                            left.file.path == right.file.path
+                                && left.symbol.item_range == right.symbol.item_range
+                        }
+                        (None, None) => site.0.text(*argument)? == declared.0.text(*parameter)?,
+                        _ => false,
+                    }
+                }
                 _ => false,
             };
             if !equal {
@@ -160,6 +222,40 @@ impl<'source> Namespaces<'source> {
             }
         }
         Some(true)
+    }
+
+    /// Follow aliases in their declaration scope before comparing the written type.
+    fn argument_type<'index>(
+        &'index self,
+        mut site: (&'index File<'source>, ByteRange),
+        work: &mut Work,
+    ) -> Option<(&'index File<'source>, ByteRange)> {
+        for _ in 0..RECEIVER_DEPTH_MAX {
+            if !work.charge() {
+                return None;
+            }
+            if RustKeyword::SelfType.matches(site.0.text(site.1)?) {
+                site.1 = super::enclosing_inherent_impl(site.0, site.1.start, work)?.type_path;
+                // The impl's path range can omit its generic arguments.
+                if let Some(arguments) = arguments_after(site.0, site.1, work) {
+                    site.1.end = arguments.end.checked_add(1)?;
+                }
+                continue;
+            }
+            let Some(alias) = self.type_alias(site.0, site.1.start, site.0.text(site.1)?, work)
+            else {
+                return Some(site);
+            };
+            let file = self.source_files.get(alias.file.path.as_str())?;
+            site = (
+                file,
+                file.declared_types
+                    .get(&alias.symbol.name_range?)
+                    .copied()
+                    .flatten()?,
+            );
+        }
+        None
     }
 
     /// The package method `member` names on a receiver of `owner`.
@@ -673,6 +769,9 @@ impl ArgumentSite {
                 let StaticBindingKind::RustReceiver { type_path } = binding.kind else {
                     return None;
                 };
+                if RustKeyword::SelfType.matches(file.text(type_path)?) {
+                    return Self::Enclosing.arguments(file, type_path.start, work);
+                }
                 arguments_after(file, type_path, work)
             }
             Self::Enclosing => {
@@ -729,6 +828,80 @@ fn argument_ranges(file: &File<'_>, range: ByteRange) -> Option<Vec<ByteRange>> 
             })
         })
         .collect()
+}
+
+/// Delimited type arguments retain their recursive structure.
+enum ArgumentPart {
+    Token(ByteRange),
+    Group(char, Vec<ByteRange>),
+}
+
+fn subrange(file: &File<'_>, range: ByteRange, text: &str) -> Option<ByteRange> {
+    let offset = file
+        .text(range)?
+        .as_bytes()
+        .subslice_range(text.as_bytes())?;
+    Some(ByteRange {
+        start: range.start.checked_add(u64::try_from(offset.start).ok()?)?,
+        end: range.start.checked_add(u64::try_from(offset.end).ok()?)?,
+    })
+}
+
+fn argument_structure(
+    file: &File<'_>,
+    range: ByteRange,
+    work: &mut Work,
+) -> Option<Vec<ArgumentPart>> {
+    let tokens = argument_tokens(file, range, work)?;
+    let mut parts = Vec::new();
+    let mut index = 0;
+    while let Some(&token) = tokens.get(index) {
+        let text = file.text(token)?;
+        let close = match text {
+            "<" => Some('>'),
+            "(" => Some(')'),
+            "[" => Some(']'),
+            _ => None,
+        };
+        if let Some(close) = close {
+            let open = text.chars().next()?;
+            let mut nesting = 1usize;
+            let mut end = index + 1;
+            while let Some(&next) = tokens.get(end) {
+                if !work.charge() {
+                    return None;
+                }
+                let written = file.text(next)?;
+                if written.starts_with(open) {
+                    nesting += 1;
+                }
+                let arrow = close == '>' && end > 0 && file.text(tokens[end - 1]) == Some("-");
+                if written.starts_with(close) && !arrow {
+                    nesting -= 1;
+                }
+                if nesting == 0 {
+                    break;
+                }
+                end += 1;
+            }
+            let last = *tokens.get(end)?;
+            parts.push(ArgumentPart::Group(
+                open,
+                argument_ranges(
+                    file,
+                    ByteRange {
+                        start: token.end,
+                        end: last.start,
+                    },
+                )?,
+            ));
+            index = end + 1;
+        } else {
+            parts.push(ArgumentPart::Token(token));
+            index += 1;
+        }
+    }
+    Some(parts)
 }
 
 fn type_parameter(file: &File<'_>, range: ByteRange, work: &mut Work) -> bool {

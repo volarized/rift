@@ -12,7 +12,6 @@ use rift_syntax::{
 use super::super::external::RUST_RUNTIME_CRATES;
 use super::super::replay::Recovered;
 use super::super::{Bindings, ExternalOccurrence, Index, StaticResolution};
-use super::receivers::ArgumentSite;
 use super::{Binding, ExternCallee, File, Namespace, Namespaces, Target, Work, is_type_binding};
 use crate::EnclosingDefinitions;
 
@@ -217,7 +216,7 @@ impl<'source> Namespaces<'source> {
             path.push(module.first()?.clone());
             path.extend(tail.iter().map(|part| (*part).to_owned()));
             return self
-                .extern_local_callee(file, position, &path, work)
+                .extern_local_callee(file, call, &path, work)
                 .map(ExternCallee::Local);
         }
         if !RUST_RUNTIME_CRATES.contains(&spelling) {
@@ -308,10 +307,11 @@ impl<'source> Namespaces<'source> {
     pub(super) fn extern_local_callee(
         &self,
         file: &File<'source>,
-        position: u64,
+        call: &StaticCall,
         path: &[String],
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        let position = call.range.start;
         self.lookup(file, position, path, Namespace::Value, work)
             .or_else(|| {
                 self.lookup(file, position, path, Namespace::Type, work)
@@ -324,7 +324,11 @@ impl<'source> Namespaces<'source> {
                     file,
                     position,
                     (receiver, member),
-                    ArgumentSite::Unknown,
+                    super::owner_site(
+                        file,
+                        call.callee_range,
+                        &super::path_segments(file.text(call.callee_range)?, work)?,
+                    ),
                     work,
                 )
             })

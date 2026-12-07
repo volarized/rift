@@ -762,6 +762,21 @@ fn disjoint_implementation_calls_with_unknown_or_overlapping_arguments_stay_unre
             "pub fn read(s: Slot<u8>) { s.written(); }",
             "s.written",
         ),
+        (
+            "impl<T> Slot<Vec<T>> { pub fn written(&self) {} } impl Slot<Vec<u8>> { pub fn written(&self) {} }",
+            "pub fn read(s: Slot<Vec<u8>>) { s.written(); }",
+            "s.written",
+        ),
+        (
+            "impl<T> Slot<Vec<T>> { pub fn written(&self) {} } impl Slot<u8> { pub fn written(&self) {} }",
+            "pub fn read<T>(s: Slot<Vec<T>>) { s.written(); }",
+            "s.written",
+        ),
+        (
+            "type Byte = Other; type Other = Byte; impl Slot<u8> { pub fn written(&self) {} } impl Slot<u16> { pub fn written(&self) {} }",
+            "pub fn read(s: Slot<Byte>) { s.written(); }",
+            "s.written",
+        ),
     ] {
         let source = format!("pub struct Slot<T>(T); {implementations} {body}");
         let analysis = fixture::package_result_with_metadata(
@@ -868,4 +883,116 @@ fn disjoint_implementation_facets_use_lifetimes_declarations_and_spaced_argument
             "{source}"
         );
     }
+}
+
+fn assert_argument_facet(source: &str, site: &str, declaration: &str) {
+    let analysis = fixture::package_result_with_metadata(
+        ShippedLanguage::Rust,
+        vec![("src/lib.rs", source)],
+        None,
+        Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+    )
+    .expect("Rust package");
+    let publication = analysis.publication();
+    let methods = publication
+        .declarations
+        .iter()
+        .filter(|row| row.symbol.as_str() == format!("{ROOT}#Slot/get"))
+        .collect::<Vec<_>>();
+    assert_eq!(methods.len(), 2);
+    let selected = methods
+        .iter()
+        .find(|row| row.source == declaration)
+        .expect("matching method");
+    let start = u64::try_from(source.find(site).expect("call")).expect("call offset");
+    let end = start + u64::try_from(site.len()).expect("call length");
+    let calls = publication
+        .edges
+        .iter()
+        .filter(|edge| {
+            edge.kinds == [EdgeKind::Calls]
+                && edge.occurrence.as_ref().is_some_and(|occurrence| {
+                    occurrence.unit == selected.unit
+                        && start <= occurrence.range.start
+                        && occurrence.range.end <= end
+                })
+        })
+        .collect::<Vec<_>>();
+    let [edge] = calls.as_slice() else {
+        panic!("one published call of {site}: {calls:?}")
+    };
+    assert_eq!(edge.to, selected.symbol);
+    let target = edge.target_facet.as_ref().expect("selected facet");
+    assert_eq!(target.unit, selected.unit);
+    assert_eq!(target.range, selected.range);
+    for other in methods.iter().filter(|row| row.range != selected.range) {
+        assert!(
+            !publication
+                .edges
+                .iter()
+                .any(|edge| edge.kinds == [EdgeKind::Calls]
+                    && edge.target_facet.as_ref().is_some_and(
+                        |facet| facet.unit == other.unit && facet.range == other.range
+                    )),
+            "non-matching facet receives no calls"
+        );
+    }
+}
+
+#[test]
+fn argument_facet_nested_type_parameter() {
+    assert_argument_facet(
+        "pub struct Slot<T>(T); impl<T> Slot<Vec<T>> { pub fn get(&self) -> u8 { 1 } } impl Slot<u16> { pub fn get(&self) -> u8 { 2 } } pub fn read(x: Slot<Vec<u8>>) { x.get(); }",
+        "x.get()",
+        "pub fn get(&self) -> u8 { 1 }",
+    );
+}
+
+#[test]
+fn argument_facet_type_alias() {
+    assert_argument_facet(
+        "pub struct Slot<T>(T); type Byte = u8; impl Slot<u8> { pub fn get(&self) -> u8 { 1 } } impl Slot<u16> { pub fn get(&self) -> u8 { 2 } } pub fn read(x: Slot<Byte>) { x.get(); }",
+        "x.get()",
+        "pub fn get(&self) -> u8 { 1 }",
+    );
+}
+
+#[test]
+fn argument_facet_self_typed_receiver() {
+    assert_argument_facet(
+        "pub struct Slot<T>(T); impl Slot<u8> { pub fn get(&self) -> u8 { 1 } pub fn read(x: &Self) { x.get(); } } impl Slot<u16> { pub fn get(&self) -> u8 { 2 } }",
+        "x.get()",
+        "pub fn get(&self) -> u8 { 1 }",
+    );
+}
+
+#[test]
+fn argument_facet_extern_crate_turbofish() {
+    assert_argument_facet(
+        "extern crate self as facade; pub struct Slot<T>(T); impl Slot<u8> { pub fn get() -> u8 { 1 } } impl Slot<u16> { pub fn get() -> u8 { 2 } } pub fn read() { facade::Slot::<u8>::get(); }",
+        "facade::Slot::<u8>::get()",
+        "pub fn get() -> u8 { 1 }",
+    );
+}
+
+#[test]
+fn argument_facet_nested_bindings_are_consistent() {
+    for (argument, declaration) in [
+        ("(Vec<u8>, Vec<u8>)", "pub fn get(&self) -> u8 { 1 }"),
+        ("(u8, u16)", "pub fn get(&self) -> u8 { 2 }"),
+    ] {
+        let source = format!(
+            "pub struct Slot<T>(T); impl<T> Slot<(T, T)> {{ pub fn get(&self) -> u8 {{ 1 }} }} impl Slot<(u8, u16)> {{ pub fn get(&self) -> u8 {{ 2 }} }} pub fn read(x: Slot<{argument}>) {{ x.get(); }}"
+        );
+        assert_argument_facet(&source, "x.get()", declaration);
+    }
+}
+
+#[test]
+fn argument_facet_aliases_use_their_declaration_scope() {
+    assert_argument_facet(
+        "pub struct Slot<T>(T); mod types { type Inner = u8; pub type Byte = Inner; } use types::Byte; type Inner = u16; impl Slot<u8> { pub fn get(&self) -> u8 { 1 } } impl Slot<u16> { pub fn get(&self) -> u8 { 2 } } pub fn read(x: Slot<Byte>) { x.get(); }",
+        "x.get()",
+        "pub fn get(&self) -> u8 { 1 }",
+    );
 }

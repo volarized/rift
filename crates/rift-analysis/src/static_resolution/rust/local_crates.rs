@@ -133,7 +133,7 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         head.clone_from(target);
-        self.extern_local_callee(file, position, &path, work)
+        self.extern_local_callee(file, call, &path, work)
     }
 }
 
