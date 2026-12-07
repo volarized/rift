@@ -1369,7 +1369,8 @@ mod tests {
         Ok(())
     }
 
-    /// A workspace whose repository index cannot open is refused, never served.
+    /// A workspace whose repository index cannot open is refused, never served, and the
+    /// refusal releases its store lease.
     #[tokio::test]
     async fn a_workspace_whose_repository_index_cannot_open_is_refused()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1392,6 +1393,14 @@ mod tests {
                 "workspace build failed"
             )
         );
+        // The storage threads hold the lease until they end, shortly after the refusal.
+        let released = tokio::time::timeout(STEP_MAX, async {
+            while super::claim(&root).is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(released.is_ok(), "a refused build releases the store lease");
         Ok(())
     }
 
