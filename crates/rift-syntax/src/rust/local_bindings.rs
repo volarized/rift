@@ -546,11 +546,11 @@ fn receiver_reference(
         || K::TryExpression.matches(parent.kind)
         || K::AwaitExpression.matches(parent.kind)
         || K::FieldInitializer.matches(parent.kind)
-        || parent.kind == "cast_expression")
-        .then_some(StaticReference {
-            target: element.range,
-            role: ReferenceRole::Read,
-        })
+        || K::TypeCastExpression.matches(parent.kind))
+    .then_some(StaticReference {
+        target: element.range,
+        role: ReferenceRole::Read,
+    })
 }
 
 fn opaque_names<'source>(

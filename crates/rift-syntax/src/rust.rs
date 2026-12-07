@@ -399,6 +399,8 @@ grammar_kinds! {
     ReferenceExpression => "reference_expression",
     /// Grammar node `parenthesized_expression`.
     ParenthesizedExpression => "parenthesized_expression",
+    /// A cast using the `as` operator.
+    TypeCastExpression => "type_cast_expression",
     /// Grammar node `tuple_expression`.
     TupleExpression => "tuple_expression",
     /// Grammar node `array_expression`.
