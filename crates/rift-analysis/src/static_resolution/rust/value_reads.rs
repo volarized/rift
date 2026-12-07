@@ -7,7 +7,7 @@ use rift_core::ReferenceRole;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_syntax::{ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticRustValueRead};
 
-use super::{Namespace, Namespaces, is_value_binding, path_segments};
+use super::{Namespace, Namespaces, is_value_binding, path_segments, unproved_read};
 use crate::static_resolution::{Binding, File, Index, StaticResolution, Target, Work};
 
 impl<'source> Index<'source> {
@@ -74,7 +74,7 @@ impl<'source> Index<'source> {
                 return;
             }
             let position = read.range.start;
-            if file.conditional(read.range, work) || file.blocked(position, work) {
+            if unproved_read(file, read.range, work) {
                 continue;
             }
             let Some(text) = file.text(read.range) else {

@@ -821,6 +821,9 @@ impl<'source> Index<'source> {
         value: bool,
         work: &mut Work,
     ) -> Option<rift_protocol::identity::SymbolFqdn> {
+        if super::rust::unproved_read(file, range, work) {
+            return None;
+        }
         let text = file.text(range)?;
         let text = without_generic_arguments(text, work)?;
         let parts = self

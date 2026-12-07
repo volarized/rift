@@ -34,6 +34,15 @@ pub(super) use imports::Imports;
 pub(super) use members::PreparedMembers;
 pub(super) use returns::PreparedReturns;
 
+/// Whether the binding or item used at `read` cannot be proved: it lies in
+/// an inactive or unsupported region, or in a scope where a replaced prelude attribute
+/// expands and an added item can take the name.
+pub(super) fn unproved_read(file: &File<'_>, read: ByteRange, work: &mut Work) -> bool {
+    file.conditional(read, work)
+        || file.blocked(read.start, work)
+        || file.document.placement.rust_replaced_scope_encloses(read)
+}
+
 pub(super) enum ExternCallee<'source> {
     Local(Target<'source>),
     Runtime(Vec<String>),
@@ -132,7 +141,7 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if file.conditional(range, work) {
+        if unproved_read(file, range, work) {
             return None;
         }
         self.module(file, range.start, work)?;
@@ -812,7 +821,7 @@ impl<'source> Namespaces<'source> {
         if depth == 0 {
             return None;
         }
-        if file.conditional(call.range, work) {
+        if unproved_read(file, call.range, work) {
             return None;
         }
         self.module(file, call.range.start, work)?;

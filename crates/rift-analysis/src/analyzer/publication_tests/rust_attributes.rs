@@ -924,6 +924,72 @@ fn package_rust_same_file_shadowing_restricts_only_the_attribute_scope() {
 }
 
 #[test]
+fn package_rust_replaced_attribute_scopes_drop_unproved_item_uses() {
+    let uses = "    c;\n    s;\n    helper;\n    helper();\n    Unit;\n    let _: Unit;\n";
+    let body = format!(
+        "const c: u8 = 0;\nstatic s: u8 = 0;\nfn helper() {{}}\nstruct Unit;\npub fn around() {{\n{uses}    {{\n        #[test]\n        fn probe() {{}}\n{uses}    }}\n{uses}}}\n"
+    );
+    let same = format!("{TEST_MACRO}{body}");
+    let textual = format!("{TEST_MACRO}mod child;\n");
+    for (files, module, offset) in [
+        (
+            vec![("src/lib.rs", same.as_str())],
+            ROOT.to_owned(),
+            TEST_MACRO.len(),
+        ),
+        (
+            vec![
+                ("src/lib.rs", textual.as_str()),
+                ("src/child.rs", body.as_str()),
+            ],
+            format!("{ROOT}/child"),
+            0,
+        ),
+        (
+            vec![
+                ("src/lib.rs", "#[macro_use]\nmod defs;\nmod child;\n"),
+                ("src/defs.rs", TEST_MACRO),
+                ("src/child.rs", body.as_str()),
+            ],
+            format!("{ROOT}/child"),
+            0,
+        ),
+    ] {
+        let result = analyze(&files);
+        let starts = body
+            .match_indices(uses)
+            .map(|(start, _)| start + offset)
+            .collect::<Vec<_>>();
+        for (kind, target, token) in [
+            (EdgeKind::Reads, "c", "c;"),
+            (EdgeKind::Reads, "s", "s;"),
+            (EdgeKind::Reads, "helper", "helper;"),
+            (EdgeKind::Calls, "helper", "helper()"),
+            (EdgeKind::Reads, "Unit", "Unit;"),
+            (EdgeKind::HasType, "Unit", "Unit;\n"),
+        ] {
+            let token_offset = if kind == EdgeKind::HasType {
+                uses.rfind(token).expect("type use")
+            } else {
+                uses.find(token).expect("value use")
+            };
+            let expected = [starts[0], starts[2]]
+                .map(|start| u64::try_from(start + token_offset).expect("source offset"));
+            let mut actual = result
+                .edges
+                .iter()
+                .filter(|edge| {
+                    edge.kinds == [kind] && edge.to.as_str() == format!("{module}#{target}")
+                })
+                .filter_map(|edge| edge.occurrence.as_ref().map(|site| site.range.start))
+                .collect::<Vec<_>>();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{module}: {kind:?} {target}");
+        }
+    }
+}
+
+#[test]
 fn package_rust_shared_projections_keep_the_same_shadowed_explicit_locals() {
     let body = "#[test]\npub fn choose(x: u8) -> u8 {\n    let z = x;\n    let mut y = z;\n    let mut y = y;\n    y\n}\n";
     let primary = analyze(&[
