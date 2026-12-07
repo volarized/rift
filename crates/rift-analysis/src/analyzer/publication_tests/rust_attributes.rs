@@ -739,12 +739,60 @@ fn package_rust_macro_use_modules_with_unproved_exports_shadow_prelude_attribute
     assert_choose(&result, CHILD_TEST, &format!("{ROOT}/child#choose"));
 }
 
+/// Locals and reads of `function`, relative to its file: ranges from `offset`, symbols
+/// below the function.
+fn relative(
+    publication: &PackagePublication,
+    function: &str,
+    offset: usize,
+) -> [Vec<(u64, u64, String)>; 2] {
+    let offset = u64::try_from(offset).expect("source offset");
+    [locals(publication, function), reads(publication, function)].map(|rows| {
+        rows.into_iter()
+            .map(|(start, end, symbol)| {
+                let symbol = symbol.strip_prefix(function).expect("owned symbol");
+                (start - offset, end - offset, symbol.to_owned())
+            })
+            .collect()
+    })
+}
+
 #[test]
-fn package_rust_cross_file_shadowing_drops_explicit_locals_too() {
-    let body = "#[test]\npub fn choose(x: u8) -> u8 {\n    let mut y = x;\n    y\n}\n";
-    let root = format!("{TEST_MACRO}mod child;\n");
-    let result = analyze(&[("src/lib.rs", &root), ("src/child.rs", body)]);
-    let owner = format!("{ROOT}/child#choose");
-    assert_eq!(locals(&result, &owner), []);
-    assert_eq!(reads(&result, &owner), []);
+fn package_rust_cross_file_shadowing_keeps_the_same_explicit_locals() {
+    let body = "#[test]\npub fn choose(x: u8) -> u8 {\n    let z = x;\n    let mut y = z;\n    let mut y = y;\n    y\n}\n";
+    let same = format!("{TEST_MACRO}{body}");
+    let result = analyze(&[("src/lib.rs", &same)]);
+    let expected = relative(&result, &format!("{ROOT}#choose"), TEST_MACRO.len());
+    let first = at(body, "y = z");
+    let second = at(body, "y = y");
+    assert_eq!(
+        expected,
+        [
+            vec![
+                (first, first + 1, "/y%23explicit0".to_owned()),
+                (second, second + 1, "/y%23explicit1".to_owned()),
+            ],
+            vec![],
+        ]
+    );
+    let textual = format!("{TEST_MACRO}mod child;\n");
+    for files in [
+        vec![("src/lib.rs", textual.as_str()), ("src/child.rs", body)],
+        vec![
+            ("src/lib.rs", "#[macro_use]\nmod defs;\nmod child;\n"),
+            ("src/defs.rs", TEST_MACRO),
+            ("src/child.rs", body),
+        ],
+        vec![
+            (
+                "src/lib.rs",
+                "#[macro_use] extern crate custom;\nmod child;\n",
+            ),
+            ("src/child.rs", body),
+        ],
+    ] {
+        let result = analyze(&files);
+        let owner = format!("{ROOT}/child#choose");
+        assert_eq!(relative(&result, &owner, 0), expected, "{files:?}");
+    }
 }

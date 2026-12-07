@@ -930,6 +930,54 @@ fn encloses(scopes: &[rift_syntax::ByteRange], range: rift_syntax::ByteRange) ->
         .is_some_and(|scope| scope.encloses(range))
 }
 
+/// Path components of a file's local bindings under the crate's prelude shadowing.
+///
+/// Macros from other files of the crate can replace a prelude attribute macro, which
+/// then expands like any other attribute macro: locals in its scope are unproved.
+/// Syntax analysis names a file's locals without its crate, so `let mut` locals carry
+/// the plain identity. As in a file that holds the macro itself, they keep their
+/// explicit identity there, numbered per owner and name, and the others are dropped.
+struct LocalComponents<'syntax> {
+    shadowed: Vec<rift_syntax::ByteRange>,
+    mutable: &'syntax [rift_syntax::ByteRange],
+    explicit: BTreeMap<(&'syntax str, &'syntax str), usize>,
+}
+
+impl<'syntax> LocalComponents<'syntax> {
+    fn new(syntax: &'syntax SyntaxFacts, prelude: rift_syntax::RustPreludeMacros) -> Self {
+        let shadowed = shadowed_scopes(syntax, prelude);
+        let mutable = syntax
+            .static_facts()
+            .filter(|_| !shadowed.is_empty())
+            .map_or(&[][..], rift_syntax::StaticFacts::rust_mutable_locals);
+        Self {
+            shadowed,
+            mutable,
+            explicit: BTreeMap::new(),
+        }
+    }
+
+    /// The published component of `symbol`, a local binding; `None` when it is unproved.
+    fn component(&mut self, symbol: &'syntax rift_syntax::SyntaxSymbol) -> Option<String> {
+        let ordinal = match symbol.container.as_deref() {
+            Some(owner) if self.mutable.binary_search(&symbol.item_range).is_ok() => {
+                let next = self.explicit.entry((owner, &symbol.name)).or_insert(0);
+                *next += 1;
+                Some(*next - 1)
+            }
+            _ => None,
+        };
+        if symbol.is_rust_receiver_binding()
+            || symbol.is_rust_generic_parameter()
+            || symbol.is_rust_explicit_local_binding()
+            || !encloses(&self.shadowed, symbol.item_range)
+        {
+            return symbol.rust_local_binding_component().map(str::to_owned);
+        }
+        symbol.rust_explicit_local_component(ordinal?)
+    }
+}
+
 fn file_anchors(
     input: &ModulePlacementInput<'_>,
     syntax: &SyntaxFacts,
@@ -939,12 +987,7 @@ fn file_anchors(
         rift_syntax::RustPreludeMacros,
     ),
 ) -> BTreeMap<String, SymbolFqdn> {
-    // Macros from other files of the crate can replace a prelude attribute macro, which
-    // then expands like any other attribute macro: locals in its scope are unproved.
-    // Stricter than the same-file rule: syntax analysis names a file's locals without
-    // its crate, so explicit `mut` locals already carry the plain local identity here
-    // and are dropped with the rest rather than renamed.
-    let shadowed = shadowed_scopes(syntax, prelude);
+    let mut locals = LocalComponents::new(syntax, prelude);
     let supported = |symbol: &rift_syntax::SyntaxSymbol| {
         let Some(invocations) = syntax.macro_invocations() else {
             return true;
@@ -963,21 +1006,14 @@ fn file_anchors(
     let mut modules = std::collections::BTreeSet::new();
     for symbol in syntax.symbols().iter().filter(|symbol| supported(symbol)) {
         if symbol.is_rust_local_binding() {
-            if !symbol.is_rust_receiver_binding()
-                && !symbol.is_rust_generic_parameter()
-                && !symbol.is_rust_explicit_local_binding()
-                && encloses(&shadowed, symbol.item_range)
-            {
+            let Some(component) = locals.component(symbol) else {
                 continue;
-            }
+            };
             let Some(mut names) = symbol
                 .container
                 .as_deref()
                 .and_then(|owner| owner_path(owner, &owners))
             else {
-                continue;
-            };
-            let Some(component) = symbol.rust_local_binding_component() else {
                 continue;
             };
             if input.release_version().is_none()
@@ -988,7 +1024,7 @@ fn file_anchors(
             {
                 continue;
             }
-            names.push(component.to_owned());
+            names.push(component);
             let path = rust_symbol_path(namespace, &modules, &names);
             if let Ok(identity) =
                 SymbolFqdn::new(input.namespace().clone(), syntax.language(), &path)

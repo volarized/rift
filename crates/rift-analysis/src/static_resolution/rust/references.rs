@@ -170,14 +170,30 @@ impl<'source> Index<'source> {
             if !work.charge() {
                 return;
             }
-            if !symbol.is_rust_local_binding()
-                || file
-                    .document
-                    .placement
-                    .logical_identity(&symbol.qualified_name)
-                    .is_none()
-                || file.conditional(symbol.item_range, work)
+            if !symbol.is_rust_local_binding() {
+                continue;
+            }
+            let Some(identity) = file
+                .document
+                .placement
+                .logical_identity(&symbol.qualified_name)
+            else {
+                continue;
+            };
+            // Under an attribute that the crate replaces, a `let mut` local is placed with
+            // its explicit identity: a declaration without proved reads, as in a file
+            // that holds the macro itself.
+            if file
+                .facts
+                .rust_mutable_locals()
+                .binary_search(&symbol.item_range)
+                .is_ok()
+                && identity.path().declarations().last().map(String::as_str)
+                    != symbol.rust_local_binding_component()
             {
+                continue;
+            }
+            if file.conditional(symbol.item_range, work) {
                 continue;
             }
             let Some(range) = symbol.name_range else {
