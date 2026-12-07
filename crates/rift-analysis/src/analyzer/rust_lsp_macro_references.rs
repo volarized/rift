@@ -821,6 +821,16 @@ pub mod api {
             })
             .collect::<Vec<_>>();
         let root = "rift://symbol/cargo/beacon/~/rust/beacon/api";
+        assert!(
+            publication.edges.iter().all(|edge| {
+                edge.to.as_str() != format!("{root}#Produced/value")
+                    || edge.occurrence.as_ref().is_none_or(|occurrence| {
+                        (occurrence.range.start, occurrence.range.end)
+                            != (uncovered.occurrence.start(), uncovered.occurrence.end())
+                    })
+            }),
+            "static resolution leaves the field access uncovered"
+        );
         assert_eq!(
             edges,
             [(
