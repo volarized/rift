@@ -1394,7 +1394,18 @@ mod tests {
     #[tokio::test]
     async fn full_queue_and_worker_panic_keep_error_sources() {
         let directory = tempfile::tempdir().expect("fixture directory must open");
-        let (actor, driver) = driver(&directory.path().join("db"), Duration::from_millis(20)).await;
+        let (exited, has_exited) = oneshot::channel();
+        let sqlite = Arc::new(Sqlite::open(directory.path().join("db")));
+        let actor = DatabaseThread::spawn(
+            DatabaseName::Index,
+            Arc::clone(&sqlite),
+            1,
+            Duration::from_millis(20),
+            Some(Arc::new(ExitSignal(Some(exited)))),
+        )
+        .await
+        .expect("SQLite worker must start");
+        let driver = SqliteThreadDriver::new(sqlite, Arc::clone(&actor));
         let (started, is_started) = oneshot::channel();
         let (release, released) = oneshot::channel();
         actor
@@ -1429,6 +1440,9 @@ mod tests {
             .await
             .expect_err("worker panic must close pending driver requests");
         assert!(std::error::Error::source(&error).is_some());
+        has_exited
+            .await
+            .expect("panicked worker must drop its owner");
         let error = actor
             .shutdown(Instant::now() + Duration::from_secs(1))
             .await
@@ -1441,11 +1455,11 @@ mod tests {
     }
 
     /// Sends on the held channel when the worker thread drops it as it ends.
-    struct ExitSignal(std::sync::Mutex<Option<oneshot::Sender<()>>>);
+    struct ExitSignal(Option<oneshot::Sender<()>>);
 
     impl Drop for ExitSignal {
         fn drop(&mut self) {
-            if let Some(exited) = self.0.lock().ok().and_then(|mut sender| sender.take()) {
+            if let Some(exited) = self.0.take() {
                 let _ = exited.send(());
             }
         }
@@ -1480,7 +1494,7 @@ mod tests {
             Arc::new(Sqlite::open(directory.path().join("panicked"))),
             1,
             Duration::from_secs(1),
-            Some(Arc::new(ExitSignal(std::sync::Mutex::new(Some(exited))))),
+            Some(Arc::new(ExitSignal(Some(exited)))),
         )
         .await
         .expect("SQLite worker must start");
