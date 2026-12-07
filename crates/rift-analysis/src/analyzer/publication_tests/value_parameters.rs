@@ -3232,3 +3232,51 @@ fn package_tsx_abstract_class_overload_implementation_locals_entry_1656() {
 fn package_tsx_abstract_class_overload_implementation_locals_internal_1656() {
     typescript_class_overload_implementation_locals(1, true, true);
 }
+
+/// Same-named locals of sibling callbacks directly in a namespace body belong to the namespace.
+fn typescript_namespace_sibling_callback_locals(variant: usize, internal: bool, exported: bool) {
+    let body = "namespace N { [1].map(v => { const value = v; void value; }); [2].map(w => { const value = w; void value; }) }";
+    // A file without imports or exports is a script, so the plain namespace sits in a module.
+    let source = if exported {
+        format!("export {body}")
+    } else {
+        format!("{body} export const result = 1;")
+    };
+    ecmascript_shadow_modules(
+        variant,
+        &source,
+        &[
+            ("value = v", 0, "N/value%230"),
+            ("value = w", 0, "N/value%231"),
+        ],
+        &[
+            ("N", "value", 1, "N/value%230"),
+            ("N", "value", 3, "N/value%231"),
+        ],
+        &[internal],
+    );
+}
+
+#[test]
+fn package_typescript_namespace_sibling_callbacks_entry_1660() {
+    typescript_namespace_sibling_callback_locals(0, false, false);
+    typescript_namespace_sibling_callback_locals(0, false, true);
+}
+
+#[test]
+fn package_typescript_namespace_sibling_callbacks_internal_1660() {
+    typescript_namespace_sibling_callback_locals(0, true, false);
+    typescript_namespace_sibling_callback_locals(0, true, true);
+}
+
+#[test]
+fn package_tsx_namespace_sibling_callbacks_entry_1660() {
+    typescript_namespace_sibling_callback_locals(1, false, false);
+    typescript_namespace_sibling_callback_locals(1, false, true);
+}
+
+#[test]
+fn package_tsx_namespace_sibling_callbacks_internal_1660() {
+    typescript_namespace_sibling_callback_locals(1, true, false);
+    typescript_namespace_sibling_callback_locals(1, true, true);
+}
