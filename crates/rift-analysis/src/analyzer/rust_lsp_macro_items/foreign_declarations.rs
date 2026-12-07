@@ -1,4 +1,4 @@
-//! Checks authored signatures against complete selected Rust foreign declarations.
+//! Checks authored signatures and statics against complete selected Rust foreign declarations.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,27 +12,46 @@ use rift_syntax::{
     RustSymbolKind, SyntaxDocument, SyntaxElement, SyntaxLimits,
 };
 
+pub(super) use super::RustLspForeignDeclarationRole as Role;
 use super::{
     Candidate, Definition, ItemKind, RustLspMacroSite, parse, range, same_source, text_at,
-    variant_fields::TokenGroups,
+    variant_fields::{Token, TokenGroups},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Role {
-    Function,
-    Parameter,
-}
-
+/// A complete emitted foreign function signature or static declaration.
 struct Signature<'source> {
     words: Vec<&'source str>,
-    function: usize,
+    role: Role,
     name: usize,
     parameters: Vec<usize>,
     visibility: Option<String>,
 }
 
-/// Each original signature has exactly the same tokens as a parsed emitted
-/// signature. Delimiters and separators belonging to the invocation are excluded.
+/// Index of the name a `fn`, `static` or `static mut` keyword introduces, with its role.
+fn declared_name<'a>(
+    texts: impl Fn(usize) -> Option<&'a str>,
+    keyword: usize,
+) -> Option<(Role, usize)> {
+    let text = texts(keyword)?;
+    if RustKeyword::Fn.matches(text) {
+        return Some((Role::Function, keyword + 1));
+    }
+    if !RustKeyword::Static.matches(text) {
+        return None;
+    }
+    let next = keyword + 1;
+    Some((
+        Role::Static,
+        if texts(next).is_some_and(|word| RustKeyword::Mut.matches(word)) {
+            next + 1
+        } else {
+            next
+        },
+    ))
+}
+
+/// Each original signature or static has exactly the same tokens as a parsed emitted
+/// declaration. Delimiters and separators belonging to the invocation are excluded.
 pub(super) fn candidates(
     path: &ProjectPath,
     original: &str,
@@ -51,25 +70,30 @@ pub(super) fn candidates(
     };
     let mut written = BTreeMap::new();
     for (index, keyword) in tokens.iter().enumerate() {
-        if !RustKeyword::Fn.matches(keyword.text) {
+        let Some((role, name_at)) =
+            declared_name(|at| tokens.get(at).map(|token| token.text), index)
+        else {
             continue;
-        }
+        };
         let Some(group) = keyword
             .parent
             .filter(|&parent| tokens[parent].parent.is_none())
         else {
             continue;
         };
-        let Some(name) = tokens.get(index + 1) else {
+        let Some(name) = tokens.get(name_at).map(|token| token.text) else {
             continue;
         };
-        if !signatures.contains_key(name.text) {
+        if !signatures
+            .get(name)
+            .is_some_and(|signature| signature.as_ref().is_some_and(|s| s.role == role))
+        {
             continue;
         }
         written
-            .entry(name.text)
+            .entry(name)
             .and_modify(|value| *value = None)
-            .or_insert(Some((index, group)));
+            .or_insert(Some((name_at, group)));
     }
 
     let mut output = BTreeMap::new();
@@ -80,7 +104,7 @@ pub(super) fn candidates(
         let Some(signature) = signatures.remove(name).flatten() else {
             continue;
         };
-        let Some(start) = index.checked_sub(signature.function) else {
+        let Some(start) = index.checked_sub(signature.name) else {
             continue;
         };
         let end = start + signature.words.len();
@@ -95,52 +119,73 @@ pub(super) fn candidates(
             || !tokens.get(end).is_some_and(|token| {
                 token.parent == Some(group) && matches!(token.text, "," | ";" | ")" | "]" | "}")
             })
-            || !authored.iter().map(|token| token.text).eq(signature.words)
+            || !authored
+                .iter()
+                .map(|token| token.text)
+                .eq(signature.words.iter().copied())
         {
             continue;
         }
-        let name_range = authored[signature.name].range;
+        insert(&mut output, name, signature, authored);
+    }
+    output
+}
+
+/// Adds the checked declaration name and its written parameters.
+fn insert(
+    output: &mut BTreeMap<SourceRange, (Role, Candidate)>,
+    name: &str,
+    signature: Signature<'_>,
+    authored: &[Token<'_>],
+) {
+    let name_range = authored[signature.name].range;
+    let kind = match signature.role {
+        Role::Static => ItemKind {
+            exact: RustSymbolKind::Static.as_str(),
+            kinds: &[SymbolKind::Value],
+            child: false,
+        },
+        Role::Function | Role::Parameter => ItemKind {
+            exact: RustSymbolKind::FUNCTION,
+            kinds: &[SymbolKind::Value, SymbolKind::Callable],
+            child: false,
+        },
+    };
+    output.insert(
+        name_range,
+        (
+            signature.role,
+            Candidate {
+                name: name.to_owned(),
+                relative: vec![name.to_owned()],
+                kind,
+                visibility: signature.visibility,
+                variant_owner: None,
+                member_owner: None,
+            },
+        ),
+    );
+    for index in signature.parameters {
+        let parameter = &authored[index];
         output.insert(
-            name_range,
+            parameter.range,
             (
-                Role::Function,
+                Role::Parameter,
                 Candidate {
-                    name: name.to_owned(),
-                    relative: vec![name.to_owned()],
+                    name: parameter.text.to_owned(),
+                    relative: vec![name.to_owned(), format!("{}#parameter0", parameter.text)],
                     kind: ItemKind {
-                        exact: RustSymbolKind::FUNCTION,
-                        kinds: &[SymbolKind::Value, SymbolKind::Callable],
-                        child: false,
+                        exact: RustSymbolKind::PARAMETER_BINDING,
+                        kinds: &[SymbolKind::Value, SymbolKind::Parameter],
+                        child: true,
                     },
-                    visibility: signature.visibility,
+                    visibility: None,
                     variant_owner: None,
-                    member_owner: None,
+                    member_owner: Some(name_range),
                 },
             ),
         );
-        for index in signature.parameters {
-            let parameter = &authored[index];
-            output.insert(
-                parameter.range,
-                (
-                    Role::Parameter,
-                    Candidate {
-                        name: parameter.text.to_owned(),
-                        relative: vec![name.to_owned(), format!("{}#parameter0", parameter.text)],
-                        kind: ItemKind {
-                            exact: RustSymbolKind::PARAMETER_BINDING,
-                            kinds: &[SymbolKind::Value, SymbolKind::Parameter],
-                            child: true,
-                        },
-                        visibility: None,
-                        variant_owner: None,
-                        member_owner: Some(name_range),
-                    },
-                ),
-            );
-        }
     }
-    output
 }
 
 fn emitted_signatures<'a>(
@@ -158,7 +203,9 @@ fn emitted_signatures<'a>(
     }
     let mut signatures = BTreeMap::new();
     for (index, item) in elements.iter().enumerate() {
-        if !K::FunctionSignatureItem.matches(item.kind) || !foreign_scope(elements, item) {
+        if !(K::FunctionSignatureItem.matches(item.kind) || K::StaticItem.matches(item.kind))
+            || !foreign_scope(elements, item)
+        {
             continue;
         }
         let Some(signature) = signature(expansion, index, elements, &children, limits) else {
@@ -197,9 +244,6 @@ fn signature<'source>(
         .iter()
         .map(|&i| &elements[i])
         .find(|el| K::Identifier.matches(el.kind))?;
-    let list = *children[index]
-        .iter()
-        .find(|&&i| K::Parameters.matches(elements[i].kind))?;
     let visibility = children[index]
         .iter()
         .map(|&i| &elements[i])
@@ -220,12 +264,28 @@ fn signature<'source>(
     let name_index = words
         .binary_search_by_key(&name.range, |&(span, _)| span)
         .ok()?;
-    let function = name_index.checked_sub(1)?;
-    if !RustKeyword::Fn.matches(words[function].1)
-        || !rift_core::is_portable_name(words[name_index].1)
-    {
+    let texts = |at: usize| words.get(at).map(|&(_, text)| text);
+    let (role, declared) = (name_index.saturating_sub(2)..name_index)
+        .rev()
+        .find_map(|keyword| declared_name(texts, keyword))?;
+    if declared != name_index || !rift_core::is_portable_name(words[name_index].1) {
         return None;
     }
+    let (spans, words): (Vec<_>, Vec<_>) = words.into_iter().unzip();
+    if role == Role::Static {
+        // A foreign static is a complete `name: Type;` with no initializer.
+        return (words.get(name_index + 1) == Some(&":") && !words[name_index..].contains(&"="))
+            .then_some(Signature {
+                words,
+                role,
+                name: name_index,
+                parameters: Vec::new(),
+                visibility,
+            });
+    }
+    let list = *children[index]
+        .iter()
+        .find(|&&i| K::Parameters.matches(elements[i].kind))?;
     let mut parameters = Vec::new();
     let mut names = BTreeSet::new();
     for &position in &children[list] {
@@ -236,17 +296,15 @@ fn signature<'source>(
         if !K::Identifier.matches(first.kind) {
             return None;
         }
-        let index = words
-            .binary_search_by_key(&first.range, |&(span, _)| span)
-            .ok()?;
-        if !rift_core::is_portable_name(words[index].1) || !names.insert(words[index].1) {
+        let index = spans.binary_search(&first.range).ok()?;
+        if !rift_core::is_portable_name(words[index]) || !names.insert(words[index]) {
             return None;
         }
         parameters.push(index);
     }
     Some(Signature {
-        words: words.into_iter().map(|(_, text)| text).collect(),
-        function,
+        words,
+        role,
         name: name_index,
         parameters,
         visibility,
@@ -339,19 +397,14 @@ pub(super) fn confirm(
 }
 
 pub(super) fn labels(
-    observed: &[(SourceRange, bool)],
+    observed: &[(SourceRange, Role)],
     limits: SyntaxLimits,
 ) -> BTreeMap<SourceRange, Option<Role>> {
     if observed.len() > limits.syntax_elements_max() {
         return BTreeMap::new();
     }
     let mut output = BTreeMap::new();
-    for &(span, function) in observed {
-        let role = if function {
-            Role::Function
-        } else {
-            Role::Parameter
-        };
+    for &(span, role) in observed {
         output
             .entry(span)
             .and_modify(|prior| *prior = None)
@@ -768,6 +821,48 @@ mod tests {
             if visible.len() == 5 {
                 assert_eq!(parents.len(), 2);
             }
+        }
+    }
+
+    #[test]
+    fn foreign_statics_require_exact_complete_written_declarations() {
+        let path = ProjectPath::new("src/lib.rs").expect("source path");
+        let source = "imports! { pub static mut written: u32; pub static readonly: u32; }";
+        let outer = SourceRange::new(0, source.len() as u64).expect("full invocation");
+        for (expansion, expected) in [
+            (
+                "unsafe extern \"C\" { pub static mut written:u32; pub static readonly:u32; }",
+                vec![("written", Role::Static), ("readonly", Role::Static)],
+            ),
+            (
+                "unsafe extern \"C\" { pub static written:u32; pub static mut readonly:u32; }",
+                vec![],
+            ),
+            (
+                "unsafe extern \"C\" { pub static mut written:u64; pub static readonly:u32; }",
+                vec![("readonly", Role::Static)],
+            ),
+            (
+                "unsafe extern \"C\" { pub static mut written:u32; pub fn readonly(); }",
+                vec![("written", Role::Static)],
+            ),
+            (
+                "unsafe extern \"C\" { pub static readonly:u32; pub static readonly:u32; }",
+                vec![],
+            ),
+            ("unsafe extern \"C\" { pub static generated:u32; }", vec![]),
+            ("pub static mut written: u32 = 0;", vec![]),
+        ] {
+            let matching = candidates(&path, source, outer, expansion, SyntaxLimits::DEFAULT);
+            let visible = matching
+                .iter()
+                .filter_map(|(&span, (role, candidate))| {
+                    assert_eq!(candidate.kind.exact, RustSymbolKind::Static.as_str());
+                    assert_eq!(candidate.visibility.as_deref(), Some("pub"));
+                    Some((text_at(source, span)?, *role))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(visible, expected, "{expansion}");
         }
     }
 
