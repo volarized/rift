@@ -64,6 +64,7 @@ pub use python::{
 pub use rust::{
     RustAttribute, RustGrammarSyntaxKind, RustKeyword, RustMacroName, RustQuery, RustQueryCapture,
     RustSourceModule, RustStandardDerive, RustStdName, RustSymbolKind, RustSyntaxProvider,
+    RustToolNamespace,
 };
 pub use static_analysis::{
     HeritageEdge, PythonDeletion, PythonPosition, StaticAssignedCall, StaticAssignedObject,

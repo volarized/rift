@@ -160,7 +160,6 @@ terms! {
     NoImplicitPrelude(NO_IMPLICIT_PRELUDE) => "no_implicit_prelude",
     Path(PATH) => "path",
     MacroUse(MACRO_USE) => "macro_use",
-    Rustfmt(RUSTFMT) => "rustfmt",
     Skip(SKIP) => "skip",
     LinkName(LINK_NAME) => "link_name",
     Derive(DERIVE) => "derive",
@@ -206,6 +205,17 @@ terms! {
 }
 
 terms! {
+    /// Registered tool namespaces whose attributes cannot expand authored items.
+    RustToolNamespace;
+    Rustfmt => "rustfmt",
+    Clippy => "clippy",
+    Rustdoc => "rustdoc",
+    Diagnostic => "diagnostic",
+    Miri => "miri",
+    RustAnalyzer => "rust_analyzer",
+}
+
+terms! {
     /// Compiler-provided derives that cannot introduce local-binding hazards.
     RustStandardDerive;
     Debug => "Debug",
@@ -221,7 +231,10 @@ terms! {
 
 #[cfg(test)]
 mod tests {
-    use super::{RustAttribute, RustKeyword, RustMacroName, RustStandardDerive, RustStdName};
+    use super::{
+        RustAttribute, RustKeyword, RustMacroName, RustStandardDerive, RustStdName,
+        RustToolNamespace,
+    };
     use strum::VariantArray;
 
     #[test]
@@ -251,6 +264,19 @@ mod tests {
             assert!(!attribute.matches("unknown Rust attribute"));
         }
         assert_eq!(RustAttribute::parse("unknown Rust attribute"), None);
+    }
+
+    #[test]
+    fn rust_tool_namespaces_round_trip_and_reject_unknown() {
+        for namespace in RustToolNamespace::VARIANTS {
+            assert_eq!(
+                RustToolNamespace::parse(namespace.as_str()),
+                Some(*namespace)
+            );
+            assert!(namespace.matches(namespace.as_str()));
+        }
+        assert_eq!(RustToolNamespace::parse("tokio"), None);
+        assert_eq!(RustToolNamespace::parse("serde"), None);
     }
 
     #[test]

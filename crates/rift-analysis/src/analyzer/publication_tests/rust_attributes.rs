@@ -305,3 +305,57 @@ fn package_rust_root_glob_keeps_root_restriction() {
     assert_eq!(reads(&result, &owner), []);
     assert_choose(&result, &source, &format!("{ROOT}/child#choose"));
 }
+
+#[test]
+fn package_rust_tool_attributes_keep_exact_locals_and_reads() {
+    for attribute in [
+        "rustfmt::skip",
+        "clippy::allow(dead_code)",
+        "clippy::msrv = \"1.80.0\"",
+        "rustdoc::missing_doc_code_examples",
+        "diagnostic::on_unimplemented(message = \"missing\")",
+        "miri::ignore",
+        "rust_analyzer::skip",
+        "rustfmt::nested::skip",
+    ] {
+        for source in [
+            format!("#[{attribute}] fn table() {{}}\n{CHOOSE}"),
+            format!("#[{attribute}]\n{CHOOSE}"),
+            format!("#![{attribute}]\n{CHOOSE}"),
+        ] {
+            let result = analyze(&[("src/lib.rs", &source)]);
+            assert_choose(&result, &source, &format!("{ROOT}#choose"));
+        }
+    }
+}
+
+#[test]
+fn package_rust_conditional_tool_attributes_keep_exact_locals_and_reads() {
+    for attribute in [
+        "cfg_attr(test, rustfmt::skip)",
+        "cfg_attr(test, clippy::msrv = \"1.80.0\", inline)",
+        "cfg_attr(test, cfg_attr(unix, diagnostic::on_unimplemented(message = \"missing\")))",
+    ] {
+        let source = format!("#[{attribute}] fn table() {{}}\n{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        assert_choose(&result, &source, &format!("{ROOT}#choose"));
+    }
+}
+
+#[test]
+fn package_rust_other_qualified_attributes_keep_expansion_restrictions() {
+    for attribute in [
+        "tokio::main",
+        "serde::x",
+        "custom::rustfmt::skip",
+        "rustfmt_custom::skip",
+        "cfg_attr(test, tokio::main)",
+        "cfg_attr(test, rustfmt::skip, serde::x)",
+        "cfg_attr(test, cfg_attr(unix, serde::x), clippy::allow(dead_code))",
+    ] {
+        let source = format!("#[{attribute}] fn table() {{}}\n{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        assert_eq!(locals(&result, &format!("{ROOT}#choose")), [], "{source}");
+        assert_eq!(reads(&result, &format!("{ROOT}#choose")), [], "{source}");
+    }
+}

@@ -2,9 +2,28 @@
 
 use tree_sitter::Node;
 
-use crate::{RustAttribute as A, RustGrammarSyntaxKind as K, RustStandardDerive};
+use crate::{
+    RustAttribute as A, RustGrammarSyntaxKind as K, RustStandardDerive, RustToolNamespace,
+};
 
 const ATTRIBUTE_DEPTH_MAX: usize = 32;
+
+pub(super) fn is_tool_attribute(mut name: Node<'_>, source: &str) -> bool {
+    if name.kind_id() != K::ScopedIdentifier.id() {
+        return false;
+    }
+    while name.kind_id() == K::ScopedIdentifier.id() {
+        let Some(path) = name.child_by_field_name("path") else {
+            return false;
+        };
+        name = path;
+    }
+    name.kind_id() == K::Identifier.id()
+        && source
+            .get(name.byte_range())
+            .and_then(RustToolNamespace::parse)
+            .is_some()
+}
 
 pub(super) fn expands(
     attribute: Option<A>,
@@ -149,6 +168,16 @@ fn meta_expands(arguments: Node<'_>, start: u32, end: u32, source: &str, depth: 
     };
     let attribute = source.get(name.byte_range()).and_then(A::parse);
     let next = token();
+    // cfg_attr payloads are token trees rather than scoped_identifier nodes.
+    if name.kind_id() == K::Identifier.id()
+        && next.is_some_and(|node| node.kind_id() == K::PathSeparator.id())
+        && source
+            .get(name.byte_range())
+            .and_then(RustToolNamespace::parse)
+            .is_some()
+    {
+        return false;
+    }
     if next.is_some_and(|node| node.kind_id() == K::Equals.id()) {
         return expands(attribute, None, source, depth);
     }

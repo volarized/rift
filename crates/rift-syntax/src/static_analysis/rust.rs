@@ -516,6 +516,7 @@ impl Kinds {
         let name = syntax_element
             .named_child(0)
             .and_then(|attribute| attribute.named_child(0));
+        let tool = name.is_some_and(|name| attributes::is_tool_attribute(name, source));
         let name = name.and_then(|name| source.get(name.byte_range()));
         let conditional_attribute = name.is_some_and(|name| RustAttribute::Cfg.matches(name))
             || (name.is_some_and(|name| RustAttribute::CfgAttr.matches(name))
@@ -564,7 +565,7 @@ impl Kinds {
                 let arguments = syntax_element
                     .named_child(0)
                     .and_then(|attribute| attribute.child_by_field_id(self.arguments));
-                let expands = attributes::expands(attribute, arguments, source, 0);
+                let expands = !tool && attributes::expands(attribute, arguments, source, 0);
                 self.record_macro_attribute_barrier(visited, item, expands, facts)?;
             }
         }
