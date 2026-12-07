@@ -6384,6 +6384,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-python"
 version = "0.25.0+rift.1"
+source = "git+https://github.com/volarized/tree-sitter-python?rev=e1b30d1159e155a8188e27c142053fcbe2565ecc#e1b30d1159e155a8188e27c142053fcbe2565ecc"
 dependencies = [
  "cc",
  "tree-sitter-language",

@@ -31,7 +31,7 @@ const GRAMMAR_PREFIX: &str = "tree-sitter";
 ///
 /// Naming single files here was not enough. A grammar rule set in `rift-syntax` changes
 /// what a publication holds while `extract.rs` and `analyzer.rs` stay byte-identical.
-pub(super) const ANALYZED_SOURCES: [&str; 71] = [
+pub(super) const ANALYZED_SOURCES: [&str; 58] = [
     "crates/rift-core/src",
     "crates/rift-analysis/src",
     "crates/rift-dependency/src",
@@ -53,19 +53,6 @@ pub(super) const ANALYZED_SOURCES: [&str; 71] = [
     "vendor/tree-sitter-kotlin-ng/src/scanner.c",
     "vendor/tree-sitter-kotlin-ng/src/tree_sitter/parser.h",
     "vendor/tree-sitter-kotlin-ng/tree-sitter.json",
-    "vendor/tree-sitter-python/Cargo.toml",
-    "vendor/tree-sitter-python/bindings/rust",
-    "vendor/tree-sitter-python/grammar.js",
-    "vendor/tree-sitter-python/queries/highlights.scm",
-    "vendor/tree-sitter-python/queries/tags.scm",
-    "vendor/tree-sitter-python/src/grammar.json",
-    "vendor/tree-sitter-python/src/node-types.json",
-    "vendor/tree-sitter-python/src/parser.c",
-    "vendor/tree-sitter-python/src/scanner.c",
-    "vendor/tree-sitter-python/src/tree_sitter/alloc.h",
-    "vendor/tree-sitter-python/src/tree_sitter/array.h",
-    "vendor/tree-sitter-python/src/tree_sitter/parser.h",
-    "vendor/tree-sitter-python/tree-sitter.json",
     "vendor/tree-sitter-rust/Cargo.toml",
     "vendor/tree-sitter-rust/bindings/rust",
     "vendor/tree-sitter-rust/grammar.js",
@@ -441,10 +428,6 @@ mod tests {
             "crates/rift-syntax/src/typescript.rs",
             "vendor/tree-sitter-kotlin-ng/src/parser.c.gz",
             "vendor/tree-sitter-kotlin-ng/src/scanner.c",
-            "vendor/tree-sitter-python/bindings/rust/lib.rs",
-            "vendor/tree-sitter-python/grammar.js",
-            "vendor/tree-sitter-python/src/parser.c",
-            "vendor/tree-sitter-python/src/node-types.json",
             "vendor/tree-sitter-rust/bindings/rust/lib.rs",
             "vendor/tree-sitter-rust/grammar.js",
             "vendor/tree-sitter-rust/src/parser.c",
