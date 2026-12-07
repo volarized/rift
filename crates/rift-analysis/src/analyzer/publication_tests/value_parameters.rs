@@ -579,6 +579,25 @@ fn ecmascript_parameter_block_shadow(variant: usize) {
     }
 }
 
+fn ecmascript_module_block_shadow(variant: usize) {
+    const SOURCE: &str = "const value = 1; { let value = 2; void value; { const value = 3; void value; } void value; } export const result = value;";
+    ecmascript_shadow_publication(
+        variant,
+        SOURCE,
+        &[
+            ("value = 1", 0, "value%230"),
+            ("value = 2", 0, "value%231"),
+            ("value = 3", 0, "value%232"),
+        ],
+        &[
+            ("", "value", 2, "value%231"),
+            ("", "value", 4, "value%232"),
+            ("", "value", 5, "value%231"),
+            ("result", "value", 6, "value%230"),
+        ],
+    );
+}
+
 fn ecmascript_shadow_publication(
     variant: usize,
     source: &str,
@@ -682,4 +701,16 @@ fn package_typescript_tsx_parameter_block_shadow() {
 #[test]
 fn package_javascript_parameter_block_shadow() {
     ecmascript_parameter_block_shadow(2);
+}
+#[test]
+fn package_typescript_module_block_shadow() {
+    ecmascript_module_block_shadow(0);
+}
+#[test]
+fn package_typescript_tsx_module_block_shadow() {
+    ecmascript_module_block_shadow(1);
+}
+#[test]
+fn package_javascript_module_block_shadow() {
+    ecmascript_module_block_shadow(2);
 }

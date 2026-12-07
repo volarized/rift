@@ -48,8 +48,7 @@ enum Scope {
     Body(ByteRange, bool),
 }
 
-/// Separates physical lexical groups. Function locals qualify every group by its
-/// first declaration ordinal; module bindings retain their direct anchor.
+/// Separates physical lexical groups by their first declaration ordinal.
 pub(in crate::analyzer::module::typescript) fn private_local_identities(
     file: &SelectedFile<'_>,
     anchors: &BTreeMap<String, SymbolFqdn>,
@@ -109,12 +108,8 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         if groups.len() < 2 {
             continue;
         }
-        let nested = declarations
-            .iter()
-            .all(|symbol| nested_local_declaration(symbol));
         let identities = groups
             .into_iter()
-            .skip(usize::from(!nested))
             .map(|ordinals| {
                 let identity = local_group_identity(first, ordinals.first().copied()?)?;
                 (!occupied.contains(&identity)).then_some((ordinals, identity))
@@ -1039,9 +1034,10 @@ impl<'source> FileScopes<'source> {
                     return None;
                 }
                 if typed
-                    && !declarations
-                        .iter()
-                        .any(|declaration| self.checked_for_initializer(file, declaration))
+                    && !declarations.iter().any(|declaration| {
+                        self.checked_for_initializer(file, declaration)
+                            || self.lexical(declaration, file.source) == self.source
+                    })
                 {
                     return None;
                 }
@@ -1373,7 +1369,8 @@ impl<'source> FileScopes<'source> {
     ) -> Option<Vec<Vec<usize>>> {
         let mut groups = BTreeMap::<ByteRange, Vec<usize>>::new();
         for &symbol in declarations {
-            let scope = self.checked_lexical_scope(file, symbol)?;
+            self.bound.get(&symbol.name_range?)?;
+            let scope = self.lexical(symbol, file.source);
             groups
                 .entry(scope)
                 .or_default()

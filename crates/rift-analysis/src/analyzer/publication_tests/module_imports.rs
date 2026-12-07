@@ -3339,7 +3339,7 @@ fn javascript_scoped_function_parameters_use_their_established_owner() {
     let reads = SOURCE
         .match_indices("return key")
         .map(|(start, _)| start + 7);
-    for ((declaration_start, read_start), owner) in names.zip(reads).zip(["visit", "visit#1"]) {
+    for ((declaration_start, read_start), owner) in names.zip(reads).zip(["visit#0", "visit#1"]) {
         let suffix = format!("{owner}/key");
         let declaration = found
             .declarations
@@ -3428,14 +3428,36 @@ fn non_entry_javascript_lexical_bindings_keep_their_physical_scope() {
         .cloned()
         .collect::<Vec<_>>();
     assert!(!primary.is_empty());
-    // A module-level name cannot be treated as a second private lexical scope.
+    // Module and callback bindings keep distinct authored declarations.
     let module_scope = concat!(
         "const external = 8;\n",
         "run(() => { const external = 1; return external; });\n",
     );
     let without_override = non_entry_lexical_binding_analysis(module_scope, 64);
     let rows = &without_override.publication().declarations;
-    assert!(rows.iter().all(|row| row.source != "external = 1"));
+    let actual = rows
+        .iter()
+        .filter(|row| row.source.starts_with("external ="))
+        .map(|row| (row.symbol.as_str(), row.range.clone(), row.source.as_str()))
+        .collect::<BTreeSet<_>>();
+    let expected = [
+        ("external = 8", "external%230"),
+        ("external = 1", "external%231"),
+    ]
+    .map(|(text, name)| {
+        (
+            format!("rift://symbol/npm/beacon/~/javascript/beacon/reader.mjs#{name}"),
+            module_runtime_range(module_scope.find(text).expect("written binding"), text),
+            text,
+        )
+    });
+    assert_eq!(
+        actual,
+        expected
+            .iter()
+            .map(|(id, range, text)| (id.as_str(), range.clone(), *text))
+            .collect()
+    );
 
     let bounded = non_entry_lexical_binding_analysis(SOURCE, 2);
     let bounded = bounded.publication();

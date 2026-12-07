@@ -947,7 +947,7 @@ fn an_entry_keeps_the_identities_of_names_in_several_scopes() {
     let analysis = analyze(MAIN, &[("index.js", REPEATED)]);
     let counts = counted(&analysis, "beacon");
     for (name, count) in [
-        ("helper", 1),
+        ("helper#0", 1),
         ("helper#1", 1),
         ("dup", 2),
         ("A/x", 1),
@@ -963,7 +963,7 @@ fn an_entry_keeps_the_identities_of_names_in_several_scopes() {
         .find(|unit| unit.path.0 == "index.js")
         .expect("authored entry source");
     for (name, declaration) in [
-        ("helper", "function helper() {}"),
+        ("helper#0", "function helper() {}"),
         ("helper#1", "helper = 1"),
     ] {
         let row = publication

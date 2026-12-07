@@ -3874,7 +3874,7 @@ unknown('w', function () {
     let second = declaration("helper = 'first'");
     let same = declaration("helper = 'same'");
     let other = declaration("helper = 'other'");
-    assert_eq!(first.symbol.as_str(), format!("{PREFIX}helper"));
+    assert_eq!(first.symbol.as_str(), format!("{PREFIX}helper%230"));
     assert_eq!(second.symbol, same.symbol);
     assert_ne!(first.symbol, second.symbol);
     assert_ne!(first.symbol, other.symbol);
