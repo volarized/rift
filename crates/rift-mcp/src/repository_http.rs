@@ -173,7 +173,7 @@ struct RepositoryWorkspace {
     service: StreamableHttpService<RiftMcp, NeverSessionManager>,
     supervisor: IndexSupervisor,
     engines: Arc<EngineHold>,
-    database: Option<Arc<rift_index::WorkspaceDatabase>>,
+    database: Arc<rift_index::WorkspaceDatabase>,
     logs: Option<Arc<rift_tracing::LogStore>>,
     /// The consumer writing the records that name this workspace into `logs`, when the
     /// process runs a routing log drain.
@@ -488,7 +488,9 @@ impl RepositoryWorkspaceRegistry {
                 )
             })?;
         let lease = Arc::new(lease);
-        let storage = WorkspaceStorage::open_with_owner(&root, Some(Arc::clone(&lease))).await;
+        let storage = WorkspaceStorage::open_with_owner(&root, Some(Arc::clone(&lease)))
+            .await
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"))?;
         let database = storage.database();
         let logs = storage.logs();
         let server = RiftMcp::build_with_storage_and_executor(
@@ -749,10 +751,7 @@ async fn stop_workspace_indexing(
                 .error()
         });
     let supervisor = workspace.supervisor.shutdown(deadline).await;
-    let index = match workspace.database.as_ref() {
-        Some(database) => database.shutdown(deadline).await,
-        None => Ok(()),
-    };
+    let index = workspace.database.shutdown(deadline).await;
     let database = index.map_err(|error| {
         errors::mcp::http_serve_failed()
             .operation("SQLite worker shutdown")

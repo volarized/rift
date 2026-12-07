@@ -134,10 +134,7 @@ pub async fn sync(
         history
     );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let index_shutdown = match storage.database() {
-        Some(database) => database.shutdown(deadline).await,
-        None => Ok(()),
-    };
+    let index_shutdown = storage.database().shutdown(deadline).await;
     let logs_shutdown = crate::http::close_logs(storage.logs().as_deref(), deadline).await;
     drop(storage);
     let (counts, pages) = counts?;

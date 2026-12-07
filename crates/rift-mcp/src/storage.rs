@@ -19,7 +19,7 @@ pub use owner::workspace_state_directory;
 #[derive(Clone, Debug)]
 pub struct WorkspaceStorage {
     owner: rift_protocol::identity::SymbolNamespace,
-    database: Option<Arc<WorkspaceDatabase>>,
+    database: Arc<WorkspaceDatabase>,
     logs: Option<Arc<LogStore>>,
     election: Option<Arc<crate::ElectionGuard>>,
 }
@@ -27,15 +27,17 @@ pub struct WorkspaceStorage {
 impl WorkspaceStorage {
     /// Opens the metrics database, then the index database.
     ///
-    /// A failure leaves that one handle absent: without the index database identifier
-    /// search still serves, and without the metrics database the run records nothing.
-    /// The existing file stays in place for inspection and recovery.
+    /// An index database failure refuses storage with `index.database_failed`. A metrics
+    /// database failure leaves recorded logs absent. Existing files stay in place.
+    ///
+    /// # Errors
+    /// Returns `index.database_failed` when the state directory or index cannot open.
     ///
     /// # Cancel safety
     ///
     /// Cancellation may leave the state directory or database file created. A later open
     /// prepares the layout again and never removes the existing file.
-    pub async fn open(root: &Path) -> Self {
+    pub async fn open(root: &Path) -> Result<Self, rift_error::RiftError> {
         Self::open_with_owner(root, None).await
     }
 
@@ -47,20 +49,22 @@ impl WorkspaceStorage {
     /// # Errors
     ///
     /// Returns an election storage error when `guard` belongs to another workspace
-    /// or its state directory cannot be read. Neither failure opens the database.
+    /// or its state directory cannot be read. Returns `index.database_failed` when
+    /// the index database cannot open.
     pub async fn open_elected(
         root: &Path,
         guard: Arc<crate::ElectionGuard>,
     ) -> Result<Self, rift_error::RiftError> {
         guard.validate_workspace(root)?;
-        Ok(Self::open_with_owner(root, Some(guard)).await)
+        Self::open_with_owner(root, Some(guard)).await
     }
 
     /// Opens independent storage under the election for a fixed local owner.
     ///
     /// # Errors
     /// Returns an election storage error before opening any database when the
-    /// root, owner, or held election does not match.
+    /// root, owner, or held election does not match. Returns `index.database_failed`
+    /// when the index database cannot open.
     pub async fn open_elected_for_owner(
         root: &Path,
         owner: &rift_protocol::identity::SymbolNamespace,
@@ -68,19 +72,18 @@ impl WorkspaceStorage {
     ) -> Result<Self, rift_error::RiftError> {
         guard.validate_workspace_owner(root, owner)?;
         let directory = workspace_state_directory(root, owner)?;
-        Ok(Self::open_at(root, Some(directory), Some(guard), owner.clone()).await)
+        Self::open_at(root, directory, Some(guard), owner.clone()).await
     }
 
     /// Opens workspace storage with an owner held by each database thread until it ends.
     ///
-    /// The metrics database opens first, so the index database's open lands as a record.
     pub(crate) async fn open_with_owner(
         root: &Path,
         election: Option<Arc<crate::ElectionGuard>>,
-    ) -> Self {
+    ) -> Result<Self, rift_error::RiftError> {
         Self::open_at(
             root,
-            state_directory(root).await,
+            state_directory(root).await?,
             election,
             rift_protocol::identity::SymbolNamespace::Local,
         )
@@ -89,28 +92,22 @@ impl WorkspaceStorage {
 
     async fn open_at(
         root: &Path,
-        directory: Option<std::path::PathBuf>,
+        directory: std::path::PathBuf,
         election: Option<Arc<crate::ElectionGuard>>,
         owner_identity: rift_protocol::identity::SymbolNamespace,
-    ) -> Self {
+    ) -> Result<Self, rift_error::RiftError> {
         let owner = election.as_ref().map(|guard| {
             let owner: Arc<dyn Send + Sync> = Arc::<crate::ElectionGuard>::clone(guard);
             owner
         });
-        let (logs, database) = match directory {
-            Some(state_directory) => {
-                let logs = open_log_store(&state_directory, owner.clone()).await;
-                let database = open_index_database(root, &state_directory, owner).await;
-                (logs, database)
-            }
-            None => (None, None),
-        };
-        Self {
+        let logs = open_log_store(&directory, owner.clone()).await;
+        let database = open_index_database(root, &directory, owner).await?;
+        Ok(Self {
             owner: owner_identity,
             database,
             logs,
             election,
-        }
+        })
     }
 
     pub(crate) fn validate_owner(
@@ -146,9 +143,9 @@ impl WorkspaceStorage {
         self.election.as_ref().map(Arc::downgrade)
     }
 
-    /// The index database, when it opened.
-    pub(crate) fn database(&self) -> Option<Arc<WorkspaceDatabase>> {
-        self.database.as_ref().map(Arc::clone)
+    /// The workspace's index database.
+    pub(crate) fn database(&self) -> Arc<WorkspaceDatabase> {
+        Arc::clone(&self.database)
     }
 
     /// The recorded diagnostics store, when the metrics database opened.
@@ -181,24 +178,25 @@ pub(crate) fn configured_pool(root: &Path) -> DatabasePool {
     .journal_size_limited(search.journal_size_limit.bytes())
 }
 
-/// The workspace state directory, created when absent; `None` when it cannot be.
-async fn state_directory(root: &Path) -> Option<std::path::PathBuf> {
-    let state_directory = root.join(RIFT_STATE_DIRECTORY);
-    match tokio::fs::create_dir(&state_directory).await {
-        Ok(()) => Some(state_directory),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Some(state_directory),
-        Err(error) => {
-            rift_tracing::warn!(
-                component = "storage",
-                operation = "database.open",
-                path = %state_directory.display(),
-                error = %error,
-                "could not create the workspace state directory; the server starts without its \
-                 databases"
-            );
-            None
-        }
+/// The workspace state directory, created when absent.
+async fn state_directory(root: &Path) -> Result<std::path::PathBuf, rift_error::RiftError> {
+    let directory = root.join(RIFT_STATE_DIRECTORY);
+    match tokio::fs::create_dir(&directory).await {
+        Ok(()) => Ok(directory),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(directory),
+        Err(error) => Err(index_failure(&DatabaseName::Index.path(&directory), error)),
     }
+}
+
+fn index_failure(
+    path: &Path,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> rift_error::RiftError {
+    rift_error::errors::index::database_failed()
+        .database("index")
+        .path(path)
+        .source(source)
+        .error()
 }
 
 /// Opens the metrics database without replacing a failed file.
@@ -229,61 +227,28 @@ async fn open_index_database(
     root: &Path,
     state_directory: &Path,
     owner: Option<Arc<dyn Send + Sync>>,
-) -> Option<Arc<WorkspaceDatabase>> {
+) -> Result<Arc<WorkspaceDatabase>, rift_error::RiftError> {
     let local_path = DatabaseName::Index.path(state_directory);
     let repository_root = root.to_path_buf();
-    let database_path = match tokio::task::spawn_blocking(move || {
+    let database_path = tokio::task::spawn_blocking(move || {
         WorkspaceContentCache::repository_database_path(&repository_root)
     })
     .await
-    {
-        Ok(Ok(Some(path))) => path,
-        Ok(Ok(None)) => local_path,
-        error => {
-            rift_tracing::warn!(
-                component = "storage",
-                operation = "database.open",
-                failure = ?error,
-                "the repository index location could not be resolved"
-            );
-            return None;
-        }
-    };
-    if let Some(parent) = database_path.parent()
-        && let Err(error) = tokio::fs::create_dir_all(parent).await
-    {
-        rift_tracing::warn!(
-            component = "storage",
-            operation = "database.open",
-            path = %database_path.display(),
-            %error,
-            "the index database directory could not be created"
-        );
-        return None;
+    .map_err(|error| index_failure(&local_path, error))?
+    .map_err(|error| index_failure(&local_path, error))?
+    .unwrap_or(local_path);
+    if let Some(parent) = database_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| index_failure(&database_path, error))?;
     }
-    match WorkspaceDatabase::open_with_owner(
+    WorkspaceDatabase::open_with_owner(
         &database_path,
         DatabaseName::Index,
         configured_pool(root),
         owner,
     )
     .await
-    {
-        Ok(database) => Some(database),
-        Err(error) => {
-            let causes = causes(&error).join(": ");
-            rift_tracing::warn!(
-                component = "storage",
-                operation = "database.open",
-                path = %database_path.display(),
-                error = %error,
-                causes,
-                database = %DatabaseName::Index,
-                "the index database failed to open; the server starts without it"
-            );
-            None
-        }
-    }
 }
 
 #[cfg(test)]
@@ -294,6 +259,39 @@ mod tests {
     use rift_core::constants::{INDEX_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY};
 
     use super::WorkspaceStorage;
+
+    #[tokio::test]
+    async fn a_server_refuses_an_index_database_that_cannot_open() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let database_path = directory
+            .path()
+            .join(RIFT_STATE_DIRECTORY)
+            .join(INDEX_DATABASE_FILE_NAME);
+        std::fs::create_dir_all(&database_path).expect("a directory occupies the database path");
+        let Err(error) = crate::RiftMcp::build(
+            directory.path(),
+            rift_index::WorkspaceIndexLimits::default(),
+        )
+        .await
+        else {
+            panic!("an unusable index refuses the server");
+        };
+        assert_eq!(error.slug(), errors::index::database_failed::SLUG);
+        assert!(
+            error
+                .context()
+                .any(|(key, value)| key == "database" && value == "index")
+        );
+        assert!(
+            error
+                .context()
+                .any(|(key, value)| key == "path" && value == database_path.to_string_lossy())
+        );
+        assert!(
+            database_path.is_dir(),
+            "the failed path stays available for inspection"
+        );
+    }
 
     #[tokio::test]
     async fn named_storage_refuses_another_owner_before_database_open() {
@@ -351,10 +349,7 @@ mod tests {
         let named = WorkspaceStorage::open_elected_for_owner(root.path(), &cloud, named_guard)
             .await
             .expect("named storage");
-        assert!(!Arc::ptr_eq(
-            &primary.database().expect("primary database"),
-            &named.database().expect("named database")
-        ));
+        assert!(!Arc::ptr_eq(&primary.database(), &named.database()));
         assert!(!Arc::ptr_eq(
             &primary.logs().expect("primary logs"),
             &named.logs().expect("named logs")
@@ -370,10 +365,12 @@ mod tests {
     #[tokio::test]
     async fn one_storage_owner_clones_the_same_database_handle() {
         let directory = tempfile::tempdir().expect("a temporary directory");
-        let storage = WorkspaceStorage::open(directory.path()).await;
+        let storage = WorkspaceStorage::open(directory.path())
+            .await
+            .expect("storage opens");
         let cloned = storage.clone();
-        let first = storage.database.expect("the database opens");
-        let second = cloned.database.expect("the clone keeps the database");
+        let first = storage.database;
+        let second = cloned.database;
 
         assert!(Arc::ptr_eq(&first, &second));
     }
@@ -387,49 +384,14 @@ mod tests {
             .join(INDEX_DATABASE_FILE_NAME);
         std::fs::create_dir_all(&database_path).expect("a directory occupies the database path");
 
-        let storage = WorkspaceStorage::open(directory.path()).await;
-
-        assert!(storage.database.is_none());
+        let error = WorkspaceStorage::open(directory.path())
+            .await
+            .expect_err("the index must open");
+        assert_eq!(error.slug(), errors::index::database_failed::SLUG);
         assert!(
             database_path.is_dir(),
             "the failed path must not be deleted"
         );
-    }
-
-    /// Logs record and answer while the index database is refused: the metrics database
-    /// opens on its own.
-    #[tokio::test]
-    async fn a_refused_index_database_leaves_the_logs_recording() {
-        let directory = tempfile::tempdir().expect("a temporary directory");
-        let database_path = directory
-            .path()
-            .join(RIFT_STATE_DIRECTORY)
-            .join(INDEX_DATABASE_FILE_NAME);
-        std::fs::create_dir_all(&database_path).expect("a directory occupies the database path");
-
-        let storage = WorkspaceStorage::open(directory.path()).await;
-
-        assert!(storage.database.is_none());
-        let logs = storage
-            .logs()
-            .expect("the metrics database opens on its own");
-        let record = rift_tracing::LogRecord::new(
-            1,
-            "warn",
-            "rift",
-            "storage",
-            "database.open",
-            "refused",
-            "{}",
-        );
-        logs.append([record], 10).await.expect("the record lands");
-        let reader =
-            WorkspaceStorage::open_logs(directory.path()).expect("the metrics file exists");
-        let read = reader
-            .connect()
-            .and_then(|reads| reads.recent(&rift_tracing::LogQuery::newest(10)))
-            .expect("the record reads back");
-        assert_eq!(read.len(), 1);
     }
 
     /// An elected start beside the single database of an earlier release creates the
@@ -455,7 +417,6 @@ mod tests {
             .await
             .expect("elected storage opens");
 
-        assert!(storage.database.is_some(), "the index database opens");
         assert!(storage.logs().is_some(), "the metrics database opens");
         assert!(state.join(INDEX_DATABASE_FILE_NAME).is_file());
         assert!(state.join("metrics").is_file());
@@ -479,7 +440,7 @@ mod tests {
         let storage = WorkspaceStorage::open_elected(directory.path(), Arc::clone(&guard))
             .await
             .expect("elected storage opens");
-        let index = storage.database().expect("the index database opens");
+        let index = storage.database();
         let logs = storage.logs().expect("the metrics database opens");
         drop(storage);
         drop(guard);
@@ -586,9 +547,10 @@ mod tests {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let missing = directory.path().join("missing");
 
-        let storage = WorkspaceStorage::open(&missing).await;
-
-        assert!(storage.database.is_none());
+        let error = WorkspaceStorage::open(&missing)
+            .await
+            .expect_err("a missing root refuses storage");
+        assert_eq!(error.slug(), errors::index::database_failed::SLUG);
         assert!(
             !missing.exists(),
             "storage must not fabricate the workspace root"

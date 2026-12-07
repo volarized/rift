@@ -3493,8 +3493,9 @@ pub(crate) struct LexicalCommitReport {
 }
 
 impl LexicalCommitReport {
-    /// The report for a server with no lexical lane: nothing could commit the revision.
-    pub(crate) const fn settled() -> Self {
+    /// A settled report for tests of commit diagnostics.
+    #[cfg(test)]
+    const fn settled() -> Self {
         Self {
             state: LexicalCommitState::Settled,
             write: None,

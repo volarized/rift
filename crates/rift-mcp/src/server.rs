@@ -430,13 +430,9 @@ fn ranking_weights(search: &SearchConfiguration) -> RankingWeights {
 /// Attaches the search tier to the process's index database.
 ///
 /// [`WorkspaceStorage`] opens the index database once for every store in the process. The
-/// server serves identifier search alone when the index database did not open.
-fn open_search_index(
-    storage: &WorkspaceStorage,
-    limits: LexicalIndexLimits,
-) -> Option<Arc<SearchIndex>> {
-    let database = storage.database()?;
-    Some(Arc::new(SearchIndex::attached(database, limits)))
+/// server refuses startup when the index database cannot open.
+fn open_search_index(storage: &WorkspaceStorage, limits: LexicalIndexLimits) -> Arc<SearchIndex> {
+    Arc::new(SearchIndex::attached(storage.database(), limits))
 }
 
 /// Captures the workspace-owned values the supervisor needs after startup.
@@ -935,9 +931,7 @@ impl RiftMcp {
     /// without waiting for it.
     pub(crate) async fn lexical_committed(&self) -> Result<(), RiftError> {
         const LEXICAL_COMMIT_MAX: Duration = Duration::from_secs(120);
-        let Some(lane) = self.lexical.as_ref() else {
-            return Ok(());
-        };
+        let lane = &self.lexical;
         let published = Arc::clone(&self.published.read().await.current);
         let revision = published.reads.tree_revision();
         let wait = async {
@@ -1538,10 +1532,8 @@ pub struct RiftMcp {
     #[expect(dead_code, reason = "held for its cancel-on-last-drop effect")]
     supervisor_cancellation: Arc<tokio_util::sync::DropGuard>,
     blocking: BlockingExecutor,
-    /// The workspace's search index, absent when it could not be opened at
-    /// startup; `search` then serves identifier matching alone and says so in
-    /// every answer's warnings.
-    search_index: Option<Arc<SearchIndex>>,
+    /// The workspace's search index, opened before startup succeeds.
+    search_index: Arc<SearchIndex>,
     /// The shares the identifier and full-text rankings fuse under, as
     /// `[search.ranking]` set them.
     ranking_weights: RankingWeights,
@@ -1549,9 +1541,8 @@ pub struct RiftMcp {
     pattern_bounds: PatternBounds,
     /// Lazy global package client, replaced when accepted settings or credentials change.
     global: Arc<GlobalState>,
-    /// The lexical lane, absent exactly when [`Self::search_index`] is. A rebuild commits
-    /// through it before its snapshot becomes current.
-    lexical: Option<LexicalLane>,
+    /// A rebuild commits through the lexical lane before its snapshot becomes current.
+    lexical: LexicalLane,
     engines: Arc<EngineHold>,
     /// The last request-time capture's stats and digests: the next capture reads only the
     /// paths whose stat moved since.
@@ -1572,14 +1563,13 @@ pub struct RiftMcp {
     candidate_responses: Arc<candidates::CandidateResponses>,
 }
 
-/// The search tier one server opens at startup: the index and the lanes over it. Every
-/// part is absent when the index could not be opened.
+/// The search tier one server opens at startup: the index and the lanes over it.
 struct SearchTier {
-    search_index: Option<Arc<SearchIndex>>,
+    search_index: Arc<SearchIndex>,
     ranking_weights: RankingWeights,
     pattern_bounds: PatternBounds,
-    lexical: Option<LexicalLane>,
-    population: Option<PopulationLane>,
+    lexical: LexicalLane,
+    population: PopulationLane,
 }
 
 struct AssembleOptions {
@@ -1698,9 +1688,12 @@ impl RiftMcp {
         Ok(assembled.supervised().await)
     }
 
-    async fn resolve_storage(root: &Path, storage: Option<WorkspaceStorage>) -> WorkspaceStorage {
+    async fn resolve_storage(
+        root: &Path,
+        storage: Option<WorkspaceStorage>,
+    ) -> Result<WorkspaceStorage, RiftError> {
         match storage {
-            Some(storage) => storage,
+            Some(storage) => Ok(storage),
             None => WorkspaceStorage::open(root).await,
         }
     }
@@ -1844,7 +1837,7 @@ impl RiftMcp {
         // The empty index validates the root before opening workspace storage.
         // A serving process supplies the owner it opened for foreground log
         // capture; that path creates `.rift` only below an already-existing root.
-        let storage = Self::resolve_storage(&root, options.storage).await;
+        let storage = Self::resolve_storage(&root, options.storage).await?;
         let (activity, history) = if options.one_shot {
             (Arc::new(IdleTracker::new()), None)
         } else {
@@ -1890,8 +1883,8 @@ impl RiftMcp {
             &published,
             &validation,
             &blocking,
-            population.as_ref(),
-            lexical.as_ref(),
+            Some(&population),
+            Some(&lexical),
         );
         let supervisor_cancellation = Arc::new(validation.cancellation.clone().drop_guard());
         let (definitions, bindings) = startup_configuration.lsp_runtime_configuration();
@@ -2012,19 +2005,11 @@ impl RiftMcp {
     ) -> SearchTier {
         let search_configuration = startup_configuration.search_configuration();
         let search_index = open_search_index(storage, lexical_index_limits(&search_configuration));
-        let lexical = search_index
-            .as_ref()
-            .map(|index| spawn_lexical(Arc::clone(index), validation.cancellation.clone()));
-        if let Some(lane) = lexical.as_ref() {
-            lane.request(lexical_write, Arc::clone(published));
-        }
-        let population = search_index
-            .as_ref()
-            .map(|_| PopulationLane::spawn(validation.cancellation.clone()));
-        if published.preparation.is_none()
-            && let Some(lane) = population.as_ref()
-        {
-            lane.request(Arc::clone(published));
+        let lexical = spawn_lexical(Arc::clone(&search_index), validation.cancellation.clone());
+        lexical.request(lexical_write, Arc::clone(published));
+        let population = PopulationLane::spawn(validation.cancellation.clone());
+        if published.preparation.is_none() {
+            population.request(Arc::clone(published));
         }
         SearchTier {
             search_index,
@@ -2041,12 +2026,12 @@ impl RiftMcp {
         let preparation = current.preparation.as_ref();
         let observed = self.validation.observed_epoch();
         let failed = failure.is_some_and(|(epoch, _)| epoch == observed);
-        let committing = self.lexical.as_ref().is_some_and(|lane| {
-            matches!(
-                lane.commit_report(current.reads.tree_revision()).state,
-                LexicalCommitState::Committing
-            )
-        });
+        let committing = matches!(
+            self.lexical
+                .commit_report(current.reads.tree_revision())
+                .state,
+            LexicalCommitState::Committing
+        );
         rift_protocol::lock::ServerIndexStatus {
             indexing: committing
                 || (!failed && (preparation.is_some() || current.epoch != observed)),
@@ -2065,8 +2050,8 @@ impl RiftMcp {
         &self.identity
     }
 
-    pub(crate) fn search_index_handle(&self) -> Option<Arc<SearchIndex>> {
-        self.search_index.as_ref().map(Arc::clone)
+    pub(crate) fn search_index_handle(&self) -> Arc<SearchIndex> {
+        Arc::clone(&self.search_index)
     }
 
     /// The authorized requests in flight, which the HTTP transport counts and the
@@ -2855,8 +2840,8 @@ impl RiftMcp {
     ///
     /// Returns nothing when the store has moved past `published`'s tree to a newer
     /// publication, which asks the caller to capture the publication the store already
-    /// answers for. Every other outcome ranks: an index that could not be opened, one the
-    /// lexical lane is still committing this tree into, and one that missed a commit warn
+    /// answers for. Every other outcome ranks: an index the lexical lane is still
+    /// committing this tree into, and one that missed a commit warn
     /// `lexical_ranking_unavailable` and leave identifier search to answer alone. A
     /// query-term limit the index refuses surfaces as this request's own `limit_exceeded`
     /// error, never a silent degrade. A `global` scope never consults the index: the ranked
@@ -2881,14 +2866,7 @@ impl RiftMcp {
                 self.ranking_weights,
             )));
         }
-        let Some(index) = self.search_index.as_ref() else {
-            return Ok(Some(SearchRanking::unavailable(
-                "the workspace search database could not be opened, so the answer was ranked \
-                 by identifier matching alone; the server log names the open failure, and a \
-                 restart retries it",
-                self.ranking_weights,
-            )));
-        };
+        let index = &self.search_index;
         // An absent or empty query is refused by `ReadService::search` itself; warning
         // about a tier that was never consulted would only crowd that refusal.
         let Some(query) = params.query.as_deref().filter(|query| !query.is_empty()) else {
@@ -2984,13 +2962,10 @@ impl RiftMcp {
         if published.preparation.is_some() {
             return Ok(SearchRanking::unranked(answer));
         }
-        let Some(index) = self
-            .search_index
-            .as_ref()
-            .filter(|_| params.scope != SearchScope::Global)
-        else {
+        if params.scope == SearchScope::Global {
             return Ok(SearchRanking::unranked(answer));
-        };
+        }
+        let index = &self.search_index;
         let Ok(Some(pattern)) = rift_server::accepted_pattern(params, self.pattern_bounds) else {
             return Ok(SearchRanking::unranked(answer));
         };
@@ -3200,10 +3175,8 @@ impl RiftMcp {
     where
         Read: std::future::Future<Output = Result<RevisionScoped<PhasedRanking>, StoreReadFailure>>,
     {
-        let lane = self.lexical.as_ref();
-        let before = lane.map_or_else(LexicalCommitReport::settled, |lane| {
-            lane.commit_report(tree_revision)
-        });
+        let lane = &self.lexical;
+        let before = lane.commit_report(tree_revision);
         let searched = rift_tracing::traced!(
             component = "search",
             operation = "search.read_store",
@@ -3211,9 +3184,9 @@ impl RiftMcp {
             async move { read().await }
         )
         .await?;
-        let Some(lane) = lane.filter(|_| !matches!(searched, RevisionScoped::Matched(_))) else {
+        if matches!(searched, RevisionScoped::Matched(_)) {
             return Ok((searched, before));
-        };
+        }
         let after = lane.commit_report(tree_revision);
         let commit = if matches!(
             (&searched, &before.state, &after.state),
@@ -5360,7 +5333,8 @@ done
         assert!(status.total.is_some_and(|total| total > 0));
         crate::validation::prepare_initial_workspace_from(&assembled.context, initial).await?;
         assert_eq!(assembled.server.index_status().await.prepared, None);
-        if let Some(lane) = assembled.server.lexical.as_ref() {
+        {
+            let lane = &assembled.server.lexical;
             let landed = lane.landed();
             let publication = current_publication(&assembled.server).await;
             if matches!(
@@ -5858,9 +5832,7 @@ done
             &rift_analysis::analyzer_digest(),
             &publication.configuration,
         );
-        let search_index = server
-            .search_index_handle()
-            .ok_or("search index must open")?;
+        let search_index = server.search_index_handle();
         let recorded = search_index
             .recorded_lexical_files(&derivation)
             .await?
@@ -5893,9 +5865,7 @@ done
             &rift_analysis::analyzer_digest(),
             &publication.configuration,
         );
-        let search_index = restarted
-            .search_index_handle()
-            .ok_or("reopened search index must open")?;
+        let search_index = restarted.search_index_handle();
         let recorded = search_index
             .recorded_lexical_files(&derivation)
             .await?
@@ -7351,11 +7321,9 @@ done
         Ok(())
     }
 
-    /// Corrupt bytes fail `SQLite`'s file-format check deterministically. The server starts
-    /// without database-backed search, keeps its logs in the metrics database, and leaves
-    /// those bytes in place for recovery.
+    /// Corrupt index bytes refuse startup and stay in place for inspection.
     #[tokio::test]
-    async fn build_preserves_a_corrupt_database_and_serves_without_it() -> TestResult {
+    async fn build_refuses_and_preserves_a_corrupt_database() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         let state_directory = directory.path().join(".rift");
@@ -7365,11 +7333,10 @@ done
         fs::write(&database_path, corrupt)?;
         super::hermetic_workspace(directory.path(), "")?;
 
-        let server = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
+        let error = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
             .await
-            .map_err(|error| format!("corrupt database must not fail startup: {error:?}"))?;
-
-        assert!(server.search_index.is_none());
+            .expect_err("corrupt index refuses startup");
+        assert_eq!(error.slug(), errors::index::database_failed::SLUG);
         assert_eq!(fs::read(database_path)?, corrupt);
         Ok(())
     }
@@ -7386,55 +7353,11 @@ done
         fs::write(&metrics_path, corrupt)?;
         super::hermetic_workspace(directory.path(), "")?;
 
-        let server = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
+        let _server = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
             .await
             .map_err(|error| format!("corrupt metrics must not fail startup: {error:?}"))?;
 
-        assert!(server.search_index.is_some());
-
         assert_eq!(fs::read(metrics_path)?, corrupt);
-        Ok(())
-    }
-
-    /// Logs record and answer while the index database is refused: `rift server logs`
-    /// returns the `database.open` warning the refusal produced.
-    #[tokio::test]
-    async fn a_refused_index_database_is_recorded_in_the_logs() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        super::hermetic_workspace(directory.path(), "")?;
-        fs::create_dir_all(directory.path().join(".rift/index"))?;
-        let capture = crate::logs::logs_configuration(directory.path()).capture;
-        let (_recorder, drain) = rift_tracing::ScopedRecorder::builder()
-            .capture(&capture)
-            .install()?;
-
-        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await;
-        let store = storage
-            .logs()
-            .ok_or("the metrics database opens on its own")?;
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        let drain_task = tokio::spawn(drain.run(Arc::clone(&store), 10_000, cancellation.clone()));
-        let server = RiftMcp::build_settled_with_storage(
-            directory.path(),
-            WorkspaceIndexLimits::default(),
-            storage,
-            crate::identity::BuildCheckout::Unversioned,
-        )
-        .await?;
-        assert!(server.search_index.is_none());
-
-        cancellation.cancel();
-        drain_task.await?;
-        let records = store
-            .reader()
-            .connect()?
-            .recent(&rift_tracing::LogQuery::newest(500).for_component("storage"))?;
-        let text = format!("{records:?}");
-        assert!(
-            text.contains("database.open") && text.contains("the index database failed to open"),
-            "the refusal is recorded: {text}"
-        );
         Ok(())
     }
 
@@ -8552,7 +8475,7 @@ done
         let assembled = RiftMcp::assemble_settled(
             super::absolute_root(root)?,
             WorkspaceIndexLimits::default(),
-            Some(crate::WorkspaceStorage::open(root).await),
+            Some(crate::WorkspaceStorage::open(root).await?),
             crate::identity::BuildCheckout::Unversioned,
             unwatched,
             LexicalLane::spawn,
@@ -10221,10 +10144,8 @@ done
             root,
             "\n[search]\npool_slots = 1\nbusy_timeout = \"100ms\"\n",
         )?;
-        let storage = WorkspaceStorage::open(root).await;
-        let database = storage
-            .database()
-            .ok_or("the one-slot workspace database must open")?;
+        let storage = WorkspaceStorage::open(root).await?;
+        let database = storage.database();
         let double = StoreDouble::new();
         let gate = Arc::clone(&double);
         let assembled = RiftMcp::assemble_settled(
@@ -10335,33 +10256,11 @@ done
         Ok(())
     }
 
-    /// A `pattern` search over a server whose search database could not open answers from
-    /// every held file, as it does when the pool hands the read no connection.
-    #[tokio::test]
-    async fn a_pattern_search_without_the_search_database_verifies_every_held_file() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        super::hermetic_workspace(directory.path(), "")?;
-        fs::create_dir_all(directory.path().join(".rift/index"))?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        assert!(server.search_index.is_none());
-        let params: SearchParams =
-            serde_json::from_value(json!({"pattern": r"fn bea\w+\(", "target": "file"}))?;
-        let answer = server.answered_search(Parameters(params)).await?.0;
-        assert_eq!(
-            pattern_hits(&answer),
-            vec![(Some("lib.rs".to_owned()), Some((4, 14)))]
-        );
-        assert!(answer.warnings.is_empty());
-        Ok(())
-    }
-
     /// A `pattern` holding no trigram leaves the store unread and verifies every held file.
     #[tokio::test]
     async fn a_pattern_holding_no_trigram_verifies_every_held_file() -> TestResult {
         let (_directory, server) = fixture().await?;
-        assert!(server.search_index.is_some());
+
         let params: SearchParams =
             serde_json::from_value(json!({"pattern": "fn", "target": "file"}))?;
         let answer = server.answered_search(Parameters(params)).await?.0;
@@ -10416,10 +10315,7 @@ done
             stale.reads.tree_revision(),
             "the watcher publishes the edited tree"
         );
-        let lane = server
-            .lexical
-            .clone()
-            .ok_or("the server opened its lexical lane")?;
+        let lane = server.lexical.clone();
 
         let handed = super::maintenance::hand_current(
             &server.published,
@@ -10444,10 +10340,7 @@ done
         let directory = tempfile::tempdir()?;
         let (server, double) = server_over_gated_store(directory.path(), "").await?;
         double.release_one();
-        let lane = server
-            .lexical
-            .clone()
-            .ok_or("the server opened its lexical lane")?;
+        let lane = server.lexical.clone();
         server.validation.cancellation.cancel();
         for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
             if lane.has_ended() {
@@ -10773,7 +10666,7 @@ done
         let directory = tempfile::tempdir()?;
         let (server, double) = server_over_gated_store(directory.path(), "").await?;
         assert!(server.index_status().await.indexing);
-        let lane = server.lexical.as_ref().ok_or("lexical lane")?;
+        let lane = &server.lexical;
         let landed = lane.landed();
         double.release_one();
         tokio::time::timeout(UNWAITED_READ_MAX, landed).await?;
@@ -10787,8 +10680,8 @@ done
         let (server, double) = server_over_gated_store(directory.path(), "").await?;
         let published = current_publication(&server).await;
         let revision = published.reads.tree_revision();
-        let lane = server.lexical.as_ref().ok_or("lexical lane")?;
-        let index = server.search_index.as_ref().ok_or("search index")?;
+        let lane = &server.lexical;
+        let index = &server.search_index;
         let query = super::ParsedQuery::parse("beacon")?;
         assert_eq!(lane.commit_state(revision), LexicalCommitState::Committing);
 
@@ -11236,7 +11129,7 @@ done
             .install()?;
         let drain = drain.ok_or("a capture filter returns a drain")?;
 
-        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await;
+        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await?;
         let store = storage.logs().ok_or("the log store must open")?;
         let cancellation = tokio_util::sync::CancellationToken::new();
         let drain_task = tokio::spawn(drain.run(Arc::clone(&store), 10_000, cancellation.clone()));
@@ -11313,7 +11206,7 @@ done
             .install()?;
         let drain = drain.ok_or("a capture filter returns a drain")?;
 
-        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await;
+        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await?;
         let store = storage.logs().ok_or("the log store must open")?;
         let cancellation = tokio_util::sync::CancellationToken::new();
         let drain_task = tokio::spawn(drain.run(Arc::clone(&store), 10_000, cancellation.clone()));
@@ -11393,7 +11286,7 @@ done
         let (_recorder, drain) = rift_tracing::ScopedRecorder::builder()
             .capture("rift_mcp=debug")
             .install()?;
-        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await;
+        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await?;
         let store = storage.logs().ok_or("the log store must open")?;
         let cancellation = tokio_util::sync::CancellationToken::new();
         let drain_task = tokio::spawn(drain.run(Arc::clone(&store), 10_000, cancellation.clone()));
@@ -11788,53 +11681,34 @@ done
     }
 
     #[tokio::test]
-    async fn build_disables_search_index_when_rift_state_path_is_a_file() -> TestResult {
-        let (_recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    async fn build_refuses_when_rift_state_path_is_a_file() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        // A regular file already occupies `.rift`, so `create_dir_all` cannot make the
-        // state directory the lexical database needs.
         super::hermetic_workspace(directory.path(), "")?;
         fs::write(directory.path().join(".rift"), b"not a directory")?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        assert!(
-            server.search_index.is_none(),
-            "a blocked state directory must degrade to no search index, not fail startup"
+        let error = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
+            .await
+            .expect_err("a blocked state directory refuses startup");
+        assert_eq!(error.slug(), errors::index::database_failed::SLUG);
+        assert_eq!(
+            fs::read(directory.path().join(".rift"))?,
+            b"not a directory"
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn build_disables_search_index_when_database_path_is_a_directory() -> TestResult {
-        let (_recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    async fn build_refuses_when_database_path_is_a_directory() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        // A directory at the database path makes SQLite reject the open without changing
-        // the unexpected filesystem entry.
         super::hermetic_workspace(directory.path(), "")?;
-        fs::create_dir_all(directory.path().join(".rift/index"))?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        assert!(
-            server.search_index.is_none(),
-            "a database path occupied by a directory must leave the server running without \
-             the search index"
-        );
-
-        // With no search index, identifier search still serves results rather than failing.
-        let result = run_search(&server, "beacon").await?;
-        assert!(
-            !result.results.is_empty(),
-            "identifier search must still serve results without the search index"
-        );
-        assert!(
-            result
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::LexicalRankingUnavailable { .. })),
-            "an absent index must say so on the answer: {result:#?}"
-        );
+        let index = directory.path().join(".rift/index");
+        fs::create_dir_all(&index)?;
+        let error = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
+            .await
+            .expect_err("a directory is not an index database");
+        assert_eq!(error.slug(), errors::index::database_failed::SLUG);
+        assert!(index.is_dir());
         Ok(())
     }
 
@@ -12174,15 +12048,15 @@ done
     }
 
     #[test]
-    fn an_absent_store_warns_lexical_ranking_unavailable_and_keeps_the_shares() -> TestResult {
+    fn a_pending_store_warns_lexical_ranking_unavailable_and_keeps_the_shares() -> TestResult {
         let configured = super::ranking_weights(&shipped_search_configuration());
         let ranking =
-            super::SearchRanking::unavailable("the database could not be opened", configured);
+            super::SearchRanking::unavailable("the lexical commit is pending", configured);
         let warnings = serde_json::to_value(&ranking.warnings)?;
         assert_eq!(warnings[0]["code"], json!("lexical_ranking_unavailable"));
         assert_eq!(
             warnings[0]["detail"],
-            json!("the database could not be opened")
+            json!("the lexical commit is pending")
         );
         // The shares stay what `[search.ranking]` states: fusion normalizes them over
         // the inputs that answered, so an absent store takes nothing from the rest.
@@ -12619,10 +12493,7 @@ done
     #[tokio::test]
     async fn startup_populates_the_index_at_the_published_revision() -> TestResult {
         let (directory, server) = fixture().await?;
-        let index = server
-            .search_index
-            .clone()
-            .ok_or("the fixture must open a search index")?;
+        let index = Arc::clone(&server.search_index);
         let expected = crate::index_management::IndexCounts::capture(
             &server.published.read().await.current.reads,
         );

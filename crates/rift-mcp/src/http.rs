@@ -127,7 +127,7 @@ pub async fn serve_http(
     shutdown: CancellationToken,
     check: TokenCheck,
 ) -> Result<HttpServer, RiftError> {
-    let storage = WorkspaceStorage::open(root).await;
+    let storage = WorkspaceStorage::open(root).await?;
     serve_http_with_storage(
         root,
         shutdown,
@@ -220,7 +220,7 @@ pub(crate) async fn serve_http_with_storage_for_owner(
         repository_idle_watch: None,
         supervisor: Some(supervisor),
         engines: Some(engines),
-        search_index,
+        search_index: Some(search_index),
         logs,
         repository_workspaces: None,
     })
