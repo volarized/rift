@@ -53,6 +53,11 @@ fn install_writes_the_skill_and_reruns_idempotently() -> TestResult {
         "{stdout:?}"
     );
 
+    let entries = fs::read_dir(root.join(".claude"))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(entries, vec![std::ffi::OsString::from("skills")]);
+
     let skill_root = root.join(".claude").join("skills").join("rift");
     let skill_md = fs::read_to_string(skill_root.join("SKILL.md"))?;
     assert!(skill_md.starts_with("---\nname: rift\n"), "{skill_md:?}");
@@ -123,178 +128,22 @@ fn user_scope_writes_under_the_overridden_home_and_never_touches_the_workspace()
 }
 
 #[test]
-fn install_creates_a_fresh_settings_json_with_the_steering_hook() -> TestResult {
+fn install_and_remove_preserve_existing_settings_bytes() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    require_success(&rift(root, &["install", "claude"])?, "install claude")?;
+    let claude = root.join(".claude");
+    fs::create_dir(&claude)?;
+    let settings = claude.join("settings.json");
+    let contents = "{ not json";
+    fs::write(&settings, contents)?;
 
-    let settings_path = root.join(".claude").join("settings.json");
-    let settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings_path)?)?;
-    assert_eq!(
-        settings["hooks"]["PreToolUse"][0]["matcher"],
-        serde_json::json!("Grep|Glob|Bash")
-    );
-    assert_eq!(
-        settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
-        serde_json::json!("rift steer")
-    );
-    Ok(())
-}
-
-#[test]
-fn install_rewrites_the_matcher_an_earlier_install_wrote() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    let claude_directory = root.join(".claude");
-    fs::create_dir_all(&claude_directory)?;
-    let settings_path = claude_directory.join("settings.json");
-    fs::write(
-        &settings_path,
-        serde_json::json!({
-            "hooks": {
-                "PreToolUse": [{
-                    "matcher": "Grep|Glob",
-                    "hooks": [{"type": "command", "command": "rift steer"}],
-                }],
-            },
-        })
-        .to_string(),
-    )?;
-
-    let installed = rift(root, &["install", "claude"])?;
-    require_success(&installed, "install claude over an earlier install")?;
-    let stdout = String::from_utf8(installed.stdout)?;
-    assert!(
-        stdout.contains("wrote the PreToolUse steering hook"),
-        "{stdout:?}"
-    );
-    let settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings_path)?)?;
-    assert_eq!(
-        settings["hooks"]["PreToolUse"],
-        serde_json::json!([{
-            "matcher": "Grep|Glob|Bash",
-            "hooks": [{"type": "command", "command": "rift steer"}],
-        }])
-    );
-
-    let rerun = rift(root, &["install", "claude"])?;
-    require_success(&rerun, "repeated install claude")?;
-    let stdout = String::from_utf8(rerun.stdout)?;
-    assert!(
-        stdout.contains("the PreToolUse steering hook already runs `rift steer`"),
-        "{stdout:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn install_preserves_unrelated_hooks_and_settings() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    let claude_directory = root.join(".claude");
-    fs::create_dir_all(&claude_directory)?;
-    fs::write(
-        claude_directory.join("settings.json"),
-        serde_json::json!({
-            "model": "opus",
-            "hooks": {
-                "PreToolUse": [{
-                    "matcher": "Bash",
-                    "hooks": [{"type": "command", "command": "echo hi"}],
-                }],
-            },
-        })
-        .to_string(),
-    )?;
-
-    require_success(&rift(root, &["install", "claude"])?, "install claude")?;
-    let settings: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(claude_directory.join("settings.json"))?)?;
-    assert_eq!(settings["model"], serde_json::json!("opus"));
-    let groups = settings["hooks"]["PreToolUse"].as_array().expect("array");
-    assert_eq!(groups.len(), 2);
-    assert!(
-        groups
-            .iter()
-            .any(|group| group["matcher"] == serde_json::json!("Bash"))
-    );
-    assert!(
-        groups
-            .iter()
-            .any(|group| group["hooks"][0]["command"] == serde_json::json!("rift steer"))
-    );
-    Ok(())
-}
-
-#[test]
-fn install_rerun_leaves_settings_json_byte_identical() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    require_success(&rift(root, &["install", "claude"])?, "install claude")?;
-    let settings_path = root.join(".claude").join("settings.json");
-    let first = fs::read_to_string(&settings_path)?;
-
-    require_success(
-        &rift(root, &["install", "claude"])?,
-        "repeated install claude",
-    )?;
-    let second = fs::read_to_string(&settings_path)?;
-    assert_eq!(first, second, "a rerun must write byte-identical content");
-    Ok(())
-}
-
-#[test]
-fn remove_strips_the_steering_hook_and_keeps_unrelated_content() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    require_success(
-        &rift(root, &["install", "claude"])?,
-        "install before remove",
-    )?;
-    let settings_path = root.join(".claude").join("settings.json");
-    let mut settings: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&settings_path)?)?;
-    settings["model"] = serde_json::json!("opus");
-    fs::write(&settings_path, settings.to_string())?;
-
-    require_success(
-        &rift(root, &["install", "claude", "--remove"])?,
-        "install claude --remove",
-    )?;
-    let after: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings_path)?)?;
-    assert_eq!(after["model"], serde_json::json!("opus"));
-    assert!(
-        after.get("hooks").is_none(),
-        "the hooks key must be dropped once empty"
-    );
-    Ok(())
-}
-
-#[test]
-fn unparseable_settings_json_is_refused_without_being_overwritten() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    let claude_directory = root.join(".claude");
-    fs::create_dir_all(&claude_directory)?;
-    let settings_path = claude_directory.join("settings.json");
-    fs::write(&settings_path, b"{ not json")?;
-
-    let output = rift(root, &["install", "claude"])?;
-    assert!(
-        !output.status.success(),
-        "an unparseable settings.json must refuse"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("settings.json"), "{stderr}");
-    assert_eq!(
-        fs::read_to_string(&settings_path)?,
-        "{ not json",
-        "the file must never be overwritten"
-    );
-    assert!(
-        !claude_directory.join("skills").exists(),
-        "a refused install must write nothing else"
-    );
+    for arguments in [
+        vec!["install", "claude"],
+        vec!["install", "claude", "--remove"],
+    ] {
+        require_success(&rift(root, &arguments)?, "install claude")?;
+        assert_eq!(fs::read_to_string(&settings)?, contents);
+    }
     Ok(())
 }
 
@@ -390,7 +239,7 @@ fn malformed_mcp_json_is_refused_and_leaves_every_file_untouched() -> TestResult
     );
     assert!(
         !root.join(".claude").exists(),
-        "a refused install must write no hook and no skill"
+        "a refused install must write no skill"
     );
     Ok(())
 }

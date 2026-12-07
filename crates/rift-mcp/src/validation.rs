@@ -5887,7 +5887,7 @@ pub(crate) fn trace_publication(epoch: u64, trigger: &'static str) {
 
 #[cfg(test)]
 pub(crate) mod lexical_double {
-    //! A lexical store a test steers, for the lane and for a server built over it.
+    //! A lexical store a test controls, for the lane and for a server built over it.
 
     use std::future::Future;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5927,7 +5927,7 @@ pub(crate) mod lexical_double {
     /// The product version a test lane derives its rows under.
     pub(crate) const PRODUCT_VERSION: &str = "0.0.45";
 
-    /// A lexical store a test steers: every write records what it was asked and waits for
+    /// A lexical store a test controls: every write records what it was asked and waits for
     /// one permit before it answers, refusing changes, recorded-digest reads, or trigram
     /// batches when told to, and writing through to the attached index when one is held. A write whose future is dropped while the
     /// store still holds it is counted, so a test can prove an abort reached it.

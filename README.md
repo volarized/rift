@@ -52,9 +52,7 @@ teaching the agent to reach for Rift's tools. The skill is regenerated from the 
 surface, so its tool names track whatever this build serves. Rerun the command after an upgrade.
 Pass `--user` to install under the operator's home directory instead of the workspace, and
 `--remove` to delete what the command wrote. The command also adds the `rift` server entry to
-the workspace's `.mcp.json` and writes a `PreToolUse` hook that runs
-`rift steer`, redirecting the agent's first `Grep` or `Glob` call in a session to the rift search
-tool. Set `RIFT_STEER=0` to disable it.
+the workspace's `.mcp.json`.
 
 ## Update
 

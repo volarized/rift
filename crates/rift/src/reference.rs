@@ -41,7 +41,7 @@ pub struct CliCommand {
     pub group: bool,
     /// Arguments of this command, the global arguments left out.
     pub arguments: Vec<CliArgument>,
-    /// JSON Schema of the `--json` outcome; absent for `mcp`, `steer`, and groups.
+    /// JSON Schema of the `--json` outcome; absent for `mcp` and groups.
     pub outcome_schema: Option<schemars::Schema>,
 }
 
@@ -100,7 +100,6 @@ pub struct CliEnvironmentVariable {
 /// The environment variables the CLI reads, with the command paths that read them.
 fn environment() -> Vec<CliEnvironmentVariable> {
     let every = Vec::new;
-    let one = |path: &[&str]| vec![path.iter().map(|part| (*part).to_owned()).collect()];
     [
         (
             "NO_COLOR",
@@ -131,11 +130,6 @@ fn environment() -> Vec<CliEnvironmentVariable> {
             "RUST_LOG",
             "the stderr tracing filter; it wins over `--verbose`",
             every(),
-        ),
-        (
-            crate::steer::STEER_ENV_VAR,
-            "exactly `0` turns steering off",
-            one(&["steer"]),
         ),
         (
             "HOME",
@@ -420,7 +414,6 @@ mod tests {
             .into_iter()
             .map(|variable| variable.name)
             .collect();
-        assert!(names.iter().any(|name| name == crate::steer::STEER_ENV_VAR));
         for name in [
             "NO_COLOR",
             "CLICOLOR_FORCE",

@@ -772,8 +772,7 @@ async fn notebooks_split_lines_and_force_included_files_are_verified_whole() -> 
 }
 
 /// `\A` matches once, at the start of a file's text, so a `target: "file"` search lists
-/// each file the `paths` select once, a parsed file and a chunked one alike: the listing a
-/// `Glob` call steers to.
+/// each file the `paths` select once, a parsed file and a chunked one alike.
 #[tokio::test]
 async fn a_start_of_text_pattern_lists_each_selected_file_once() -> TestResult {
     let (directory, service) = fixture()?;

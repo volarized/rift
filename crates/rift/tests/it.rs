@@ -11,7 +11,6 @@ mod logs_cli;
 mod mcp_proxy;
 mod output_cli;
 mod server_cli;
-mod steer_cli;
 mod update_cli;
 
 mod engine_fixture;

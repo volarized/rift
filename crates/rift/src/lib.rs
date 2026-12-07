@@ -7,7 +7,6 @@ mod mcp;
 mod progress;
 pub mod reference;
 mod server;
-mod steer;
 mod style;
 mod update;
 use std::fmt;
@@ -77,7 +76,7 @@ enum CliCommand {
     },
     /// Replace current Rift binary with latest official release.
     Update,
-    /// Generate or remove a coding agent's Rift skill, hook and MCP server entry.
+    /// Generate or remove a coding agent's Rift skill and MCP server entry.
     Install {
         /// Which agent's skill to generate.
         target: install::InstallTarget,
@@ -88,8 +87,6 @@ enum CliCommand {
         #[arg(long)]
         remove: bool,
     },
-    /// Answer one Claude Code `PreToolUse` hook call from stdin.
-    Steer,
     /// Delete the backup binary left behind by a Windows self-update.
     ///
     /// Windows cannot delete a running executable, so after replacement the
@@ -492,8 +489,6 @@ fn error_hint(code: &str) -> Option<StatusLine> {
 /// Writes a completed command's outcome on stdout in the selected format.
 fn report(output: &Output, path: &str, outcome: &CliOutcome) {
     match outcome {
-        // The hook contract owns stdout in every format.
-        CliOutcome::Steer(steer) => output.write_text(Stream::Stdout, &format!("{steer}\n")),
         // `rift` with no command answers as `help` names it.
         CliOutcome::Help(outcome) => output.report("help", outcome),
         CliOutcome::Config(outcome) => output.report(path, outcome),
@@ -607,7 +602,6 @@ enum CliOutcome {
     Server(server::ServerOutcome),
     Update(update::UpdateOutcome),
     Install(install::InstallOutcome),
-    Steer(steer::SteerOutcome),
 }
 
 /// Applies the accepted process-wide log table before any startup record is emitted.
@@ -691,7 +685,6 @@ async fn run(
             .map(CliOutcome::Install)
             .map(Some)
             .map_err(CliError::Install),
-        Some(CliCommand::Steer) => Ok(Some(CliOutcome::Steer(steer::run()))),
         #[cfg(windows)]
         Some(CliCommand::__CleanupUpdate { parent_pid }) => {
             let _ = parent_pid;
@@ -850,8 +843,7 @@ mod tests {
         "  index    📚 Build and inspect the local workspace index\n",
         "  server   🌐 Manage this workspace's HTTP MCP server\n",
         "  update   🆕 Replace current Rift binary with latest official release\n",
-        "  install  🧩 Generate or remove a coding agent's Rift skill, hook and MCP server entry\n",
-        "  steer    🧭 Answer one Claude Code `PreToolUse` hook call from stdin\n",
+        "  install  🧩 Generate or remove a coding agent's Rift skill and MCP server entry\n",
         "  help     Print this message or the help of the given subcommand(s)\n",
         "\n",
         "Options:\n",
@@ -992,7 +984,7 @@ mod tests {
                 .map(clap::Command::get_name)
                 .collect::<Vec<_>>(),
             [
-                "config", "mcp", "index", "server", "update", "install", "steer", "help"
+                "config", "mcp", "index", "server", "update", "install", "help"
             ]
         );
     }
@@ -1272,7 +1264,6 @@ mod tests {
             ["rift", "server", "status"].as_slice(),
             ["rift", "server", "logs", "--follow"].as_slice(),
             ["rift", "update"].as_slice(),
-            ["rift", "steer"].as_slice(),
         ] {
             let command = Cli::try_parse_from(arguments).expect("command must parse");
             assert!(
@@ -1509,16 +1500,6 @@ mod tests {
         assert!(
             Cli::try_parse_from(["rift", "install"]).is_err(),
             "install without a target must fail"
-        );
-    }
-
-    #[test]
-    fn steer_command_accepts_no_extra_arguments() {
-        let parsed = Cli::try_parse_from(["rift", "steer"]).expect("steer must parse");
-        assert!(matches!(parsed.command, Some(CliCommand::Steer)));
-        assert!(
-            Cli::try_parse_from(["rift", "steer", "--session-id", "abc"]).is_err(),
-            "steer reads the hook call from stdin, not flags"
         );
     }
 }

@@ -659,7 +659,7 @@ impl RepositoryCache {
     /// A hit is any existing entry: `huggingface_hub` links a snapshot name to
     /// its blob where it can and copies where it cannot, and `Path::exists`
     /// answers true for both. A commit that would address a path outside this
-    /// repository is no hit, so a damaged `refs` file cannot steer a read.
+    /// repository is no hit, so a damaged `refs` file cannot redirect a read.
     fn cached_snapshot(&self, revision: &str) -> Option<(PathBuf, String)> {
         let recorded = std::fs::read_to_string(self.refs().join(revision)).ok()?;
         let commit = recorded.trim();

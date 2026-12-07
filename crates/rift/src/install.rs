@@ -1,15 +1,8 @@
-//! `rift install claude` - writes and removes the Claude Code skill, merges
-//! the `rift steer` `PreToolUse` hook into `.claude/settings.json`, and
-//! merges the `rift` server entry into the project's `.mcp.json`.
+//! `rift install claude` writes and removes the Claude Code skill and the
+//! `rift` server entry in the project's `.mcp.json`.
 //!
-//! The skill's content comes from [`rift_mcp::skill::generate`], the
-//! sans-I/O core shared with the repository's Claude Code plugin export.
-//! [`merge_steer_hook`] is the sans-I/O core for the hook: an existing
-//! settings document in, the merged or stripped document out, never
-//! touching anything the steering hook does not own. The rest of this
-//! module is the thin filesystem shell: it resolves the target scope,
-//! writes the generated files atomically, and removes them.
-//! [`merge_mcp_entry`] is the same kind of core for the server entry.
+//! The skill comes from [`rift_mcp::skill::generate`]. [`merge_mcp_entry`]
+//! merges the server entry in memory; the filesystem shell writes files atomically.
 
 use std::error::Error as StdError;
 use std::ffi::OsString;
@@ -22,7 +15,7 @@ use rift_error::{RiftError, errors};
 use rift_mcp::skill::{GeneratedSkill, SKILL_NAME, SkillForm, TOOLS_REFERENCE_FILE};
 
 use crate::style::{Glyph, OutputStyle, Report, StatusLine};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 /// Which agent's skill `rift install` generates. A single variant today;
 /// [`rift_mcp::skill::generate`] and the filesystem shell below are already
@@ -54,8 +47,7 @@ impl fmt::Display for InstallScope {
     }
 }
 
-/// What a completed skill write or removal produces, before the hook merge
-/// joins it into the printed [`InstallOutcome`].
+/// What a completed skill write or removal produces.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub(super) enum SkillOutcome {
@@ -78,56 +70,6 @@ impl SkillOutcome {
                     "removed the rift Claude Code skill ({scope} scope) from "
                 ))
                 .value(root.display().to_string()),
-        }
-    }
-}
-
-/// What a completed hook merge or strip did to `.claude/settings.json`.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub(super) enum HookOutcome {
-    /// `rift install claude` ran: the steering hook is present under
-    /// `HOOK_MATCHER`, `changed` says whether this run added it or rewrote
-    /// the matcher it ran under.
-    Merged {
-        settings_path: PathBuf,
-        changed: bool,
-    },
-    /// `rift install claude --remove` ran: the steering hook is absent,
-    /// `changed` says whether this run is what removed it.
-    Stripped {
-        settings_path: PathBuf,
-        changed: bool,
-    },
-}
-
-impl HookOutcome {
-    fn line(&self) -> StatusLine {
-        match self {
-            Self::Merged {
-                settings_path,
-                changed: true,
-            } => StatusLine::new(Glyph::Write)
-                .text("wrote the PreToolUse steering hook to ")
-                .value(settings_path.display().to_string()),
-            Self::Merged {
-                settings_path,
-                changed: false,
-            } => StatusLine::new(Glyph::Idle)
-                .text("the PreToolUse steering hook already runs `rift steer` in ")
-                .value(settings_path.display().to_string()),
-            Self::Stripped {
-                settings_path,
-                changed: true,
-            } => StatusLine::new(Glyph::Clean)
-                .text("removed the PreToolUse steering hook from ")
-                .value(settings_path.display().to_string()),
-            Self::Stripped {
-                settings_path,
-                changed: false,
-            } => StatusLine::new(Glyph::Idle)
-                .text("no PreToolUse steering hook to remove from ")
-                .value(settings_path.display().to_string()),
         }
     }
 }
@@ -175,19 +117,17 @@ impl McpOutcome {
     }
 }
 
-/// What a completed `rift install` command prints: the skill outcome, the
-/// `.claude/settings.json` steering hook merge, then the project's `.mcp.json`
-/// server entry merge. The user scope has no `.mcp.json` and prints no entry line.
+/// The skill outcome and the project's `.mcp.json` server entry outcome.
+/// The user scope has no `.mcp.json` and prints no entry line.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct InstallOutcome {
     skill: SkillOutcome,
-    hook: HookOutcome,
     mcp: Option<McpOutcome>,
 }
 
 impl Report for InstallOutcome {
     fn lines(&self, _style: OutputStyle) -> Vec<StatusLine> {
-        let mut lines = vec![self.skill.line(), self.hook.line()];
+        let mut lines = vec![self.skill.line()];
         lines.extend(self.mcp.as_ref().map(McpOutcome::line));
         if let SkillOutcome::Written {
             scope: InstallScope::Project,
@@ -205,20 +145,18 @@ impl Report for InstallOutcome {
     fn json(&self) -> serde_json::Value {
         serde_json::to_value(InstallDocument {
             skill: self.skill.clone(),
-            hook: self.hook.clone(),
             mcp: self.mcp.clone(),
         })
         .unwrap_or_default()
     }
 }
 
-/// `rift install --json`: the skill outcome, with the hook outcome under `hook` and, for the
-/// project scope, the `.mcp.json` server entry outcome under `mcp`.
+/// `rift install --json`: the skill outcome and, for the project scope,
+/// the `.mcp.json` server entry outcome under `mcp`.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct InstallDocument {
     #[serde(flatten)]
     skill: SkillOutcome,
-    hook: HookOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     mcp: Option<McpOutcome>,
 }
@@ -229,9 +167,8 @@ pub(crate) struct InstallDocument {
 ///
 /// Returns [`RiftError`] when `--user` cannot resolve a home directory,
 /// the served tool surface no longer carries a tool the decision table
-/// names, `.claude/settings.json` cannot be read as a JSON document the hook
-/// merge can act on, or the generated skill or settings file could not be
-/// written or removed.
+/// names, `.mcp.json` cannot be read as a JSON object, or the generated
+/// skill or server entry could not be written or removed.
 pub(super) fn run(
     target: InstallTarget,
     user: bool,
@@ -244,13 +181,10 @@ pub(super) fn run(
         InstallScope::Project
     };
     let scope_root = resolve_scope_root(scope)?;
-    let settings_path = scope_root.join(".claude").join("settings.json");
-    let hook_plan = plan_hook(settings_path, remove)?;
     let mcp_plan = match scope {
         InstallScope::Project => Some(plan_mcp_entry(scope_root.join(MCP_FILE), remove)?),
         InstallScope::User => None,
     };
-    let hook = apply_hook(hook_plan, remove)?;
     let mcp = mcp_plan
         .map(|plan| apply_mcp_entry(plan, remove))
         .transpose()?;
@@ -267,7 +201,7 @@ pub(super) fn run(
             })?;
         write_skill(scope, skill_root, &generated)?
     };
-    Ok(InstallOutcome { skill, hook, mcp })
+    Ok(InstallOutcome { skill, mcp })
 }
 
 /// The scope's root directory, before `.claude/skills/rift` is appended.
@@ -374,16 +308,11 @@ fn remove_skill(scope: InstallScope, skill_root: PathBuf) -> Result<SkillOutcome
     })
 }
 
-/// Why an existing `.claude/settings.json` document could not carry the
-/// steering hook merge, once its JSON has already parsed.
+/// Why an existing `.mcp.json` document could not carry the server entry.
 #[derive(Debug, PartialEq, Eq)]
 enum SettingsShape {
     /// The document's top level is not a JSON object.
     RootNotObject,
-    /// `hooks` exists and is not a JSON object.
-    HooksNotObject,
-    /// `hooks.PreToolUse` exists and is not a JSON array.
-    PreToolUseNotArray,
     /// `mcpServers` exists and is not a JSON object.
     McpServersNotObject,
 }
@@ -392,8 +321,6 @@ impl fmt::Display for SettingsShape {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::RootNotObject => "the document's top level is not a JSON object",
-            Self::HooksNotObject => "the `hooks` key is not a JSON object",
-            Self::PreToolUseNotArray => "the `hooks.PreToolUse` key is not a JSON array",
             Self::McpServersNotObject => "the `mcpServers` key is not a JSON object",
         })
     }
@@ -401,152 +328,7 @@ impl fmt::Display for SettingsShape {
 
 impl StdError for SettingsShape {}
 
-/// Matcher string the installed steering hook entry runs under. `Bash`
-/// reaches the `grep`, `rg`, and `find` commands an agent runs when its tool
-/// set lists no `Grep` or `Glob`.
-const HOOK_MATCHER: &str = "Grep|Glob|Bash";
-/// Command the installed steering hook entry runs.
-const HOOK_COMMAND: &str = "rift steer";
-
-/// Merges (or strips) the `rift steer` `PreToolUse` hook entry into
-/// `settings`, keeping every unrelated key and hook group untouched.
-///
-/// Pure and deterministic: adding twice or stripping an absent hook both
-/// answer `changed: false` with the input returned unchanged, so the
-/// filesystem shell can skip writing when nothing moved.
-///
-/// # Errors
-///
-/// Returns [`SettingsShape`] when `settings` (or its `hooks` /
-/// `hooks.PreToolUse` members) is not shaped as a document this merge can
-/// safely act on, so the shell refuses rather than overwriting unknown
-/// structure.
-fn merge_steer_hook(mut settings: Value, remove: bool) -> Result<(Value, bool), SettingsShape> {
-    let Value::Object(root) = &mut settings else {
-        return Err(SettingsShape::RootNotObject);
-    };
-    let changed = if remove {
-        strip_steer_hook(root)?
-    } else {
-        add_steer_hook(root)?
-    };
-    Ok((settings, changed))
-}
-
-/// Adds the steering hook group, or brings an installed one to
-/// [`HOOK_MATCHER`]. A group already running [`HOOK_COMMAND`] under
-/// [`HOOK_MATCHER`] answers unchanged. A group running it alone under another
-/// matcher, as an earlier install wrote it, has its matcher rewritten in
-/// place. A group running it beside other hooks keeps those hooks under their
-/// own matcher, and the steering hook moves to a group of its own, so no
-/// unrelated hook starts running on another tool.
-fn add_steer_hook(root: &mut Map<String, Value>) -> Result<bool, SettingsShape> {
-    let hooks = root.entry("hooks").or_insert_with(|| json!({}));
-    let Value::Object(hooks) = hooks else {
-        return Err(SettingsShape::HooksNotObject);
-    };
-    let pre_tool_use = hooks.entry("PreToolUse").or_insert_with(|| json!([]));
-    let Value::Array(groups) = pre_tool_use else {
-        return Err(SettingsShape::PreToolUseNotArray);
-    };
-    let installed = groups
-        .iter()
-        .any(|group| group_runs_steer(group) && group_matches_hook_matcher(group));
-    if installed {
-        return Ok(false);
-    }
-    if let Some(group) = groups
-        .iter_mut()
-        .find(|group| group_runs_steer_alone(group))
-    {
-        group["matcher"] = json!(HOOK_MATCHER);
-        return Ok(true);
-    }
-    strip_steer_groups(groups);
-    groups.push(json!({
-        "matcher": HOOK_MATCHER,
-        "hooks": [{"type": "command", "command": HOOK_COMMAND}],
-    }));
-    Ok(true)
-}
-
-/// Removes the steering hook entry from every `PreToolUse` group, dropping a
-/// group left with no hooks, then `PreToolUse` and `hooks` once empty.
-fn strip_steer_hook(root: &mut Map<String, Value>) -> Result<bool, SettingsShape> {
-    let Some(hooks_value) = root.get_mut("hooks") else {
-        return Ok(false);
-    };
-    let Value::Object(hooks) = hooks_value else {
-        return Err(SettingsShape::HooksNotObject);
-    };
-    let Some(pre_tool_use_value) = hooks.get_mut("PreToolUse") else {
-        return Ok(false);
-    };
-    let Value::Array(groups) = pre_tool_use_value else {
-        return Err(SettingsShape::PreToolUseNotArray);
-    };
-    let changed = strip_steer_groups(groups);
-    let groups_empty = groups.is_empty();
-    if changed && groups_empty {
-        hooks.remove("PreToolUse");
-    }
-    if changed && hooks.is_empty() {
-        root.remove("hooks");
-    }
-    Ok(changed)
-}
-
-/// Removes the steering hook from every group's own `hooks` list, dropping a
-/// group only when this pass empties it (it held only the steering hook). A
-/// group whose `hooks` list already arrived empty survives untouched.
-/// Returns whether anything changed.
-fn strip_steer_groups(groups: &mut Vec<Value>) -> bool {
-    let mut changed = false;
-    groups.retain_mut(|group| {
-        let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
-            return true;
-        };
-        let before = hooks.len();
-        hooks.retain(|hook| !hook_runs_steer(hook));
-        let after = hooks.len();
-        changed |= after != before;
-        let emptied_this_pass = before > 0 && after == 0;
-        !emptied_this_pass
-    });
-    changed
-}
-
-/// Whether one `PreToolUse` matcher group already runs the steering hook.
-fn group_runs_steer(group: &Value) -> bool {
-    group
-        .get("hooks")
-        .and_then(Value::as_array)
-        .is_some_and(|hooks| hooks.iter().any(hook_runs_steer))
-}
-
-/// Whether one `PreToolUse` matcher group's hooks are the steering hook
-/// alone.
-fn group_runs_steer_alone(group: &Value) -> bool {
-    group
-        .get("hooks")
-        .and_then(Value::as_array)
-        .is_some_and(|hooks| !hooks.is_empty() && hooks.iter().all(hook_runs_steer))
-}
-
-/// Whether one `PreToolUse` matcher group runs under [`HOOK_MATCHER`].
-fn group_matches_hook_matcher(group: &Value) -> bool {
-    group.get("matcher").and_then(Value::as_str) == Some(HOOK_MATCHER)
-}
-
-/// Whether one hook entry's `command` is the steering hook (or a variant of
-/// it carrying trailing arguments).
-fn hook_runs_steer(hook: &Value) -> bool {
-    hook.get("command")
-        .and_then(Value::as_str)
-        .is_some_and(|command| command.starts_with(HOOK_COMMAND))
-}
-
-/// Reads `.claude/settings.json`, treating an absent file as an empty
+/// Reads a JSON configuration file, treating an absent file as an empty
 /// document to merge into.
 fn read_settings(path: &Path) -> Result<Value, RiftError> {
     match fs::read_to_string(path) {
@@ -582,43 +364,6 @@ impl JsonPlan {
         }
         Ok(())
     }
-}
-
-/// Reads `.claude/settings.json` and merges or strips the steering hook in memory.
-fn plan_hook(settings_path: PathBuf, remove: bool) -> Result<JsonPlan, RiftError> {
-    let existing = read_settings(&settings_path)?;
-    let (merged, changed) = merge_steer_hook(existing, remove).map_err(|source| {
-        errors::cli::install_settings_unparsable()
-            .path(settings_path.clone())
-            .source(source)
-            .error()
-    })?;
-    Ok(JsonPlan {
-        path: settings_path,
-        merged,
-        changed,
-    })
-}
-
-/// Writes a planned steering hook merge or strip.
-fn apply_hook(plan: JsonPlan, remove: bool) -> Result<HookOutcome, RiftError> {
-    plan.write()?;
-    let JsonPlan {
-        path: settings_path,
-        changed,
-        ..
-    } = plan;
-    Ok(if remove {
-        HookOutcome::Stripped {
-            settings_path,
-            changed,
-        }
-    } else {
-        HookOutcome::Merged {
-            settings_path,
-            changed,
-        }
-    })
 }
 
 /// Writes `document` pretty-printed to `path`, creating the parent directory.
@@ -724,8 +469,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        HOOK_COMMAND, HOOK_MATCHER, InstallScope, SettingsShape, SkillOutcome, errors,
-        home_directory, merge_mcp_entry, merge_steer_hook, remove_skill, write_skill,
+        InstallScope, SettingsShape, SkillOutcome, errors, home_directory, merge_mcp_entry,
+        remove_skill, write_skill,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -790,10 +535,6 @@ mod tests {
                 scope: InstallScope::Project,
                 root: "./.claude/skills/rift".into(),
             },
-            hook: super::HookOutcome::Merged {
-                settings_path: "./.claude/settings.json".into(),
-                changed: false,
-            },
             mcp: Some(super::McpOutcome::Merged {
                 path: "./.mcp.json".into(),
                 changed: true,
@@ -808,7 +549,6 @@ mod tests {
             printed,
             [
                 "✨ wrote the rift Claude Code skill (project scope) to ./.claude/skills/rift",
-                "💤 the PreToolUse steering hook already runs `rift steer` in ./.claude/settings.json",
                 "✨ wrote the rift MCP server entry to ./.mcp.json",
                 "✅ Claude Code reads the rift skill in this workspace.",
             ]
@@ -819,11 +559,6 @@ mod tests {
                 "outcome": "written",
                 "scope": "project",
                 "root": "./.claude/skills/rift",
-                "hook": {
-                    "outcome": "merged",
-                    "settings_path": "./.claude/settings.json",
-                    "changed": false,
-                },
                 "mcp": {
                     "outcome": "merged",
                     "path": "./.mcp.json",
@@ -836,10 +571,6 @@ mod tests {
                 scope: InstallScope::User,
                 root: "/home/dev/.claude/skills/rift".into(),
             },
-            hook: super::HookOutcome::Stripped {
-                settings_path: "/home/dev/.claude/settings.json".into(),
-                changed: true,
-            },
             mcp: None,
         };
         let printed: Vec<String> = removed
@@ -851,7 +582,6 @@ mod tests {
             printed,
             [
                 "🧹 removed the rift Claude Code skill (user scope) from /home/dev/.claude/skills/rift",
-                "🧹 removed the PreToolUse steering hook from /home/dev/.claude/settings.json",
             ]
         );
     }
@@ -945,14 +675,14 @@ mod tests {
         assert!(std::error::Error::source(&template).is_none(), "{template}");
 
         let settings = errors::cli::install_settings_unparsable()
-            .path(Path::new("x/.claude/settings.json"))
+            .path(Path::new("x/.mcp.json"))
             .source(io::Error::new(io::ErrorKind::InvalidData, "bad json"))
             .error();
         assert_eq!(
             settings.slug(),
             errors::cli::install_settings_unparsable::SLUG
         );
-        assert!(settings.to_string().contains("settings.json"), "{settings}");
+        assert!(settings.to_string().contains(".mcp.json"), "{settings}");
         assert!(settings.source().is_some(), "{settings}");
     }
 
@@ -961,268 +691,6 @@ mod tests {
         assert_eq!(
             SettingsShape::RootNotObject.to_string(),
             "the document's top level is not a JSON object"
-        );
-        assert_eq!(
-            SettingsShape::HooksNotObject.to_string(),
-            "the `hooks` key is not a JSON object"
-        );
-        assert_eq!(
-            SettingsShape::PreToolUseNotArray.to_string(),
-            "the `hooks.PreToolUse` key is not a JSON array"
-        );
-    }
-
-    #[test]
-    fn add_steer_hook_creates_the_group_in_a_fresh_document() {
-        let (merged, changed) = merge_steer_hook(json!({}), false).expect("must merge");
-        assert!(changed);
-        assert_eq!(
-            merged,
-            json!({
-                "hooks": {
-                    "PreToolUse": [{
-                        "matcher": "Grep|Glob|Bash",
-                        "hooks": [{"type": "command", "command": HOOK_COMMAND}],
-                    }],
-                },
-            })
-        );
-    }
-
-    #[test]
-    fn add_steer_hook_rewrites_the_matcher_an_earlier_install_wrote() {
-        let existing = json!({
-            "hooks": {
-                "PreToolUse": [
-                    {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo hi"}]},
-                    {
-                        "matcher": "Grep|Glob",
-                        "hooks": [{"type": "command", "command": HOOK_COMMAND}],
-                    },
-                ],
-            },
-        });
-        let (merged, changed) = merge_steer_hook(existing, false).expect("must merge");
-        assert!(changed);
-        assert_eq!(
-            merged["hooks"]["PreToolUse"],
-            json!([
-                {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo hi"}]},
-                {
-                    "matcher": HOOK_MATCHER,
-                    "hooks": [{"type": "command", "command": HOOK_COMMAND}],
-                },
-            ])
-        );
-        let (rerun, rerun_changed) = merge_steer_hook(merged.clone(), false).expect("must merge");
-        assert!(!rerun_changed);
-        assert_eq!(rerun, merged);
-    }
-
-    #[test]
-    fn add_steer_hook_moves_a_steering_hook_sharing_its_group() {
-        let existing = json!({
-            "hooks": {
-                "PreToolUse": [{
-                    "matcher": "Grep|Glob",
-                    "hooks": [
-                        {"type": "command", "command": "echo also"},
-                        {"type": "command", "command": HOOK_COMMAND},
-                    ],
-                }],
-            },
-        });
-        let (merged, changed) = merge_steer_hook(existing, false).expect("must merge");
-        assert!(changed);
-        assert_eq!(
-            merged["hooks"]["PreToolUse"],
-            json!([
-                {
-                    "matcher": "Grep|Glob",
-                    "hooks": [{"type": "command", "command": "echo also"}],
-                },
-                {
-                    "matcher": HOOK_MATCHER,
-                    "hooks": [{"type": "command", "command": HOOK_COMMAND}],
-                },
-            ])
-        );
-    }
-
-    #[test]
-    fn add_steer_hook_leaves_a_group_already_under_the_matcher() {
-        let existing = json!({
-            "hooks": {
-                "PreToolUse": [{
-                    "matcher": HOOK_MATCHER,
-                    "hooks": [
-                        {"type": "command", "command": HOOK_COMMAND},
-                        {"type": "command", "command": "echo also"},
-                    ],
-                }],
-            },
-        });
-        let (merged, changed) = merge_steer_hook(existing.clone(), false).expect("must merge");
-        assert!(!changed);
-        assert_eq!(merged, existing);
-    }
-
-    #[test]
-    fn add_steer_hook_is_idempotent() {
-        let (first, first_changed) = merge_steer_hook(json!({}), false).expect("must merge");
-        assert!(first_changed);
-        let (second, second_changed) = merge_steer_hook(first.clone(), false).expect("must merge");
-        assert!(!second_changed);
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn add_steer_hook_preserves_unrelated_hook_groups() {
-        let existing = json!({
-            "model": "opus",
-            "hooks": {
-                "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo hi"}]}],
-            },
-        });
-        let (merged, changed) = merge_steer_hook(existing, false).expect("must merge");
-        assert!(changed);
-        assert_eq!(merged["model"], json!("opus"));
-        let groups = merged["hooks"]["PreToolUse"]
-            .as_array()
-            .expect("PreToolUse must stay an array");
-        assert_eq!(groups.len(), 2);
-        assert!(groups.iter().any(|group| group["matcher"] == json!("Bash")));
-        assert!(
-            groups
-                .iter()
-                .any(|group| group["hooks"][0]["command"] == json!(HOOK_COMMAND))
-        );
-    }
-
-    #[test]
-    fn strip_steer_hook_removes_the_group_and_empty_parents() {
-        let (installed, _) = merge_steer_hook(json!({}), false).expect("must merge");
-        let (stripped, changed) = merge_steer_hook(installed, true).expect("must merge");
-        assert!(changed);
-        assert_eq!(stripped, json!({}));
-    }
-
-    #[test]
-    fn strip_steer_hook_keeps_a_sibling_hook_in_the_same_group() {
-        let existing = json!({
-            "hooks": {
-                "PreToolUse": [{
-                    "matcher": "Grep|Glob",
-                    "hooks": [
-                        {"type": "command", "command": HOOK_COMMAND},
-                        {"type": "command", "command": "echo also"},
-                    ],
-                }],
-            },
-        });
-        let (stripped, changed) = merge_steer_hook(existing, true).expect("must merge");
-        assert!(changed);
-        let hooks = stripped["hooks"]["PreToolUse"][0]["hooks"]
-            .as_array()
-            .expect("the sibling group must survive");
-        assert_eq!(hooks.len(), 1);
-        assert_eq!(hooks[0]["command"], json!("echo also"));
-    }
-
-    #[test]
-    fn strip_steer_hook_keeps_a_group_that_arrived_with_no_hooks() {
-        let existing = json!({
-            "hooks": {
-                "PreToolUse": [
-                    {
-                        "matcher": "Grep|Glob",
-                        "hooks": [{"type": "command", "command": HOOK_COMMAND}],
-                    },
-                    {"matcher": "Weird", "hooks": []},
-                ],
-            },
-        });
-        let (stripped, changed) = merge_steer_hook(existing, true).expect("must merge");
-        assert!(changed);
-        let groups = stripped["hooks"]["PreToolUse"]
-            .as_array()
-            .expect("PreToolUse must stay an array");
-        assert_eq!(groups, &vec![json!({"matcher": "Weird", "hooks": []})]);
-    }
-
-    #[test]
-    fn strip_steer_hook_on_a_document_with_no_hook_is_a_no_op() {
-        let (stripped, changed) =
-            merge_steer_hook(json!({"model": "opus"}), true).expect("must merge");
-        assert!(!changed);
-        assert_eq!(stripped, json!({"model": "opus"}));
-    }
-
-    #[test]
-    fn strip_steer_hook_on_a_hooks_object_with_no_pretooluse_key_is_a_no_op() {
-        let (stripped, changed) = merge_steer_hook(json!({"hooks": {}}), true).expect("must merge");
-        assert!(!changed);
-        assert_eq!(stripped, json!({"hooks": {}}));
-    }
-
-    #[test]
-    fn strip_steer_hook_keeps_a_group_with_no_hooks_field() {
-        let existing = json!({
-            "hooks": {
-                "PreToolUse": [
-                    {"matcher": "NoHooksField"},
-                    {
-                        "matcher": "Grep|Glob",
-                        "hooks": [{"type": "command", "command": HOOK_COMMAND}],
-                    },
-                ],
-            },
-        });
-        let (stripped, changed) = merge_steer_hook(existing, true).expect("must merge");
-        assert!(changed);
-        let groups = stripped["hooks"]["PreToolUse"]
-            .as_array()
-            .expect("PreToolUse must stay an array");
-        assert_eq!(groups, &vec![json!({"matcher": "NoHooksField"})]);
-    }
-
-    #[test]
-    fn merge_steer_hook_refuses_a_non_object_root() {
-        assert_eq!(
-            merge_steer_hook(json!([1, 2]), false),
-            Err(SettingsShape::RootNotObject)
-        );
-    }
-
-    #[test]
-    fn merge_steer_hook_refuses_a_hooks_key_that_is_not_an_object() {
-        assert_eq!(
-            merge_steer_hook(json!({"hooks": "nope"}), false),
-            Err(SettingsShape::HooksNotObject)
-        );
-    }
-
-    #[test]
-    fn merge_steer_hook_refuses_a_pretooluse_key_that_is_not_an_array() {
-        assert_eq!(
-            merge_steer_hook(json!({"hooks": {"PreToolUse": "nope"}}), false),
-            Err(SettingsShape::PreToolUseNotArray)
-        );
-    }
-
-    #[test]
-    fn strip_path_refuses_a_hooks_key_that_is_not_an_object() {
-        assert_eq!(
-            merge_steer_hook(json!({"hooks": 5}), true),
-            Err(SettingsShape::HooksNotObject)
-        );
-    }
-
-    #[test]
-    fn strip_path_refuses_a_pretooluse_key_that_is_not_an_array() {
-        assert_eq!(
-            merge_steer_hook(json!({"hooks": {"PreToolUse": "nope"}}), true),
-            Err(SettingsShape::PreToolUseNotArray)
         );
     }
 
@@ -1233,11 +701,11 @@ mod tests {
         let directory = tempfile::tempdir()?;
         // A directory where a file is expected: `read_to_string` fails with an
         // error other than `NotFound`.
-        let settings_path = directory.path().join("settings.json");
+        let settings_path = directory.path().join(".mcp.json");
         fs::create_dir(&settings_path)?;
 
         let error = super::read_settings(&settings_path)
-            .expect_err("reading a directory as settings.json must refuse");
+            .expect_err("reading a directory as .mcp.json must refuse");
         assert_eq!(error.slug(), errors::cli::install_settings_unparsable::SLUG);
         assert!(error.source().is_some(), "{error}");
         Ok(())
