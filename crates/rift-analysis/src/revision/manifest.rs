@@ -31,7 +31,7 @@ const GRAMMAR_PREFIX: &str = "tree-sitter";
 ///
 /// Naming single files here was not enough. A grammar rule set in `rift-syntax` changes
 /// what a publication holds while `extract.rs` and `analyzer.rs` stay byte-identical.
-pub(super) const ANALYZED_SOURCES: [&str; 58] = [
+pub(super) const ANALYZED_SOURCES: [&str; 44] = [
     "crates/rift-core/src",
     "crates/rift-analysis/src",
     "crates/rift-dependency/src",
@@ -53,20 +53,6 @@ pub(super) const ANALYZED_SOURCES: [&str; 58] = [
     "vendor/tree-sitter-kotlin-ng/src/scanner.c",
     "vendor/tree-sitter-kotlin-ng/src/tree_sitter/parser.h",
     "vendor/tree-sitter-kotlin-ng/tree-sitter.json",
-    "vendor/tree-sitter-rust/Cargo.toml",
-    "vendor/tree-sitter-rust/bindings/rust",
-    "vendor/tree-sitter-rust/grammar.js",
-    "vendor/tree-sitter-rust/queries/highlights.scm",
-    "vendor/tree-sitter-rust/queries/injections.scm",
-    "vendor/tree-sitter-rust/queries/tags.scm",
-    "vendor/tree-sitter-rust/src/grammar.json",
-    "vendor/tree-sitter-rust/src/node-types.json",
-    "vendor/tree-sitter-rust/src/parser.c",
-    "vendor/tree-sitter-rust/src/scanner.c",
-    "vendor/tree-sitter-rust/src/tree_sitter/alloc.h",
-    "vendor/tree-sitter-rust/src/tree_sitter/array.h",
-    "vendor/tree-sitter-rust/src/tree_sitter/parser.h",
-    "vendor/tree-sitter-rust/tree-sitter.json",
     "vendor/tree-sitter-typescript/Cargo.toml",
     "vendor/tree-sitter-typescript/bindings/rust",
     "vendor/tree-sitter-typescript/common/define-grammar.js",
@@ -428,10 +414,6 @@ mod tests {
             "crates/rift-syntax/src/typescript.rs",
             "vendor/tree-sitter-kotlin-ng/src/parser.c.gz",
             "vendor/tree-sitter-kotlin-ng/src/scanner.c",
-            "vendor/tree-sitter-rust/bindings/rust/lib.rs",
-            "vendor/tree-sitter-rust/grammar.js",
-            "vendor/tree-sitter-rust/src/parser.c",
-            "vendor/tree-sitter-rust/src/node-types.json",
             "vendor/tree-sitter-typescript/common/define-grammar.js",
             "vendor/tree-sitter-typescript/common/scanner.h",
             "vendor/tree-sitter-typescript/tsx/src/parser.c",

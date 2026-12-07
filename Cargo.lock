@@ -6403,6 +6403,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-rust"
 version = "0.24.2+rift.1"
+source = "git+https://github.com/volarized/tree-sitter-rust?rev=f3b7e384c9733ef166bd88587073e7d490e16424#f3b7e384c9733ef166bd88587073e7d490e16424"
 dependencies = [
  "cc",
  "tree-sitter-language",

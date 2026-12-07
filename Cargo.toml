@@ -3,7 +3,6 @@ resolver = "3"
 members = ["crates/*", "xtask"]
 exclude = [
     "vendor/tree-sitter-kotlin-ng",
-    "vendor/tree-sitter-rust",
     "vendor/tree-sitter-typescript",
     "vendor/ty_ide",
     "vendor/ty_project",
@@ -186,7 +185,7 @@ tree-sitter-json = "=0.24.8"
 tree-sitter-kotlin-ng = { path = "vendor/tree-sitter-kotlin-ng", version = "=1.1.0" }
 tree-sitter-md = { version = "=0.5.4", default-features = false }
 tree-sitter-python = { git = "https://github.com/volarized/tree-sitter-python", rev = "e1b30d1159e155a8188e27c142053fcbe2565ecc" }
-tree-sitter-rust = { path = "vendor/tree-sitter-rust", version = "=0.24.2" }
+tree-sitter-rust = { git = "https://github.com/volarized/tree-sitter-rust", rev = "f3b7e384c9733ef166bd88587073e7d490e16424" }
 tree-sitter-toml-ng = "=0.7.0"
 tree-sitter-typescript = { path = "vendor/tree-sitter-typescript", version = "=0.21.1" }
 tree-sitter-yaml = "=0.7.2"
