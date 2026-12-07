@@ -7,8 +7,7 @@ use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::SymbolKind;
 use rift_provider::NormalizedTarget;
 use rift_syntax::{
-    ByteRange, PythonBuiltin, PythonKeyword, PythonModule, PythonName, StaticCall,
-    StaticPythonInitializer,
+    ByteRange, PythonBuiltin, PythonModule, PythonName, StaticCall, StaticPythonInitializer,
 };
 
 use super::super::{File, Index, StaticResolution, Target, Work};
@@ -214,8 +213,8 @@ impl<'source> Index<'source> {
             let generated = match library {
                 InitializerLibrary::Attrs => {
                     matches!(
-                        PythonKeyword::parse(module),
-                        Some(PythonKeyword::Attrs | PythonKeyword::Attr)
+                        PythonModule::parse(module),
+                        Some(PythonModule::Attrs | PythonModule::Attr)
                     ) && matches!(
                         PythonName::parse(generator),
                         Some(PythonName::Define | PythonName::Frozen | PythonName::Mutable)

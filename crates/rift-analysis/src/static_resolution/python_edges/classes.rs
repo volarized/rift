@@ -1332,16 +1332,12 @@ impl<'source> Merge<'source> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn python_builtin_classes_are_sorted() {
-        assert!(
-            super::BUILTIN_CLASSES
-                .windows(2)
-                .all(|pair| pair[0] < pair[1])
-        );
+        assert!(BUILTIN_CLASSES.windows(2).all(|pair| pair[0] < pair[1]));
     }
-
-    use super::*;
 
     const NAMES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
 

@@ -117,8 +117,6 @@ text_enum! {
         Nonlocal => "nonlocal",
         Lambda => "lambda",
         Ellipsis => "...",
-        Attr => "attr",
-        Attrs => "attrs",
         BuiltinsObject => "builtins.object",
         Defaultdict => "defaultdict",
         Deque => "deque",
@@ -166,6 +164,8 @@ text_enum! {
         Ast => "ast",
         Asyncio => "asyncio",
         Atexit => "atexit",
+        Attr => "attr",
+        Attrs => "attrs",
         Audioop => "audioop",
         Base64 => "base64",
         Bdb => "bdb",
@@ -520,7 +520,6 @@ text_enum! {
         DunderInit => "__init__",
         InitSubclass => "__init_subclass__",
         DunderNew => "__new__",
-        Slots => "__slots__",
         Abstractproperty => "abstractproperty",
         CachedProperty => "cached_property",
         Classmethod => "classmethod",
@@ -699,7 +698,8 @@ fn python_single_variant_is_exact() {
     assert_eq!(PythonModule::parse("json"), Some(PythonModule::Json));
     assert_eq!(PythonBuiltin::parse("len"), Some(PythonBuiltin::Len));
     assert_eq!(PythonName::parse("property"), Some(PythonName::Property));
-    assert_eq!(PythonName::parse("__slots__"), Some(PythonName::Slots));
+    assert_eq!(PythonModule::parse("attrs"), Some(PythonModule::Attrs));
+    assert_eq!(PythonKeyword::parse("attrs"), None);
 }
 
 #[cfg(test)]
