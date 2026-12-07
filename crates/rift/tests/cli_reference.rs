@@ -45,7 +45,7 @@ fn clap_tree() -> (BTreeSet<String>, BTreeSet<(String, String)>) {
 
 #[test]
 fn every_command_and_argument_appears_once() {
-    let reference = rift::reference::reference();
+    let reference = rift::reference::reference().expect("valid command schemas");
     let (commands, arguments) = clap_tree();
     let listed: Vec<String> = reference
         .commands
@@ -89,7 +89,7 @@ fn every_command_and_argument_appears_once() {
 
 #[test]
 fn config_recommend_has_one_description() {
-    let reference = rift::reference::reference();
+    let reference = rift::reference::reference().expect("valid command schemas");
     let command = reference
         .commands
         .iter()
@@ -104,7 +104,8 @@ fn config_recommend_has_one_description() {
 
 #[test]
 fn the_reference_lists_commands_arguments_and_descriptions_only() -> TestResult {
-    let document = serde_json::to_value(rift::reference::reference())?;
+    let document =
+        serde_json::to_value(rift::reference::reference().expect("valid command schemas"))?;
     for member in ["glyphs", "roles", "exit_codes"] {
         assert!(
             document.get(member).is_none(),
@@ -148,7 +149,8 @@ fn the_reference_lists_commands_arguments_and_descriptions_only() -> TestResult 
 #[test]
 fn the_reference_validates_against_its_schema() -> TestResult {
     let schema = serde_json::to_value(rift::reference::schema())?;
-    let document = serde_json::to_value(rift::reference::reference())?;
+    let document =
+        serde_json::to_value(rift::reference::reference().expect("valid command schemas"))?;
     let validator = jsonschema::validator_for(&schema)?;
     let errors: Vec<String> = validator
         .iter_errors(&document)
@@ -168,7 +170,7 @@ fn the_docs_page_documents_every_visible_leaf_and_names_no_other() -> TestResult
         .captures_iter(&page)
         .map(|captures| captures[1].to_owned())
         .collect();
-    let reference = rift::reference::reference();
+    let reference = rift::reference::reference().expect("valid command schemas");
     let commands: BTreeSet<String> = reference
         .commands
         .iter()
@@ -190,7 +192,7 @@ fn the_docs_page_documents_every_visible_leaf_and_names_no_other() -> TestResult
 
 #[test]
 fn public_leaves_carry_an_outcome_schema_except_mcp() {
-    let reference = rift::reference::reference();
+    let reference = rift::reference::reference().expect("valid command schemas");
     for command in &reference.commands {
         let public_leaf = !command.group && !command.path.is_empty() && !command.hidden;
         let path = command.path.join(" ");
@@ -205,7 +207,7 @@ fn public_leaves_carry_an_outcome_schema_except_mcp() {
 #[ignore = "run by cargo xtask cli-reference"]
 fn capture_cli_reference() -> TestResult {
     let mode = std::env::var("RIFT_CLI_REFERENCE")?;
-    let reference = rift::reference::reference();
+    let reference = rift::reference::reference()?;
     let generated = rift::reference::document(&reference)?;
     let schema = rift::reference::document(&rift::reference::schema())?;
     assert!(

@@ -914,6 +914,9 @@ subscriber with a filter per layer:
   without a capture, installed when `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` or
   `OTEL_EXPORTER_OTLP_ENDPOINT` is set
 
+An invalid `RIFT_OTLP_FILTER` refuses tracing startup with `tracing.otlp_filter_invalid`,
+including when no OTLP endpoint is configured. The error names the variable and the parse cause.
+
 Neither OTLP export layer hands on a span or event of the crates the export runs through: the
 OpenTelemetry API, SDK, and OTLP exporter, and the HTTP client stack (`EXPORT_OWN_TARGETS` in
 `crates/rift-tracing/src/otlp.rs`). A filter that admits them, such as a bare `debug`, would

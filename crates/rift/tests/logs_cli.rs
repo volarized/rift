@@ -800,7 +800,7 @@ async fn stopped_logs_ignore_invalid_configuration_and_a_held_election() -> Test
         !records.is_empty(),
         "one JSON object per record: {documents}"
     );
-    let reference = rift::reference::reference();
+    let reference = rift::reference::reference()?;
     let schema = reference
         .commands
         .iter()
