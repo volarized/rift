@@ -756,3 +756,88 @@ fn commonjs_generated_aliases_bind_each_write_once() {
         );
     }
 }
+
+/// Every module export name form with reserved words, and `default`, which keeps its token.
+const RESERVED_MODULE_NAMES: &str = "function a() {}
+export { a as catch, a as function, a as class, a as this, a as true, a as default };
+export { void as instanceof, delete, if } from './x.js';
+export * as typeof from './y.js';
+import { catch as c, null as n, default as d } from './z.js';
+export { default } from './w.js';
+export default { catch: 1 };
+";
+
+#[test]
+fn javascript_grammar_reads_reserved_words_as_module_export_names() {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&crate::javascript::javascript_grammar())
+        .expect("pinned grammar");
+    let tree = parser
+        .parse(RESERVED_MODULE_NAMES, None)
+        .expect("parsed fixture");
+    let root = tree.root_node();
+    assert!(!root.has_error(), "{}", root.to_sexp());
+    let mut names = Vec::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor));
+        let specifier = node.parent().and_then(|parent| {
+            EcmaScriptNodeKind::parse(parent.kind()).filter(|kind| {
+                matches!(
+                    kind,
+                    EcmaScriptNodeKind::ExportSpecifier
+                        | EcmaScriptNodeKind::ImportSpecifier
+                        | EcmaScriptNodeKind::NamespaceExport
+                )
+            })
+        });
+        if specifier.is_some() && EcmaScriptNodeKind::Identifier.matches(node.kind()) {
+            names.push(&RESERVED_MODULE_NAMES[node.byte_range()]);
+        }
+    }
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "a",
+            "a",
+            "a",
+            "a",
+            "a",
+            "a",
+            "c",
+            "catch",
+            "catch",
+            "class",
+            "d",
+            "delete",
+            "function",
+            "if",
+            "instanceof",
+            "n",
+            "null",
+            "this",
+            "true",
+            "typeof",
+            "void"
+        ]
+    );
+    let mut cursor = root.walk();
+    let default_reexport = root
+        .named_children(&mut cursor)
+        .find(|statement| {
+            RESERVED_MODULE_NAMES[statement.byte_range()].starts_with("export { default }")
+        })
+        .expect("default reexport");
+    let mut tokens = Vec::new();
+    let mut pending = vec![default_reexport];
+    while let Some(node) = pending.pop() {
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor));
+        tokens.push(node.kind());
+    }
+    assert!(tokens.contains(&EcmaScriptKeyword::Default.as_str()));
+    assert!(!tokens.contains(&EcmaScriptNodeKind::Identifier.as_str()));
+}

@@ -8671,6 +8671,7 @@ fn typescript_written_arrow_arguments_keep_separate_formal_reads() {
     }
     assert_eq!(seen.len(), 4);
 
+    // An arrow argument declares its formals whatever the callee is.
     let computed = SOURCE.replace("items.map(", "items[selector](");
     let control = analyze(&computed);
     assert_eq!(
@@ -8682,7 +8683,7 @@ fn typescript_written_arrow_arguments_keep_separate_formal_reads() {
                 row.source == "value" && declaration_contains(row.symbol.as_str(), "$callback")
             })
             .count(),
-        1
+        2
     );
 }
 
