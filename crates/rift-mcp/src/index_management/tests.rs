@@ -112,9 +112,10 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
 #[test]
 fn worktree_only_pruning_preserves_shared_history_and_unrelated_files() -> TestResult {
     // A prune reads its sizes from the process's readings, which `rift index prune` installs.
-    let (_runtime, _drain) = rift_tracing::TracingRuntime::builder()
-        .readings()
-        .install()?;
+    let (_runtime, _drain) =
+        rift_tracing::TracingRuntime::builder(rift_tracing::StderrAudience::ServerLog)
+            .readings()
+            .install()?;
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("project");
     let worktree = directory.path().join("linked");
