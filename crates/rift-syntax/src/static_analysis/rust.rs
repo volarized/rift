@@ -11,8 +11,8 @@ use rift_error::RiftError;
 use tree_sitter::Node;
 
 use super::{
-    StaticBindingKind, StaticCallee, StaticFactsParts, StaticInherentImpl, binding, call,
-    enclosing, field, identifier,
+    StaticBinding, StaticBindingKind, StaticCallee, StaticFactsParts, StaticInherentImpl, binding,
+    call, enclosing, field, identifier,
 };
 use crate::extract::{Visited, byte_range};
 use crate::{ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustStdName};
@@ -91,7 +91,9 @@ pub(super) struct Kinds {
     path: u16,
     pattern: u16,
     match_pattern: u16,
+    or_pattern: u16,
     condition: u16,
+    consequence: u16,
     type_arguments: u16,
     named_patterns: [u16; 3],
     field_pattern: u16,
@@ -107,10 +109,18 @@ pub(super) fn kinds() -> &'static Kinds {
     KINDS.get_or_init(resolve_kinds)
 }
 
+/// Item kinds a block may declare as local types.
+const BLOCK_TYPE_ITEMS: [K; 5] = [
+    K::StructItem,
+    K::EnumItem,
+    K::UnionItem,
+    K::TraitItem,
+    K::TypeItem,
+];
+
 fn resolve_kinds() -> Kinds {
-    let grammar = crate::rust::rust_grammar();
     let id = K::id;
-    let field = |name| field(&grammar, name);
+    let field = |name| field(&crate::rust::rust_grammar(), name);
     Kinds {
         crate_value: id(K::Crate),
         super_value: id(K::Super),
@@ -165,14 +175,7 @@ fn resolve_kinds() -> Kinds {
         impl_item: id(K::ImplItem),
         trait_item: id(K::TraitItem),
         type_item: id(K::TypeItem),
-        block_type_items: [
-            K::StructItem,
-            K::EnumItem,
-            K::UnionItem,
-            K::TraitItem,
-            K::TypeItem,
-        ]
-        .map(K::id),
+        block_type_items: BLOCK_TYPE_ITEMS.map(K::id),
         type_parameter: id(K::TypeParameter),
         where_predicate: id(K::WherePredicate),
         non_method_bounds: [id(K::Lifetime), id(K::RemovedTraitBound)],
@@ -198,7 +201,9 @@ fn resolve_kinds() -> Kinds {
         path: field("path"),
         pattern: field("pattern"),
         match_pattern: id(K::MatchPattern),
+        or_pattern: id(K::OrPattern),
         condition: field("condition"),
+        consequence: field("consequence"),
         type_arguments: field("type_arguments"),
         named_patterns: [K::StructPattern, K::TupleStructPattern, K::GenericPattern].map(K::id),
         field_pattern: id(K::FieldPattern),
@@ -1035,7 +1040,16 @@ impl Kinds {
             } else {
                 byte_range(scope)?.start
             };
-        self.bind_pattern(pattern, scope, available_from, facts)
+        let mut binding_scope = byte_range(scope)?;
+        if scope.kind_id() == self.conditional[3] {
+            let Some(consequence) = scope.child_by_field_id(self.consequence) else {
+                return Ok(());
+            };
+            // Later let-chain operands can read the binding, but an else branch cannot.
+            // Keep the pattern inside its scope so stored binding facts remain valid.
+            binding_scope.end = byte_range(consequence)?.end;
+        }
+        self.bind_pattern(pattern, binding_scope, available_from, facts)
     }
 
     /// Binds every name a pattern introduces in `scope`: identifiers and `{ name }`
@@ -1044,13 +1058,13 @@ impl Kinds {
     fn bind_pattern(
         &self,
         pattern: Node<'_>,
-        scope: Node<'_>,
+        scope: ByteRange,
         available_from: u64,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
-        let mut pending = vec![pattern];
+        let mut pending = vec![(pattern, true)];
         let mut cursor = pattern.walk();
-        while let Some(element) = pending.pop() {
+        while let Some((element, canonical)) = pending.pop() {
             let kind = element.kind_id();
             if [
                 self.scoped_identifier,
@@ -1063,16 +1077,18 @@ impl Kinds {
                 continue;
             }
             if kind == self.edge_macro {
-                facts.unsupported_bindings.push(byte_range(scope)?);
+                facts.unsupported_bindings.push(scope);
                 return Ok(());
             }
             if kind == self.identifier || kind == self.shorthand_field {
-                facts.bindings.push(binding(
-                    element,
-                    scope,
-                    available_from,
-                    StaticBindingKind::Shadow,
-                )?);
+                if canonical {
+                    facts.bindings.push(StaticBinding {
+                        name: byte_range(element)?,
+                        scope,
+                        available_from,
+                        kind: StaticBindingKind::Shadow,
+                    });
+                }
                 continue;
             }
             // A match arm guard is an expression evaluated with the arm's bindings; it
@@ -1084,10 +1100,20 @@ impl Kinds {
             } else {
                 None
             };
+            // All alternatives bind the same names. Keep one physical declaration per
+            // name, but still inspect every alternative for unsupported macro patterns.
+            let first = (kind == self.or_pattern)
+                .then(|| crate::rust::local_bindings::first_alternative(element))
+                .flatten();
             pending.extend(
                 element
                     .named_children(&mut cursor)
-                    .filter(|child| Some(*child) != path),
+                    .filter(|child| Some(*child) != path)
+                    .map(|child| {
+                        let canonical =
+                            canonical && (kind != self.or_pattern || Some(child) == first);
+                        (child, canonical)
+                    }),
             );
         }
         Ok(())
@@ -1119,7 +1145,8 @@ impl Kinds {
             if pattern.is_missing() {
                 continue;
             }
-            self.bind_pattern(pattern, scope, byte_range(scope)?.start, facts)?;
+            let scope = byte_range(scope)?;
+            self.bind_pattern(pattern, scope, scope.start, facts)?;
         }
         Ok(())
     }

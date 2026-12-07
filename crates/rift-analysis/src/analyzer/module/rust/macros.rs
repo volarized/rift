@@ -1177,7 +1177,6 @@ pub(super) fn children<'a>(
                     range,
                     (tokens.as_ref(), ordinary),
                     &mut scope,
-                    exports,
                 );
                 if registry_import && scope.complete {
                     scope.registry_cfg_if = true;
@@ -1589,17 +1588,13 @@ impl Context<'_, '_> {
         range: ByteRange,
         (tokens, ordinary): (Option<&scope::Tokens<'_>>, &[super::ChildModulePath]),
         scope: &mut Scope,
-        exports: &mut Vec<Export>,
     ) {
         if tokens.is_some_and(|tokens| tokens.inert_item(range)) {
             return;
         }
-        // Original explicit imports remain declarations when macro effects are unknown.
-        // Their own attributes and paths are checked before recording an alias.
         if let Some(tokens) = tokens
             && let Some(item) = tokens.range(range)
-        {
-            if self
+            && self
                 .ordinary_sibling_glob(
                     (file, configuration),
                     ordinary,
@@ -1608,19 +1603,8 @@ impl Context<'_, '_> {
                     scope,
                 )
                 .is_some()
-            {
-                return;
-            }
-            let mut requested = Vec::new();
-            if tokens
-                .public_imports(&item, true, &mut |range, name, target, visibility| {
-                    requested.push((file.path.clone(), range, name, target, visibility));
-                    Some(())
-                })
-                .is_some()
-            {
-                exports.extend(requested);
-            }
+        {
+            return;
         }
         if tokens
             .and_then(|tokens| tokens.item(range, scope, self.library))

@@ -41,31 +41,51 @@ pub(super) fn pattern(item: Node<'_>) -> Option<Node<'_>> {
     (eligible && pattern.kind_id() == K::Identifier.id()).then_some(pattern)
 }
 
-/// A tuple element uses the existing pattern facts for availability and lexical scope.
-pub(super) fn tuple_name<'source>(
+/// Or-pattern alternatives share the bindings written by their first alternative.
+pub(crate) fn first_alternative(pattern: Node<'_>) -> Option<Node<'_>> {
+    pattern
+        .named_children(&mut pattern.walk())
+        .find(|child| !child.is_extra())
+}
+
+/// A destructured name uses the pattern facts for availability and lexical scope.
+pub(super) fn pattern_name<'source>(
     visited: Visited<'_, '_>,
     source: &'source str,
 ) -> Option<&'source str> {
     let mut pattern = visited;
     let mut parent = pattern.parent()?;
-    let mut tuple = false;
+    let mut composite = false;
     loop {
         match parent.syntax_element().kind_id() {
-            kind if kind == K::TuplePattern.id() => tuple = true,
+            kind if kind == K::TuplePattern.id() => composite = true,
+            kind if kind == K::OrPattern.id() => {
+                if first_alternative(parent.syntax_element()) != Some(pattern.syntax_element()) {
+                    return None;
+                }
+                composite = true;
+            }
             kind if kind == K::RefPattern.id()
                 || kind == K::MutPattern.id()
-                || kind == K::ReferencePattern.id() => {}
-            kind if kind == K::TupleStructPattern.id()
+                || kind == K::ReferencePattern.id()
+                || kind == K::CapturedPattern.id()
+                || kind == K::SlicePattern.id() => {}
+            kind if (kind == K::TupleStructPattern.id() || kind == K::StructPattern.id())
                 && parent
                     .syntax_element()
                     .child_by_field_name(RustGrammarField::Type.as_str())
                     != Some(pattern.syntax_element()) => {}
+            kind if kind == K::FieldPattern.id()
+                && parent
+                    .syntax_element()
+                    .child_by_field_name(RustGrammarField::Pattern.as_str())
+                    == Some(pattern.syntax_element()) => {}
             _ => break,
         }
         pattern = parent;
         parent = pattern.parent()?;
     }
-    if !tuple {
+    if !composite {
         return None;
     }
     let name = source.get(visited.syntax_element().byte_range())?;
@@ -157,15 +177,22 @@ pub(super) fn shorthand_name<'source>(
     if !plain_name(name) || visited.parent()?.syntax_element().kind_id() != K::FieldPattern.id() {
         return None;
     }
-    let mut ancestor = visited.parent().and_then(Visited::parent);
+    let mut inner = visited.parent()?;
+    let mut ancestor = inner.parent();
     let mut binding = false;
     while let Some(outer) = ancestor {
         match K::from_id(outer.syntax_element().kind_id()) {
-            Some(K::LetDeclaration | K::Parameter | K::MatchArm) => binding = true,
+            Some(
+                K::LetDeclaration | K::LetCondition | K::Parameter | K::MatchArm | K::ForExpression,
+            ) => binding = true,
+            Some(K::OrPattern)
+                if first_alternative(outer.syntax_element()) != Some(inner.syntax_element()) =>
+            {
+                return None;
+            }
             Some(K::FunctionItem) => return binding.then_some(name),
             Some(
-                K::OrPattern
-                | K::MacroInvocation
+                K::MacroInvocation
                 | K::ClosureExpression
                 | K::AsyncBlock
                 | K::ConstBlock
@@ -174,6 +201,7 @@ pub(super) fn shorthand_name<'source>(
             ) => return None,
             _ => {}
         }
+        inner = outer;
         ancestor = outer.parent();
     }
     None
