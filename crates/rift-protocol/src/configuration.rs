@@ -3326,7 +3326,6 @@ mod tests {
             json!({ "execution": { "unknown": true } }),
             json!({ "providers": { "unknown": {} } }),
             json!({ "providers": { "history": { "unknown": 1 } } }),
-            json!({ "providers": { "binding": { "enabled": true } } }),
             json!({ "global": { "unknown": true } }),
             json!({ "search": { "unknown": "x" } }),
             json!({ "search": { "ranking": { "unknown": 1 } } }),
@@ -3334,14 +3333,9 @@ mod tests {
             json!({ "search": { "text": { "unknown": "x" } } }),
             json!({ "source": { "unknown": "x" } }),
             json!({ "dependencies": { "unknown": "x" } }),
-            json!({ "dependencies": { "enabled": true } }),
-            json!({ "dependencies": { "include": ["serde"] } }),
-            json!({ "dependencies": { "exclude": ["serde"] } }),
             json!({ "lsp": { "ty": {
                 "command": "ty", "unknown": 1,
             } } }),
-            json!({ "engines": {} }),
-            json!({ "execution": { "allow": ["python"] } }),
         ];
         for case in cases {
             assert!(
@@ -5542,20 +5536,19 @@ mod tests {
     }
 
     #[test]
-    fn test_lsp_defaults_validation_and_legacy_keys() {
+    fn test_lsp_defaults_validation_and_unknown_members() {
         let parsed: LspConfiguration =
             serde_json::from_value(json!({"command": "rust-analyzer"})).expect("LSP defaults");
         assert_eq!(parsed.startup_timeout, Duration::from_millis(30_000));
         assert_eq!(parsed.request_timeout, Duration::from_millis(60_000));
         assert_eq!(parsed.output_limit, ByteSize::from_bytes(4_096));
 
-        for legacy in [
-            json!({"program": "rust-analyzer"}),
-            json!({"command": "rust-analyzer", "arguments": []}),
-            json!({"command": "rust-analyzer", "languages": ["rust"]}),
-        ] {
-            assert!(serde_json::from_value::<LspConfiguration>(legacy).is_err());
-        }
+        assert!(
+            serde_json::from_value::<LspConfiguration>(
+                json!({"command": "rust-analyzer", "unknown": true})
+            )
+            .is_err()
+        );
 
         let mut configuration = WorkspaceConfiguration::default();
         configuration.lsp.insert("Rust".to_owned(), lsp());

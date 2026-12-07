@@ -430,13 +430,9 @@ fn ranking_weights(search: &SearchConfiguration) -> RankingWeights {
 /// Attaches the search tier to the process's index database.
 ///
 /// [`WorkspaceStorage`] opens the index database once for every store in the process. The
-/// server serves identifier search alone when the index database did not open.
-fn open_search_index(
-    storage: &WorkspaceStorage,
-    limits: LexicalIndexLimits,
-) -> Option<Arc<SearchIndex>> {
-    let database = storage.database()?;
-    Some(Arc::new(SearchIndex::attached(database, limits)))
+/// server refuses startup when the index database cannot open.
+fn open_search_index(storage: &WorkspaceStorage, limits: LexicalIndexLimits) -> Arc<SearchIndex> {
+    Arc::new(SearchIndex::attached(storage.database(), limits))
 }
 
 /// Captures the workspace-owned values the supervisor needs after startup.
@@ -446,8 +442,8 @@ fn index_supervisor_context(
     published: &Arc<RwLock<IndexState>>,
     validation: &Arc<IndexValidation>,
     blocking: &BlockingExecutor,
-    population: Option<&PopulationLane>,
-    lexical: Option<&LexicalLane>,
+    population: &PopulationLane,
+    lexical: &LexicalLane,
 ) -> IndexSupervisorContext {
     IndexSupervisorContext {
         root: root.to_path_buf(),
@@ -455,8 +451,8 @@ fn index_supervisor_context(
         published: Arc::clone(published),
         validation: Arc::clone(validation),
         blocking: blocking.clone(),
-        population: population.cloned(),
-        lexical: lexical.cloned(),
+        population: Some(population.clone()),
+        lexical: Some(lexical.clone()),
     }
 }
 
@@ -690,21 +686,35 @@ impl PreviousCapture {
     }
 }
 
+/// How a stale answer names a publication the tree has moved past.
+const PUBLISHED_BEHIND: &str = "published behind";
+
+/// What a publication is behind: `files` changed files, or the configuration alone when
+/// the request-time capture found no changed file.
+fn published_behind(files: usize) -> String {
+    match files {
+        0 => format!("{PUBLISHED_BEHIND} a configuration change"),
+        1 => format!("{PUBLISHED_BEHIND} 1 changed file"),
+        files => format!("{PUBLISHED_BEHIND} {files} changed files"),
+    }
+}
+
 /// Why an answer is served from a publication the request-time capture found behind the
 /// tree.
 enum StaleIndexReason<'a> {
     /// The rebuild recorded past that publication failed.
     RebuildFailed(&'a RecordedRebuildFailure),
-    /// An index capture was superseded, while it ran or at publication, while the
-    /// request's own captures found the tree moving.
+    /// The publication is behind the observation, or an index capture was superseded,
+    /// while the request's own captures found the tree moving.
     RebuildSuperseded {
-        /// The superseded capture's filesystem epoch.
+        /// The filesystem epoch no publication answers yet.
         epoch: u64,
         /// What this request's exact capture found ahead of the publication.
         changes: &'a PathChanges,
     },
-    /// Every reconciliation attempt found the tree moved again, so the request never
-    /// captured the tree the publication was built for.
+    /// The tree kept moving ahead of the publication until the request's readiness wait
+    /// ended or its bounded reconciliation attempts ran out, so the request never captured
+    /// the tree the publication was built for.
     TreeKeptMoving {
         /// What the last attempt's capture found ahead of the publication.
         changes: &'a PathChanges,
@@ -728,10 +738,11 @@ impl StaleIndexReason<'_> {
                     || "the configuration file moved".to_owned(),
                     |named| format!("{named} moved"),
                 );
+                let behind = published_behind(changes.paths().count());
                 format!(
-                    "an index capture at epoch {epoch} was superseded before \
-                     publication; the request-time capture found {found}{served}; \
-                     the index supervisor keeps rebuilding the changed files"
+                    "the index is {behind} at epoch {epoch}; the request-time capture \
+                     found {found}{served}; the index supervisor keeps rebuilding the \
+                     changed files"
                 )
             }
             Self::TreeKeptMoving { changes } => {
@@ -740,10 +751,10 @@ impl StaleIndexReason<'_> {
                     |named| format!("{named} moved"),
                 );
                 format!(
-                    "the workspace changed again on every one of \
-                     {INDEX_CAPTURE_ATTEMPTS_MAX} bounded reconciliation attempts, and \
-                     the last capture found {found}{served}; the rebuild those changes \
-                     asked for publishes next"
+                    "the workspace stayed ahead of the publication through the \
+                     request's readiness wait (at most {INDEX_CAPTURE_ATTEMPTS_MAX} bounded \
+                     reconciliation attempts), and the last capture found {found}{served}; \
+                     the rebuild those changes asked for publishes next"
                 )
             }
         };
@@ -912,6 +923,54 @@ impl RiftMcp {
         .await?
         .supervised()
         .await)
+    }
+
+    /// Replaces the fixture's complete publication with a new preparation snapshot.
+    pub(crate) async fn publish_preparing_fixture(&self) -> Result<(), RiftError> {
+        let current = Arc::clone(&self.published.read().await.current);
+        let (preparing, _) = crate::validation::empty_workspace_preparation(
+            &self.root,
+            self.limits,
+            current.configuration.clone(),
+            current.epoch,
+            &self.blocking.content_cache(),
+        )?;
+        self.published.write().await.current = preparing;
+        Ok(())
+    }
+
+    /// Waits until the lexical lane has committed the current publication, so a graph
+    /// search ranks from the store instead of answering that the commit is still pending.
+    /// The initial preparation hands that write to the lane when it publishes and returns
+    /// without waiting for it.
+    pub(crate) async fn lexical_committed(&self) -> Result<(), RiftError> {
+        const LEXICAL_COMMIT_MAX: Duration = Duration::from_secs(120);
+        let lane = &self.lexical;
+        let published = Arc::clone(&self.published.read().await.current);
+        let revision = published.reads.tree_revision();
+        let wait = async {
+            loop {
+                let landed = lane.landed();
+                match lane.commit_report(revision).state {
+                    LexicalCommitState::Settled => return Ok(()),
+                    LexicalCommitState::Owed { cause } => {
+                        return Err(crate::index_management::unavailable(
+                            "lexical commit",
+                            cause,
+                        ));
+                    }
+                    LexicalCommitState::Committing => landed.await,
+                }
+            }
+        };
+        tokio::time::timeout(LEXICAL_COMMIT_MAX, wait)
+            .await
+            .map_err(|_| {
+                crate::index_management::unavailable(
+                    "lexical commit",
+                    "the lexical write did not land",
+                )
+            })?
     }
 
     /// Builds a storage-backed fixture after production preparation completes.
@@ -1213,6 +1272,11 @@ fn ranking_of(
 /// whose check takes longer.
 const WALK_BUDGET_RESERVE_DIVISOR: u32 = 10;
 
+/// The share of the request budget a read that holds a complete publication behind the
+/// tree keeps for answering from it: a tenth. Reading the publication and building the
+/// answer with its `stale_index` warning fit inside it.
+const READINESS_ANSWER_RESERVE_DIVISOR: u32 = 10;
+
 /// How long past its own deadline one engine read of an inventory file may run before the
 /// read is dropped.
 ///
@@ -1270,6 +1334,22 @@ impl RequestDeadline {
     /// The whole budget the request was given, which a refusal reports it spent.
     fn budget(self) -> Duration {
         self.budget
+    }
+
+    /// How much of the budget the request has waited so far, the whole budget once it is
+    /// spent.
+    fn waited(self) -> Duration {
+        self.budget.saturating_sub(self.remaining())
+    }
+
+    /// The instant a read stops waiting for a newer publication and answers from the
+    /// complete one its last capture found behind the tree, marked stale.
+    ///
+    /// It holds [`READINESS_ANSWER_RESERVE_DIVISOR`] of the budget back for that answer.
+    /// Only that wait ends here: a read with no complete publication to answer from waits
+    /// until [`RequestDeadline::at`].
+    fn readiness_end(self) -> tokio::time::Instant {
+        self.at - self.budget / READINESS_ANSWER_RESERVE_DIVISOR
     }
 
     /// What is left of the budget for readiness waits, zero once it is spent.
@@ -1466,10 +1546,8 @@ pub struct RiftMcp {
     #[expect(dead_code, reason = "held for its cancel-on-last-drop effect")]
     supervisor_cancellation: Arc<tokio_util::sync::DropGuard>,
     blocking: BlockingExecutor,
-    /// The workspace's search index, absent when it could not be opened at
-    /// startup; `search` then serves identifier matching alone and says so in
-    /// every answer's warnings.
-    search_index: Option<Arc<SearchIndex>>,
+    /// The workspace's search index, opened before startup succeeds.
+    search_index: Arc<SearchIndex>,
     /// The shares the identifier and full-text rankings fuse under, as
     /// `[search.ranking]` set them.
     ranking_weights: RankingWeights,
@@ -1477,9 +1555,8 @@ pub struct RiftMcp {
     pattern_bounds: PatternBounds,
     /// Lazy global package client, replaced when accepted settings or credentials change.
     global: Arc<GlobalState>,
-    /// The lexical lane, absent exactly when [`Self::search_index`] is. A rebuild commits
-    /// through it before its snapshot becomes current.
-    lexical: Option<LexicalLane>,
+    /// A rebuild commits through the lexical lane before its snapshot becomes current.
+    lexical: LexicalLane,
     engines: Arc<EngineHold>,
     /// The last request-time capture's stats and digests: the next capture reads only the
     /// paths whose stat moved since.
@@ -1500,14 +1577,13 @@ pub struct RiftMcp {
     candidate_responses: Arc<candidates::CandidateResponses>,
 }
 
-/// The search tier one server opens at startup: the index and the lanes over it. Every
-/// part is absent when the index could not be opened.
+/// The search tier one server opens at startup: the index and the lanes over it.
 struct SearchTier {
-    search_index: Option<Arc<SearchIndex>>,
+    search_index: Arc<SearchIndex>,
     ranking_weights: RankingWeights,
     pattern_bounds: PatternBounds,
-    lexical: Option<LexicalLane>,
-    population: Option<PopulationLane>,
+    lexical: LexicalLane,
+    population: PopulationLane,
 }
 
 struct AssembleOptions {
@@ -1532,6 +1608,10 @@ struct AssembledServer {
 impl AssembledServer {
     /// Starts the index supervisor over the held parts and returns the serving server.
     async fn supervised(self) -> RiftMcp {
+        tokio::spawn(sample_preparation(
+            Arc::clone(&self.server.published),
+            Arc::clone(&self.server.validation),
+        ));
         let task = tokio::spawn(run_index_supervisor(
             self.watcher,
             self.invalidations,
@@ -1541,6 +1621,29 @@ impl AssembledServer {
         *held = Some(task);
         drop(held);
         self.server
+    }
+}
+
+/// Adds the live preparation file count to the server's rate window each
+/// [`SAMPLE_INTERVAL`] while a preparation is current, so one status request reads a rate.
+/// Ends with the server's cancellation.
+async fn sample_preparation(published: Arc<RwLock<IndexState>>, validation: Arc<IndexValidation>) {
+    let mut tick = tokio::time::interval(crate::validation::SAMPLE_INTERVAL);
+    loop {
+        tokio::select! {
+            () = validation.cancellation.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        let (current, _) = read_published(&published).await.snapshot();
+        if let Some(preparation) = current.preparation.as_ref() {
+            preparation.live_status(
+                &mut validation
+                    .preparation_rate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                std::time::Instant::now(),
+            );
+        }
     }
 }
 
@@ -1626,9 +1729,12 @@ impl RiftMcp {
         Ok(assembled.supervised().await)
     }
 
-    async fn resolve_storage(root: &Path, storage: Option<WorkspaceStorage>) -> WorkspaceStorage {
+    async fn resolve_storage(
+        root: &Path,
+        storage: Option<WorkspaceStorage>,
+    ) -> Result<WorkspaceStorage, RiftError> {
         match storage {
-            Some(storage) => storage,
+            Some(storage) => Ok(storage),
             None => WorkspaceStorage::open(root).await,
         }
     }
@@ -1747,29 +1853,11 @@ impl RiftMcp {
         {
             let repository_root = root.clone();
             let content_cache = blocking.content_cache();
-            let failure = match blocking
+            blocking.content_cache = blocking
                 .run("repository index open", move || {
-                    content_cache.for_workspace_with_memory_fallback(&repository_root)
+                    content_cache.for_workspace(&repository_root)
                 })
-                .await
-            {
-                Ok((cache, failure)) => {
-                    blocking.content_cache = cache;
-                    failure
-                }
-                Err(error) => Some(error),
-            };
-            if let Some(error) = failure {
-                if options.one_shot {
-                    return Err(error);
-                }
-                rift_tracing::warn!(
-                    component = "storage",
-                    operation = "index.repository.open",
-                    error = %error,
-                    "the repository index could not open"
-                );
-            }
+                .await?;
         }
         let files_max = startup_configuration.index_limits(limits)?.files_max();
         let (validation, invalidations) = if options.one_shot {
@@ -1790,7 +1878,7 @@ impl RiftMcp {
         // The empty index validates the root before opening workspace storage.
         // A serving process supplies the owner it opened for foreground log
         // capture; that path creates `.rift` only below an already-existing root.
-        let storage = Self::resolve_storage(&root, options.storage).await;
+        let storage = Self::resolve_storage(&root, options.storage).await?;
         let (activity, history) = if options.one_shot {
             (Arc::new(IdleTracker::new()), None)
         } else {
@@ -1836,8 +1924,8 @@ impl RiftMcp {
             &published,
             &validation,
             &blocking,
-            population.as_ref(),
-            lexical.as_ref(),
+            &population,
+            &lexical,
         );
         let supervisor_cancellation = Arc::new(validation.cancellation.clone().drop_guard());
         let (definitions, bindings) = startup_configuration.lsp_runtime_configuration();
@@ -1958,19 +2046,11 @@ impl RiftMcp {
     ) -> SearchTier {
         let search_configuration = startup_configuration.search_configuration();
         let search_index = open_search_index(storage, lexical_index_limits(&search_configuration));
-        let lexical = search_index
-            .as_ref()
-            .map(|index| spawn_lexical(Arc::clone(index), validation.cancellation.clone()));
-        if let Some(lane) = lexical.as_ref() {
-            lane.request(lexical_write, Arc::clone(published));
-        }
-        let population = search_index
-            .as_ref()
-            .map(|_| PopulationLane::spawn(validation.cancellation.clone()));
-        if published.preparation.is_none()
-            && let Some(lane) = population.as_ref()
-        {
-            lane.request(Arc::clone(published));
+        let lexical = spawn_lexical(Arc::clone(&search_index), validation.cancellation.clone());
+        lexical.request(lexical_write, Arc::clone(published));
+        let population = PopulationLane::spawn(validation.cancellation.clone());
+        if published.preparation.is_none() {
+            population.request(Arc::clone(published));
         }
         SearchTier {
             search_index,
@@ -1982,26 +2062,46 @@ impl RiftMcp {
     }
 
     /// Reads publication progress without capturing files or scheduling a rebuild.
+    ///
+    /// The file count is the preparation's live count, and the request adds it to the
+    /// server's rate window, which [`sample_preparation`] also feeds each second.
     pub(crate) async fn index_status(&self) -> rift_protocol::lock::ServerIndexStatus {
+        use rift_protocol::lock::IndexPhase;
         let (current, failure) = read_published(&self.published).await.snapshot();
         let preparation = current.preparation.as_ref();
         let observed = self.validation.observed_epoch();
         let failed = failure.is_some_and(|(epoch, _)| epoch == observed);
-        let committing = self.lexical.as_ref().is_some_and(|lane| {
-            matches!(
-                lane.commit_report(current.reads.tree_revision()).state,
-                LexicalCommitState::Committing
+        let committing = matches!(
+            self.lexical
+                .commit_report(current.reads.tree_revision())
+                .state,
+            LexicalCommitState::Committing
+        );
+        let rebuilding = !failed && current.epoch != observed;
+        let live = preparation.filter(|_| !failed).map(|preparation| {
+            preparation.live_status(
+                &mut self
+                    .validation
+                    .preparation_rate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                std::time::Instant::now(),
             )
         });
+        let phase = live
+            .map(|live| live.phase)
+            .or_else(|| (committing || rebuilding).then_some(IndexPhase::Publishing));
+        let rate = live.and_then(|live| live.rate);
         rift_protocol::lock::ServerIndexStatus {
-            indexing: committing
-                || (!failed && (preparation.is_some() || current.epoch != observed)),
-            prepared: preparation
-                .map(|progress| u64::try_from(progress.prepared).unwrap_or(u64::MAX)),
-            total: preparation
-                .and_then(|progress| progress.total)
-                .map(|total| u64::try_from(total).unwrap_or(u64::MAX)),
+            indexing: committing || rebuilding || live.is_some(),
+            prepared: live.map(|live| live.files),
+            total: live.and_then(|live| live.total),
             step: None,
+            phase,
+            files_per_second: rate.map(|rate| rate.files_per_second),
+            remaining_seconds: rate.and_then(|rate| rate.remaining_seconds),
+            symbols: live.and_then(|live| live.symbols),
+            edges: live.and_then(|live| live.edges),
         }
     }
 
@@ -2011,8 +2111,8 @@ impl RiftMcp {
         &self.identity
     }
 
-    pub(crate) fn search_index_handle(&self) -> Option<Arc<SearchIndex>> {
-        self.search_index.as_ref().map(Arc::clone)
+    pub(crate) fn search_index_handle(&self) -> Arc<SearchIndex> {
+        Arc::clone(&self.search_index)
     }
 
     /// The authorized requests in flight, which the HTTP transport counts and the
@@ -2801,8 +2901,8 @@ impl RiftMcp {
     ///
     /// Returns nothing when the store has moved past `published`'s tree to a newer
     /// publication, which asks the caller to capture the publication the store already
-    /// answers for. Every other outcome ranks: an index that could not be opened, one the
-    /// lexical lane is still committing this tree into, and one that missed a commit warn
+    /// answers for. Every other outcome ranks: an index the lexical lane is still
+    /// committing this tree into, and one that missed a commit warn
     /// `lexical_ranking_unavailable` and leave identifier search to answer alone. A
     /// query-term limit the index refuses surfaces as this request's own `limit_exceeded`
     /// error, never a silent degrade. A `global` scope never consults the index: the ranked
@@ -2827,14 +2927,7 @@ impl RiftMcp {
                 self.ranking_weights,
             )));
         }
-        let Some(index) = self.search_index.as_ref() else {
-            return Ok(Some(SearchRanking::unavailable(
-                "the workspace search database could not be opened, so the answer was ranked \
-                 by identifier matching alone; the server log names the open failure, and a \
-                 restart retries it",
-                self.ranking_weights,
-            )));
-        };
+        let index = &self.search_index;
         // An absent or empty query is refused by `ReadService::search` itself; warning
         // about a tier that was never consulted would only crowd that refusal.
         let Some(query) = params.query.as_deref().filter(|query| !query.is_empty()) else {
@@ -2913,8 +3006,8 @@ impl RiftMcp {
     ///
     /// The publication holds the text the matcher verifies, so the store only narrows
     /// which files are read: a pattern the read path refuses, one with no prefilter, a
-    /// store that could not open or handed the read no pooled connection within
-    /// `[search] busy_timeout`, and a store that does not hold the captured tree all
+    /// store that handed the read no pooled connection within `[search] busy_timeout`,
+    /// and a store that does not hold the captured tree all
     /// leave the read path to verify every held file, and the answer is complete either
     /// way. Nothing waits for a lexical commit in flight or for the lexical lane's trigram
     /// batches: the rows the trigram index lacks ride the selection, and the read path
@@ -2930,13 +3023,10 @@ impl RiftMcp {
         if published.preparation.is_some() {
             return Ok(SearchRanking::unranked(answer));
         }
-        let Some(index) = self
-            .search_index
-            .as_ref()
-            .filter(|_| params.scope != SearchScope::Global)
-        else {
+        if params.scope == SearchScope::Global {
             return Ok(SearchRanking::unranked(answer));
-        };
+        }
+        let index = &self.search_index;
         let Ok(Some(pattern)) = rift_server::accepted_pattern(params, self.pattern_bounds) else {
             return Ok(SearchRanking::unranked(answer));
         };
@@ -3146,10 +3236,8 @@ impl RiftMcp {
     where
         Read: std::future::Future<Output = Result<RevisionScoped<PhasedRanking>, StoreReadFailure>>,
     {
-        let lane = self.lexical.as_ref();
-        let before = lane.map_or_else(LexicalCommitReport::settled, |lane| {
-            lane.commit_report(tree_revision)
-        });
+        let lane = &self.lexical;
+        let before = lane.commit_report(tree_revision);
         let searched = rift_tracing::traced!(
             component = "search",
             operation = "search.read_store",
@@ -3157,9 +3245,9 @@ impl RiftMcp {
             async move { read().await }
         )
         .await?;
-        let Some(lane) = lane.filter(|_| !matches!(searched, RevisionScoped::Matched(_))) else {
+        if matches!(searched, RevisionScoped::Matched(_)) {
             return Ok((searched, before));
-        };
+        }
         let after = lane.commit_report(tree_revision);
         let commit = if matches!(
             (&searched, &before.state, &after.state),
@@ -3451,9 +3539,9 @@ impl RiftMcp {
         deadline: RequestDeadline,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
         let Ok(result) =
-            tokio::time::timeout_at(deadline.at(), self.reconcile_workspace(phase)).await
+            tokio::time::timeout_at(deadline.at(), self.reconcile_workspace(phase, deadline)).await
         else {
-            let detail = self.readiness_stall(deadline.budget()).await;
+            let detail = self.readiness_stall(deadline.waited()).await;
             rift_tracing::warn!(
                 component = "index",
                 operation = "index.readiness",
@@ -3590,13 +3678,17 @@ impl RiftMcp {
     async fn reconcile_workspace(
         &self,
         phase: wire::ErrorPhase,
+        deadline: RequestDeadline,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
         let mut spent: Option<SpentCapture> = None;
         let mut wait = ReadWait::Capture;
         let mut previous: Option<PreviousCapture> = None;
         let mut attempts = 0;
         while attempts < INDEX_CAPTURE_ATTEMPTS_MAX {
-            let (current, rebuild_failure) = self.await_current_workspace(phase, wait).await?;
+            let reconciled = self.await_reconciliation(phase, wait, spent.as_ref(), deadline);
+            let Some((current, rebuild_failure)) = reconciled.await? else {
+                return finish_reconciliation(wait, spent, phase);
+            };
             let superseded_seen = self.validation.superseded_epoch();
             let capture = self
                 .reconciliation_capture(&current, phase, attempts, superseded_seen)
@@ -3669,7 +3761,6 @@ impl RiftMcp {
             } else {
                 ReadWait::Configuration
             };
-            let capture_elapsed = capture.capture_elapsed;
             previous = Some(PreviousCapture {
                 tree: capture.tree.clone(),
                 configuration: capture.configuration,
@@ -3681,12 +3772,45 @@ impl RiftMcp {
                 tree: capture.tree,
                 changes,
                 moved,
-                capture_elapsed,
+                capture_elapsed: capture.capture_elapsed,
             }) {
                 old.release();
             }
         }
         finish_reconciliation(wait, spent, phase)
+    }
+
+    /// The publication one reconciliation attempt compares, or `None` once the request's
+    /// readiness end passes while `spent` holds a complete publication behind the tree the
+    /// read can answer from, marked stale. Without one, the wait runs to the request's
+    /// deadline.
+    async fn await_reconciliation(
+        &self,
+        phase: wire::ErrorPhase,
+        wait: ReadWait,
+        spent: Option<&SpentCapture>,
+        deadline: RequestDeadline,
+    ) -> Result<Option<(Arc<PublishedWorkspace>, Option<RecordedRebuildFailure>)>, ToolFailure>
+    {
+        let answers_stale = matches!(wait, ReadWait::Rebuild { .. })
+            && spent.is_some_and(|spent| spent.current.preparation.is_none());
+        if !answers_stale {
+            return self.await_current_workspace(phase, wait).await.map(Some);
+        }
+        let Ok(waited) = tokio::time::timeout_at(
+            deadline.readiness_end(),
+            self.await_current_workspace(phase, wait),
+        )
+        .await
+        else {
+            rift_tracing::debug!(
+                component = "index",
+                operation = "index.reconcile",
+                "request answers from the publication behind the tree"
+            );
+            return Ok(None);
+        };
+        waited.map(Some)
     }
 
     /// Whether a project environment `current`'s dependency context listed lists
@@ -5270,7 +5394,8 @@ done
         assert!(status.total.is_some_and(|total| total > 0));
         crate::validation::prepare_initial_workspace_from(&assembled.context, initial).await?;
         assert_eq!(assembled.server.index_status().await.prepared, None);
-        if let Some(lane) = assembled.server.lexical.as_ref() {
+        {
+            let lane = &assembled.server.lexical;
             let landed = lane.landed();
             let publication = current_publication(&assembled.server).await;
             if matches!(
@@ -5768,9 +5893,7 @@ done
             &rift_analysis::analyzer_digest(),
             &publication.configuration,
         );
-        let search_index = server
-            .search_index_handle()
-            .ok_or("search index must open")?;
+        let search_index = server.search_index_handle();
         let recorded = search_index
             .recorded_lexical_files(&derivation)
             .await?
@@ -5803,9 +5926,7 @@ done
             &rift_analysis::analyzer_digest(),
             &publication.configuration,
         );
-        let search_index = restarted
-            .search_index_handle()
-            .ok_or("reopened search index must open")?;
+        let search_index = restarted.search_index_handle();
         let recorded = search_index
             .recorded_lexical_files(&derivation)
             .await?
@@ -7261,11 +7382,9 @@ done
         Ok(())
     }
 
-    /// Corrupt bytes fail `SQLite`'s file-format check deterministically. The server starts
-    /// without database-backed search, keeps its logs in the metrics database, and leaves
-    /// those bytes in place for recovery.
+    /// Corrupt index bytes refuse startup and stay in place for inspection.
     #[tokio::test]
-    async fn build_preserves_a_corrupt_database_and_serves_without_it() -> TestResult {
+    async fn build_refuses_and_preserves_a_corrupt_database() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         let state_directory = directory.path().join(".rift");
@@ -7275,18 +7394,17 @@ done
         fs::write(&database_path, corrupt)?;
         super::hermetic_workspace(directory.path(), "")?;
 
-        let server = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
+        let error = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
             .await
-            .map_err(|error| format!("corrupt database must not fail startup: {error:?}"))?;
-
-        assert!(server.search_index.is_none());
+            .expect_err("corrupt index refuses startup");
+        assert_eq!(error.slug(), errors::index::database_failed::SLUG);
         assert_eq!(fs::read(database_path)?, corrupt);
         Ok(())
     }
 
-    /// A corrupt metrics database preserves its bytes while search keeps its database.
+    /// Corrupt metrics bytes refuse startup and stay in place for inspection.
     #[tokio::test]
-    async fn build_preserves_a_corrupt_metrics_database_and_serves_search() -> TestResult {
+    async fn build_refuses_and_preserves_a_corrupt_metrics_database() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         let state_directory = directory.path().join(".rift");
@@ -7296,55 +7414,11 @@ done
         fs::write(&metrics_path, corrupt)?;
         super::hermetic_workspace(directory.path(), "")?;
 
-        let server = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
+        let error = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
             .await
-            .map_err(|error| format!("corrupt metrics must not fail startup: {error:?}"))?;
-
-        assert!(server.search_index.is_some());
-
+            .expect_err("corrupt metrics refuse startup");
+        assert_eq!(error.slug(), errors::index::database_failed::SLUG);
         assert_eq!(fs::read(metrics_path)?, corrupt);
-        Ok(())
-    }
-
-    /// Logs record and answer while the index database is refused: `rift server logs`
-    /// returns the `database.open` warning the refusal produced.
-    #[tokio::test]
-    async fn a_refused_index_database_is_recorded_in_the_logs() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        super::hermetic_workspace(directory.path(), "")?;
-        fs::create_dir_all(directory.path().join(".rift/index"))?;
-        let capture = crate::logs::logs_configuration(directory.path()).capture;
-        let (_recorder, drain) = rift_tracing::ScopedRecorder::builder()
-            .capture(&capture)
-            .install()?;
-
-        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await;
-        let store = storage
-            .logs()
-            .ok_or("the metrics database opens on its own")?;
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        let drain_task = tokio::spawn(drain.run(Arc::clone(&store), 10_000, cancellation.clone()));
-        let server = RiftMcp::build_settled_with_storage(
-            directory.path(),
-            WorkspaceIndexLimits::default(),
-            storage,
-            crate::identity::BuildCheckout::Unversioned,
-        )
-        .await?;
-        assert!(server.search_index.is_none());
-
-        cancellation.cancel();
-        drain_task.await?;
-        let records = store
-            .reader()
-            .connect()?
-            .recent(&rift_tracing::LogQuery::newest(500).for_component("storage"))?;
-        let text = format!("{records:?}");
-        assert!(
-            text.contains("database.open") && text.contains("the index database failed to open"),
-            "the refusal is recorded: {text}"
-        );
         Ok(())
     }
 
@@ -8449,15 +8523,6 @@ done
 
     #[tokio::test]
     async fn a_shared_git_workspace_refuses_a_read_behind_the_observed_epoch() -> TestResult {
-        Box::pin(git_workspace_refuses_outdated_read(false)).await
-    }
-
-    #[tokio::test]
-    async fn a_git_workspace_served_from_memory_still_refuses_an_outdated_read() -> TestResult {
-        Box::pin(git_workspace_refuses_outdated_read(true)).await
-    }
-
-    async fn git_workspace_refuses_outdated_read(block_shared_store: bool) -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let init = std::process::Command::new("git")
@@ -8466,15 +8531,12 @@ done
             .status()?;
         assert!(init.success(), "initialize the Git workspace fixture");
         let db = root.join(".git/.rift/index");
-        if block_shared_store {
-            fs::create_dir_all(&db)?;
-        }
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         super::hermetic_workspace(root, "")?;
         let assembled = RiftMcp::assemble_settled(
             super::absolute_root(root)?,
             WorkspaceIndexLimits::default(),
-            Some(crate::WorkspaceStorage::open(root).await),
+            Some(crate::WorkspaceStorage::open(root).await?),
             crate::identity::BuildCheckout::Unversioned,
             unwatched,
             LexicalLane::spawn,
@@ -8492,7 +8554,7 @@ done
                 .has_git_repository(),
             "the fixture must be recognized as a Git checkout"
         );
-        assert_eq!(db.is_file(), !block_shared_store);
+        assert!(db.is_file());
         let current = run_search(server, "beacon").await?;
         assert!(
             !current.results.is_empty(),
@@ -9387,11 +9449,27 @@ done
         });
     }
 
+    #[test]
+    fn a_behind_publication_names_what_it_is_behind() {
+        assert_eq!(
+            super::published_behind(0),
+            "published behind a configuration change"
+        );
+        assert_eq!(
+            super::published_behind(1),
+            "published behind 1 changed file"
+        );
+        assert_eq!(
+            super::published_behind(3),
+            "published behind 3 changed files"
+        );
+    }
+
     /// Whether a stale answer names a tree that kept moving: either the read spent its
-    /// attempt budget, or a slower rebuild was superseded by the next move first.
+    /// attempt budget, or a slower rebuild published behind the next move first.
     fn moving_tree_detail(detail: &str) -> bool {
         detail.contains("bounded reconciliation attempts")
-            || detail.contains("superseded before publication")
+            || detail.contains(super::PUBLISHED_BEHIND)
     }
 
     /// A tree that moves on every attempt spends the read's whole attempt budget, and the
@@ -9516,14 +9594,22 @@ done
         Ok(())
     }
 
-    /// Captures a candidate successfully, then edits its source before publication.
-    async fn supersede_rebuild(assembled: &UnsupervisedServer, next_source: String) -> TestResult {
+    /// Captures a candidate successfully, then edits its source before publication. The
+    /// candidate publishes behind the observation, under its own epoch, with the edit
+    /// left pending and the stale signal raised at the observed epoch. Answers the
+    /// publication.
+    async fn publish_behind(
+        assembled: &UnsupervisedServer,
+        next_source: String,
+    ) -> TestResult<Arc<PublishedWorkspace>> {
         let server = &assembled.server;
         let validation = Arc::clone(&server.validation);
         let path = CoreProjectPath::new("lib.rs")?;
+        let request = server.validation.take_pending();
+        let epoch = request.epoch;
         let outcome = rebuild_workspace(
             &assembled.context,
-            server.validation.take_pending(),
+            request,
             move |root: &std::path::Path, limits, request: &RebuildRequest| {
                 let candidate = build_workspace_candidate(root, limits, request)?;
                 assert!(matches!(candidate, WorkspaceCandidate::Stable { .. }));
@@ -9534,14 +9620,35 @@ done
             },
         )
         .await?;
-        assert_eq!(outcome, RebuildOutcome::Superseded);
-        Ok(())
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let (published, _) = server.published.read().await.snapshot();
+        assert_eq!(
+            published.epoch, epoch,
+            "the capture publishes its own epoch"
+        );
+        assert_eq!(
+            server.validation.superseded_after(epoch),
+            Some(epoch + 1),
+            "the publication behind the edit raises the stale signal"
+        );
+        let pending = server.validation.take_pending();
+        assert_eq!(
+            pending
+                .work
+                .paths()
+                .map(CoreProjectPath::as_str)
+                .collect::<Vec<_>>(),
+            ["lib.rs"],
+            "the edit stays pending"
+        );
+        server.validation.restore_pending(pending.work);
+        Ok(published)
     }
 
-    /// Captures superseded before a read began say nothing about the tree that read
+    /// Publications behind the tree before a read began say nothing about the tree that read
     /// captures, so the read waits for the rebuild it asked for and answers current.
     #[tokio::test]
-    async fn a_read_after_superseded_rebuilds_waits_for_its_own_rebuild() -> TestResult {
+    async fn a_read_after_behind_publications_waits_for_its_own_rebuild() -> TestResult {
         use std::future::{Future as _, poll_fn};
         use std::task::Poll;
 
@@ -9551,13 +9658,12 @@ done
         fs::write(directory.path().join("lib.rs"), "pub fn lantern0() {}\n")?;
         server.validation.observe_paths([path.clone()])?;
         for round in 1..=super::INDEX_CAPTURE_ATTEMPTS_MAX {
-            supersede_rebuild(&assembled, format!("pub fn lantern{round}() {{}}\n")).await?;
-            assert_eq!(server.published.read().await.current.epoch, 0);
+            publish_behind(&assembled, format!("pub fn lantern{round}() {{}}\n")).await?;
         }
         let superseded = server
             .validation
-            .superseded_after(0)
-            .ok_or("every round recorded its superseded capture")?;
+            .superseded_after(server.published.read().await.current.epoch)
+            .ok_or("every round raised its stale signal")?;
         let root = directory.path().to_path_buf();
         let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let rounds = Arc::clone(&captures);
@@ -9571,7 +9677,7 @@ done
         poll_fn(|context| {
             assert!(
                 waiting.as_mut().poll(context).is_pending(),
-                "a capture superseded at epoch {superseded}, before the read began, must \
+                "a publication left behind epoch {superseded}, before the read began, must \
                  not answer the read"
             );
             Poll::Ready(())
@@ -9686,10 +9792,11 @@ done
         Ok(())
     }
 
-    /// A successful superseded capture wakes an existing read. Its exception ends when
-    /// the next publication lands, so a later ordinary edit still waits for fresh content.
+    /// A publication behind the tree wakes an existing read, which answers stale from it.
+    /// The exception ends when the next publication lands, so a later ordinary edit still
+    /// waits for fresh content.
     #[tokio::test]
-    async fn a_superseded_capture_wakes_a_read_and_a_publication_restores_its_wait() -> TestResult {
+    async fn a_behind_publication_wakes_a_read_and_a_current_one_restores_its_wait() -> TestResult {
         use std::future::{Future as _, poll_fn};
         use std::task::Poll;
 
@@ -9706,7 +9813,7 @@ done
             captured_tree(&root, current)
         });
 
-        let mut waiting = Box::pin(search_symbols(server, "beacon"));
+        let mut waiting = Box::pin(search_symbols(server, "lantern0"));
         poll_fn(|context| {
             assert!(waiting.as_mut().poll(context).is_pending());
             Poll::Ready(())
@@ -9717,11 +9824,10 @@ done
             1,
             "the read reached its publication wait"
         );
-        let (published, _) = server.published.read().await.snapshot();
-        supersede_rebuild(&assembled, "pub fn lantern1() {}\n".to_owned()).await?;
+        let published = publish_behind(&assembled, "pub fn lantern1() {}\n".to_owned()).await?;
         let stale = tokio::time::timeout(UNWAITED_READ_MAX, waiting)
             .await
-            .map_err(|_| "a superseded capture must wake the waiting read")??;
+            .map_err(|_| "a publication behind the tree must wake the waiting read")??;
         assert_eq!(stale.results.len(), 1);
         assert_eq!(
             captures.load(Ordering::Relaxed),
@@ -9732,7 +9838,7 @@ done
         assert_eq!(index, published.reads.tree_revision());
         assert_ne!(index, captured_revision);
         assert!(detail.contains("lib.rs moved"), "{detail}");
-        assert!(detail.contains("superseded before publication"), "{detail}");
+        assert!(detail.contains(super::PUBLISHED_BEHIND), "{detail}");
         assert!(
             !detail.contains("bounded reconciliation attempts"),
             "{detail}"
@@ -9871,11 +9977,12 @@ done
         Ok(())
     }
 
-    /// A capture stopped while it runs wakes a waiting read. The tree that read captures
-    /// next differs from its previous capture, so it answers from the published index
-    /// with `stale_index`.
+    /// A capture that meets another moved file while it runs still publishes what it
+    /// read, and wakes a waiting read. The tree that read captures next differs from its
+    /// previous capture, so it answers from that publication with `stale_index`.
     #[tokio::test]
-    async fn a_capture_stopped_by_moved_bytes_wakes_a_read_that_answers_stale() -> TestResult {
+    async fn a_capture_that_met_moved_bytes_publishes_and_wakes_a_read_that_answers_stale()
+    -> TestResult {
         use std::future::{Future as _, poll_fn};
         use std::task::Poll;
 
@@ -9893,19 +10000,19 @@ done
             captured_tree(&root, current)
         });
 
-        let mut waiting = Box::pin(search_symbols(server, "beacon"));
+        let mut waiting = Box::pin(search_symbols(server, "lantern0"));
         poll_fn(|context| {
             assert!(waiting.as_mut().poll(context).is_pending());
             Poll::Ready(())
         })
         .await;
         assert_eq!(captures.load(Ordering::Relaxed), 1);
-        let (published, _) = server.published.read().await.snapshot();
-
         let validation = Arc::clone(&server.validation);
+        let request = server.validation.take_pending();
+        let epoch = request.epoch;
         let outcome = rebuild_workspace(
             &assembled.context,
-            server.validation.take_pending(),
+            request,
             move |root: &std::path::Path, limits, request: &RebuildRequest| {
                 fs::write(root.join("other.rs"), "pub fn other() {}\n")
                     .expect("the later source must land");
@@ -9913,19 +10020,23 @@ done
                 validation.observe_paths([path])?;
                 let candidate = build_workspace_candidate(root, limits, request)?;
                 assert!(
-                    matches!(candidate, WorkspaceCandidate::Superseded),
-                    "the capture stops before it builds a candidate"
+                    matches!(candidate, WorkspaceCandidate::Stable { .. }),
+                    "the capture runs to its end"
                 );
                 Ok(candidate)
             },
         )
         .await?;
-        assert_eq!(outcome, RebuildOutcome::Superseded);
-        assert_eq!(server.published.read().await.current.epoch, published.epoch);
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let (published, _) = server.published.read().await.snapshot();
+        assert_eq!(
+            published.epoch, epoch,
+            "the capture publishes its own epoch"
+        );
 
         let stale = tokio::time::timeout(UNWAITED_READ_MAX, waiting)
             .await
-            .map_err(|_| "a stopped capture must wake the waiting read")??;
+            .map_err(|_| "a publication behind the tree must wake the waiting read")??;
         assert_eq!(stale.results.len(), 1);
         assert_eq!(
             captures.load(Ordering::Relaxed),
@@ -9936,33 +10047,43 @@ done
         assert_eq!(index, published.reads.tree_revision());
         assert_ne!(index, captured_revision);
         assert!(detail.contains("other.rs"), "{detail}");
-        assert!(detail.contains("superseded before publication"), "{detail}");
+        assert!(detail.contains(super::PUBLISHED_BEHIND), "{detail}");
         Ok(())
     }
 
-    /// Changed content waits while no successful superseded capture proves movement.
+    /// A stalled source rebuild answers from the last publication, marked stale, without
+    /// requiring supersession.
     #[tokio::test]
-    async fn a_read_waits_for_a_pending_edit_without_a_superseded_capture() -> TestResult {
+    async fn a_read_of_a_pending_edit_answers_stale_without_a_superseded_capture() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
-        fs::write(
-            directory.path().join("lib.rs"),
-            "pub fn beacon() {}\npub fn lantern() {}\n",
-        )?;
+        fs::write(directory.path().join("lib.rs"), "pub fn lantern() {}\n")?;
         let epoch = observe_without_recording_a_failure(server, "lib.rs", 3)?;
         assert_eq!(epoch, 3);
         assert_eq!(server.published.read().await.current.epoch, 0);
-        let error = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
+        let answer = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
             .await
-            .map_err(|_| "a pending edit must resolve inside the readiness bound")?
-            .expect_err("a read waits for changed content before any superseded capture");
-        assert!(
-            error.message.contains("filesystem events behind the tree"),
-            "{error:?}"
+            .map_err(|_| "a pending edit must resolve inside the readiness bound")??;
+        assert_eq!(
+            answer.results.len(),
+            1,
+            "the last publication still holds beacon: {answer:?}"
         );
+        assert!(
+            format!("{:?}", answer.results[0]).contains("\"beacon\""),
+            "the stale answer holds the published beacon: {answer:?}"
+        );
+        assert!(
+            answer
+                .warnings
+                .iter()
+                .any(|warning| matches!(warning, ReadWarning::StaleIndex { .. })),
+            "an answer from a publication behind the tree says it is stale: {answer:?}"
+        );
+        assert_eq!(server.published.read().await.current.epoch, 0);
         Ok(())
     }
 
@@ -9979,7 +10100,7 @@ done
         server
             .validation
             .observe_paths([CoreProjectPath::new("lib.rs")?])?;
-        supersede_rebuild(&assembled, "pub fn lantern1() {}\n".to_owned()).await?;
+        publish_behind(&assembled, "pub fn lantern1() {}\n".to_owned()).await?;
         super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"0ms\"\n")?;
 
         let error = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
@@ -10133,10 +10254,8 @@ done
             root,
             "\n[search]\npool_slots = 1\nbusy_timeout = \"100ms\"\n",
         )?;
-        let storage = WorkspaceStorage::open(root).await;
-        let database = storage
-            .database()
-            .ok_or("the one-slot workspace database must open")?;
+        let storage = WorkspaceStorage::open(root).await?;
+        let database = storage.database();
         let double = StoreDouble::new();
         let gate = Arc::clone(&double);
         let assembled = RiftMcp::assemble_settled(
@@ -10212,8 +10331,7 @@ done
     }
 
     /// A `pattern` search whose trigram read meets a pool with no free connection answers
-    /// from every held file, as it does when the store could not open, instead of refusing
-    /// the request.
+    /// from every held file instead of refusing the request.
     #[tokio::test]
     async fn a_pattern_search_with_no_pooled_connection_verifies_every_held_file() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -10247,33 +10365,11 @@ done
         Ok(())
     }
 
-    /// A `pattern` search over a server whose search database could not open answers from
-    /// every held file, as it does when the pool hands the read no connection.
-    #[tokio::test]
-    async fn a_pattern_search_without_the_search_database_verifies_every_held_file() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        super::hermetic_workspace(directory.path(), "")?;
-        fs::create_dir_all(directory.path().join(".rift/index"))?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        assert!(server.search_index.is_none());
-        let params: SearchParams =
-            serde_json::from_value(json!({"pattern": r"fn bea\w+\(", "target": "file"}))?;
-        let answer = server.answered_search(Parameters(params)).await?.0;
-        assert_eq!(
-            pattern_hits(&answer),
-            vec![(Some("lib.rs".to_owned()), Some((4, 14)))]
-        );
-        assert!(answer.warnings.is_empty());
-        Ok(())
-    }
-
     /// A `pattern` holding no trigram leaves the store unread and verifies every held file.
     #[tokio::test]
     async fn a_pattern_holding_no_trigram_verifies_every_held_file() -> TestResult {
         let (_directory, server) = fixture().await?;
-        assert!(server.search_index.is_some());
+
         let params: SearchParams =
             serde_json::from_value(json!({"pattern": "fn", "target": "file"}))?;
         let answer = server.answered_search(Parameters(params)).await?.0;
@@ -10328,10 +10424,7 @@ done
             stale.reads.tree_revision(),
             "the watcher publishes the edited tree"
         );
-        let lane = server
-            .lexical
-            .clone()
-            .ok_or("the server opened its lexical lane")?;
+        let lane = server.lexical.clone();
 
         let handed = super::maintenance::hand_current(
             &server.published,
@@ -10356,10 +10449,7 @@ done
         let directory = tempfile::tempdir()?;
         let (server, double) = server_over_gated_store(directory.path(), "").await?;
         double.release_one();
-        let lane = server
-            .lexical
-            .clone()
-            .ok_or("the server opened its lexical lane")?;
+        let lane = server.lexical.clone();
         server.validation.cancellation.cancel();
         for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
             if lane.has_ended() {
@@ -10685,7 +10775,7 @@ done
         let directory = tempfile::tempdir()?;
         let (server, double) = server_over_gated_store(directory.path(), "").await?;
         assert!(server.index_status().await.indexing);
-        let lane = server.lexical.as_ref().ok_or("lexical lane")?;
+        let lane = &server.lexical;
         let landed = lane.landed();
         double.release_one();
         tokio::time::timeout(UNWAITED_READ_MAX, landed).await?;
@@ -10699,8 +10789,8 @@ done
         let (server, double) = server_over_gated_store(directory.path(), "").await?;
         let published = current_publication(&server).await;
         let revision = published.reads.tree_revision();
-        let lane = server.lexical.as_ref().ok_or("lexical lane")?;
-        let index = server.search_index.as_ref().ok_or("search index")?;
+        let lane = &server.lexical;
+        let index = &server.search_index;
         let query = super::ParsedQuery::parse("beacon")?;
         assert_eq!(lane.commit_state(revision), LexicalCommitState::Committing);
 
@@ -10786,10 +10876,11 @@ done
     /// ends at: the remainder of the deadline the request carries.
     const STALLED_PUBLICATION_BUDGET: Duration = Duration::from_secs(1);
 
-    /// A publication wait ends at the request's own deadline, and its refusal names the
-    /// whole budget the request was given.
+    /// A publication wait over a complete publication behind the tree ends at the request's
+    /// readiness end and answers from that publication, marked stale.
     #[tokio::test]
-    async fn a_publication_wait_ends_at_the_deadline_the_request_carries() -> TestResult {
+    async fn a_publication_wait_answers_stale_at_the_readiness_end_the_request_carries()
+    -> TestResult {
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
             .capture("debug")
             .install()?;
@@ -10798,6 +10889,71 @@ done
         // The tree moves past the publication, so the read waits for a rebuild that the
         // stopped supervisor never runs.
         fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
+        server
+            .validation
+            .observed_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let deadline = RequestDeadline::starting(STALLED_PUBLICATION_BUDGET);
+        // An earlier wait in the same request took half of it.
+        tokio::time::sleep(STALLED_PUBLICATION_BUDGET / 2).await;
+
+        let started = std::time::Instant::now();
+        let resolved = server
+            .published_workspace(rift_protocol::error::ErrorPhase::Read, deadline)
+            .await?;
+        let waited = started.elapsed();
+
+        assert!(
+            waited < STALLED_PUBLICATION_BUDGET / 2,
+            "the wait ends at the request's readiness end, not a fresh budget: {waited:?}"
+        );
+        assert!(!resolved.verified_current);
+        assert_eq!(resolved.published.epoch, 0);
+        assert!(
+            matches!(
+                &resolved.stale,
+                Some(ReadWarning::StaleIndex { detail, .. }) if detail.contains("lantern.rs")
+            ),
+            "the answer names the publication behind the tree: {:?}",
+            resolved.stale
+        );
+        let records = drain.queued_records();
+        for event in [
+            "request capture compared with publication",
+            "request capture requested a rebuild",
+            "request waiting for publication",
+            "request answers from the publication behind the tree",
+        ] {
+            assert!(
+                records.iter().any(|record| record.message() == event),
+                "the wait records its active stage: {event}\n{records:#?}"
+            );
+        }
+        let waiting = records
+            .iter()
+            .find(|record| record.message() == "request waiting for publication")
+            .ok_or("the request records its publication wait before the deadline")?;
+        let fields: serde_json::Value = serde_json::from_str(waiting.fields())?;
+        assert_eq!(fields["published_epoch"], "0", "{waiting:?}");
+        assert!(
+            fields.get("observed_epoch").is_some() && fields.get("superseded_epoch").is_some(),
+            "{waiting:?}"
+        );
+        Ok(())
+    }
+
+    /// A publication wait with no publication to answer from ends at the request's own
+    /// deadline, and its refusal names the whole budget the request was given.
+    #[tokio::test]
+    async fn a_publication_wait_ends_at_the_deadline_the_request_carries() -> TestResult {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("debug")
+            .install()?;
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        // The configuration moves past the publication, so its policy no longer holds and
+        // the read waits for a rebuild that the stopped supervisor never runs.
+        super::hermetic_workspace(directory.path(), "\n# moved\n")?;
         server
             .validation
             .observed_epoch
@@ -10828,7 +10984,6 @@ done
         let records = drain.queued_records();
         for event in [
             "request capture compared with publication",
-            "request capture requested a rebuild",
             "request waiting for publication",
             "a request spent its whole readiness budget",
             "operations in flight",
@@ -10838,16 +10993,53 @@ done
                 "the wait records its active stage: {event}\n{records:#?}"
             );
         }
-        let waiting = records
-            .iter()
-            .find(|record| record.message() == "request waiting for publication")
-            .ok_or("the request records its publication wait before the deadline")?;
-        let fields: serde_json::Value = serde_json::from_str(waiting.fields())?;
-        assert_eq!(fields["published_epoch"], "0", "{waiting:?}");
+        Ok(())
+    }
+
+    /// A project whose rebuild has not published answers every tool from its last
+    /// complete publication, and each answer carries the `stale_index` warning.
+    #[tokio::test]
+    async fn a_preparing_project_answers_from_its_last_publication_marked_stale() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        fs::write(directory.path().join("lib.rs"), "pub fn replacement() {}\n")?;
+        server
+            .validation
+            .observe_paths([CoreProjectPath::new("lib.rs")?])?;
+        let is_stale = |warning: &ReadWarning| matches!(warning, ReadWarning::StaleIndex { .. });
+
+        let search = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
+            .await
+            .map_err(|_| "a stale read must resolve inside the readiness bound")??;
+        assert_eq!(search.results.len(), 1, "{search:?}");
         assert!(
-            fields.get("observed_epoch").is_some() && fields.get("superseded_epoch").is_some(),
-            "{waiting:?}"
+            format!("{:?}", search.results[0]).contains("\"beacon\""),
+            "the answer holds the published beacon: {search:?}"
         );
+        assert!(search.warnings.iter().any(is_stale), "{search:?}");
+
+        let answer = super::LIST_DEADLINE
+            .scope(
+                RequestDeadline::starting(Duration::from_secs(1)),
+                server.graph_query(serde_json::from_value(json!({
+                    "query": "SELECT ?name { ?symbol a :Symbol; :name ?name }"
+                }))?),
+            )
+            .await?
+            .0;
+        let rift_protocol::query::QueryReadResult::Results(result) = &answer.result else {
+            return Err("a stale publication still answers graph reads".into());
+        };
+        assert!(
+            format!("{:?}", result.answer).contains("beacon")
+                && !format!("{:?}", result.answer).contains("replacement"),
+            "the graph answer holds the published beacon: {result:?}"
+        );
+        assert!(result.warnings.iter().any(is_stale), "{result:?}");
+        assert_eq!(server.published.read().await.current.epoch, 0);
         Ok(())
     }
 
@@ -11046,8 +11238,8 @@ done
             .install()?;
         let drain = drain.ok_or("a capture filter returns a drain")?;
 
-        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await;
-        let store = storage.logs().ok_or("the log store must open")?;
+        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await?;
+        let store = storage.logs();
         let cancellation = tokio_util::sync::CancellationToken::new();
         let drain_task = tokio::spawn(drain.run(Arc::clone(&store), 10_000, cancellation.clone()));
         let server = RiftMcp::build_settled_with_storage(
@@ -11123,8 +11315,8 @@ done
             .install()?;
         let drain = drain.ok_or("a capture filter returns a drain")?;
 
-        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await;
-        let store = storage.logs().ok_or("the log store must open")?;
+        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await?;
+        let store = storage.logs();
         let cancellation = tokio_util::sync::CancellationToken::new();
         let drain_task = tokio::spawn(drain.run(Arc::clone(&store), 10_000, cancellation.clone()));
         let server = RiftMcp::build_settled_with_storage(
@@ -11203,8 +11395,8 @@ done
         let (_recorder, drain) = rift_tracing::ScopedRecorder::builder()
             .capture("rift_mcp=debug")
             .install()?;
-        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await;
-        let store = storage.logs().ok_or("the log store must open")?;
+        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await?;
+        let store = storage.logs();
         let cancellation = tokio_util::sync::CancellationToken::new();
         let drain_task = tokio::spawn(drain.run(Arc::clone(&store), 10_000, cancellation.clone()));
         let server = RiftMcp::build_settled_with_storage(
@@ -11598,53 +11790,34 @@ done
     }
 
     #[tokio::test]
-    async fn build_disables_search_index_when_rift_state_path_is_a_file() -> TestResult {
-        let (_recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    async fn build_refuses_when_rift_state_path_is_a_file() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        // A regular file already occupies `.rift`, so `create_dir_all` cannot make the
-        // state directory the lexical database needs.
         super::hermetic_workspace(directory.path(), "")?;
         fs::write(directory.path().join(".rift"), b"not a directory")?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        assert!(
-            server.search_index.is_none(),
-            "a blocked state directory must degrade to no search index, not fail startup"
+        let error = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
+            .await
+            .expect_err("a blocked state directory refuses startup");
+        assert_eq!(error.slug(), errors::index::database_failed::SLUG);
+        assert_eq!(
+            fs::read(directory.path().join(".rift"))?,
+            b"not a directory"
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn build_disables_search_index_when_database_path_is_a_directory() -> TestResult {
-        let (_recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    async fn build_refuses_when_database_path_is_a_directory() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        // A directory at the database path makes SQLite reject the open without changing
-        // the unexpected filesystem entry.
         super::hermetic_workspace(directory.path(), "")?;
-        fs::create_dir_all(directory.path().join(".rift/index"))?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        assert!(
-            server.search_index.is_none(),
-            "a database path occupied by a directory must leave the server running without \
-             the search index"
-        );
-
-        // With no search index, identifier search still serves results rather than failing.
-        let result = run_search(&server, "beacon").await?;
-        assert!(
-            !result.results.is_empty(),
-            "identifier search must still serve results without the search index"
-        );
-        assert!(
-            result
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::LexicalRankingUnavailable { .. })),
-            "an absent index must say so on the answer: {result:#?}"
-        );
+        let index = directory.path().join(".rift/index");
+        fs::create_dir_all(&index)?;
+        let error = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
+            .await
+            .expect_err("a directory is not an index database");
+        assert_eq!(error.slug(), errors::index::database_failed::SLUG);
+        assert!(index.is_dir());
         Ok(())
     }
 
@@ -11984,15 +12157,15 @@ done
     }
 
     #[test]
-    fn an_absent_store_warns_lexical_ranking_unavailable_and_keeps_the_shares() -> TestResult {
+    fn a_pending_store_warns_lexical_ranking_unavailable_and_keeps_the_shares() -> TestResult {
         let configured = super::ranking_weights(&shipped_search_configuration());
         let ranking =
-            super::SearchRanking::unavailable("the database could not be opened", configured);
+            super::SearchRanking::unavailable("the lexical commit is pending", configured);
         let warnings = serde_json::to_value(&ranking.warnings)?;
         assert_eq!(warnings[0]["code"], json!("lexical_ranking_unavailable"));
         assert_eq!(
             warnings[0]["detail"],
-            json!("the database could not be opened")
+            json!("the lexical commit is pending")
         );
         // The shares stay what `[search.ranking]` states: fusion normalizes them over
         // the inputs that answered, so an absent store takes nothing from the rest.
@@ -12008,48 +12181,24 @@ done
     }
 
     #[tokio::test]
-    async fn a_revision_search_never_consults_the_search_index() -> TestResult {
-        let (_recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    async fn server_refuses_an_unopenable_repository_index() -> TestResult {
         let directory = tempfile::tempdir()?;
-        rift_history::fixture::init(directory.path());
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        rift_history::fixture::commit_all(directory.path(), "introduce beacon");
-        super::hermetic_workspace(directory.path(), "")?;
-        // A directory at the repository index path exhausts the open retry, so the handle is
-        // absent and a current-tree search says so. A revision search must stay silent about it.
-        let index = rift_index::WorkspaceContentCache::repository_database_path(directory.path())?
+        let root = directory.path().canonicalize()?;
+        rift_history::fixture::init(&root);
+        super::hermetic_workspace(&root, "")?;
+        let index = rift_index::WorkspaceContentCache::repository_database_path(&root)?
             .ok_or("repository index path")?;
-        fs::create_dir_all(index)?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        assert!(server.search_index.is_none());
-        let current = run_search(&server, "beacon").await?;
+        fs::create_dir_all(&index)?;
+
+        let refused = RiftMcp::build(&root, WorkspaceIndexLimits::default())
+            .await
+            .expect_err("repository index storage must open before serving");
+
+        assert_eq!(refused.slug(), errors::index::database_failed::SLUG);
         assert!(
-            current
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::LexicalRankingUnavailable { .. })),
-            "a current-tree search must report the absent index: {current:#?}"
-        );
-        let params: SearchParams = serde_json::from_value(
-            json!({"query": "beacon", "revision": "rift://revision/git/main"}),
-        )?;
-        let answer = server.answered_search(Parameters(params)).await?.0;
-        assert!(
-            !answer.results.is_empty(),
-            "a revision search must still answer: {answer:#?}"
-        );
-        let reported = answer.revision.as_ref().map(ToString::to_string);
-        assert!(
-            reported.as_deref().is_some_and(|revision| {
-                revision.starts_with("rift://revision/git/") && revision.len() == 60
-            }),
-            "a revision search reports the commit main resolved to: {reported:?}"
-        );
-        assert_eq!(
-            answer.warnings,
-            Vec::new(),
-            "a revision search passes no ranked units and consults no index: {answer:#?}"
+            refused
+                .context()
+                .any(|(key, value)| key == "path" && value == index.display().to_string())
         );
         Ok(())
     }
@@ -12453,10 +12602,7 @@ done
     #[tokio::test]
     async fn startup_populates_the_index_at_the_published_revision() -> TestResult {
         let (directory, server) = fixture().await?;
-        let index = server
-            .search_index
-            .clone()
-            .ok_or("the fixture must open a search index")?;
+        let index = Arc::clone(&server.search_index);
         let expected = crate::index_management::IndexCounts::capture(
             &server.published.read().await.current.reads,
         );

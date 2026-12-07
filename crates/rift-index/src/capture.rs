@@ -556,7 +556,7 @@ impl CapturedFile {
         held: Option<HeldRecord<'_>>,
         proof: CaptureProof<'_>,
     ) -> Result<CapturedPath, RiftError> {
-        let (bytes, stat) = Self::read_bytes(path, limits, || {})?;
+        let (bytes, stat) = Self::read_bytes(path, limits, || after_capture_read(path))?;
         let within_bound = bytes.len() <= limits.file_bytes_max();
         let verdict = if !within_bound || bytes.contains(&0) || std::str::from_utf8(&bytes).is_err()
         {
@@ -621,13 +621,131 @@ impl CapturedFile {
         }
         let after_path =
             fs::symlink_metadata(path).map_err(|error| capture_io_error(path, error))?;
-        if !after_path.is_file() || FileStat::of(&after_path) != stat {
+        if !after_path.is_file() {
             return errors::index::workspace_changed_during_capture()
                 .path(path)
                 .fail();
         }
+        if FileStat::of(&after_path) != stat {
+            return errors::index::workspace_changed_during_capture()
+                .path(path)
+                .source(RewrittenWhileRead(path.to_path_buf()))
+                .fail();
+        }
         Ok((bytes, stat))
     }
+}
+
+/// The read a test hook waits for.
+#[cfg(any(test, feature = "fixtures"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ReadSeam {
+    /// The read that takes a file's bytes into an index.
+    Catalog,
+    /// The read that compares a file with the bytes a publication holds.
+    Capture,
+}
+
+/// What a test runs once under one read.
+#[cfg(any(test, feature = "fixtures"))]
+pub type ReadHook = Box<dyn FnOnce() + Send>;
+
+/// Hooks tests installed, by the read and the canonical path each one waits for.
+#[cfg(any(test, feature = "fixtures"))]
+static READ_HOOKS: std::sync::Mutex<std::collections::BTreeMap<(ReadSeam, PathBuf), ReadHook>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(any(test, feature = "fixtures"))]
+fn on_read(seam: ReadSeam, path: &Path, hook: ReadHook) {
+    let path = fs::canonicalize(path).expect("a hooked path exists");
+    READ_HOOKS
+        .lock()
+        .expect("read hooks")
+        .insert((seam, path), hook);
+}
+
+#[cfg(any(test, feature = "fixtures"))]
+fn after_read(seam: ReadSeam, path: &Path) {
+    let hook = READ_HOOKS
+        .lock()
+        .expect("read hooks")
+        .remove(&(seam, path.to_path_buf()));
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Runs `hook` once, after the next capture has read the bytes of `path` and before it
+/// checks that the path still names what it read. A test uses it to move a file under one
+/// capture read without a second thread.
+///
+/// # Panics
+///
+/// Panics when `path` cannot be canonicalized or the hook registry is poisoned.
+#[cfg(any(test, feature = "fixtures"))]
+pub fn on_capture_read(path: &Path, hook: ReadHook) {
+    on_read(ReadSeam::Capture, path, hook);
+}
+
+/// Runs `hook` once, after the next index read has taken the bytes of `path`: a startup
+/// or rebuild read, before it records the file's stat after the read.
+///
+/// # Panics
+///
+/// Panics when `path` cannot be canonicalized or the hook registry is poisoned.
+#[cfg(any(test, feature = "fixtures"))]
+pub fn on_catalog_read(path: &Path, hook: ReadHook) {
+    on_read(ReadSeam::Catalog, path, hook);
+}
+
+/// Runs and drops the hook a test installed for the capture read of `path`, if any.
+#[cfg(any(test, feature = "fixtures"))]
+fn after_capture_read(path: &Path) {
+    after_read(ReadSeam::Capture, path);
+}
+
+#[cfg(not(any(test, feature = "fixtures")))]
+#[inline]
+const fn after_capture_read(_path: &Path) {}
+
+/// Runs and drops the hook a test installed for the index read of `path`, if any.
+#[cfg(any(test, feature = "fixtures"))]
+pub(crate) fn after_catalog_read(path: &Path) {
+    after_read(ReadSeam::Catalog, path);
+}
+
+#[cfg(not(any(test, feature = "fixtures")))]
+#[inline]
+pub(crate) const fn after_catalog_read(_path: &Path) {}
+
+/// Why one capture read refused: the path named a regular file before and after the read,
+/// and the file's stat moved in between. The read raises it as the source of
+/// `rift.index.workspace_changed_during_capture`. A removed path, a removed parent, and a
+/// path that names anything but a regular file refuse without it.
+#[derive(Debug)]
+pub(crate) struct RewrittenWhileRead(PathBuf);
+
+impl std::fmt::Display for RewrittenWhileRead {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} was rewritten while it was read",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for RewrittenWhileRead {}
+
+/// The file `error` names as rewritten while it was read, when that is why a capture
+/// refused.
+pub(crate) fn rewritten_path(error: &RiftError) -> Option<&Path> {
+    use std::error::Error as _;
+
+    error
+        .source()
+        .and_then(|source| source.downcast_ref::<RewrittenWhileRead>())
+        .map(|rewritten| rewritten.0.as_path())
 }
 
 /// Opens a capture path without following a symbolic link or waiting on a pipe that
@@ -774,6 +892,61 @@ mod tests {
             error.slug(),
             errors::index::workspace_changed_during_capture::SLUG
         );
+    }
+
+    #[test]
+    fn a_file_rewritten_under_the_read_is_named_as_rewritten() {
+        use super::CapturedFile;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("moving.rs");
+        fs::write(&path, "pub fn moving() {}\n").expect("source");
+
+        let error = CapturedFile::read_bytes(&path, WorkspaceIndexLimits::default(), || {
+            fs::write(&path, "pub fn moving() {}\npub fn moved() {}\n").expect("rewrite");
+        })
+        .expect_err("a rewrite under the read refuses the capture");
+
+        assert_eq!(
+            error.slug(),
+            errors::index::workspace_changed_during_capture::SLUG
+        );
+        assert_eq!(super::rewritten_path(&error), Some(path.as_path()));
+    }
+
+    #[test]
+    fn a_path_that_stops_naming_a_file_under_the_read_is_not_a_rewrite() {
+        use super::CapturedFile;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let removed = directory.path().join("removed.rs");
+        let replaced = directory.path().join("replaced.rs");
+        let orphaned = directory.path().join("gone").join("orphaned.rs");
+        fs::create_dir(directory.path().join("gone")).expect("parent");
+        for path in [&removed, &replaced, &orphaned] {
+            fs::write(path, "pub fn held() {}\n").expect("source");
+        }
+        let limits = WorkspaceIndexLimits::default();
+        let refusals = [
+            CapturedFile::read_bytes(&removed, limits, || {
+                fs::remove_file(&removed).expect("remove file");
+            }),
+            CapturedFile::read_bytes(&replaced, limits, || {
+                fs::remove_file(&replaced).expect("remove file");
+                fs::create_dir(&replaced).expect("directory at the path");
+            }),
+            CapturedFile::read_bytes(&orphaned, limits, || {
+                fs::remove_dir_all(directory.path().join("gone")).expect("remove parent");
+            }),
+        ];
+        for refusal in refusals {
+            let error = refusal.expect_err("the path no longer names the file");
+            assert_eq!(
+                error.slug(),
+                errors::index::workspace_changed_during_capture::SLUG
+            );
+            assert_eq!(super::rewritten_path(&error), None);
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

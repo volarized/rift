@@ -14,7 +14,6 @@ use std::time::{Duration, SystemTime};
 use crate::global::candidates::{CANDIDATE_BYTES_MAX, SearchCandidatePool};
 use crate::server::candidates::{
     RETRIEVAL_COVERAGE_KEY, SearchCandidateRequest, SearchCandidateResponse, SearchCandidateResult,
-    retrieval_coverage_for,
 };
 
 use super::RiftProxy;
@@ -605,11 +604,6 @@ impl RiftProxy {
             super::encode_bounded(&pools, CANDIDATE_BYTES_MAX)
                 .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
         }
-        if require_ready_ranking {
-            let legacy_warnings = pools.iter().flat_map(|pool| &pool.inputs.warnings);
-            let legacy = retrieval_coverage_for(legacy_warnings, params.view.is_none());
-            coverage = combine_retrieval_coverage(coverage, legacy);
-        }
         let ranking = ranking.ok_or_else(|| invalid("scope", "primary project is unavailable"))?;
         Ok(Ok(CandidateAnswer::Captured(
             CapturedCandidates {
@@ -689,24 +683,28 @@ fn decode_response(result: &CallToolResult) -> Result<SearchCandidateResult, Rif
 pub(super) fn decode_retrieval_coverage(
     result: &CallToolResult,
 ) -> Result<Option<SymbolUnavailableReason>, RiftError> {
-    let Some(coverage) = result
+    let coverage = result
         .meta
         .as_ref()
         .and_then(|meta| meta.0.get(RETRIEVAL_COVERAGE_KEY))
-    else {
-        return Ok(None);
-    };
-    let reason = serde_json::from_value::<SymbolUnavailableReason>(coverage.clone())
+        .ok_or_else(|| {
+            errors::mcp::forward_failed()
+                .source(rmcp::ServiceError::UnexpectedResponse)
+                .error()
+        })?;
+    let reason = serde_json::from_value::<Option<SymbolUnavailableReason>>(coverage.clone())
         .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
     if !matches!(
         reason,
-        SymbolUnavailableReason::ReadFailed
-            | SymbolUnavailableReason::InsufficientCoverage
-            | SymbolUnavailableReason::IndexPreparing
+        None | Some(
+            SymbolUnavailableReason::ReadFailed
+                | SymbolUnavailableReason::InsufficientCoverage
+                | SymbolUnavailableReason::IndexPreparing
+        )
     ) {
         return Err(invalid("coverage", "unexpected retrieval coverage outcome"));
     }
-    Ok(Some(reason))
+    Ok(reason)
 }
 
 fn combine_retrieval_coverage(
@@ -875,6 +873,41 @@ mod tests {
     fn params() -> SearchParams {
         serde_json::from_value(json!({"query":"beacon","scope":"all","max_results":2}))
             .expect("search")
+    }
+
+    #[test]
+    fn retrieval_coverage_refuses_missing_metadata() {
+        for result in [
+            CallToolResult::structured(json!({})),
+            CallToolResult::structured(json!({})).with_meta(Some(rmcp::model::MetaObject(
+                serde_json::from_value(json!({"traceparent": "selected-search"}))
+                    .expect("unrelated metadata"),
+            ))),
+        ] {
+            let error = decode_retrieval_coverage(&result).expect_err("coverage is required");
+            assert_eq!(error.slug(), errors::mcp::forward_failed::SLUG);
+        }
+    }
+
+    #[test]
+    fn retrieval_coverage_accepts_explicit_complete_and_unavailable_outcomes() {
+        for reason in [
+            None,
+            Some(SymbolUnavailableReason::ReadFailed),
+            Some(SymbolUnavailableReason::InsufficientCoverage),
+            Some(SymbolUnavailableReason::IndexPreparing),
+        ] {
+            let mut meta = rmcp::model::MetaObject::new();
+            meta.insert(
+                RETRIEVAL_COVERAGE_KEY.to_owned(),
+                serde_json::to_value(reason).expect("typed coverage"),
+            );
+            let result = CallToolResult::structured(json!({})).with_meta(Some(meta));
+            assert_eq!(
+                decode_retrieval_coverage(&result).expect("coverage"),
+                reason
+            );
+        }
     }
 
     #[test]

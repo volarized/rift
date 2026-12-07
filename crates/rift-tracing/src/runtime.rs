@@ -136,7 +136,7 @@ where
 pub enum InstallError {
     /// The process already has a global subscriber or `log` logger.
     AlreadyInstalled(TryInitError),
-    /// A configured log limit is outside its accepted range.
+    /// A configured log limit is outside its accepted range or the OTLP filter is invalid.
     InvalidConfiguration(rift_error::RiftError),
 }
 
@@ -426,6 +426,8 @@ impl TracingRuntimeBuilder {
     /// 65,536, and delivery durations accept 1 millisecond through 1 hour. All limits
     /// are checked before allocating a queue, provider, or subscriber, including when
     /// capture is disabled.
+    /// An invalid `RIFT_OTLP_FILTER` returns `tracing.otlp_filter_invalid` before any
+    /// exporter is built, including when no endpoint is configured.
     /// Returns [`InstallError::AlreadyInstalled`] when the process has a global subscriber, or a
     /// `log` logger: `tracing-subscriber`'s `try_init` refuses a second one. The
     /// installation in place stays untouched, and this builder starts no stall report.
@@ -453,7 +455,8 @@ impl TracingRuntimeBuilder {
             capture_filter(self.capture.as_deref()),
             self.cardinality_limit,
             readings.clone(),
-        );
+        )
+        .map_err(InstallError::InvalidConfiguration)?;
         let (writer, drain) = match self.stderr {
             StderrPolicy::Unbounded => (BoxMakeWriter::new(std::io::stderr), drain),
             StderrPolicy::Bounded => {

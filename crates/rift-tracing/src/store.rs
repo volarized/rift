@@ -750,6 +750,7 @@ impl MetricsWriter {
         let mut writer = match Self::open(path) {
             Ok(writer) => writer,
             Err(error) => {
+                drop(owner);
                 let _ = ready.send(Err(error));
                 return;
             }

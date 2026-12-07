@@ -71,7 +71,7 @@ impl RiftMcp {
                     reads.accept_revision(params.revision.as_ref())?;
                     let mut warnings = Vec::new();
                     let flows =
-                        edges::stored_flows(reads, &params.from, &params.to, limit, &mut warnings);
+                        edges::stored_flows(reads, &params.from, &params.to, limit, &mut warnings)?;
                     Ok(FlowsResult {
                         revision: reads.served_revision()?,
                         flows: flows.into_iter().map(|steps| Flow { steps }).collect(),
@@ -91,6 +91,9 @@ impl RiftMcp {
             .published
             .configuration
             .accepted_for_tool(super::super::wire::ErrorPhase::Read)?;
+        if resolved.published.preparation.is_some() {
+            return Err(read_failure(edges::coverage_failure()));
+        }
         let reads = &resolved.published.reads;
         reads
             .accept_revision(params.revision.as_ref())
@@ -105,6 +108,7 @@ impl RiftMcp {
         let mut warnings = Vec::new();
         let flows = acquired
             .between(&params.from, &params.to, limit, &mut warnings)
+            .map_err(read_failure)?
             .into_iter()
             .map(|steps| Flow { steps })
             .collect();

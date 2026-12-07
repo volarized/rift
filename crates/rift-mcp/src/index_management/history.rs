@@ -16,7 +16,6 @@ use crate::validation::ConfigurationState;
 
 pub(super) fn sync(
     root: &Path,
-    state: &Path,
     configuration: &ConfigurationState,
     mode: SyncMode,
     max_revisions: u64,
@@ -33,8 +32,7 @@ pub(super) fn sync(
         Err(error) => return Err(error),
     };
     let revision = scoped_revision(root, configuration)?;
-    let location =
-        StoreLocation::repository(&analysis.common_directory(), &revision).or_worktree(state);
+    let location = StoreLocation::repository(&analysis.common_directory(), &revision);
     state::ensure_directory(location.folder())?;
     let store = HistoryStore::open(&location)?;
     let mut writer = filler(&store, "sync index history")?;
@@ -69,13 +67,9 @@ pub(super) fn sync(
     Ok(written)
 }
 
-pub(super) fn prune(
-    root: &Path,
-    only_worktrees: bool,
-    revisions: u64,
-) -> Result<super::Pruned, RiftError> {
+pub(super) fn prune(root: &Path, revisions: u64) -> Result<super::Pruned, RiftError> {
     let repository = Repository::open(root)?;
-    let roots = workspace_roots(&repository, !only_worktrees)?;
+    let roots = workspace_roots(&repository)?;
     let mut selected = BTreeSet::new();
     let mut pruned = super::Pruned::default();
     for root in roots {
@@ -83,46 +77,37 @@ pub(super) fn prune(
         if let Err(error) = &configuration.accepted {
             return Err((**error).clone());
         }
-        let state = state::state_directory(&root)?;
         let revision = scoped_revision(&root, &configuration)?;
-        let local = StoreLocation::repository_worktree(&state, &revision);
-        let shared = StoreLocation::repository(repository.common_directory(), &revision);
-        let locations = if only_worktrees {
-            vec![local]
-        } else {
-            vec![local, shared]
-        };
-        for location in locations {
-            state::ensure_directory(location.folder())?;
-            let database = location.database();
-            if !selected.insert((database.clone(), revision.clone()))
-                || !state::regular_file(&database)?
-                || !location.has_scope()?
-            {
-                continue;
-            }
-            // A repository may have more than one derivation for different configurations.
-            // Worktree duplicates of the same shared store are visited once.
-            let mut history = configuration.history_configuration();
-            history.max_revisions = revisions;
-            let analysis = analysis(&root, &configuration, &history)?;
-            let store = HistoryStore::open(&location)?;
-            let mut writer = filler(&store, "prune index history")?;
-            let before = store_bytes();
-            let plan = analysis.plan(&HashMap::new())?;
-            let removed = writer.trim(plan.keep())?;
-            writer.checkpoint()?;
-            let after = store_bytes();
-            drop(writer);
-            drop(store);
-            pruned.revisions = pruned.revisions.saturating_add(removed);
-            pruned.bytes_before = pruned.bytes_before.saturating_add(before);
-            pruned.bytes_after = pruned.bytes_after.saturating_add(after);
-            pruned.free_bytes = pruned.free_bytes.saturating_add(
-                rift_tracing::PageCounts::read(&database)
-                    .map_or(0, rift_tracing::PageCounts::free_bytes),
-            );
+        let location = StoreLocation::repository(repository.common_directory(), &revision);
+        state::ensure_directory(location.folder())?;
+        let database = location.database();
+        // A repository may have more than one derivation for different configurations.
+        // Worktrees sharing one derivation visit its scope once.
+        if !selected.insert(revision.clone())
+            || !state::regular_file(&database)?
+            || !location.has_scope()?
+        {
+            continue;
         }
+        let mut history = configuration.history_configuration();
+        history.max_revisions = revisions;
+        let analysis = analysis(&root, &configuration, &history)?;
+        let store = HistoryStore::open(&location)?;
+        let mut writer = filler(&store, "prune index history")?;
+        let before = store_bytes();
+        let plan = analysis.plan(&HashMap::new())?;
+        let removed = writer.trim(plan.keep())?;
+        writer.checkpoint()?;
+        let after = store_bytes();
+        drop(writer);
+        drop(store);
+        pruned.revisions = pruned.revisions.saturating_add(removed);
+        pruned.bytes_before = pruned.bytes_before.saturating_add(before);
+        pruned.bytes_after = pruned.bytes_after.saturating_add(after);
+        pruned.free_bytes = pruned.free_bytes.saturating_add(
+            rift_tracing::PageCounts::read(&database)
+                .map_or(0, rift_tracing::PageCounts::free_bytes),
+        );
     }
     Ok(pruned)
 }
@@ -144,13 +129,7 @@ fn store_bytes() -> u64 {
 /// The `db.namespace` the history store's instruments carry.
 const HISTORY_NAMESPACE: &str = "history";
 
-pub(super) fn workspace_roots(
-    repository: &Repository,
-    include_main: bool,
-) -> Result<Vec<PathBuf>, RiftError> {
-    let main = (!include_main)
-        .then(|| repository.main_worktree_root())
-        .flatten();
+pub(super) fn workspace_roots(repository: &Repository) -> Result<Vec<PathBuf>, RiftError> {
     let relative = repository
         .root()
         .strip_prefix(repository.worktree_root())
@@ -158,7 +137,6 @@ pub(super) fn workspace_roots(
     Ok(repository
         .worktree_roots()?
         .into_iter()
-        .filter(|worktree| main.as_ref() != Some(worktree))
         .map(|worktree| {
             if relative.as_os_str().is_empty() {
                 worktree

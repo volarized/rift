@@ -381,8 +381,9 @@ changed byte, and the declarations whose shape changed. Git stays the source of 
 stored commit id names the git object it came from.
 
 The history tables live in the repository index at `<common_git_directory>/.rift/index`, so
-worktrees analyze the commits they share once. When that directory refuses writes, history can
-use the worktree's own `.rift/` folder instead.
+worktrees analyze the commits they share once. When that directory refuses writes,
+`rift index sync` returns the history store folder error, and a server logs that the history
+store could not open and walks git on each history read.
 
 A history task fills the store. The server spawns it at start, and it analyzes newest first, so
 recent history answers soon, writing bounded batches at the share of one core `cpu_share` sets.

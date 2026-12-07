@@ -34,14 +34,12 @@ pub(super) fn set_retrieval_coverage(
     result: &mut CallToolResult,
     reason: Option<SymbolUnavailableReason>,
 ) {
-    if let Some(reason) = reason {
-        let value = serde_json::to_value(reason)
-            .unwrap_or_else(|error| unreachable!("a retrieval outcome serializes: {error}"));
-        result
-            .meta
-            .get_or_insert_with(MetaObject::new)
-            .insert(RETRIEVAL_COVERAGE_KEY.to_owned(), value);
-    }
+    let value = serde_json::to_value(reason)
+        .unwrap_or_else(|error| unreachable!("a retrieval outcome serializes: {error}"));
+    result
+        .meta
+        .get_or_insert_with(MetaObject::new)
+        .insert(RETRIEVAL_COVERAGE_KEY.to_owned(), value);
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -982,6 +980,24 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn retrieval_coverage_producer_always_sets_metadata() {
+        for reason in [
+            None,
+            Some(rift_protocol::symbol_read::SymbolUnavailableReason::ReadFailed),
+        ] {
+            let mut result = rmcp::model::CallToolResult::structured(serde_json::json!({}));
+            super::set_retrieval_coverage(&mut result, reason);
+            assert_eq!(
+                result
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.0.get(super::RETRIEVAL_COVERAGE_KEY)),
+                Some(&serde_json::to_value(reason).expect("typed coverage")),
+            );
+        }
+    }
 
     fn request() -> Result<CallToolRequestParams, serde_json::Error> {
         Ok(

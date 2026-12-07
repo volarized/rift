@@ -102,11 +102,8 @@ pub(crate) async fn sync_workspace(
         },
     )
     .await?;
-    let lane = assembled
-        .context
-        .lexical
-        .take()
-        .ok_or_else(|| unavailable("sync index", "the index database did not open"))?;
+    let lane = assembled.server.lexical.clone();
+    assembled.context.lexical = None;
     let counted = Arc::new(std::sync::Mutex::new(Counted::default()));
     let watch = watch_published(&assembled.server.published, &counted);
     prepare_initial_workspace(&assembled.context).await?;
@@ -120,10 +117,7 @@ pub(crate) async fn sync_workspace(
     }
     count_published(&published, &counted);
     progress(IndexProgress::SourcePrepared);
-    let index = assembled
-        .server
-        .search_index_handle()
-        .ok_or_else(|| unavailable("sync index", "the source index did not open"))?;
+    let index = assembled.server.search_index_handle();
     let (pages, published) = write_publication(
         &published,
         (
@@ -188,12 +182,8 @@ impl RiftMcp {
             )
         })??;
         progress(IndexProgress::SourcePrepared);
-        let (Some(lane), Some(index)) = (self.lexical.as_ref(), self.search_index_handle()) else {
-            return Err(unavailable(
-                "sync index",
-                "the server's index database did not open",
-            ));
-        };
+        let lane = &self.lexical;
+        let index = self.search_index_handle();
         let (pages, published) = write_publication(
             &published,
             (&self.blocking, cancellation),

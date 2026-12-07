@@ -1,6 +1,15 @@
 error_namespace! {
     cli;
 
+    command_schema_invalid {
+        message = "the generated schema for command `rift {command}` is malformed: {detail}",
+        action = "fix the command outcome schema and regenerate the CLI reference",
+        fields = {
+            command: required(string),
+            detail: required(string),
+        },
+    }
+
     config_home_unresolved {
         message = "the operator's home directory could not be resolved",
         action = "set HOME (or USERPROFILE on Windows), then retry the config command",

@@ -514,7 +514,7 @@ impl RiftProxy {
             }
             return backend.direct_producer(dispatched, name).await;
         };
-        producer_result(response)
+        Ok(decode(&completed_producer(response)?)?)
     }
     async fn direct_producer(
         &self,
@@ -561,23 +561,26 @@ fn producer_request(
 }
 
 fn producer_result(response: Response) -> Result<SearchReadResult, ProducerFailure> {
-    if let Ok(CallToolResponse::Complete(result)) = &response
-        && result.is_error != Some(true)
-    {
-        let result_value = decode(result)?;
-        let coverage = super::candidates::decode_retrieval_coverage(result)?;
-        return Ok(match (result_value, coverage) {
-            (SearchReadResult::Results(page), Some(reason)) => {
-                SearchReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason,
-                    view: page.view,
-                    warnings: page.warnings,
-                })
-            }
-            (result, _) => result,
-        });
+    let result = completed_producer(response)?;
+    let result_value = decode(&result)?;
+    let coverage = super::candidates::decode_retrieval_coverage(&result)?;
+    Ok(match (result_value, coverage) {
+        (SearchReadResult::Results(page), Some(reason)) => {
+            SearchReadResult::Unavailable(SearchUnavailable::Unavailable {
+                reason,
+                view: page.view,
+                warnings: page.warnings,
+            })
+        }
+        (result, _) => result,
+    })
+}
+
+fn completed_producer(response: Response) -> Result<rmcp::model::CallToolResult, ProducerFailure> {
+    match response {
+        Ok(CallToolResponse::Complete(result)) if result.is_error != Some(true) => Ok(result),
+        response => Err(ProducerFailure::Forwarded(Box::new(response))),
     }
-    Err(ProducerFailure::Forwarded(Box::new(response)))
 }
 
 fn decode<T: serde::de::DeserializeOwned>(

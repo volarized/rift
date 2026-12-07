@@ -64,7 +64,14 @@ impl rmcp::ServerHandler for RecordingUpstream {
             retrieval["revision"] = json!(revision);
         }
         std::future::ready(match request.name.as_ref() {
-            "search_retrieval" => Ok(CallToolResult::structured(retrieval).into()),
+            "search_retrieval" => Ok(CallToolResult::structured(retrieval)
+                .with_meta(Some(
+                    serde_json::from_value(json!({
+                        crate::server::candidates::RETRIEVAL_COVERAGE_KEY: null
+                    }))
+                    .expect("complete retrieval coverage"),
+                ))
+                .into()),
             "search" => Ok(CallToolResult::structured(json!({
                 "answer": {"result":"bindings", "variables":["symbol"], "bindings":[]},
                 "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}

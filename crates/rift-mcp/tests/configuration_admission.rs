@@ -150,11 +150,10 @@ async fn breaking_the_file_after_boot_gates_the_next_request() -> TestResult {
     Ok(())
 }
 
-/// `[providers.binding]` is a retired table: acceptance knows no such key, so a workspace
-/// carrying it refuses every read until the operator removes it.
+/// A workspace carrying an unknown table refuses every read until the operator removes it.
 #[tokio::test]
-async fn retired_binding_table_fails_reads_typed() -> TestResult {
-    let directory = workspace_with(Some("[providers.binding]\nenabled = true\n"))?;
+async fn unknown_table_fails_reads_typed() -> TestResult {
+    let directory = workspace_with(Some("[providers.unknown]\nenabled = true\n"))?;
     let client = client_for(directory.path()).await?;
 
     let refused = refused_search(&client).await?;
@@ -162,41 +161,6 @@ async fn retired_binding_table_fails_reads_typed() -> TestResult {
     assert_eq!(refused.retry, RetryDirective::OperatorAction);
 
     client.cancel().await?;
-    Ok(())
-}
-
-/// `package_size`, `index_size`, and `package_files` are no keys of the `[dependencies]`
-/// table: a `rift.toml` that sets one is refused like any unknown key, and reads fail
-/// typed until the operator removes it.
-#[tokio::test]
-async fn removed_dependencies_bound_keys_fail_reads_as_unknown_keys() -> TestResult {
-    for key in [
-        "package_size = \"8mb\"",
-        "index_size = \"1gb\"",
-        "package_files = 10",
-    ] {
-        let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        // The hermetic tables close with `[dependencies]`, so the key lands inside it.
-        let contents = format!("{}{key}\n", hermetic_search::HERMETIC_TABLES);
-        assert!(contents.contains(&format!("[dependencies]\nresolution = \"static\"\n{key}")));
-        fs::write(directory.path().join("rift.toml"), contents)?;
-        let client = client_for(directory.path()).await?;
-
-        let read = refused_search(&client).await?;
-        assert_eq!(
-            read.code,
-            ErrorCode::ConfigurationInvalid,
-            "{key}: {read:?}"
-        );
-        assert_eq!(
-            read.retry,
-            RetryDirective::OperatorAction,
-            "{key}: {read:?}"
-        );
-
-        client.cancel().await?;
-    }
     Ok(())
 }
 

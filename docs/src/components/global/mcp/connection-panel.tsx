@@ -56,11 +56,6 @@ const STATUS_TEXT: Record<Connection["status"], string> = {
   failed: "Could not connect",
 };
 
-/** How the two sides agreed on the protocol version, in the specification's words. */
-function agreement(info: SessionInfo): string {
-  return info.era === "modern" ? "per-request metadata" : "initialize handshake";
-}
-
 function Facts({ info }: { info: SessionInfo }) {
   const capabilities = Object.keys(info.capabilities ?? {});
   return (
@@ -71,7 +66,7 @@ function Facts({ info }: { info: SessionInfo }) {
       </span>
       <span>
         <span className="text-muted-foreground">protocol </span>
-        {info.protocolVersion ?? "not stated"}, {agreement(info)}
+        {info.protocolVersion ?? "not stated"}, per-request metadata
       </span>
       <span>
         <span className="text-muted-foreground">capabilities </span>
@@ -141,7 +136,7 @@ export function ConnectionPanel({
 }) {
   const { status } = connection;
   const info = status === "connected" ? connection.info : undefined;
-  const pingLabel = info?.era === "modern" ? "Discover" : "Ping";
+  const pingLabel = "Discover";
   const open = status === "idle" || status === "failed";
 
   return (

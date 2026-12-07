@@ -2,12 +2,15 @@
 //! and atomic publication of the workspace snapshot.
 
 mod background;
+mod progress_rate;
+
+pub(crate) use progress_rate::{PreparationSampler, SAMPLE_INTERVAL};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, OnceLock, RwLock as SyncRwLock, Weak};
 use std::time::Duration;
 
@@ -62,9 +65,6 @@ pub(crate) const INDEX_DEBOUNCE: Duration = Duration::from_millis(50);
 const INDEX_DEBOUNCE_WINDOWS_MAX: usize = 3;
 /// Complete capture retries while the tree keeps moving.
 pub(crate) const INDEX_CAPTURE_ATTEMPTS_MAX: usize = 3;
-/// Most observed paths one running capture reads again to decide whether a later
-/// observation supersedes it. Past it the capture runs to its end and publication decides.
-pub(crate) const RUNNING_CAPTURE_READS_MAX: usize = 64;
 
 /// What the next rebuild must cover, accumulated between publications.
 ///
@@ -190,9 +190,6 @@ pub(crate) struct RebuildRequest {
     pub(crate) observation: Option<Weak<IndexValidation>>,
 }
 
-/// The record one capture read for each path its observation named.
-type CapturedRecords = BTreeMap<ProjectPath, Option<FileRecord>>;
-
 impl RebuildRequest {
     /// The rebuild startup runs: every visible file, with nothing to share.
     #[cfg(test)]
@@ -213,50 +210,35 @@ impl RebuildRequest {
     /// incremental change. A path whose bytes cannot be read for any reason other than its
     /// absence, a directory, or the per-file byte bound asks for a whole scan, because that
     /// scan decides whether the path is a refusal or a removal.
-    #[cfg(test)]
     fn change_set(&self, root: &Path, configuration: &ConfigurationState) -> ChangeSet {
-        self.change_set_with_records(root, configuration).0
-    }
-
-    /// Resolves this observation as [`Self::change_set`] documents, and keeps the record
-    /// read for each named path beside an incremental change set.
-    ///
-    /// The records are what a running capture compares a later observation with. A whole
-    /// scan, and a configuration change that reads no named path, keep none.
-    fn change_set_with_records(
-        &self,
-        root: &Path,
-        configuration: &ConfigurationState,
-    ) -> (ChangeSet, Option<CapturedRecords>) {
         let Some(previous) = self.previous.as_ref() else {
-            return (ChangeSet::Full, None);
+            return ChangeSet::Full;
         };
         if self.work.whole_workspace {
-            return (ChangeSet::Full, None);
+            return ChangeSet::Full;
         }
         if previous.configuration.fingerprint != configuration.fingerprint {
             if previous
                 .configuration
                 .index_configuration_differs(configuration)
             {
-                return (ChangeSet::Full, None);
+                return ChangeSet::Full;
             }
-            return (ChangeSet::Incremental(PathChanges::default()), None);
+            return ChangeSet::Incremental(PathChanges::default());
         }
         if previous.holds_files_below_a_gone_path(root, &self.work.paths) {
-            return (ChangeSet::Full, None);
+            return ChangeSet::Full;
         }
         let Some(source_policy) = previous.source_policy.as_deref() else {
-            return (ChangeSet::Full, None);
+            return ChangeSet::Full;
         };
         let Some(observed) =
             observed_records(root, &previous.reads, &self.work.paths, source_policy)
         else {
-            return (ChangeSet::Full, None);
+            return ChangeSet::Full;
         };
-        let records = observed.iter().cloned().collect();
         let changes = PathChanges::resolve(observed, |path| previous.file_record(path));
-        (ChangeSet::Incremental(changes), Some(records))
+        ChangeSet::Incremental(changes)
     }
 }
 
@@ -485,21 +467,6 @@ impl PublishedWorkspace {
     /// A file left out under the per-file byte bound matches only a publication that left
     /// it out the same way; an I/O error matches nothing.
     fn holds_observed(&self, root: &Path, paths: &BTreeSet<ProjectPath>) -> bool {
-        self.holds_observed_beside(root, paths, &CapturedRecords::new())
-    }
-
-    /// Whether a capture resolved against this publication holds what every one of
-    /// `paths` holds on disk: the record in `records` for a path the capture read, and
-    /// this publication's own record for every other path.
-    ///
-    /// This is [`Self::holds_observed`] asked before the capture's candidate exists, with
-    /// the same reads and the same comparison.
-    fn holds_observed_beside(
-        &self,
-        root: &Path,
-        paths: &BTreeSet<ProjectPath>,
-        records: &CapturedRecords,
-    ) -> bool {
         if !matches!(
             captured_build_paths_match(root, &self.reads, &|| false),
             Ok(true)
@@ -510,13 +477,7 @@ impl PublishedWorkspace {
             .as_deref()
             .and_then(|policy| observed_records(root, &self.reads, paths, policy))
             .is_some_and(|observed| {
-                PathChanges::resolve(observed, |path| {
-                    records
-                        .get(path)
-                        .cloned()
-                        .unwrap_or_else(|| self.file_record(path))
-                })
-                .is_empty()
+                PathChanges::resolve(observed, |path| self.file_record(path)).is_empty()
             })
     }
 
@@ -559,9 +520,57 @@ pub(crate) struct LocalIndexPreparation {
     pub(crate) other_paths: Arc<Vec<ProjectPath>>,
     pub(crate) map_source_paths: Arc<Vec<(ProjectPath, rift_protocol::read::Language)>>,
     pub(crate) map_text_paths: Arc<Vec<ProjectPath>>,
+    /// The preparation's live counts: files found while discovering, then files
+    /// prepared, and the symbols and edges counted so far. They move between publications.
+    pub(crate) progress: Arc<rift_index::PreparationProgress>,
+}
+
+/// What a status request reads of a running preparation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveStatus {
+    pub(crate) phase: rift_protocol::lock::IndexPhase,
+    pub(crate) files: u64,
+    pub(crate) total: Option<u64>,
+    pub(crate) rate: Option<progress_rate::RateReading>,
+    pub(crate) symbols: Option<u64>,
+    pub(crate) edges: Option<u64>,
 }
 
 impl LocalIndexPreparation {
+    /// The live counts at `now`, added to `sampler`'s rate window.
+    ///
+    /// Once every file of the batch this publication is heading for is read, the batch
+    /// assembles: the phase reads `assembling` with no rate or time left, since the count
+    /// waits for the assembly rather than for files.
+    pub(crate) fn live_status(
+        &self,
+        sampler: &mut PreparationSampler,
+        now: std::time::Instant,
+    ) -> LiveStatus {
+        use rift_protocol::lock::IndexPhase;
+        let files = self.progress.files();
+        let rate = sampler.sample(now, self.total.is_none(), files, self.total);
+        let phase = match self.total {
+            None => IndexPhase::Discovering,
+            Some(total)
+                if rift_index::checkpoint_after(self.prepared, total)
+                    .is_some_and(|checkpoint| files >= checkpoint) =>
+            {
+                IndexPhase::Assembling
+            }
+            Some(_) => IndexPhase::Preparing,
+        };
+        let wide = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+        LiveStatus {
+            phase,
+            files: wide(files),
+            total: self.total.map(wide),
+            rate: rate.filter(|_| phase == IndexPhase::Preparing),
+            symbols: self.progress.symbols(),
+            edges: self.progress.edges(),
+        }
+    }
+
     pub(crate) fn warning(&self) -> Option<ReadWarning> {
         if self.total.is_some_and(|total| self.prepared >= total) {
             return None;
@@ -837,7 +846,8 @@ pub(crate) struct IndexValidation {
     pub(crate) invalidations: mpsc::Sender<()>,
     pub(crate) changed: Arc<Notify>,
     read_capture: Notify,
-    /// Latest capture superseded while it ran or at publication. A publication at or
+    /// Latest epoch no publication answers yet: that of a capture superseded while it ran
+    /// or at publication, or the observed epoch a publication landed behind. A publication at or
     /// beyond this epoch makes the recorded movement obsolete.
     superseded_epoch: AtomicU64,
     /// The publication linearization point, holding the work the next rebuild owes.
@@ -873,6 +883,8 @@ pub(crate) struct IndexValidation {
     local_views: std::sync::OnceLock<Arc<std::sync::OnceLock<rift_server::LocalSymbolViews>>>,
     /// The watch failures recorded since the last report of their repeats.
     watch_failures: SyncMutex<WatchFailures>,
+    /// The rate window over the current preparation's live file count.
+    pub(crate) preparation_rate: SyncMutex<PreparationSampler>,
 }
 
 /// Owned shutdown handle for the workspace index supervisor.
@@ -888,12 +900,12 @@ pub(crate) struct IndexSupervisorContext {
     pub(crate) published: Arc<RwLock<IndexState>>,
     pub(crate) validation: Arc<IndexValidation>,
     pub(crate) blocking: BlockingExecutor,
-    /// The workspace's population lane, absent when the search index could not be opened
-    /// at startup.
+    /// The workspace's population lane. A served workspace always has one; a supervisor
+    /// that runs no population passes none.
     pub(crate) population: Option<PopulationLane>,
-    /// The workspace's lexical lane, handed each published candidate's write, absent
-    /// exactly when the population lane is: with no index open there is no store to
-    /// commit to, and `search` reports the tier unavailable for the life of this server.
+    /// The workspace's lexical lane, handed each published candidate's write. A served
+    /// workspace always has one; a one-shot sync clears it, as it commits the lexical
+    /// rows itself.
     pub(crate) lexical: Option<LexicalLane>,
 }
 
@@ -1218,6 +1230,7 @@ impl IndexValidation {
                 engines: std::sync::OnceLock::new(),
                 local_views: std::sync::OnceLock::new(),
                 watch_failures: SyncMutex::new(WatchFailures::default()),
+                preparation_rate: SyncMutex::new(PreparationSampler::default()),
             }),
             receiver,
         )
@@ -1466,8 +1479,9 @@ impl IndexValidation {
         self.superseded_epoch.load(Ordering::SeqCst)
     }
 
-    /// Records that the capture answering `epoch` was superseded, and wakes the reads
-    /// waiting on its publication so each captures the tree again.
+    /// Records that `epoch` has no publication yet, and wakes the reads waiting on one so
+    /// each captures the tree again and answers stale when it moved: the epoch of a
+    /// capture that was superseded, or the observed epoch a publication landed behind.
     fn record_superseded(&self, epoch: u64) {
         self.superseded_epoch.fetch_max(epoch, Ordering::SeqCst);
         self.changed.notify_waiters();
@@ -2424,6 +2438,7 @@ pub(crate) fn empty_workspace_preparation_with_owner(
         other_paths: Arc::new(Vec::new()),
         map_source_paths: Arc::new(Vec::new()),
         map_text_paths: Arc::new(Vec::new()),
+        progress: preparation.progress(),
     };
     let published = Arc::new(PublishedWorkspace {
         engine_inventory: Arc::default(),
@@ -2570,28 +2585,15 @@ pub(crate) enum WorkspaceCandidate {
 /// One running capture's standing against the observation made since its rebuild took
 /// its work.
 ///
-/// Publication decides whether a candidate answers a later observation; see
-/// [`answered_candidate`]. A capture that still runs asks the same question between files
-/// and at phase boundaries, so a rebuild publication would refuse stops there instead of
-/// running to its end. An observation that asks for the whole workspace supersedes every
-/// capture. An observation that names paths supersedes an incremental capture when one of
-/// them holds bytes other than the record the capture read for it, or than the
-/// publication's record for a path the capture did not name. A whole scan decides what
-/// it holds only when it ends, so a path observation leaves it running.
+/// A capture that started runs to its end and publishes what it read. An observation
+/// that names paths while it runs stays the publication lane's pending work and goes into
+/// the following rebuild; see [`CandidateAnswer::publication`]. Only an observation with
+/// no trustworthy paths stops a capture, between files or at a phase boundary, because
+/// publication refuses every candidate under it and asks for another whole capture.
 ///
-/// The comparison runs once for each observed epoch the capture meets. It reads one
-/// digest for each pending path, outside the publication lane, and at most
-/// [`RUNNING_CAPTURE_READS_MAX`] paths over one capture. A larger observation can prove
-/// supersession from the paths that fit. Publication checks any paths still in doubt.
-///
-/// The answer is a prediction about bytes that can move again before publication. A
-/// capture stopped here publishes nothing and returns its work, so a wrong prediction
-/// costs one repeated rebuild and never a publication.
+/// The comparison runs once for each observed epoch the capture meets and reads no file.
 struct RunningCapture<'request> {
-    root: &'request Path,
     request: &'request RebuildRequest,
-    /// The records an incremental capture read, absent for a whole scan.
-    records: Option<CapturedRecords>,
     /// The validation's epoch counter, absent when the request names no validation or it
     /// is already gone.
     observed_epoch: Option<Arc<AtomicU64>>,
@@ -2600,29 +2602,20 @@ struct RunningCapture<'request> {
     /// Set once a comparison found the capture superseded; pending work never narrows
     /// while the capture runs, so the answer stands.
     superseded: AtomicBool,
-    /// Path reads the capture may still spend on comparisons.
-    reads_left: AtomicUsize,
 }
 
 impl<'request> RunningCapture<'request> {
-    fn new(
-        root: &'request Path,
-        request: &'request RebuildRequest,
-        records: Option<CapturedRecords>,
-    ) -> Self {
+    fn new(request: &'request RebuildRequest) -> Self {
         let observed_epoch = request
             .observation
             .as_ref()
             .and_then(Weak::upgrade)
             .map(|validation| Arc::clone(&validation.observed_epoch));
         Self {
-            root,
             request,
-            records,
             observed_epoch,
             compared_epoch: AtomicU64::new(request.epoch),
             superseded: AtomicBool::new(false),
-            reads_left: AtomicUsize::new(RUNNING_CAPTURE_READS_MAX),
         }
     }
 
@@ -2644,40 +2637,11 @@ impl<'request> RunningCapture<'request> {
             .observation
             .as_ref()
             .and_then(Weak::upgrade)
-            .is_some_and(|validation| self.pending_supersedes(&validation));
+            .is_some_and(|validation| validation.locked_pending().is_unscoped());
         if superseded {
             self.superseded.store(true, Ordering::SeqCst);
         }
         superseded
-    }
-
-    /// Compares the publication lane's pending work with what this capture holds.
-    fn pending_supersedes(&self, validation: &IndexValidation) -> bool {
-        let incremental = self.records.as_ref().zip(self.request.previous.as_ref());
-        let pending = validation.locked_pending();
-        let whole_workspace = pending.is_unscoped();
-        let named = (incremental.is_some() && !whole_workspace).then(|| {
-            let bound = self.take_reads(pending.paths.len());
-            pending.paths.iter().take(bound).cloned().collect()
-        });
-        drop(pending);
-        if whole_workspace {
-            return true;
-        }
-        incremental
-            .zip(named)
-            .is_some_and(|((records, previous), paths)| {
-                !previous.holds_observed_beside(self.root, &paths, records)
-            })
-    }
-
-    /// Spends up to `paths` reads of this capture's bound and returns the amount spent.
-    fn take_reads(&self, paths: usize) -> usize {
-        self.reads_left
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                Some(left.saturating_sub(paths))
-            })
-            .map_or(0, |left| left.min(paths))
     }
 }
 
@@ -2716,8 +2680,8 @@ fn build_workspace_candidate_with_cache(
         "index capture started"
     );
     let configuration = ConfigurationState::accept(root);
-    let (change_set, records) = request.change_set_with_records(root, &configuration);
-    let running = RunningCapture::new(root, request, records);
+    let change_set = request.change_set(root, &configuration);
+    let running = RunningCapture::new(request);
     let cancelled = || request.cancellation.is_cancelled() || running.is_superseded();
     let captured = match &change_set {
         ChangeSet::Full => {
@@ -3493,8 +3457,9 @@ pub(crate) struct LexicalCommitReport {
 }
 
 impl LexicalCommitReport {
-    /// The report for a server with no lexical lane: nothing could commit the revision.
-    pub(crate) const fn settled() -> Self {
+    /// A settled report for tests of commit diagnostics.
+    #[cfg(test)]
+    const fn settled() -> Self {
         Self {
             state: LexicalCommitState::Settled,
             write: None,
@@ -4503,6 +4468,7 @@ async fn publish_initial_empty(
     let source_policy_for_publish = Arc::clone(&source_policy);
     let map_source_paths_for_publish = Arc::clone(&map_source_paths);
     let map_text_paths_for_publish = Arc::clone(&map_text_paths);
+    let progress = preparation.progress();
     let lexical = context.lexical.clone();
     let cancellation = validation.cancellation.clone();
     let empty = context
@@ -4519,6 +4485,7 @@ async fn publish_initial_empty(
                     other_paths: Arc::new(Vec::new()),
                     map_source_paths: Arc::clone(&map_source_paths_for_publish),
                     map_text_paths: Arc::clone(&map_text_paths_for_publish),
+                    progress: Arc::clone(&progress),
                 });
                 let candidate = preparation_publication(
                     &root,
@@ -4737,13 +4704,21 @@ fn prepare_initial_batch(
         preparation.retain_rebuilt_snapshot(&index);
         let (verified, refreshed_last) =
             preparation.capture_prepared_paths(&index, &last, &cancelled)?;
-        if !verified.is_current() {
-            return errors::server::read_unavailable()
-                .operation("initial index preparation")
-                .detail("a selected file kept changing during its capture")
-                .fail();
+        if verified.is_current() {
+            last = refreshed_last;
+        } else {
+            // A file that moved again stays pending for the next rebuild; the batch
+            // publishes what it read, behind that observation.
+            batch
+                .validation
+                .observe_paths(verified.into_changes().paths().cloned())?;
         }
-        last = refreshed_last;
+    }
+    // A file rewritten under one of the captures keeps the bytes the batch read. It is
+    // observed like a file that moved again, so the batch publishes behind it.
+    let pending = preparation.pending_paths()?;
+    if !pending.is_empty() {
+        batch.validation.observe_paths(pending)?;
     }
     let (source_paths, other_paths) = preparation.prepared_path_classes()?;
     let candidate_state = (!batch.complete).then(|| LocalIndexPreparation {
@@ -4753,6 +4728,7 @@ fn prepare_initial_batch(
         other_paths: Arc::new(other_paths),
         map_source_paths: batch.map_source_paths,
         map_text_paths: batch.map_text_paths,
+        progress: preparation.progress(),
     });
     let mut candidate = preparation_publication(
         &batch.root,
@@ -4763,8 +4739,8 @@ fn prepare_initial_batch(
         epoch,
         &cancelled,
     )?;
-    if batch.complete
-        && !finish_initial_capture(
+    let selection = if batch.complete {
+        finish_initial_capture(
             &batch.root,
             &mut candidate,
             &preparation,
@@ -4773,8 +4749,19 @@ fn prepare_initial_batch(
             &mut last,
             &cancelled,
         )?
-    {
+    } else {
+        CompleteSelection::Kept
+    };
+    if selection == CompleteSelection::RulesChanged {
         return Ok((preparation, last, RebuildOutcome::Superseded));
+    }
+    let selection_moved = selection == CompleteSelection::Moved;
+    if selection_moved {
+        // The visible digests were read from the moved tree, so they name files this
+        // batch never prepared. Dropped, they cannot make the next whole capture compare
+        // this publication equal to that tree.
+        candidate.visible_digests = Arc::new(WorkspaceDigests::default());
+        candidate.visible_refused = Arc::new(BTreeMap::new());
     }
     let handoff = if batch.complete {
         batch
@@ -4783,14 +4770,32 @@ fn prepare_initial_batch(
     } else {
         None
     };
-    let outcome = publish_preparation_after(
+    let outcome = publish_preparation(
         &batch.root,
         &batch.state,
         &batch.validation,
         &Arc::new(candidate),
         handoff,
+        selection_moved,
     );
+    if selection_moved && outcome == RebuildOutcome::Superseded {
+        // Nothing published, and the selection the batch no longer matches is still owed
+        // a whole capture.
+        batch.validation.observe_whole_workspace()?;
+    }
     Ok((preparation, last, outcome))
+}
+
+/// Where the complete batch stands against the paths and inclusion rules it captured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompleteSelection {
+    /// The batch still owns the selected paths under the same rules.
+    Kept,
+    /// The rules stand and the selected paths moved: a file appeared or went. The batch
+    /// publishes what it prepared, behind a whole-workspace observation.
+    Moved,
+    /// The inclusion rules changed. That is another selection, so nothing publishes.
+    RulesChanged,
 }
 
 /// Prepares the reads and verifies the complete batch before it can offer its capture.
@@ -4802,7 +4807,7 @@ fn finish_initial_capture(
     validation: &IndexValidation,
     last: &mut LastCapture,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<bool, RiftError> {
+) -> Result<CompleteSelection, RiftError> {
     // The complete publication is read as soon as it is published. Prepare its reads
     // on this worker instead of charging the first request's deadline.
     if cancelled() {
@@ -4814,7 +4819,7 @@ fn finish_initial_capture(
         });
     }
     let discovery_epoch = validation.discovery_epoch();
-    if !complete_preparation_matches(
+    let selection = complete_preparation_matches(
         root,
         &candidate.configuration,
         source_policy,
@@ -4822,10 +4827,14 @@ fn finish_initial_capture(
         candidate.reads.workspace_limits(),
         last,
         cancelled,
-    )? {
+    )?;
+    if selection == CompleteSelection::RulesChanged {
         let pending = validation.locked_pending();
         trace_preparation_superseded(candidate.epoch, validation.observed_epoch(), &pending);
-        return Ok(false);
+        return Ok(selection);
+    }
+    if selection == CompleteSelection::Moved {
+        return Ok(selection);
     }
     if cancelled() {
         return errors::server::read_cancelled().fail();
@@ -4834,7 +4843,7 @@ fn finish_initial_capture(
         candidate.prepared_read_capture =
             std::sync::Mutex::new(Some((discovery_epoch, Arc::new(std::mem::take(last)))));
     }
-    Ok(true)
+    Ok(CompleteSelection::Kept)
 }
 
 /// Proves the complete batch still owns the selected paths and inclusion rules it captured.
@@ -4846,11 +4855,9 @@ fn complete_preparation_matches(
     limits: WorkspaceIndexLimits,
     last: &mut LastCapture,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<bool, RiftError> {
+) -> Result<CompleteSelection, RiftError> {
     let visibility = configuration.source_visibility();
-    if !preparation.retain_complete_capture_selection(&visibility, last, cancelled)? {
-        return Ok(false);
-    }
+    let selected = preparation.retain_complete_capture_selection(&visibility, last, cancelled)?;
     let current = WorkspaceSourcePolicy::build_with_languages_cancellable(
         root,
         limits,
@@ -4859,7 +4866,13 @@ fn complete_preparation_matches(
         &configuration.language_file_selections(),
         cancelled,
     )?;
-    Ok(source_policy.same_inclusion_rules(&current))
+    Ok(if !source_policy.same_inclusion_rules(&current) {
+        CompleteSelection::RulesChanged
+    } else if selected {
+        CompleteSelection::Kept
+    } else {
+        CompleteSelection::Moved
+    })
 }
 
 /// Builds the publication of one preparation batch: the dependency context and every
@@ -4936,7 +4949,21 @@ fn publish_preparation_after(
     candidate: &Arc<PublishedWorkspace>,
     lexical: Option<LexicalHandoff>,
 ) -> RebuildOutcome {
-    let pending = validation.locked_pending();
+    publish_preparation(root, published, validation, candidate, lexical, false)
+}
+
+/// Publishes as [`publish_preparation_after`] documents. A complete batch whose
+/// `selection_moved` never answers a later observation: it publishes under its own epoch
+/// alone, whatever the paths the lane holds.
+fn publish_preparation(
+    root: &Path,
+    published: &RwLock<IndexState>,
+    validation: &IndexValidation,
+    candidate: &Arc<PublishedWorkspace>,
+    lexical: Option<LexicalHandoff>,
+    selection_moved: bool,
+) -> RebuildOutcome {
+    let mut pending = validation.locked_pending();
     let observed_epoch = validation.observed_epoch();
     if pending.is_unscoped()
         || candidate.configuration.fingerprint != configuration_fingerprint(root)
@@ -4945,10 +4972,20 @@ fn publish_preparation_after(
         drop(pending);
         return RebuildOutcome::Superseded;
     }
-    let answer = answered_candidate(root, candidate, &pending, observed_epoch, &|| {
-        validation.cancellation.is_cancelled()
-    })
-    .published_at_startup(candidate);
+    let answer = if selection_moved {
+        // The same build-path proof every other answer starts with.
+        let cancelled = || validation.cancellation.is_cancelled();
+        matches!(
+            captured_build_paths_match(root, &candidate.reads, &cancelled),
+            Ok(true)
+        )
+        .then(|| Arc::clone(candidate))
+    } else {
+        answered_candidate(root, candidate, &pending, observed_epoch, &|| {
+            validation.cancellation.is_cancelled()
+        })
+        .publication(candidate)
+    };
     let Some(answer) = answer else {
         trace_preparation_superseded(candidate.epoch, observed_epoch, &pending);
         drop(pending);
@@ -4976,8 +5013,33 @@ fn publish_preparation_after(
     if let Some(handoff) = lexical {
         handoff.hand_over(Arc::clone(&answer));
     }
+    // A moved selection is owed a whole capture. Observed under the publication lane and
+    // the state lock, so no read meets this publication as current.
+    let observed_epoch = if selection_moved {
+        pending.escalate();
+        match validation.observe_locked(&mut pending, WATCH_ROUTE_WHOLE_WORKSPACE) {
+            Ok(epoch) => epoch,
+            Err(error) => {
+                // The publication stands; the failed observation has already escalated
+                // the pending work, and this is its only trace.
+                rift_tracing::warn!(
+                    component = "index",
+                    operation = "index.build",
+                    error.slug = error.slug().as_str(),
+                    error = %error,
+                    "whole-workspace observation after a moved selection failed"
+                );
+                observed_epoch
+            }
+        }
+    } else {
+        observed_epoch
+    };
     drop(state);
     drop(pending);
+    if answer.epoch < observed_epoch {
+        validation.record_superseded(observed_epoch);
+    }
     validation.changed.notify_waiters();
     if answer.preparation.is_none() {
         let published_epoch = answer.epoch;
@@ -5125,7 +5187,12 @@ async fn supervise(
         )
         .instrument(rebuild_workspace(&context, request, capture.clone()))
         .await;
-        superseded = matches!(result, Ok(RebuildOutcome::Superseded));
+        // A publication behind the observation leaves the paths it did not read owed,
+        // exactly as a superseded rebuild leaves its own.
+        superseded = matches!(result, Ok(RebuildOutcome::Superseded))
+            || validation
+                .superseded_after(read_published(&published).await.snapshot().0.epoch)
+                .is_some();
         match result {
             Ok(RebuildOutcome::Published) => {
                 let (current, _) = read_published(&published).await.snapshot();
@@ -5426,9 +5493,9 @@ pub(crate) fn capture_rebuild_with(
         &RebuildRequest,
     ) -> Result<WorkspaceCandidate, RiftError>,
 ) -> Result<CapturedRebuild, RiftError> {
-    if !accept_rebuild(validation, request.epoch)? {
+    if let Err(error) = accept_rebuild(validation) {
         validation.restore_pending(request.work);
-        return Ok(CapturedRebuild::Superseded);
+        return error.fail();
     }
     if validation.cancellation.is_cancelled() {
         validation.restore_pending(request.work);
@@ -5513,15 +5580,18 @@ pub(crate) fn finish_rebuild(
     outcome
 }
 
-/// Refuses rebuild when watcher failed or candidate epoch already moved.
-pub(crate) fn accept_rebuild(validation: &IndexValidation, epoch: u64) -> Result<bool, RiftError> {
+/// Refuses a rebuild when the watcher failed.
+///
+/// A rebuild whose observation moved on before its capture starts still runs: its
+/// candidate publishes under its own epoch; see [`CandidateAnswer::publication`].
+pub(crate) fn accept_rebuild(validation: &IndexValidation) -> Result<(), RiftError> {
     if validation.watch_failed.load(Ordering::Acquire) {
         return errors::server::read_unavailable()
             .operation("filesystem index rebuild")
             .detail("filesystem watcher failed")
             .fail();
     }
-    Ok(validation.observed_epoch() == epoch)
+    Ok(())
 }
 
 /// Atomically publishes candidate when observation still matches, with no lexical write to
@@ -5553,8 +5623,12 @@ pub(crate) fn publish_rebuild(
 /// A candidate that meets a cancelled token under those locks is refused unpublished:
 /// the token is cancelled only at shutdown, and the lane it would be handed to has ended.
 ///
-/// A candidate whose epoch the observation already passed still publishes when it holds
-/// what every path observed since its capture now holds; see [`answered_candidate`].
+/// A candidate whose epoch the observation already passed still publishes: under the
+/// observed epoch when it holds what every path observed since its capture now holds, and
+/// under its own epoch when it does not, with those paths left pending for the next
+/// rebuild; see [`answered_candidate`] and [`CandidateAnswer::publication`]. Only an
+/// observation that asks for another whole capture, or a publication already past the
+/// candidate's epoch, refuses it.
 pub(crate) fn publish_rebuild_after(
     root: &Path,
     published: &RwLock<IndexState>,
@@ -5569,7 +5643,7 @@ pub(crate) fn publish_rebuild_after(
     let candidate = answered_candidate(root, candidate, &publication, observed_epoch, &|| {
         validation.cancellation.is_cancelled()
     })
-    .into_current();
+    .publication(candidate);
     let mut state = write_published(published);
     after_state_lock();
     if validation.cancellation.is_cancelled() {
@@ -5577,16 +5651,16 @@ pub(crate) fn publish_rebuild_after(
         drop(publication);
         return RebuildOutcome::Cancelled;
     }
-    let Some(candidate) = candidate else {
+    let Some(candidate) = candidate.filter(|candidate| candidate.epoch >= state.current.epoch)
+    else {
         drop(state);
         drop(publication);
         return RebuildOutcome::Superseded;
     };
     let publishing = Arc::clone(&candidate);
     let previous = Arc::clone(&state.current);
-    // IndexState::publish owns the still-current check, so a superseded
-    // candidate is rejected in exactly one place.
-    let published = state.publish(candidate, observed_epoch);
+    let published_epoch = candidate.epoch;
+    let published = state.publish(candidate, published_epoch);
     if published {
         validation.replace_publication_locked(&publishing);
         // Under the state lock, so no request reads this publication before its
@@ -5600,11 +5674,13 @@ pub(crate) fn publish_rebuild_after(
     }
     drop(state);
     drop(publication);
-    if published {
-        RebuildOutcome::Published
-    } else {
-        RebuildOutcome::Superseded
+    if !published {
+        return RebuildOutcome::Superseded;
     }
+    if published_epoch < observed_epoch {
+        validation.record_superseded(observed_epoch);
+    }
+    RebuildOutcome::Published
 }
 
 /// Where one captured candidate stands against the observation made since its capture.
@@ -5623,27 +5699,16 @@ enum CandidateAnswer {
 }
 
 impl CandidateAnswer {
-    /// The publication a running supervisor makes: the candidate answers the observation,
-    /// or it is superseded.
-    fn into_current(self) -> Option<Arc<PublishedWorkspace>> {
-        match self {
-            Self::Current(answering) => Some(answering),
-            Self::Behind | Self::Rescan => None,
-        }
-    }
-
-    /// The publication startup makes, or nothing when the workspace has to be captured
-    /// again.
+    /// The publication this answer allows, or nothing when the workspace has to be
+    /// captured again.
     ///
     /// A candidate behind the observation still publishes, under the epoch its own capture
     /// took. The paths it does not hold stay the publication lane's pending work, so the
-    /// supervisor's first rebuild reads them as an incremental change, through the same
-    /// lexical lane and epoch sequence as every later change, and a read meets the startup
-    /// snapshot first and that change right after.
-    fn published_at_startup(
-        self,
-        candidate: &Arc<PublishedWorkspace>,
-    ) -> Option<Arc<PublishedWorkspace>> {
+    /// next rebuild reads them as an incremental change, through the same lexical lane and
+    /// epoch sequence as every other change. A capture that ran to its end is therefore
+    /// never thrown away because another file moved meanwhile, and a workspace whose files
+    /// keep changing publishes once for each capture.
+    fn publication(self, candidate: &Arc<PublishedWorkspace>) -> Option<Arc<PublishedWorkspace>> {
         match self {
             Self::Current(answering) => Some(answering),
             Self::Behind => Some(Arc::clone(candidate)),
@@ -7121,11 +7186,21 @@ pub(crate) mod tests {
         );
 
         fs::write(&absolute, "pub fn changed() {}\n")?;
-        validation.observe_paths([path])?;
+        let changed_epoch = validation.observe_paths([path.clone()])?;
         assert_eq!(
             publish_rebuild(directory.path(), &state, &validation, &published),
-            RebuildOutcome::Superseded,
-            "new bounded source must supersede the old omission"
+            RebuildOutcome::Published,
+        );
+        assert_eq!(
+            state.blocking_read().current.epoch,
+            late_epoch,
+            "the old omission does not answer the new bounded source"
+        );
+        assert_eq!(validation.superseded_after(late_epoch), Some(changed_epoch));
+        assert_eq!(
+            validation.locked_pending().paths().collect::<Vec<_>>(),
+            [&path],
+            "the bounded source stays owed to the next rebuild"
         );
         fs::remove_file(&absolute)?;
         // A link to itself fails every read with a loop error: an I/O failure that is
@@ -7141,11 +7216,17 @@ pub(crate) mod tests {
                     .visible_digest(&absolute)
                     .is_err()
             );
+            let failed_epoch = validation.observe_paths([path.clone()])?;
             assert_eq!(
                 publish_rebuild(directory.path(), &state, &validation, &published),
-                RebuildOutcome::Superseded,
+                RebuildOutcome::Published,
+            );
+            assert_eq!(
+                state.blocking_read().current.epoch,
+                late_epoch,
                 "an I/O failure must not be accepted as the earlier file bound"
             );
+            assert_eq!(validation.superseded_after(late_epoch), Some(failed_epoch));
         }
         Ok(())
     }
@@ -7172,11 +7253,21 @@ pub(crate) mod tests {
                 failure: None,
             });
             fs::write(&absolute, "// oversized source\n".repeat(8))?;
-            validation.observe_paths([path])?;
+            let oversized_epoch = validation.observe_paths([path.clone()])?;
             assert_eq!(
                 publish_rebuild(directory.path(), &state, &validation, &candidate),
-                RebuildOutcome::Superseded,
+                RebuildOutcome::Published,
+            );
+            assert_eq!(
+                state.blocking_read().current.epoch,
+                0,
                 "the candidate must carry the same file omission it acknowledges"
+            );
+            assert_eq!(validation.superseded_after(0), Some(oversized_epoch));
+            assert_eq!(
+                validation.locked_pending().paths().collect::<Vec<_>>(),
+                [&path],
+                "the oversized file stays owed to the next rebuild"
             );
         }
         Ok(())
@@ -7505,6 +7596,52 @@ pub(crate) mod tests {
             super::watch_event_impact(&roots, &validation, &hook_change),
             super::WatchImpact::WholeWorkspace
         );
+        Ok(())
+    }
+
+    /// A complete batch whose selection moved still proves its build paths before it
+    /// publishes behind: an entry that changed kind refuses it.
+    #[test]
+    fn a_moved_selection_with_a_changed_build_path_publishes_nothing() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let candidate = pdm_candidate(&root)?;
+        let (context, _invalidations) = initial_preparation_context(&root)?;
+        let before = context.published.blocking_read().current.epoch;
+        let publish = || {
+            super::publish_preparation(
+                &root,
+                &context.published,
+                &context.validation,
+                &candidate,
+                None,
+                true,
+            )
+        };
+        fs::create_dir(root.join("src"))?;
+        assert_eq!(publish(), RebuildOutcome::Superseded);
+        assert!(
+            context
+                .published
+                .blocking_read()
+                .current
+                .preparation
+                .is_some(),
+            "nothing published"
+        );
+        assert_eq!(context.validation.observed_epoch(), before);
+
+        fs::remove_dir(root.join("src"))?;
+        assert_eq!(publish(), RebuildOutcome::Published);
+        let current = Arc::clone(&context.published.blocking_read().current);
+        assert_eq!(current.epoch, candidate.epoch);
+        assert!(current.preparation.is_none());
+        assert_eq!(
+            context.validation.superseded_after(current.epoch),
+            Some(current.epoch + 1),
+            "the moved selection is observed as it publishes"
+        );
+        assert!(context.validation.locked_pending().covers_whole_workspace());
         Ok(())
     }
 
@@ -8557,7 +8694,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_superseded_attempt_returns_its_paths_to_the_next_rebuild() -> TestResult {
+    fn an_attempt_refused_by_a_failed_watch_returns_its_paths_to_the_next_rebuild() -> TestResult {
         let directory = pinned_workspace()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         let (validation, _receiver) =
@@ -8570,18 +8707,18 @@ pub(crate) mod tests {
         validation.observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
         let request = validation.take_pending();
 
-        // The observation this attempt answers for is already superseded, so it publishes
-        // nothing and owes its paths back.
+        // The watch failed, so this attempt captures nothing and owes its paths back.
         validation.observe_paths([rift_core::ProjectPath::new("other.rs")?])?;
-        let outcome = super::capture_rebuild_with(
+        validation.watch_failed.store(true, Ordering::Release);
+        let refused = super::capture_rebuild_with(
             directory.path(),
             WorkspaceIndexLimits::default(),
             &state,
             &validation,
             request,
             super::workspace_capture(),
-        )?;
-        assert!(matches!(outcome, super::CapturedRebuild::Superseded));
+        );
+        assert!(refused.is_err(), "a failed watch refuses the rebuild");
 
         let next = validation.take_pending();
         let paths: Vec<&str> = next
@@ -8592,7 +8729,7 @@ pub(crate) mod tests {
         assert_eq!(
             paths,
             vec!["lib.rs", "other.rs"],
-            "the superseded attempt's paths return beside what landed while it ran"
+            "the refused attempt's paths return beside what landed while it ran"
         );
         Ok(())
     }
@@ -9271,7 +9408,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rebuild_is_superseded_when_epoch_already_moved() -> TestResult {
+    fn a_rebuild_whose_epoch_already_moved_still_captures() -> TestResult {
         let directory = pinned_workspace()?;
         fs::write(directory.path().join("lib.rs"), "pub fn before() {}\n")?;
         let (validation, _receiver) =
@@ -9281,19 +9418,26 @@ pub(crate) mod tests {
             current: candidate,
             failure: None,
         });
+        fs::write(directory.path().join("lib.rs"), "pub fn first() {}\n")?;
+        let epoch = validation.observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
+        let request = validation.take_pending();
+        validation.observe_paths([rift_core::ProjectPath::new("other.rs")?])?;
         let outcome = super::capture_rebuild_with(
             directory.path(),
             WorkspaceIndexLimits::default(),
             &state,
             &validation,
-            RebuildRequest::initial(7),
+            request,
             super::workspace_capture(),
         )?;
-        assert!(matches!(outcome, super::CapturedRebuild::Superseded));
-        assert!(
-            validation.superseded_after(0).is_none(),
-            "an unbuilt candidate cannot let reads answer stale"
+        let super::CapturedRebuild::Candidate { published, .. } = outcome else {
+            return Err("a rebuild behind the observation still captures".into());
+        };
+        assert_eq!(
+            published.epoch, epoch,
+            "the candidate answers its own epoch"
         );
+        assert_eq!(declarations_named(&published, "first")?, 1);
         Ok(())
     }
 
@@ -9335,7 +9479,6 @@ pub(crate) mod tests {
         tempfile::TempDir,
         Arc<IndexValidation>,
         RebuildRequest,
-        Option<super::CapturedRecords>,
         tokio::sync::mpsc::Receiver<()>,
     );
 
@@ -9350,124 +9493,48 @@ pub(crate) mod tests {
         let mut request = validation.take_pending();
         request.previous = Some(previous);
         let configuration = ConfigurationState::accept(directory.path());
-        let (change_set, records) =
-            request.change_set_with_records(directory.path(), &configuration);
+        let change_set = request.change_set(directory.path(), &configuration);
         assert!(matches!(change_set, ChangeSet::Incremental(_)));
-        Ok((directory, validation, request, records, invalidations))
+        Ok((directory, validation, request, invalidations))
     }
 
-    /// The recorded churn sequence: the path a capture already read is written again.
+    /// The recorded churn sequence: the path a capture already read is written again, and
+    /// another file appears. Both go into the following rebuild.
     #[test]
-    fn a_running_capture_is_superseded_once_its_own_path_holds_other_bytes() -> TestResult {
-        let (directory, validation, request, records, _invalidations) = running_capture_fixture()?;
+    fn a_running_capture_runs_on_when_a_later_observation_names_paths() -> TestResult {
+        let (directory, validation, request, _invalidations) = running_capture_fixture()?;
         let root = directory.path();
-        let path = rift_core::ProjectPath::new("lib.rs")?;
-        let running = super::RunningCapture::new(root, &request, records);
+        let running = super::RunningCapture::new(&request);
         assert!(!running.is_superseded(), "nothing was observed since");
-
-        validation.observe_paths([path.clone()])?;
-        assert!(
-            !running.is_superseded(),
-            "a late report of the bytes the capture read supersedes nothing"
-        );
-        fs::write(root.join("lib.rs"), "pub fn second() {}\n")?;
-        assert!(
-            !running.is_superseded(),
-            "an unmoved epoch asks for no comparison"
-        );
-        validation.observe_paths([path])?;
-        assert!(
-            running.is_superseded(),
-            "the observed path holds bytes the capture did not read"
-        );
-        fs::write(root.join("lib.rs"), "pub fn first() {}\n")?;
-        assert!(running.is_superseded(), "a superseded capture stays so");
-        Ok(())
-    }
-
-    #[test]
-    fn a_running_capture_compares_an_unnamed_path_with_the_publication() -> TestResult {
-        let (directory, validation, request, records, _invalidations) = running_capture_fixture()?;
-        let root = directory.path();
-        let other = rift_core::ProjectPath::new("other.rs")?;
-        let running = super::RunningCapture::new(root, &request, records);
-
-        validation.observe_paths([other.clone()])?;
-        assert!(
-            !running.is_superseded(),
-            "a path absent from the disk and from the publication moved nothing"
-        );
-        fs::write(root.join("other.rs"), "pub fn other() {}\n")?;
-        validation.observe_paths([other])?;
-        assert!(
-            running.is_superseded(),
-            "the publication the capture shares holds no file at the observed path"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_whole_workspace_observation_supersedes_every_running_capture() -> TestResult {
-        let (directory, validation, request, records, _invalidations) = running_capture_fixture()?;
-        let root = directory.path();
-        let incremental = super::RunningCapture::new(root, &request, records);
-        let scan = super::RunningCapture::new(root, &request, None);
 
         fs::write(root.join("lib.rs"), "pub fn second() {}\n")?;
         validation.observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
         assert!(
-            !scan.is_superseded(),
-            "a whole scan decides what it holds only when it ends"
+            !running.is_superseded(),
+            "bytes the capture did not read wait for the next rebuild"
         );
-        validation.observe_whole_workspace()?;
-        assert!(scan.is_superseded());
-        assert!(incremental.is_superseded());
-
-        let unobserved = RebuildRequest::initial(request.epoch);
+        fs::write(root.join("other.rs"), "pub fn other() {}\n")?;
+        validation.observe_paths([rift_core::ProjectPath::new("other.rs")?])?;
         assert!(
-            !super::RunningCapture::new(root, &unobserved, None).is_superseded(),
-            "a request that names no validation is never superseded while it runs"
+            !running.is_superseded(),
+            "a file the publication does not hold waits for the next rebuild"
         );
         Ok(())
     }
 
     #[test]
-    fn a_running_capture_reads_no_more_paths_than_its_bound() -> TestResult {
-        let named = |count: usize| -> TestResult<Vec<rift_core::ProjectPath>> {
-            let mut paths = vec![rift_core::ProjectPath::new("lib.rs")?];
-            for index in 1..count {
-                paths.push(rift_core::ProjectPath::new(format!("absent{index}.rs"))?);
-            }
-            Ok(paths)
-        };
+    fn a_pathless_observation_supersedes_every_running_capture() -> TestResult {
+        let (_directory, validation, request, _invalidations) = running_capture_fixture()?;
+        let running = super::RunningCapture::new(&request);
 
-        let (directory, validation, request, records, _invalidations) = running_capture_fixture()?;
-        let running = super::RunningCapture::new(directory.path(), &request, records);
-        fs::write(directory.path().join("lib.rs"), "pub fn second() {}\n")?;
-        validation.observe_paths(named(super::RUNNING_CAPTURE_READS_MAX + 1)?)?;
-        assert!(
-            !running.is_superseded(),
-            "the bounded prefix does not include the changed path"
-        );
+        validation.observe_whole_workspace()?;
+        assert!(running.is_superseded());
+        assert!(running.is_superseded(), "a superseded capture stays so");
 
-        let (directory, validation, request, records, _invalidations) = running_capture_fixture()?;
-        let running = super::RunningCapture::new(directory.path(), &request, records);
-        fs::write(directory.path().join("lib.rs"), "pub fn second() {}\n")?;
-        validation.observe_paths(named(super::RUNNING_CAPTURE_READS_MAX)?)?;
+        let unobserved = RebuildRequest::initial(request.epoch);
         assert!(
-            running.is_superseded(),
-            "an observation at the bound is compared"
-        );
-
-        let (directory, validation, request, records, _invalidations) = running_capture_fixture()?;
-        let running = super::RunningCapture::new(directory.path(), &request, records);
-        let mut paths = named(super::RUNNING_CAPTURE_READS_MAX + 1)?;
-        fs::write(directory.path().join("a-new.rs"), "pub fn new() {}\n")?;
-        paths.push(rift_core::ProjectPath::new("a-new.rs")?);
-        validation.observe_paths(paths)?;
-        assert!(
-            running.is_superseded(),
-            "a mismatch inside the bounded prefix suffices"
+            !super::RunningCapture::new(&unobserved).is_superseded(),
+            "a request that names no validation is never superseded while it runs"
         );
         Ok(())
     }
@@ -9497,14 +9564,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_capture_stops_once_a_later_observation_names_bytes_it_does_not_hold() -> TestResult {
-        use std::future::Future as _;
-
-        let (directory, validation, state, epoch, _invalidations) = observed_rewrite()?;
+    fn a_capture_keeps_its_candidate_when_a_later_observation_names_other_bytes() -> TestResult {
+        let (directory, validation, state, _epoch, _invalidations) = observed_rewrite()?;
         let request = validation.take_pending();
-        let woken = validation.changed.notified();
-        tokio::pin!(woken);
-        woken.as_mut().enable();
         let observing = Arc::clone(&validation);
         let outcome = super::capture_rebuild_with(
             directory.path(),
@@ -9521,27 +9583,14 @@ pub(crate) mod tests {
                 build_workspace_candidate(root, limits, request)
             },
         )?;
+        let super::CapturedRebuild::Candidate { published, .. } = outcome else {
+            return Err("the capture runs to its end and builds its candidate".into());
+        };
+        assert_eq!(declarations_named(&published, "first")?, 1);
         assert!(
-            matches!(outcome, super::CapturedRebuild::Superseded),
-            "the capture stops before it builds a candidate"
+            validation.superseded_after(0).is_none(),
+            "a capture that ran to its end is not superseded"
         );
-        assert_eq!(
-            validation.superseded_after(0),
-            Some(epoch),
-            "the stopped capture records its epoch as superseded"
-        );
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(
-            woken.as_mut().poll(&mut context).is_ready(),
-            "the stopped capture wakes the reads waiting on it"
-        );
-        let state = state.blocking_read();
-        assert_eq!(
-            state.current.epoch, 0,
-            "a stopped capture publishes nothing"
-        );
-        assert!(state.failure.is_none(), "a stopped capture is no failure");
-        drop(state);
         let next = validation.take_pending();
         let paths: Vec<&str> = next
             .work
@@ -9550,8 +9599,8 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             paths,
-            vec!["lib.rs", "other.rs"],
-            "the stopped capture returns its work beside what landed while it ran"
+            vec!["other.rs"],
+            "what landed while the capture ran is the next rebuild's work"
         );
         Ok(())
     }
@@ -9655,6 +9704,162 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Waits for the first publication at or past `epoch`.
+    async fn published_from(
+        validation: &IndexValidation,
+        published: &RwLock<IndexState>,
+        epoch: u64,
+    ) -> TestResult<Arc<PublishedWorkspace>> {
+        tokio::time::timeout(LANE_WAIT_MAX, async {
+            loop {
+                let changed = validation.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let current = published.read().await.snapshot().0;
+                if current.epoch >= epoch {
+                    return current;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            format!("no publication reached epoch {epoch} while files kept changing").into()
+        })
+    }
+
+    /// Files keep changing: every capture meets a later observation of a file the
+    /// publication does not hold. The capture that started still publishes what it read,
+    /// under its own epoch, and the later file reaches the following publication.
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_publishes_each_capture_while_files_keep_changing() -> TestResult {
+        let directory = pinned_workspace()?;
+        fs::write(directory.path().join("lib.rs"), "pub fn before() {}\n")?;
+        let (validation, invalidations) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        let published = Arc::new(RwLock::new(IndexState {
+            current: stable_candidate(directory.path(), 0)?,
+            failure: None,
+        }));
+        let watcher = unwatched(directory.path(), &validation)?;
+        let blocking = BlockingExecutor::isolated(1, 60_000);
+        let observing = Arc::clone(&validation);
+        let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&captures);
+        // No capture ever runs undisturbed: each one meets another new file.
+        let capture = move |root: &std::path::Path,
+                            limits: WorkspaceIndexLimits,
+                            request: &RebuildRequest| {
+            let round = counted.fetch_add(1, Ordering::SeqCst);
+            let name = format!("other{round}.rs");
+            fs::write(root.join(&name), format!("pub fn other{round}() {{}}\n"))
+                .expect("the later source must land");
+            let path = rift_core::ProjectPath::new(&name).expect("fixture path is valid");
+            observing.observe_paths([path])?;
+            build_workspace_candidate(root, limits, request)
+        };
+        let supervisor = tokio::spawn(super::run_index_supervisor_with(
+            watcher,
+            invalidations,
+            cancellation_context(directory.path(), &validation, &published, &blocking),
+            capture,
+        ));
+        fs::write(directory.path().join("lib.rs"), "pub fn first() {}\n")?;
+        let epoch = validation.observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
+        let first = published_from(&validation, &published, epoch).await?;
+        let second = published_from(&validation, &published, epoch + 1).await?;
+        validation.cancellation.cancel();
+        supervisor.await?;
+
+        assert_eq!(
+            first.epoch, epoch,
+            "the first capture publishes its own epoch"
+        );
+        assert_eq!(declarations_named(&first, "first")?, 1);
+        assert_eq!(declarations_named(&first, "other0")?, 0);
+        assert_eq!(
+            second.epoch,
+            epoch + 1,
+            "the next capture folds in one change"
+        );
+        assert_eq!(declarations_named(&second, "first")?, 1);
+        assert_eq!(declarations_named(&second, "other0")?, 1);
+        assert_eq!(declarations_named(&second, "other1")?, 0);
+        Ok(())
+    }
+
+    /// A selected file is rewritten under the batch's capture read. The batch still
+    /// publishes what it prepared under its own epoch, behind the observation of that
+    /// file, and the supervisor's next rebuild folds in what the file holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_rewritten_throughout_preparation_leaves_the_batch_published() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub struct Beacon;\n")?;
+        fs::write(root.join("moving.rs"), "pub fn moving() {}\n")?;
+        let (context, invalidations) = initial_preparation_context(root)?;
+        let validation = Arc::clone(&context.validation);
+        let state = Arc::clone(&context.published);
+        let initial = super::discover_initial_workspace(&context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        let epoch = validation.observed_epoch();
+        let moving = root.join("moving.rs");
+        let rewrites = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rewritten = Arc::clone(&rewrites);
+        // The startup read is rewritten under too, so the capture meets a moved stat and
+        // reads the file; the second rewrite lands under that capture read.
+        let first = moving.clone();
+        rift_index::on_catalog_read(
+            &moving,
+            Box::new(move || {
+                fs::write(&first, "pub fn moved() {}\npub fn again() {}\n")
+                    .expect("the rewrite under the startup read must land");
+            }),
+        );
+        let second = moving.clone();
+        rift_index::on_capture_read(
+            &moving,
+            Box::new(move || {
+                fs::write(&second, "pub fn settled() {}\n")
+                    .expect("the rewrite under the capture read must land");
+                rewritten.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let batch = complete_initial_batch(&context, initial);
+        let cancellation = validation.cancellation.clone();
+        let prepared =
+            tokio::task::spawn_blocking(move || super::prepare_initial_batch(&cancellation, batch))
+                .await?;
+        let outcome = prepared?.2;
+        assert_eq!(
+            rewrites.load(Ordering::SeqCst),
+            1,
+            "the capture read the file"
+        );
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let current = Arc::clone(&state.read().await.current);
+        assert_eq!(current.epoch, epoch, "the batch publishes its own epoch");
+        assert!(validation.observed_epoch() > epoch, "the file is observed");
+        assert_eq!(
+            validation.superseded_after(current.epoch),
+            Some(validation.observed_epoch()),
+            "the publication is marked behind"
+        );
+        assert!(current.preparation.is_none(), "the batch is complete");
+        assert_eq!(declarations_named(&current, "Beacon")?, 1);
+
+        validation.observe_paths([rift_core::ProjectPath::new("moving.rs")?])?;
+        let cold = published_facts(stable_candidate(root, 0)?.as_ref())?;
+        let watcher = super::unwatched(root, &validation)?;
+        let supervisor = tokio::spawn(super::run_index_supervisor(watcher, invalidations, context));
+        let published = publication_matching(&state, &validation, &cold.digests).await;
+        validation.cancellation.cancel();
+        tokio::time::timeout(Duration::from_secs(5), supervisor).await??;
+        assert_eq!(published_facts(published?.as_ref())?, cold);
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn supervisor_records_a_superseded_rebuild_with_both_epochs() -> TestResult {
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
@@ -9671,16 +9876,15 @@ pub(crate) mod tests {
         let observing = Arc::clone(&validation);
         let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&captures);
-        // The first capture meets a later observation of a file the publication does
-        // not hold; every later capture runs undisturbed.
+        // The first capture meets a later observation that names no path, the one kind
+        // that stops a running capture; every later capture runs undisturbed.
         let capture = move |root: &std::path::Path,
                             limits: WorkspaceIndexLimits,
                             request: &RebuildRequest| {
             if counted.fetch_add(1, Ordering::SeqCst) == 0 {
                 fs::write(root.join("other.rs"), "pub fn other() {}\n")
                     .expect("the later source must land");
-                let path = rift_core::ProjectPath::new("other.rs").expect("fixture path is valid");
-                observing.observe_paths([path])?;
+                observing.observe_whole_workspace()?;
             }
             build_workspace_candidate(root, limits, request)
         };
@@ -9900,7 +10104,7 @@ pub(crate) mod tests {
             IndexValidation::new(WorkspaceIndexLimits::default().files_max());
         drop(receiver);
         let _ = validation.observe_watch_failure();
-        let error = super::accept_rebuild(&validation, 0)
+        let error = super::accept_rebuild(&validation)
             .expect_err("a failed watcher must refuse rebuild acceptance");
         assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
         assert_eq!(
@@ -10192,9 +10396,12 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A directory event must not publish newly discovered bytes without their declarations.
+    /// A source added after discovery leaves the complete batch published behind: under
+    /// its own epoch, without the new file, with the stale signal raised. The next pass
+    /// publishes the new file.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_source_added_after_discovery_cannot_publish_an_incomplete_tree() -> TestResult {
+    async fn a_source_added_after_discovery_publishes_behind_and_the_next_pass_adds_it()
+    -> TestResult {
         let directory = pinned_workspace()?;
         let root = directory.path();
         fs::create_dir(root.join("src"))?;
@@ -10214,27 +10421,68 @@ pub(crate) mod tests {
                 .add_path(roots.canonical().join("src"))),
         );
         let cold = published_facts(stable_candidate(root, 0)?.as_ref())?;
+        let epoch = validation.observed_epoch();
         let batch = complete_initial_batch(&context, initial);
         let cancellation = validation.cancellation.clone();
         let outcome =
             tokio::task::spawn_blocking(move || super::prepare_initial_batch(&cancellation, batch))
                 .await??
                 .2;
-        if outcome == RebuildOutcome::Published {
-            assert_eq!(
-                published_facts(&state.read().await.current)?,
-                cold,
-                "a complete startup publication must include every selected declaration"
-            );
-        } else {
-            assert_eq!(outcome, RebuildOutcome::Superseded);
-        }
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let behind = Arc::clone(&state.read().await.current);
+        assert_eq!(behind.epoch, epoch, "the batch publishes its own epoch");
+        assert!(behind.preparation.is_none(), "the batch is complete");
+        assert_eq!(declarations_named(&behind, "Beacon")?, 1);
+        assert_eq!(declarations_named(&behind, "Arrived")?, 0);
+        assert_eq!(
+            validation.superseded_after(epoch),
+            Some(epoch + 1),
+            "the publication is marked behind the moved selection"
+        );
+        assert!(validation.locked_pending().covers_whole_workspace());
         let watcher = super::unwatched(root, &validation)?;
         let supervisor = tokio::spawn(super::run_index_supervisor(watcher, invalidations, context));
         let published = publication_matching(&state, &validation, &cold.digests).await;
         validation.cancellation.cancel();
         tokio::time::timeout(Duration::from_secs(5), supervisor).await??;
         assert_eq!(published_facts(published?.as_ref())?, cold);
+        Ok(())
+    }
+
+    /// A file appears after discovery and no observation reports it yet. The complete
+    /// batch still publishes what it selected under its own epoch, asks for the whole
+    /// workspace, and raises the stale signal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_selection_that_moved_unobserved_leaves_the_complete_batch_published() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub struct Beacon;\n")?;
+        let (context, _invalidations) = initial_preparation_context(root)?;
+        let validation = Arc::clone(&context.validation);
+        let state = Arc::clone(&context.published);
+        let initial = super::discover_initial_workspace(&context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        let epoch = validation.observed_epoch();
+        fs::write(root.join("new.rs"), "pub struct Arrived;\n")?;
+        let batch = complete_initial_batch(&context, initial);
+        let cancellation = validation.cancellation.clone();
+        let outcome =
+            tokio::task::spawn_blocking(move || super::prepare_initial_batch(&cancellation, batch))
+                .await??
+                .2;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let current = Arc::clone(&state.read().await.current);
+        assert_eq!(current.epoch, epoch, "the batch publishes its own epoch");
+        assert!(current.preparation.is_none(), "the batch is complete");
+        assert_eq!(declarations_named(&current, "Beacon")?, 1);
+        assert_eq!(declarations_named(&current, "Arrived")?, 0);
+        assert_eq!(validation.observed_epoch(), epoch + 1);
+        assert_eq!(validation.superseded_after(epoch), Some(epoch + 1));
+        assert!(
+            validation.locked_pending().covers_whole_workspace(),
+            "the moved selection is owed a whole capture"
+        );
         Ok(())
     }
 
@@ -12694,7 +12942,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn supervisor_dispatches_superseded_when_epoch_moves_before_acceptance() -> TestResult {
+    async fn supervisor_publishes_a_rebuild_whose_epoch_moved_before_its_capture() -> TestResult {
         let directory = pinned_workspace()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         let (validation, invalidations) =
@@ -12716,8 +12964,8 @@ pub(crate) mod tests {
 
         // One blocking slot, held by a placeholder so the supervisor's own rebuild for
         // the next epoch is forced to queue behind it - a deterministic gate between the
-        // supervisor capturing that epoch and `accept_rebuild` checking it, exactly where a
-        // second observation must land to supersede the rebuild.
+        // supervisor capturing that epoch and its capture starting, exactly where a
+        // second observation used to refuse the rebuild.
         let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
         let (release_sender, release_receiver) = std::sync::mpsc::sync_channel::<()>(0);
         let held_blocking = blocking.clone();
@@ -12755,25 +13003,17 @@ pub(crate) mod tests {
             .expect("held placeholder must accept release");
         held.await??;
 
-        // A sentinel operation through the same one-slot executor only completes once the
-        // supervisor's own queued rebuild has acquired, run, and released that slot -
-        // proving its `accept_rebuild` check (and therefore the Superseded verdict) already
-        // landed, without hoping a fixed sleep was long enough.
-        blocking
-            .run("sentinel", || Ok::<(), rift_server::RiftError>(()))
-            .await?;
-
-        let state = published.read().await;
-        let (snapshot, failure) = state.snapshot();
+        // The queued rebuild still captures. Nothing named moved since, so its candidate
+        // answers the later epoch as well and publishes under it.
+        let current = published_from(&validation, &published, first_epoch).await?;
         assert_eq!(
-            snapshot.epoch, startup_epoch,
-            "a superseded rebuild must publish nothing"
+            current.epoch, moved,
+            "the rebuild publishes under the moved epoch"
         );
         assert!(
-            failure.is_none(),
-            "a superseded rebuild must not record a failure either"
+            published.read().await.snapshot().1.is_none(),
+            "a rebuild behind the observation records no failure"
         );
-        drop(state);
 
         validation.cancellation.cancel();
         supervisor.await?;
@@ -13600,6 +13840,7 @@ pub(crate) mod tests {
             other_paths: Arc::default(),
             map_source_paths: Arc::default(),
             map_text_paths: Arc::default(),
+            progress: Arc::default(),
         };
         let SearchUnavailable::Unavailable {
             reason,

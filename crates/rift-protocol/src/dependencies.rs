@@ -659,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dependencies_table_parses_every_key_and_refuses_a_removed_one() {
+    fn test_dependencies_table_parses_every_key_and_refuses_an_unknown_member() {
         let table: DependenciesConfiguration = serde_json::from_value(json!({
             "resolution": "static",
             "packages": [
@@ -679,20 +679,9 @@ mod tests {
         );
         assert_eq!(table.command_timeout, Duration::from_millis(300_000));
         assert_eq!(table.violation(), None);
-        for removed in [
-            "enabled",
-            "include",
-            "exclude",
-            "package_bytes_max",
-            "package_size",
-            "index_size",
-            "package_files",
-        ] {
-            let refused = serde_json::from_value::<DependenciesConfiguration>(
-                json!({ removed: serde_json::Value::Null }),
-            );
-            assert!(refused.is_err(), "a removed key must be refused: {removed}");
-        }
+        let refused =
+            serde_json::from_value::<DependenciesConfiguration>(json!({ "unknown": true }));
+        assert!(refused.is_err(), "an unknown member must be refused");
     }
 
     #[test]
