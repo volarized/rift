@@ -236,12 +236,14 @@ outside the default branch's history, or selects releases when configured to do 
 each profile and `[mcp.extra]` project it serves as a child row named by its registration name.
 `rift index info --all` lists every project folder `rift mcp` serves from the current folder: the
 workspace, its worktrees, its profiles, each `[mcp.extra]` project, and that project's worktrees
-and profiles. Each row shows the server's indexing phase, file progress, recent rate and time left
-when the server reports them, the size of every file in the
-folder's `.rift/` state except the worktrees Rift checks out under `.rift/worktrees/`, and symbol
-and edge counts from the last recorded index publication. With `--all`, the header size adds the
-rows and each shared repository index once. Counts are unknown
-until the server or a sync publishes them. Sync needs the workspace's write lock.
+and profiles. Each row shows the server's indexing phase (`discovering`, `preparing`, or
+`assembling`), file progress, recent rate and time left when the server reports them, the size of
+every file in the folder's `.rift/` state except the worktrees Rift checks out under
+`.rift/worktrees/`, and symbol and edge counts. While a row indexes, the counts are the ones
+collected so far: symbols from each parsed batch, edges from the last assembled batch. Otherwise
+they come from the last recorded index publication. With `--all`, the header size adds the rows
+and each shared repository index once. A count reads `unknown` until something was counted. Sync
+needs the workspace's write lock.
 A detached sync writes errors to `.rift/index-sync.log`.
 
 Run [`rift index compact`](/docs/cli#rift-index-compact) while the workspace server is stopped. In Git repositories it deletes the
