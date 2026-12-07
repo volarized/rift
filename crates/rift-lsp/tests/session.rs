@@ -324,6 +324,194 @@ async fn reference_batch_sends_every_request_before_reading_reversed_answers() {
     join(task).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn outgoing_batch_keeps_answers_before_the_caller_deadline() {
+    let (_workspace, mut session, task) = started(|mut engine| async move {
+        engine.handshake(call_hierarchy_capabilities()).await;
+        engine.begin_progress().await;
+        engine.end_progress().await;
+        let mut requests = Vec::new();
+        for _ in 0..3 {
+            let (id, params) = engine.expect_request("callHierarchy/outgoingCalls").await;
+            requests.push((id, params));
+        }
+        for position in [2, 0] {
+            let (id, params) = &requests[position];
+            engine
+                .respond(
+                    id,
+                    json!([{
+                        "to": params["item"], "fromRanges": [zero_range()]
+                    }]),
+                )
+                .await;
+        }
+        let cancel = engine.next_message().await;
+        assert_eq!(cancel["method"], "$/cancelRequest");
+        assert_eq!(cancel["params"]["id"], requests[1].0);
+        engine.respond(&requests[1].0, Value::Null).await;
+        let (id, _) = engine
+            .expect_request("textDocument/prepareCallHierarchy")
+            .await;
+        engine.respond(&id, prepared_item()).await;
+        let (id, _) = engine.expect_request("shutdown").await;
+        engine.respond(&id, Value::Null).await;
+        engine.expect_request("exit").await;
+    })
+    .await;
+    let items = (0..3)
+        .map(|position| {
+            let mut item = prepared_item()[0].clone();
+            item["name"] = json!(format!("item{position}"));
+            serde_json::from_value(item).expect("hierarchy item")
+        })
+        .collect();
+    session.set_deadline(Some(tokio::time::Instant::now() + Duration::from_secs(1)));
+    let answers = session
+        .outgoing_calls_batch(items)
+        .await
+        .expect("partial batch answers");
+    assert_eq!(answers.len(), 3);
+    let expected = [0, 2].map(|position| {
+        let mut item = prepared_item()[0].clone();
+        item["name"] = json!(format!("item{position}"));
+        rift_lsp::BatchAnswer::Answered(
+            serde_json::from_value::<Vec<lsp_types::CallHierarchyOutgoingCall>>(json!([{
+                "to": item, "fromRanges": [zero_range()]
+            }]))
+            .expect("outgoing calls"),
+        )
+    });
+    assert_eq!(
+        answers,
+        vec![
+            expected[0].clone(),
+            rift_lsp::BatchAnswer::Expired,
+            expected[1].clone()
+        ]
+    );
+    assert!(session.is_intact());
+    assert!(!session.is_ended());
+    session.set_deadline(None);
+    assert_eq!(
+        session
+            .prepare_call_hierarchy(&path("next.rs"), Position::new(0, 0))
+            .await
+            .expect("following request"),
+        serde_json::from_value::<Vec<lsp_types::CallHierarchyItem>>(prepared_item())
+            .expect("prepared items")
+    );
+    session.shutdown().await;
+    join(task).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn outgoing_batch_retains_response_errors_before_the_deadline() {
+    for (response, expected) in [
+        (
+            json!({"result": {"invalid": true}}),
+            errors::lsp::engine_result_invalid::SLUG,
+        ),
+        (
+            json!({"error": {"code": -32603, "message": "refused"}}),
+            errors::lsp::engine_refused_terminal::SLUG,
+        ),
+        (
+            json!({"error": {"code": -32802, "message": "cancelled"}}),
+            errors::lsp::engine_refused_retryable::SLUG,
+        ),
+    ] {
+        let (_workspace, mut session, task) = started(|mut engine| async move {
+            engine.handshake(call_hierarchy_capabilities()).await;
+            let (answered, _) = engine.expect_request("callHierarchy/outgoingCalls").await;
+            let (pending, _) = engine.expect_request("callHierarchy/outgoingCalls").await;
+            let mut response = response;
+            response["jsonrpc"] = json!("2.0");
+            response["id"] = answered;
+            engine.send(&response).await;
+            let cancel = engine.next_message().await;
+            assert_eq!(cancel["method"], "$/cancelRequest");
+            assert_eq!(cancel["params"]["id"], pending);
+            let (id, _) = engine.expect_request("shutdown").await;
+            engine.respond(&id, Value::Null).await;
+            engine.expect_request("exit").await;
+        })
+        .await;
+        session.set_deadline(Some(tokio::time::Instant::now() + Duration::from_secs(1)));
+        let item =
+            serde_json::from_value::<lsp_types::CallHierarchyItem>(prepared_item()[0].clone())
+                .expect("item");
+        let error = session
+            .outgoing_calls_batch(vec![item.clone(), item])
+            .await
+            .expect_err("response failure survives timeout");
+        assert_eq!(error.slug(), expected);
+        assert!(session.is_intact());
+        session.set_deadline(None);
+        session.shutdown().await;
+        join(task).await;
+    }
+}
+
+#[tokio::test]
+async fn outgoing_batch_empty_answers_are_answered_slots() {
+    let (_workspace, mut session, task) = started(|mut engine| async move {
+        engine.handshake(call_hierarchy_capabilities()).await;
+        let (first, _) = engine.expect_request("callHierarchy/outgoingCalls").await;
+        let (second, _) = engine.expect_request("callHierarchy/outgoingCalls").await;
+        engine.respond(&second, json!([])).await;
+        engine.respond(&first, Value::Null).await;
+        let (id, _) = engine.expect_request("shutdown").await;
+        engine.respond(&id, Value::Null).await;
+        engine.expect_request("exit").await;
+    })
+    .await;
+    let item = serde_json::from_value::<lsp_types::CallHierarchyItem>(prepared_item()[0].clone())
+        .expect("item");
+    assert_eq!(
+        session
+            .outgoing_calls_batch(vec![item.clone(), item])
+            .await
+            .expect("complete answers"),
+        vec![
+            rift_lsp::BatchAnswer::Answered(Vec::new()),
+            rift_lsp::BatchAnswer::Answered(Vec::new())
+        ]
+    );
+    session.shutdown().await;
+    join(task).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn outgoing_batch_session_failures_remain_errors() {
+    for (failure, expected) in [
+        (0, errors::lsp::engine_timed_out::SLUG),
+        (1, errors::lsp::engine_connection_closed::SLUG),
+        (2, errors::lsp::engine_message_unreadable::SLUG),
+    ] {
+        let (_workspace, mut session, task) = started(move |mut engine| async move {
+            engine.handshake(call_hierarchy_capabilities()).await;
+            engine.expect_request("callHierarchy/outgoingCalls").await;
+            if failure == 1 {
+                return;
+            }
+            if failure == 2 {
+                engine.send_bytes(b"Content-Length: 1\r\n\r\n{").await;
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        })
+        .await;
+        let item = serde_json::from_value(prepared_item()[0].clone()).expect("item");
+        let error = session
+            .outgoing_calls_batch(vec![item])
+            .await
+            .expect_err("session failure");
+        assert_eq!(error.slug(), expected);
+        assert!(session.is_ended());
+        join(task).await;
+    }
+}
+
 #[tokio::test]
 async fn an_oversized_reference_batch_keeps_the_session_for_the_next_request() {
     let (_workspace, mut session, task) = started(|mut engine| async move {

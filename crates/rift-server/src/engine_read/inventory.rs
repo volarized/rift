@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use lsp_types::{CallHierarchyOutgoingCall, Location, Position};
 use rift_core::ProjectPath;
 use rift_error::RiftError;
-use rift_lsp::{EngineSession, LineIndex, PositionEncoding};
+use rift_lsp::{BatchAnswer, EngineSession, LineIndex, PositionEncoding};
 use rift_protocol::read::{
     EdgeKind, EdgeProvider, ReadWarning, SymbolFqdn, SymbolKind, TraversalDirection,
 };
@@ -574,6 +574,13 @@ async fn read_calls(
             .outgoing_calls_batch(chunk.iter().map(|(_, item)| item.clone()).collect())
             .await?;
         for ((position, _), calls) in chunk.iter().zip(answers) {
+            let BatchAnswer::Answered(calls) = calls else {
+                report.calls[*position].calls = None;
+                continue;
+            };
+            if report.calls[*position].calls.is_none() {
+                continue;
+            }
             report.charge(calls.len())?;
             let stored = report.calls[*position]
                 .calls

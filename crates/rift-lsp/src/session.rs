@@ -52,6 +52,7 @@ use tokio::time::Instant;
 use crate::capabilities::{Capabilities, glob_matches, offered};
 
 mod batch;
+pub use batch::BatchAnswer;
 mod edges;
 mod rust_declarations;
 mod rust_macro_expansion;
@@ -1409,7 +1410,8 @@ impl EngineSession {
     ///
     /// No request waits for its answer past `deadline`: a request still unanswered there
     /// is cancelled and fails with [`errors::lsp::engine_analyzing`](fn@errors::lsp::engine_analyzing), and the session
-    /// stays for the next request. A batch checks the deadline before each frame it
+    /// stays for the next request. Outgoing-call batches retain answered slots and mark
+    /// unanswered slots expired. A batch checks the deadline before each frame it
     /// writes, so the deadline never cuts a frame part-written.
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
