@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::{FileDigest, ProjectPath, SourceRange};
+use rift_core::{FileDigest, ProjectPath, ReferenceRole, SourceRange};
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol, StoredEdge};
 use rift_protocol::producer::FactProducer;
@@ -125,33 +125,35 @@ impl PackageAnalyzer {
             else {
                 continue;
             };
-            let Some(kind) = shape.kind(source.unit, row, target.object) else {
+            let Some(kinds) = shape.kinds(source.unit, row, target.object) else {
                 continue;
             };
-            let span = row.occurrence;
-            let key = (
-                &from.declaration.symbol,
-                &target.declaration.symbol,
-                &source.unit.unit,
-                span.start(),
-                span.end(),
-                kind,
-            );
-            if incumbent.contains(&key) {
-                continue;
+            for kind in kinds.iter().copied() {
+                let span = row.occurrence;
+                let key = (
+                    &from.declaration.symbol,
+                    &target.declaration.symbol,
+                    &source.unit.unit,
+                    span.start(),
+                    span.end(),
+                    kind,
+                );
+                if incumbent.contains(&key) {
+                    continue;
+                }
+                if report.edges.len() >= room {
+                    report.dropped_at_limit += 1;
+                    continue;
+                }
+                report.edges.push(edge(
+                    from.declaration,
+                    target.declaration,
+                    source.unit,
+                    span,
+                    kind,
+                    (producer, &publication.revision),
+                ));
             }
-            if report.edges.len() >= room {
-                report.dropped_at_limit += 1;
-                continue;
-            }
-            report.edges.push(edge(
-                from.declaration,
-                target.declaration,
-                source.unit,
-                span,
-                kind,
-                (producer, &publication.revision),
-            ));
         }
         report
     }
@@ -260,7 +262,7 @@ fn macro_targets<'a>(
 
 struct SourceShapes {
     names: BTreeSet<ByteRange>,
-    field_roles: BTreeMap<ByteRange, EdgeKind>,
+    field_roles: BTreeMap<ByteRange, Vec<EdgeKind>>,
     shorthand_fields: BTreeSet<ByteRange>,
     lexical_bindings: BTreeMap<ByteRange, Vec<StaticBinding>>,
     callees: BTreeSet<u64>,
@@ -281,6 +283,7 @@ impl SourceShapes {
         let mut names = BTreeSet::new();
         let mut real_calls = BTreeSet::new();
         let mut shorthand_fields = BTreeSet::new();
+        let mut access_fields = BTreeMap::new();
         let mut unavailable = Vec::new();
         let elements = document.syntax_elements();
         for element in elements {
@@ -295,6 +298,12 @@ impl SourceShapes {
             unavailable.push(blocked);
             if blocked || element.has_error {
                 continue;
+            }
+            if K::FieldIdentifier.matches(element.kind)
+                && let Some(parent) = element.parent.and_then(|index| elements.get(index))
+                && K::FieldExpression.matches(parent.kind)
+            {
+                access_fields.insert(parent.range, element.range);
             }
             if K::ShorthandFieldIdentifier.matches(element.kind)
                 || element
@@ -316,20 +325,31 @@ impl SourceShapes {
                 real_calls.insert(element.range);
             }
         }
-        let field_roles = facts
+        let mut field_roles: BTreeMap<_, Vec<_>> = facts
             .rust_field_sites()
             .iter()
             .map(|site| {
                 (
                     site.field,
-                    if site.literal.is_some() {
+                    vec![if site.literal.is_some() {
                         EdgeKind::Writes
                     } else {
                         EdgeKind::Reads
-                    },
+                    }],
                 )
             })
             .collect();
+        // Reuse the syntax collector's classification, including both roles for +=.
+        for reference in facts.references() {
+            if matches!(reference.role, ReferenceRole::Read | ReferenceRole::Write)
+                && let Some(field) = access_fields.get(&reference.target)
+            {
+                field_roles
+                    .entry(*field)
+                    .or_default()
+                    .push(crate::edge::role_kind(reference.role));
+            }
+        }
         let callees = facts
             .calls()
             .iter()
@@ -353,12 +373,12 @@ impl SourceShapes {
         })
     }
 
-    fn kind(
+    fn kinds(
         &self,
         unit: &PackageSourceUnit,
         row: &RustLspMacroReference<'_>,
         target: &Symbol,
-    ) -> Option<EdgeKind> {
+    ) -> Option<&[EdgeKind]> {
         let range = row.occurrence;
         let bytes = ByteRange {
             start: range.start(),
@@ -373,24 +393,22 @@ impl SourceShapes {
             {
                 return None;
             }
-            let role = self.field_roles.get(&bytes).copied()?;
+            let roles = self.field_roles.get(&bytes)?.as_slice();
+            let [role] = roles else {
+                return None;
+            };
             return self
-                .shorthand_companion(unit, &target.name, range, companion, role)
-                .then_some(role);
+                .shorthand_companion(unit, &target.name, range, companion, *role)
+                .then_some(roles);
         }
         if RustSymbolKind::Field.matches(&target.kind.0) {
-            Some(
-                self.field_roles
-                    .get(&bytes)
-                    .copied()
-                    .unwrap_or(EdgeKind::References),
-            )
+            self.field_roles.get(&bytes).map(Vec::as_slice)
         } else if RustSymbolKind::Variant.matches(&target.kind.0)
             && self.callees.contains(&range.end())
         {
-            Some(EdgeKind::Calls)
+            Some(&[EdgeKind::Calls])
         } else {
-            Some(EdgeKind::References)
+            Some(&[EdgeKind::References])
         }
     }
 
@@ -769,6 +787,12 @@ pub mod api {
     define_type!(Produced);
     pub fn make() -> Produced { Produced { value: 7 } }
     pub fn read() -> u8 { make().value }
+    pub fn write() { let mut p = make(); p.value = 1; }
+    pub fn compound() { let mut p = make(); p.value += 1; }
+    pub struct Ordinary { pub value: u8 }
+    pub fn ordinary_read(q: Ordinary) -> u8 { q.value }
+    pub fn ordinary_write(mut q: Ordinary) { q.value = 1; }
+    pub fn ordinary_compound(mut q: Ordinary) { q.value += 1; }
 }";
 
     fn static_range(context: &str, name: &str) -> SourceRange {
@@ -800,10 +824,19 @@ pub mod api {
             target_name: static_range("value: u8", "value"),
             lexical_companion: None,
         };
-        let uncovered = observed("make().value");
+        let uncovered = [
+            (observed("make().value"), "read", vec![EdgeKind::Reads]),
+            (observed("p.value = 1"), "write", vec![EdgeKind::Writes]),
+            (
+                observed("p.value += 1"),
+                "compound",
+                vec![EdgeKind::Reads, EdgeKind::Writes],
+            ),
+        ];
+        let observations = uncovered.each_ref().map(|(row, _, _)| *row);
         let checked = PackageAnalyzer::rust_lsp_macro_reference_edges(
             &publication,
-            &[uncovered],
+            &observations,
             &producer(),
             limits,
         );
@@ -821,25 +854,38 @@ pub mod api {
             })
             .collect::<Vec<_>>();
         let root = "rift://symbol/cargo/beacon/~/rust/beacon/api";
-        assert!(
-            publication.edges.iter().all(|edge| {
-                edge.to.as_str() != format!("{root}#Produced/value")
-                    || edge.occurrence.as_ref().is_none_or(|occurrence| {
-                        (occurrence.range.start, occurrence.range.end)
-                            != (uncovered.occurrence.start(), uncovered.occurrence.end())
-                    })
-            }),
-            "static resolution leaves the field access uncovered"
-        );
-        assert_eq!(
-            edges,
-            [(
-                vec![EdgeKind::References],
-                format!("{root}#read"),
-                format!("{root}#Produced/value"),
-                (uncovered.occurrence.start(), uncovered.occurrence.end()),
-            )]
-        );
+        let mut expected = Vec::new();
+        for (row, function, kinds) in uncovered {
+            assert!(
+                publication.edges.iter().all(|edge| {
+                    edge.to.as_str() != format!("{root}#Produced/value")
+                        || edge.occurrence.as_ref().is_none_or(|occurrence| {
+                            (occurrence.range.start, occurrence.range.end)
+                                != (row.occurrence.start(), row.occurrence.end())
+                        })
+                }),
+                "static resolution leaves the {function} field access uncovered"
+            );
+            let ordinary = publication
+                .edges
+                .iter()
+                .filter(|edge| {
+                    edge.from.as_str() == format!("{root}#ordinary_{function}")
+                        && edge.to.as_str() == format!("{root}#Ordinary/value")
+                })
+                .flat_map(|edge| edge.kinds.iter().copied())
+                .collect::<Vec<_>>();
+            assert_eq!(ordinary, kinds, "ordinary {function} control");
+            for kind in kinds {
+                expected.push((
+                    vec![kind],
+                    format!("{root}#{function}"),
+                    format!("{root}#Produced/value"),
+                    (row.occurrence.start(), row.occurrence.end()),
+                ));
+            }
+        }
+        assert_eq!(edges, expected);
         let covered = PackageAnalyzer::rust_lsp_macro_reference_edges(
             &publication,
             &[observed("value: 7")],
