@@ -83,8 +83,7 @@ pub(super) fn prepare(
         return super::PreparedModule::default();
     };
     let mut closed = true;
-    let mut anchors = BTreeMap::new();
-    let mut macro_items = BTreeMap::new();
+    let (mut anchors, mut macro_items) = (BTreeMap::new(), BTreeMap::new());
     let (mut requested, mut globs) = (Vec::new(), reexports::Globs::default());
     let mut routes = shared::Routes::default();
     let mut declaring = BTreeMap::<String, Vec<(String, Declaring)>>::new();
