@@ -51,8 +51,7 @@ enum Scope {
 /// Separates physical lexical groups by their first declaration ordinal. With `one_function`,
 /// only names whose declarations share one owner qualify: their container, which is any
 /// declaration with a body (a function, method, namespace, class or initializer) holding them
-/// at any callback depth, or for a module name the function or module around its outermost
-/// declaration.
+/// at any callback depth, or for a module name the module.
 pub(in crate::analyzer::module::typescript) fn private_local_identities(
     file: &SelectedFile<'_>,
     anchors: &BTreeMap<String, SymbolFqdn>,
@@ -1383,9 +1382,8 @@ impl<'source> FileScopes<'source> {
     /// Whether one owner holds every declaration, so its callbacks' locals split by lexical
     /// scope. A name's container owns it: any declaration with a body (a function, method,
     /// namespace, class or initializer), whose body holds the declarations at any callback
-    /// depth. A module name belongs to the function, or the
-    /// module, around its outermost declaration, so its nested shadows share that owner while
-    /// sibling module callbacks keep their separate owners.
+    /// depth. A module name belongs to the module, so locals of sibling module callbacks split
+    /// by lexical scope as they do in an entry module.
     fn share_one_function(&self, syntax: &SyntaxFacts, declarations: &[&SyntaxSymbol]) -> bool {
         let scopes = declarations
             .iter()
@@ -1404,24 +1402,7 @@ impl<'source> FileScopes<'source> {
                 .filter(|owner| owner.qualified_name == container && owner.body_range.is_some())
                 .map(|owner| owner.item_range)
                 .find(|owner| scopes.iter().all(|scope| owner.encloses(*scope))),
-            None => scopes
-                .iter()
-                .max_by_key(|scope| scope.end - scope.start)
-                .map(|anchor| {
-                    syntax
-                        .static_facts()
-                        .into_iter()
-                        .flat_map(|facts| {
-                            facts
-                                .function_scopes()
-                                .iter()
-                                .copied()
-                                .chain(facts.function_values().iter().map(|(_, scope)| *scope))
-                        })
-                        .filter(|function| function.encloses(*anchor))
-                        .min_by_key(|function| function.end - function.start)
-                        .unwrap_or(self.source)
-                }),
+            None => Some(self.source),
         };
         owner.is_some_and(|owner| scopes.iter().all(|scope| owner.encloses(*scope)))
     }

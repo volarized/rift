@@ -773,12 +773,47 @@ function build() { if (cond) return { part: 1 }; return { part: 2 } }
 module.exports = { A, B, F };
 ";
 
+/// Each declaration of `name` under `module`: its last identity segment, range, and source.
+fn local_rows(
+    analysis: &PackageAnalysis,
+    module: &str,
+    name: &str,
+) -> Vec<(String, u64, u64, String)> {
+    let publication = analysis.publication();
+    let mut rows = publication
+        .declarations
+        .iter()
+        .filter_map(|row| {
+            let path = spelled(row.symbol.as_str());
+            let last = path.last()?;
+            (path.len() == 2 && path[0] == module && last.split('#').next() == Some(name)).then(
+                || {
+                    (
+                        last.clone(),
+                        row.range.start,
+                        row.range.end,
+                        row.source.clone(),
+                    )
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
 #[test]
-fn a_name_declared_in_several_scopes_takes_no_identity() {
+fn sibling_module_callbacks_give_their_locals_entry_identities() {
     let analysis = analyze(MAIN, &[("index.js", ""), ("lib/k.js", REPEATED)]);
+    let helpers: Vec<(String, u64, u64, String)> = vec![
+        ("helper#0".into(), 17, 37, "function helper() {}".into()),
+        ("helper#1".into(), 63, 73, "helper = 1".into()),
+    ];
+    assert_eq!(local_rows(&analysis, "beacon/lib/k.js", "helper"), helpers);
+    let entry = analyze(MAIN, &[("index.js", REPEATED)]);
+    assert_eq!(local_rows(&entry, "beacon", "helper"), helpers);
     let counted = counted(&analysis, "beacon/lib/k.js");
     for name in [
-        "helper",
         "dup",
         "dup/secret",
         "dup/block",
@@ -805,7 +840,7 @@ fn a_name_declared_in_several_scopes_takes_no_identity() {
     ] {
         assert_eq!(counted.get(name), Some(&count), "{name} {counted:?}");
     }
-    for name in ["helper", "dup", "secret", "block", "s"] {
+    for name in ["dup", "secret", "block", "s"] {
         assert!(
             analysis
                 .publication()
@@ -1616,7 +1651,7 @@ fn repeated_typescript_bindings_keep_their_admitted_callback_scopes() {
         .collect::<Vec<_>>();
     assert_eq!(markers.len(), 2);
     let mut owners = BTreeSet::new();
-    for (ordinal, spelling) in ["const marker = prepare()", "const marker = prepare() + 1"]
+    for (ordinal, spelling) in ["marker = prepare()", "marker = prepare() + 1"]
         .into_iter()
         .enumerate()
     {
@@ -1697,7 +1732,7 @@ suite(() => {
         .into_iter()
         .enumerate()
     {
-        let written = format!("const marker = {expression}");
+        let written = format!("marker = {expression}");
         let expected = format!("marker#{ordinal}");
         let (object, id) = bindings
             .iter()
@@ -1749,13 +1784,16 @@ suite(() => {
 }
 
 #[test]
-fn repeated_typescript_bindings_refuse_incomplete_callback_groups() {
+fn repeated_typescript_bindings_take_entry_identities_in_every_callback_group() {
     let missing_owner = CALLBACK_BINDINGS.replace("prepare() + 1", "4");
     let unsupported = CALLBACK_BINDINGS.replace(
         "const marker = prepare() + 1; return marker;",
         "function marker() { return prepare() + 1; } return marker();",
     );
-    for source in [&missing_owner, &unsupported] {
+    for (source, second) in [
+        (&missing_owner, "marker = 4"),
+        (&unsupported, "function marker() { return prepare() + 1; }"),
+    ] {
         let found = analyze(
             CALLBACK_MANIFEST,
             &[
@@ -1763,13 +1801,27 @@ fn repeated_typescript_bindings_refuse_incomplete_callback_groups() {
                 ("lib/check.ts", source),
             ],
         );
-        assert!(
-            found
-                .publication()
-                .objects
-                .iter()
-                .all(|object| object.name != "marker" || object.fqdn.is_none())
+        let expected = [("marker#0", "marker = prepare()"), ("marker#1", second)]
+            .into_iter()
+            .map(|(identity, written)| {
+                let start = u64::try_from(source.find(written).expect("written binding"))
+                    .expect("source offset");
+                let end = start + u64::try_from(written.len()).expect("source length");
+                (identity.to_owned(), start, end, written.to_owned())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            local_rows(&found, "beacon/lib/check.ts", "marker"),
+            expected
         );
+        let entry = analyze(
+            r#"{"name":"beacon","version":"1.0.0","main":"./index.js","types":"./lib/check.ts","type":"module"}"#,
+            &[
+                ("index.js", "export function prepare() { return 3; }"),
+                ("lib/check.ts", source),
+            ],
+        );
+        assert_eq!(local_rows(&entry, "beacon", "marker"), expected);
     }
 }
 

@@ -8988,6 +8988,30 @@ fn secondary_commonjs_function_refuses_unchecked_array_receivers() {
     }
 }
 
+/// Exact function declarations, excluding the separate parameter declarations.
+fn configured_function_rows(analysis: &PackageAnalysis) -> Vec<(String, u64, u64, String)> {
+    let mut configured = analysis
+        .publication()
+        .declarations
+        .iter()
+        .filter(|row| {
+            declaration_contains(row.symbol.as_str(), "configure")
+                && row.syntax_element_kind.as_deref()
+                    == Some(rift_syntax::EcmaScriptNodeKind::FunctionDeclaration.as_str())
+        })
+        .map(|row| {
+            (
+                row.symbol.as_str().to_owned(),
+                row.range.start,
+                row.range.end,
+                row.source.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    configured.sort();
+    configured
+}
+
 #[test]
 fn secondary_commonjs_callbacks_keep_separate_private_return_functions() {
     const SOURCE: &str = concat!(
@@ -9052,12 +9076,40 @@ fn secondary_commonjs_callbacks_keep_separate_private_return_functions() {
         declaration_ends_with(row.symbol.as_str(), "top/folder") && row.source == "folder: input"
     }));
 
+    // Without returned objects, each callback's function still takes its own identity, as in
+    // an entry module.
     let unproved = SOURCE.replace("return { folder: root };", "return root;");
     let contrast = analyze(&unproved);
-    assert!(!contrast.publication().declarations.iter().any(|row| {
-        row.source.starts_with("function configure(")
-            && declaration_contains(row.symbol.as_str(), "configure")
-    }));
+    let entry = fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        vec![("index.js", unproved.as_str())],
+        None,
+        Some(("package.json", MANIFEST)),
+    )
+    .expect("entry CommonJS callbacks");
+    for (analysis, module) in [
+        (
+            &contrast,
+            "rift://symbol/npm/beacon/~/javascript/beacon/worker.js",
+        ),
+        (&entry, "rift://symbol/npm/beacon/~/javascript/beacon"),
+    ] {
+        let written = "function configure(root) { return root; }";
+        let expected = unproved
+            .match_indices(written)
+            .enumerate()
+            .map(|(ordinal, (start, _))| {
+                let start = u64::try_from(start).expect("source offset");
+                (
+                    format!("{module}#configure%23{ordinal}"),
+                    start,
+                    start + u64::try_from(written.len()).expect("source length"),
+                    written.to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(configured_function_rows(analysis), expected);
+    }
 }
 
 #[test]
