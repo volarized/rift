@@ -9,6 +9,7 @@ use rift_protocol::read::{
 };
 
 use crate::markdown::MarkdownFacts;
+use crate::rust::{RustGrammarSyntaxKind, RustSymbolKind};
 
 mod retained_size;
 mod syntax_element_places;
@@ -148,7 +149,7 @@ impl SyntaxSymbol {
     /// Whether this Rust impl owns a structural self type captured from syntax.
     #[must_use]
     pub fn is_rust_structural_impl(&self) -> bool {
-        self.kind == "impl_item" && self.rust_structural_impl
+        RustSymbolKind::Impl.matches(self.kind) && self.rust_structural_impl
     }
 
     /// Whether this is the physical name of a Python parameter.
@@ -250,17 +251,17 @@ impl SyntaxSymbol {
     /// Whether this is a selected Cargo library's physical source root.
     #[must_use]
     pub fn is_rust_library_root(&self) -> bool {
-        self.kind == "module"
+        RustSymbolKind::Module.matches(self.kind)
             && self.qualified_name == "."
-            && self.syntax_element_kind == Some("source_file")
+            && self.syntax_element_kind == Some(RustGrammarSyntaxKind::SourceFile.as_str())
     }
 
     /// Whether this is the checked source file of an out-of-line Rust module.
     #[must_use]
     pub fn is_rust_module_source(&self) -> bool {
-        self.kind == "module"
+        RustSymbolKind::Module.matches(self.kind)
             && self.qualified_name == ".."
-            && self.syntax_element_kind == Some("source_file")
+            && self.syntax_element_kind == Some(RustGrammarSyntaxKind::SourceFile.as_str())
     }
 
     /// Whether this parameter belongs to an authored JavaScript method.
@@ -395,8 +396,8 @@ impl SyntaxSymbol {
     /// Whether a checked local macro emits a method at this written name.
     #[must_use]
     pub fn is_rust_macro_method(&self) -> bool {
-        self.kind == "function"
-            && self.syntax_element_kind == Some("identifier")
+        RustSymbolKind::Function.matches(self.kind)
+            && self.syntax_element_kind == Some(RustGrammarSyntaxKind::Identifier.as_str())
             && self.container.is_some()
             && self.name_range == Some(self.item_range)
     }
@@ -733,18 +734,21 @@ impl SyntaxDocument {
             syntax_elements
                 .iter()
                 .filter(|syntax_element| {
-                    syntax_element.kind == "macro_invocation"
+                    RustGrammarSyntaxKind::MacroInvocation.matches(syntax_element.kind)
                         && syntax_element
                             .parent
                             .and_then(|parent| syntax_elements.get(parent))
                             .is_some_and(|parent| {
-                                (parent.kind == "source_file" && parent.parent.is_none())
-                                    || (parent.kind == "expression_statement"
+                                (RustGrammarSyntaxKind::SourceFile.matches(parent.kind)
+                                    && parent.parent.is_none())
+                                    || (RustGrammarSyntaxKind::ExpressionStatement
+                                        .matches(parent.kind)
                                         && parent
                                             .parent
                                             .and_then(|root| syntax_elements.get(root))
                                             .is_some_and(|root| {
-                                                root.kind == "source_file" && root.parent.is_none()
+                                                RustGrammarSyntaxKind::SourceFile.matches(root.kind)
+                                                    && root.parent.is_none()
                                             }))
                             })
                 })
@@ -1027,8 +1031,8 @@ impl SyntaxFacts {
             qualified_name: qualified.to_owned(),
             container: None,
             name: name.to_owned(),
-            kind: "module",
-            syntax_element_kind: Some("source_file"),
+            kind: RustSymbolKind::Module.as_str(),
+            syntax_element_kind: Some(RustGrammarSyntaxKind::SourceFile.as_str()),
             kinds: vec![SymbolKind::Module],
             visibility: None,
             range,

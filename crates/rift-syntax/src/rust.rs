@@ -85,22 +85,16 @@ impl RustSymbolKind {
     pub const ENUM: &'static str = Self::Enum.as_str();
     /// Authored symbol-kind spelling for patterns.
     pub const UNION: &'static str = Self::Union.as_str();
-
     /// Authored symbol-kind spelling for patterns.
     pub const FIELD: &'static str = Self::Field.as_str();
-
     /// Authored symbol-kind spelling for patterns.
     pub const EXTERN_TYPE: &'static str = Self::ExternType.as_str();
-
     /// Authored symbol-kind spelling for patterns.
     pub const CONSTANT: &'static str = Self::Constant.as_str();
-
     /// Authored symbol-kind spelling for patterns.
     pub const IMPL: &'static str = Self::Impl.as_str();
-
     /// Authored symbol-kind spelling for patterns.
     pub const VARIANT: &'static str = Self::Variant.as_str();
-
     /// Authored symbol-kind spelling for patterns.
     pub const PARAMETER_BINDING: &'static str = Self::ParameterBinding.as_str();
 
@@ -454,6 +448,8 @@ grammar_kinds! {
     UseList => "use_list",
     /// Grammar node `use_wildcard`.
     UseWildcard => "use_wildcard",
+    /// Grammar node `where_clause`.
+    WhereClause => "where_clause",
     /// Grammar node `where_predicate`.
     WherePredicate => "where_predicate",
     /// Grammar node `binary_expression`.

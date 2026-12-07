@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::{ByteRange, SyntaxElement};
+use crate::rust::{RustGrammarSyntaxKind, RustKeyword};
 
 pub(super) fn capture(
     source: &str,
@@ -32,7 +33,7 @@ pub(super) fn capture(
         let previous_index = previous.insert(parent_index, index);
         let Some(parent) = syntax_elements
             .get(parent_index)
-            .filter(|syntax_element| syntax_element.kind == "token_tree")
+            .filter(|syntax_element| RustGrammarSyntaxKind::TokenTree.matches(syntax_element.kind))
         else {
             continue;
         };
@@ -47,7 +48,7 @@ pub(super) fn capture(
             unknown.insert(index);
         }
         if let Some(functions) = functions.as_mut()
-            && syntax_element.kind == "token_tree"
+            && RustGrammarSyntaxKind::TokenTree.matches(syntax_element.kind)
         {
             capture_function(
                 source,
@@ -58,7 +59,7 @@ pub(super) fn capture(
                 (&mut work, &mut token_work),
             );
         }
-        if syntax_element.kind != "identifier" {
+        if !RustGrammarSyntaxKind::Identifier.matches(syntax_element.kind) {
             continue;
         }
         let start = previous_index.map_or(parent.range.start.saturating_add(1), |index| {
@@ -79,8 +80,8 @@ pub(super) fn capture(
             && !invocation.has_error
         {
             let trimmed = prefix.trim();
-            let public = trimmed == "pub fn";
-            if public || trimmed == "fn" {
+            let public = RustKeyword::PubFn.matches(trimmed);
+            if public || RustKeyword::Fn.matches(trimmed) {
                 let leading = prefix.len() - prefix.trim_start().len();
                 if let Some(start) = u64::try_from(leading)
                     .ok()
@@ -123,13 +124,18 @@ fn capture_module(
     modules: &mut Vec<ByteRange>,
 ) {
     let Some(keyword) = prefix
-        .strip_suffix("mod ")
-        .or_else(|| prefix.trim_end().strip_suffix("mod"))
+        .strip_suffix(' ')
+        .and_then(|prefix| prefix.strip_suffix(RustKeyword::Mod.as_str()))
+        .or_else(|| prefix.trim_end().strip_suffix(RustKeyword::Mod.as_str()))
     else {
         return;
     };
     let before = keyword.trim();
-    if !["", ";", "pub", ";pub", "; pub"].contains(&before) {
+    if !matches!(before, "" | ";" | RustKeyword::PUB)
+        && !before
+            .strip_prefix(';')
+            .is_some_and(|rest| RustKeyword::Pub.matches(rest.strip_prefix(' ').unwrap_or(rest)))
+    {
         return;
     }
     let Some(tail) = text(
@@ -145,7 +151,9 @@ fn capture_module(
     if !tail.trim_start().starts_with(';') {
         return;
     }
-    let leading = prefix.find("mod").unwrap_or(prefix.len());
+    let leading = prefix
+        .find(RustKeyword::Mod.as_str())
+        .unwrap_or(prefix.len());
     let Some(start) = start.checked_add(u64::try_from(leading).unwrap_or(u64::MAX)) else {
         return;
     };
@@ -291,7 +299,14 @@ impl<'source> Context<'source> {
             return false;
         };
         let visibility = prefix[boundary..].split_whitespace().collect::<String>();
-        ["", "pub", "pub(crate)", "pub(self)", "pub(super)"].contains(&visibility.as_str())
+        [
+            "",
+            RustKeyword::Pub.as_str(),
+            RustKeyword::PubCrate.as_str(),
+            RustKeyword::PubSelf.as_str(),
+            RustKeyword::PubSuper.as_str(),
+        ]
+        .contains(&visibility.as_str())
     }
 
     fn scan(&mut self, prefix: &str) -> bool {
@@ -441,7 +456,7 @@ fn module_name(source: &str, module: ByteRange) -> bool {
         return false;
     };
     let Some(name) = item
-        .strip_prefix("mod")
+        .strip_prefix(RustKeyword::Mod.as_str())
         .and_then(|rest| rest.strip_suffix(';'))
     else {
         return false;
@@ -561,33 +576,34 @@ fn anonymous_gap(value: &str) -> bool {
             // Exact unnamed tokens in tree-sitter-rust's token_tree grammar.
             if !matches!(
                 &rest[..length],
-                "as" | "async"
-                    | "await"
-                    | "break"
-                    | "const"
-                    | "continue"
-                    | "default"
-                    | "enum"
-                    | "fn"
-                    | "for"
-                    | "gen"
-                    | "if"
-                    | "impl"
-                    | "let"
-                    | "loop"
-                    | "match"
-                    | "mod"
-                    | "pub"
-                    | "return"
-                    | "static"
-                    | "struct"
-                    | "trait"
-                    | "type"
-                    | "union"
-                    | "unsafe"
-                    | "use"
-                    | "where"
-                    | "while"
+                RustKeyword::AS
+                    | RustKeyword::ASYNC
+                    | RustKeyword::AWAIT
+                    | RustKeyword::BREAK
+                    | RustKeyword::CONST
+                    | RustKeyword::CONTINUE
+                    | RustKeyword::DEFAULT
+                    | RustKeyword::ENUM
+                    | RustKeyword::FN
+                    | RustKeyword::FOR
+                    | RustKeyword::GEN
+                    | RustKeyword::IF
+                    | RustKeyword::IMPL
+                    | RustKeyword::LET
+                    | RustKeyword::LOOP
+                    | RustKeyword::MATCH
+                    | RustKeyword::MOD
+                    | RustKeyword::PUB
+                    | RustKeyword::RETURN
+                    | RustKeyword::STATIC
+                    | RustKeyword::STRUCT
+                    | RustKeyword::TRAIT
+                    | RustKeyword::TYPE
+                    | RustKeyword::UNION
+                    | RustKeyword::UNSAFE
+                    | RustKeyword::USE
+                    | RustKeyword::WHERE
+                    | RustKeyword::WHILE
             ) {
                 return false;
             }
@@ -795,16 +811,18 @@ pub(super) fn capture_scope(
     has_errors: bool,
 ) -> Option<Vec<super::Scope>> {
     syntax_elements.iter().find(|syntax_element| {
-        syntax_element.kind == "source_file" && syntax_element.parent.is_none()
+        RustGrammarSyntaxKind::SourceFile.matches(syntax_element.kind)
+            && syntax_element.parent.is_none()
     })?;
     let mut rows = BTreeMap::<usize, (ByteRange, Vec<ByteRange>, bool)>::new();
     for (index, syntax_element) in syntax_elements.iter().enumerate() {
-        let root = syntax_element.kind == "source_file" && syntax_element.parent.is_none();
-        let module = syntax_element.kind == "declaration_list"
+        let root = RustGrammarSyntaxKind::SourceFile.matches(syntax_element.kind)
+            && syntax_element.parent.is_none();
+        let module = RustGrammarSyntaxKind::DeclarationList.matches(syntax_element.kind)
             && syntax_element
                 .parent
                 .and_then(|parent| syntax_elements.get(parent))
-                .is_some_and(|parent| parent.kind == "mod_item");
+                .is_some_and(|parent| RustGrammarSyntaxKind::ModItem.matches(parent.kind));
         if root || module {
             // The parsed root starts at the first token; the scope is the whole file.
             let range = if root {
@@ -967,8 +985,11 @@ fn function_header(
     }) {
         return false;
     }
-    let offset = usize::from(rows.first().is_some_and(|(_, value)| *value == "pub"));
-    if rows.get(offset).map(|(_, value)| *value) != Some("fn")
+    let offset = usize::from(
+        rows.first()
+            .is_some_and(|(_, value)| RustKeyword::Pub.matches(value)),
+    );
+    if rows.get(offset).map(|(_, value)| *value) != Some(RustKeyword::Fn.as_str())
         || rows.get(offset + 1).map(|(range, _)| *range) != Some(name)
     {
         return false;
@@ -981,7 +1002,9 @@ fn function_header(
 }
 
 pub(super) fn function_header_tokens(input: &[&str]) -> bool {
-    if input.first() != Some(&"fn") || input.get(1).is_none_or(|value| !identifier(value)) {
+    if input.first() != Some(&RustKeyword::Fn.as_str())
+        || input.get(1).is_none_or(|value| !identifier(value))
+    {
         return false;
     }
     let mut input = &input[2..];
@@ -1008,7 +1031,7 @@ pub(super) fn function_header_tokens(input: &[&str]) -> bool {
     if consume(&mut input, "-") && (!consume(&mut input, ">") || !type_path(&mut input)) {
         return false;
     }
-    if consume(&mut input, "where") {
+    if consume(&mut input, RustKeyword::Where.as_str()) {
         loop {
             if !type_path(&mut input) || !consume(&mut input, ":") {
                 return false;
