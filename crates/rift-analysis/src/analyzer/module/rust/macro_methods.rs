@@ -12,7 +12,7 @@ use rift_syntax::{
 
 use super::super::{PreparedModule, SelectedFile};
 use super::configuration::Configurations;
-use super::macros::{consume, group, inert_attribute, text_range};
+use super::macros::{consume, group, inert_attribute, module_shadows_macros, text_range};
 use super::{Modules, source_identifier};
 
 pub(super) fn retain(
@@ -206,11 +206,15 @@ fn collect(
             attributes.push(row.range);
             continue;
         }
+        let has_attributes = !attributes.is_empty();
         let plain = attributes
             .iter()
             .all(|range| inert_attribute(file.source, *range));
         attributes.clear();
         match row.kind {
+            K::MOD_ITEM if module_shadows_macros(rows, index, has_attributes) => {
+                definitions.clear();
+            }
             K::MACRO_DEFINITION => {
                 let Some(name) = children[index]
                     .iter()

@@ -1604,3 +1604,57 @@ fn package_refuses_wider_or_shadowed_reexports_in_nested_inline_rust_modules() {
         );
     }
 }
+
+#[test]
+fn package_rust_macro_methods_clear_definitions_after_macro_use_modules() {
+    for module in [
+        "#[macro_use] mod m { macro_rules! methods { ($($name:ident => $value:literal;)*) => {}; } }",
+        "#[macro_use] mod m;",
+    ] {
+        let source = format!(
+            r"
+pub struct Clock;
+macro_rules! methods {{
+    ($($name:ident => $value:literal;)*) => {{
+        $(pub fn $name(&self) -> u8 {{ $value }})*
+    }};
+}}
+{module}
+impl Clock {{ methods! {{ hour => 7; }} }}
+pub fn read(clock: &Clock) -> u8 {{ clock.hour() }}"
+        );
+        let analysis = analyze_rust_root(
+            vec![
+                ("src/lib.rs", &source),
+                (
+                    "src/m.rs",
+                    "macro_rules! methods { ($($name:ident => $value:literal;)*) => {}; }",
+                ),
+            ],
+            MANIFEST,
+        );
+        let publication = analysis.publication();
+        assert!(publication.objects.iter().all(|object| {
+            !object
+                .fqdn
+                .as_ref()
+                .is_some_and(|id| id.as_str().ends_with("#Clock/hour"))
+        }));
+        assert!(
+            publication
+                .declarations
+                .iter()
+                .all(|row| !row.symbol.as_str().ends_with("#Clock/hour"))
+        );
+        assert!(
+            publication
+                .edges
+                .iter()
+                .all(|edge| !edge.kinds.contains(&EdgeKind::Calls)
+                    || !edge.to.as_str().ends_with("#Clock/hour"))
+        );
+        publication
+            .validate_facts()
+            .expect("valid shadowed methods");
+    }
+}
