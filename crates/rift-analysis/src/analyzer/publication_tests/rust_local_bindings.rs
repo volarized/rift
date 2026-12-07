@@ -54,6 +54,165 @@ fn declaration_at<'publication>(
         .expect("physical declaration")
 }
 
+const OR_PATTERN_TUPLES: [&str; 10] = [
+    "match r { Ok((a, b)) | Err((a, b)) => a + b }",
+    "let (Ok((a, b)) | Err((b, a))) = r; a + b",
+    "match r { | /* first */ Ok((a, b)) | Err((a, b)) | Ok((b, a)) => a + b }",
+    "if let Ok((a, b)) | Err((a, b)) = r { a + b } else { 0 }",
+    "while let Ok((a, b)) | Err((a, b)) = r { return a + b; } 0",
+    "match r { Ok((a, b)) | Err((b, a)) => a + b }",
+    "match (r, 0) { (Ok((a, b)) | Err((b, a)), _) => a + b }",
+    "match Some(r) { Some(Ok((a, b)) | Err((b, a))) => a + b, None => 0 }",
+    "match r { Ok((a, 0)) | Err((0, a)) => a + a, _ => 0 }",
+    "match r { Ok((a, b)) | Err((b, a)) if a > 0 => a + b, _ => 0 }",
+];
+const OR_PATTERN_SCALARS: [&str; 8] = [
+    "match r { Ok(a) | Err(a) => a + a }",
+    "match r { Ok(ref a) | Err(ref a) => a + a }",
+    "match r { Ok(mut a) | Err(mut a) => a + a }",
+    "match r { Ok(a @ 0..=255) | Err(a @ 0..=255) => a + a }",
+    "match (r, r) { (Ok(a) | Err(a), Ok(b) | Err(b)) => a + b }",
+    "if let Ok(a) | Err(a) = r { a + a } else { 0 }",
+    "while let Ok(a) | Err(a) = r { return a + a; } 0",
+    "match Some(r) { Some(Ok(a) | Err(a)) => a + a, None => 0 }",
+];
+const OR_PATTERN_STRUCTS: [&str; 5] = [
+    "match r { Ok(Panel { a, b }) | Err(Panel { a, b }) => a + b }",
+    "if let Ok(Panel { a, b }) | Err(Panel { a, b }) = r { a + b } else { 0 }",
+    "while let Ok(Panel { a, b }) | Err(Panel { a, b }) = r { return a + b; } 0",
+    "match r { Ok(Panel { a, b }) | Err(Panel { a: b, b: a }) => a + b }",
+    "match r { Ok(Panel { a: a, b: b }) | Err(Panel { a: b, b: a }) => a + b }",
+];
+
+#[test]
+fn package_rust_or_pattern_bindings_share_one_target_per_name() {
+    for (input, statement) in OR_PATTERN_TUPLES
+        .into_iter()
+        .map(|statement| ("(u8, u8)", statement))
+        .chain(
+            OR_PATTERN_SCALARS
+                .into_iter()
+                .map(|statement| ("u8", statement)),
+        )
+        .chain(
+            OR_PATTERN_STRUCTS
+                .into_iter()
+                .map(|statement| ("Panel", statement)),
+        )
+        .chain([("[u8; 2]", "match r { Ok([a, b]) | Err([b, a]) => a + b }")])
+    {
+        let source = format!(
+            "struct Panel {{ a: u8, b: u8 }} pub fn pick(r: Result<{input}, {input}>) -> u8 {{ {statement} }}"
+        );
+        let result = analyze(&source);
+        let read_start = position(&source, "a + ");
+        for (offset, name) in [
+            (0, "a"),
+            (
+                4,
+                if statement.contains("a + a") {
+                    "a"
+                } else {
+                    "b"
+                },
+            ),
+        ] {
+            let bindings = result
+                .declarations
+                .iter()
+                .filter(|declaration| {
+                    declaration.symbol.as_str().contains("#pick/") && declaration.source == name
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                bindings.len(),
+                1,
+                "one shared binding of {name} in {source}"
+            );
+            assert!(
+                bindings[0].range.start < read_start,
+                "physical binding of {name} in {source}"
+            );
+            assert_eq!(bindings[0].range.end - bindings[0].range.start, 1);
+            assert!(!bindings[0].public);
+            let reads = result
+                .edges
+                .iter()
+                .filter(|row| {
+                    row.kinds == [EdgeKind::Reads]
+                        && row
+                            .occurrence
+                            .as_ref()
+                            .is_some_and(|site| site.range.start == read_start + offset)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(reads.len(), 1, "one read of {name} in {source}");
+            assert_eq!(
+                reads[0].to, bindings[0].symbol,
+                "shared binding read in {source}"
+            );
+            if offset == 0 && statement.contains("if a > 0") {
+                let guard = result
+                    .edges
+                    .iter()
+                    .filter(|row| {
+                        row.kinds == [EdgeKind::Reads]
+                            && row
+                                .occurrence
+                                .as_ref()
+                                .is_some_and(|site| site.range.start == position(&source, "a > 0"))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(guard.len(), 1, "one guard read in {source}");
+                assert_eq!(guard[0].to, bindings[0].symbol, "guard binding in {source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn package_rust_or_pattern_reads_keep_branch_scopes() {
+    for (body, reads) in [
+        (
+            "if let Some(Ok(a) | Err(a)) = r && a > 0 { a + 1 } else { a + 2 }",
+            vec![("a > 0", true), ("a + 1", true), ("a + 2", false)],
+        ),
+        (
+            "while let Some(Ok(a) | Err(a)) = r && a > 0 { let _ = a + 1; break; } a + 2",
+            vec![("a > 0", true), ("a + 1", true), ("a + 2", false)],
+        ),
+        (
+            "match r { Some(Ok(a) | Err(a)) if a > 0 => a + 1, _ => a + 2 }",
+            vec![("a > 0", true), ("a + 1", true), ("a + 2", false)],
+        ),
+    ] {
+        let source = format!("pub fn pick(a: u8, r: Option<Result<u8, u8>>) -> u8 {{ {body} }}");
+        let result = analyze(&source);
+        let outer = declaration_at(&result, &source, "a: u8");
+        let inner = declaration_at(&result, &source, "a) |");
+        assert_ne!(outer.symbol, inner.symbol);
+        for (written, local) in reads {
+            let edges = result
+                .edges
+                .iter()
+                .filter(|row| {
+                    row.kinds == [EdgeKind::Reads]
+                        && row
+                            .occurrence
+                            .as_ref()
+                            .is_some_and(|site| site.range.start == position(&source, written))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(edges.len(), 1, "one scoped read of {written} in {source}");
+            assert_eq!(
+                &edges[0].to,
+                if local { &inner.symbol } else { &outer.symbol },
+                "scoped read of {written} in {source}"
+            );
+        }
+    }
+}
+
 #[test]
 fn package_rust_tuple_pattern_bindings_keep_their_tokens_and_reads() {
     for source in [

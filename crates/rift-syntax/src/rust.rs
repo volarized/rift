@@ -1031,7 +1031,7 @@ impl GrammarRules for RustGrammarRules {
             return Ok(None);
         };
         let name = if kind == RustSymbolKind::LocalBinding {
-            local_bindings::tuple_name(visited, text).map(str::to_owned)
+            local_bindings::pattern_name(visited, text).map(str::to_owned)
         } else if kind == RustSymbolKind::ParameterBinding {
             local_bindings::parameter_name(visited, text).map(str::to_owned)
         } else if kind == RustSymbolKind::ShorthandBinding {

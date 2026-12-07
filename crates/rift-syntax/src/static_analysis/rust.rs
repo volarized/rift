@@ -91,6 +91,7 @@ pub(super) struct Kinds {
     path: u16,
     pattern: u16,
     match_pattern: u16,
+    or_pattern: u16,
     condition: u16,
     consequence: u16,
     type_arguments: u16,
@@ -107,6 +108,15 @@ pub(super) fn kinds() -> &'static Kinds {
     static KINDS: OnceLock<Kinds> = OnceLock::new();
     KINDS.get_or_init(resolve_kinds)
 }
+
+/// Item kinds a block may declare as local types.
+const BLOCK_TYPE_ITEMS: [K; 5] = [
+    K::StructItem,
+    K::EnumItem,
+    K::UnionItem,
+    K::TraitItem,
+    K::TypeItem,
+];
 
 fn resolve_kinds() -> Kinds {
     let id = K::id;
@@ -165,14 +175,7 @@ fn resolve_kinds() -> Kinds {
         impl_item: id(K::ImplItem),
         trait_item: id(K::TraitItem),
         type_item: id(K::TypeItem),
-        block_type_items: [
-            K::StructItem,
-            K::EnumItem,
-            K::UnionItem,
-            K::TraitItem,
-            K::TypeItem,
-        ]
-        .map(K::id),
+        block_type_items: BLOCK_TYPE_ITEMS.map(K::id),
         type_parameter: id(K::TypeParameter),
         where_predicate: id(K::WherePredicate),
         non_method_bounds: [id(K::Lifetime), id(K::RemovedTraitBound)],
@@ -198,6 +201,7 @@ fn resolve_kinds() -> Kinds {
         path: field("path"),
         pattern: field("pattern"),
         match_pattern: id(K::MatchPattern),
+        or_pattern: id(K::OrPattern),
         condition: field("condition"),
         consequence: field("consequence"),
         type_arguments: field("type_arguments"),
@@ -1058,9 +1062,9 @@ impl Kinds {
         available_from: u64,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
-        let mut pending = vec![pattern];
+        let mut pending = vec![(pattern, true)];
         let mut cursor = pattern.walk();
-        while let Some(element) = pending.pop() {
+        while let Some((element, canonical)) = pending.pop() {
             let kind = element.kind_id();
             if [
                 self.scoped_identifier,
@@ -1077,12 +1081,14 @@ impl Kinds {
                 return Ok(());
             }
             if kind == self.identifier || kind == self.shorthand_field {
-                facts.bindings.push(StaticBinding {
-                    name: byte_range(element)?,
-                    scope,
-                    available_from,
-                    kind: StaticBindingKind::Shadow,
-                });
+                if canonical {
+                    facts.bindings.push(StaticBinding {
+                        name: byte_range(element)?,
+                        scope,
+                        available_from,
+                        kind: StaticBindingKind::Shadow,
+                    });
+                }
                 continue;
             }
             // A match arm guard is an expression evaluated with the arm's bindings; it
@@ -1094,10 +1100,20 @@ impl Kinds {
             } else {
                 None
             };
+            // All alternatives bind the same names. Keep one physical declaration per
+            // name, but still inspect every alternative for unsupported macro patterns.
+            let first = (kind == self.or_pattern)
+                .then(|| crate::rust::local_bindings::first_alternative(element))
+                .flatten();
             pending.extend(
                 element
                     .named_children(&mut cursor)
-                    .filter(|child| Some(*child) != path),
+                    .filter(|child| Some(*child) != path)
+                    .map(|child| {
+                        let canonical =
+                            canonical && (kind != self.or_pattern || Some(child) == first);
+                        (child, canonical)
+                    }),
             );
         }
         Ok(())
