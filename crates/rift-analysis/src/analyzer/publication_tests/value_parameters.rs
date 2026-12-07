@@ -2444,3 +2444,75 @@ fn package_tsx_arrow_1624_plain_parameters() {
         &[("choose", "value", 1, "choose/value")],
     );
 }
+
+#[test]
+fn package_typescript_type_literal_1613_constraint() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose<T extends { value: number }>(options: T) { const value = options.value; return value; }\n",
+        &[("value = options.value", 0, "choose/value")],
+        &[
+            ("choose", "options", 1, "choose/options"),
+            ("choose", "value", 3, "choose/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_type_literal_1613_assertion() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose(options: unknown) { const { value }: { value: number } = options as { value: number }; return value; }\n",
+        &[("value", 0, "choose/value")],
+        &[
+            ("choose", "options", 1, "choose/options"),
+            ("choose", "value", 3, "choose/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_type_literal_1613_satisfies() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose() { const options = { value: 1 } satisfies { value: number }; return options; }\n",
+        &[("value: 1", 0, "choose/options/value")],
+        &[("choose", "options", 1, "choose/options")],
+    );
+}
+
+#[test]
+fn package_tsx_type_literal_1613_constraint() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose<T extends { value: number }>(options: T) { const value = options.value; return value; }\n",
+        &[("value = options.value", 0, "choose/value")],
+        &[
+            ("choose", "options", 1, "choose/options"),
+            ("choose", "value", 3, "choose/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_type_literal_1613_assertion() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose(options: unknown) { const { value }: { value: number } = options as { value: number }; return value; }\n",
+        &[("value", 0, "choose/value")],
+        &[
+            ("choose", "options", 1, "choose/options"),
+            ("choose", "value", 3, "choose/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_type_literal_1613_satisfies() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose() { const options = { value: 1 } satisfies { value: number }; return options; }\n",
+        &[("value: 1", 0, "choose/options/value")],
+        &[("choose", "options", 1, "choose/options")],
+    );
+}

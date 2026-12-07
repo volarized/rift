@@ -351,6 +351,9 @@ pub(crate) struct EcmaScriptKinds {
     global_token: Option<u16>,
     function_type: Option<u16>,
     type_annotation: Option<u16>,
+    /// Type positions inside executable code besides annotations: generic parameters,
+    /// type arguments and value assertions such as `as` and `satisfies`.
+    value_type_positions: Vec<u16>,
     declaration_type: Option<NonZeroU16>,
     /// Member signature kinds: declarations only inside an interface or a
     /// class body, since a type literal spells them too. Empty on the
@@ -503,6 +506,7 @@ impl EcmaScriptKinds {
             global_token: None,
             function_type: None,
             type_annotation: None,
+            value_type_positions: Vec::new(),
             declaration_type: None,
             member_signatures: Vec::new(),
             member_bodies: Vec::new(),
@@ -676,6 +680,11 @@ impl EcmaScriptKinds {
         kinds.global_token = Some(token_id(language, EcmaScriptWellKnownName::Global.as_str()));
         kinds.function_type = Some(kind_id(language, Kind::FunctionType.as_str()));
         kinds.type_annotation = Some(kind_id(language, Kind::TypeAnnotation.as_str()));
+        kinds.value_type_positions = [Kind::TypeParameter.as_str(), Kind::TypeArguments.as_str()]
+            .map(|kind| kind_id(language, kind))
+            .into_iter()
+            .chain(kinds.value_assertions.iter().copied())
+            .collect();
         kinds.declaration_type = Some(field_id(language, "type"));
         kinds.type_tokens = vec![
             token_id(language, EcmaScriptNodeKind::Type.as_str()),
@@ -692,7 +701,7 @@ impl EcmaScriptKinds {
                     .is_some_and(|token| EcmaScriptRules::has_token(syntax_element, &[token])))
     }
 
-    /// Whether a signature lacks a member body or belongs to a value annotation.
+    /// Whether a signature lacks a member body or belongs to a type written in executable code.
     /// Named interfaces and aliases retain their type members, including nested literals.
     fn is_type_literal_member(&self, visited: Visited<'_, '_>) -> bool {
         if !self
@@ -718,7 +727,8 @@ impl EcmaScriptKinds {
                 return false;
             }
             let id = element.kind_id();
-            annotation |= self.type_annotation == Some(id);
+            annotation |=
+                self.type_annotation == Some(id) || self.value_type_positions.contains(&id);
             if annotation
                 && (id == self.variable_declarator
                     || id == self.function_declaration
