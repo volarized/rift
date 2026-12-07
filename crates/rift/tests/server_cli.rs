@@ -909,6 +909,46 @@ fn a_proxy_variable_leaves_the_loopback_requests_direct() -> TestResult {
     Ok(())
 }
 
+/// Without `RUST_LOG`, a command's terminal shows its own lines plus warnings and errors: the
+/// `info` record of the server it spawns stays off it. The detached server, whose stderr is its
+/// log, keeps its `info` startup line.
+#[test]
+fn a_detached_start_keeps_info_records_off_its_terminal_and_in_the_server_log() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+
+    let started = rift_command()?
+        .args(["server", "start"])
+        .env_remove("RUST_LOG")
+        .env("NO_COLOR", "1")
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()?;
+    require_success(&started, "start without RUST_LOG")?;
+    assert!(
+        stdout_of(&started).contains("rift server listening on 127.0.0.1:"),
+        "{:?}",
+        stdout_of(&started)
+    );
+    let terminal = String::from_utf8_lossy(&started.stderr);
+    assert!(
+        !terminal.contains("detached server spawned") && !terminal.contains(" INFO "),
+        "the command's terminal carries no info record: {terminal:?}"
+    );
+    let server_log = fs::read_to_string(stderr_file_path(root))?;
+    assert!(
+        server_log.contains("MCP server ready"),
+        "the detached server's stderr keeps its info startup line: {server_log:?}"
+    );
+
+    let stopped = rift(root, &["server", "stop"])?;
+    require_success(&stopped, "stop")?;
+    failure_window.passed();
+    Ok(())
+}
+
 #[test]
 fn start_serves_stop_shuts_down_and_both_repeat_idempotently() -> TestResult {
     let directory = workspace()?;
