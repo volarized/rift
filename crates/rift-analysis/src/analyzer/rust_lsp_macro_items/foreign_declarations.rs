@@ -7,7 +7,10 @@ use rift_protocol::{
     index::{PackagePublication, PackageSourceUnit, PackageSymbol},
     read::{SourceKind, SymbolFqdn, SymbolKind},
 };
-use rift_syntax::{ByteRange, SyntaxElement, SyntaxLimits};
+use rift_syntax::{
+    ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind,
+    SyntaxElement, SyntaxLimits,
+};
 
 use super::{
     Candidate, Definition, ItemKind, RustLspMacroSite, parse, range, same_source, text_at,
@@ -48,7 +51,7 @@ pub(super) fn candidates(
     };
     let mut written = BTreeMap::new();
     for (index, keyword) in tokens.iter().enumerate() {
-        if keyword.text != "fn" {
+        if !RustKeyword::Fn.matches(keyword.text) {
             continue;
         }
         let Some(group) = keyword
@@ -105,7 +108,7 @@ pub(super) fn candidates(
                     name: name.to_owned(),
                     relative: vec![name.to_owned()],
                     kind: ItemKind {
-                        exact: "function",
+                        exact: RustSymbolKind::FUNCTION,
                         kinds: &[SymbolKind::Value, SymbolKind::Callable],
                         child: false,
                     },
@@ -125,7 +128,7 @@ pub(super) fn candidates(
                         name: parameter.text.to_owned(),
                         relative: vec![name.to_owned(), format!("{}#parameter0", parameter.text)],
                         kind: ItemKind {
-                            exact: "parameter_binding",
+                            exact: RustSymbolKind::PARAMETER_BINDING,
                             kinds: &[SymbolKind::Value, SymbolKind::Parameter],
                             child: true,
                         },
@@ -155,7 +158,7 @@ fn emitted_signatures<'a>(
     }
     let mut signatures = BTreeMap::new();
     for (index, item) in elements.iter().enumerate() {
-        if item.kind != "function_signature_item" || !foreign_scope(elements, item) {
+        if !K::FunctionSignatureItem.matches(item.kind) || !foreign_scope(elements, item) {
             continue;
         }
         let Some(signature) = signature(expansion, index, elements, &children, limits) else {
@@ -173,12 +176,12 @@ fn foreign_scope(elements: &[SyntaxElement], item: &SyntaxElement) -> bool {
     let Some(list) = item.parent.and_then(|index| elements.get(index)) else {
         return false;
     };
-    list.kind == "declaration_list"
+    K::DeclarationList.matches(list.kind)
         && list
             .parent
             .and_then(|index| elements.get(index))
             .is_some_and(|block| {
-                block.kind == "foreign_mod_item" && !block.has_error && block.parent == Some(0)
+                K::ForeignModItem.matches(block.kind) && !block.has_error && block.parent == Some(0)
             })
 }
 
@@ -193,17 +196,17 @@ fn signature<'source>(
     let name = children[index]
         .iter()
         .map(|&i| &elements[i])
-        .find(|el| el.kind == "identifier")?;
+        .find(|el| K::Identifier.matches(el.kind))?;
     let list = *children[index]
         .iter()
-        .find(|&&i| elements[i].kind == "parameters")?;
+        .find(|&&i| K::Parameters.matches(elements[i].kind))?;
     let visibility = children[index]
         .iter()
         .map(|&i| &elements[i])
-        .find(|el| el.kind == "visibility_modifier")
+        .find(|el| K::VisibilityModifier.matches(el.kind))
         .and_then(|el| text_at(source, range(el.range)?))
         .map(str::to_owned);
-    let mut words = Vec::new();
+    let mut words = link_name(source, index, elements, children, limits)?;
     if !rift_syntax::tokens(source, item.range, limits, |token| {
         let Some(text) = range(token).and_then(|span| text_at(source, span)) else {
             return false;
@@ -218,17 +221,19 @@ fn signature<'source>(
         .binary_search_by_key(&name.range, |&(span, _)| span)
         .ok()?;
     let function = name_index.checked_sub(1)?;
-    if words[function].1 != "fn" || !rift_core::is_portable_name(words[name_index].1) {
+    if !RustKeyword::Fn.matches(words[function].1)
+        || !rift_core::is_portable_name(words[name_index].1)
+    {
         return None;
     }
     let mut parameters = Vec::new();
     let mut names = BTreeSet::new();
     for &position in &children[list] {
-        if elements[position].kind != "parameter" {
+        if !K::Parameter.matches(elements[position].kind) {
             continue;
         }
         let first = elements.get(*children[position].first()?)?;
-        if first.kind != "identifier" {
+        if !K::Identifier.matches(first.kind) {
             return None;
         }
         let index = words
@@ -246,6 +251,67 @@ fn signature<'source>(
         parameters,
         visibility,
     })
+}
+
+/// Tokens of at most one checked `#[link_name = "..."]` before a signature.
+/// Doc attributes represent authored comments (rust-analyzer renders them as raw
+/// strings) and contribute no matched tokens.
+/// Any other attribute is opaque and refuses the signature.
+fn link_name<'source>(
+    source: &'source str,
+    index: usize,
+    elements: &[SyntaxElement],
+    children: &[Vec<usize>],
+    limits: SyntaxLimits,
+) -> Option<Vec<(ByteRange, &'source str)>> {
+    let siblings = &children[elements[index].parent?];
+    let position = siblings.iter().position(|&sibling| sibling == index)?;
+    let attributes = siblings[..position]
+        .iter()
+        .rev()
+        .take_while(|&&sibling| K::AttributeItem.matches(elements[sibling].kind));
+    let mut words = Vec::new();
+    for &attribute in attributes {
+        let mut tokens = Vec::new();
+        if !rift_syntax::tokens(source, elements[attribute].range, limits, |token| {
+            let Some(text) = range(token).and_then(|span| text_at(source, span)) else {
+                return false;
+            };
+            tokens.push((token, text));
+            true
+        }) {
+            return None;
+        }
+        let [
+            (_, "#"),
+            (_, "["),
+            (_, name),
+            (_, "="),
+            (value, _),
+            (_, "]"),
+        ] = tokens.as_slice()
+        else {
+            return None;
+        };
+        if !children[attribute]
+            .iter()
+            .flat_map(|&node| &children[node])
+            .map(|&node| &elements[node])
+            .any(|node| {
+                node.range == *value
+                    && (K::StringLiteral.matches(node.kind)
+                        || K::RawStringLiteral.matches(node.kind))
+            })
+        {
+            return None;
+        }
+        match *name {
+            RustAttribute::DOC => {}
+            RustAttribute::LINK_NAME if words.is_empty() => words = tokens,
+            _ => return None,
+        }
+    }
+    Some(words)
 }
 
 pub(super) fn confirm(
@@ -333,13 +399,13 @@ impl<'a> ImportedOwners<'a> {
                 continue;
             }
             for row in rows {
-                if row.syntax_element_kind.as_deref() == Some("source_file")
+                if row.syntax_element_kind.as_deref() == Some(K::SOURCE_FILE)
                     && row.origin.source_kind == SourceKind::Authored
                 {
                     proof.files.insert((&row.symbol, unit.unit.as_str()));
                 }
             }
-            if !unit.source.contains("macro_use") {
+            if !unit.source.contains(RustAttribute::MacroUse.as_str()) {
                 continue;
             }
             let Some(original) = parse(&path, &unit.source, limits) else {
@@ -350,14 +416,14 @@ impl<'a> ImportedOwners<'a> {
                 .symbols()
                 .iter()
                 .filter(|symbol| {
-                    symbol.syntax_element_kind == Some("mod_item")
+                    symbol.syntax_element_kind == Some(K::MOD_ITEM)
                         && symbol.body_range.is_none()
                         && symbol.container.is_none()
                 })
                 .map(|symbol| (symbol.item_range, symbol))
                 .collect::<BTreeMap<_, _>>();
             for row in rows {
-                if row.syntax_element_kind.as_deref() != Some("mod_item")
+                if row.syntax_element_kind.as_deref() != Some(K::MOD_ITEM)
                     || row.origin.source_kind != SourceKind::Authored
                 {
                     continue;
@@ -396,7 +462,7 @@ impl<'a> ImportedOwners<'a> {
         invoking_owner: &PackageSymbol,
     ) -> bool {
         if site.name.start() != site.invocation.start()
-            || invoking_owner.syntax_element_kind.as_deref() != Some("source_file")
+            || invoking_owner.syntax_element_kind.as_deref() != Some(K::SOURCE_FILE)
         {
             return false;
         }
@@ -431,7 +497,7 @@ impl<'a> ImportedOwners<'a> {
 }
 
 fn macro_use(source: &str, prefix: ByteRange, limits: SyntaxLimits) -> bool {
-    let mut expected = ["#", "[", "macro_use", "]"].into_iter();
+    let mut expected = ["#", "[", RustAttribute::MACRO_USE, "]"].into_iter();
     rift_syntax::tokens(source, prefix, limits, |token| {
         range(token).and_then(|span| text_at(source, span)) == expected.next()
     }) && expected.next().is_none()
@@ -485,6 +551,78 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             if visible.len() == 5 {
                 assert_eq!(parents.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_signatures_keep_rust_names_after_checked_link_names() {
+        let path = ProjectPath::new("src/lib.rs").expect("source path");
+        let attributed = "imports! { #[link_name = \"native_value\"] pub fn written_func(argument: u32) -> i32; }";
+        let plain = "imports! { pub fn written_func(argument: u32) -> i32; }";
+        let opaque = "imports! { #[cfg(unix)] pub fn written_func(argument: u32) -> i32; }";
+        let linked = "unsafe extern \"C\" { #[link_name = \"native_value\"] pub fn written_func(argument:u32)->i32; }";
+        for (source, expansion, expected) in [
+            (attributed, linked, vec!["written_func", "argument"]),
+            (
+                "imports! { /// Reads.\n pub fn written_func(argument: u32) -> i32; }",
+                "unsafe extern \"C\" { #[doc = r\" Reads.\"] pub fn written_func(argument:u32)->i32; }",
+                vec!["written_func", "argument"],
+            ),
+            (
+                "imports! { /// Reads.\n #[link_name = \"native_value\"] pub fn written_func(argument: u32) -> i32; }",
+                "unsafe extern \"C\" { #[doc = r\" Reads.\"] #[link_name = \"native_value\"] pub fn written_func(argument:u32)->i32; }",
+                vec!["written_func", "argument"],
+            ),
+            (
+                "imports! { #[link_name = \"native_value\"] /// Reads.\n pub fn written_func(argument: u32) -> i32; }",
+                "unsafe extern \"C\" { #[link_name = \"native_value\"] #[doc = r\" Reads.\"] pub fn written_func(argument:u32)->i32; }",
+                vec!["written_func", "argument"],
+            ),
+            (
+                plain,
+                "unsafe extern \"C\" { pub fn written_func(argument:u32)->i32; }",
+                vec!["written_func", "argument"],
+            ),
+            (plain, linked, vec![]),
+            (
+                attributed,
+                "unsafe extern \"C\" { #[link_name = \"other_value\"] pub fn written_func(argument:u32)->i32; }",
+                vec![],
+            ),
+            (
+                attributed,
+                "unsafe extern \"C\" { #[link_name = \"native_value\"] pub fn written_func(argument:u64)->i32; }",
+                vec![],
+            ),
+            (
+                opaque,
+                "unsafe extern \"C\" { #[cfg(unix)] pub fn written_func(argument:u32)->i32; }",
+                vec![],
+            ),
+            (
+                plain,
+                "unsafe extern \"C\" { #[cfg(unix)] pub fn written_func(argument:u32)->i32; }",
+                vec![],
+            ),
+            (
+                attributed,
+                "unsafe extern \"C\" { #[link_name = \"native_value\"] #[link_name = \"native_value\"] pub fn written_func(argument:u32)->i32; }",
+                vec![],
+            ),
+        ] {
+            let outer = SourceRange::new(0, source.len() as u64).expect("full invocation");
+            let matching = candidates(&path, source, outer, expansion, SyntaxLimits::DEFAULT);
+            let visible = matching
+                .keys()
+                .filter_map(|&span| text_at(source, span))
+                .collect::<Vec<_>>();
+            assert_eq!(visible, expected, "{source} => {expansion}");
+            for (role, candidate) in matching.values() {
+                assert_eq!(candidate.relative[0], "written_func");
+                if *role == Role::Parameter {
+                    assert!(candidate.member_owner.is_some());
+                }
             }
         }
     }

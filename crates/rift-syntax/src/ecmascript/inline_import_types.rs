@@ -1,5 +1,6 @@
 //! Checks written import types against a byte-preserving TypeScript parse.
 
+use crate::EcmaScriptKeyword;
 use rift_core::constants::PROJECT_PATH_BYTES_MAX;
 use rift_error::errors;
 use tree_sitter::{Node, Parser, Tree};
@@ -7,6 +8,7 @@ use tree_sitter::{Node, Parser, Tree};
 mod checked_type_aliases;
 pub(super) use checked_type_aliases::recover as recover_type_aliases;
 
+use crate::EcmaScriptNodeKind;
 use crate::{ByteRange, SyntaxLimits, SyntaxSource, failure::RiftError};
 
 use super::parser_for_ranges;
@@ -81,7 +83,7 @@ fn comparison_tree(
     source: SyntaxSource<'_>,
     mut candidates: Vec<Candidate>,
 ) -> Result<Option<(Tree, Vec<Candidate>)>, RiftError> {
-    if root.kind() != "program" || root.is_error() {
+    if root.kind() != EcmaScriptNodeKind::Program.as_str() || root.is_error() {
         return Ok(None);
     }
     candidates.retain(|candidate| original_tokens(root, candidate));
@@ -101,27 +103,40 @@ fn comparison_tree(
         .parse(&comparison, None)
         .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
     let root = tree.root_node();
-    Ok((root.kind() == "program" && !root.is_error()).then_some((tree, candidates)))
+    Ok(
+        (root.kind() == EcmaScriptNodeKind::Program.as_str() && !root.is_error())
+            .then_some((tree, candidates)),
+    )
 }
 
 fn original_tokens(root: Node<'_>, candidate: &Candidate) -> bool {
     let start = candidate.prefix.start;
     let dot = candidate.prefix.end - 1;
     let quoted = candidate.module.start - 1..candidate.module.end + 1;
-    root.descendant_for_byte_range(start, start + "import".len())
+    root.descendant_for_byte_range(start, start + EcmaScriptKeyword::Import.as_str().len())
         .is_some_and(|keyword| {
-            keyword.byte_range() == (start..start + "import".len())
-                && matches!(keyword.kind(), "import" | "type_identifier" | "identifier")
+            keyword.byte_range() == (start..start + EcmaScriptKeyword::Import.as_str().len())
+                && matches!(
+                    EcmaScriptNodeKind::parse(keyword.kind()),
+                    Some(
+                        EcmaScriptNodeKind::Import
+                            | EcmaScriptNodeKind::TypeIdentifier
+                            | EcmaScriptNodeKind::Identifier
+                    )
+                )
         })
         && root
             .named_descendant_for_byte_range(quoted.start, quoted.end)
             .is_some_and(|literal| {
-                literal.kind() == "string" && literal.byte_range() == quoted && !literal.has_error()
+                literal.kind() == EcmaScriptNodeKind::String.as_str()
+                    && literal.byte_range() == quoted
+                    && !literal.has_error()
             })
         && root
             .descendant_for_byte_range(dot, dot + 1)
             .is_some_and(|separator| {
-                separator.kind() == "." && separator.byte_range() == (dot..dot + 1)
+                EcmaScriptNodeKind::Dot.matches(separator.kind())
+                    && separator.byte_range() == (dot..dot + 1)
             })
 }
 
@@ -132,7 +147,7 @@ fn candidates(
 ) -> Option<Vec<Candidate>> {
     let mut results = Vec::new();
     let mut consumed = 0;
-    for (position, _) in text.match_indices("import") {
+    for (position, _) in text.match_indices(EcmaScriptKeyword::Import.as_str()) {
         if position < consumed
             || position
                 .checked_sub(1)
@@ -161,7 +176,10 @@ fn candidate_at(
     start: usize,
     module_prefix: &impl Fn(&[u8]) -> bool,
 ) -> Option<Candidate> {
-    let open = after_space(bytes, start.checked_add("import".len())?);
+    let open = after_space(
+        bytes,
+        start.checked_add(EcmaScriptKeyword::Import.as_str().len())?,
+    );
     if bytes.get(open) != Some(&b'(') {
         return None;
     }
@@ -217,7 +235,7 @@ fn checked_candidate(
     let qualifier =
         root.named_descendant_for_byte_range(candidate.qualifier, candidate.qualifier + 1)?;
     if qualifier.start_byte() != candidate.qualifier
-        || qualifier.kind() != "type_identifier"
+        || qualifier.kind() != EcmaScriptNodeKind::TypeIdentifier.as_str()
         || qualifier.has_error()
     {
         return None;
@@ -242,27 +260,38 @@ fn checked_owner(qualifier: Node<'_>, depth_max: usize) -> Option<(Node<'_>, &'s
     let mut inner = qualifier;
     for _ in 0..depth_max {
         let parent = inner.parent()?;
-        match parent.kind() {
-            "union_type" | "intersection_type" | "parenthesized_type" | "array_type"
-            | "generic_type" | "type_arguments" => inner = parent,
-            "type_alias_declaration" if parent.child_by_field_name("value") == Some(inner) => {
-                return Some((parent, "type_alias_declaration"));
+        match EcmaScriptNodeKind::parse(parent.kind()) {
+            Some(
+                EcmaScriptNodeKind::UnionType
+                | EcmaScriptNodeKind::IntersectionType
+                | EcmaScriptNodeKind::ParenthesizedType
+                | EcmaScriptNodeKind::ArrayType
+                | EcmaScriptNodeKind::GenericType
+                | EcmaScriptNodeKind::TypeArguments,
+            ) => inner = parent,
+            Some(EcmaScriptNodeKind::TypeAliasDeclaration)
+                if parent.child_by_field_name("value") == Some(inner) =>
+            {
+                return Some((parent, EcmaScriptNodeKind::TypeAliasDeclaration.as_str()));
             }
-            "type_annotation" => {
+            Some(EcmaScriptNodeKind::TypeAnnotation) => {
                 let parameter = parent.parent()?;
                 if !matches!(
-                    parameter.kind(),
-                    "required_parameter" | "optional_parameter"
+                    EcmaScriptNodeKind::parse(parameter.kind()),
+                    Some(
+                        EcmaScriptNodeKind::RequiredParameter
+                            | EcmaScriptNodeKind::OptionalParameter
+                    )
                 ) || parameter.child_by_field_name("type") != Some(parent)
                 {
                     return None;
                 }
                 let parameters = parameter.parent()?;
                 let owner = parameters.parent()?;
-                return (parameters.kind() == "formal_parameters"
-                    && owner.kind() == "function_signature"
+                return (parameters.kind() == EcmaScriptNodeKind::FormalParameters.as_str()
+                    && owner.kind() == EcmaScriptNodeKind::FunctionSignature.as_str()
                     && owner.child_by_field_name("parameters") == Some(parameters))
-                .then_some((owner, "function_signature"));
+                .then_some((owner, EcmaScriptNodeKind::FunctionSignature.as_str()));
             }
             _ => return None,
         }

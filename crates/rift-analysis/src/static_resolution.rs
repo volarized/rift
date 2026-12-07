@@ -40,8 +40,9 @@ use rift_core::{
 use rift_protocol::read::SymbolKind;
 use rift_provider::{NormalizedGraph, NormalizedTarget};
 use rift_syntax::{
-    ByteRange, DocumentPlacement, PythonDeletion, SYNTAX_PROVIDER_ID, StaticBinding,
-    StaticBindingKind, StaticCall, StaticFacts, StaticParameter, SyntaxFacts, SyntaxSymbol,
+    ByteRange, DocumentPlacement, PythonDeletion, RustSymbolKind, SYNTAX_PROVIDER_ID,
+    StaticBinding, StaticBindingKind, StaticCall, StaticFacts, StaticParameter, SyntaxFacts,
+    SyntaxSymbol,
 };
 
 pub(crate) use captured_rows::{CapturedRows, ProjectSymbolOrdinals};
@@ -1931,11 +1932,11 @@ impl<'source> File<'source> {
             }
             let candidates = names.entry(symbol.qualified_name.as_str()).or_default();
             match (self.document.facts.language().name.as_str(), symbol.kind) {
-                ("rust", "impl_item") if !candidates.is_empty() => {}
+                ("rust", RustSymbolKind::IMPL) if !candidates.is_empty() => {}
                 ("rust", _)
-                    if candidates
-                        .first()
-                        .is_some_and(|&candidate| symbols[candidate].kind == "impl_item") =>
+                    if candidates.first().is_some_and(|&candidate| {
+                        RustSymbolKind::Impl.matches(symbols[candidate].kind)
+                    }) =>
                 {
                     candidates.clear();
                     candidates.push(ordinal);
@@ -2280,7 +2281,7 @@ impl<'source> File<'source> {
         let symbol = if language == "rust" {
             let mut declarations = candidates
                 .clone()
-                .filter(|symbol| symbol.kind != "impl_item");
+                .filter(|symbol| !RustSymbolKind::Impl.matches(symbol.kind));
             let selected = declarations.next().or_else(|| candidates.next())?;
             if declarations.next().is_some() {
                 return None;

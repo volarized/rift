@@ -9,6 +9,7 @@
 use rift_core::LoopBudget;
 use tree_sitter::{Node, Parser, Tree};
 
+use crate::EcmaScriptNodeKind;
 use crate::{ByteRange, SyntaxLimits};
 
 /// Most bodies left out of one source before recovery gives up.
@@ -113,16 +114,16 @@ fn contextual_reexports(
         if depth > limits.syntax_depth_max() {
             return None;
         }
-        let reexport = node.kind() == "export_statement"
-            && node
-                .child_by_field_name("source")
-                .is_some_and(|literal| literal.kind() == "string" && !literal.has_error());
+        let reexport = node.kind() == EcmaScriptNodeKind::ExportStatement.as_str()
+            && node.child_by_field_name("source").is_some_and(|literal| {
+                literal.kind() == EcmaScriptNodeKind::String.as_str() && !literal.has_error()
+            });
         for child in node.named_children(&mut cursor) {
             budget.consume().ok()?;
             if !child.has_error() {
                 continue;
             }
-            if reexport && child.kind() == "export_clause" {
+            if reexport && child.kind() == EcmaScriptNodeKind::ExportClause.as_str() {
                 contextual_names(child, source, &mut budget, &mut names, depth + 1, limits)?;
             } else {
                 pending.push((child, depth + 1));
@@ -150,6 +151,14 @@ fn contextual_names(
     depth: usize,
     limits: SyntaxLimits,
 ) -> Option<()> {
+    let language = clause.language();
+    let export_clause = super::kind_id(&language, EcmaScriptNodeKind::ExportClause.as_str());
+    let export_specifier = super::kind_id(&language, EcmaScriptNodeKind::ExportSpecifier.as_str());
+    let comma = super::token_id(&language, EcmaScriptNodeKind::Comma.as_str());
+    let open_brace = super::token_id(&language, EcmaScriptNodeKind::OpenBrace.as_str());
+    let close_brace = super::token_id(&language, EcmaScriptNodeKind::CloseBrace.as_str());
+    let type_token = super::token_id(&language, EcmaScriptNodeKind::Type.as_str());
+    let typeof_token = super::token_id(&language, EcmaScriptNodeKind::Typeof.as_str());
     let mut pending = vec![(clause, depth)];
     let mut cursor = clause.walk();
     let mut after_separator = false;
@@ -158,8 +167,8 @@ fn contextual_names(
         if depth > limits.syntax_depth_max() {
             return None;
         }
-        let kind = node.kind();
-        if matches!(kind, "export_clause" | "export_specifier" | "ERROR") {
+        let kind = node.kind_id();
+        if kind == export_clause || kind == export_specifier || node.is_error() {
             let first = pending.len();
             for child in node.children(&mut cursor) {
                 budget.consume().ok()?;
@@ -167,15 +176,15 @@ fn contextual_names(
             }
             pending[first..].reverse();
         } else if !node.is_missing() && !node.is_extra() {
-            if matches!(kind, "," | "}") {
+            if kind == comma || kind == close_brace {
                 names.extend(name.take());
             }
             name = (after_separator
-                && matches!(kind, "type" | "typeof")
+                && (kind == type_token || kind == typeof_token)
                 && !node.is_named()
-                && source.get(node.byte_range()) == Some(kind))
+                && source.get(node.byte_range()) == Some(node.kind()))
             .then_some(node.start_byte());
-            after_separator = matches!(kind, "{" | ",");
+            after_separator = kind == open_brace || kind == comma;
         }
     }
     Some(())
@@ -197,13 +206,15 @@ fn open_before_first_error(root: Node<'_>) -> Option<u64> {
                 return open.last().copied().flatten();
             }
             if node.child_count() == 0 {
-                match node.kind() {
-                    "{" => open.push(Some(node.start_byte() as u64)),
-                    "${" => open.push(None),
-                    "}" => {
-                        open.pop();
-                    }
-                    _ => {}
+                // Every leaf of the tree passes here: three single compares,
+                // not a parse through the whole node vocabulary.
+                let kind = node.kind();
+                if EcmaScriptNodeKind::OpenBrace.matches(kind) {
+                    open.push(Some(node.start_byte() as u64));
+                } else if EcmaScriptNodeKind::TemplateSubstitution.matches(kind) {
+                    open.push(None);
+                } else if EcmaScriptNodeKind::CloseBrace.matches(kind) {
+                    open.pop();
                 }
             }
             if cursor.goto_first_child() {

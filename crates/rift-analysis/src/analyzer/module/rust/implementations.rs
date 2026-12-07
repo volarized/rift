@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::{SymbolFqdn, SymbolPath};
 use rift_protocol::read::SymbolKind;
-use rift_syntax::{ByteRange, StaticBindingKind, StaticFacts, SyntaxSymbol};
+use rift_syntax::{
+    ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticFacts, SyntaxSymbol,
+};
 
 use super::super::{Anchors, SelectedFile};
 use super::{Modules, macros, source_identifier};
@@ -155,7 +157,7 @@ fn placements<'source>(
         for symbol in file.syntax.symbols() {
             budget.charge(1)?;
             let name = symbol.qualified_name.as_str();
-            if symbol.kind != "impl_item" || !items.contains(&symbol.item_range) {
+            if !RustSymbolKind::Impl.matches(symbol.kind) || !items.contains(&symbol.item_range) {
                 // A declaration of the name in this file owns it already, and an
                 // implementation in a block reads the block's own names.
                 owners.insert(name, None);
@@ -220,7 +222,7 @@ impl<'source> WrittenOwners<'source> {
         }
         for symbol in file.syntax.symbols() {
             budget.charge(1)?;
-            if symbol.kind == "module" {
+            if RustSymbolKind::Module.matches(symbol.kind) {
                 owners.inline_modules.insert(&symbol.qualified_name);
             }
         }
@@ -277,14 +279,16 @@ impl Types {
                 continue;
             };
             let path = identity.qualified_path().clone();
-            if symbol.kind == "module" {
+            if RustSymbolKind::Module.matches(symbol.kind) {
                 if let Some(body) = symbol.body_range {
                     scopes.insert(body, path.clone());
                 }
                 self.declare_module(path, modules.module(file, symbol));
                 continue;
             }
-            if symbol.kind == "impl_item" || !symbol.kinds.contains(&SymbolKind::Type) {
+            if RustSymbolKind::Impl.matches(symbol.kind)
+                || !symbol.kinds.contains(&SymbolKind::Type)
+            {
                 continue;
             }
             let admitted = modules.declared(file, symbol.item_range);
@@ -293,7 +297,10 @@ impl Types {
             }
             let nominal = matches!(
                 symbol.kind,
-                "struct" | "enum" | "union_item" | "extern_type"
+                RustSymbolKind::STRUCT
+                    | RustSymbolKind::ENUM
+                    | RustSymbolKind::UNION
+                    | RustSymbolKind::EXTERN_TYPE
             );
             let declared = self.declared.entry(path).or_insert(Declared {
                 nominal,
@@ -411,7 +418,9 @@ fn module_items<'source>(
         {
             enclosing.pop();
         }
-        let item = enclosing.iter().all(|parent| parent.kind == "module");
+        let item = enclosing
+            .iter()
+            .all(|parent| RustSymbolKind::Module.matches(parent.kind));
         enclosing.push(symbol);
         item
     })
@@ -440,7 +449,11 @@ fn import_path(source: &str, module: &[String], ranges: &[ByteRange]) -> Option<
         let text = macros::text_range(source, *range)?;
         segments.extend(text.split("::").map(|segment| segment.trim().to_owned()));
     }
-    if segments.len() > 1 && segments.last().is_some_and(|last| last == "self") {
+    if segments.len() > 1
+        && segments
+            .last()
+            .is_some_and(|last| RustKeyword::SelfValue.matches(last))
+    {
         segments.pop();
     }
     absolute_path(module, &segments)
@@ -453,14 +466,17 @@ fn absolute_path(module: &[String], segments: &[String]) -> Option<Vec<String>> 
     let mut rest = segments;
     let mut base = module;
     match rest.first()?.as_str() {
-        "crate" => {
+        RustKeyword::CRATE => {
             base = module.get(..1)?;
             rest = &rest[1..];
         }
-        "self" => rest = &rest[1..],
+        RustKeyword::SELF_VALUE => rest = &rest[1..],
         _ => {}
     }
-    while rest.first().is_some_and(|segment| segment == "super") {
+    while rest
+        .first()
+        .is_some_and(|segment| RustKeyword::Super.matches(segment))
+    {
         let (_, parent) = base.split_last()?;
         if parent.is_empty() {
             return None;

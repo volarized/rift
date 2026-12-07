@@ -7,54 +7,115 @@ use tree_sitter::Node;
 
 use crate::extract::Visited;
 use crate::static_analysis::{StaticBindingKind, StaticFacts, StaticReference};
-use crate::{ByteRange, SyntaxElement, SyntaxSymbol};
+use crate::{
+    ByteRange, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind, SyntaxElement, SyntaxSymbol,
+};
 
-pub(super) const KIND: &str = "local_binding";
-pub(super) const PARAMETER_KIND: &str = "parameter_binding";
-pub(super) const EXPLICIT_LOCAL_KIND: &str = "explicit_local_binding";
-pub(super) const SHORTHAND_KIND: &str = "shorthand_binding";
+use super::RustGrammarField;
 
 /// The physical identifier of a supported let statement or value parameter.
 pub(super) fn pattern(item: Node<'_>) -> Option<Node<'_>> {
     if item.has_error() {
         return None;
     }
-    if item.kind() == "shorthand_field_identifier" {
+    if item.kind_id() == K::ShorthandFieldIdentifier.id() || item.kind_id() == K::Identifier.id() {
         return Some(item);
     }
-    if generic_kind(item.kind()) {
+    if matches!(
+        K::from_id(item.kind_id()),
+        Some(K::TypeParameter | K::LifetimeParameter | K::ConstParameter)
+    ) {
         return item.child_by_field_name("name");
     }
     if let Some(receiver) = receiver(item) {
         return Some(receiver);
     }
     let pattern = item.child_by_field_name("pattern")?;
-    let eligible = match item.kind() {
-        "parameter" => true,
-        "let_declaration" => item.child_by_field_name("value")?.kind() != "closure_expression",
+    let eligible = match K::from_id(item.kind_id()) {
+        Some(K::Parameter) => true,
+        Some(K::LetDeclaration) => {
+            item.child_by_field_name("value")?.kind_id() != K::ClosureExpression.id()
+        }
         _ => false,
     };
-    (eligible && pattern.kind() == "identifier").then_some(pattern)
+    (eligible && pattern.kind_id() == K::Identifier.id()).then_some(pattern)
+}
+
+/// A tuple element uses the existing pattern facts for availability and lexical scope.
+pub(super) fn tuple_name<'source>(
+    visited: Visited<'_, '_>,
+    source: &'source str,
+) -> Option<&'source str> {
+    let mut pattern = visited;
+    let mut parent = pattern.parent()?;
+    let mut tuple = false;
+    loop {
+        match parent.syntax_element().kind_id() {
+            kind if kind == K::TuplePattern.id() => tuple = true,
+            kind if kind == K::RefPattern.id()
+                || kind == K::MutPattern.id()
+                || kind == K::ReferencePattern.id() => {}
+            kind if kind == K::TupleStructPattern.id()
+                && parent
+                    .syntax_element()
+                    .child_by_field_name(RustGrammarField::Type.as_str())
+                    != Some(pattern.syntax_element()) => {}
+            _ => break,
+        }
+        pattern = parent;
+        parent = pattern.parent()?;
+    }
+    if !tuple {
+        return None;
+    }
+    let name = source.get(visited.syntax_element().byte_range())?;
+    if !plain_name(name) {
+        return None;
+    }
+    let item = parent.syntax_element();
+    if item.has_error() {
+        return None;
+    }
+    match K::from_id(item.kind_id()) {
+        Some(K::LetDeclaration | K::LetCondition | K::Parameter | K::ForExpression)
+            if item.child_by_field_name(RustGrammarField::Pattern.as_str())
+                == Some(pattern.syntax_element()) => {}
+        Some(K::ClosureParameters) => {}
+        // The match wrapper's pattern is an unnamed child in the Rust grammar.
+        Some(K::MatchPattern)
+            if parent
+                .parent()
+                .is_some_and(|arm| arm.syntax_element().kind_id() == K::MatchArm.id()) => {}
+        _ => return None,
+    }
+    let mut ancestor = Some(parent);
+    while let Some(outer) = ancestor {
+        match K::from_id(outer.syntax_element().kind_id()) {
+            Some(K::FunctionItem) => return Some(name),
+            Some(K::AsyncBlock | K::ConstBlock | K::ConstItem | K::StaticItem) => return None,
+            _ => ancestor = outer.parent(),
+        }
+    }
+    None
 }
 
 /// The written `self` token, including the token in a typed receiver.
 pub(super) fn receiver(item: Node<'_>) -> Option<Node<'_>> {
-    match item.kind() {
-        "self_parameter" => item
+    match K::from_id(item.kind_id()) {
+        Some(K::SelfParameter) => item
             .named_children(&mut item.walk())
-            .find(|child| child.kind() == "self"),
-        "parameter" => item
+            .find(|child| child.kind_id() == K::SelfValue.id()),
+        Some(K::Parameter) => item
             .child_by_field_name("pattern")
-            .filter(|pattern| pattern.kind() == "self"),
+            .filter(|pattern| pattern.kind_id() == K::SelfValue.id()),
         _ => None,
     }
 }
 
 fn generic_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "type_parameter" | "lifetime_parameter" | "const_parameter"
-    )
+    RustSymbolKind::TypeParameter.matches(kind)
+        || RustSymbolKind::LifetimeParameter.matches(kind)
+        || RustSymbolKind::ConstParameter.matches(kind)
 }
 
 /// The physical name in the generic parameter list of an authored item.
@@ -64,18 +125,20 @@ pub(super) fn generic_name<'source>(
 ) -> Option<&'source str> {
     let parameters = visited.parent()?;
     let owner = parameters.parent()?.syntax_element();
-    if parameters.syntax_element().kind() != "type_parameters"
+    if parameters.syntax_element().kind_id() != K::TypeParameters.id()
         || !matches!(
-            owner.kind(),
-            "function_item"
-                | "function_signature_item"
-                | "impl_item"
-                | "struct_item"
-                | "enum_item"
-                | "union_item"
-                | "trait_item"
-                | "type_item"
-                | "associated_type"
+            K::from_id(owner.kind_id()),
+            Some(
+                K::FunctionItem
+                    | K::FunctionSignatureItem
+                    | K::ImplItem
+                    | K::StructItem
+                    | K::EnumItem
+                    | K::UnionItem
+                    | K::TraitItem
+                    | K::TypeItem
+                    | K::AssociatedType
+            )
         )
     {
         return None;
@@ -91,17 +154,24 @@ pub(super) fn shorthand_name<'source>(
 ) -> Option<&'source str> {
     let item = visited.syntax_element();
     let name = source.get(pattern(item)?.byte_range())?;
-    if !plain_name(name) || visited.parent()?.syntax_element().kind() != "field_pattern" {
+    if !plain_name(name) || visited.parent()?.syntax_element().kind_id() != K::FieldPattern.id() {
         return None;
     }
     let mut ancestor = visited.parent().and_then(Visited::parent);
     let mut binding = false;
     while let Some(outer) = ancestor {
-        match outer.syntax_element().kind() {
-            "let_declaration" | "parameter" | "match_arm" => binding = true,
-            "function_item" => return binding.then_some(name),
-            "or_pattern" | "macro_invocation" | "closure_expression" | "async_block"
-            | "const_block" | "const_item" | "static_item" => return None,
+        match K::from_id(outer.syntax_element().kind_id()) {
+            Some(K::LetDeclaration | K::Parameter | K::MatchArm) => binding = true,
+            Some(K::FunctionItem) => return binding.then_some(name),
+            Some(
+                K::OrPattern
+                | K::MacroInvocation
+                | K::ClosureExpression
+                | K::AsyncBlock
+                | K::ConstBlock
+                | K::ConstItem
+                | K::StaticItem,
+            ) => return None,
             _ => {}
         }
         ancestor = outer.parent();
@@ -116,7 +186,7 @@ pub(super) fn parameter_name<'source>(
 ) -> Option<&'source str> {
     let parameters = visited.parent()?;
     let function = parameters.parent()?;
-    if parameters.syntax_element().kind() != "parameters" {
+    if parameters.syntax_element().kind_id() != K::Parameters.id() {
         return None;
     }
     let item = visited.syntax_element();
@@ -124,16 +194,16 @@ pub(super) fn parameter_name<'source>(
     if receiver(item).is_some() {
         let list = function.parent()?;
         return (matches!(
-            function.syntax_element().kind(),
-            "function_item" | "function_signature_item"
-        ) && list.syntax_element().kind() == "declaration_list"
+            K::from_id(function.syntax_element().kind_id()),
+            Some(K::FunctionItem | K::FunctionSignatureItem)
+        ) && list.syntax_element().kind_id() == K::DeclarationList.id()
             && matches!(
-                list.parent()?.syntax_element().kind(),
-                "impl_item" | "trait_item"
+                K::from_id(list.parent()?.syntax_element().kind_id()),
+                Some(K::ImplItem | K::TraitItem)
             ))
         .then_some(name);
     }
-    if function.syntax_element().kind() != "function_item" {
+    if function.syntax_element().kind_id() != K::FunctionItem.id() {
         return None;
     }
     plain_name(name).then_some(name)
@@ -141,10 +211,10 @@ pub(super) fn parameter_name<'source>(
 
 /// Whether this let writes a mutable binding rather than a named pattern path.
 pub(super) fn explicit_mut(item: Node<'_>) -> bool {
-    item.kind() == "let_declaration"
+    item.kind_id() == K::LetDeclaration.id()
         && item
             .named_children(&mut item.walk())
-            .any(|child| child.kind() == "mutable_specifier")
+            .any(|child| child.kind_id() == K::MutableSpecifier.id())
 }
 
 /// An initialized, plain binding in a named function, outside other bodies.
@@ -153,7 +223,7 @@ pub(super) fn name<'source>(
     source: &'source str,
 ) -> Option<&'source str> {
     let pattern = pattern(visited.syntax_element())?;
-    if visited.parent()?.syntax_element().kind() != "block" {
+    if visited.parent()?.syntax_element().kind_id() != K::Block.id() {
         return None;
     }
     let name = source.get(pattern.byte_range())?;
@@ -162,9 +232,11 @@ pub(super) fn name<'source>(
     }
     let mut ancestor = visited.parent();
     while let Some(outer) = ancestor {
-        match outer.syntax_element().kind() {
-            "function_item" => return Some(name),
-            "async_block" | "closure_expression" | "const_block" | "const_item" | "static_item" => {
+        match K::from_id(outer.syntax_element().kind_id()) {
+            Some(K::FunctionItem) => return Some(name),
+            Some(
+                K::AsyncBlock | K::ClosureExpression | K::ConstBlock | K::ConstItem | K::StaticItem,
+            ) => {
                 return None;
             }
             _ => ancestor = outer.parent(),
@@ -175,7 +247,7 @@ pub(super) fn name<'source>(
 
 /// The presently collected spelling class has no raw identifiers or prelude variant names.
 pub(crate) fn plain_name(name: &str) -> bool {
-    name != "_"
+    !RustKeyword::Placeholder.matches(name)
         && name
             .as_bytes()
             .first()
@@ -189,22 +261,23 @@ impl SyntaxSymbol {
     /// Whether this is a source-local Rust binding candidate.
     #[must_use]
     pub fn is_rust_local_binding(&self) -> bool {
-        matches!(
-            self.kind,
-            KIND | PARAMETER_KIND | EXPLICIT_LOCAL_KIND | SHORTHAND_KIND
-        ) || self.is_rust_generic_parameter()
+        RustSymbolKind::LocalBinding.matches(self.kind)
+            || RustSymbolKind::ParameterBinding.matches(self.kind)
+            || RustSymbolKind::ExplicitLocalBinding.matches(self.kind)
+            || RustSymbolKind::ShorthandBinding.matches(self.kind)
+            || self.is_rust_generic_parameter()
     }
 
     /// Whether this source-local Rust binding is a parameter.
     #[must_use]
     pub fn is_rust_parameter_binding(&self) -> bool {
-        self.kind == PARAMETER_KIND
+        RustSymbolKind::ParameterBinding.matches(self.kind)
     }
 
     /// Whether this is a method's reserved receiver parameter.
     #[must_use]
     pub fn is_rust_receiver_binding(&self) -> bool {
-        self.is_rust_parameter_binding() && self.name == "self"
+        self.is_rust_parameter_binding() && RustKeyword::SelfValue.matches(&self.name)
     }
 
     /// Whether this is a source-local Rust type, lifetime or const parameter.
@@ -216,13 +289,13 @@ impl SyntaxSymbol {
     /// Whether the written modifier establishes a declaration in an opaque scope.
     #[must_use]
     pub fn is_rust_explicit_local_binding(&self) -> bool {
-        self.kind == EXPLICIT_LOCAL_KIND
+        RustSymbolKind::ExplicitLocalBinding.matches(self.kind)
     }
 
     /// Whether this declaration is a shorthand struct field binding.
     #[must_use]
     pub fn is_rust_shorthand_binding(&self) -> bool {
-        self.kind == SHORTHAND_KIND
+        RustSymbolKind::ShorthandBinding.matches(self.kind)
     }
 
     /// The generated last path component of a physical Rust lexical binding.
@@ -289,7 +362,7 @@ pub(super) fn prepare(
                 || symbol.is_rust_explicit_local_binding();
         }
         if !established_explicit && symbol.is_rust_explicit_local_binding() {
-            symbol.kind = KIND;
+            symbol.kind = RustSymbolKind::LocalBinding.as_str();
         }
         true
     });
@@ -329,13 +402,17 @@ fn opaque_macro_scopes(
     }
     let callables = symbols
         .iter()
-        .filter(|symbol| symbol.syntax_element_kind == Some("function_item"))
+        .filter(|symbol| {
+            symbol
+                .syntax_element_kind
+                .is_some_and(|kind| K::FunctionItem.matches(kind))
+        })
         .filter_map(|symbol| Some((symbol.item_range, symbol.body_range?)))
         .collect::<BTreeMap<_, _>>();
     let mut enclosing: Vec<Option<usize>> = Vec::with_capacity(elements.len());
     let mut opaque = BTreeSet::new();
     for (index, element) in elements.iter().enumerate() {
-        let owner = if element.kind == "function_item" {
+        let owner = if K::FunctionItem.matches(element.kind) {
             Some(index)
         } else {
             element
@@ -432,7 +509,7 @@ fn prepare_bindings(
             "shorthand"
         } else if generic {
             "generic"
-        } else if symbol.kind == PARAMETER_KIND {
+        } else if RustSymbolKind::ParameterBinding.matches(symbol.kind) {
             "parameter"
         } else {
             ""
@@ -476,21 +553,23 @@ fn prepare_direct_reads(
         .iter()
         .filter(|read| !read.pattern)
         .map(|read| read.range);
-    let binary = elements.iter().filter_map(|element| {
+    let operators = elements.iter().filter_map(|element| {
         let parent = elements.get(element.parent?)?;
-        (element.kind == "identifier" && parent.kind == "binary_expression")
-            .then_some(element.range)
+        (K::Identifier.matches(element.kind)
+            && (K::BinaryExpression.matches(parent.kind)
+                || K::UnaryExpression.matches(parent.kind)))
+        .then_some(element.range)
     });
     let match_values = elements.iter().filter_map(|element| {
         let parent = elements.get(element.parent?)?;
-        (element.kind == "identifier"
-            && parent.kind == "match_arm"
+        (K::Identifier.matches(element.kind)
+            && K::MatchArm.matches(parent.kind)
             && source_name(source, Some(element.range))
                 .is_some_and(|name| shorthand.contains(name)))
         .then_some(element.range)
     });
     let reads = direct
-        .chain(binary)
+        .chain(operators)
         .chain(match_values)
         .filter(|&range| {
             source_name(source, Some(range)).is_some_and(|name| retained.contains(name))
@@ -507,32 +586,29 @@ fn receiver_reference(
     element: &SyntaxElement,
     elements: &[SyntaxElement],
 ) -> Option<StaticReference> {
-    if element.kind != "self" {
+    if !K::SelfValue.matches(element.kind) {
         return None;
     }
     let parent = elements.get(element.parent?)?;
     // The same token is also a qualifier in paths and imports. Its immediate expression
     // parent identifies written receiver uses.
-    matches!(
-        parent.kind,
-        "field_expression"
-            | "arguments"
-            | "binary_expression"
-            | "unary_expression"
-            | "reference_expression"
-            | "parenthesized_expression"
-            | "cast_expression"
-            | "return_expression"
-            | "expression_statement"
-            | "let_declaration"
-            | "block"
-            | "tuple_expression"
-            | "array_expression"
-            | "index_expression"
-            | "try_expression"
-            | "await_expression"
-            | "field_initializer"
-    )
+    (K::FieldExpression.matches(parent.kind)
+        || K::Arguments.matches(parent.kind)
+        || K::BinaryExpression.matches(parent.kind)
+        || K::UnaryExpression.matches(parent.kind)
+        || K::ReferenceExpression.matches(parent.kind)
+        || K::ParenthesizedExpression.matches(parent.kind)
+        || K::ReturnExpression.matches(parent.kind)
+        || K::ExpressionStatement.matches(parent.kind)
+        || K::LetDeclaration.matches(parent.kind)
+        || K::Block.matches(parent.kind)
+        || K::TupleExpression.matches(parent.kind)
+        || K::ArrayExpression.matches(parent.kind)
+        || K::IndexExpression.matches(parent.kind)
+        || K::TryExpression.matches(parent.kind)
+        || K::AwaitExpression.matches(parent.kind)
+        || K::FieldInitializer.matches(parent.kind)
+        || K::TypeCastExpression.matches(parent.kind))
     .then_some(StaticReference {
         target: element.range,
         role: ReferenceRole::Read,
@@ -545,10 +621,16 @@ fn opaque_names<'source>(
     facts: &StaticFacts,
 ) -> BTreeSet<&'source str> {
     let mut opaque = BTreeSet::new();
-    for symbol in symbols
+    for symbol in symbols.iter().filter(|symbol| {
+        [
+            RustSymbolKind::Constant,
+            RustSymbolKind::Static,
+            RustSymbolKind::Struct,
+            RustSymbolKind::Variant,
+        ]
         .iter()
-        .filter(|symbol| matches!(symbol.kind, "constant" | "static" | "struct" | "variant"))
-    {
+        .any(|kind| kind.matches(symbol.kind))
+    }) {
         if let Some(name) = source_name(source, symbol.name_range) {
             opaque.insert(name.strip_prefix("r#").unwrap_or(name));
         }

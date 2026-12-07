@@ -1,10 +1,10 @@
 //! Physical parameters of functions that share a source name.
 
+use crate::EcmaScriptNodeKind;
+use crate::EcmaScriptSyntheticKind;
 use std::collections::BTreeMap;
 
 use crate::{ByteRange, StaticFacts, SyntaxSymbol};
-
-use super::SCOPED_FUNCTION_PARAMETER_KIND;
 
 pub(super) fn capture(
     symbols: &[SyntaxSymbol],
@@ -23,7 +23,8 @@ pub(super) fn capture(
         if group.len() < 2
             || !group.iter().all(|symbol| {
                 symbol.container.is_none()
-                    && symbol.syntax_element_kind == Some("function_declaration")
+                    && symbol.syntax_element_kind
+                        == Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
                     && symbol.body_range.is_some()
             })
         {
@@ -62,7 +63,7 @@ pub(super) fn capture(
             .and_modify(|row| *row = None)
             .or_insert_with(|| {
                 let mut located = parameter.clone();
-                located.kind = SCOPED_FUNCTION_PARAMETER_KIND;
+                located.kind = EcmaScriptSyntheticKind::ScopedFunctionParameter.as_str();
                 located.qualified_name = qualified;
                 Some(located)
             });

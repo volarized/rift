@@ -23,8 +23,8 @@ use std::sync::Arc;
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, StaticBindingKind, StaticCall, StaticCallLookup, StaticCallMatch, StaticCallee,
-    SyntaxSymbol,
+    ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticCall, StaticCallLookup,
+    StaticCallMatch, StaticCallee, SyntaxSymbol,
 };
 
 use super::{Binding, File, StaticSource, Target, Work};
@@ -149,7 +149,7 @@ impl<'source> Namespaces<'source> {
         {
             return self.available(target).then_some(target);
         }
-        if file.text(range)? == "Self"
+        if RustKeyword::SelfType.matches(file.text(range)?)
             && let Some(owner) = self.structural_self(file, range.start, work)
         {
             return Some(owner);
@@ -165,7 +165,8 @@ impl<'source> Namespaces<'source> {
                 .filter(|target| self.available(*target));
         }
         let parts = path_segments(file.text(range)?, work)?;
-        if let ["Self", name] = parts.as_slice()
+        if let [head, name] = parts.as_slice()
+            && RustKeyword::SelfType.matches(head)
             && let Some(target) = Self::associated_type(file, range.start, name, work)
         {
             return self.available(target).then_some(target);
@@ -480,16 +481,19 @@ impl<'source> Namespaces<'source> {
                 }
                 let Some(callable) = file.target_at(name).filter(|target| {
                     target.symbol.kinds.contains(&SymbolKind::Callable)
-                        || target.symbol.kind == "field_declaration"
+                        || RustSymbolKind::Field.matches(target.symbol.kind)
                 }) else {
                     continue;
                 };
                 let owner = self.edge_type_target(file, result, work).or_else(|| {
-                    if file.text(result)? != "Self" {
+                    if !RustKeyword::SelfType.matches(file.text(result)?) {
                         return None;
                     }
                     file.qualified_target(callable.symbol.container.as_deref()?)
-                        .filter(|target| target.symbol.kind == "trait" && self.available(*target))
+                        .filter(|target| {
+                            RustSymbolKind::Trait.matches(target.symbol.kind)
+                                && self.available(*target)
+                        })
                 });
                 if let Some(owner) = owner {
                     self.return_owners.insert(
@@ -556,14 +560,18 @@ impl<'source> Namespaces<'source> {
                         })
                     })
                     .trim_start();
-                let prefix = prefix.strip_prefix("mut").unwrap_or(prefix);
+                let prefix = prefix
+                    .strip_prefix(RustKeyword::Mut.as_str())
+                    .unwrap_or(prefix);
                 if !prefix.trim().is_empty() {
                     continue;
                 }
                 if let Some(referent) =
                     self.type_target(file, reference.target, work)
                         .filter(|referent| {
-                            matches!(referent.symbol.kind, "struct" | "enum" | "union_item")
+                            RustSymbolKind::Struct.matches(referent.symbol.kind)
+                                || RustSymbolKind::Enum.matches(referent.symbol.kind)
+                                || RustSymbolKind::Union.matches(referent.symbol.kind)
                         })
                 {
                     self.referents
@@ -707,7 +715,7 @@ impl<'source> Namespaces<'source> {
                 return None;
             }
             let Some(target) = target.filter(|target| {
-                target.symbol.kind == "field_declaration" && self.available(*target)
+                RustSymbolKind::Field.matches(target.symbol.kind) && self.available(*target)
             }) else {
                 continue;
             };
@@ -774,11 +782,15 @@ impl<'source> Namespaces<'source> {
             if !admitted_binding(target) {
                 continue;
             }
-            if matches!(symbol.kind, "constant" | "static") {
+            if RustSymbolKind::Constant.matches(symbol.kind)
+                || RustSymbolKind::Static.matches(symbol.kind)
+            {
                 insert(&mut self.constants_and_statics, path, target);
-            } else if symbol.kinds.contains(&SymbolKind::Type) && symbol.kind != "module" {
+            } else if symbol.kinds.contains(&SymbolKind::Type)
+                && !RustSymbolKind::Module.matches(symbol.kind)
+            {
                 insert(&mut self.types, path, target);
-            } else if symbol.kind == "function" {
+            } else if RustSymbolKind::Function.matches(symbol.kind) {
                 insert(&mut self.values, path, target);
             }
         }
@@ -871,11 +883,9 @@ impl<'source> Namespaces<'source> {
         if imported.scope != scope {
             return None;
         }
-        self.types
-            .get(path)
-            .copied()
-            .flatten()
-            .filter(|target| target.symbol.kind == "module" && self.available(*target))
+        self.types.get(path).copied().flatten().filter(|target| {
+            RustSymbolKind::Module.matches(target.symbol.kind) && self.available(*target)
+        })
     }
 
     fn written_import(
@@ -893,7 +903,7 @@ impl<'source> Namespaces<'source> {
         let (_, parent) = path.split_last()?;
         let module = self
             .lookup(file, range.start, parent, Namespace::Type, work)
-            .filter(|target| target.symbol.kind == "module")?;
+            .filter(|target| RustSymbolKind::Module.matches(target.symbol.kind))?;
         if self.import(file, range, work).is_some() {
             return Some(module);
         }
@@ -1008,7 +1018,11 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Vec<String>> {
         let head = path.first()?;
-        if matches!(head.as_str(), "crate" | "self" | "super" | "Self") {
+        if RustKeyword::Crate.matches(head.as_str())
+            || RustKeyword::SelfValue.matches(head.as_str())
+            || RustKeyword::Super.matches(head.as_str())
+            || RustKeyword::SelfType.matches(head.as_str())
+        {
             return None;
         }
         let module = self.module(file, position, work)?;
@@ -1092,10 +1106,11 @@ impl<'source> Namespaces<'source> {
         }
         // A tuple constructor can also be named by an admitted type path.
         if let Some(target) = self.local_type(file, position, name, work).ok()? {
-            return (target.symbol.kind == "struct" && self.available(target)).then_some(target);
+            return (RustSymbolKind::Struct.matches(target.symbol.kind) && self.available(target))
+                .then_some(target);
         }
         self.lookup(file, position, &path, Namespace::Type, work)
-            .filter(|target| target.symbol.kind == "struct")
+            .filter(|target| RustSymbolKind::Struct.matches(target.symbol.kind))
     }
 
     fn local_callable(
@@ -1124,9 +1139,11 @@ impl<'source> Namespaces<'source> {
         if let [name] = parts.as_slice()
             && let Some(target) = self.local_type(file, position, name, work).ok()?
         {
-            return (target.symbol.kind == "struct" && self.available(target)).then_some(target);
+            return (RustSymbolKind::Struct.matches(target.symbol.kind) && self.available(target))
+                .then_some(target);
         }
-        if let ["Self", member] = parts.as_slice()
+        if let [head, member] = parts.as_slice()
+            && RustKeyword::SelfType.matches(head)
             && let Some(owner) = self.structural_self(file, position, work)
         {
             // An inherent method of the standard library comes before one of a trait.
@@ -1148,7 +1165,7 @@ impl<'source> Namespaces<'source> {
         }
         if let Some(target) = self
             .lookup(file, position, &path, Namespace::Type, work)
-            .filter(|target| target.symbol.kind == "struct")
+            .filter(|target| RustSymbolKind::Struct.matches(target.symbol.kind))
         {
             return Some(target);
         }
@@ -1240,7 +1257,7 @@ impl<'source> Namespaces<'source> {
         member: &str,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if owner.symbol.kind == "trait" {
+        if RustSymbolKind::Trait.matches(owner.symbol.kind) {
             let mut path = owner.admitted_path()?;
             path.push(member.to_owned());
             return self
@@ -1251,8 +1268,10 @@ impl<'source> Namespaces<'source> {
                 .filter(|target| self.available(*target))?
                 .callable();
         }
-        if !matches!(owner.symbol.kind, "struct" | "enum" | "union_item")
-            && !structural_owner(owner)
+        if !(RustSymbolKind::Struct.matches(owner.symbol.kind)
+            || RustSymbolKind::Enum.matches(owner.symbol.kind)
+            || RustSymbolKind::Union.matches(owner.symbol.kind)
+            || structural_owner(owner))
         {
             return None;
         }
@@ -1289,7 +1308,7 @@ impl<'source> Namespaces<'source> {
             ([], methods) => receivers::enclosing_method(file, position, methods)?.target,
             _ => return None,
         };
-        (target.symbol.visibility.as_deref() == Some("pub")
+        (target.symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str())
             || self.declaration_visible(file, position, target, work)
             || target.symbol.visibility.is_none())
         .then_some(target)
@@ -1362,7 +1381,7 @@ impl<'source> Namespaces<'source> {
         // admitted.
         match binding_module {
             Some(module) => {
-                let (_, declared) = path.split_last()?;
+                let declared = declaration_namespace(&path, target)?;
                 ((1..=declared.len()).all(|length| !self.module_unavailable(&declared[..length]))
                     && namespace_visible(module, declared, target.symbol.visibility.as_deref()))
                 .then_some(target)
@@ -1387,7 +1406,7 @@ impl<'source> Namespaces<'source> {
         target: Target<'source>,
         work: &mut Work,
     ) -> bool {
-        let Some((_, target_namespace)) = path.split_last() else {
+        let Some(target_namespace) = declaration_namespace(path, target) else {
             return false;
         };
         let Some(source) = self.module(file, position, work) else {
@@ -1399,17 +1418,21 @@ impl<'source> Namespaces<'source> {
         let visibility = target.symbol.visibility.as_deref();
         let within_crate = source.first() == target_namespace.first();
         let restricted = match visibility {
-            Some("pub(crate)") => within_crate,
-            Some("pub(super)") => target_namespace
+            Some(text) if RustKeyword::PubCrate.matches(text) => within_crate,
+            Some(text) if RustKeyword::PubSuper.matches(text) => target_namespace
                 .split_last()
                 .is_some_and(|(_, parent)| source.starts_with(parent)),
-            Some("pub(self)" | "private") => source.starts_with(target_namespace),
-            Some(visibility) if visibility.starts_with("pub(in ") => {
+            Some(text)
+                if RustKeyword::PubSelf.matches(text) || RustKeyword::Private.matches(text) =>
+            {
+                source.starts_with(target_namespace)
+            }
+            Some(visibility) if visibility.starts_with(RustKeyword::PubIn.as_str()) => {
                 namespace_visible(source, target_namespace, Some(visibility))
             }
             _ => false,
         };
-        visibility == Some("pub")
+        visibility == Some(RustKeyword::Pub.as_str())
             || restricted
             || source == target_namespace
             || (target.symbol.kinds.contains(&SymbolKind::Callable)
@@ -1454,7 +1477,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Vec<String>> {
         let (head, tail) = parts.split_first()?;
-        if *head == "Self" {
+        if RustKeyword::SelfType.matches(head) {
             if let Some(owner) = self.structural_self(file, position, work) {
                 let mut path = owner.admitted_path()?;
                 path.extend(tail.iter().map(|part| (*part).to_owned()));
@@ -1472,7 +1495,7 @@ impl<'source> Namespaces<'source> {
                     end: position,
                 })?;
                 let owner = file.qualified_target(member.symbol.container.as_deref()?)?;
-                if owner.symbol.kind != "trait" {
+                if !RustSymbolKind::Trait.matches(owner.symbol.kind) {
                     return None;
                 }
                 let mut path = owner.admitted_path()?;
@@ -1480,7 +1503,7 @@ impl<'source> Namespaces<'source> {
                 return Some(path);
             };
             let parts = path_segments(file.text(implementation.type_path)?, work)?;
-            if parts.first() == Some(&"Self") {
+            if parts.first() == Some(&RustKeyword::SelfType.as_str()) {
                 return None;
             }
             let mut path =
@@ -1488,7 +1511,10 @@ impl<'source> Namespaces<'source> {
             path.extend(tail.iter().map(|part| (*part).to_owned()));
             return Some(path);
         }
-        if matches!(*head, "crate" | "self" | "super") {
+        if RustKeyword::Crate.matches(head)
+            || RustKeyword::SelfValue.matches(head)
+            || RustKeyword::Super.matches(head)
+        {
             return self.absolute_path(file, position, parts, work);
         }
         let binding = file.binding(head, position, is_type_binding, work);
@@ -1575,10 +1601,13 @@ impl<'source> Namespaces<'source> {
         let module = self.module(file, position, work)?;
         let (head, tail) = parts.split_first()?;
         let (base, tail) = match *head {
-            "crate" => (module.get(..1)?, tail),
-            "self" => (module, tail),
-            "super" => {
-                let supers = parts.iter().take_while(|part| **part == "super").count();
+            text if RustKeyword::Crate.matches(text) => (module.get(..1)?, tail),
+            text if RustKeyword::SelfValue.matches(text) => (module, tail),
+            text if RustKeyword::Super.matches(text) => {
+                let supers = parts
+                    .iter()
+                    .take_while(|part| RustKeyword::Super.matches(part))
+                    .count();
                 let depth = module.len().checked_sub(supers)?;
                 if depth == 0 {
                     return None;
@@ -1747,7 +1776,10 @@ impl File<'_> {
                         .map(str::to_owned),
                 );
             }
-            if parts.last().is_some_and(|part| part == "self") {
+            if parts
+                .last()
+                .is_some_and(|part| RustKeyword::SelfValue.matches(part))
+            {
                 parts.pop();
             }
             return Some(parts);
@@ -1783,18 +1815,18 @@ impl File<'_> {
         };
         // Named closures own physical callable bodies just like function items.
         !work.charge()
-            || target.symbol.kind != "module"
-                && !(target.symbol.kinds.contains(&SymbolKind::Callable)
+            || !(RustSymbolKind::Module.matches(target.symbol.kind)
+                || (target.symbol.kinds.contains(&SymbolKind::Callable)
                     && target
                         .symbol
                         .body_range
-                        .is_some_and(|body| body.encloses(symbol.item_range)))
+                        .is_some_and(|body| body.encloses(symbol.item_range))))
     }
 
     fn is_module_item(&self, symbol: &SyntaxSymbol) -> bool {
         symbol.container.as_deref().is_none_or(|container| {
             self.qualified_target(container)
-                .is_some_and(|target| target.symbol.kind == "module")
+                .is_some_and(|target| RustSymbolKind::Module.matches(target.symbol.kind))
         })
     }
 }
@@ -1811,7 +1843,8 @@ fn inherent_member<'source>(
             && file
                 .target_at(implementation.type_path)
                 .is_some_and(|target| {
-                    target.symbol.kind == "impl_item" && target.symbol.qualified_name == container
+                    RustSymbolKind::Impl.matches(target.symbol.kind)
+                        && target.symbol.qualified_name == container
                 })
     })
 }
@@ -1837,7 +1870,7 @@ fn unadmitted_alternatives<'source>(
             if !work.charge() {
                 return None;
             }
-            if symbol.kind == "module"
+            if RustSymbolKind::Module.matches(symbol.kind)
                 && symbol.body_range.is_none()
                 && let Some(qualified) = (Target {
                     file: file.document,
@@ -1923,7 +1956,7 @@ fn unadmitted_chain_modules<'source>(
             if !work.charge() {
                 return None;
             }
-            if symbol.kind == "module"
+            if RustSymbolKind::Module.matches(symbol.kind)
                 && symbol.body_range.is_none()
                 && let Some(qualified) = (Target {
                     file: file.document,
@@ -1993,7 +2026,7 @@ fn reference_operand(file: &File<'_>, mut range: ByteRange) -> Option<ByteRange>
         let (start, end) = if let Some(rest) = text.strip_prefix('&') {
             let rest = rest.trim_start();
             let rest = rest
-                .strip_prefix("mut")
+                .strip_prefix(RustKeyword::Mut.as_str())
                 .filter(|after| after.starts_with(char::is_whitespace))
                 .unwrap_or(rest)
                 .trim_start();
@@ -2054,7 +2087,8 @@ fn self_kind(method: Target<'_>) -> Option<SelfKind> {
     let Some(binding) = facts.bindings().iter().find(|binding| {
         matches!(binding.kind, StaticBindingKind::RustReceiver { .. })
             && method.symbol.item_range.encloses(binding.scope)
-            && references::source_text(source, binding.name) == Some("self")
+            && references::source_text(source, binding.name)
+                == Some(RustKeyword::SelfValue.as_str())
     }) else {
         return Some(SelfKind::Absent);
     };
@@ -2074,7 +2108,9 @@ fn receiver_form(source: &str, binding: &rift_syntax::StaticBinding) -> Option<S
     }
     let (references, rest) = receivers::split_references(parameter);
     Some(match (references.as_slice(), rest) {
-        ([], "" | "mut") => SelfKind::Value,
+        ([], modifier) if modifier.is_empty() || RustKeyword::Mut.matches(modifier) => {
+            SelfKind::Value
+        }
         ([receivers::Reference::Shared], "") => SelfKind::Shared,
         ([receivers::Reference::Unique], "") => SelfKind::Unique,
         _ => SelfKind::Other,
@@ -2083,7 +2119,8 @@ fn receiver_form(source: &str, binding: &rift_syntax::StaticBinding) -> Option<S
 
 fn callable_value(target: &Target<'_>) -> bool {
     target.symbol.kinds.contains(&SymbolKind::Callable)
-        || matches!(target.symbol.kind, "struct" | "variant")
+        || (RustSymbolKind::Struct.matches(target.symbol.kind)
+            || RustSymbolKind::Variant.matches(target.symbol.kind))
 }
 
 fn structural_owner(target: Target<'_>) -> bool {
@@ -2106,7 +2143,10 @@ fn path_segments<'text>(source: &'text str, work: &mut Work) -> Option<Vec<&'tex
     if rest.starts_with('<') {
         let end = generic_end(rest, work)?;
         let inner = &rest[1..end];
-        if inner.split_whitespace().any(|word| word == "as") {
+        if inner
+            .split_whitespace()
+            .any(|word| RustKeyword::As.matches(word))
+        {
             return None;
         }
         path.extend(path_segments(inner, work)?);
@@ -2209,32 +2249,45 @@ fn is_value_binding(kind: StaticBindingKind) -> bool {
     )
 }
 
+/// A variant inherits visibility in its enum's module, rather than in the enum path.
+fn declaration_namespace<'path>(
+    path: &'path [String],
+    target: Target<'_>,
+) -> Option<&'path [String]> {
+    let (_, namespace) = path.split_last()?;
+    if target.symbol.kinds.contains(&SymbolKind::Variant) {
+        namespace.split_last().map(|(_, module)| module)
+    } else {
+        Some(namespace)
+    }
+}
+
 fn namespace_visible(source: &[String], namespace: &[String], visibility: Option<&str>) -> bool {
     match visibility {
-        Some("pub") => true,
-        Some("pub(crate)") => source.first() == namespace.first(),
-        Some("pub(super)") => namespace
+        Some(text) if RustKeyword::Pub.matches(text) => true,
+        Some(text) if RustKeyword::PubCrate.matches(text) => source.first() == namespace.first(),
+        Some(text) if RustKeyword::PubSuper.matches(text) => namespace
             .split_last()
             .is_some_and(|(_, parent)| source.starts_with(parent)),
-        Some(visibility) if visibility.starts_with("pub(in ") => {
+        Some(visibility) if visibility.starts_with(RustKeyword::PubIn.as_str()) => {
             let Some(path) = visibility
-                .strip_prefix("pub(in ")
+                .strip_prefix(RustKeyword::PubIn.as_str())
                 .and_then(|path| path.strip_suffix(')'))
             else {
                 return false;
             };
             let mut parts = path.split("::").map(str::trim).peekable();
             let mut length = match parts.next() {
-                Some("crate") => 1,
-                Some("self") => namespace.len(),
-                Some("super") => {
+                Some(text) if RustKeyword::Crate.matches(text) => 1,
+                Some(text) if RustKeyword::SelfValue.matches(text) => namespace.len(),
+                Some(text) if RustKeyword::Super.matches(text) => {
                     let mut length = namespace.len();
                     loop {
                         if length <= 1 {
                             return false;
                         }
                         length -= 1;
-                        if parts.peek() != Some(&"super") {
+                        if parts.peek() != Some(&RustKeyword::Super.as_str()) {
                             break;
                         }
                         parts.next();

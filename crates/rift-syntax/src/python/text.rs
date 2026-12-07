@@ -1,5 +1,40 @@
 //! Text vocabulary shared by Python syntax extraction and resolution.
 
+/// Sorts vocabulary tables during constant evaluation, before any lookup runs.
+const fn sorted_text_table<T: Copy, const N: usize>(mut table: [(&str, T); N]) -> [(&str, T); N] {
+    let mut i = 1;
+    while i < N {
+        let mut j = i;
+        while j > 0 && text_less(table[j].0, table[j - 1].0) {
+            table.swap(j, j - 1);
+            j -= 1;
+        }
+        i += 1;
+    }
+    let mut i = 1;
+    while i < N {
+        assert!(
+            text_less(table[i - 1].0, table[i].0),
+            "duplicate Python spelling"
+        );
+        i += 1;
+    }
+    table
+}
+
+const fn text_less(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let mut i = 0;
+    while i < left.len() && i < right.len() {
+        if left[i] != right[i] {
+            return left[i] < right[i];
+        }
+        i += 1;
+    }
+    left.len() < right.len()
+}
+
 macro_rules! text_enum {
     ($(#[$meta:meta])* $name:ident, $parse:ident, $test:ident { $($variant:ident => $text:literal,)* }) => {
         $(#[$meta])*
@@ -21,17 +56,29 @@ macro_rules! text_enum {
 
             /// Recognizes only spellings represented by this vocabulary.
             pub fn $parse(text: &str) -> Option<Self> {
-                match text {
-                    $($text => Some(Self::$variant),)*
-                    _ => None,
-                }
+                const TABLE: &[(&str, $name)] = &sorted_text_table([
+                    $(($text, $name::$variant),)*
+                ]);
+                TABLE.binary_search_by_key(&text, |&(spelling, _)| spelling)
+                    .ok()
+                    .map(|index| TABLE[index].1)
+            }
+
+            /// Whether `text` is exactly this spelling; one string compare.
+            #[inline]
+            pub fn matches(self, text: &str) -> bool {
+                text == self.as_str()
             }
         }
 
         #[cfg(test)]
         #[test]
         fn $test() {
-            $(assert_eq!($name::$parse($name::$variant.as_str()), Some($name::$variant));)*
+            $(
+                assert_eq!($name::$parse($name::$variant.as_str()), Some($name::$variant));
+                assert!($name::$variant.matches($text));
+                assert!(!$name::$variant.matches(concat!($text, "_")));
+            )*
             assert_eq!($name::$parse(""), None);
             assert_eq!($name::$parse("unknown_python_text"), None);
         }
@@ -43,19 +90,13 @@ text_enum! {
     PythonKeyword, parse, python_keywords_round_trip {
         Star => "*",
         Literal => "Literal",
-        Len => "len",
         And => "and",
         Or => "or",
         IsNot => "is not",
-        Isinstance => "isinstance",
         True => "True",
         False => "False",
         KwOnly => "kw_only",
         Init => "init",
-        DunderInit => "__init__",
-        DunderNew => "__new__",
-        AttrsInitSubclass => "__attrs_init_subclass__",
-        InitSubclass => "__init_subclass__",
         Append => "append",
         Clear => "clear",
         Copy => "copy",
@@ -65,40 +106,55 @@ text_enum! {
         Remove => "remove",
         Reverse => "reverse",
         Sort => "sort",
-        All => "__all__",
-        Any => "any",
-        Dict => "dict",
-        Frozenset => "frozenset",
-        List => "list",
-        Print => "print",
-        Repr => "repr",
-        Set => "set",
-        Sorted => "sorted",
-        Tuple => "tuple",
         Extend => "extend",
         AddAssign => "+=",
-        DunderDoc => "__doc__",
-        CachedProperty => "cached_property",
-        Abstractproperty => "abstractproperty",
-        Getter => "getter",
         SelfValue => "self",
         Cls => "cls",
-        Super => "super",
         Import => "import",
         From => "from",
         As => "as",
         Global => "global",
         Nonlocal => "nonlocal",
         Lambda => "lambda",
-        Classmethod => "classmethod",
-        Staticmethod => "staticmethod",
-        Property => "property",
-        Setter => "setter",
-        Deleter => "deleter",
-        Typing => "typing",
-        TypingExtensions => "typing_extensions",
-        Overload => "overload",
-        TypeChecking => "TYPE_CHECKING",
+        Ellipsis => "...",
+        BuiltinsObject => "builtins.object",
+        Defaultdict => "defaultdict",
+        Deque => "deque",
+        Items => "items",
+        Keys => "keys",
+        TypesModuleType => "types.ModuleType",
+        Values => "values",
+        AbstractSet => "AbstractSet",
+        TypingAny => "Any",
+        Callable => "Callable",
+        Collection => "Collection",
+        DefaultDict => "DefaultDict",
+        TypingDeque => "Deque",
+        TypingDict => "Dict",
+        FrozenSet => "FrozenSet",
+        Generator => "Generator",
+        Generic => "Generic",
+        Iterable => "Iterable",
+        Iterator => "Iterator",
+        TypingList => "List",
+        Mapping => "Mapping",
+        MutableMapping => "MutableMapping",
+        MutableSequence => "MutableSequence",
+        MutableSet => "MutableSet",
+        None => "None",
+        Optional => "Optional",
+        OrderedDict => "OrderedDict",
+        Sequence => "Sequence",
+        TypingSet => "Set",
+        TypingTuple => "Tuple",
+        TypingType => "Type",
+        Union => "Union",
+    }
+}
+
+text_enum! {
+    /// Python module names recognized by resolution.
+    PythonModule, parse, python_modules_round_trip {
         Future => "__future__",
         Thread => "_thread",
         Abc => "abc",
@@ -108,11 +164,14 @@ text_enum! {
         Ast => "ast",
         Asyncio => "asyncio",
         Atexit => "atexit",
+        Attr => "attr",
+        Attrs => "attrs",
         Audioop => "audioop",
         Base64 => "base64",
         Bdb => "bdb",
         Binascii => "binascii",
         Bisect => "bisect",
+        Builtins => "builtins",
         Bz2 => "bz2",
         Calendar => "calendar",
         Cgi => "cgi",
@@ -123,17 +182,21 @@ text_enum! {
         Code => "code",
         Codecs => "codecs",
         Codeop => "codeop",
+        Collections => "collections",
+        CollectionsAbc => "collections.abc",
         Colorsys => "colorsys",
         Compileall => "compileall",
         Concurrent => "concurrent",
         Configparser => "configparser",
         Contextlib => "contextlib",
         Contextvars => "contextvars",
+        Copy => "copy",
         Copyreg => "copyreg",
         Crypt => "crypt",
         Csv => "csv",
         Ctypes => "ctypes",
         Curses => "curses",
+        Dataclasses => "dataclasses",
         Datetime => "datetime",
         Dbm => "dbm",
         Decimal => "decimal",
@@ -278,6 +341,8 @@ text_enum! {
         Turtle => "turtle",
         Turtledemo => "turtledemo",
         Types => "types",
+        Typing => "typing",
+        TypingExtensions => "typing_extensions",
         Unicodedata => "unicodedata",
         Unittest => "unittest",
         Urllib => "urllib",
@@ -299,81 +364,12 @@ text_enum! {
         Zipimport => "zipimport",
         Zlib => "zlib",
         Zoneinfo => "zoneinfo",
-        Abs => "abs",
-        Aiter => "aiter",
-        BuiltinAll => "all",
-        Anext => "anext",
-        Ascii => "ascii",
-        Bin => "bin",
-        Breakpoint => "breakpoint",
-        BuiltinCallable => "callable",
-        Chr => "chr",
-        Compile => "compile",
-        Delattr => "delattr",
-        Dir => "dir",
-        Divmod => "divmod",
-        Eval => "eval",
-        Exec => "exec",
-        Format => "format",
-        Getattr => "getattr",
-        Globals => "globals",
-        Hasattr => "hasattr",
-        Hash => "hash",
-        Help => "help",
-        Hex => "hex",
-        Id => "id",
-        Input => "input",
-        Issubclass => "issubclass",
-        Iter => "iter",
-        Locals => "locals",
-        Max => "max",
-        Min => "min",
-        Next => "next",
-        Oct => "oct",
-        Open => "open",
-        Ord => "ord",
-        Pow => "pow",
-        Round => "round",
-        Setattr => "setattr",
-        Sum => "sum",
-        Vars => "vars",
-        Ellipsis => "...",
-        Attr => "attr",
-        Attrs => "attrs",
-        Bool => "bool",
-        Builtins => "builtins",
-        BuiltinsObject => "builtins.object",
-        Bytearray => "bytearray",
-        Bytes => "bytes",
-        Collections => "collections",
-        CollectionsAbc => "collections.abc",
-        Complex => "complex",
-        Dataclass => "dataclass",
-        Dataclasses => "dataclasses",
-        Defaultdict => "defaultdict",
-        Define => "define",
-        Deque => "deque",
-        Enumerate => "enumerate",
-        Filter => "filter",
-        Float => "float",
-        Frozen => "frozen",
-        Int => "int",
-        Items => "items",
-        Keys => "keys",
-        Map => "map",
-        Memoryview => "memoryview",
-        Mutable => "mutable",
-        Object => "object",
-        Range => "range",
-        Reversed => "reversed",
-        Slice => "slice",
-        Str => "str",
-        Type => "type",
-        TypesModuleType => "types.ModuleType",
-        Values => "values",
-        Zip => "zip",
-        AbstractSet => "AbstractSet",
-        TypingAny => "Any",
+    }
+}
+
+text_enum! {
+    /// Python builtin functions and classes recognized by resolution.
+    PythonBuiltin, parse, python_builtins_round_trip {
         ArithmeticError => "ArithmeticError",
         AssertionError => "AssertionError",
         AttributeError => "AttributeError",
@@ -383,17 +379,12 @@ text_enum! {
         BrokenPipeError => "BrokenPipeError",
         BufferError => "BufferError",
         BytesWarning => "BytesWarning",
-        Callable => "Callable",
         ChildProcessError => "ChildProcessError",
-        Collection => "Collection",
         ConnectionAbortedError => "ConnectionAbortedError",
         ConnectionError => "ConnectionError",
         ConnectionRefusedError => "ConnectionRefusedError",
         ConnectionResetError => "ConnectionResetError",
-        DefaultDict => "DefaultDict",
         DeprecationWarning => "DeprecationWarning",
-        TypingDeque => "Deque",
-        TypingDict => "Dict",
         EOFError => "EOFError",
         EncodingWarning => "EncodingWarning",
         EnvironmentError => "EnvironmentError",
@@ -402,11 +393,8 @@ text_enum! {
         FileExistsError => "FileExistsError",
         FileNotFoundError => "FileNotFoundError",
         FloatingPointError => "FloatingPointError",
-        FrozenSet => "FrozenSet",
         FutureWarning => "FutureWarning",
-        Generator => "Generator",
         GeneratorExit => "GeneratorExit",
-        Generic => "Generic",
         IOError => "IOError",
         ImportError => "ImportError",
         ImportWarning => "ImportWarning",
@@ -414,25 +402,15 @@ text_enum! {
         IndexError => "IndexError",
         InterruptedError => "InterruptedError",
         IsADirectoryError => "IsADirectoryError",
-        Iterable => "Iterable",
-        Iterator => "Iterator",
         KeyError => "KeyError",
         KeyboardInterrupt => "KeyboardInterrupt",
-        TypingList => "List",
         LookupError => "LookupError",
-        Mapping => "Mapping",
         MemoryError => "MemoryError",
         ModuleNotFoundError => "ModuleNotFoundError",
-        MutableMapping => "MutableMapping",
-        MutableSequence => "MutableSequence",
-        MutableSet => "MutableSet",
         NameError => "NameError",
-        None => "None",
         NotADirectoryError => "NotADirectoryError",
         NotImplementedError => "NotImplementedError",
         OSError => "OSError",
-        Optional => "Optional",
-        OrderedDict => "OrderedDict",
         OverflowError => "OverflowError",
         PendingDeprecationWarning => "PendingDeprecationWarning",
         PermissionError => "PermissionError",
@@ -443,8 +421,6 @@ text_enum! {
         ResourceWarning => "ResourceWarning",
         RuntimeError => "RuntimeError",
         RuntimeWarning => "RuntimeWarning",
-        Sequence => "Sequence",
-        TypingSet => "Set",
         StopAsyncIteration => "StopAsyncIteration",
         StopIteration => "StopIteration",
         SyntaxError => "SyntaxError",
@@ -453,8 +429,6 @@ text_enum! {
         SystemExit => "SystemExit",
         TabError => "TabError",
         TimeoutError => "TimeoutError",
-        TypingTuple => "Tuple",
-        TypingType => "Type",
         TypeError => "TypeError",
         UnboundLocalError => "UnboundLocalError",
         UnicodeDecodeError => "UnicodeDecodeError",
@@ -462,11 +436,103 @@ text_enum! {
         UnicodeError => "UnicodeError",
         UnicodeTranslateError => "UnicodeTranslateError",
         UnicodeWarning => "UnicodeWarning",
-        Union => "Union",
         UserWarning => "UserWarning",
         ValueError => "ValueError",
         Warning => "Warning",
         ZeroDivisionError => "ZeroDivisionError",
+        Abs => "abs",
+        Aiter => "aiter",
+        BuiltinAll => "all",
+        Anext => "anext",
+        Any => "any",
+        Ascii => "ascii",
+        Bin => "bin",
+        Bool => "bool",
+        Breakpoint => "breakpoint",
+        Bytearray => "bytearray",
+        Bytes => "bytes",
+        BuiltinCallable => "callable",
+        Chr => "chr",
+        Compile => "compile",
+        Complex => "complex",
+        Delattr => "delattr",
+        Dict => "dict",
+        Dir => "dir",
+        Divmod => "divmod",
+        Enumerate => "enumerate",
+        Eval => "eval",
+        Exec => "exec",
+        Filter => "filter",
+        Float => "float",
+        Format => "format",
+        Frozenset => "frozenset",
+        Getattr => "getattr",
+        Globals => "globals",
+        Hasattr => "hasattr",
+        Hash => "hash",
+        Help => "help",
+        Hex => "hex",
+        Id => "id",
+        Input => "input",
+        Int => "int",
+        Isinstance => "isinstance",
+        Issubclass => "issubclass",
+        Iter => "iter",
+        Len => "len",
+        List => "list",
+        Locals => "locals",
+        Map => "map",
+        Max => "max",
+        Memoryview => "memoryview",
+        Min => "min",
+        Next => "next",
+        Object => "object",
+        Oct => "oct",
+        Open => "open",
+        Ord => "ord",
+        Pow => "pow",
+        Print => "print",
+        Range => "range",
+        Repr => "repr",
+        Reversed => "reversed",
+        Round => "round",
+        Set => "set",
+        Setattr => "setattr",
+        Slice => "slice",
+        Sorted => "sorted",
+        Str => "str",
+        Sum => "sum",
+        Super => "super",
+        Tuple => "tuple",
+        Type => "type",
+        Vars => "vars",
+        Zip => "zip",
+    }
+}
+
+text_enum! {
+    /// Well-known Python decorator and dunder names recognized by resolution.
+    PythonName, parse, python_names_round_trip {
+        TypeChecking => "TYPE_CHECKING",
+        All => "__all__",
+        AttrsInitSubclass => "__attrs_init_subclass__",
+        DunderDoc => "__doc__",
+        DunderInit => "__init__",
+        InitSubclass => "__init_subclass__",
+        DunderNew => "__new__",
+        Abstractproperty => "abstractproperty",
+        CachedProperty => "cached_property",
+        Classmethod => "classmethod",
+        Dataclass => "dataclass",
+        Define => "define",
+        Deleter => "deleter",
+        Frozen => "frozen",
+        Getter => "getter",
+        Mutable => "mutable",
+        Overload => "overload",
+        Property => "property",
+        Setter => "setter",
+        Staticmethod => "staticmethod",
     }
 }
 
@@ -617,4 +683,29 @@ impl PythonNodeKind {
                 | Self::WithStatement
         )
     }
+}
+
+#[cfg(test)]
+#[test]
+fn python_single_variant_is_exact() {
+    assert!(PythonKeyword::Star.matches("*"));
+    assert!(!PythonKeyword::Star.matches("**"));
+    assert!(PythonNodeKind::Identifier.matches("identifier"));
+    assert!(!PythonNodeKind::Identifier.matches("Identifier"));
+    assert_eq!(PythonKeyword::parse("json"), None);
+    assert_eq!(PythonKeyword::parse("len"), None);
+    assert_eq!(PythonKeyword::parse("property"), None);
+    assert_eq!(PythonModule::parse("json"), Some(PythonModule::Json));
+    assert_eq!(PythonBuiltin::parse("len"), Some(PythonBuiltin::Len));
+    assert_eq!(PythonName::parse("property"), Some(PythonName::Property));
+    assert_eq!(PythonModule::parse("attrs"), Some(PythonModule::Attrs));
+    assert_eq!(PythonKeyword::parse("attrs"), None);
+}
+
+#[cfg(test)]
+#[test]
+fn python_text_table_sorts_by_bytes() {
+    const TABLE: [(&str, u8); 5] =
+        sorted_text_table([("abc", 1), ("z", 2), ("ab", 3), ("a", 4), ("A", 5)]);
+    assert_eq!(TABLE, [("A", 5), ("a", 4), ("ab", 3), ("abc", 1), ("z", 2)]);
 }

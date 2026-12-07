@@ -1,5 +1,7 @@
 //! Calls through an object returned by a checked local binding.
 
+use rift_syntax::EcmaScriptWellKnownName;
+use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
@@ -54,15 +56,15 @@ impl SourceTree {
                 return None;
             }
             locations.insert((node.range, node.kind), index);
-            if node.kind == "with_statement"
+            if node.kind == EcmaScriptNodeKind::WithStatement.as_str()
                 || (binding_token(node.kind)
-                    && file
-                        .text(node.range)
-                        .is_some_and(|name| name.contains('\\') || name == "eval"))
+                    && file.text(node.range).is_some_and(|name| {
+                        name.contains('\\') || name == EcmaScriptWellKnownName::Eval.as_str()
+                    }))
             {
                 unchecked_bindings.insert(node.range);
             }
-            if node.kind != "comment"
+            if node.kind != EcmaScriptNodeKind::Comment.as_str()
                 && let Some(parent) = node.parent
             {
                 children.get_mut(parent)?.push(index);
@@ -97,33 +99,40 @@ impl SourceTree {
     }
 
     fn local_statement_block(&self, local: Target<'_>) -> Option<usize> {
-        let declaration = self.locate(local.symbol.item_range, "variable_declarator")?;
+        let declaration = self.locate(
+            local.symbol.item_range,
+            EcmaScriptNodeKind::VariableDeclarator.as_str(),
+        )?;
         let statement = self.nodes[declaration].parent?;
         let block = self.nodes[statement].parent?;
         (matches!(
-            self.nodes[statement].kind,
-            "variable_declaration" | "lexical_declaration"
-        ) && matches!(self.nodes[block].kind, "program" | "statement_block"))
+            EcmaScriptNodeKind::parse(self.nodes[statement].kind),
+            Some(EcmaScriptNodeKind::VariableDeclaration | EcmaScriptNodeKind::LexicalDeclaration)
+        ) && matches!(
+            EcmaScriptNodeKind::parse(self.nodes[block].kind),
+            Some(EcmaScriptNodeKind::Program | EcmaScriptNodeKind::StatementBlock)
+        ))
         .then_some(block)
     }
 
     fn final_return(&self, function: Target<'_>) -> Option<(usize, ByteRange, ByteRange)> {
-        let body = self.locate(function.symbol.body_range?, "statement_block")?;
+        let body = self.locate(
+            function.symbol.body_range?,
+            EcmaScriptNodeKind::StatementBlock.as_str(),
+        )?;
         let (statement, written) = self.children(body).last()?;
         let [value] = self.children[statement].as_slice() else {
             return None;
         };
         let value = &self.nodes[*value];
-        (written.kind == "return_statement" && value.kind == "identifier").then_some((
-            body,
-            written.range,
-            value.range,
-        ))
+        (written.kind == EcmaScriptNodeKind::ReturnStatement.as_str()
+            && value.kind == EcmaScriptNodeKind::Identifier.as_str())
+        .then_some((body, written.range, value.range))
     }
 
     /// Requires fixed data properties or ordinary methods, with no competing key.
     fn closed_object(&self, file: &File<'_>, range: ByteRange, work: &mut Work) -> bool {
-        let Some(object) = self.locate(range, "object") else {
+        let Some(object) = self.locate(range, EcmaScriptNodeKind::Object.as_str()) else {
             return false;
         };
         let mut names = BTreeSet::new();
@@ -131,14 +140,14 @@ impl SourceTree {
             if !work.charge() {
                 return false;
             }
-            let key = match member.kind {
-                "shorthand_property_identifier" => member,
-                "pair" | "method_definition" => {
+            let key = match EcmaScriptNodeKind::parse(member.kind) {
+                Some(EcmaScriptNodeKind::ShorthandPropertyIdentifier) => member,
+                Some(EcmaScriptNodeKind::Pair | EcmaScriptNodeKind::MethodDefinition) => {
                     let Some((_, key)) = self.children(index).next() else {
                         return false;
                     };
-                    if key.kind != "property_identifier"
-                        || (member.kind == "method_definition"
+                    if key.kind != EcmaScriptNodeKind::PropertyIdentifier.as_str()
+                        || (member.kind == EcmaScriptNodeKind::MethodDefinition.as_str()
                             && member.range.start != key.range.start)
                     {
                         return false;
@@ -148,7 +157,9 @@ impl SourceTree {
                 _ => return false,
             };
             file.text(key.range).is_some_and(|name| {
-                name != "__proto__" && !name.contains('\\') && names.insert(name)
+                name != EcmaScriptWellKnownName::Proto.as_str()
+                    && !name.contains('\\')
+                    && names.insert(name)
             })
         })
     }
@@ -194,22 +205,27 @@ impl SourceTree {
             && target.symbol.body_range.is_some()
             && self.within(target.symbol.item_range).all(|node| {
                 work.charge()
-                    && !matches!(
-                        node.kind,
-                        "this" | "super" | "call_expression" | "new_expression"
-                    )
-                    && (node.kind != "identifier"
-                        || file
-                            .text(node.range)
-                            .is_some_and(|name| name != "arguments" && !name.contains('\\')))
+                    && !EcmaScriptNodeKind::This.matches(node.kind)
+                    && !EcmaScriptNodeKind::Super.matches(node.kind)
+                    && !EcmaScriptNodeKind::CallExpression.matches(node.kind)
+                    && !EcmaScriptNodeKind::NewExpression.matches(node.kind)
+                    && (node.kind != EcmaScriptNodeKind::Identifier.as_str()
+                        || file.text(node.range).is_some_and(|name| {
+                            !EcmaScriptWellKnownName::Arguments.matches(name)
+                                && !name.contains('\\')
+                        }))
             })
     }
 }
 
 fn binding_token(kind: &str) -> bool {
     matches!(
-        kind,
-        "identifier" | "shorthand_property_identifier" | "shorthand_property_identifier_pattern"
+        EcmaScriptNodeKind::parse(kind),
+        Some(
+            EcmaScriptNodeKind::Identifier
+                | EcmaScriptNodeKind::ShorthandPropertyIdentifier
+                | EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern
+        )
     )
 }
 
@@ -225,13 +241,13 @@ fn tree<'cache, 'source>(
 }
 
 fn plain_function(file: &File<'_>, target: Target<'_>) -> bool {
-    target.symbol.syntax_element_kind == Some("function_declaration")
+    target.symbol.syntax_element_kind == Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
         && target.symbol.name_range.is_some_and(|name| {
             file.text(ByteRange {
                 start: target.symbol.item_range.start,
                 end: name.start,
             })
-            .is_some_and(|header| header.trim_ascii() == "function")
+            .is_some_and(|header| EcmaScriptNodeKind::Function.matches(header.trim_ascii()))
         })
 }
 
@@ -248,7 +264,7 @@ impl<'source> Index<'source> {
             if work.exhausted {
                 break;
             }
-            if file.document.facts.language().name != "javascript" {
+            if file.document.facts.language().name != EcmaScriptLanguage::JavaScript.as_str() {
                 continue;
             }
             let Some(coverage) = result.edge_calls.get_mut(file.document.placement.unit()) else {
@@ -322,7 +338,7 @@ impl<'source> Index<'source> {
         }
         let object = self.checked_returned_object(file, initial_call, syntax, work)?;
         let tree = tree(syntax, file, work)?;
-        tree.locate(receiver, "identifier")?;
+        tree.locate(receiver, EcmaScriptNodeKind::Identifier.as_str())?;
         let block = tree.local_statement_block(declared)?;
         if !tree.nodes[block].range.encloses(call.range) {
             return None;
@@ -362,7 +378,9 @@ impl<'source> Index<'source> {
                 .checked_function_binding(file, target, syntax, work)
                 .then_some(target);
         }
-        if member.symbol.syntax_element_kind != Some("shorthand_property_identifier") {
+        if member.symbol.syntax_element_kind
+            != Some(EcmaScriptNodeKind::ShorthandPropertyIdentifier.as_str())
+        {
             return None;
         }
         self.checked_lexical_binding(file, member.symbol.name_range?, syntax, work)?;
@@ -423,7 +441,7 @@ impl<'source> Index<'source> {
             return None;
         }
         let local = file.target_at(binding.name)?;
-        (local.symbol.syntax_element_kind == Some("variable_declarator")
+        (local.symbol.syntax_element_kind == Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
             && local.symbol.item_range.end <= site.start)
             .then_some((binding, local))
     }
@@ -438,7 +456,7 @@ impl<'source> Index<'source> {
         work.javascript_lookup(|work| {
             let (function, declared, objects) =
                 self.javascript_call_returned_objects(file, call, work)?;
-            if declared.document.facts.language().name != "javascript"
+            if declared.document.facts.language().name != EcmaScriptLanguage::JavaScript.as_str()
                 || !plain_function(declared, function)
             {
                 return None;
@@ -543,12 +561,12 @@ fn forwarded_method<'source>(
     receiver: ByteRange,
     work: &mut Work,
 ) -> Option<&'source StaticCall> {
-    let name = parsed.locate(receiver, "identifier")?;
+    let name = parsed.locate(receiver, EcmaScriptNodeKind::Identifier.as_str())?;
     let member = parsed.nodes[name].parent?;
     let call = parsed.nodes[member].parent?;
     let statement = parsed.nodes[call].parent?;
     if !work.charge()
-        || parsed.nodes[statement].kind != "expression_statement"
+        || parsed.nodes[statement].kind != EcmaScriptNodeKind::ExpressionStatement.as_str()
         || parsed.nodes[statement].parent != Some(block)
     {
         return None;

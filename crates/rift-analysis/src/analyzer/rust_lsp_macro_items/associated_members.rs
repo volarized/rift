@@ -8,8 +8,8 @@ use rift_protocol::{
     read::{SourceKind, SymbolKind},
 };
 use rift_syntax::{
-    ByteRange, RustQuery, RustSyntaxProvider, SyntaxDocument, SyntaxElement, SyntaxLimits,
-    SyntaxSource,
+    ByteRange, RustGrammarSyntaxKind as K, RustKeyword, RustQuery, RustSymbolKind,
+    RustSyntaxProvider, SyntaxDocument, SyntaxElement, SyntaxLimits, SyntaxSource,
 };
 
 use super::{Candidate, ItemKind, Objects, bytes, parse_item_source, range, text_at};
@@ -39,7 +39,7 @@ pub(super) fn owner<'a>(
         .symbols()
         .iter()
         .filter(|symbol| {
-            symbol.syntax_element_kind == Some("impl_item")
+            symbol.syntax_element_kind == Some(K::IMPL_ITEM)
                 && scopes.contains(&symbol.item_range)
                 && symbol
                     .body_range
@@ -48,12 +48,12 @@ pub(super) fn owner<'a>(
         .min_by_key(|symbol| symbol.item_range.end - symbol.item_range.start)?;
     let mut retained = existing.iter().copied().filter(|row| {
         row.origin.source_kind == SourceKind::Authored
-            && row.syntax_element_kind.as_deref() == Some("impl_item")
+            && row.syntax_element_kind.as_deref() == Some(K::IMPL_ITEM)
             && row.range.start == implementation.range.start
             && row.range.end == implementation.range.end
             && objects.get(&row.symbol).is_some_and(|object| {
                 object.kinds.contains(&SymbolKind::MemberContainer)
-                    && (nominal(&object.kind.0) || object.kind.0 == "impl_item")
+                    && (nominal(&object.kind.0) || RustSymbolKind::Impl.matches(&object.kind.0))
                     && object.name == implementation.name
             })
     });
@@ -64,7 +64,10 @@ pub(super) fn owner<'a>(
 }
 
 pub(super) fn nominal(kind: &str) -> bool {
-    matches!(kind, "struct" | "enum" | "union")
+    matches!(
+        kind,
+        RustSymbolKind::STRUCT | RustSymbolKind::ENUM | RustKeyword::UNION
+    )
 }
 
 pub(super) fn candidates(
@@ -107,7 +110,7 @@ fn matches(
                 name: name.clone(),
                 relative: vec![name.clone()],
                 kind: ItemKind {
-                    exact: "function",
+                    exact: RustSymbolKind::FUNCTION,
                     kinds: &[SymbolKind::Value, SymbolKind::Callable],
                     child: false,
                 },
@@ -135,7 +138,7 @@ fn matches(
                     name: parameter.name.clone(),
                     relative: vec![name.clone(), format!("{}#parameter0", parameter.name)],
                     kind: ItemKind {
-                        exact: "parameter_binding",
+                        exact: RustSymbolKind::PARAMETER_BINDING,
                         kinds: &[SymbolKind::Value, SymbolKind::Parameter],
                         child: true,
                     },
@@ -212,7 +215,7 @@ fn method_heads(
     let invalid = if facts.has_errors() {
         let ranges = elements
             .iter()
-            .filter(|element| element.kind == "function_item")
+            .filter(|element| K::FunctionItem.matches(element.kind))
             .map(|element| element.range)
             .collect::<Vec<_>>();
         RustSyntaxProvider::default()
@@ -223,8 +226,8 @@ fn method_heads(
     };
     let mut methods = BTreeMap::new();
     for (index, element) in elements.iter().enumerate() {
-        if (element.kind != "function_item"
-            && (generated || element.kind != "function_signature_item"))
+        if (!K::FunctionItem.matches(element.kind)
+            && (generated || !K::FunctionSignatureItem.matches(element.kind)))
             || !direct_wrapper_member(elements, element)
             || element.has_error
             || invalid.contains(&element.range)
@@ -232,7 +235,7 @@ fn method_heads(
             continue;
         }
         let children_here = || children[index].iter().map(|&index| &elements[index]);
-        let Some(name) = children_here().find(|element| element.kind == "identifier") else {
+        let Some(name) = children_here().find(|element| K::Identifier.matches(element.kind)) else {
             continue;
         };
         let Some(spelling) = range(name.range).and_then(|range| text_at(text, range)) else {
@@ -242,7 +245,7 @@ fn method_heads(
             continue;
         }
         let visibility = children_here()
-            .find(|element| element.kind == "visibility_modifier")
+            .find(|element| K::VisibilityModifier.matches(element.kind))
             .and_then(|element| range(element.range))
             .and_then(|range| text_at(text, range))
             .map(str::to_owned);
@@ -264,11 +267,11 @@ fn direct_wrapper_member(elements: &[SyntaxElement], function: &SyntaxElement) -
     let Some(body) = function.parent.and_then(|index| elements.get(index)) else {
         return false;
     };
-    body.kind == "declaration_list"
+    K::DeclarationList.matches(body.kind)
         && body
             .parent
             .and_then(|index| elements.get(index))
-            .is_some_and(|owner| owner.kind == "impl_item" && owner.range.start == 0)
+            .is_some_and(|owner| K::ImplItem.matches(owner.kind) && owner.range.start == 0)
 }
 
 fn method_parameters(
@@ -280,7 +283,7 @@ fn method_parameters(
     let mut parameters = BTreeMap::new();
     let Some(&list) = children[method]
         .iter()
-        .find(|&&index| elements[index].kind == "parameters")
+        .find(|&&index| K::Parameters.matches(elements[index].kind))
     else {
         return parameters;
     };
@@ -311,11 +314,11 @@ fn parameter_token<'a>(
 ) -> Option<&'a SyntaxElement> {
     let first = elements.get(*children.first()?)?;
     match parameter.kind {
-        "self_parameter" => children
+        K::SELF_PARAMETER => children
             .iter()
             .map(|&index| &elements[index])
-            .find(|row| row.kind == "self"),
-        "parameter" if matches!(first.kind, "identifier" | "self") => Some(first),
+            .find(|row| K::SelfValue.matches(row.kind)),
+        K::PARAMETER if matches!(first.kind, K::IDENTIFIER | K::SELF_VALUE) => Some(first),
         _ => None,
     }
 }

@@ -6,7 +6,10 @@ mod scope;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rift_syntax::{ByteRange, RustQuery, SyntaxSymbol};
+use rift_syntax::{
+    ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustMacroName, RustQuery,
+    RustStdName, RustSymbolKind, SyntaxSymbol,
+};
 
 use super::super::SelectedFile;
 
@@ -56,14 +59,14 @@ impl Scope {
                 .syntax
                 .symbols()
                 .iter()
-                .any(|symbol| symbol.container.is_none() && symbol.name == "std")
+                .any(|symbol| symbol.container.is_none() && symbol.name == RustStdName::STD)
             && file.syntax.static_facts().is_some_and(|facts| {
                 facts.bindings().iter().all(|binding| {
-                    text_range(file.source, binding.name) != Some("std")
+                    text_range(file.source, binding.name) != Some(RustStdName::STD)
                         || matches!(
                             binding.kind,
                             rift_syntax::StaticBindingKind::RustExternCrate { crate_name }
-                                if text_range(file.source, crate_name) == Some("std")
+                                if text_range(file.source, crate_name) == Some(RustStdName::STD)
                         )
                 })
             });
@@ -73,9 +76,14 @@ impl Scope {
             .is_some_and(|(end, limits)| {
                 let whole = ByteRange { start: 0, end };
                 chain::token_texts(file.source, whole, limits).is_some_and(|tokens| {
-                    !tokens
-                        .iter()
-                        .any(|token| ["no_std", "no_implicit_prelude", "macro_use"].contains(token))
+                    !tokens.iter().any(|token| {
+                        [
+                            RustAttribute::NO_STD,
+                            RustAttribute::NO_IMPLICIT_PRELUDE,
+                            RustAttribute::MACRO_USE,
+                        ]
+                        .contains(token)
+                    })
                 })
             });
         let standard = match (standard_crate, prelude) {
@@ -96,7 +104,7 @@ impl Scope {
         self.symbols.contains_key(name)
     }
     fn insert(&mut self, name: String, transparent: bool) {
-        if name == "cfg_if" {
+        if name == RustMacroName::CFG_IF {
             self.registry_cfg_if = false;
         }
         Arc::make_mut(&mut self.symbols).insert(name, (transparent, None));
@@ -108,11 +116,11 @@ impl Scope {
         transparent: bool,
         original: Option<&str>,
     ) {
-        if symbol.name == "cfg_if" {
+        if symbol.name == RustMacroName::CFG_IF {
             self.registry_cfg_if = false;
         }
-        if symbol.kind != "macro"
-            || symbol.syntax_element_kind != Some("macro_definition")
+        if symbol.kind != RustSymbolKind::MACRO
+            || symbol.syntax_element_kind != Some(K::MACRO_DEFINITION)
             || original != Some(file.source)
             || file.syntax.has_errors()
             || text_range(file.source, symbol.item_range).is_none()
@@ -243,10 +251,12 @@ fn cfg_attribute(input: &[&str]) -> bool {
     {
         return false;
     }
-    if *name == "cfg" {
+    if *name == RustAttribute::CFG {
         return true;
     }
-    if *name != "cfg_attr" || !body.starts_with(&["docsrs", ",", "doc", "("]) {
+    if *name != RustAttribute::CFG_ATTR
+        || !body.starts_with(&[RustAttribute::DOCSRS, ",", RustAttribute::DOC, "("])
+    {
         return false;
     }
     let mut documentation = &body[3..];
@@ -266,7 +276,7 @@ fn transparent_definition(source: &str, symbol: &SyntaxSymbol, scope: &Scope) ->
         let Some(attribute) = attribute(&mut prefix) else {
             return false;
         };
-        if !attribute.starts_with(&["doc", "("]) || attribute.last() != Some(&")") {
+        if !attribute.starts_with(&[RustAttribute::DOC, "("]) || attribute.last() != Some(&")") {
             return false;
         }
     }
@@ -280,7 +290,7 @@ fn transparent_definition(source: &str, symbol: &SyntaxSymbol, scope: &Scope) ->
     if !consume(
         &mut input,
         &[
-            "macro_rules",
+            RustKeyword::MACRO_RULES,
             "!",
             &symbol.name,
             "{",
@@ -288,9 +298,9 @@ fn transparent_definition(source: &str, symbol: &SyntaxSymbol, scope: &Scope) ->
             "$",
             "(",
             "$",
-            "item",
+            RustKeyword::ITEM,
             ":",
-            "item",
+            RustKeyword::ITEM,
             ")",
             "*",
             ")",
@@ -316,7 +326,7 @@ fn transparent_definition(source: &str, symbol: &SyntaxSymbol, scope: &Scope) ->
         return false;
     }
     if repeated {
-        if !consume(&mut input, &["$", "item", ")", "*", "}"]) {
+        if !consume(&mut input, &["$", RustKeyword::ITEM, ")", "*", "}"]) {
             return false;
         }
     } else {
@@ -327,7 +337,19 @@ fn transparent_definition(source: &str, symbol: &SyntaxSymbol, scope: &Scope) ->
             || scope.get(target) != Some(&true)
             || !consume(
                 &mut input,
-                &[target, "!", "{", "$", "(", "$", "item", ")", "*", "}", "}"],
+                &[
+                    target,
+                    "!",
+                    "{",
+                    "$",
+                    "(",
+                    "$",
+                    RustKeyword::ITEM,
+                    ")",
+                    "*",
+                    "}",
+                    "}",
+                ],
             )
         {
             return false;
@@ -367,7 +389,7 @@ pub(super) fn configured_with_flags(
         return None;
     }
     match input {
-        ["test"] => Some(flag(input).map_or_else(
+        [RustAttribute::TEST] => Some(flag(input).map_or_else(
             || {
                 if library {
                     Condition::Known(false)
@@ -377,16 +399,18 @@ pub(super) fn configured_with_flags(
             },
             Condition::Known,
         )),
-        ["true"] => Some(Condition::Known(true)),
-        ["false"] => Some(Condition::Known(false)),
+        [RustKeyword::TRUE] => Some(Condition::Known(true)),
+        [RustKeyword::FALSE] => Some(Condition::Known(false)),
         [name] if super::crate_name_is_valid(name) => {
             Some(flag(input).map_or(Condition::Unknown, Condition::Known))
         }
-        ["feature", "=", value] if value.starts_with('"') && value.ends_with('"') => Some(
-            flag(input)
-                .or_else(|| feature(value))
-                .map_or(Condition::Unknown, Condition::Known),
-        ),
+        [RustAttribute::FEATURE, "=", value] if value.starts_with('"') && value.ends_with('"') => {
+            Some(
+                flag(input)
+                    .or_else(|| feature(value))
+                    .map_or(Condition::Unknown, Condition::Known),
+            )
+        }
         [name, "=", value]
             if super::crate_name_is_valid(name)
                 && value.starts_with('"')
@@ -394,7 +418,7 @@ pub(super) fn configured_with_flags(
         {
             Some(flag(input).map_or(Condition::Unknown, Condition::Known))
         }
-        ["not", "(", rest @ .., ")"] => {
+        [RustAttribute::NOT, "(", rest @ .., ")"] => {
             configured_with_flags(rest, library, depth - 1, feature, flag).map(
                 |value| match value {
                     Condition::Known(value) => Condition::Known(!value),
@@ -402,9 +426,14 @@ pub(super) fn configured_with_flags(
                 },
             )
         }
-        [operation @ ("all" | "any"), "(", rest @ .., ")"] => {
+        [
+            operation @ (RustAttribute::ALL | RustAttribute::ANY),
+            "(",
+            rest @ ..,
+            ")",
+        ] => {
             let mut rest = rest;
-            let mut result = Condition::Known(*operation == "all");
+            let mut result = Condition::Known(*operation == RustAttribute::ALL);
             while !rest.is_empty() {
                 let mut split = 0;
                 let mut nested = 0_usize;
@@ -425,7 +454,7 @@ pub(super) fn configured_with_flags(
                 }
                 let value =
                     configured_with_flags(&rest[..split], library, depth - 1, feature, flag)?;
-                result = if *operation == "all" {
+                result = if *operation == RustAttribute::ALL {
                     match (result, value) {
                         (Condition::Known(false), _) | (_, Condition::Known(false)) => {
                             Condition::Known(false)
@@ -468,12 +497,12 @@ fn macro_use(
     let mut condition = Condition::Known(true);
     while !input.is_empty() {
         let value = attribute(&mut input)?;
-        if value == ["macro_use"] {
+        if value == [RustAttribute::MACRO_USE] {
             if imported {
                 return None;
             }
             imported = true;
-        } else if let ["cfg", "(", predicate @ .., ")"] = value {
+        } else if let [RustAttribute::CFG, "(", predicate @ .., ")"] = value {
             condition = match (condition, cfg(predicate, library, depth_max)?) {
                 (Condition::Known(false), _) | (_, Condition::Known(false)) => {
                     Condition::Known(false)
@@ -482,7 +511,7 @@ fn macro_use(
                 _ => Condition::Unknown,
             };
         } else if !cfg_attribute(value)
-            && (!value.starts_with(&["doc", "("]) || value.last() != Some(&")"))
+            && (!value.starts_with(&[RustAttribute::DOC, "("]) || value.last() != Some(&")"))
         {
             return None;
         }
@@ -745,9 +774,9 @@ fn macro_export_attribute(file: &SelectedFile<'_>, range: ByteRange) -> bool {
     let local = source.trim() == "#[macro_export(local_inner_macros)]";
     (source.trim() == "#[macro_export]" || local)
         && file.syntax.symbols().iter().any(|symbol| {
-            symbol.kind == "macro"
-                && symbol.syntax_element_kind == Some("macro_definition")
-                && (local || symbol.visibility.as_deref() == Some("pub"))
+            symbol.kind == RustSymbolKind::MACRO
+                && symbol.syntax_element_kind == Some(K::MACRO_DEFINITION)
+                && (local || symbol.visibility.as_deref() == Some(RustKeyword::PUB))
                 && symbol.range.start <= range.start
                 && range.end <= symbol.item_range.start
         })
@@ -758,7 +787,10 @@ fn events<'a>(file: &'a SelectedFile<'a>) -> Vec<Event<'a>> {
         .syntax
         .symbols()
         .iter()
-        .filter(|symbol| symbol.container.is_none() && ["macro", "module"].contains(&symbol.kind))
+        .filter(|symbol| {
+            symbol.container.is_none()
+                && [RustSymbolKind::MACRO, RustSymbolKind::MODULE].contains(&symbol.kind)
+        })
         .map(Event::Symbol)
         .collect::<Vec<_>>();
     events.extend(
@@ -899,8 +931,8 @@ impl Context<'_, '_> {
             || defining.syntax.has_errors()
             || !defining.syntax.symbols().iter().any(|symbol| {
                 symbol.name == name
-                    && symbol.kind == "macro"
-                    && symbol.syntax_element_kind == Some("macro_definition")
+                    && symbol.kind == RustSymbolKind::MACRO
+                    && symbol.syntax_element_kind == Some(K::MACRO_DEFINITION)
                     && symbol.item_range == *range
             })
             || path.as_str().rsplit_once('/').map(|(parent, _)| parent)
@@ -918,7 +950,7 @@ impl Context<'_, '_> {
             .syntax
             .symbols()
             .iter()
-            .filter(|symbol| symbol.name == name && symbol.kind == "macro");
+            .filter(|symbol| symbol.name == name && symbol.kind == RustSymbolKind::MACRO);
         let symbol = symbols.next()?;
         if symbols.next().is_some() {
             return None;
@@ -987,7 +1019,7 @@ impl Context<'_, '_> {
         let file = self.inventory.get(path)?;
         for event in events(file) {
             match event {
-                Event::Symbol(symbol) if symbol.kind == "macro" => {
+                Event::Symbol(symbol) if symbol.kind == RustSymbolKind::MACRO => {
                     let transparent = transparent_definition(file.source, symbol, scope);
                     scope.define(file, symbol, transparent, self.originals.get(path).copied());
                 }
@@ -1062,7 +1094,9 @@ pub(super) fn children<'a>(
     scope.registry_cfg_if = false;
     let registry_cfg_if = configuration.captured_registry_cfg_if()
         && !file.syntax.symbols().iter().any(|symbol| {
-            symbol.container.is_none() && symbol.name == "cfg_if" && symbol.kind == "module"
+            symbol.container.is_none()
+                && symbol.name == RustMacroName::CFG_IF
+                && symbol.kind == RustSymbolKind::MODULE
         });
     let context = Context {
         inventory,
@@ -1088,7 +1122,7 @@ pub(super) fn children<'a>(
     }
     for event in events(file) {
         match event {
-            Event::Symbol(symbol) if symbol.kind == "macro" => {
+            Event::Symbol(symbol) if symbol.kind == RustSymbolKind::MACRO => {
                 let transparent = transparent_definition(file.source, symbol, &scope);
                 let original = originals.get(file.path.as_str()).copied();
                 scope.define(file, symbol, transparent, original);
@@ -1111,15 +1145,30 @@ pub(super) fn children<'a>(
             Event::Item(range) => {
                 let registry_import = registry_cfg_if
                     && scope.complete
-                    && !scope.contains_key("cfg_if")
+                    && !scope.contains_key(RustMacroName::CFG_IF)
                     && tokens
                         .as_ref()
                         .and_then(|tokens| tokens.range(range))
                         .is_some_and(|item| {
                             matches!(
                                 item.as_slice(),
-                                ["use", "cfg_if", ":", ":", "cfg_if", ";"]
-                                    | ["use", ":", ":", "cfg_if", ":", ":", "cfg_if", ";"]
+                                [
+                                    RustKeyword::USE,
+                                    RustMacroName::CFG_IF,
+                                    ":",
+                                    ":",
+                                    RustMacroName::CFG_IF,
+                                    ";"
+                                ] | [
+                                    RustKeyword::USE,
+                                    ":",
+                                    ":",
+                                    RustMacroName::CFG_IF,
+                                    ":",
+                                    ":",
+                                    RustMacroName::CFG_IF,
+                                    ";"
+                                ]
                             )
                         })
                     && configuration.admitted(file.syntax, file.source, range) == Some(true);
@@ -1210,7 +1259,7 @@ impl Context<'_, '_> {
             tokens
                 .item_modules(*range, scope, self.library, modules, |range, scope| {
                     let name = text_range(file.source, range)
-                        .and_then(|item| item.strip_prefix("mod"))
+                        .and_then(|item| item.strip_prefix(RustKeyword::MOD))
                         .and_then(|item| item.strip_suffix(';'))
                         .map(str::trim)
                         .filter(|name| super::crate_name_is_valid(name));
@@ -1241,7 +1290,7 @@ impl Context<'_, '_> {
         registry: bool,
         selection: (&SelectedFile<'_>, &super::configuration::Configuration<'_>),
     ) -> bool {
-        let modules = if registry && name == "cfg_if" {
+        let modules = if registry && name == RustMacroName::CFG_IF {
             tokens
                 .range(invocation)
                 .and_then(|invocation| chain::modules(&invocation, self.depth_max))
@@ -1317,7 +1366,18 @@ impl Context<'_, '_> {
             return None;
         }
         scope::visibility(&mut input)?;
-        let ["use", "self", ":", ":", module, ":", ":", "*", ";"] = input else {
+        let [
+            RustKeyword::USE,
+            RustKeyword::SELF_VALUE,
+            ":",
+            ":",
+            module,
+            ":",
+            ":",
+            "*",
+            ";",
+        ] = input
+        else {
             return None;
         };
         if tokens.configured_item(range, Some(configuration)) != Some(true)
@@ -1370,7 +1430,7 @@ impl Context<'_, '_> {
         if bindings.iter().any(|name| {
             scope.definition(name).is_some()
                 || scope.get(name) == Some(&true)
-                || (name == "cfg_if" && scope.registry_cfg_if)
+                || (name == RustMacroName::CFG_IF && scope.registry_cfg_if)
         }) {
             return None;
         }
@@ -1392,7 +1452,9 @@ impl Context<'_, '_> {
         tokens.charge(symbols.len().checked_add(ordinary.len())?)?;
         let mut selected = None;
         for symbol in symbols.iter().filter(|symbol| {
-            symbol.container.is_none() && symbol.kind == "module" && symbol.name == name
+            symbol.container.is_none()
+                && symbol.kind == RustSymbolKind::MODULE
+                && symbol.name == name
         }) {
             match configuration.admitted(file.syntax, file.source, symbol.item_range)? {
                 false => {}
@@ -1403,7 +1465,7 @@ impl Context<'_, '_> {
             }
         }
         let symbol = selected?;
-        if symbol.syntax_element_kind != Some("mod_item")
+        if symbol.syntax_element_kind != Some(K::MOD_ITEM)
             || symbol.body_range.is_some()
             || !super::module_has_default_path(symbol)
             || macro_use(tokens, symbol, self.library, self.depth_max) != Some(false)
@@ -1445,7 +1507,15 @@ impl Context<'_, '_> {
                         cfg_attribute(attribute)
                             || matches!(
                                 attribute,
-                                ["doc" | "allow" | "warn" | "deny" | "forbid" | "expect", ..]
+                                [
+                                    RustAttribute::DOC
+                                        | RustAttribute::ALLOW
+                                        | RustAttribute::WARN
+                                        | RustAttribute::DENY
+                                        | RustAttribute::FORBID
+                                        | RustAttribute::EXPECT,
+                                    ..
+                                ]
                             )
                     })
                 })
@@ -1469,11 +1539,11 @@ impl Context<'_, '_> {
             .syntax
             .symbols()
             .iter()
-            .filter(|symbol| symbol.name == name && symbol.kind == "macro");
+            .filter(|symbol| symbol.name == name && symbol.kind == RustSymbolKind::MACRO);
         let symbol = symbols.next()?;
         if symbols.next().is_some()
             || symbol.item_range != *range
-            || symbol.syntax_element_kind != Some("macro_definition")
+            || symbol.syntax_element_kind != Some(K::MACRO_DEFINITION)
             || self.originals.get(path.as_str()).copied() != Some(defining.source)
             || defining.syntax.has_errors()
         {

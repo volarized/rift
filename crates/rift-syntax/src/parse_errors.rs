@@ -5,6 +5,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::read::Language;
 use tree_sitter::{Node, Parser};
 
+use crate::rust::RustGrammarSyntaxKind;
 use crate::{ByteRange, ShippedLanguage, SyntaxLimits, SyntaxNames, SyntaxSource, extract};
 
 pub(crate) fn invalid_declarations(
@@ -109,14 +110,11 @@ fn checked_declarations(
             // A Rust declaration is named apart from the generic arguments of the types it
             // writes and from its where clause. Both kinds are zero in other grammars.
             unnamed: if *language == ShippedLanguage::Rust.language() {
-                ["type_arguments", "where_clause"].map(|kind| {
-                    let id = grammar.id_for_node_kind(kind, true);
-                    assert_ne!(
-                        id, 0,
-                        "shipped grammar must define header element: kind={kind}"
-                    );
-                    id
-                })
+                [
+                    RustGrammarSyntaxKind::TypeArguments,
+                    RustGrammarSyntaxKind::WhereClause,
+                ]
+                .map(RustGrammarSyntaxKind::id)
             } else {
                 [0; 2]
             },
@@ -275,7 +273,7 @@ fn has_named_error(element: Node<'_>, rules: HeaderRules) -> bool {
 // The Rust grammar parses macro matchers as token trees. Their contents do not
 // determine whether the macro's name and delimiters form a valid declaration.
 fn opaque_macro_body(element: Node<'_>) -> bool {
-    if element.kind() != "macro_definition" {
+    if !RustGrammarSyntaxKind::MacroDefinition.matches(element.kind()) {
         return false;
     }
     let Some(name) = element
@@ -291,7 +289,7 @@ fn opaque_macro_body(element: Node<'_>) -> bool {
     let Some(keyword) = children.next() else {
         return false;
     };
-    if keyword.kind() != "macro_rules!" || children.next() != Some(name) {
+    if !RustGrammarSyntaxKind::MacroRules.matches(keyword.kind()) || children.next() != Some(name) {
         return false;
     }
     let Some(open) = children.next() else {
@@ -304,7 +302,7 @@ fn opaque_macro_body(element: Node<'_>) -> bool {
         _ => return false,
     };
     children
-        .filter(|child| child.kind() != ";")
+        .filter(|child| !RustGrammarSyntaxKind::Semicolon.matches(child.kind()))
         .last()
         .is_some_and(|last| last.kind() == close && !last.is_missing())
 }

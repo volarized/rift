@@ -1096,8 +1096,7 @@ impl<'source> File<'source> {
                         && written
                             .symbol
                             .syntax_element_kind
-                            .and_then(PythonNodeKind::from_kind)
-                            == Some(PythonNodeKind::Assignment)
+                            .is_some_and(|text| PythonNodeKind::Assignment.matches(text))
                         && written.symbol.qualified_name == target.symbol.qualified_name
                         && scope.range.encloses(written.symbol.item_range)
                 })

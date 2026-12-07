@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_syntax::{ByteRange, SyntaxLimits};
+use rift_syntax::{ByteRange, RustAttribute, RustKeyword, RustMacroName, SyntaxLimits};
 
 use super::{consume, group};
 
@@ -75,10 +75,11 @@ pub(super) fn is_definition(tokens: &[&str], name: &str, limits: SyntaxLimits) -
     let mut reverse = BTreeMap::new();
     for (index, (written, canonical)) in tokens.iter().zip(&expected).enumerate() {
         let previous = index.checked_sub(1).and_then(|index| expected.get(index));
-        let renameable = *canonical == "cfg_if" || matches!(previous, Some(&("$" | "@")));
+        let renameable =
+            *canonical == RustMacroName::CFG_IF || matches!(previous, Some(&("$" | "@")));
         if renameable && *canonical != "(" {
             if !super::super::crate_name_is_valid(written)
-                || (*canonical == "cfg_if" && *written != name)
+                || (*canonical == RustMacroName::CFG_IF && *written != name)
                 || !rename(&mut renamed, &mut reverse, written, canonical)
             {
                 return false;
@@ -109,11 +110,11 @@ pub(crate) fn modules<'a>(tokens: &[&'a str], depth: usize) -> Option<ModuleBran
     let mut previous: Vec<&[&'a str]> = Vec::new();
     let mut modules = Vec::new();
     loop {
-        if !consume(&mut body, &["if", "#"]) {
+        if !consume(&mut body, &[RustKeyword::IF, "#"]) {
             return None;
         }
         let attribute = group(&mut body, "[", "]")?;
-        let ["cfg", "(", predicate @ .., ")"] = attribute else {
+        let [RustAttribute::CFG, "(", predicate @ .., ")"] = attribute else {
             return None;
         };
         let metas = metas(predicate)?;
@@ -124,10 +125,10 @@ pub(crate) fn modules<'a>(tokens: &[&'a str], depth: usize) -> Option<ModuleBran
         if body.is_empty() {
             return Some(modules);
         }
-        if !consume(&mut body, &["else"]) {
+        if !consume(&mut body, &[RustKeyword::ELSE]) {
             return None;
         }
-        if body.first() != Some(&"if") {
+        if body.first() != Some(&RustKeyword::IF) {
             let items = group(&mut body, "{", "}")?;
             let branch = condition(&[], &previous);
             branch_modules(items, depth, |name| modules.push((name, branch.clone())))?;
@@ -138,22 +139,30 @@ pub(crate) fn modules<'a>(tokens: &[&'a str], depth: usize) -> Option<ModuleBran
 
 /// Checks one local arm that applies its written metadata capture to each unchanged item.
 pub(super) fn is_captured_predicate_definition(tokens: &[&str], name: &str) -> bool {
-    let Some(input) =
-        tokens.strip_prefix(&["macro_rules", "!", name, "{", "(", "#", "!", "[", "$"])
-    else {
+    let Some(input) = tokens.strip_prefix(&[
+        RustKeyword::MACRO_RULES,
+        "!",
+        name,
+        "{",
+        "(",
+        "#",
+        "!",
+        "[",
+        "$",
+    ]) else {
         return false;
     };
     let [
         predicate,
         ":",
-        "meta",
+        RustKeyword::META,
         "]",
         "$",
         "(",
         "$",
         item,
         ":",
-        "item",
+        RustKeyword::ITEM,
         ")",
         "*",
         ")",
@@ -165,15 +174,39 @@ pub(super) fn is_captured_predicate_definition(tokens: &[&str], name: &str) -> b
     else {
         return false;
     };
-    let Some(body) = body.strip_prefix(&["$", "(", "#", "[", "cfg", "(", "$", predicate, ")", "]"])
-    else {
+    let Some(body) = body.strip_prefix(&[
+        "$",
+        "(",
+        "#",
+        "[",
+        RustAttribute::CFG,
+        "(",
+        "$",
+        predicate,
+        ")",
+        "]",
+    ]) else {
         return false;
     };
     // This exact documentation attribute leaves the emitted item and its guard unchanged.
     let body = body
         .strip_prefix(&[
-            "#", "[", "cfg_attr", "(", "docsrs", ",", "doc", "(", "cfg", "(", "$", predicate, ")",
-            ")", ")", "]",
+            "#",
+            "[",
+            RustAttribute::CFG_ATTR,
+            "(",
+            RustAttribute::DOCSRS,
+            ",",
+            RustAttribute::DOC,
+            "(",
+            RustAttribute::CFG,
+            "(",
+            "$",
+            predicate,
+            ")",
+            ")",
+            ")",
+            "]",
         ])
         .unwrap_or(body);
     predicate != item
@@ -269,12 +302,12 @@ fn metas<'tokens, 'a>(input: &'tokens [&'a str]) -> Option<Vec<&'tokens [&'a str
 
 /// `all(m.., not(any(earlier..)))`, the attribute the chain gives one branch's items.
 fn condition<'a>(metas: &[&[&'a str]], previous: &[&[&'a str]]) -> Vec<&'a str> {
-    let mut condition = vec!["all", "("];
+    let mut condition = vec![RustAttribute::ALL, "("];
     for meta in metas {
         condition.extend_from_slice(meta);
         condition.push(",");
     }
-    condition.extend(["not", "(", "any", "("]);
+    condition.extend([RustAttribute::NOT, "(", RustAttribute::ANY, "("]);
     for (index, meta) in previous.iter().enumerate() {
         if index > 0 {
             condition.push(",");
@@ -299,19 +332,31 @@ fn branch_modules<'a>(
         let mut input = item;
         if super::scope::visibility(&mut input).is_none() {
             complete = false;
-        } else if consume(&mut input, &["mod"])
+        } else if consume(&mut input, &[RustKeyword::MOD])
             && let [name, ";"] = input
             && super::super::source_identifier(name).as_deref() == Some(*name)
         {
             complete &= distinct.insert(*name);
             module(name);
-        } else if let ["use", "self", ":", ":", name, ":", ":", "*", ";"] = input
+        } else if let [
+            RustKeyword::USE,
+            RustKeyword::SELF_VALUE,
+            ":",
+            ":",
+            name,
+            ":",
+            ":",
+            "*",
+            ";",
+        ] = input
             && super::super::source_identifier(name).as_deref() == Some(*name)
         {
             complete &= globs.insert(*name);
         } else if let Some(named) = super::scope::named_imports(input, depth) {
             for name in named {
-                complete &= name != "cfg" && name != "cfg_attr" && bindings.insert(name);
+                complete &= name != RustAttribute::CFG
+                    && name != RustAttribute::CFG_ATTR
+                    && bindings.insert(name);
             }
         } else {
             complete = false;

@@ -9,6 +9,7 @@ use rift_protocol::read::{
 };
 
 use crate::markdown::MarkdownFacts;
+use crate::rust::{RustGrammarSyntaxKind, RustSymbolKind};
 
 mod retained_size;
 mod syntax_element_places;
@@ -148,7 +149,7 @@ impl SyntaxSymbol {
     /// Whether this Rust impl owns a structural self type captured from syntax.
     #[must_use]
     pub fn is_rust_structural_impl(&self) -> bool {
-        self.kind == "impl_item" && self.rust_structural_impl
+        RustSymbolKind::Impl.matches(self.kind) && self.rust_structural_impl
     }
 
     /// Whether this is the physical name of a Python parameter.
@@ -206,7 +207,7 @@ impl SyntaxSymbol {
     /// Whether this is an authored ECMAScript value parameter.
     #[must_use]
     pub fn is_ecmascript_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::Parameter.as_str()
             || self.is_ecmascript_callback_parameter()
             || self.is_javascript_callback_pattern_parameter()
             || self.is_ecmascript_overload_parameter()
@@ -225,72 +226,72 @@ impl SyntaxSymbol {
     /// Whether this is a physical parameter of an ECMAScript callback.
     #[must_use]
     pub fn is_ecmascript_callback_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::CALLBACK_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::CallbackParameter.as_str()
             || self.is_typescript_argument_callback_parameter()
     }
 
     /// Whether this is the physical formal of a written TypeScript arrow argument.
     #[must_use]
     pub fn is_typescript_argument_callback_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::TYPED_ARGUMENT_CALLBACK_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::TypedArgumentCallbackParameter.as_str()
     }
 
     /// Whether this is a written binding in a JavaScript function value's parameter pattern.
     #[must_use]
     pub fn is_javascript_callback_pattern_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::CALLBACK_PATTERN_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::CallbackPatternParameter.as_str()
     }
 
     /// Whether this parameter belongs to one physical TypeScript overload.
     #[must_use]
     pub fn is_ecmascript_overload_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::OVERLOAD_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::OverloadParameter.as_str()
     }
 
     /// Whether this is a selected Cargo library's physical source root.
     #[must_use]
     pub fn is_rust_library_root(&self) -> bool {
-        self.kind == "module"
+        RustSymbolKind::Module.matches(self.kind)
             && self.qualified_name == "."
-            && self.syntax_element_kind == Some("source_file")
+            && self.syntax_element_kind == Some(RustGrammarSyntaxKind::SourceFile.as_str())
     }
 
     /// Whether this is the checked source file of an out-of-line Rust module.
     #[must_use]
     pub fn is_rust_module_source(&self) -> bool {
-        self.kind == "module"
+        RustSymbolKind::Module.matches(self.kind)
             && self.qualified_name == ".."
-            && self.syntax_element_kind == Some("source_file")
+            && self.syntax_element_kind == Some(RustGrammarSyntaxKind::SourceFile.as_str())
     }
 
     /// Whether this parameter belongs to an authored JavaScript method.
     #[must_use]
     pub fn is_javascript_method_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::METHOD_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::MethodParameter.as_str()
     }
 
     /// Whether this is the physical parameter of a TypeScript function signature.
     #[must_use]
     pub fn is_typescript_signature_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::SIGNATURE_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::SignatureParameter.as_str()
     }
 
     /// Whether this parameter belongs to a separately anchored JavaScript function.
     #[must_use]
     pub fn is_javascript_scoped_function_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::SCOPED_FUNCTION_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::ScopedFunctionParameter.as_str()
     }
 
     /// Whether this JavaScript parameter shares its name with a shorthand property.
     #[must_use]
     pub fn is_javascript_shorthand_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::SHORTHAND_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::ShorthandParameter.as_str()
     }
 
     /// Whether this value parameter is written in a TypeScript callable type.
     #[must_use]
     pub fn is_typescript_callable_type_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::CALLABLE_TYPE_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::CallableTypeParameter.as_str()
             || self.is_typescript_callable_type_rest_parameter()
             || self.is_typescript_callable_type_pattern_parameter()
     }
@@ -298,55 +299,55 @@ impl SyntaxSymbol {
     /// Whether a TypeScript callable type writes this parameter with a rest pattern.
     #[must_use]
     pub fn is_typescript_callable_type_rest_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::CALLABLE_TYPE_REST_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::CallableTypeRestParameter.as_str()
     }
 
     /// Whether a TypeScript callable type writes this binding in an object pattern.
     #[must_use]
     pub fn is_typescript_callable_type_pattern_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::CALLABLE_TYPE_PATTERN_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::CallableTypePatternParameter.as_str()
     }
 
     /// Whether this value parameter is written in a TypeScript index signature.
     #[must_use]
     pub fn is_typescript_index_signature_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::INDEX_SIGNATURE_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::IndexSignatureParameter.as_str()
     }
 
     /// Whether this is a named JavaScript defaulted or rest parameter.
     #[must_use]
     pub fn is_javascript_wrapped_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::WRAPPED_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::WrappedParameter.as_str()
     }
 
     /// Whether this is a written defaulted or rest parameter of a named JavaScript arrow.
     #[must_use]
     pub fn is_javascript_arrow_wrapped_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::ARROW_WRAPPED_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::ArrowWrappedParameter.as_str()
     }
 
     /// Whether this is a named JavaScript object or array parameter binding.
     #[must_use]
     pub fn is_javascript_destructured_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::DESTRUCTURED_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::DestructuredParameter.as_str()
     }
 
     /// Whether this is a binding written in a TypeScript parameter pattern.
     #[must_use]
     pub fn is_typescript_destructured_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::TYPED_DESTRUCTURED_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::TypedDestructuredParameter.as_str()
     }
 
     /// Whether this is the written type parameter of a TypeScript declaration.
     #[must_use]
     pub fn is_typescript_type_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::TYPE_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::TypeParameter.as_str()
     }
 
     /// Whether this is the parameter declared by a TypeScript mapped type.
     #[must_use]
     pub fn is_typescript_mapped_type_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::MAPPED_TYPE_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::MappedTypeParameter.as_str()
     }
 
     /// Whether this ECMAScript binding uses a package declaration reservation.
@@ -365,38 +366,38 @@ impl SyntaxSymbol {
     /// Whether this is the written type parameter of a TypeScript method.
     #[must_use]
     pub fn is_typescript_method_type_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::METHOD_TYPE_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::MethodTypeParameter.as_str()
     }
 
     /// Whether this is the written type parameter of a TypeScript function.
     #[must_use]
     pub fn is_typescript_function_type_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::FUNCTION_TYPE_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::FunctionTypeParameter.as_str()
     }
 
     /// Whether this is the written type parameter of an anonymous TypeScript signature.
     #[must_use]
     pub fn is_typescript_signature_type_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::SIGNATURE_TYPE_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::SignatureTypeParameter.as_str()
     }
 
     /// Whether this is the written type parameter of a declared TypeScript function signature.
     #[must_use]
     pub fn is_typescript_declared_signature_type_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::DECLARED_SIGNATURE_TYPE_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::DeclaredSignatureTypeParameter.as_str()
     }
 
     /// Whether this is an authored inference name in a TypeScript conditional type.
     #[must_use]
     pub fn is_typescript_inference_parameter(&self) -> bool {
-        self.kind == crate::ecmascript::INFERENCE_PARAMETER_KIND
+        self.kind == crate::EcmaScriptSyntheticKind::InferenceParameter.as_str()
     }
 
     /// Whether a checked local macro emits a method at this written name.
     #[must_use]
     pub fn is_rust_macro_method(&self) -> bool {
-        self.kind == "function"
-            && self.syntax_element_kind == Some("identifier")
+        RustSymbolKind::Function.matches(self.kind)
+            && self.syntax_element_kind == Some(RustGrammarSyntaxKind::Identifier.as_str())
             && self.container.is_some()
             && self.name_range == Some(self.item_range)
     }
@@ -733,18 +734,21 @@ impl SyntaxDocument {
             syntax_elements
                 .iter()
                 .filter(|syntax_element| {
-                    syntax_element.kind == "macro_invocation"
+                    RustGrammarSyntaxKind::MacroInvocation.matches(syntax_element.kind)
                         && syntax_element
                             .parent
                             .and_then(|parent| syntax_elements.get(parent))
                             .is_some_and(|parent| {
-                                (parent.kind == "source_file" && parent.parent.is_none())
-                                    || (parent.kind == "expression_statement"
+                                (RustGrammarSyntaxKind::SourceFile.matches(parent.kind)
+                                    && parent.parent.is_none())
+                                    || (RustGrammarSyntaxKind::ExpressionStatement
+                                        .matches(parent.kind)
                                         && parent
                                             .parent
                                             .and_then(|root| syntax_elements.get(root))
                                             .is_some_and(|root| {
-                                                root.kind == "source_file" && root.parent.is_none()
+                                                RustGrammarSyntaxKind::SourceFile.matches(root.kind)
+                                                    && root.parent.is_none()
                                             }))
                             })
                 })
@@ -1027,8 +1031,8 @@ impl SyntaxFacts {
             qualified_name: qualified.to_owned(),
             container: None,
             name: name.to_owned(),
-            kind: "module",
-            syntax_element_kind: Some("source_file"),
+            kind: RustSymbolKind::Module.as_str(),
+            syntax_element_kind: Some(RustGrammarSyntaxKind::SourceFile.as_str()),
             kinds: vec![SymbolKind::Module],
             visibility: None,
             range,

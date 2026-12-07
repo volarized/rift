@@ -9,6 +9,8 @@
 
 use std::sync::OnceLock;
 
+use super::{RustAttribute, RustGrammarSyntaxKind as K};
+
 use crate::ByteRange;
 use crate::extract::{self, Visited};
 use crate::failure::RiftError;
@@ -25,13 +27,13 @@ const OUTER_DOC_MARKER_FIELD: &str = "outer";
 
 /// Grammar spelling of an outer attribute, from tree-sitter-rust's
 /// `node-types.json`.
-pub(super) const ATTRIBUTE_ITEM_KIND: &str = "attribute_item";
+pub(super) const ATTRIBUTE_ITEM_KIND: &str = K::AttributeItem.as_str();
 /// Grammar spelling of a `//` comment, from tree-sitter-rust's
 /// `node-types.json`.
-const LINE_COMMENT_KIND: &str = "line_comment";
+const LINE_COMMENT_KIND: &str = K::LineComment.as_str();
 /// Grammar spelling of a `/* */` comment, from tree-sitter-rust's
 /// `node-types.json`.
-const BLOCK_COMMENT_KIND: &str = "block_comment";
+const BLOCK_COMMENT_KIND: &str = K::BlockComment.as_str();
 
 /// Numeric grammar ids for the syntax element kinds [`is_attached`] classifies,
 /// resolved once from the pinned Tree-sitter Rust language so each
@@ -100,14 +102,14 @@ pub(super) fn exports_macro(visited: Visited<'_, '_>, text: &str) -> bool {
         let Some(attribute) = item
             .named_children(&mut cursor)
             .find(|child| !child.is_extra())
-            .filter(|child| child.kind() == "attribute")
+            .filter(|child| child.kind_id() == K::Attribute.id())
         else {
             return false;
         };
         if item.has_error()
             || !matches!(
-                semantic_attribute_name(attribute, text),
-                Some("macro_export" | "r#macro_export")
+                semantic_attribute_name(attribute, text).and_then(RustAttribute::parse),
+                Some(RustAttribute::MacroExport | RustAttribute::RawMacroExport)
             )
             || attribute.child_by_field_name("value").is_some()
         {
@@ -121,19 +123,19 @@ pub(super) fn exports_macro(visited: Visited<'_, '_>, text: &str) -> bool {
             .children(&mut cursor)
             .filter(|child| !child.is_extra())
             .map(|child| text.get(child.byte_range()).unwrap_or_default());
-        if tokens.next() != Some("(")
+        if tokens.next() != Some(K::OpenParen.as_str())
             || !matches!(
-                tokens.next(),
-                Some("local_inner_macros" | "r#local_inner_macros")
+                tokens.next().and_then(RustAttribute::parse),
+                Some(RustAttribute::LocalInnerMacros | RustAttribute::RawLocalInnerMacros)
             )
         {
             return false;
         }
         let mut close = tokens.next();
-        if close == Some(",") {
+        if close == Some(K::Comma.as_str()) {
             close = tokens.next();
         }
-        close == Some(")") && tokens.next().is_none()
+        close == Some(K::CloseParen.as_str()) && tokens.next().is_none()
     })
 }
 
@@ -160,28 +162,28 @@ pub(super) fn module_path(
     if let Some(body) = visited.syntax_element().child_by_field_name("body") {
         let mut cursor = body.walk();
         for syntax_element in body.named_children(&mut cursor) {
-            if syntax_element.kind() != "inner_attribute_item" {
+            if syntax_element.kind_id() != K::InnerAttributeItem.id() {
                 continue;
             }
             let Some(attribute) = syntax_element
                 .named_child(0)
-                .filter(|syntax_element| syntax_element.kind() == "attribute")
+                .filter(|syntax_element| syntax_element.kind_id() == K::Attribute.id())
             else {
                 return Ok(crate::RustModulePath::Unknown);
             };
-            match semantic_attribute_name(attribute, text) {
+            match semantic_attribute_name(attribute, text).and_then(RustAttribute::parse) {
                 Some(
-                    "cfg"
-                    | "doc"
-                    | "allow"
-                    | "expect"
-                    | "warn"
-                    | "deny"
-                    | "forbid"
-                    | "deprecated"
-                    | "no_implicit_prelude",
+                    RustAttribute::Cfg
+                    | RustAttribute::Doc
+                    | RustAttribute::Allow
+                    | RustAttribute::Expect
+                    | RustAttribute::Warn
+                    | RustAttribute::Deny
+                    | RustAttribute::Forbid
+                    | RustAttribute::Deprecated
+                    | RustAttribute::NoImplicitPrelude,
                 ) => {}
-                Some("cfg_attr") if documentation_cfg_attribute(attribute, text) => {}
+                Some(RustAttribute::CfgAttr) if documentation_cfg_attribute(attribute, text) => {}
                 _ => return Ok(crate::RustModulePath::Unknown),
             }
         }
@@ -192,7 +194,7 @@ pub(super) fn module_path(
     for syntax_element in outer_attributes(visited) {
         let Some(attribute) = syntax_element
             .named_child(0)
-            .filter(|syntax_element| syntax_element.kind() == "attribute")
+            .filter(|syntax_element| syntax_element.kind_id() == K::Attribute.id())
         else {
             return Ok(crate::RustModulePath::Unknown);
         };
@@ -202,28 +204,30 @@ pub(super) fn module_path(
         let Some(name) = semantic_attribute_name(attribute, text) else {
             return Ok(crate::RustModulePath::Unknown);
         };
-        match name {
-            "path" if state == crate::RustModulePath::Absent => {
+        match RustAttribute::parse(name) {
+            Some(RustAttribute::Path) if state == crate::RustModulePath::Absent => {
                 paths.push(extract::byte_range(syntax_element)?);
                 state = literal_path(attribute, text)?;
                 if state == crate::RustModulePath::Unknown {
                     return Ok(state);
                 }
             }
-            "cfg"
-            | "macro_use"
-            | "doc"
-            | "allow"
-            | "expect"
-            | "warn"
-            | "deny"
-            | "forbid"
-            | "deprecated"
-            | "no_implicit_prelude" => {}
-            "cfg_attr"
+            Some(
+                RustAttribute::Cfg
+                | RustAttribute::MacroUse
+                | RustAttribute::Doc
+                | RustAttribute::Allow
+                | RustAttribute::Expect
+                | RustAttribute::Warn
+                | RustAttribute::Deny
+                | RustAttribute::Forbid
+                | RustAttribute::Deprecated
+                | RustAttribute::NoImplicitPrelude,
+            ) => {}
+            Some(RustAttribute::CfgAttr)
                 if documentation_cfg_attribute(attribute, text)
                     || test_deprecation_attribute(attribute, text) => {}
-            "cfg_attr"
+            Some(RustAttribute::CfgAttr)
                 if visited
                     .syntax_element()
                     .child_by_field_name("body")
@@ -234,7 +238,7 @@ pub(super) fn module_path(
                             !arguments.has_error()
                                 && text
                                     .get(arguments.byte_range())
-                                    .is_some_and(|text| text.contains("path"))
+                                    .is_some_and(|text| text.contains(RustAttribute::Path.as_str()))
                         }) =>
             {
                 paths.push(extract::byte_range(syntax_element)?);
@@ -256,17 +260,18 @@ fn rustfmt_skip(attribute: Node<'_>, text: &str) -> bool {
     }
     let Some(scoped) = attribute
         .named_child(0)
-        .filter(|node| node.kind() == "scoped_identifier")
+        .filter(|node| node.kind_id() == K::ScopedIdentifier.id())
     else {
         return false;
     };
     let component = |field| {
         scoped
             .child_by_field_name(field)
-            .filter(|node| node.kind() == "identifier")
+            .filter(|node| node.kind_id() == K::Identifier.id())
             .and_then(|node| text.get(node.byte_range()))
     };
-    component("path") == Some("rustfmt") && component("name") == Some("skip")
+    component("path") == Some(RustAttribute::Rustfmt.as_str())
+        && component("name") == Some(RustAttribute::Skip.as_str())
 }
 
 fn semantic_attribute_name<'source>(
@@ -275,7 +280,7 @@ fn semantic_attribute_name<'source>(
 ) -> Option<&'source str> {
     attribute
         .named_child(0)
-        .filter(|syntax_element| syntax_element.kind() == "identifier")
+        .filter(|syntax_element| syntax_element.kind_id() == K::Identifier.id())
         .and_then(|syntax_element| text.get(syntax_element.byte_range()))
 }
 
@@ -283,7 +288,7 @@ fn bounded_cfg_arguments(attribute: Node<'_>) -> Option<Node<'_>> {
     let arguments = attribute.child_by_field_name("arguments")?;
     (!attribute.has_error()
         && attribute.named_child_count() == 2
-        && arguments.kind() == "token_tree"
+        && arguments.kind_id() == K::TokenTree.id()
         && arguments.end_byte() - arguments.start_byte()
             <= rift_core::constants::PROJECT_PATH_BYTES_MAX)
         .then_some(arguments)
@@ -302,25 +307,25 @@ fn test_deprecation_attribute(attribute: Node<'_>, text: &str) -> bool {
         return false;
     };
     arguments.child_count() == 7
-        && token(arguments, 0) == Some("(")
-        && token(arguments, 1) == Some("not")
-        && token(arguments, 3) == Some(",")
-        && token(arguments, 4) == Some("deprecated")
-        && token(arguments, 6) == Some(")")
-        && guard.kind() == "token_tree"
+        && token(arguments, 0) == Some(K::OpenParen.as_str())
+        && token(arguments, 1) == Some(RustAttribute::Not.as_str())
+        && token(arguments, 3) == Some(K::Comma.as_str())
+        && token(arguments, 4) == Some(RustAttribute::Deprecated.as_str())
+        && token(arguments, 6) == Some(K::CloseParen.as_str())
+        && guard.kind_id() == K::TokenTree.id()
         && guard.child_count() == 3
-        && token(guard, 0) == Some("(")
-        && token(guard, 1) == Some("test")
-        && token(guard, 2) == Some(")")
-        && deprecation.kind() == "token_tree"
+        && token(guard, 0) == Some(K::OpenParen.as_str())
+        && token(guard, 1) == Some(RustAttribute::Test.as_str())
+        && token(guard, 2) == Some(K::CloseParen.as_str())
+        && deprecation.kind_id() == K::TokenTree.id()
         && deprecation.child_count() == 5
-        && token(deprecation, 0) == Some("(")
-        && token(deprecation, 1) == Some("note")
-        && token(deprecation, 2) == Some("=")
-        && deprecation
-            .child(3)
-            .is_some_and(|value| matches!(value.kind(), "string_literal" | "raw_string_literal"))
-        && token(deprecation, 4) == Some(")")
+        && token(deprecation, 0) == Some(K::OpenParen.as_str())
+        && token(deprecation, 1) == Some(RustAttribute::Note.as_str())
+        && token(deprecation, 2) == Some(K::Equals.as_str())
+        && deprecation.child(3).is_some_and(|value| {
+            value.kind_id() == K::StringLiteral.id() || value.kind_id() == K::RawStringLiteral.id()
+        })
+        && token(deprecation, 4) == Some(K::CloseParen.as_str())
 }
 
 fn documentation_cfg_attribute(attribute: Node<'_>, text: &str) -> bool {
@@ -333,27 +338,28 @@ fn documentation_cfg_attribute(attribute: Node<'_>, text: &str) -> bool {
             .and_then(|syntax_element| text.get(syntax_element.byte_range()))
     };
     let comma = match arguments.child_count() {
-        6 if token(1) == Some("docsrs") => 2,
-        8 if token(1) == Some("feature")
-            && token(2) == Some("=")
+        6 if token(1) == Some(RustAttribute::Docsrs.as_str()) => 2,
+        8 if token(1) == Some(RustAttribute::Feature.as_str())
+            && token(2) == Some(K::Equals.as_str())
             && arguments.child(3).is_some_and(|value| {
-                matches!(value.kind(), "string_literal" | "raw_string_literal")
+                value.kind_id() == K::StringLiteral.id()
+                    || value.kind_id() == K::RawStringLiteral.id()
             }) =>
         {
             4
         }
         _ => return false,
     };
-    if token(0) != Some("(")
-        || token(comma) != Some(",")
-        || token(comma + 1) != Some("doc")
-        || token(comma + 3) != Some(")")
+    if token(0) != Some(K::OpenParen.as_str())
+        || token(comma) != Some(K::Comma.as_str())
+        || token(comma + 1) != Some(RustAttribute::Doc.as_str())
+        || token(comma + 3) != Some(K::CloseParen.as_str())
     {
         return false;
     }
     let Some(documentation) = arguments
         .child(comma + 2)
-        .filter(|syntax_element| syntax_element.kind() == "token_tree")
+        .filter(|syntax_element| syntax_element.kind_id() == K::TokenTree.id())
     else {
         return false;
     };
@@ -362,10 +368,10 @@ fn documentation_cfg_attribute(attribute: Node<'_>, text: &str) -> bool {
             || documentation
                 .child(1)
                 .and_then(|token| text.get(token.byte_range()))
-                != Some("cfg")
+                != Some(RustAttribute::Cfg.as_str())
             || documentation
                 .child(2)
-                .is_none_or(|condition| condition.kind() != "token_tree"))
+                .is_none_or(|condition| condition.kind_id() != K::TokenTree.id()))
     {
         return false;
     }
@@ -375,17 +381,18 @@ fn documentation_cfg_attribute(attribute: Node<'_>, text: &str) -> bool {
 fn documentation_tokens(documentation: Node<'_>, text: &str) -> bool {
     if documentation
         .child(0)
-        .is_none_or(|syntax_element| syntax_element.kind() != "(")
+        .is_none_or(|syntax_element| syntax_element.kind_id() != K::OpenParen.id())
         || documentation
             .child(documentation.child_count() - 1)
-            .is_none_or(|syntax_element| syntax_element.kind() != ")")
+            .is_none_or(|syntax_element| syntax_element.kind_id() != K::CloseParen.id())
     {
         return false;
     }
     let mut cursor = documentation.walk();
     for _ in 0..rift_core::constants::PROJECT_PATH_BYTES_MAX {
         let syntax_element = cursor.node();
-        if matches!(syntax_element.kind(), "metavariable" | "token_repetition")
+        if (syntax_element.kind_id() == K::Metavariable.id()
+            || syntax_element.kind_id() == K::TokenRepetition.id())
             || (!syntax_element.is_named()
                 && text.get(syntax_element.byte_range()).is_none_or(|token| {
                     token
@@ -413,14 +420,14 @@ fn literal_path(attribute: Node<'_>, text: &str) -> Result<crate::RustModulePath
     let Some(value) = attribute.child_by_field_name("value") else {
         return Ok(crate::RustModulePath::Unknown);
     };
-    if !matches!(value.kind(), "string_literal" | "raw_string_literal")
+    if !(value.kind_id() == K::StringLiteral.id() || value.kind_id() == K::RawStringLiteral.id())
         || value.named_child_count() != 1
     {
         return Ok(crate::RustModulePath::Unknown);
     }
     let Some(content) = value
         .named_child(0)
-        .filter(|syntax_element| syntax_element.kind() == "string_content")
+        .filter(|syntax_element| syntax_element.kind_id() == K::StringContent.id())
     else {
         return Ok(crate::RustModulePath::Unknown);
     };

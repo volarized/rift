@@ -47,6 +47,7 @@ use rift_protocol::read::{
 use rift_syntax::{
     ByteRange, DocumentPlacement, ShippedLanguage, StaticBindingKind, SyntaxFacts, SyntaxSymbol,
 };
+use rift_syntax::{RustGrammarSyntaxKind, RustKeyword};
 use serde::Serialize;
 
 use rift_ranking::split_identifier_words;
@@ -160,7 +161,7 @@ impl AnalyzedFile {
     /// the syntax provider names none.
     fn item_kind(&self, range: rift_core::SourceRange, qualified_name: &str) -> Option<String> {
         if matches!(qualified_name, "." | "..") && self.file.syntax().language().name == "rust" {
-            return Some("source_file".to_owned());
+            return Some(RustGrammarSyntaxKind::SourceFile.as_str().to_owned());
         }
         let key = (range.start(), range.end());
         self.item_kinds.get(&key).map(|kind| (*kind).to_owned())
@@ -3707,7 +3708,7 @@ impl PackageLanguage {
 
     fn is_public(self, symbol: &SyntaxSymbol, python: Option<&PythonExports<'_>>) -> bool {
         match self {
-            Self::Rust => symbol.visibility.as_deref() == Some("pub"),
+            Self::Rust => symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str()),
             Self::Java | Self::Kotlin => is_exported(symbol),
             Self::Python | Self::Cython => python.is_some_and(|exports| exports.is_public(symbol)),
             Self::TypeScript | Self::Vue | Self::Svelte => !symbol

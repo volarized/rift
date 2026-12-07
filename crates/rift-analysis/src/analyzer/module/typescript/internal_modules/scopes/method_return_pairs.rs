@@ -5,6 +5,7 @@ use super::{
     SelectedFile, StaticBindingKind, StaticBodyMember, StaticCallee, SymbolFqdn, SyntaxSymbol,
     local_group_identity, ordinary_private_property, private_variable_declaration,
 };
+use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
 
 impl<'source> FileScopes<'source> {
     /// Places a checked return pair separately from a same-name local or literal argument.
@@ -17,7 +18,7 @@ impl<'source> FileScopes<'source> {
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
             !repeated.is_empty()
-                && file.syntax.language().name == "javascript"
+                && file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
         }) else {
@@ -32,7 +33,7 @@ impl<'source> FileScopes<'source> {
         }
         groups.retain(|_, group| {
             group.iter().any(|symbol| {
-                symbol.syntax_element_kind == Some("pair")
+                symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str())
                     && ordinary_private_property(symbol, file.source)
             })
         });
@@ -92,7 +93,8 @@ impl<'source> FileScopes<'source> {
                 return None;
             }
             if private_variable_declaration(property)
-                && property.syntax_element_kind == Some("variable_declarator")
+                && property.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
             {
                 let (range, scope) = property
                     .name_range
@@ -116,7 +118,7 @@ impl<'source> FileScopes<'source> {
                 return None;
             }
             if owners.returned.get(&member.body) == Some(&Some(method.qualified_name.as_str())) {
-                if property.syntax_element_kind != Some("pair")
+                if property.syntax_element_kind != Some(EcmaScriptNodeKind::Pair.as_str())
                     || returned.replace(property).is_some()
                 {
                     return None;

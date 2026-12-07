@@ -1,5 +1,6 @@
 //! Runtime modules reached from an exact private import in the same archive.
 
+use rift_syntax::{EcmaScriptLanguage, EcmaScriptWellKnownName};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -77,7 +78,7 @@ pub(super) fn modules(
 }
 
 fn checked(files: &PackageFiles<'_>, file: &SelectedFile<'_>) -> bool {
-    file.syntax.language().name == "javascript"
+    file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
         && file.syntax.declaration_syntax_complete()
         && selected_source_is_valid(files, file)
 }
@@ -95,11 +96,14 @@ pub(super) fn loader(file: &SelectedFile<'_>, module_type: Option<&str>) -> Opti
         "cjs" => Some(Loader::CommonJs),
         "mjs" => Some(Loader::Module),
         "js" => match module_type {
-            Some("module") => Some(Loader::Module),
+            Some(value) if EcmaScriptWellKnownName::Module.matches(value) => Some(Loader::Module),
             None if file.syntax.static_facts()?.has_javascript_module_syntax() => {
                 Some(Loader::Module)
             }
-            None | Some("commonjs") => Some(Loader::CommonJs),
+            None => Some(Loader::CommonJs),
+            Some(value) if EcmaScriptWellKnownName::Commonjs.matches(value) => {
+                Some(Loader::CommonJs)
+            }
             Some(_) => None,
         },
         _ => None,
@@ -133,8 +137,10 @@ fn specifiers(file: &SelectedFile<'_>, loader: Loader) -> BTreeSet<String> {
             modules.extend(imports.chain(reexports));
         }
         Loader::CommonJs => {
-            let is_require =
-                |name: ByteRange| binding_name(file.source, name).as_deref() == Some("require");
+            let is_require = |name: ByteRange| {
+                binding_name(file.source, name).as_deref()
+                    == Some(EcmaScriptWellKnownName::Require.as_str())
+            };
             if facts.assignments().iter().copied().any(is_require) {
                 return modules;
             }

@@ -11,7 +11,7 @@ use crate::extract::{Visited, byte_range};
 use crate::static_analysis::{
     StaticCall, StaticFactsParts, StaticPythonInitializer, StaticPythonInitializerField, kind,
 };
-use crate::{PythonKeyword, PythonNodeKind};
+use crate::{PythonKeyword, PythonName, PythonNodeKind};
 
 struct InitializerKinds {
     statement: u16,
@@ -172,7 +172,7 @@ impl EdgePythonKinds {
                 (Some(PythonKeyword::KwOnly), Some(PythonKeyword::True | PythonKeyword::False))
                     if keyword_only.is_none() =>
                 {
-                    keyword_only = Some(PythonKeyword::parse(value) == Some(PythonKeyword::True));
+                    keyword_only = Some(PythonKeyword::True.matches(value));
                 }
                 (Some(PythonKeyword::Init), Some(PythonKeyword::True)) if init.is_none() => {
                     init = Some(true);
@@ -218,12 +218,12 @@ impl EdgePythonKinds {
                     return Ok(None);
                 };
                 if matches!(
-                    PythonKeyword::parse(name),
+                    PythonName::parse(name),
                     Some(
-                        PythonKeyword::DunderInit
-                            | PythonKeyword::DunderNew
-                            | PythonKeyword::AttrsInitSubclass
-                            | PythonKeyword::InitSubclass
+                        PythonName::DunderInit
+                            | PythonName::DunderNew
+                            | PythonName::AttrsInitSubclass
+                            | PythonName::InitSubclass
                     )
                 ) || !names.insert(name)
                 {

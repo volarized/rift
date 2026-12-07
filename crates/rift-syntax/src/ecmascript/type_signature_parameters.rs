@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tree_sitter::Node;
 
+use crate::EcmaScriptNodeKind;
 use crate::extract::{self, Visited};
 use crate::{ByteRange, StaticBindingKind, StaticFacts, SyntaxSymbol};
 
@@ -16,18 +17,18 @@ pub(super) fn callable_parameter_name<'tree>(visited: Visited<'_, 'tree>) -> Opt
     }
     parameter
         .child_by_field_name("pattern")
-        .filter(|name| name.kind() == "identifier" && !name.is_missing())
+        .filter(|name| name.kind() == EcmaScriptNodeKind::Identifier.as_str() && !name.is_missing())
 }
 
 pub(super) fn callable_rest_parameter_name<'tree>(
     visited: Visited<'_, 'tree>,
 ) -> Option<Node<'tree>> {
     let name = visited.syntax_element();
-    if name.kind() != "identifier" || name.is_missing() {
+    if name.kind() != EcmaScriptNodeKind::Identifier.as_str() || name.is_missing() {
         return None;
     }
     let rest = visited.parent()?;
-    if rest.syntax_element().kind() != "rest_pattern" {
+    if rest.syntax_element().kind() != EcmaScriptNodeKind::RestPattern.as_str() {
         return None;
     }
     let parameter = rest.parent()?;
@@ -44,10 +45,12 @@ pub(super) fn callable_rest_parameter_name<'tree>(
 }
 
 fn callable_rest_scope(name: Node<'_>) -> Option<Node<'_>> {
-    if name.kind() != "identifier" || name.is_missing() {
+    if name.kind() != EcmaScriptNodeKind::Identifier.as_str() || name.is_missing() {
         return None;
     }
-    let rest = name.parent().filter(|node| node.kind() == "rest_pattern")?;
+    let rest = name
+        .parent()
+        .filter(|node| node.kind() == EcmaScriptNodeKind::RestPattern.as_str())?;
     let parameter = rest.parent()?;
     let list = parameter.parent()?;
     checked_rest_scope(name, rest, parameter, list, list.parent()?)
@@ -61,7 +64,7 @@ fn checked_rest_scope<'tree>(
     scope: Node<'tree>,
 ) -> Option<Node<'tree>> {
     if rest.named_child(0) != Some(name)
-        || parameter.kind() != "required_parameter"
+        || parameter.kind() != EcmaScriptNodeKind::RequiredParameter.as_str()
         || parameter.child_by_field_name("pattern") != Some(rest)
         || parameter.child_by_field_name("value").is_some()
         || parameter.has_error()
@@ -87,9 +90,9 @@ pub(super) fn callable_pattern_parameter_name<'tree>(
     if name.is_missing() {
         return None;
     }
-    let pattern = match name.kind() {
-        "shorthand_property_identifier_pattern" => visited.parent()?,
-        "identifier" => {
+    let pattern = match EcmaScriptNodeKind::parse(name.kind()) {
+        Some(EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern) => visited.parent()?,
+        Some(EcmaScriptNodeKind::Identifier) => {
             let pair = visited.parent()?;
             if !checked_renamed_pattern_binding(name, pair.syntax_element()) {
                 return None;
@@ -98,7 +101,7 @@ pub(super) fn callable_pattern_parameter_name<'tree>(
         }
         _ => return None,
     };
-    if pattern.syntax_element().kind() != "object_pattern" {
+    if pattern.syntax_element().kind() != EcmaScriptNodeKind::ObjectPattern.as_str() {
         return None;
     }
     let parameter = pattern.parent()?;
@@ -118,15 +121,15 @@ fn callable_pattern_scope(name: Node<'_>) -> Option<Node<'_>> {
     if name.is_missing() {
         return None;
     }
-    let pattern = match name.kind() {
-        "shorthand_property_identifier_pattern" => name.parent()?,
-        "identifier" => name
+    let pattern = match EcmaScriptNodeKind::parse(name.kind()) {
+        Some(EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern) => name.parent()?,
+        Some(EcmaScriptNodeKind::Identifier) => name
             .parent()
             .filter(|pair| checked_renamed_pattern_binding(name, *pair))?
             .parent()?,
         _ => return None,
     };
-    if pattern.kind() != "object_pattern" {
+    if pattern.kind() != EcmaScriptNodeKind::ObjectPattern.as_str() {
         return None;
     }
     let parameter = pattern.parent()?;
@@ -135,11 +138,11 @@ fn callable_pattern_scope(name: Node<'_>) -> Option<Node<'_>> {
 }
 
 fn checked_renamed_pattern_binding(name: Node<'_>, pair: Node<'_>) -> bool {
-    pair.kind() == "pair_pattern"
+    pair.kind() == EcmaScriptNodeKind::PairPattern.as_str()
         && pair.child_by_field_name("value") == Some(name)
-        && pair
-            .child_by_field_name("key")
-            .is_some_and(|key| key.kind() == "property_identifier" && !key.is_missing())
+        && pair.child_by_field_name("key").is_some_and(|key| {
+            key.kind() == EcmaScriptNodeKind::PropertyIdentifier.as_str() && !key.is_missing()
+        })
 }
 
 fn checked_pattern_scope<'tree>(
@@ -149,8 +152,8 @@ fn checked_pattern_scope<'tree>(
     scope: Node<'tree>,
 ) -> Option<Node<'tree>> {
     (matches!(
-        parameter.kind(),
-        "required_parameter" | "optional_parameter"
+        EcmaScriptNodeKind::parse(parameter.kind()),
+        Some(EcmaScriptNodeKind::RequiredParameter | EcmaScriptNodeKind::OptionalParameter)
     ) && parameter.child_by_field_name("pattern") == Some(pattern)
         && parameter.child_by_field_name("value").is_none()
         && checked_callable_type_scope(list, scope)
@@ -160,18 +163,20 @@ fn checked_pattern_scope<'tree>(
 
 fn callable_type_scope(parameter: Node<'_>) -> Option<Node<'_>> {
     if !matches!(
-        parameter.kind(),
-        "required_parameter" | "optional_parameter"
+        EcmaScriptNodeKind::parse(parameter.kind()),
+        Some(EcmaScriptNodeKind::RequiredParameter | EcmaScriptNodeKind::OptionalParameter)
     ) {
         return None;
     }
     let list = parameter.parent()?;
     let scope = list.parent()?;
-    (list.kind() == "formal_parameters" && callable_signature(scope.kind())).then_some(scope)
+    (list.kind() == EcmaScriptNodeKind::FormalParameters.as_str()
+        && callable_signature(scope.kind()))
+    .then_some(scope)
 }
 
 fn checked_callable_type_scope(list: Node<'_>, scope: Node<'_>) -> bool {
-    list.kind() == "formal_parameters"
+    list.kind() == EcmaScriptNodeKind::FormalParameters.as_str()
         && callable_signature(scope.kind())
         && scope.child_by_field_name("parameters") == Some(list)
 }
@@ -327,12 +332,12 @@ pub(super) fn index_parameter_name<'tree>(visited: Visited<'_, 'tree>) -> Option
 }
 
 fn index_name(scope: Node<'_>) -> Option<Node<'_>> {
-    if scope.kind() != "index_signature" || scope.has_error() {
+    if scope.kind() != EcmaScriptNodeKind::IndexSignature.as_str() || scope.has_error() {
         return None;
     }
     scope
         .child_by_field_name("name")
-        .filter(|name| name.kind() == "identifier" && !name.is_missing())
+        .filter(|name| name.kind() == EcmaScriptNodeKind::Identifier.as_str() && !name.is_missing())
 }
 
 pub(super) fn append_indexes(
@@ -352,13 +357,15 @@ pub(super) fn append_indexes(
 
 /// The written binder of a single mapped object body.
 pub(super) fn mapped_parameter_name(clause: Node<'_>) -> Option<Node<'_>> {
-    if clause.kind() != "mapped_type_clause" || clause.has_error() {
+    if clause.kind() != EcmaScriptNodeKind::MappedTypeClause.as_str() || clause.has_error() {
         return None;
     }
     let index = clause
         .parent()
-        .filter(|node| node.kind() == "index_signature")?;
-    let object = index.parent().filter(|node| node.kind() == "object_type")?;
+        .filter(|node| node.kind() == EcmaScriptNodeKind::IndexSignature.as_str())?;
+    let object = index
+        .parent()
+        .filter(|node| node.kind() == EcmaScriptNodeKind::ObjectType.as_str())?;
     if object.has_error() || index.child_by_field_name("type").is_none() {
         return None;
     }
@@ -370,9 +377,9 @@ pub(super) fn mapped_parameter_name(clause: Node<'_>) -> Option<Node<'_>> {
     {
         return None;
     }
-    clause
-        .child_by_field_name("name")
-        .filter(|name| name.kind() == "type_identifier" && !name.is_missing())
+    clause.child_by_field_name("name").filter(|name| {
+        name.kind() == EcmaScriptNodeKind::TypeIdentifier.as_str() && !name.is_missing()
+    })
 }
 
 /// Places mapped parameters in the written type alias that contains each body.
@@ -394,7 +401,7 @@ pub(super) fn append_mapped_types(
     let owners = symbols
         .iter()
         .filter(|symbol| {
-            symbol.syntax_element_kind == Some("type_alias_declaration")
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::TypeAliasDeclaration.as_str())
                 && names.get(symbol.qualified_name.as_str()) == Some(&1)
         })
         .map(|symbol| (symbol.item_range, symbol.qualified_name.as_str()))
@@ -425,12 +432,14 @@ pub(super) fn append_mapped_types(
 fn enclosing_alias(mut node: Node<'_>) -> Option<Node<'_>> {
     // The syntax walk admitted the complete body and its ancestor depths.
     while let Some(parent) = node.parent() {
-        match parent.kind() {
-            "type_alias_declaration" => return Some(parent),
-            "class_declaration"
-            | "interface_declaration"
-            | "function_signature"
-            | "function_declaration" => return None,
+        match EcmaScriptNodeKind::parse(parent.kind()) {
+            Some(EcmaScriptNodeKind::TypeAliasDeclaration) => return Some(parent),
+            Some(
+                EcmaScriptNodeKind::ClassDeclaration
+                | EcmaScriptNodeKind::InterfaceDeclaration
+                | EcmaScriptNodeKind::FunctionSignature
+                | EcmaScriptNodeKind::FunctionDeclaration,
+            ) => return None,
             _ => node = parent,
         }
     }

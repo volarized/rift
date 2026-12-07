@@ -13,7 +13,8 @@ use rift_dependency::StandardLibrary;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::read::{EdgeKind, Language};
 use rift_syntax::{
-    ByteRange, PythonKeyword, StaticBinding, StaticBindingKind, StaticCall, StaticCallee,
+    ByteRange, PythonKeyword, PythonModule, StaticBinding, StaticBindingKind, StaticCall,
+    StaticCallee,
 };
 
 use super::python_edges::Read;
@@ -743,8 +744,9 @@ impl<'source> Index<'source> {
         let written_wildcard = matches!(
             binding.kind,
             StaticBindingKind::PythonImport { export: None, .. }
-        ) && file.text(binding.name).and_then(PythonKeyword::parse)
-            == Some(PythonKeyword::Star);
+        ) && file
+            .text(binding.name)
+            .is_some_and(|text| PythonKeyword::Star.matches(text));
         if blocked && (work.exhausted || !written_wildcard) {
             return None;
         }
@@ -929,7 +931,7 @@ impl<'source> Index<'source> {
                 if names::PYTHON_BUILTINS.binary_search(&head.as_str()).is_ok()
                     && file.qualified_target(head).is_none() =>
             {
-                (vec![PythonKeyword::Builtins.as_str().to_owned()], parts)
+                (vec![PythonModule::Builtins.as_str().to_owned()], parts)
             }
             Binding::Missing => return None,
             Binding::Blocked => {

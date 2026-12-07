@@ -24,6 +24,7 @@ pub mod registry;
 mod rust;
 mod static_analysis;
 mod tailwind;
+mod text;
 mod toml;
 mod typescript;
 mod web_component;
@@ -42,7 +43,9 @@ pub use document::{
     SyntaxOrigin, SyntaxPlace, SyntaxSymbol,
 };
 pub use ecmascript::{
-    CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, syntax_cache_path_mode,
+    CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, EcmaScriptDocTag,
+    EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind,
+    EcmaScriptSyntheticKind, EcmaScriptToken, EcmaScriptWellKnownName, syntax_cache_path_mode,
 };
 pub use html::HtmlSyntaxProvider;
 pub use javascript::JavaScriptSyntaxProvider;
@@ -55,8 +58,13 @@ pub use markdown::{
     MarkdownLinkFact, MarkdownLinkKind, MarkdownReferenceCandidate, MarkdownSyntaxProvider,
 };
 pub use provider::{SyntaxBound, SyntaxLimits, SyntaxProvider, SyntaxSource};
-pub use python::{PythonKeyword, PythonNodeKind, PythonSyntaxProvider};
-pub use rust::{RustQuery, RustQueryCapture, RustSyntaxProvider};
+pub use python::{
+    PythonBuiltin, PythonKeyword, PythonModule, PythonName, PythonNodeKind, PythonSyntaxProvider,
+};
+pub use rust::{
+    RustAttribute, RustGrammarSyntaxKind, RustKeyword, RustMacroName, RustQuery, RustQueryCapture,
+    RustStdName, RustSymbolKind, RustSyntaxProvider,
+};
 pub use static_analysis::{
     HeritageEdge, PythonDeletion, PythonPosition, StaticAssignedCall, StaticAssignedObject,
     StaticBinding, StaticBindingKind, StaticBodyMember, StaticCall, StaticCallLookup,

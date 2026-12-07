@@ -3,6 +3,8 @@
 use rift_core::ReferenceRole;
 use rift_protocol::read::SymbolKind;
 use rift_provider::NormalizedTarget;
+use rift_syntax::EcmaScriptKeyword;
+use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::{
     ByteRange, CheckedInlineTypeImport, SyntaxSource, TypeScriptDialect, TypeScriptSyntaxProvider,
 };
@@ -23,10 +25,10 @@ impl<'source> Index<'source> {
         for file in self.files.values() {
             let document = file.document;
             let facts = document.facts;
-            if facts.language().name != "typescript"
+            if facts.language().name != EcmaScriptLanguage::TypeScript.as_str()
                 || !is_declaration_file(document.path.as_str())
                 || facts.left_out_declaration_count() != 0
-                || !document.source.contains("import")
+                || !document.source.contains(EcmaScriptKeyword::Import.as_str())
             {
                 continue;
             }

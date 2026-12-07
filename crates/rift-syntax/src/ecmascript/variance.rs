@@ -1,9 +1,11 @@
 //! Proves when the TypeScript parser's errors are solely authored variance modifiers.
 
+use crate::EcmaScriptKeyword;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tree_sitter::{Node, Parser};
 
+use crate::EcmaScriptNodeKind;
 use crate::SyntaxLimits;
 
 type Span = (usize, usize);
@@ -49,7 +51,7 @@ pub(super) fn accounts_for_parse_errors(
         {
             return false;
         }
-        if node.kind() == "type_parameters"
+        if node.kind() == EcmaScriptNodeKind::TypeParameters.as_str()
             && is_declaration_parameter_list(node)
             && !parameter_errors(node, source, &mut candidates)
         {
@@ -89,11 +91,13 @@ fn coordinates(node: Node<'_>) -> Span {
 fn is_declaration_parameter_list(list: Node<'_>) -> bool {
     list.parent().is_some_and(|declaration| {
         matches!(
-            declaration.kind(),
-            "class_declaration"
-                | "abstract_class_declaration"
-                | "interface_declaration"
-                | "type_alias_declaration"
+            EcmaScriptNodeKind::parse(declaration.kind()),
+            Some(
+                EcmaScriptNodeKind::ClassDeclaration
+                    | EcmaScriptNodeKind::AbstractClassDeclaration
+                    | EcmaScriptNodeKind::InterfaceDeclaration
+                    | EcmaScriptNodeKind::TypeAliasDeclaration
+            )
         ) && declaration.child_by_field_name("type_parameters") == Some(list)
     })
 }
@@ -102,12 +106,15 @@ fn is_parameter_prefix_error(error: Node<'_>) -> bool {
     let Some(parent) = error.parent() else {
         return false;
     };
-    let list = if parent.kind() == "type_parameter" {
+    let list = if parent.kind() == EcmaScriptNodeKind::TypeParameter.as_str() {
         parent.parent()
     } else {
         Some(parent)
     };
-    list.is_some_and(|list| list.kind() == "type_parameters" && is_declaration_parameter_list(list))
+    list.is_some_and(|list| {
+        list.kind() == EcmaScriptNodeKind::TypeParameters.as_str()
+            && is_declaration_parameter_list(list)
+    })
 }
 
 fn parameter_errors(
@@ -116,10 +123,12 @@ fn parameter_errors(
     candidates: &mut BTreeMap<Span, Modifiers>,
 ) -> bool {
     let mut cursor = list.walk();
-    for boundary in list
-        .children(&mut cursor)
-        .filter(|child| matches!(child.kind(), "<" | ",") && !child.is_missing())
-    {
+    for boundary in list.children(&mut cursor).filter(|child| {
+        matches!(
+            EcmaScriptNodeKind::parse(child.kind()),
+            Some(EcmaScriptNodeKind::LessThan | EcmaScriptNodeKind::Comma)
+        ) && !child.is_missing()
+    }) {
         let Some((modifiers, name)) = prefix(source, boundary.end_byte(), list.end_byte()) else {
             continue;
         };
@@ -144,18 +153,26 @@ fn prefix(source: &str, start: usize, end: usize) -> Option<(Modifiers, Span)> {
     let bytes = source.as_bytes().get(..end)?;
     let first = identifier(bytes, start)?;
     let keyword = source.get(first.0..first.1)?;
-    if !matches!(keyword, "in" | "out") {
+    if !matches!(
+        EcmaScriptKeyword::parse(keyword),
+        Some(EcmaScriptKeyword::In | EcmaScriptKeyword::Out)
+    ) {
         return None;
     }
     let next = identifier(bytes, first.1)?;
-    let second = (keyword == "in" && source.get(next.0..next.1) == Some("out")).then_some(next);
+    let second = (keyword == EcmaScriptKeyword::In.as_str()
+        && source.get(next.0..next.1) == Some(EcmaScriptKeyword::Out.as_str()))
+    .then_some(next);
     let name = if second.is_some() {
         identifier(bytes, next.1)?
     } else {
         next
     };
-    (!matches!(source.get(name.0..name.1)?, "in" | "out" | "extends"))
-        .then_some((Modifiers(first, second), name))
+    (!matches!(
+        EcmaScriptKeyword::parse(source.get(name.0..name.1)?),
+        Some(EcmaScriptKeyword::In | EcmaScriptKeyword::Out | EcmaScriptKeyword::Extends)
+    ))
+    .then_some((Modifiers(first, second), name))
 }
 
 fn identifier(bytes: &[u8], start: usize) -> Option<Span> {

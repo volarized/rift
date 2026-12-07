@@ -1,5 +1,8 @@
 //! Module declarations and object keys that share a spelling.
 
+use rift_syntax::{
+    EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind, EcmaScriptWellKnownName,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolFqdn;
@@ -23,7 +26,7 @@ impl<'source> FileScopes<'source> {
         placed: &mut ScopedIdentityAnchors,
     ) {
         if repeated.is_empty()
-            || file.syntax.language().name != "javascript"
+            || file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -96,7 +99,7 @@ impl<'source> FileScopes<'source> {
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
             !repeated.is_empty()
-                && file.syntax.language().name == "javascript"
+                && file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
         }) else {
@@ -159,7 +162,7 @@ impl<'source> FileScopes<'source> {
                 name.to_owned(),
                 BTreeMap::from([(binding.declaration_ordinal, id.clone())]),
             );
-            if binding.syntax_element_kind == Some("class_declaration") {
+            if binding.syntax_element_kind == Some(EcmaScriptNodeKind::ClassDeclaration.as_str()) {
                 classes.insert(name, binding.item_range);
             } else {
                 restored.insert(name, binding);
@@ -214,18 +217,23 @@ impl<'source> FileScopes<'source> {
                 return None;
             }
             let kind = symbol.syntax_element_kind?;
-            match kind {
-                "class_declaration" | "function_declaration" | "variable_declarator"
-                    if bound.contains(&symbol.name_range?)
-                        && !symbol.is_ecmascript_package_binding() =>
+            match EcmaScriptNodeKind::parse(kind) {
+                Some(
+                    EcmaScriptNodeKind::ClassDeclaration
+                    | EcmaScriptNodeKind::FunctionDeclaration
+                    | EcmaScriptNodeKind::VariableDeclarator,
+                ) if bound.contains(&symbol.name_range?)
+                    && !symbol.is_ecmascript_package_binding() =>
                 {
                     if owner.replace(symbol).is_some() {
                         return None;
                     }
                 }
-                "method_definition" | "pair" | "shorthand_property_identifier"
-                    if self.body_members.contains_key(&symbol.item_range) =>
-                {
+                Some(
+                    EcmaScriptNodeKind::MethodDefinition
+                    | EcmaScriptNodeKind::Pair
+                    | EcmaScriptNodeKind::ShorthandPropertyIdentifier,
+                ) if self.body_members.contains_key(&symbol.item_range) => {
                     if properties.insert(kind, symbol.item_range).is_some() {
                         return None;
                     }
@@ -279,7 +287,7 @@ impl<'source> FileScopes<'source> {
                 .and_then(|ids| ids.get(&symbol.declaration_ordinal))
             {
                 Some(id.clone())
-            } else if symbol.kind == "property" {
+            } else if symbol.kind == EcmaScriptSymbolKind::Property.as_str() {
                 SymbolFqdn::parse(parent_id.as_str())
                     .ok()
                     .and_then(|identity| literal_property_identity(&identity, &symbol.name))
@@ -304,15 +312,12 @@ impl<'source> FileScopes<'source> {
         symbol: &SyntaxSymbol,
         bindings: &BTreeSet<ByteRange>,
     ) -> bool {
-        if matches!(
-            symbol.syntax_element_kind,
-            Some(
-                "function_declaration"
-                    | "variable_declarator"
-                    | "identifier"
-                    | "shorthand_property_identifier_pattern"
-            )
-        ) && symbol
+        if symbol.syntax_element_kind.is_some_and(|kind| {
+            EcmaScriptNodeKind::FunctionDeclaration.matches(kind)
+                || EcmaScriptNodeKind::VariableDeclarator.matches(kind)
+                || EcmaScriptNodeKind::Identifier.matches(kind)
+                || EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern.matches(kind)
+        }) && symbol
             .name_range
             .is_some_and(|name| bindings.contains(&name))
         {
@@ -345,14 +350,15 @@ impl<'source> FileScopes<'source> {
                 continue;
             };
             let name = &symbol.qualified_name;
-            let member = symbol.kind == "constructor"
-                && symbol.syntax_element_kind == Some("method_definition")
+            let member = symbol.kind == EcmaScriptWellKnownName::Constructor.as_str()
+                && symbol.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::MethodDefinition.as_str())
                 || symbol.name_range.is_some()
                     && !symbol.name.starts_with('[')
-                    && matches!(
-                        symbol.syntax_element_kind,
-                        Some("method_definition" | "field_definition")
-                    );
+                    && symbol.syntax_element_kind.is_some_and(|kind| {
+                        EcmaScriptNodeKind::MethodDefinition.matches(kind)
+                            || EcmaScriptNodeKind::FieldDefinition.matches(kind)
+                    });
             if member
                 && !repeated.contains(name.as_str())
                 && !placed.contains_key(name)

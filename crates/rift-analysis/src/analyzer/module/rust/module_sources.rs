@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::identity::SymbolNamespace;
-use rift_syntax::ByteRange;
+use rift_syntax::{ByteRange, RustGrammarSyntaxKind as K, RustSymbolKind};
 
 use super::{Declaring, source_is_valid};
 use crate::ModulePlacementInput;
@@ -50,8 +50,8 @@ pub(super) fn retain(
                         .symbols()
                         .iter()
                         .filter(|symbol| {
-                            symbol.kind == "module"
-                                && symbol.syntax_element_kind == Some("mod_item")
+                            RustSymbolKind::Module.matches(symbol.kind)
+                                && symbol.syntax_element_kind == Some(K::MOD_ITEM)
                                 && symbol.body_range.is_none()
                         })
                         .filter_map(|symbol| {

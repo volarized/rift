@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProjectPath;
-use rift_syntax::ByteRange;
+use rift_syntax::{ByteRange, RustAttribute};
 use serde::Deserialize;
 
 use super::macros::{Condition, configured_with_flags, tokens};
@@ -311,7 +311,7 @@ impl Configuration<'_> {
     ) -> Option<()> {
         let depth = depth.checked_sub(1)?;
         match input {
-            ["path", "=", literal] if path.is_none() => {
+            [RustAttribute::PATH, "=", literal] if path.is_none() => {
                 let content = literal.strip_prefix('"')?.strip_suffix('"')?;
                 if content.contains('\\')
                     || content.len() > rift_core::constants::PROJECT_PATH_BYTES_MAX
@@ -320,7 +320,7 @@ impl Configuration<'_> {
                 }
                 *path = Some(ProjectPath::new(content).ok()?);
             }
-            ["cfg_attr", "(", body @ .., ")"] => {
+            [RustAttribute::CFG_ATTR, "(", body @ .., ")"] => {
                 let parts = split(body)?;
                 let (predicate, nested) = parts.split_first()?;
                 if nested.is_empty() {
@@ -333,7 +333,14 @@ impl Configuration<'_> {
                 }
             }
             [
-                "cfg" | "allow" | "expect" | "warn" | "deny" | "forbid" | "doc" | "deprecated",
+                RustAttribute::CFG
+                | RustAttribute::ALLOW
+                | RustAttribute::EXPECT
+                | RustAttribute::WARN
+                | RustAttribute::DENY
+                | RustAttribute::FORBID
+                | RustAttribute::DOC
+                | RustAttribute::DEPRECATED,
                 ..,
             ] => {}
             _ => return None,
@@ -410,8 +417,8 @@ impl Configuration<'_> {
             return None;
         }
         match input {
-            ["cfg", "(", predicate @ .., ")"] => self.predicate(predicate, depth - 1),
-            ["cfg_attr", "(", body @ .., ")"] => {
+            [RustAttribute::CFG, "(", predicate @ .., ")"] => self.predicate(predicate, depth - 1),
+            [RustAttribute::CFG_ATTR, "(", body @ .., ")"] => {
                 let parts = split(body)?;
                 let (predicate, attributes) = parts.split_first()?;
                 if attributes.is_empty() {

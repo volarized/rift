@@ -1,5 +1,7 @@
 //! Resolves explicit JavaScript module paths and lexical bindings.
 
+use rift_syntax::EcmaScriptSymbolKind;
+use rift_syntax::EcmaScriptWellKnownName;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -9,6 +11,7 @@ use rift_provider::NormalizedTarget;
 use rift_syntax::{
     ByteRange, HeritageEdge, StaticBinding, StaticBindingKind, StaticCall, StaticCallee,
 };
+use rift_syntax::{EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind};
 
 use super::javascript_scopes::Scopes;
 use super::javascript_workspaces::WorkspacePackages;
@@ -195,12 +198,10 @@ impl<'source> PackageModes<'source> {
         let mut scopes = BTreeMap::new();
         let mut reused_scopes = 0;
         let mut module_syntax = std::collections::BTreeSet::new();
-        for file in files.values().filter(|file| {
-            matches!(
-                file.document.facts.language().name.as_str(),
-                "javascript" | "typescript"
-            )
-        }) {
+        for file in files
+            .values()
+            .filter(|file| javascript_or_typescript(&file.document.facts.language().name))
+        {
             if file.facts.has_javascript_module_syntax() {
                 module_syntax.insert(file.document.path.as_str());
             }
@@ -361,10 +362,17 @@ fn manifest_directory(path: &str) -> Option<&str> {
 /// `function` keyword is a constructor; an arrow function, a method and a generator are not.
 fn javascript_constructor_function(target: Target<'_>) -> bool {
     javascript_source(target.file.path.as_str())
-        && target.symbol.kind == "function"
+        && EcmaScriptSymbolKind::Function.matches(target.symbol.kind)
         && matches!(
-            target.symbol.syntax_element_kind,
-            Some("function_declaration" | "function_expression" | "assignment_expression")
+            target
+                .symbol
+                .syntax_element_kind
+                .and_then(EcmaScriptNodeKind::parse),
+            Some(
+                EcmaScriptNodeKind::FunctionDeclaration
+                    | EcmaScriptNodeKind::FunctionExpression
+                    | EcmaScriptNodeKind::AssignmentExpression
+            )
         )
 }
 
@@ -372,8 +380,20 @@ type Manifest = serde_json::Map<String, serde_json::Value>;
 
 fn package_mode(manifest: Option<&Manifest>) -> ModuleMode {
     match manifest.map(|manifest| manifest.get("type")) {
-        Some(Some(value)) if value.as_str() == Some("module") => ModuleMode::Esm,
-        Some(Some(value)) if value.as_str() == Some("commonjs") => ModuleMode::CommonJs,
+        Some(Some(value))
+            if value
+                .as_str()
+                .is_some_and(|value| EcmaScriptWellKnownName::Module.matches(value)) =>
+        {
+            ModuleMode::Esm
+        }
+        Some(Some(value))
+            if value
+                .as_str()
+                .is_some_and(|value| EcmaScriptWellKnownName::Commonjs.matches(value)) =>
+        {
+            ModuleMode::CommonJs
+        }
         Some(None) => ModuleMode::NodeDefault,
         Some(Some(_)) | None => ModuleMode::Unknown,
     }
@@ -408,10 +428,10 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let name = file.text(range)?.trim();
-        if name
-            .split_once('.')
-            .is_some_and(|(receiver, _)| matches!(receiver.trim(), "this" | "super"))
-        {
+        if name.split_once('.').is_some_and(|(receiver, _)| {
+            let receiver = receiver.trim();
+            EcmaScriptKeyword::This.matches(receiver) || EcmaScriptKeyword::Super.matches(receiver)
+        }) {
             return None;
         }
         self.javascript_target(file, range, rift_core::ReferenceRole::Type, work)
@@ -428,7 +448,7 @@ impl<'source> Index<'source> {
         self.edge_javascript_target(file, edge.target, work)
             .or_else(|| {
                 if edge.kind != EdgeKind::Extends
-                    || file.target_at(edge.from)?.symbol.kind != "class"
+                    || !EcmaScriptSymbolKind::Class.matches(file.target_at(edge.from)?.symbol.kind)
                 {
                     return None;
                 }
@@ -491,7 +511,7 @@ impl<'source> Index<'source> {
         role: rift_core::ReferenceRole,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if matches!(receiver, "this" | "super") {
+        if EcmaScriptKeyword::This.matches(receiver) || EcmaScriptKeyword::Super.matches(receiver) {
             return self.javascript_receiver_member(file, position, receiver, member, role, work);
         }
         // A receiver with a declared type keeps it when the binding is assigned again: the
@@ -536,7 +556,9 @@ impl<'source> Index<'source> {
         if call.callee == StaticCallee::Unsupported {
             return None;
         }
-        if call.callee == StaticCallee::Constructor && file.text(call.callee_range)? == "super" {
+        if call.callee == StaticCallee::Constructor
+            && EcmaScriptKeyword::Super.matches(file.text(call.callee_range)?)
+        {
             return self.javascript_super_constructor(file, call.range.start, work);
         }
         let target = match call.callee {
@@ -568,7 +590,7 @@ impl<'source> Index<'source> {
             )?,
         };
         if call.callee == StaticCallee::Constructor {
-            return (target.symbol.kind == "class"
+            return (EcmaScriptSymbolKind::Class.matches(target.symbol.kind)
                 || target
                     .symbol
                     .kinds
@@ -607,7 +629,7 @@ impl<'source> Index<'source> {
         }
         for file in self.files.values().filter(|file| {
             let facts = file.document.facts;
-            matches!(facts.language().name.as_str(), "javascript" | "typescript")
+            javascript_or_typescript(&facts.language().name)
                 && !facts.has_errors()
                 && facts.left_out_declaration_count() == 0
         }) {
@@ -680,7 +702,9 @@ impl<'source> Index<'source> {
     ) -> Option<Target<'source>> {
         work.javascript_lookup(|work| {
             let target = self.javascript_unchanged_local(file, value, work)?;
-            if target.symbol.syntax_element_kind == Some("function_declaration") {
+            if target.symbol.syntax_element_kind
+                == Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
+            {
                 target.symbol.body_range?;
                 return target.callable();
             }
@@ -713,8 +737,9 @@ impl<'source> Index<'source> {
     }
 
     fn javascript_alias_initializer(target: Target<'source>) -> Option<ByteRange> {
-        (target.symbol.kind == "variable"
-            && target.symbol.syntax_element_kind == Some("variable_declarator"))
+        (EcmaScriptSymbolKind::Variable.matches(target.symbol.kind)
+            && target.symbol.syntax_element_kind
+                == Some(EcmaScriptNodeKind::VariableDeclarator.as_str()))
         .then_some(target.symbol.body_range)
         .flatten()
     }
@@ -847,7 +872,8 @@ impl<'source> Index<'source> {
         )?;
         let local = file.target_at(binding.name)?;
         if binding.kind != StaticBindingKind::Local
-            || local.symbol.syntax_element_kind != Some("variable_declarator")
+            || local.symbol.syntax_element_kind
+                != Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
             || local.symbol.body_range.is_some()
         {
             return None;
@@ -908,7 +934,9 @@ impl<'source> Index<'source> {
         target: Target<'source>,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if target.symbol.syntax_element_kind != Some("shorthand_property_identifier") {
+        if target.symbol.syntax_element_kind
+            != Some(EcmaScriptNodeKind::ShorthandPropertyIdentifier.as_str())
+        {
             return None;
         }
         let (file, name) = self
@@ -938,7 +966,7 @@ impl<'source> Index<'source> {
         object: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if member.symbol.syntax_element_kind != Some("pair")
+        if member.symbol.syntax_element_kind != Some(EcmaScriptNodeKind::Pair.as_str())
             || member.callable().is_some()
             || !(javascript_final_pair(file, member, object, work)
                 || file.exported_pair_is_settled(member, work))
@@ -955,7 +983,7 @@ impl<'source> Index<'source> {
         member: Target<'source>,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        if member.symbol.syntax_element_kind != Some("pair") {
+        if member.symbol.syntax_element_kind != Some(EcmaScriptNodeKind::Pair.as_str()) {
             return None;
         }
         let value = member.symbol.body_range?;
@@ -971,8 +999,9 @@ impl<'source> Index<'source> {
             return None;
         }
         let function = file.target_at(binding.name)?.callable()?;
-        (function.symbol.kind == "function" && function.symbol.body_range.is_some())
-            .then_some(function)
+        (EcmaScriptSymbolKind::Function.matches(function.symbol.kind)
+            && function.symbol.body_range.is_some())
+        .then_some(function)
     }
 
     /// Whether the binding's declared type states that its value can be called or constructed.
@@ -1031,7 +1060,10 @@ impl<'source> Index<'source> {
             else {
                 // The global `Function` type, which no declaration of the workspace takes,
                 // is callable and constructs nothing.
-                return !constructs && file.text(annotation) == Some("Function");
+                return !constructs
+                    && file
+                        .text(annotation)
+                        .is_some_and(|text| EcmaScriptWellKnownName::FunctionType.matches(text));
             };
             let Some((owner, name)) = self
                 .files
@@ -1043,7 +1075,7 @@ impl<'source> Index<'source> {
             if owner.type_signatures.contains(&(name, constructs)) {
                 return true;
             }
-            if named.symbol.kind != "type_alias" {
+            if !EcmaScriptSymbolKind::TypeAlias.matches(named.symbol.kind) {
                 return false;
             }
             let Some(next) = declared(owner, name) else {
@@ -1376,7 +1408,7 @@ impl<'source> Index<'source> {
         if !matches!(
             role,
             rift_core::ReferenceRole::Read | rift_core::ReferenceRole::Call
-        ) || file.document.facts.language().name != "javascript"
+        ) || !EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
             || self.javascript.mode(supplied.document.path.as_str(), work) != ModuleMode::CommonJs
             || supplied.facts.has_javascript_module_syntax()
         {
@@ -1384,8 +1416,8 @@ impl<'source> Index<'source> {
         }
         let literal = supplied.facts.commonjs_export()?.literal?;
         let owner = supplied.qualified_target("default")?;
-        if owner.symbol.kind != "object"
-            || owner.symbol.syntax_element_kind != Some("object")
+        if !EcmaScriptSymbolKind::Object.matches(owner.symbol.kind)
+            || owner.symbol.syntax_element_kind != Some(EcmaScriptNodeKind::Object.as_str())
             || owner.symbol.body_range != Some(literal)
         {
             return None;
@@ -1393,7 +1425,7 @@ impl<'source> Index<'source> {
         // A new literal member can be used only while the selected receiver stays unchanged.
         let target =
             self.javascript_object_member(owner, member, rift_core::ReferenceRole::Call, work)?;
-        if target.symbol.syntax_element_kind != Some("pair") {
+        if target.symbol.syntax_element_kind != Some(EcmaScriptNodeKind::Pair.as_str()) {
             return None;
         }
         let selected = if role == rift_core::ReferenceRole::Read {
@@ -1513,7 +1545,12 @@ impl<'source> Index<'source> {
         position: u64,
         work: &mut Work,
     ) -> bool {
-        self.builtin_commonjs_name(file, "require", position, work)
+        self.builtin_commonjs_name(
+            file,
+            EcmaScriptWellKnownName::Require.as_str(),
+            position,
+            work,
+        )
     }
 
     fn builtin_commonjs_name(
@@ -1535,9 +1572,11 @@ impl<'source> Index<'source> {
         role: rift_core::ReferenceRole,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let name = match receiver {
-            "exports" => member,
-            "module" => member.strip_prefix("exports.")?,
+        let name = match EcmaScriptWellKnownName::parse(receiver)? {
+            EcmaScriptWellKnownName::Exports => member,
+            EcmaScriptWellKnownName::Module => member
+                .strip_prefix(EcmaScriptWellKnownName::Exports.as_str())
+                .and_then(|tail| tail.strip_prefix('.'))?,
             _ => return None,
         };
         if !self.builtin_commonjs_name(file, receiver, position, work) {
@@ -1584,7 +1623,7 @@ impl<'source> Index<'source> {
             super::javascript_exports::ResolvedExport::Declaration {
                 target,
                 member: Some(member),
-            } if target.symbol.kind == "class" => {
+            } if EcmaScriptSymbolKind::Class.matches(target.symbol.kind) => {
                 self.javascript_class_member(target, member, MemberMode::Static, role, work)
             }
             super::javascript_exports::ResolvedExport::Declaration {
@@ -1661,7 +1700,7 @@ impl File<'_> {
                 return false;
             };
             // An unsupported use can acquire and mutate the same module value.
-            if name == "require" && !requires.contains(&range) {
+            if EcmaScriptWellKnownName::Require.matches(name) && !requires.contains(&range) {
                 return false;
             }
             if !names.contains(name) {
@@ -1802,10 +1841,14 @@ pub(super) fn js_binding<'source>(
                 // A TypeScript function names no type: an interface of the same name does.
                 required_value
                     || symbol.is_none_or(|symbol| {
-                        symbol.kind != "variable" && (javascript || symbol.kind != "function")
+                        !EcmaScriptSymbolKind::Variable.matches(symbol.kind)
+                            && (javascript || !EcmaScriptSymbolKind::Function.matches(symbol.kind))
                     })
             } else {
-                symbol.is_none_or(|symbol| !matches!(symbol.kind, "interface" | "type_alias"))
+                symbol.is_none_or(|symbol| {
+                    !(EcmaScriptSymbolKind::Interface.matches(symbol.kind)
+                        || EcmaScriptSymbolKind::TypeAlias.matches(symbol.kind))
+                })
             }
         },
         |binding, first| {
@@ -1829,4 +1872,9 @@ pub(super) fn js_binding<'source>(
     let written =
         role == rift_core::ReferenceRole::Call && file.javascript_binding_written(binding, work);
     (!ambiguous && available && !written).then_some(binding)
+}
+
+/// Whether a syntax facts language name is JavaScript or TypeScript.
+pub(super) fn javascript_or_typescript(name: &str) -> bool {
+    EcmaScriptLanguage::JavaScript.matches(name) || EcmaScriptLanguage::TypeScript.matches(name)
 }

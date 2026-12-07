@@ -8,7 +8,10 @@ use rift_protocol::{
     index::PackageSymbol,
     read::{SourceKind, SymbolKind},
 };
-use rift_syntax::{ByteRange, SyntaxDocument, SyntaxElement, SyntaxLimits};
+use rift_syntax::{
+    ByteRange, RustGrammarSyntaxKind as K, RustSymbolKind, SyntaxDocument, SyntaxElement,
+    SyntaxLimits,
+};
 
 use super::{
     Candidate, DeclarationTokens, ItemKind, Objects, RustLspMacroItems, associated_members, bytes,
@@ -103,7 +106,7 @@ impl Owners<'_, '_> {
                 && row.origin.source_kind == SourceKind::Authored
                 && matches!(
                     row.syntax_element_kind.as_deref(),
-                    Some("struct_item" | "enum_item" | "union_item")
+                    Some(K::STRUCT_ITEM | K::ENUM_ITEM | K::UNION_ITEM)
                 )
                 && (row.range.end <= invocation.start() || row.range.start >= invocation.end())
         });
@@ -124,7 +127,9 @@ fn emitted_constants<'source>(
         .collect::<BTreeMap<_, _>>();
     let mut output = BTreeMap::new();
     for declaration in expansion.facts().symbols() {
-        if declaration.kind != "constant" || declaration.syntax_element_kind != Some("const_item") {
+        if !RustSymbolKind::Constant.matches(declaration.kind)
+            || declaration.syntax_element_kind != Some(K::CONST_ITEM)
+        {
             continue;
         }
         let Some(&associated) = placement.get(&declaration.item_range) else {
@@ -147,7 +152,7 @@ fn emitted_constants<'source>(
             name: declaration.name.clone(),
             relative,
             kind: ItemKind {
-                exact: "constant",
+                exact: RustSymbolKind::CONSTANT,
                 kinds: &[SymbolKind::Value],
                 child: associated,
             },
@@ -168,14 +173,14 @@ fn placement(
     element: &SyntaxElement,
     associated: &BTreeSet<ByteRange>,
 ) -> Option<bool> {
-    if element.kind != "const_item" || element.has_error {
+    if !K::ConstItem.matches(element.kind) || element.has_error {
         return None;
     }
     let parent = elements.get(element.parent?)?;
-    if parent.kind == "source_file" {
+    if K::SourceFile.matches(parent.kind) {
         return Some(false);
     }
-    if parent.kind != "declaration_list" || parent.has_error {
+    if !K::DeclarationList.matches(parent.kind) || parent.has_error {
         return None;
     }
     let owner = elements.get(parent.parent?)?;

@@ -5,22 +5,22 @@ use std::collections::{BTreeMap, VecDeque};
 use rift_error::RiftError;
 use tree_sitter::Node;
 
-use super::{PythonKeyword, PythonKinds};
+use super::{PythonBuiltin, PythonKeyword, PythonKinds, PythonName};
 use crate::extract::byte_range;
 use crate::{ByteRange, SyntaxExportBinding, SyntaxExportKind};
 
 /// Builtin functions that read a list they receive and keep no reference to it.
-const READING_BUILTINS: [PythonKeyword; 10] = [
-    PythonKeyword::Any,
-    PythonKeyword::Dict,
-    PythonKeyword::Frozenset,
-    PythonKeyword::Len,
-    PythonKeyword::List,
-    PythonKeyword::Print,
-    PythonKeyword::Repr,
-    PythonKeyword::Set,
-    PythonKeyword::Sorted,
-    PythonKeyword::Tuple,
+const READING_BUILTINS: [PythonBuiltin; 10] = [
+    PythonBuiltin::Any,
+    PythonBuiltin::Dict,
+    PythonBuiltin::Frozenset,
+    PythonBuiltin::Len,
+    PythonBuiltin::List,
+    PythonBuiltin::Print,
+    PythonBuiltin::Repr,
+    PythonBuiltin::Set,
+    PythonBuiltin::Sorted,
+    PythonBuiltin::Tuple,
 ];
 
 /// Ancestors a mention is classified by: its attribute, that attribute's call and statement.
@@ -54,7 +54,7 @@ pub(super) fn declared_exports(
     root: Node<'_>,
     text: &str,
 ) -> Result<Vec<SyntaxExportBinding>, RiftError> {
-    if !text.contains(PythonKeyword::All.as_str()) {
+    if !text.contains(PythonName::All.as_str()) {
         return Ok(Vec::new());
     }
     let mut declared = DeclaredExports::default();
@@ -96,8 +96,7 @@ fn mentions<'tree>(kinds: &PythonKinds, root: Node<'tree>, text: &str) -> Vec<Me
         if element.kind_id() == kinds.identifier
             && text
                 .get(element.byte_range())
-                .and_then(PythonKeyword::parse)
-                == Some(PythonKeyword::All)
+                .is_some_and(|text| PythonName::All.matches(text))
         {
             let mut ancestors = [None; ANCESTORS];
             for (ancestor, held) in ancestors.iter_mut().zip(around.iter().rev()) {
@@ -157,8 +156,7 @@ impl PythonKinds {
                 .child_by_field_id(self.operator.get())
                 .is_some_and(|operator| {
                     text.get(operator.byte_range())
-                        .and_then(PythonKeyword::parse)
-                        == Some(PythonKeyword::AddAssign)
+                        .is_some_and(|text| PythonKeyword::AddAssign.matches(text))
                 });
             return added
                 && self
@@ -193,7 +191,7 @@ impl PythonKinds {
             return holder
                 .and_then(|call| call.child_by_field_id(self.function_field.get()))
                 .and_then(|function| text.get(function.byte_range()))
-                .and_then(PythonKeyword::parse)
+                .and_then(PythonBuiltin::parse)
                 .is_some_and(|function| READING_BUILTINS.contains(&function));
         }
         self.reading_kinds.contains(&id)

@@ -11,8 +11,8 @@ use rift_protocol::read::{
     SourceUnitId, SourceUnitSpan, Symbol, TextRange,
 };
 use rift_syntax::{
-    ByteRange, RustSyntaxProvider, StaticBinding, StaticBindingKind, StaticFacts, SyntaxLimits,
-    SyntaxProvider, SyntaxSource,
+    ByteRange, RustGrammarSyntaxKind as K, RustSymbolKind, RustSyntaxProvider, StaticBinding,
+    StaticBindingKind, StaticFacts, SyntaxLimits, SyntaxProvider, SyntaxSource,
 };
 
 use super::{PackageAnalyzer, file_digest, rust_lsp_operators::checked_units};
@@ -197,7 +197,10 @@ fn macro_targets<'a>(
                 && object.language.name == "rust"
                 && matches!(
                     object.kind.0.as_str(),
-                    "enum" | "variant" | "field_declaration" | "constant"
+                    RustSymbolKind::ENUM
+                        | RustSymbolKind::VARIANT
+                        | RustSymbolKind::FIELD
+                        | RustSymbolKind::CONSTANT
                 )
                 && object.extensions.0.contains_key(&proof))
             .then_some((identity, object))
@@ -229,7 +232,7 @@ fn macro_targets<'a>(
             continue;
         };
         if declaration.origin.source_kind != SourceKind::Authored
-            || declaration.syntax_element_kind.as_deref() != Some("identifier")
+            || declaration.syntax_element_kind.as_deref() != Some(K::IDENTIFIER)
             || !matches_written(unit, range, &object.name)
         {
             continue;
@@ -278,7 +281,7 @@ impl SourceShapes {
         for element in elements {
             let blocked = matches!(
                 element.kind,
-                "ERROR" | "macro_definition" | "macro_invocation"
+                K::ERROR | K::MACRO_DEFINITION | K::MACRO_INVOCATION
             ) || element
                 .parent
                 .and_then(|index| unavailable.get(index))
@@ -288,23 +291,23 @@ impl SourceShapes {
             if blocked || element.has_error {
                 continue;
             }
-            if element.kind == "shorthand_field_identifier"
+            if K::ShorthandFieldIdentifier.matches(element.kind)
                 || element
                     .parent
                     .and_then(|index| elements.get(index))
-                    .is_some_and(|parent| parent.kind == "shorthand_field_initializer")
+                    .is_some_and(|parent| K::ShorthandFieldInitializer.matches(parent.kind))
             {
                 shorthand_fields.insert(element.range);
             }
             if matches!(
                 element.kind,
-                "identifier"
-                    | "type_identifier"
-                    | "field_identifier"
-                    | "shorthand_field_identifier"
+                K::IDENTIFIER
+                    | K::TYPE_IDENTIFIER
+                    | K::FIELD_IDENTIFIER
+                    | K::SHORTHAND_FIELD_IDENTIFIER
             ) {
                 names.insert(element.range);
-            } else if element.kind == "call_expression" {
+            } else if K::CallExpression.matches(element.kind) {
                 real_calls.insert(element.range);
             }
         }
@@ -360,7 +363,9 @@ impl SourceShapes {
             return None;
         }
         if let Some(companion) = row.lexical_companion {
-            if target.kind.0 != "field_declaration" || !self.shorthand_fields.contains(&bytes) {
+            if !RustSymbolKind::Field.matches(&target.kind.0)
+                || !self.shorthand_fields.contains(&bytes)
+            {
                 return None;
             }
             let role = self.field_roles.get(&bytes).copied()?;
@@ -368,14 +373,16 @@ impl SourceShapes {
                 .shorthand_companion(unit, &target.name, range, companion, role)
                 .then_some(role);
         }
-        if target.kind.0 == "field_declaration" {
+        if RustSymbolKind::Field.matches(&target.kind.0) {
             Some(
                 self.field_roles
                     .get(&bytes)
                     .copied()
                     .unwrap_or(EdgeKind::References),
             )
-        } else if target.kind.0 == "variant" && self.callees.contains(&range.end()) {
+        } else if RustSymbolKind::Variant.matches(&target.kind.0)
+            && self.callees.contains(&range.end())
+        {
             Some(EdgeKind::Calls)
         } else {
             Some(EdgeKind::References)

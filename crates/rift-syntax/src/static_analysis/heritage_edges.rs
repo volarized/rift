@@ -76,13 +76,13 @@ pub(super) fn edge_rust_kinds() -> &'static EdgeHeritageKinds {
     KINDS.get_or_init(|| {
         let grammar = crate::rust::rust_grammar();
         EdgeHeritageKinds {
-            header: kind(&grammar, "impl_item"),
+            header: crate::rust::RustGrammarSyntaxKind::ImplItem.id(),
             interface_header: None,
             type_arguments: None,
             name: field(&grammar, "name"),
             value_type: Some(field(&grammar, "type")),
             trait_field: Some(field(&grammar, "trait")),
-            generic: Some(kind(&grammar, "generic_type")),
+            generic: Some(crate::rust::RustGrammarSyntaxKind::GenericType.id()),
             extends: None,
             implements: None,
             bases: None,

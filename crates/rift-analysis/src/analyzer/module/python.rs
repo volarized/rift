@@ -109,7 +109,10 @@ pub(super) fn local_module(input: &ModulePlacementInput<'_>, path: &str) -> Opti
         return None;
     }
     let mut parts = module.split('/').collect::<Vec<_>>();
-    if parts.last() == Some(&"__init__") {
+    if parts
+        .last()
+        .is_some_and(|part| rift_syntax::PythonName::DunderInit.matches(part))
+    {
         parts.pop();
     }
     if parts.is_empty()

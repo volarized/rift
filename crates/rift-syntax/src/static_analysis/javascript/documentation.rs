@@ -8,6 +8,10 @@
 //! and every other form type nothing. TypeScript reads annotations instead, so the rule
 //! holds for the JavaScript grammar only.
 
+use crate::EcmaScriptNodeKind;
+use crate::EcmaScriptToken;
+use crate::EcmaScriptWellKnownName;
+use crate::{EcmaScriptDocTag, EcmaScriptKeyword};
 use rift_error::RiftError;
 use tree_sitter::Node;
 
@@ -43,11 +47,13 @@ impl Kinds {
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let comment = visited.syntax_element();
-        if self.type_shapes.is_some() || comment.kind() != "comment" {
+        if self.type_shapes.is_some() || comment.kind() != EcmaScriptNodeKind::Comment.as_str() {
             return Ok(());
         }
         let range = byte_range(comment)?;
-        let Some(text) = range_text(source, range).filter(|text| text.starts_with("/**")) else {
+        let Some(text) = range_text(source, range)
+            .filter(|text| text.starts_with(EcmaScriptToken::JsDocOpen.as_str()))
+        else {
             return Ok(());
         };
         documentation.pending = Some(range);
@@ -59,7 +65,9 @@ impl Kinds {
         else {
             return Ok(());
         };
-        for tag in tags(text, range.start).filter(|tag| tag.kind == "typedef") {
+        for tag in
+            tags(text, range.start).filter(|tag| tag.kind == EcmaScriptDocTag::Typedef.as_str())
+        {
             let Some((module, export)) =
                 tag.written.and_then(|written| type_import(source, written))
             else {
@@ -121,7 +129,9 @@ impl Kinds {
         if let Some(name) = typed {
             // A value takes the comment only when it carries a `@type` tag; a function
             // written as the value keeps the comment otherwise.
-            let mut written = tags.iter().filter(|tag| tag.kind == "type");
+            let mut written = tags
+                .iter()
+                .filter(|tag| tag.kind == EcmaScriptDocTag::Type.as_str());
             let Some(tag) = written.next() else {
                 return Ok(());
             };
@@ -137,7 +147,14 @@ impl Kinds {
         let parameters = self.documented_parameters(element, source);
         for (name, range) in &parameters {
             let mut written = tags.iter().filter(|tag| {
-                matches!(tag.kind, "param" | "arg" | "argument") && tag.name == Some(*name)
+                matches!(
+                    EcmaScriptDocTag::parse(tag.kind),
+                    Some(
+                        EcmaScriptDocTag::Param
+                            | EcmaScriptDocTag::Arg
+                            | EcmaScriptDocTag::Argument
+                    )
+                ) && tag.name == Some(*name)
             });
             if let (Some(tag), None) = (written.next(), written.next())
                 && let Some(written) = tag.written
@@ -145,9 +162,12 @@ impl Kinds {
                 record_written(source, *range, written, facts);
             }
         }
-        let mut returns = tags
-            .iter()
-            .filter(|tag| matches!(tag.kind, "returns" | "return"));
+        let mut returns = tags.iter().filter(|tag| {
+            matches!(
+                EcmaScriptDocTag::parse(tag.kind),
+                Some(EcmaScriptDocTag::Returns | EcmaScriptDocTag::Return)
+            )
+        });
         if let (Some(tag), None) = (returns.next(), returns.next())
             && let Some(written) = tag.written
             && let Some(owner) = self.function_owner(element)?
@@ -240,7 +260,7 @@ fn adjacent(source: &str, from: u64, to: u64) -> bool {
                 character.is_whitespace()
                     || character.is_alphanumeric()
                     || matches!(character, '_' | '$' | '.' | '=' | ':')
-            }) && !code.contains("=>")
+            }) && !code.contains(EcmaScriptToken::Arrow.as_str())
         })
     })
 }
@@ -266,15 +286,22 @@ fn element_type(source: &str, written: ByteRange) -> Option<ByteRange> {
         });
         let at = offset + member.find(trimmed)?;
         offset += member.len() + 1;
-        if matches!(trimmed, "null" | "undefined") {
+        if EcmaScriptKeyword::Null.matches(trimmed)
+            || EcmaScriptWellKnownName::Undefined.matches(trimmed)
+        {
             continue;
         }
-        let (inner, inner_at) = if let Some(inner) = trimmed.strip_suffix("[]") {
+        let (inner, inner_at) = if let Some(inner) =
+            trimmed.strip_suffix(EcmaScriptToken::ArraySuffix.as_str())
+        {
             (inner.trim(), at)
         } else {
             let open = trimmed.find('<')?;
             let head = trimmed[..open].trim_end_matches('.');
-            if !matches!(head, "Array" | "ReadonlyArray") {
+            if !matches!(
+                EcmaScriptWellKnownName::parse(head),
+                Some(EcmaScriptWellKnownName::ArrayType | EcmaScriptWellKnownName::ReadonlyArray)
+            ) {
                 return None;
             }
             let inner = trimmed[open + 1..].strip_suffix('>')?;
@@ -386,7 +413,9 @@ fn named_type(source: &str, written: ByteRange) -> Option<ByteRange> {
         });
         let at = offset + member.find(trimmed)?;
         offset += member.len() + 1;
-        if matches!(trimmed, "null" | "undefined") {
+        if EcmaScriptKeyword::Null.matches(trimmed)
+            || EcmaScriptWellKnownName::Undefined.matches(trimmed)
+        {
             continue;
         }
         let identifier = trimmed.chars().enumerate().all(|(index, character)| {
@@ -411,7 +440,7 @@ fn named_type(source: &str, written: ByteRange) -> Option<ByteRange> {
 fn type_import(source: &str, written: ByteRange) -> Option<(ByteRange, ByteRange)> {
     let text = range_text(source, written)?;
     let leading = text.len() - text.trim_start().len();
-    let rest = text[leading..].strip_prefix("import")?;
+    let rest = text[leading..].strip_prefix(EcmaScriptNodeKind::Import.as_str())?;
     let open = rest.find('(')?;
     if !rest[..open].trim().is_empty() {
         return None;

@@ -6,7 +6,9 @@ use rift_core::{DeclarationBinding, ReferenceRole};
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::SymbolKind;
 use rift_provider::NormalizedTarget;
-use rift_syntax::{ByteRange, PythonKeyword, StaticCall, StaticPythonInitializer};
+use rift_syntax::{
+    ByteRange, PythonBuiltin, PythonModule, PythonName, StaticCall, StaticPythonInitializer,
+};
 
 use super::super::{File, Index, StaticResolution, Target, Work};
 
@@ -211,24 +213,22 @@ impl<'source> Index<'source> {
             let generated = match library {
                 InitializerLibrary::Attrs => {
                     matches!(
-                        PythonKeyword::parse(module),
-                        Some(PythonKeyword::Attrs | PythonKeyword::Attr)
+                        PythonModule::parse(module),
+                        Some(PythonModule::Attrs | PythonModule::Attr)
                     ) && matches!(
-                        PythonKeyword::parse(generator),
-                        Some(
-                            PythonKeyword::Define | PythonKeyword::Frozen | PythonKeyword::Mutable
-                        )
+                        PythonName::parse(generator),
+                        Some(PythonName::Define | PythonName::Frozen | PythonName::Mutable)
                     )
                 }
                 InitializerLibrary::Dataclasses => {
                     (module, generator)
                         == (
-                            PythonKeyword::Dataclasses.as_str(),
-                            PythonKeyword::Dataclass.as_str(),
+                            PythonModule::Dataclasses.as_str(),
+                            PythonName::Dataclass.as_str(),
                         )
                         && [
-                            PythonKeyword::DunderInit.as_str(),
-                            PythonKeyword::DunderNew.as_str(),
+                            PythonName::DunderInit.as_str(),
+                            PythonName::DunderNew.as_str(),
                         ]
                         .into_iter()
                         .all(|slot| self.python_generated_slot_available(class, slot, work))
@@ -250,19 +250,19 @@ impl<'source> Index<'source> {
             return false;
         };
         if !matches!(
-            PythonKeyword::parse(written),
+            PythonBuiltin::parse(written),
             Some(
-                PythonKeyword::Bool
-                    | PythonKeyword::Bytes
-                    | PythonKeyword::Dict
-                    | PythonKeyword::Float
-                    | PythonKeyword::Int
-                    | PythonKeyword::List
-                    | PythonKeyword::Object
-                    | PythonKeyword::Set
-                    | PythonKeyword::Str
-                    | PythonKeyword::Tuple
-                    | PythonKeyword::Type
+                PythonBuiltin::Bool
+                    | PythonBuiltin::Bytes
+                    | PythonBuiltin::Dict
+                    | PythonBuiltin::Float
+                    | PythonBuiltin::Int
+                    | PythonBuiltin::List
+                    | PythonBuiltin::Object
+                    | PythonBuiltin::Set
+                    | PythonBuiltin::Str
+                    | PythonBuiltin::Tuple
+                    | PythonBuiltin::Type
             )
         ) {
             return false;
@@ -275,7 +275,7 @@ impl<'source> Index<'source> {
                         .qualified_path()
                         .iter()
                         .map(String::as_str)
-                        .eq([PythonKeyword::Builtins.as_str(), written])
+                        .eq([PythonModule::Builtins.as_str(), written])
             })
     }
 }

@@ -1,5 +1,6 @@
 //! Placement of a lexical binding and object properties that share its written name.
 
+use rift_syntax::{EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
@@ -37,7 +38,7 @@ impl<'source> FileScopes<'source> {
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
             !repeated.is_empty()
-                && file.syntax.language().name == "javascript"
+                && file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
         }) else {
@@ -76,7 +77,7 @@ impl<'source> FileScopes<'source> {
         let value_accesses = if groups
             .values()
             .flatten()
-            .any(|symbol| symbol.syntax_element_kind == Some("pair"))
+            .any(|symbol| symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str()))
         {
             literal_value_accesses(file.source, &names, facts.references())
         } else {
@@ -147,7 +148,8 @@ impl<'source> FileScopes<'source> {
             let checked = ordinary_private_property(symbol, file.source)
                 && self.of(symbol, file) == Scope::Body(member.body, false)
                 && placed_function(owners, member.body, true).is_some_and(|method| {
-                    method.syntax_element_kind == Some("method_definition")
+                    method.syntax_element_kind
+                        == Some(EcmaScriptNodeKind::MethodDefinition.as_str())
                         && symbol.container.as_deref() == Some(method.qualified_name.as_str())
                         && method.body_range.is_some_and(|body| {
                             written_this_argument(file.source, owners, member, body)
@@ -169,6 +171,7 @@ impl<'source> FileScopes<'source> {
         written: &[&StaticBinding],
         evidence: &MixedLiteralEvidence<'source>,
     ) -> bool {
+        use EcmaScriptNodeKind as Kind;
         let owners = &evidence.owners;
         let Some((scope, name)) = self
             .checked_lexical_scope(file, local)
@@ -176,7 +179,7 @@ impl<'source> FileScopes<'source> {
         else {
             return false;
         };
-        let variable = local.syntax_element_kind == Some("variable_declarator");
+        let variable = local.syntax_element_kind == Some(Kind::VariableDeclarator.as_str());
         let prior_owner = placed_function(owners, local.item_range, variable);
         let initializer = variable
             .then(|| placed_initializer(owners, local.item_range))
@@ -198,7 +201,7 @@ impl<'source> FileScopes<'source> {
         };
         let lexical_body = body.encloses(scope);
         let function_scoped_variable = variable
-            && owner.syntax_element_kind == Some("function_declaration")
+            && owner.syntax_element_kind == Some(Kind::FunctionDeclaration.as_str())
             && scope == owner.item_range
             && body.encloses(local.item_range);
         if local.container.as_deref() != Some(owner.qualified_name.as_str())
@@ -210,7 +213,7 @@ impl<'source> FileScopes<'source> {
         let compound_scope = variable
             .then(|| {
                 initializer.map(|(range, _)| range).or_else(|| {
-                    (owner.syntax_element_kind == Some("function_declaration"))
+                    (owner.syntax_element_kind == Some(Kind::FunctionDeclaration.as_str()))
                         .then_some(owner.item_range)
                 })
             })
@@ -223,9 +226,10 @@ impl<'source> FileScopes<'source> {
                 return false;
             };
             let direct_return = evidence.direct_return(row.body, &owner.qualified_name);
-            let shorthand = member.syntax_element_kind == Some("shorthand_property_identifier");
+            let shorthand =
+                member.syntax_element_kind == Some(Kind::ShorthandPropertyIdentifier.as_str());
             let checked_call_pair = variable
-                && owner.syntax_element_kind == Some("function_declaration")
+                && owner.syntax_element_kind == Some(Kind::FunctionDeclaration.as_str())
                 && same_name_argument_pair(file.source, owner, local, member, row, owners);
             let compound_argument = compound_scope.is_some_and(|range| {
                 checked_compound_argument(file.source, local, member, row, range, evidence)
@@ -235,8 +239,9 @@ impl<'source> FileScopes<'source> {
                 || initializer.is_some_and(|(range, _)| {
                     shorthand && direct_callable_argument(owners, row, range)
                 });
-            let admitted_return =
-                !object_method && member.syntax_element_kind == Some("pair") && direct_return;
+            let admitted_return = !object_method
+                && member.syntax_element_kind == Some(Kind::Pair.as_str())
+                && direct_return;
             let binding_available =
                 scope.encloses(row.body) && local.item_range.end <= row.body.start;
             scoped_shorthand |= shorthand && direct_return && binding_available;
@@ -320,7 +325,9 @@ fn checked_compound_argument(
     scope: ByteRange,
     evidence: &MixedLiteralEvidence<'_>,
 ) -> bool {
-    if property.syntax_element_kind != Some("pair") || property.name != local.name {
+    if property.syntax_element_kind != Some(EcmaScriptNodeKind::Pair.as_str())
+        || property.name != local.name
+    {
         return false;
     }
     let Some(key) = property.name_range else {
@@ -408,7 +415,7 @@ fn written_this_argument(
     owners.calls.get(&member.holder.end).is_some_and(|calls| {
         calls.iter().any(|call| {
             matches!(call.callee, StaticCallee::Member { receiver, .. }
-                if source_text(source, receiver) == Some("this"))
+                if source_text(source, receiver) == Some(EcmaScriptKeyword::This.as_str()))
                 && call.callee_range.end <= member.holder.start
                 && call.range.encloses(member.holder)
                 && body.encloses(call.range)
@@ -425,7 +432,9 @@ fn same_name_argument_pair(
     member: &StaticBodyMember,
     owners: &LiteralOwners<'_>,
 ) -> bool {
-    if property.syntax_element_kind != Some("pair") || property.name != local.name {
+    if property.syntax_element_kind != Some(EcmaScriptNodeKind::Pair.as_str())
+        || property.name != local.name
+    {
         return false;
     }
     let item = property.item_range;
@@ -459,15 +468,17 @@ fn placed_function<'source>(
 ) -> Option<&'source SyntaxSymbol> {
     let (_, owner) = owners.enclosing.resolve(range.start, range.end)?;
     owner.filter(|symbol| {
-        symbol.syntax_element_kind == Some("function_declaration")
-            || (allow_class_method && symbol.syntax_element_kind == Some("method_definition"))
+        symbol.syntax_element_kind == Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
+            || (allow_class_method
+                && symbol.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::MethodDefinition.as_str()))
     })
 }
 
 fn mixed_local(symbol: &SyntaxSymbol) -> bool {
     private_variable_declaration(symbol)
-        && matches!(
-            symbol.syntax_element_kind,
-            Some("shorthand_property_identifier_pattern" | "variable_declarator")
-        )
+        && symbol.syntax_element_kind.is_some_and(|kind| {
+            EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern.matches(kind)
+                || EcmaScriptNodeKind::VariableDeclarator.matches(kind)
+        })
 }

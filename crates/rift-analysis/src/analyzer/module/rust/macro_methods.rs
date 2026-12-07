@@ -6,8 +6,8 @@ use std::sync::Arc;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, RustSyntaxProvider, SyntaxElement, SyntaxLimits, SyntaxProvider, SyntaxSource,
-    SyntaxSymbol,
+    ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind,
+    RustSyntaxProvider, SyntaxElement, SyntaxLimits, SyntaxProvider, SyntaxSource, SyntaxSymbol,
 };
 
 use super::super::{PreparedModule, SelectedFile};
@@ -35,8 +35,10 @@ pub(super) fn retain(
             continue;
         };
         for symbol in file.syntax.symbols() {
-            if matches!(symbol.kind, "struct" | "enum" | "union_item")
-                && let Some(identity) = anchors.get(&symbol.qualified_name)
+            if matches!(
+                symbol.kind,
+                RustSymbolKind::STRUCT | RustSymbolKind::ENUM | RustSymbolKind::UNION
+            ) && let Some(identity) = anchors.get(&symbol.qualified_name)
             {
                 nominal.insert(identity.clone());
             }
@@ -46,7 +48,7 @@ pub(super) fn retain(
         let Some(anchors) = prepared.anchors.get_mut(file.path.as_str()) else {
             continue;
         };
-        if !file.source.contains("macro_rules")
+        if !file.source.contains(RustKeyword::MACRO_RULES)
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
             || !file.syntax.symbols().iter().any(|symbol| {
@@ -68,7 +70,7 @@ pub(super) fn retain(
                 .filter(|symbol| {
                     symbol.syntax_element_kind.and_then(OwnerKind::from_grammar)
                         == Some(OwnerKind::Trait)
-                        && symbol.visibility.as_deref() == Some("pub")
+                        && symbol.visibility.as_deref() == Some(RustKeyword::PUB)
                 })
                 .map(|symbol| symbol.qualified_name.as_str())
                 .collect::<BTreeSet<_>>();
@@ -110,8 +112,8 @@ enum OwnerKind {
 impl OwnerKind {
     fn from_grammar(kind: &str) -> Option<Self> {
         match kind {
-            "impl_item" => Some(Self::Impl),
-            "trait_item" => Some(Self::Trait),
+            K::IMPL_ITEM => Some(Self::Impl),
+            K::TRAIT_ITEM => Some(Self::Trait),
             _ => None,
         }
     }
@@ -177,7 +179,7 @@ fn collect(
     let rows = document.syntax_elements();
     if rows
         .first()
-        .is_none_or(|root| root.kind != "source_file" || root.has_error)
+        .is_none_or(|root| root.kind != K::SOURCE_FILE || root.has_error)
     {
         return Vec::new();
     }
@@ -198,10 +200,10 @@ fn collect(
     let mut attributes = Vec::new();
     for &index in &children[0] {
         let row = &rows[index];
-        if row.kind.ends_with("_comment") {
+        if matches!(row.kind, K::LINE_COMMENT | K::BLOCK_COMMENT) {
             continue;
         }
-        if row.kind == "attribute_item" {
+        if row.kind == K::ATTRIBUTE_ITEM {
             attributes.push(row.range);
             continue;
         }
@@ -210,11 +212,11 @@ fn collect(
             .all(|range| inert_attribute(file.source, *range));
         attributes.clear();
         match row.kind {
-            "macro_definition" => {
+            K::MACRO_DEFINITION => {
                 let Some(name) = children[index]
                     .iter()
                     .map(|&child| &rows[child])
-                    .find(|child| child.kind == "identifier")
+                    .find(|child| child.kind == K::IDENTIFIER)
                     .and_then(|child| text_range(file.source, child.range))
                 else {
                     definitions.clear();
@@ -225,7 +227,7 @@ fn collect(
                     .flatten();
                 definitions.insert(name, checked);
             }
-            "macro_invocation" | "expression_statement" => definitions.clear(),
+            K::MACRO_INVOCATION | K::EXPRESSION_STATEMENT => definitions.clear(),
             grammar if plain && !definitions.is_empty() => {
                 let Some((kind, member_scope)) = method_owners.get(&(row.range, grammar)).copied()
                 else {
@@ -301,15 +303,15 @@ fn inert_attribute(source: &str, range: ByteRange) -> bool {
         [
             "#",
             "[",
-            "doc"
-                | "allow"
-                | "expect"
-                | "warn"
-                | "deny"
-                | "forbid"
-                | "inline"
-                | "must_use"
-                | "deprecated",
+            RustAttribute::DOC
+                | RustAttribute::ALLOW
+                | RustAttribute::EXPECT
+                | RustAttribute::WARN
+                | RustAttribute::DENY
+                | RustAttribute::FORBID
+                | RustAttribute::INLINE
+                | RustAttribute::MUST_USE
+                | RustAttribute::DEPRECATED,
             ..,
             "]"
         ]
@@ -323,7 +325,7 @@ fn rule<'source>(
 ) -> Option<Rule<'source>> {
     let values = tokens.values(range)?;
     let mut outer = values.as_slice();
-    if !consume(&mut outer, &["macro_rules", "!", name]) {
+    if !consume(&mut outer, &[RustKeyword::MACRO_RULES, "!", name]) {
         return None;
     }
     let mut arm = group(&mut outer, "{", "}")?;
@@ -340,7 +342,9 @@ fn rule<'source>(
     };
     let mut attributes = None;
     if pattern_body.starts_with(&["$", "(", "#"]) && consume(&mut pattern_body, &["$"]) {
-        let ["#", "[", "$", name, ":", "meta", "]"] = group(&mut pattern_body, "(", ")")? else {
+        let ["#", "[", "$", name, ":", RustKeyword::META, "]"] =
+            group(&mut pattern_body, "(", ")")?
+        else {
             return None;
         };
         if !consume(&mut pattern_body, &["*"]) {
@@ -353,31 +357,31 @@ fn rule<'source>(
             "$",
             written,
             ":",
-            "ident",
+            RustKeyword::IDENT,
             "=",
             ">",
             "$",
             value,
             ":",
-            "literal",
+            RustKeyword::LITERAL,
             ";",
         ] if attributes.is_none() && written != value => (Pattern::Literal, *written, None),
         [
-            "fn",
+            RustKeyword::FN,
             "$",
             written,
             ":",
-            "ident",
+            RustKeyword::IDENT,
             "(",
             "$",
             field,
             ":",
-            "ident",
+            RustKeyword::IDENT,
             ":",
             "$",
             ty,
             ":",
-            "ty",
+            RustKeyword::TY,
             ")",
             ";",
         ] if written != field && written != ty && field != ty => (
@@ -423,7 +427,12 @@ fn method_output(
         if !matches!(
             attribute,
             [
-                "doc" | "allow" | "expect" | "inline" | "must_use" | "deprecated",
+                RustAttribute::DOC
+                    | RustAttribute::ALLOW
+                    | RustAttribute::EXPECT
+                    | RustAttribute::INLINE
+                    | RustAttribute::MUST_USE
+                    | RustAttribute::DEPRECATED,
                 ..
             ]
         ) || attribute.contains(&"$")
@@ -431,16 +440,21 @@ fn method_output(
             return None;
         }
     }
-    let public = consume(&mut output, &["pub"]);
-    let is_const = consume(&mut output, &["const"]);
-    if !consume(&mut output, &["fn", "$", written]) {
+    let public = consume(&mut output, &[RustKeyword::PUB]);
+    let is_const = consume(&mut output, &[RustKeyword::CONST]);
+    if !consume(&mut output, &[RustKeyword::FN, "$", written]) {
         return None;
     }
     let receiver = group(&mut output, "(", ")")?;
     let valid_receiver = if let Some((field, ty)) = fields {
-        receiver == ["self", ",", "$", field, ":", "$", ty]
+        receiver == [RustKeyword::SELF_VALUE, ",", "$", field, ":", "$", ty]
     } else {
-        matches!(receiver, ["self"] | ["&", "self"] | ["&", "mut", "self"])
+        matches!(
+            receiver,
+            [RustKeyword::SELF_VALUE]
+                | ["&", RustKeyword::SELF_VALUE]
+                | ["&", RustKeyword::MUT, RustKeyword::SELF_VALUE]
+        )
     };
     if !valid_receiver || !consume(&mut output, &["-", ">"]) {
         return None;
@@ -467,7 +481,7 @@ fn retain_methods<'source>(
     let (rows, children) = tree;
     let Some(&body_index) = children[index]
         .iter()
-        .find(|&&child| rows[child].kind == "declaration_list")
+        .find(|&&child| rows[child].kind == K::DECLARATION_LIST)
     else {
         return;
     };
@@ -477,17 +491,17 @@ fn retain_methods<'source>(
         end: body.range.start,
     };
     if kind == OwnerKind::Impl
-        && !matches!(tokens.values(header).as_deref(), Some(["impl", name]) if source_identifier(name).is_some())
+        && !matches!(tokens.values(header).as_deref(), Some([RustKeyword::IMPL, name]) if source_identifier(name).is_some())
     {
         return;
     }
     let mut attributes = Vec::new();
     for &index in &children[body_index] {
         let row = &rows[index];
-        if row.kind.ends_with("_comment") {
+        if matches!(row.kind, K::LINE_COMMENT | K::BLOCK_COMMENT) {
             continue;
         }
-        if row.kind == "attribute_item" {
+        if row.kind == K::ATTRIBUTE_ITEM {
             attributes.push(row.range);
             continue;
         }
@@ -495,12 +509,12 @@ fn retain_methods<'source>(
             .iter()
             .all(|range| inert_attribute(tokens.source, *range));
         attributes.clear();
-        let invocation = if row.kind == "macro_invocation" {
+        let invocation = if row.kind == K::MACRO_INVOCATION {
             Some(row)
-        } else if row.kind == "expression_statement" {
-            children[index]
-                .iter()
-                .find_map(|&child| (rows[child].kind == "macro_invocation").then_some(&rows[child]))
+        } else if row.kind == K::EXPRESSION_STATEMENT {
+            children[index].iter().find_map(|&child| {
+                (rows[child].kind == K::MACRO_INVOCATION).then_some(&rows[child])
+            })
         } else {
             continue;
         };
@@ -539,8 +553,8 @@ fn retain_methods<'source>(
                     container: Some(member_scope.qualified_name.clone()),
                     name,
                     declaration_ordinal: 0,
-                    kind: "function",
-                    syntax_element_kind: Some("identifier"),
+                    kind: RustSymbolKind::FUNCTION,
+                    syntax_element_kind: Some(K::IDENTIFIER),
                     kinds,
                     visibility,
                     range,
@@ -567,10 +581,10 @@ fn method_visibility(
 ) -> (Vec<SymbolKind>, Option<String>) {
     let visibility = match kind {
         OwnerKind::Trait => member_scope.visibility.clone(),
-        OwnerKind::Impl => rule.public.then(|| "pub".to_owned()),
+        OwnerKind::Impl => rule.public.then(|| RustKeyword::PUB.to_owned()),
     };
     let mut kinds = vec![SymbolKind::Value, SymbolKind::Callable];
-    if visibility.as_deref() == Some("pub") {
+    if visibility.as_deref() == Some(RustKeyword::PUB) {
         kinds.push(SymbolKind::Public);
     }
     (kinds, visibility)
@@ -607,7 +621,12 @@ fn invocation_heads<'source>(
                 if !matches!(
                     attribute,
                     [
-                        "doc" | "allow" | "expect" | "inline" | "must_use" | "deprecated",
+                        RustAttribute::DOC
+                            | RustAttribute::ALLOW
+                            | RustAttribute::EXPECT
+                            | RustAttribute::INLINE
+                            | RustAttribute::MUST_USE
+                            | RustAttribute::DEPRECATED,
                         ..
                     ]
                 ) {
@@ -615,7 +634,8 @@ fn invocation_heads<'source>(
                 }
             }
         }
-        if matches!(rule.pattern, Pattern::Header { .. }) && !consume(&mut body, &["fn"]) {
+        if matches!(rule.pattern, Pattern::Header { .. }) && !consume(&mut body, &[RustKeyword::FN])
+        {
             return None;
         }
         let offset = values.len().checked_sub(body.len() + 1)?;

@@ -54,7 +54,9 @@ impl Kinds {
             (&mut facts.rust_textual_macro_calls, path)
         } else if path.kind_id() == self.scoped_identifier
             && let Some(root) = path.child_by_field_id(self.path)
-            && source.get(root.byte_range()) == Some("crate")
+            && source
+                .get(root.byte_range())
+                .is_some_and(|text| crate::RustKeyword::Crate.matches(text))
             && let Some(name) = path.child_by_field_id(self.name)
             && !name.is_missing()
         {
