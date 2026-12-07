@@ -290,14 +290,13 @@ impl Glyph {
 
 /// The glyph leading each top-level command's description in `--help`, a vocabulary of its
 /// own: one glyph per command, each one code point two columns wide.
-pub(crate) const HELP_GLYPHS: [(&str, char); 7] = [
+pub(crate) const HELP_GLYPHS: [(&str, char); 6] = [
     ("config", '🔧'),
     ("mcp", '🔌'),
     ("index", '📚'),
     ("server", '🌐'),
     ("update", '🆕'),
     ("install", '🧩'),
-    ("skill", '📜'),
 ];
 
 /// The styles of `--help`: section headings bold, literals in the command role, and

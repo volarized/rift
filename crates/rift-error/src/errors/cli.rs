@@ -46,16 +46,25 @@ error_namespace! {
         },
     }
 
-    install_home_unresolved {
-        message = "the operator's home directory could not be resolved",
-        action = "set HOME (or USERPROFILE on Windows) and retry `rift install claude --user`",
+    install_mcp_path_unsupported {
+        message = "`rift install mcp --path` takes a `.json` or `.toml` file: {path}",
+        action = "name a `.json` file for the `mcpServers` shape or a `.toml` file for the Codex `mcp_servers` shape",
         fields = {
-            checked: required(string),
+            path: required(path),
         },
     }
 
-    install_remove_failed {
-        message = "the generated Rift skill could not be removed: {path}",
+    install_mcp_unparsable {
+        message = "the MCP configuration could not be read as a document `rift install mcp` can merge into: {path}",
+        action = "fix or remove the file, then run `rift install mcp` again",
+        fields = {
+            path: required(path),
+            source: required(source),
+        },
+    }
+
+    install_skill_remove_failed {
+        message = "the Rift skill could not be removed: {path}",
         action = "ensure the target directory is writable, then run the same command again",
         fields = {
             path: required(path),
@@ -63,16 +72,7 @@ error_namespace! {
         },
     }
 
-    install_settings_unparsable {
-        message = "the install target could not be read as a JSON document it can merge into: {path}",
-        action = "fix or remove the file, then run the same `rift install` command again",
-        fields = {
-            path: required(path),
-            source: required(source),
-        },
-    }
-
-    install_template_missing_tool {
+    install_skill_template_missing_tool {
         message = "the generated Rift skill names a tool the served MCP surface does not have: {tool}",
         action = "rebuild rift so the binary and its served tool surface match, then run the same command again",
         fields = {
@@ -81,7 +81,7 @@ error_namespace! {
     }
 
     install_write_failed {
-        message = "the install target could not be written: {path}",
+        message = "a file `rift install` writes could not be written: {path}",
         action = "ensure the target directory is writable, then run the same command again",
         fields = {
             path: required(path),
