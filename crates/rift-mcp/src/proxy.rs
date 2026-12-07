@@ -52,7 +52,7 @@ use crate::http::{MCP_PATH, StopRequestFailure, WORKSPACE_ROOT_HEADER, request_s
 use crate::identity::BuildCheckout;
 use crate::metrics::{
     Ending, MCP_CLIENT_OPERATION_DURATION, McpRequest, RESOURCE_TEMPLATES_LIST, RESOURCES_LIST,
-    RESOURCES_READ, TOOLS_LIST,
+    RESOURCES_READ, SKILLS_GET, SKILLS_LIST, TOOLS_LIST,
 };
 use crate::output::OutputPolicy;
 use crate::repository::{
@@ -1701,6 +1701,7 @@ fn fallback_info(identity: &ProductIdentity) -> ServerConfig {
         ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
+            .enable_skills()
             .build(),
     )
     .with_server_info(Implementation::new("rift", env!("CARGO_PKG_VERSION")));
@@ -1728,6 +1729,60 @@ fn mirrored_info(peer_info: &ServerPeerInfo) -> ServerConfig {
 }
 
 impl ServerHandler for RiftProxy {
+    async fn list_skills(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListSkillsResult, ErrorData> {
+        let request = ClientRequest::ListSkillsRequest(rmcp::model::ListSkillsRequest {
+            method: rmcp::model::ListSkillsRequestMethod,
+            params: request,
+            extensions: Extensions::default(),
+        });
+        let answered;
+        let elapsed = rift_tracing::measure_elapsed!("skills/list", {
+            answered = self
+                .forward(request, |result| match result {
+                    ServerResult::ListSkillsResult(result) => Some(result),
+                    _ => None,
+                })
+                .await;
+        })
+        .ok()
+        .map(|((), measurement)| measurement.elapsed());
+        McpRequest::method(SKILLS_LIST).record(
+            &MCP_CLIENT_OPERATION_DURATION,
+            elapsed,
+            Ending::of(&answered),
+        );
+        answered
+    }
+
+    async fn get_skill(
+        &self,
+        request: rmcp::model::GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::GetSkillResult, ErrorData> {
+        let request = ClientRequest::GetSkillRequest(rmcp::model::GetSkillRequest::new(request));
+        let answered;
+        let elapsed = rift_tracing::measure_elapsed!("skills/get", {
+            answered = self
+                .forward(request, |result| match result {
+                    ServerResult::GetSkillResult(result) => Some(result),
+                    _ => None,
+                })
+                .await;
+        })
+        .ok()
+        .map(|((), measurement)| measurement.elapsed());
+        McpRequest::method(SKILLS_GET).record(
+            &MCP_CLIENT_OPERATION_DURATION,
+            elapsed,
+            Ending::of(&answered),
+        );
+        answered
+    }
+
     fn get_info(&self) -> ServerConfig {
         self.advertised_info()
     }
@@ -3379,14 +3434,53 @@ mod tests {
             .with_raw_output_schema(object(json!({"type": "object"})).into())
     }
 
+    fn upstream_skill() -> rmcp::model::Skill {
+        rmcp::model::Skill::new(
+            "skill://rift/SKILL.md",
+            rmcp::model::SkillFrontmatter::new("rift", "Read code through Rift"),
+            rmcp::model::SkillResources::Files(vec![rmcp::model::SkillResource::from_bytes(
+                "skill://rift/SKILL.md",
+                b"# Rift\n",
+            )]),
+        )
+    }
+
     impl rmcp::ServerHandler for StructuredUpstream {
         fn get_info(&self) -> rmcp::model::ServerConfig {
             rmcp::model::ServerConfig::new(
                 ServerCapabilities::builder()
                     .enable_tools()
                     .enable_resources()
+                    .enable_skills()
                     .build(),
             )
+        }
+
+        fn list_skills(
+            &self,
+            request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<rmcp::model::ListSkillsResult, ErrorData>> {
+            if request.and_then(|page| page.cursor).as_deref() == Some(SECOND_PAGE_CURSOR) {
+                return std::future::ready(Ok(rmcp::model::ListSkillsResult::with_all_items(
+                    Vec::new(),
+                )));
+            }
+            let mut first = rmcp::model::ListSkillsResult::with_all_items(vec![upstream_skill()]);
+            first.next_cursor = Some(SECOND_PAGE_CURSOR.to_owned());
+            std::future::ready(Ok(first))
+        }
+
+        fn get_skill(
+            &self,
+            request: rmcp::model::GetSkillRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<rmcp::model::GetSkillResult, ErrorData>> {
+            std::future::ready(if request.uri == "skill://rift/SKILL.md" {
+                Ok(rmcp::model::GetSkillResult::new(upstream_skill()))
+            } else {
+                Err(ErrorData::invalid_params("unknown skill", None))
+            })
         }
 
         fn read_resource(
@@ -3396,6 +3490,10 @@ mod tests {
         ) -> impl Future<Output = Result<ReadResourceResponse, ErrorData>> {
             let uri = request.uri.as_str();
             std::future::ready(match uri {
+                "skill://rift/SKILL.md" => Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text("# Rift\n", uri).with_mime_type("text/markdown"),
+                ])
+                .into()),
                 TWO_CONTENT_URI => Ok(ReadResourceResult::new(vec![
                     ResourceContents::text("map 3f9a1c2e", uri).with_mime_type("text/plain"),
                     ResourceContents::text("{\"revision\":\"3f9a1c2e\"}", uri)
@@ -3568,6 +3666,58 @@ mod tests {
             _connection: connection,
             _directory: directory,
         })
+    }
+
+    #[tokio::test]
+    async fn skills_extension_passes_through_the_proxy_in_both_output_modes() -> TestResult {
+        for output in [OutputPolicy::All, OutputPolicy::Text] {
+            let proxied = proxied_client(output).await?;
+            let client = &proxied.client;
+            let info = client.peer_info().ok_or("initialized proxy")?;
+            let capabilities = serde_json::to_value(&info.capabilities)?;
+            assert_eq!(
+                capabilities["extensions"]["io.modelcontextprotocol/skills"],
+                json!({})
+            );
+            assert!(capabilities["resources"].is_object());
+            let listed = client.list_skills(None).await?;
+            assert_eq!(listed.skills, vec![upstream_skill()]);
+            assert_eq!(listed.next_cursor.as_deref(), Some(SECOND_PAGE_CURSOR));
+            let next = client
+                .list_skills(Some(
+                    PaginatedRequestParams::default().with_cursor(listed.next_cursor),
+                ))
+                .await?;
+            assert!(next.skills.is_empty());
+            assert!(next.next_cursor.is_none());
+            let got = client
+                .get_skill(rmcp::model::GetSkillRequestParams::new(
+                    "skill://rift/SKILL.md",
+                ))
+                .await?;
+            assert_eq!(got.skill, upstream_skill());
+            let read = client
+                .read_resource(ReadResourceRequestParams::new("skill://rift/SKILL.md"))
+                .await?;
+            assert_eq!(
+                read.contents,
+                vec![
+                    ResourceContents::text("# Rift\n", "skill://rift/SKILL.md")
+                        .with_mime_type("text/markdown")
+                ]
+            );
+            let error = client
+                .get_skill(rmcp::model::GetSkillRequestParams::new(
+                    "skill://missing/SKILL.md",
+                ))
+                .await
+                .expect_err("unknown skill");
+            let ServiceError::McpError(error) = error else {
+                return Err("expected MCP error".into());
+            };
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        }
+        Ok(())
     }
 
     #[tokio::test]

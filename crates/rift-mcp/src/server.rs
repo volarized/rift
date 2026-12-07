@@ -57,7 +57,7 @@ use crate::http::IdleTracker;
 use crate::identity::BuildCheckout;
 use crate::metrics::{
     Ending, INITIALIZE, MCP_SERVER_OPERATION_DURATION, McpRequest, PING, RESOURCE_TEMPLATES_LIST,
-    RESOURCES_LIST, RESOURCES_READ, SCOPE, TOOLS_CALL, TOOLS_LIST,
+    RESOURCES_LIST, RESOURCES_READ, SCOPE, SKILLS_GET, SKILLS_LIST, TOOLS_CALL, TOOLS_LIST,
 };
 use crate::output::{Json, ToolFailure};
 use crate::parameters::{ParameterFailure, Parameters, SymbolExamples};
@@ -4140,6 +4140,44 @@ impl RiftMcp {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for RiftMcp {
+    fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<rmcp::model::ListSkillsResult, ErrorData>> {
+        let skills;
+        let elapsed = rift_tracing::measure_elapsed!("skills/list", {
+            skills = vec![crate::skills::entry()];
+        })
+        .ok()
+        .map(|((), measurement)| measurement.elapsed());
+        McpRequest::method(SKILLS_LIST)
+            .served(context.protocol_version().as_ref())
+            .record(&MCP_SERVER_OPERATION_DURATION, elapsed, Ending::Answered);
+        std::future::ready(Ok(rmcp::model::ListSkillsResult::with_all_items(skills)))
+    }
+
+    fn get_skill(
+        &self,
+        request: rmcp::model::GetSkillRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<rmcp::model::GetSkillResult, ErrorData>> {
+        let answered;
+        let elapsed = rift_tracing::measure_elapsed!("skills/get", {
+            answered = crate::skills::get(&request.uri).map(rmcp::model::GetSkillResult::new);
+        })
+        .ok()
+        .map(|((), measurement)| measurement.elapsed());
+        McpRequest::method(SKILLS_GET)
+            .served(context.protocol_version().as_ref())
+            .record(
+                &MCP_SERVER_OPERATION_DURATION,
+                elapsed,
+                Ending::of(&answered),
+            );
+        std::future::ready(answered)
+    }
+
     /// Routes the call as the generated `call_tool` does, then completes a Rift operating
     /// failure, including a refused parameter, as an `isError` result.
     ///
@@ -4316,7 +4354,9 @@ impl ServerHandler for RiftMcp {
         let elapsed = rift_tracing::measure_elapsed!("resources/read", {
             answered = span
                 .instrument(async {
-                    if request.uri == resource::MAP_URI {
+                    if let Some(answer) = crate::skills::read(&request.uri) {
+                        Ok(answer.into())
+                    } else if request.uri == resource::MAP_URI {
                         self.read_map(&request.uri).await.map(Into::into)
                     } else {
                         Err(ErrorData::resource_not_found(
@@ -4403,6 +4443,7 @@ impl ServerHandler for RiftMcp {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
+                .enable_skills()
                 .build(),
         )
         .with_server_info(Implementation::new("rift", env!("CARGO_PKG_VERSION")));
