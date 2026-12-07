@@ -3,8 +3,8 @@
 use crate::text::sorted_text_table;
 
 macro_rules! terms {
-    ($name:ident; $($variant:ident $(($constant:ident))? => $text:literal),+ $(,)?) => {
-        /// Rust language constructs interpreted during resolution.
+    ($(#[$meta:meta])* $name:ident; $($variant:ident $(($constant:ident))? => $text:literal),+ $(,)?) => {
+        $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray)]
         pub enum $name {
             $(#[doc = concat!("The `", $text, "` term.")] $variant),+
@@ -41,7 +41,9 @@ macro_rules! terms {
     };
 }
 
-terms! { RustKeyword;
+terms! {
+    /// Rust keywords and language terms interpreted during resolution.
+    RustKeyword;
     Crate(CRATE) => "crate",
     SelfValue(SELF_VALUE) => "self",
     Super(SUPER) => "super",
@@ -86,7 +88,9 @@ terms! { RustKeyword;
     Ty(TY) => "ty",
 }
 
-terms! { RustStdName;
+terms! {
+    /// Standard library names interpreted during resolution.
+    RustStdName;
     Main => "main",
     Box => "Box",
     Rc => "Rc",
@@ -96,7 +100,6 @@ terms! { RustStdName;
     DerefMut => "DerefMut",
     Target => "Target",
     Clone => "clone",
-    Note => "note",
     Ops => "ops",
     Std(STD) => "std",
     Core(CORE) => "core",
@@ -111,7 +114,9 @@ terms! { RustStdName;
     StdCStr => "std::ffi::CStr",
 }
 
-terms! { RustMacroName;
+terms! {
+    /// Built-in and standard macro names interpreted during resolution.
+    RustMacroName;
     Cfg(CFG) => "cfg",
     CfgIf(CFG_IF) => "cfg_if",
     IncludeStr(INCLUDE_STR) => "include_str",
@@ -120,7 +125,9 @@ terms! { RustMacroName;
     Panic(PANIC) => "panic",
 }
 
-terms! { RustAttribute;
+terms! {
+    /// Attribute names and attribute arguments interpreted during resolution.
+    RustAttribute;
     LocalInnerMacros(LOCAL_INNER_MACROS) => "local_inner_macros",
     RawLocalInnerMacros => "r#local_inner_macros",
     Not(NOT) => "not",
@@ -138,6 +145,7 @@ terms! { RustAttribute;
     RawMacroExport(RAW_MACRO_EXPORT) => "r#macro_export",
     Expect(EXPECT) => "expect",
     Deprecated(DEPRECATED) => "deprecated",
+    Note => "note",
     NoImplicitPrelude(NO_IMPLICIT_PRELUDE) => "no_implicit_prelude",
     Path(PATH) => "path",
     MacroUse(MACRO_USE) => "macro_use",

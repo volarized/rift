@@ -9,7 +9,7 @@
 
 use std::sync::OnceLock;
 
-use super::{RustAttribute, RustGrammarSyntaxKind as K, RustStdName};
+use super::{RustAttribute, RustGrammarSyntaxKind as K};
 
 use crate::ByteRange;
 use crate::extract::{self, Visited};
@@ -320,7 +320,7 @@ fn test_deprecation_attribute(attribute: Node<'_>, text: &str) -> bool {
         && deprecation.kind_id() == K::TokenTree.id()
         && deprecation.child_count() == 5
         && token(deprecation, 0) == Some(K::OpenParen.as_str())
-        && token(deprecation, 1) == Some(RustStdName::Note.as_str())
+        && token(deprecation, 1) == Some(RustAttribute::Note.as_str())
         && token(deprecation, 2) == Some(K::Equals.as_str())
         && deprecation.child(3).is_some_and(|value| {
             value.kind_id() == K::StringLiteral.id() || value.kind_id() == K::RawStringLiteral.id()
