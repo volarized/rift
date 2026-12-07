@@ -68,9 +68,9 @@ impl RepositoryContent {
                 std::fs::create_dir_all(parent)?;
             }
             let mut connection = open_connection(&path, true)?;
-            // One immediate transaction takes the write lock once, through the busy handler,
-            // before it reads the schema: no statement of the batch starts reading and then
-            // asks for the write lock, which a concurrent opener's commit can refuse at once.
+            // One immediate transaction takes the write lock once per opener instead of once
+            // per schema statement. Concurrent openers then queue once through the busy handler,
+            // so repeated contention cannot starve a later schema statement past OPEN_WAIT.
             let schema = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             schema.execute_batch(
                 "CREATE TABLE IF NOT EXISTS source_syntax (
