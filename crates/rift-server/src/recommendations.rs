@@ -901,12 +901,14 @@ fn command(language: &str, target: Target<'_>, lsp: &str) -> String {
 }
 
 /// Prefer a TOML literal string so ordinary values survive PowerShell's native argument
-/// passing. Otherwise use a basic string; JSON string escapes are valid TOML escapes.
+/// passing. Otherwise use a basic string, escaping DEL as well as JSON control characters.
 fn toml_string(value: &str) -> String {
     if !value.contains('\'') && !value.chars().any(char::is_control) {
         format!("'{value}'")
     } else {
-        serde_json::to_string(value).unwrap_or_else(|_| unreachable!("strings always serialize"))
+        serde_json::to_string(value)
+            .unwrap_or_else(|_| unreachable!("strings always serialize"))
+            .replace('\u{7f}', "\\u007F")
     }
 }
 
@@ -986,7 +988,8 @@ mod tests {
             "\0",
             "\u{7f}",
         ] {
-            assert_eq!(toml_string(value), serde_json::to_string(value)?);
+            let parsed = toml_string(value).parse::<toml_edit::Value>()?;
+            assert_eq!(parsed.as_str(), Some(value));
         }
         Ok(())
     }

@@ -4615,6 +4615,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "toml_edit",
  "ty_ide",
  "ty_project",
  "ty_site_packages",
