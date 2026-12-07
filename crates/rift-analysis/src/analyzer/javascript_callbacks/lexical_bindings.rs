@@ -6,7 +6,7 @@ use rift_core::PortableSymbolFacts;
 use rift_error::RiftError;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::index::PackageSymbol;
-use rift_protocol::read::{Digest, EdgeKind, ExactKind, SymbolKind, TextRange};
+use rift_protocol::read::{Digest, EdgeKind, ExactKind, SourceUnitId, SymbolKind, TextRange};
 use rift_provider::AssembledSymbol;
 use rift_syntax::{
     ByteRange, EcmaScriptNodeKind, EcmaScriptSymbolKind, StaticBindingKind, SyntaxSymbol,
@@ -22,6 +22,12 @@ struct Local<'source> {
     source: &'source str,
     identity: SymbolFqdn,
     callback: SymbolFqdn,
+}
+
+#[derive(Default)]
+struct PlacedDeclarations {
+    by_range: BTreeMap<(SourceUnitId, ByteRange), Vec<usize>>,
+    identity_counts: BTreeMap<SymbolFqdn, usize>,
 }
 
 impl Records {
@@ -42,9 +48,27 @@ impl Records {
             .iter()
             .filter_map(|object| object.fqdn.clone())
             .collect::<BTreeSet<_>>();
+        let mut declarations = PlacedDeclarations::default();
+        for (index, row) in self.declarations.iter().enumerate() {
+            declarations
+                .by_range
+                .entry((
+                    row.unit.clone(),
+                    ByteRange {
+                        start: row.range.start,
+                        end: row.range.end,
+                    },
+                ))
+                .or_default()
+                .push(index);
+            *declarations
+                .identity_counts
+                .entry(row.symbol.clone())
+                .or_default() += 1;
+        }
         let files = self.ecmascript_callback_files(analyzed, EdgeKind::Calls);
         for file in files.values() {
-            self.own_placed_callback_bindings(owner, file, limits, &mut occupied)?;
+            self.own_placed_callback_bindings(owner, file, limits, &mut occupied, &declarations)?;
         }
         let placed = self
             .declarations
@@ -92,6 +116,7 @@ impl Records {
         file: &CallbackFile<'_>,
         limits: ExactPackageLimits,
         occupied: &mut BTreeSet<SymbolFqdn>,
+        declarations: &PlacedDeclarations,
     ) -> Result<(), RiftError> {
         let syntax = file.file.file.syntax();
         let Some(facts) = syntax.static_facts() else {
@@ -104,10 +129,21 @@ impl Records {
             .map(|binding| (binding.name, binding.scope))
             .collect::<BTreeMap<_, _>>();
         for symbol in syntax.symbols().iter().filter(|symbol| {
-            EcmaScriptSymbolKind::Variable.matches(symbol.kind)
-                && symbol.syntax_element_kind
-                    == Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
-                && symbol.container.is_none()
+            matches!(
+                (
+                    EcmaScriptSymbolKind::parse(symbol.kind),
+                    symbol
+                        .syntax_element_kind
+                        .and_then(EcmaScriptNodeKind::parse)
+                ),
+                (
+                    Some(EcmaScriptSymbolKind::Variable),
+                    Some(EcmaScriptNodeKind::VariableDeclarator)
+                ) | (
+                    Some(EcmaScriptSymbolKind::Function),
+                    Some(EcmaScriptNodeKind::FunctionDeclaration)
+                )
+            ) && symbol.container.is_none()
         }) {
             let Some(scope) = symbol.name_range.and_then(|name| bindings.get(&name)) else {
                 continue;
@@ -115,28 +151,27 @@ impl Records {
             let Some(Some(callback)) = file.scopes.resolve(scope.start, scope.end).copied() else {
                 continue;
             };
-            let mut rows = self.declarations.iter().enumerate().filter(|(_, row)| {
-                row.unit == file.unit
-                    && row.source_complete
-                    && row.range.start == symbol.item_range.start
-                    && row.range.end == symbol.item_range.end
-                    && source_text(file.file.file.source(), symbol.item_range)
-                        == Some(row.source.as_str())
+            let Some(indices) = declarations
+                .by_range
+                .get(&(file.unit.clone(), symbol.item_range))
+            else {
+                continue;
+            };
+            let Some(source) = source_text(file.file.file.source(), symbol.item_range) else {
+                continue;
+            };
+            let mut rows = indices.iter().copied().filter(|&index| {
+                let row = &self.declarations[index];
+                row.source_complete && row.source == source
             });
-            let Some((index, row)) = rows.next() else {
+            let Some(index) = rows.next() else {
                 continue;
             };
             if rows.next().is_some() {
                 continue;
             }
-            let identity = row.symbol.clone();
-            if self
-                .declarations
-                .iter()
-                .filter(|row| row.symbol == identity)
-                .count()
-                != 1
-            {
+            let identity = self.declarations[index].symbol.clone();
+            if declarations.identity_counts.get(&identity) != Some(&1) {
                 continue;
             }
             let Some(callback) = self.publish_ecmascript_callback(

@@ -8988,10 +8988,12 @@ fn secondary_commonjs_function_refuses_unchecked_array_receivers() {
     }
 }
 
+type ConfiguredFunctionRow = (String, bool, bool, Option<String>, u64, u64, String);
+
 /// Exact function declarations, excluding the separate parameter declarations.
-fn configured_function_rows(analysis: &PackageAnalysis) -> Vec<(String, u64, u64, String)> {
-    let mut configured = analysis
-        .publication()
+fn configured_function_rows(analysis: &PackageAnalysis) -> Vec<ConfiguredFunctionRow> {
+    let publication = analysis.publication();
+    let mut configured = publication
         .declarations
         .iter()
         .filter(|row| {
@@ -9000,8 +9002,17 @@ fn configured_function_rows(analysis: &PackageAnalysis) -> Vec<(String, u64, u64
                     == Some(rift_syntax::EcmaScriptNodeKind::FunctionDeclaration.as_str())
         })
         .map(|row| {
+            let object = publication
+                .objects
+                .iter()
+                .find(|object| object.fqdn.as_ref() == Some(&row.symbol))
+                .expect("function object");
+            assert!(row.source_complete);
             (
                 row.symbol.as_str().to_owned(),
+                row.public,
+                object.document_local,
+                object.container.as_ref().map(|id| id.as_str().to_owned()),
                 row.range.start,
                 row.range.end,
                 row.source.clone(),
@@ -9102,6 +9113,9 @@ fn secondary_commonjs_callbacks_keep_separate_private_return_functions() {
                 let start = u64::try_from(start).expect("source offset");
                 (
                     format!("{module}#configure%23{ordinal}"),
+                    false,
+                    true,
+                    Some(format!("{module}#$callback%23{ordinal}")),
                     start,
                     start + u64::try_from(written.len()).expect("source length"),
                     written.to_owned(),

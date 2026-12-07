@@ -773,12 +773,10 @@ function build() { if (cond) return { part: 1 }; return { part: 2 } }
 module.exports = { A, B, F };
 ";
 
-/// Each declaration of `name` under `module`: its last identity segment, range, and source.
-fn local_rows(
-    analysis: &PackageAnalysis,
-    module: &str,
-    name: &str,
-) -> Vec<(String, u64, u64, String)> {
+type CallbackLocalRow = (String, bool, bool, Option<String>, u64, u64, String);
+
+/// Exact identity, privacy, ownership, range, and source of each callback local.
+fn local_rows(analysis: &PackageAnalysis, module: &str, name: &str) -> Vec<CallbackLocalRow> {
     let publication = analysis.publication();
     let mut rows = publication
         .declarations
@@ -788,8 +786,17 @@ fn local_rows(
             let last = path.last()?;
             (path.len() == 2 && path[0] == module && last.split('#').next() == Some(name)).then(
                 || {
+                    let object = publication
+                        .objects
+                        .iter()
+                        .find(|object| object.fqdn.as_ref() == Some(&row.symbol))
+                        .expect("local object");
+                    assert!(row.source_complete);
                     (
                         last.clone(),
+                        row.public,
+                        object.document_local,
+                        object.container.as_ref().map(|id| id.as_str().to_owned()),
                         row.range.start,
                         row.range.end,
                         row.source.clone(),
@@ -802,16 +809,45 @@ fn local_rows(
     rows
 }
 
+fn expected_helper_rows(module: &str) -> Vec<CallbackLocalRow> {
+    vec![
+        (
+            "helper#0".into(),
+            false,
+            true,
+            Some(format!(
+                "rift://symbol/npm/beacon/~/javascript/{module}#$callback%230"
+            )),
+            17,
+            37,
+            "function helper() {}".into(),
+        ),
+        (
+            "helper#1".into(),
+            false,
+            true,
+            Some(format!(
+                "rift://symbol/npm/beacon/~/javascript/{module}#$callback%231"
+            )),
+            63,
+            73,
+            "helper = 1".into(),
+        ),
+    ]
+}
+
 #[test]
 fn sibling_module_callbacks_give_their_locals_entry_identities() {
     let analysis = analyze(MAIN, &[("index.js", ""), ("lib/k.js", REPEATED)]);
-    let helpers: Vec<(String, u64, u64, String)> = vec![
-        ("helper#0".into(), 17, 37, "function helper() {}".into()),
-        ("helper#1".into(), 63, 73, "helper = 1".into()),
-    ];
-    assert_eq!(local_rows(&analysis, "beacon/lib/k.js", "helper"), helpers);
+    assert_eq!(
+        local_rows(&analysis, "beacon/lib/k.js", "helper"),
+        expected_helper_rows("beacon/lib/k.js")
+    );
     let entry = analyze(MAIN, &[("index.js", REPEATED)]);
-    assert_eq!(local_rows(&entry, "beacon", "helper"), helpers);
+    assert_eq!(
+        local_rows(&entry, "beacon", "helper"),
+        expected_helper_rows("beacon")
+    );
     let counted = counted(&analysis, "beacon/lib/k.js");
     for name in [
         "dup",
@@ -1801,18 +1837,32 @@ fn repeated_typescript_bindings_take_entry_identities_in_every_callback_group() 
                 ("lib/check.ts", source),
             ],
         );
-        let expected = [("marker#0", "marker = prepare()"), ("marker#1", second)]
-            .into_iter()
-            .map(|(identity, written)| {
-                let start = u64::try_from(source.find(written).expect("written binding"))
-                    .expect("source offset");
-                let end = start + u64::try_from(written.len()).expect("source length");
-                (identity.to_owned(), start, end, written.to_owned())
-            })
-            .collect::<Vec<_>>();
+        let expected = |module: &str| {
+            [("marker#0", "marker = prepare()"), ("marker#1", second)]
+                .into_iter()
+                .enumerate()
+                .map(|(ordinal, (identity, written))| {
+                    let start = u64::try_from(source.find(written).expect("written binding"))
+                        .expect("source offset");
+                    let end = start + u64::try_from(written.len()).expect("source length");
+                    (
+                        identity.to_owned(),
+                        false,
+                        true,
+                        Some(format!(
+                            "rift://symbol/npm/beacon/~/typescript/{module}#$callback%23{}",
+                            ordinal + 1
+                        )),
+                        start,
+                        end,
+                        written.to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
             local_rows(&found, "beacon/lib/check.ts", "marker"),
-            expected
+            expected("beacon/lib/check.ts")
         );
         let entry = analyze(
             r#"{"name":"beacon","version":"1.0.0","main":"./index.js","types":"./lib/check.ts","type":"module"}"#,
@@ -1821,7 +1871,7 @@ fn repeated_typescript_bindings_take_entry_identities_in_every_callback_group() 
                 ("lib/check.ts", source),
             ],
         );
-        assert_eq!(local_rows(&entry, "beacon", "marker"), expected);
+        assert_eq!(local_rows(&entry, "beacon", "marker"), expected("beacon"));
     }
 }
 
@@ -2161,11 +2211,12 @@ fn checked_compound_argument_preserves_the_property_and_bare_value_read() {
     }
 }
 
-fn entry_callback_locals_1666(extension: &str, language: &str) {
+fn entry_callback_locals_1666(extension: &str, language: &str, plain_public: bool) {
     const SOURCE: &str = concat!(
         "[1].forEach(() => { const marker = prepare(); void marker; });\n",
         "[2].forEach(() => { const marker = prepare(); void marker; });\n",
-        "export {};\n",
+        "export const marker = 7;\n",
+        "const plain = 8;\n",
     );
     let file = format!("index.{extension}");
     let manifest = format!(
@@ -2178,7 +2229,7 @@ fn entry_callback_locals_1666(extension: &str, language: &str) {
     let mut actual = graph
         .objects
         .iter()
-        .filter(|object| object.name == "marker")
+        .filter(|object| matches!(object.name.as_str(), "marker" | "plain"))
         .map(|object| {
             let identity = object.fqdn.as_ref().expect("local identity");
             let rows = graph
@@ -2201,7 +2252,7 @@ fn entry_callback_locals_1666(extension: &str, language: &str) {
         })
         .collect::<Vec<_>>();
     actual.sort();
-    let expected = SOURCE
+    let mut expected = SOURCE
         .match_indices("marker = prepare()")
         .enumerate()
         .map(|(ordinal, (start, written))| {
@@ -2217,11 +2268,33 @@ fn entry_callback_locals_1666(extension: &str, language: &str) {
             )
         })
         .collect::<Vec<_>>();
+    for (name, written, public) in [
+        ("marker", "marker = 7", true),
+        ("plain", "plain = 8", plain_public),
+    ] {
+        let start =
+            u64::try_from(SOURCE.find(written).expect("top-level binding")).expect("source offset");
+        expected.push((
+            format!("{module}#{name}"),
+            false,
+            None,
+            public,
+            start,
+            start + u64::try_from(written.len()).expect("source length"),
+            written.to_owned(),
+        ));
+    }
+    expected.sort();
     assert_eq!(actual, expected);
+    assert_entry_callback_owners_1666(&result, &module, SOURCE);
+}
+
+fn assert_entry_callback_owners_1666(analysis: &PackageAnalysis, module: &str, source: &str) {
+    let graph = analysis.publication();
     for ordinal in 0..2 {
         let owner = format!("{module}#$callback%23{ordinal}");
         let written = "() => { const marker = prepare(); void marker; }";
-        let start = SOURCE
+        let start = source
             .match_indices(written)
             .nth(ordinal)
             .expect("written callback")
@@ -2252,15 +2325,15 @@ fn entry_callback_locals_1666(extension: &str, language: &str) {
 
 #[test]
 fn typescript_entry_callback_locals_1666() {
-    entry_callback_locals_1666("ts", "typescript");
+    entry_callback_locals_1666("ts", "typescript", true);
 }
 
 #[test]
 fn tsx_entry_callback_locals_1666() {
-    entry_callback_locals_1666("tsx", "typescript:tsx");
+    entry_callback_locals_1666("tsx", "typescript:tsx", true);
 }
 
 #[test]
 fn javascript_entry_callback_locals_1666() {
-    entry_callback_locals_1666("js", "javascript");
+    entry_callback_locals_1666("js", "javascript", false);
 }
