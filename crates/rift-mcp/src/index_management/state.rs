@@ -99,7 +99,7 @@ fn project(
         Err(error) => return Err(error),
     };
     let roots = match repository.as_ref() {
-        Some(repo) => history::workspace_roots(repo, true)?,
+        Some(repo) => history::workspace_roots(repo)?,
         _ => vec![root],
     };
     let shared_directory = repository

@@ -48,9 +48,6 @@ pub(super) enum IndexCommand {
         /// Apply to the repository and its worktrees.
         #[arg(long, required = true)]
         all: bool,
-        /// Limit pruning to histories stored in linked worktrees.
-        #[arg(long)]
-        only_worktrees: bool,
         /// Keep this many recent revisions from the default branch or release window.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX))]
         revisions: u64,
@@ -216,22 +213,16 @@ pub(super) async fn run(
                 elapsed: started.elapsed(),
             })
         }
-        IndexCommand::Prune {
-            all,
-            only_worktrees,
-            revisions,
-        } => {
+        IndexCommand::Prune { all, revisions } => {
             debug_assert!(all);
-            super::update::run_blocking(move || {
-                index_management::prune(root, only_worktrees, revisions)
-            })
-            .await
-            .map(|pruned| IndexOutcome::Pruned {
-                revisions: u64::try_from(pruned.revisions).unwrap_or(u64::MAX),
-                bytes_before: pruned.bytes_before,
-                bytes_after: pruned.bytes_after,
-                free_bytes: pruned.free_bytes,
-            })
+            super::update::run_blocking(move || index_management::prune(root, revisions))
+                .await
+                .map(|pruned| IndexOutcome::Pruned {
+                    revisions: u64::try_from(pruned.revisions).unwrap_or(u64::MAX),
+                    bytes_before: pruned.bytes_before,
+                    bytes_after: pruned.bytes_after,
+                    free_bytes: pruned.free_bytes,
+                })
         }
         IndexCommand::Compact => {
             let bytes_before = super::update::run_blocking(move || index_size(root)).await?;
@@ -1155,17 +1146,7 @@ mod tests {
                 Cli::try_parse_from(["rift", "index", "prune"].into_iter().chain(flags)).is_err()
             );
         }
-        assert!(
-            Cli::try_parse_from([
-                "rift",
-                "index",
-                "prune",
-                "--all",
-                "--only-worktrees",
-                "--revisions=3",
-            ])
-            .is_ok()
-        );
+        assert!(Cli::try_parse_from(["rift", "index", "prune", "--all", "--revisions=3"]).is_ok());
     }
 
     #[test]

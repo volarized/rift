@@ -201,9 +201,9 @@ pub struct Pruned {
 ///
 /// # Errors
 /// Reports a refused repository or configuration, a held history writer, or a failed trim.
-pub fn prune(root: &Path, only_worktrees: bool, revisions: u64) -> Result<Pruned, RiftError> {
+pub fn prune(root: &Path, revisions: u64) -> Result<Pruned, RiftError> {
     accept_revisions(revisions)?;
-    history::prune(root, only_worktrees, revisions)
+    history::prune(root, revisions)
 }
 
 /// Compacts the repository index of a Git workspace, or merges an unversioned workspace's

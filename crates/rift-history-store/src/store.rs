@@ -48,31 +48,12 @@ impl StoreLocation {
         }
     }
 
-    /// The store for `revision` in an existing worktree state directory.
-    #[must_use]
-    pub fn in_worktree_state(state: &Path, revision: &str) -> Self {
-        Self {
-            folder: state.to_owned(),
-            revision: revision.to_owned(),
-            shared: false,
-        }
-    }
-
     /// The history scope in the common Git directory's repository index.
     #[must_use]
     pub fn repository(common_git_directory: &Path, revision: &str) -> Self {
         Self {
             shared: true,
             ..Self::new(common_git_directory, revision)
-        }
-    }
-
-    /// The history scope in a worktree index.
-    #[must_use]
-    pub fn repository_worktree(state: &Path, revision: &str) -> Self {
-        Self {
-            shared: true,
-            ..Self::in_worktree_state(state, revision)
         }
     }
 

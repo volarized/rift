@@ -167,10 +167,8 @@ impl HistoryLane {
     /// `gate` run before each commit's analysis when a test holds the task.
     ///
     /// `None` when `[providers.history]` is off, the workspace has no
-    /// repository, or no folder takes the store; timelines then walk git per
+    /// repository, or the store cannot open; timelines then walk git per
     /// request, and each case other than an unversioned workspace is logged.
-    /// When the common git directory refuses the store and the worktree's
-    /// state directory takes it, the refusal is logged once, here.
     #[cfg(test)]
     pub(crate) async fn start(
         root: &Path,
