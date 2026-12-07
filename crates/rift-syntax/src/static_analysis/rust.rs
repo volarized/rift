@@ -1,3 +1,4 @@
+mod attributes;
 mod imports;
 mod macro_scopes;
 mod macros;
@@ -560,11 +561,10 @@ impl Kinds {
                 });
             }
             if opaque_macro_attribute {
-                // Module loading attributes change only the textual macro scope.
-                let expands = !matches!(
-                    attribute,
-                    Some(RustAttribute::MacroUse | RustAttribute::Path)
-                );
+                let arguments = syntax_element
+                    .named_child(0)
+                    .and_then(|attribute| attribute.child_by_field_id(self.arguments));
+                let expands = attributes::expands(attribute, arguments, source, 0);
                 self.record_macro_attribute_barrier(visited, item, expands, facts)?;
             }
         }

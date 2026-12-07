@@ -25,6 +25,7 @@ mod mixed_shorthand;
 mod module_imports;
 mod overload_parameters;
 mod returned_callables;
+mod rust_attributes;
 mod rust_guard;
 mod rust_implementations;
 mod rust_local_bindings;

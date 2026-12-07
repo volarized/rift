@@ -176,11 +176,52 @@ terms! {
     ProcMacroAttribute(PROC_MACRO_ATTRIBUTE) => "proc_macro_attribute",
     Test(TEST) => "test",
     Feature(FEATURE) => "feature",
+    NoMangle => "no_mangle",
+    ExportName => "export_name",
+    LinkSection => "link_section",
+    Used => "used",
+    Ignore => "ignore",
+    ShouldPanic => "should_panic",
+    AutomaticallyDerived => "automatically_derived",
+    Unsafe => "unsafe",
+    Link => "link",
+    LinkOrdinal => "link_ordinal",
+    NoLink => "no_link",
+    NoMain => "no_main",
+    CrateName => "crate_name",
+    CrateType => "crate_type",
+    RecursionLimit => "recursion_limit",
+    TypeLengthLimit => "type_length_limit",
+    InstructionSet => "instruction_set",
+    TargetFeature => "target_feature",
+    GlobalAllocator => "global_allocator",
+    PanicHandler => "panic_handler",
+    WindowsSubsystem => "windows_subsystem",
+    RegisterTool => "register_tool",
+    CollapseDebuginfo => "collapse_debuginfo",
+    DebuggerVisualizer => "debugger_visualizer",
+    Naked => "naked",
+    NoBuiltins => "no_builtins",
+    Bench => "bench",
+}
+
+terms! {
+    /// Compiler-provided derives that cannot introduce local-binding hazards.
+    RustStandardDerive;
+    Debug => "Debug",
+    Clone => "Clone",
+    Copy => "Copy",
+    PartialEq => "PartialEq",
+    Eq => "Eq",
+    PartialOrd => "PartialOrd",
+    Ord => "Ord",
+    Hash => "Hash",
+    Default => "Default",
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RustAttribute, RustKeyword, RustMacroName, RustStdName};
+    use super::{RustAttribute, RustKeyword, RustMacroName, RustStandardDerive, RustStdName};
     use strum::VariantArray;
 
     #[test]
@@ -210,6 +251,16 @@ mod tests {
             assert!(!attribute.matches("unknown Rust attribute"));
         }
         assert_eq!(RustAttribute::parse("unknown Rust attribute"), None);
+    }
+
+    #[test]
+    fn rust_standard_derives_round_trip_and_reject_unknown() {
+        for derive in RustStandardDerive::VARIANTS {
+            assert_eq!(RustStandardDerive::parse(derive.as_str()), Some(*derive));
+            assert!(derive.matches(derive.as_str()));
+        }
+        assert_eq!(RustStandardDerive::parse("Serialize"), None);
+        assert_eq!(RustStandardDerive::parse("custom::Debug"), None);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::provider::{SOURCE_BYTES_MAX_DEFAULT, SyntaxLimits, SyntaxProvider, Sy
 mod generics;
 mod keywords;
 pub(crate) mod local_bindings;
-pub use keywords::{RustAttribute, RustKeyword, RustMacroName, RustStdName};
+pub use keywords::{RustAttribute, RustKeyword, RustMacroName, RustStandardDerive, RustStdName};
 
 /// Rust declaration kind emitted by the Tree-sitter provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::VariantArray)]
