@@ -1281,7 +1281,7 @@ fn named_children(syntax_element: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 struct ModuleExports<'text> {
     /// Names an export gives to declarations, keyed by their file or namespace body.
     names: BTreeSet<(usize, &'text str)>,
-    /// Namespace body ids whose export lists or assignments disable implicit exports.
+    /// File or namespace body ids whose export lists or assignments disable implicit exports.
     closed_bodies: BTreeSet<usize>,
     /// Ids of the object literals the module exports whole; a method written
     /// in one is exported.
@@ -1327,15 +1327,17 @@ impl<'text> ModuleExports<'text> {
             while let Some((node, is_body)) = pending.pop() {
                 if is_body {
                     for statement in node.named_children(&mut cursor) {
-                        if node != program && statement.kind_id() == kinds.export_statement {
+                        if statement.kind_id() == kinds.export_statement {
                             if statement
                                 .child_by_field_id(modules.declaration.get())
                                 .is_none()
                             {
                                 exports.closed_bodies.insert(node.id());
                             }
-                            for exported in kinds.export_statement_exports(statement) {
-                                exports.add(node.id(), exported, text, kinds);
+                            if node != program {
+                                for exported in kinds.export_statement_exports(statement) {
+                                    exports.add(node.id(), exported, text, kinds);
+                                }
                             }
                         }
                         pending.push((statement, false));
@@ -2147,6 +2149,7 @@ impl EcmaScriptRules<'_> {
             let node = parent.syntax_element();
             self.kinds.is_declaration_statement(node)
                 || self.kinds.ambient_declaration == Some(node.kind_id())
+                || node.kind_id() == self.kinds.expression_statement
                 || node.kind_id() == self.kinds.export_statement
         }) {
             statement = parent;
@@ -2187,7 +2190,7 @@ impl EcmaScriptRules<'_> {
 }
 
 impl GrammarRules for EcmaScriptRules<'_> {
-    /// The nearest namespace or module body around the declaration exports it implicitly when
+    /// The nearest file, namespace or module body exports the declaration implicitly when
     /// the file or an enclosing declaration is ambient and the body states no export list,
     /// export assignment, or other export without a declaration.
     fn ecmascript_implicit_export(&self, visited: Visited<'_, '_>) -> bool {
@@ -2197,26 +2200,27 @@ impl GrammarRules for EcmaScriptRules<'_> {
             return false;
         };
         let mut ancestors = std::iter::successors(visited.parent(), |node| node.parent());
-        let Some(scope) = ancestors.find(|node| {
-            modules
-                .declarations
-                .contains(&node.syntax_element().kind_id())
+        let Some(body) = ancestors.find(|node| {
+            let body = node.syntax_element();
+            body.kind_id() == self.kinds.program
+                || node.parent().is_some_and(|parent| {
+                    let scope = parent.syntax_element();
+                    modules.declarations.contains(&scope.kind_id())
+                        && self.kinds.child(scope, EcmaScriptGrammarField::Body) == Some(body)
+                })
         }) else {
             return false;
         };
         if !self.declaration_file
-            && !std::iter::successors(Some(scope), |node| node.parent())
+            && !std::iter::successors(Some(body), |node| node.parent())
                 .any(|node| node.syntax_element().kind_id() == ambient)
         {
             return false;
         }
-        let Some(body) = self
-            .kinds
-            .child(scope.syntax_element(), EcmaScriptGrammarField::Body)
-        else {
-            return true;
-        };
-        !self.exports.closed_bodies.contains(&body.id())
+        !self
+            .exports
+            .closed_bodies
+            .contains(&body.syntax_element().id())
     }
 
     fn export_binding(

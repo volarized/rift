@@ -213,8 +213,8 @@ pub(crate) trait GrammarRules {
         false
     }
 
-    /// Whether the visited ECMAScript declaration stands in an ambient module or namespace body
-    /// that exports each of its declarations implicitly: one with no export list or assignment.
+    /// Whether the visited ECMAScript declaration stands in an ambient file, module or namespace
+    /// body that exports each declaration implicitly: one with no export list or assignment.
     fn ecmascript_implicit_export(&self, _visited: Visited<'_, '_>) -> bool {
         false
     }

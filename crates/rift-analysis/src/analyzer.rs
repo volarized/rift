@@ -3902,7 +3902,8 @@ impl<'facts> PythonExports<'facts> {
 /// An ES module, a file with an import or export statement or a `.mts` or `.cts` source,
 /// exports only what it names, as a JavaScript module does: a top-level declaration is public
 /// when an `export` wraps or names it. A script declares in the global scope, so each of its
-/// top-level declarations stays public, and so does each one of a declaration file.
+/// top-level declarations stays public. A declaration file exports implicitly unless its
+/// top-level body contains an export list or assignment, as an ambient namespace does.
 /// An ambient module named by a string (`declare module "m"`) and a `declare global` block
 /// stay public wherever they stand.
 ///
@@ -3917,14 +3918,12 @@ struct TypeScriptExports<'facts> {
 
 impl<'facts> TypeScriptExports<'facts> {
     fn new(path: &str, facts: &'facts SyntaxFacts) -> Self {
-        let declaration_file = crate::static_resolution::is_declaration_file(path);
-        let module = !declaration_file
-            && ([".mts", ".cts"]
-                .iter()
-                .any(|extension| path.ends_with(extension))
-                || facts
-                    .static_facts()
-                    .is_some_and(rift_syntax::StaticFacts::has_javascript_module_statement));
+        let module = [".mts", ".cts"]
+            .iter()
+            .any(|extension| path.ends_with(extension))
+            || facts
+                .static_facts()
+                .is_some_and(rift_syntax::StaticFacts::has_javascript_module_statement);
         Self {
             module,
             by_name: facts
@@ -3943,7 +3942,10 @@ impl<'facts> TypeScriptExports<'facts> {
         // Each container name is a proper prefix of its declaration's name.
         loop {
             let Some(container) = current.container.as_deref() else {
-                return !self.module || is_exported(current) || is_string_module(current);
+                return !self.module
+                    || is_exported(current)
+                    || current.ecmascript_implicit_export
+                    || is_string_module(current);
             };
             if EcmaScriptWellKnownName::Global.matches(container) {
                 return true;
