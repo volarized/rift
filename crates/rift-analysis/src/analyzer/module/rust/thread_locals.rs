@@ -94,6 +94,18 @@ pub(super) fn collect(
     library: bool,
     limits: SyntaxLimits,
 ) -> Vec<SyntaxSymbol> {
+    // Only files that name the macro pay for the whole-file scope check.
+    let named = file.syntax.macro_invocations().is_some_and(|invocations| {
+        invocations.iter().any(|(range, _, _)| {
+            text_range(file.source, *range)
+                .and_then(|text| text.split_once('!'))
+                .and_then(|(path, _)| path.rsplit(':').next())
+                .is_some_and(|name| name.trim() == rift_syntax::RustMacroName::THREAD_LOCAL)
+        })
+    });
+    if !named {
+        return Vec::new();
+    }
     super::macros::standard_static_sites(file, configuration, scope, library)
         .into_iter()
         .filter(|range| configuration.admitted(file.syntax, file.source, *range) == Some(true))

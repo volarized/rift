@@ -23,12 +23,6 @@ impl<'source> Index<'source> {
             .rust_macro_statics()
             .map(|symbol| symbol.name.as_str())
             .collect::<BTreeSet<_>>();
-        let written = file
-            .facts
-            .rust_value_reads()
-            .iter()
-            .map(|read| read.range)
-            .collect::<BTreeSet<_>>();
         let mut authored = Vec::new();
         if !statics.is_empty()
             && let Some(limits) = file.document.facts.syntax_limits()
@@ -40,6 +34,12 @@ impl<'source> Index<'source> {
                 limits,
             )
         {
+            let written = file
+                .facts
+                .rust_value_reads()
+                .iter()
+                .map(|read| read.range)
+                .collect::<BTreeSet<_>>();
             for element in document.syntax_elements() {
                 if !work.charge() {
                     return;

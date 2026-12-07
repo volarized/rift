@@ -337,6 +337,10 @@ impl<'a> Tokens<'a> {
     ) -> Option<(BTreeSet<ByteRange>, BTreeSet<ByteRange>)> {
         let mut imported = BTreeSet::new();
         for pair in children.windows(2) {
+            // Only an outer attribute can start a two-item import.
+            if super::text_range(child.source, pair[0]).is_none_or(|text| !text.starts_with('#')) {
+                continue;
+            }
             let range = ByteRange {
                 start: pair[0].start,
                 end: pair[1].end,

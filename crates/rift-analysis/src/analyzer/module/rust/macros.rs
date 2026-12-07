@@ -88,11 +88,20 @@ impl Scope {
                     })
                 })
             });
-        let explicit_std = file.syntax.static_facts().is_some_and(|facts| facts.bindings().iter().any(|binding| {
-            text_range(file.source, binding.name) == Some(RustStdName::STD)
-                && binding.scope.start == 0 && binding.scope.end == u64::try_from(file.source.len()).unwrap_or_default()
-                && matches!(binding.kind, rift_syntax::StaticBindingKind::RustExternCrate { crate_name } if text_range(file.source, crate_name) == Some(RustStdName::STD))
-        }));
+        // `extern crate std;` at the crate root brings the standard crate back under `no_std`.
+        let whole = u64::try_from(file.source.len()).unwrap_or_default();
+        let explicit_std = file.syntax.static_facts().is_some_and(|facts| {
+            facts.bindings().iter().any(|binding| {
+                text_range(file.source, binding.name) == Some(RustStdName::STD)
+                    && binding.scope.start == 0
+                    && binding.scope.end == whole
+                    && matches!(
+                        binding.kind,
+                        rift_syntax::StaticBindingKind::RustExternCrate { crate_name }
+                            if text_range(file.source, crate_name) == Some(RustStdName::STD)
+                    )
+            })
+        });
         let standard = match (standard_crate && (!no_std || explicit_std), prelude) {
             (false, _) => Standard::Unknown,
             (true, false) => Standard::Crate,
