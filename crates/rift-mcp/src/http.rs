@@ -175,7 +175,7 @@ pub(crate) async fn serve_http_with_storage_for_owner(
         phase = "start",
         "MCP server starting"
     );
-    let logs = storage.logs();
+    let logs = Some(storage.logs());
     let server =
         RiftMcp::build_with_storage_for_owner((root, owner), limits, storage, checkout).await?;
     let identity = server.product_identity().clone();

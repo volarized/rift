@@ -546,8 +546,10 @@ through [rusqlite](https://github.com/rusqlite/rusqlite) directly, as the histor
 An elected server opens the metrics database first, then the index database, so the index
 database's open lands as a record.
 
-Each open stands alone. An index database that cannot open refuses startup with
-`index.database_failed`, and the metrics writer closes before the refusal answers.
+A database that cannot open refuses startup with `index.database_failed`, which names the
+database, its path, and the source error, and leaves the file in place. A metrics database
+failure refuses before the index database opens; an index database failure closes the metrics
+writer before the refusal answers.
 
 <VersionBadge version="v0.0.47" />
 

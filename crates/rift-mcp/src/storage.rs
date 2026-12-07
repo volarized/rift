@@ -8,7 +8,6 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use rift_core::constants::{METRICS_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY};
-use rift_error::causes;
 use rift_index::{DatabaseName, DatabasePool, WorkspaceContentCache, WorkspaceDatabase};
 use rift_tracing::{LogReader, LogStore};
 
@@ -20,18 +19,19 @@ pub use owner::workspace_state_directory;
 pub struct WorkspaceStorage {
     owner: rift_protocol::identity::SymbolNamespace,
     database: Arc<WorkspaceDatabase>,
-    logs: Option<Arc<LogStore>>,
+    logs: Arc<LogStore>,
     election: Option<Arc<crate::ElectionGuard>>,
 }
 
 impl WorkspaceStorage {
     /// Opens the metrics database, then the index database.
     ///
-    /// An index database failure refuses storage with `index.database_failed`. A metrics
-    /// database failure leaves recorded logs absent. Existing files stay in place.
+    /// A database that cannot open refuses storage with `index.database_failed`, naming
+    /// that database. Existing files stay in place.
     ///
     /// # Errors
-    /// Returns `index.database_failed` when the state directory or index cannot open.
+    /// Returns `index.database_failed` when the state directory, the metrics database, or
+    /// the index database cannot open.
     ///
     /// # Cancel safety
     ///
@@ -50,7 +50,7 @@ impl WorkspaceStorage {
     ///
     /// Returns an election storage error when `guard` belongs to another workspace
     /// or its state directory cannot be read. Returns `index.database_failed` when
-    /// the index database cannot open.
+    /// the metrics or index database cannot open.
     pub async fn open_elected(
         root: &Path,
         guard: Arc<crate::ElectionGuard>,
@@ -64,7 +64,7 @@ impl WorkspaceStorage {
     /// # Errors
     /// Returns an election storage error before opening any database when the
     /// root, owner, or held election does not match. Returns `index.database_failed`
-    /// when the index database cannot open.
+    /// when the metrics or index database cannot open.
     pub async fn open_elected_for_owner(
         root: &Path,
         owner: &rift_protocol::identity::SymbolNamespace,
@@ -100,7 +100,8 @@ impl WorkspaceStorage {
             let owner: Arc<dyn Send + Sync> = Arc::<crate::ElectionGuard>::clone(guard);
             owner
         });
-        let logs = open_log_store(&directory, owner.clone()).await;
+        // A failed metrics open answers once its writer released the owner.
+        let logs = open_log_store(&directory, owner.clone()).await?;
         let database = match open_index_database(root, &directory, owner).await {
             Ok(database) => database,
             Err(error) => {
@@ -111,7 +112,7 @@ impl WorkspaceStorage {
                     .worker_queue_timeout;
                 let deadline = tokio::time::Instant::now()
                     + std::time::Duration::from_millis(timeout.milliseconds());
-                if let Err(close) = crate::http::close_logs(logs.as_deref(), deadline).await {
+                if let Err(close) = crate::http::close_logs(Some(&*logs), deadline).await {
                     rift_tracing::warn!(
                         component = "storage",
                         error = %close,
@@ -167,10 +168,10 @@ impl WorkspaceStorage {
         Arc::clone(&self.database)
     }
 
-    /// The recorded diagnostics store, when the metrics database opened.
+    /// The recorded diagnostics store.
     #[must_use]
-    pub fn logs(&self) -> Option<Arc<LogStore>> {
-        self.logs.as_ref().map(Arc::clone)
+    pub fn logs(&self) -> Arc<LogStore> {
+        Arc::clone(&self.logs)
     }
 
     /// A reader of this workspace's metrics database, when the file exists.
@@ -203,16 +204,21 @@ async fn state_directory(root: &Path) -> Result<std::path::PathBuf, rift_error::
     match tokio::fs::create_dir(&directory).await {
         Ok(()) => Ok(directory),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(directory),
-        Err(error) => Err(index_failure(&DatabaseName::Index.path(&directory), error)),
+        Err(error) => Err(database_failure(
+            DatabaseName::Index.label(),
+            &DatabaseName::Index.path(&directory),
+            error,
+        )),
     }
 }
 
-fn index_failure(
+fn database_failure(
+    database: &str,
     path: &Path,
     source: impl std::error::Error + Send + Sync + 'static,
 ) -> rift_error::RiftError {
     rift_error::errors::index::database_failed()
-        .database("index")
+        .database(database)
         .path(path)
         .source(source)
         .error()
@@ -222,23 +228,12 @@ fn index_failure(
 async fn open_log_store(
     state_directory: &Path,
     owner: Option<Arc<dyn Send + Sync>>,
-) -> Option<Arc<LogStore>> {
-    let metrics_path = state_directory.join(METRICS_DATABASE_FILE_NAME);
-    match LogStore::open(&metrics_path, owner).await {
-        Ok(logs) => Some(Arc::new(logs)),
-        Err(error) => {
-            let causes = causes(&error).join(": ");
-            rift_tracing::warn!(
-                component = "storage",
-                operation = "database.open",
-                path = %metrics_path.display(),
-                error = %error,
-                causes,
-                "the metrics database failed to open; the server starts without recorded logs"
-            );
-            None
-        }
-    }
+) -> Result<Arc<LogStore>, rift_error::RiftError> {
+    let path = state_directory.join(METRICS_DATABASE_FILE_NAME);
+    LogStore::open(&path, owner)
+        .await
+        .map(Arc::new)
+        .map_err(|error| database_failure(METRICS_DATABASE_FILE_NAME, &path, error))
 }
 
 /// Opens the index database without replacing a failed file.
@@ -253,13 +248,13 @@ async fn open_index_database(
         WorkspaceContentCache::repository_database_path(&repository_root)
     })
     .await
-    .map_err(|error| index_failure(&local_path, error))?
-    .map_err(|error| index_failure(&local_path, error))?
+    .map_err(|error| database_failure(DatabaseName::Index.label(), &local_path, error))?
+    .map_err(|error| database_failure(DatabaseName::Index.label(), &local_path, error))?
     .unwrap_or(local_path);
     if let Some(parent) = database_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|error| index_failure(&database_path, error))?;
+        tokio::fs::create_dir_all(parent).await.map_err(|error| {
+            database_failure(DatabaseName::Index.label(), &database_path, error)
+        })?;
     }
     WorkspaceDatabase::open_with_owner(
         &database_path,
@@ -275,9 +270,53 @@ mod tests {
     use rift_error::errors;
     use std::sync::Arc;
 
-    use rift_core::constants::{INDEX_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY};
+    use rift_core::constants::{
+        INDEX_DATABASE_FILE_NAME, METRICS_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY,
+    };
 
     use super::WorkspaceStorage;
+
+    /// A metrics database that cannot open refuses storage with the database, its path,
+    /// and the source error; the file stays byte-identical and the election is released
+    /// before the refusal answers.
+    #[tokio::test]
+    async fn elected_storage_refuses_a_metrics_database_that_cannot_open() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let state = directory.path().join(RIFT_STATE_DIRECTORY);
+        std::fs::create_dir_all(&state).expect("the state directory");
+        let metrics = state.join(METRICS_DATABASE_FILE_NAME);
+        let corrupt = b"not a database page ".repeat(256);
+        std::fs::write(&metrics, &corrupt).expect("invalid bytes in the metrics database");
+        let guard = Arc::new(crate::claim(directory.path()).expect("the election"));
+
+        let error = WorkspaceStorage::open_elected(directory.path(), guard)
+            .await
+            .expect_err("a metrics database that cannot open refuses storage");
+
+        assert_eq!(error.slug(), errors::index::database_failed::SLUG);
+        let context: Vec<(&str, String)> = error.context().collect();
+        assert!(
+            context.contains(&("database", "metrics".to_owned())),
+            "{context:?}"
+        );
+        assert!(
+            context.contains(&("path", metrics.to_string_lossy().into_owned())),
+            "{context:?}"
+        );
+        assert!(
+            rift_error::causes(&error)
+                .iter()
+                .any(|cause| cause.contains("metrics database operation failed")),
+            "the source error is kept: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&metrics).expect("the metrics database stays"),
+            corrupt,
+            "the failed file stays in place unchanged"
+        );
+        let _lease = crate::claim(directory.path())
+            .expect("a refused open releases the election before answering");
+    }
 
     #[tokio::test]
     async fn a_server_refuses_an_index_database_that_cannot_open() {
@@ -369,10 +408,7 @@ mod tests {
             .await
             .expect("named storage");
         assert!(!Arc::ptr_eq(&primary.database(), &named.database()));
-        assert!(!Arc::ptr_eq(
-            &primary.logs().expect("primary logs"),
-            &named.logs().expect("named logs")
-        ));
+        assert!(!Arc::ptr_eq(&primary.logs(), &named.logs()));
         assert!(
             named
                 .validate_owner(root.path(), &SymbolNamespace::Local)
@@ -432,11 +468,10 @@ mod tests {
         }
         let guard = Arc::new(crate::claim(directory.path()).expect("the election"));
 
-        let storage = WorkspaceStorage::open_elected(directory.path(), Arc::clone(&guard))
+        let _storage = WorkspaceStorage::open_elected(directory.path(), Arc::clone(&guard))
             .await
             .expect("elected storage opens");
 
-        assert!(storage.logs().is_some(), "the metrics database opens");
         assert!(state.join(INDEX_DATABASE_FILE_NAME).is_file());
         assert!(state.join("metrics").is_file());
         for (name, bytes) in earlier {
@@ -460,7 +495,7 @@ mod tests {
             .await
             .expect("elected storage opens");
         let index = storage.database();
-        let logs = storage.logs().expect("the metrics database opens");
+        let logs = storage.logs();
         drop(storage);
         drop(guard);
 

@@ -174,7 +174,7 @@ struct RepositoryWorkspace {
     supervisor: IndexSupervisor,
     engines: Arc<EngineHold>,
     database: Arc<rift_index::WorkspaceDatabase>,
-    logs: Option<Arc<rift_tracing::LogStore>>,
+    logs: Arc<rift_tracing::LogStore>,
     /// The consumer writing the records that name this workspace into `logs`, when the
     /// process runs a routing log drain.
     log_consumer: AsyncMutex<Option<RunningLogDrain>>,
@@ -504,7 +504,7 @@ impl RepositoryWorkspaceRegistry {
         else {
             // The storage workers hold the store lease: the refusal answers once they
             // stopped, so a retry meets the same refusal instead of a held lease.
-            close_refused_storage(&database, logs.as_deref(), Instant::now() + timeout).await;
+            close_refused_storage(&database, &logs, Instant::now() + timeout).await;
             return Err((StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"));
         };
         let settings_changed = server.server_configuration().await != self.server_configuration;
@@ -522,9 +522,8 @@ impl RepositoryWorkspaceRegistry {
         );
         // The consumer starts once the workspace serves: no record names a workspace before
         // its first request.
-        let log_consumer = logs.as_ref().and_then(|store| {
-            RunningLogDrain::for_workspace(&root.display().to_string(), Arc::clone(store))
-        });
+        let log_consumer =
+            RunningLogDrain::for_workspace(&root.display().to_string(), Arc::clone(&logs));
         let workspace = RepositoryWorkspace {
             service,
             supervisor,
@@ -727,7 +726,7 @@ async fn stop_repository_workspace(
     if let Some(consumer) = log_consumer {
         consumer.stop(flush_deadline).await;
     }
-    let logs = crate::http::close_logs(workspace.logs.as_deref(), deadline).await;
+    let logs = crate::http::close_logs(Some(&*workspace.logs), deadline).await;
     let outcome = indexing.and(logs);
     if outcome.is_ok() {
         drop(workspace.lease.lock().await.take());
@@ -740,7 +739,7 @@ async fn stop_repository_workspace(
 /// the store lease until they end.
 async fn close_refused_storage(
     database: &rift_index::WorkspaceDatabase,
-    logs: Option<&rift_tracing::LogStore>,
+    logs: &rift_tracing::LogStore,
     deadline: Instant,
 ) {
     if let Err(error) = database.shutdown(deadline).await {
@@ -750,7 +749,7 @@ async fn close_refused_storage(
             "the refused workspace's index database did not close"
         );
     }
-    if let Err(error) = crate::http::close_logs(logs, deadline).await {
+    if let Err(error) = crate::http::close_logs(Some(logs), deadline).await {
         rift_tracing::warn!(
             component = "mcp",
             %error,

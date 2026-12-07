@@ -7341,9 +7341,9 @@ done
         Ok(())
     }
 
-    /// A corrupt metrics database preserves its bytes while search keeps its database.
+    /// Corrupt metrics bytes refuse startup and stay in place for inspection.
     #[tokio::test]
-    async fn build_preserves_a_corrupt_metrics_database_and_serves_search() -> TestResult {
+    async fn build_refuses_and_preserves_a_corrupt_metrics_database() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         let state_directory = directory.path().join(".rift");
@@ -7353,10 +7353,10 @@ done
         fs::write(&metrics_path, corrupt)?;
         super::hermetic_workspace(directory.path(), "")?;
 
-        let _server = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
+        let error = RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default())
             .await
-            .map_err(|error| format!("corrupt metrics must not fail startup: {error:?}"))?;
-
+            .expect_err("corrupt metrics refuse startup");
+        assert_eq!(error.slug(), errors::index::database_failed::SLUG);
         assert_eq!(fs::read(metrics_path)?, corrupt);
         Ok(())
     }
@@ -11129,7 +11129,7 @@ done
         let drain = drain.ok_or("a capture filter returns a drain")?;
 
         let storage = crate::storage::WorkspaceStorage::open(directory.path()).await?;
-        let store = storage.logs().ok_or("the log store must open")?;
+        let store = storage.logs();
         let cancellation = tokio_util::sync::CancellationToken::new();
         let drain_task = tokio::spawn(drain.run(Arc::clone(&store), 10_000, cancellation.clone()));
         let server = RiftMcp::build_settled_with_storage(
@@ -11206,7 +11206,7 @@ done
         let drain = drain.ok_or("a capture filter returns a drain")?;
 
         let storage = crate::storage::WorkspaceStorage::open(directory.path()).await?;
-        let store = storage.logs().ok_or("the log store must open")?;
+        let store = storage.logs();
         let cancellation = tokio_util::sync::CancellationToken::new();
         let drain_task = tokio::spawn(drain.run(Arc::clone(&store), 10_000, cancellation.clone()));
         let server = RiftMcp::build_settled_with_storage(
@@ -11286,7 +11286,7 @@ done
             .capture("rift_mcp=debug")
             .install()?;
         let storage = crate::storage::WorkspaceStorage::open(directory.path()).await?;
-        let store = storage.logs().ok_or("the log store must open")?;
+        let store = storage.logs();
         let cancellation = tokio_util::sync::CancellationToken::new();
         let drain_task = tokio::spawn(drain.run(Arc::clone(&store), 10_000, cancellation.clone()));
         let server = RiftMcp::build_settled_with_storage(
