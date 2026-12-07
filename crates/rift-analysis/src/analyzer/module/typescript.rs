@@ -795,6 +795,7 @@ fn entry_modules(
             key: key.clone(),
             module: format!("{}{suffix}", metadata.name),
             unconditional: target.is_unconditional(language),
+            pattern: false,
         });
     }
     let modules = candidates
@@ -855,6 +856,7 @@ fn pattern_candidates(
                 module: format!("{name}{}", &subpath[1..]),
                 key: subpath,
                 unconditional: target.is_unconditional(language),
+                pattern: true,
             },
         );
     }
@@ -912,12 +914,23 @@ struct EntryCandidate {
     key: String,
     module: String,
     unconditional: bool,
+    pattern: bool,
 }
 
 /// The module of the selected file and whether competing unconditional aliases remain.
+/// Expanded patterns do not displace authored exact routes, even conditional ones.
 /// Among unconditional routes only the authored package root can settle a shared file.
 /// Otherwise preserve the existing precedence of unconditional routes and ordered keys.
 fn file_module(mut candidates: Vec<EntryCandidate>) -> (Option<String>, bool) {
+    let unresolved_patterns = candidates.iter().any(|candidate| candidate.pattern)
+        && candidates
+            .iter()
+            .filter(|candidate| candidate.unconditional)
+            .count()
+            > 1;
+    if candidates.iter().any(|candidate| !candidate.pattern) {
+        candidates.retain(|candidate| !candidate.pattern);
+    }
     let unconditional = candidates
         .iter()
         .filter(|candidate| candidate.unconditional)
@@ -940,7 +953,7 @@ fn file_module(mut candidates: Vec<EntryCandidate>) -> (Option<String>, bool) {
         .into_iter()
         .next()
         .map(|candidate| candidate.module);
-    (module, false)
+    (module, unresolved_patterns)
 }
 
 fn export_subpath_is_valid(path: &str) -> bool {
