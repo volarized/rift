@@ -69,6 +69,12 @@ pub(super) fn append(
             )
         }));
     for (site, kind) in sites {
+        if owners
+            .get(&site.name)
+            .is_some_and(|symbol| symbol.is_ecmascript_parameter())
+        {
+            continue;
+        }
         if typed
             .as_ref()
             .is_some_and(|checked| !checked.contains(&site.function))

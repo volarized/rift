@@ -853,24 +853,25 @@ fn test_anonymous_default_class_contains_its_members() {
 #[test]
 fn test_function_valued_variables_carry_the_callable_category() {
     let text = "export const make = (n) => n;\nconst legacy = function () {};\nconst plain = 1;\n";
-    for document in [javascript(text), typescript(text)] {
+    for (document, typed) in [(javascript(text), false), (typescript(text), true)] {
         let kinds = document
             .symbols()
             .iter()
             .filter(|symbol| !symbol.is_ecmascript_callback_parameter())
             .map(|symbol| (symbol.name.as_str(), symbol.kinds.clone()))
             .collect::<Vec<_>>();
-        assert_eq!(
-            kinds,
-            [
-                (
-                    "make",
-                    vec![SymbolKind::Value, SymbolKind::Callable, SymbolKind::Public]
-                ),
-                ("legacy", vec![SymbolKind::Value, SymbolKind::Callable]),
-                ("plain", vec![SymbolKind::Value]),
-            ]
-        );
+        let mut expected = vec![
+            (
+                "make",
+                vec![SymbolKind::Value, SymbolKind::Callable, SymbolKind::Public],
+            ),
+            ("legacy", vec![SymbolKind::Value, SymbolKind::Callable]),
+            ("plain", vec![SymbolKind::Value]),
+        ];
+        if typed {
+            expected.insert(1, ("n", vec![SymbolKind::Value, SymbolKind::Parameter]));
+        }
+        assert_eq!(kinds, expected);
     }
 }
 

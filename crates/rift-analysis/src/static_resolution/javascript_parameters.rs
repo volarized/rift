@@ -244,12 +244,8 @@ impl<'source> Index<'source> {
             file.qualified_target(container)?
         };
         let inferred = symbol.is_typescript_inference_parameter();
-        let scope_matches = if inferred || symbol.is_typescript_signature_type_parameter() {
-            owner.symbol.item_range.encloses(binding.scope)
-                && binding.scope.encloses(symbol.item_range)
-        } else {
-            binding.scope == owner.symbol.item_range
-        };
+        let scope_matches = owner.symbol.item_range.encloses(binding.scope)
+            && binding.scope.encloses(symbol.item_range);
         let expected = if inferred {
             StaticBindingKind::TypeScriptInference
         } else {
@@ -425,17 +421,17 @@ impl<'source> Index<'source> {
         }
         let parameter = parameters.get(name)?.get(&binding.name)?;
         let site = parameter.site;
-        let owner = file.target_at(site.owner?)?;
+        let owner = file.qualified_target(parameter.symbol.container.as_deref()?)?;
         let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
         if site.function != binding.scope
-            || owner.symbol.item_range != site.function
+            || !owner.symbol.item_range.encloses(site.function)
             || parameter.symbol.container.as_deref() != Some(owner.symbol.qualified_name.as_str())
             || !owner.symbol.body_range?.encloses(range)
-            || scopes.callable(file, range.start, range.end)?.item_range != site.function
+            || scopes.callable(file, range.start, range.end)?.item_range != owner.symbol.item_range
             || scopes
                 .function_values
                 .resolve(range.start, range.end)
-                .is_some_and(|nested| site.function.encloses(*nested))
+                .is_some_and(|nested| *nested != site.function && site.function.encloses(*nested))
             || scopes
                 .class(file, range.start, range.end)
                 .is_some_and(|nested| site.function.encloses(nested.item_range))

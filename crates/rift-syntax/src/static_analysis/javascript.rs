@@ -56,6 +56,8 @@ pub(super) struct Kinds {
     string_literal: [u16; 2],
     variable: u16,
     var: u16,
+    /// The `var` keyword a loop head binds with.
+    var_keyword: u16,
     for_in: u16,
     loop_kind: u16,
     assignment: [u16; 2],
@@ -388,6 +390,11 @@ impl Kinds {
             string_literal: [id(Kind::String), id(Kind::StringFragment)],
             variable: id(Kind::VariableDeclarator),
             var: id(Kind::VariableDeclaration),
+            var_keyword: {
+                let id = grammar.id_for_node_kind(EcmaScriptKeyword::Var.as_str(), false);
+                assert_ne!(id, 0, "shipped grammar must define keyword: kind=var");
+                id
+            },
             for_in: id(Kind::ForInStatement),
             loop_kind: field("kind"),
             assignment: [
@@ -2235,7 +2242,11 @@ impl Kinds {
             let start = facts.bindings.len();
             self.record_destructured(name, syntax_element, facts)?;
             if !self.record_required_names(name, syntax_element, scope, source, facts)? {
+                let start = facts.bindings.len();
                 self.record_parameter(name, scope, facts)?;
+                for binding in &mut facts.bindings[start..] {
+                    binding.kind = StaticBindingKind::Local;
+                }
             }
             if !is_var && scope.kind_id() == self.scopes[0] {
                 facts.javascript_module_syntax |= facts.bindings[start..].iter().any(|binding| {
@@ -2716,7 +2727,22 @@ impl Kinds {
             if syntax_element.child_by_field_id(self.loop_kind).is_none() {
                 self.record_mutation(syntax_element, self.left, facts)?;
             } else if let Some(left) = syntax_element.child_by_field_id(self.left) {
-                self.record_parameter(left, syntax_element, facts)?;
+                // A `var` head binds in the enclosing function, `let` and `const` in the loop.
+                let scope = if syntax_element
+                    .child_by_field_id(self.loop_kind)
+                    .is_some_and(|kind| kind.kind_id() == self.var_keyword)
+                {
+                    enclosing(visited, &self.function_scopes).map(Visited::syntax_element)
+                } else {
+                    Some(syntax_element)
+                };
+                let start = facts.bindings.len();
+                if let Some(scope) = scope {
+                    self.record_parameter(left, scope, facts)?;
+                }
+                for binding in &mut facts.bindings[start..] {
+                    binding.kind = StaticBindingKind::Local;
+                }
             }
         } else if id == self.parameters {
             self.record_parameters(visited, facts)?;
