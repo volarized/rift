@@ -1125,7 +1125,7 @@ mod tests {
             );
             return;
         }
-        let error = crate::TracingRuntime::builder()
+        let error = crate::TracingRuntime::builder(crate::StderrAudience::ServerLog)
             .install()
             .err()
             .expect("invalid OTLP filter must refuse startup");
