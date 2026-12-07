@@ -9564,14 +9564,22 @@ done
         Ok(())
     }
 
-    /// Captures a candidate successfully, then edits its source before publication.
-    async fn supersede_rebuild(assembled: &UnsupervisedServer, next_source: String) -> TestResult {
+    /// Captures a candidate successfully, then edits its source before publication. The
+    /// candidate publishes behind the observation, under its own epoch, with the edit
+    /// left pending and the stale signal raised at the observed epoch. Answers the
+    /// publication.
+    async fn publish_behind(
+        assembled: &UnsupervisedServer,
+        next_source: String,
+    ) -> TestResult<Arc<PublishedWorkspace>> {
         let server = &assembled.server;
         let validation = Arc::clone(&server.validation);
         let path = CoreProjectPath::new("lib.rs")?;
+        let request = server.validation.take_pending();
+        let epoch = request.epoch;
         let outcome = rebuild_workspace(
             &assembled.context,
-            server.validation.take_pending(),
+            request,
             move |root: &std::path::Path, limits, request: &RebuildRequest| {
                 let candidate = build_workspace_candidate(root, limits, request)?;
                 assert!(matches!(candidate, WorkspaceCandidate::Stable { .. }));
@@ -9582,14 +9590,35 @@ done
             },
         )
         .await?;
-        assert_eq!(outcome, RebuildOutcome::Superseded);
-        Ok(())
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let (published, _) = server.published.read().await.snapshot();
+        assert_eq!(
+            published.epoch, epoch,
+            "the capture publishes its own epoch"
+        );
+        assert_eq!(
+            server.validation.superseded_after(epoch),
+            Some(epoch + 1),
+            "the publication behind the edit raises the stale signal"
+        );
+        let pending = server.validation.take_pending();
+        assert_eq!(
+            pending
+                .work
+                .paths()
+                .map(CoreProjectPath::as_str)
+                .collect::<Vec<_>>(),
+            ["lib.rs"],
+            "the edit stays pending"
+        );
+        server.validation.restore_pending(pending.work);
+        Ok(published)
     }
 
-    /// Captures superseded before a read began say nothing about the tree that read
+    /// Publications behind the tree before a read began say nothing about the tree that read
     /// captures, so the read waits for the rebuild it asked for and answers current.
     #[tokio::test]
-    async fn a_read_after_superseded_rebuilds_waits_for_its_own_rebuild() -> TestResult {
+    async fn a_read_after_behind_publications_waits_for_its_own_rebuild() -> TestResult {
         use std::future::{Future as _, poll_fn};
         use std::task::Poll;
 
@@ -9599,13 +9628,12 @@ done
         fs::write(directory.path().join("lib.rs"), "pub fn lantern0() {}\n")?;
         server.validation.observe_paths([path.clone()])?;
         for round in 1..=super::INDEX_CAPTURE_ATTEMPTS_MAX {
-            supersede_rebuild(&assembled, format!("pub fn lantern{round}() {{}}\n")).await?;
-            assert_eq!(server.published.read().await.current.epoch, 0);
+            publish_behind(&assembled, format!("pub fn lantern{round}() {{}}\n")).await?;
         }
         let superseded = server
             .validation
-            .superseded_after(0)
-            .ok_or("every round recorded its superseded capture")?;
+            .superseded_after(server.published.read().await.current.epoch)
+            .ok_or("every round raised its stale signal")?;
         let root = directory.path().to_path_buf();
         let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let rounds = Arc::clone(&captures);
@@ -9619,7 +9647,7 @@ done
         poll_fn(|context| {
             assert!(
                 waiting.as_mut().poll(context).is_pending(),
-                "a capture superseded at epoch {superseded}, before the read began, must \
+                "a publication left behind epoch {superseded}, before the read began, must \
                  not answer the read"
             );
             Poll::Ready(())
@@ -9734,10 +9762,11 @@ done
         Ok(())
     }
 
-    /// A successful superseded capture wakes an existing read. Its exception ends when
-    /// the next publication lands, so a later ordinary edit still waits for fresh content.
+    /// A publication behind the tree wakes an existing read, which answers stale from it.
+    /// The exception ends when the next publication lands, so a later ordinary edit still
+    /// waits for fresh content.
     #[tokio::test]
-    async fn a_superseded_capture_wakes_a_read_and_a_publication_restores_its_wait() -> TestResult {
+    async fn a_behind_publication_wakes_a_read_and_a_current_one_restores_its_wait() -> TestResult {
         use std::future::{Future as _, poll_fn};
         use std::task::Poll;
 
@@ -9754,7 +9783,7 @@ done
             captured_tree(&root, current)
         });
 
-        let mut waiting = Box::pin(search_symbols(server, "beacon"));
+        let mut waiting = Box::pin(search_symbols(server, "lantern0"));
         poll_fn(|context| {
             assert!(waiting.as_mut().poll(context).is_pending());
             Poll::Ready(())
@@ -9765,11 +9794,10 @@ done
             1,
             "the read reached its publication wait"
         );
-        let (published, _) = server.published.read().await.snapshot();
-        supersede_rebuild(&assembled, "pub fn lantern1() {}\n".to_owned()).await?;
+        let published = publish_behind(&assembled, "pub fn lantern1() {}\n".to_owned()).await?;
         let stale = tokio::time::timeout(UNWAITED_READ_MAX, waiting)
             .await
-            .map_err(|_| "a superseded capture must wake the waiting read")??;
+            .map_err(|_| "a publication behind the tree must wake the waiting read")??;
         assert_eq!(stale.results.len(), 1);
         assert_eq!(
             captures.load(Ordering::Relaxed),
@@ -9919,11 +9947,12 @@ done
         Ok(())
     }
 
-    /// A capture stopped while it runs wakes a waiting read. The tree that read captures
-    /// next differs from its previous capture, so it answers from the published index
-    /// with `stale_index`.
+    /// A capture that meets another moved file while it runs still publishes what it
+    /// read, and wakes a waiting read. The tree that read captures next differs from its
+    /// previous capture, so it answers from that publication with `stale_index`.
     #[tokio::test]
-    async fn a_capture_stopped_by_moved_bytes_wakes_a_read_that_answers_stale() -> TestResult {
+    async fn a_capture_that_met_moved_bytes_publishes_and_wakes_a_read_that_answers_stale()
+    -> TestResult {
         use std::future::{Future as _, poll_fn};
         use std::task::Poll;
 
@@ -9941,19 +9970,19 @@ done
             captured_tree(&root, current)
         });
 
-        let mut waiting = Box::pin(search_symbols(server, "beacon"));
+        let mut waiting = Box::pin(search_symbols(server, "lantern0"));
         poll_fn(|context| {
             assert!(waiting.as_mut().poll(context).is_pending());
             Poll::Ready(())
         })
         .await;
         assert_eq!(captures.load(Ordering::Relaxed), 1);
-        let (published, _) = server.published.read().await.snapshot();
-
         let validation = Arc::clone(&server.validation);
+        let request = server.validation.take_pending();
+        let epoch = request.epoch;
         let outcome = rebuild_workspace(
             &assembled.context,
-            server.validation.take_pending(),
+            request,
             move |root: &std::path::Path, limits, request: &RebuildRequest| {
                 fs::write(root.join("other.rs"), "pub fn other() {}\n")
                     .expect("the later source must land");
@@ -9961,19 +9990,23 @@ done
                 validation.observe_paths([path])?;
                 let candidate = build_workspace_candidate(root, limits, request)?;
                 assert!(
-                    matches!(candidate, WorkspaceCandidate::Superseded),
-                    "the capture stops before it builds a candidate"
+                    matches!(candidate, WorkspaceCandidate::Stable { .. }),
+                    "the capture runs to its end"
                 );
                 Ok(candidate)
             },
         )
         .await?;
-        assert_eq!(outcome, RebuildOutcome::Superseded);
-        assert_eq!(server.published.read().await.current.epoch, published.epoch);
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let (published, _) = server.published.read().await.snapshot();
+        assert_eq!(
+            published.epoch, epoch,
+            "the capture publishes its own epoch"
+        );
 
         let stale = tokio::time::timeout(UNWAITED_READ_MAX, waiting)
             .await
-            .map_err(|_| "a stopped capture must wake the waiting read")??;
+            .map_err(|_| "a publication behind the tree must wake the waiting read")??;
         assert_eq!(stale.results.len(), 1);
         assert_eq!(
             captures.load(Ordering::Relaxed),
@@ -10037,7 +10070,7 @@ done
         server
             .validation
             .observe_paths([CoreProjectPath::new("lib.rs")?])?;
-        supersede_rebuild(&assembled, "pub fn lantern1() {}\n".to_owned()).await?;
+        publish_behind(&assembled, "pub fn lantern1() {}\n".to_owned()).await?;
         super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"0ms\"\n")?;
 
         let error = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
