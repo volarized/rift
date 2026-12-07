@@ -83,7 +83,7 @@ pub(super) fn prepare(
         return super::PreparedModule::default();
     };
     let (mut closed, mut routes) = (true, shared::Routes::default());
-    let (mut anchors, mut macro_items, mut expansions) = Default::default();
+    let (mut anchors, mut macro_items, mut expansions, mut rest) = Default::default();
     let (mut requested, mut globs) = (Vec::new(), reexports::Globs::default());
     let mut declaring = BTreeMap::<String, Vec<(String, Declaring)>>::new();
     while let Some((path, namespace, directory, scope, library)) = pending.pop_front() {
@@ -118,7 +118,7 @@ pub(super) fn prepare(
             statics,
             &configuration,
             (&mut anchors, &mut macro_items, &mut expansions),
-            (&mut requested, &mut globs),
+            (&mut requested, &mut globs, &mut rest),
         );
         if !queue_module_children(
             input.namespace(),
@@ -158,7 +158,7 @@ pub(super) fn prepare(
         rust_modules,
         shared_rust_modules,
         outside_modules: target_paths(input, &inventory, &originals, &assigned, closed),
-        ..Default::default()
+        ..rest
     };
     thread_locals::retain_public(&mut prepared);
     module_sources::retain(input, &inventory, &declaring, &admitted, &mut prepared);
@@ -211,6 +211,7 @@ fn original_file<'a, 'source>(
 }
 
 /// Retains one file's ordinary and verified macro declarations before collecting exports.
+/// `rest` receives the products that no later step of the walk reads.
 fn retain_file_declarations(
     (input, file, namespace, admitted): (
         &ModulePlacementInput<'_>,
@@ -228,12 +229,18 @@ fn retain_file_declarations(
         &mut BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
         &mut BTreeMap<SymbolFqdn, super::RustMacroExpansion>,
     ),
-    (requested, globs): (
+    (requested, globs, rest): (
         &mut Vec<(Vec<String>, macros::Export)>,
         &mut reexports::Globs,
+        &mut super::PreparedModule,
     ),
 ) {
     let declared = file_anchors(input, file.syntax, namespace, admitted);
+    let scopes = shadowed_scopes(file.syntax, admitted.1);
+    if !scopes.is_empty() {
+        let path = file.path.as_str().to_owned();
+        rest.rust_replaced_scopes.insert(path, scopes);
+    }
     let mut declared = super::retain_valid_declarations(input, file, declared);
     let mut retained = thread_locals::retain(input, namespace, file, statics, &mut declared);
     let types = macro_types::collect(file, configuration, input.syntax());

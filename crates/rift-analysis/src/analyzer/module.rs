@@ -80,6 +80,8 @@ pub(crate) struct PreparedModule {
     pub(crate) rust_macro_items: BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
     /// Invocation and selected definition of each declaration a local Rust macro generated.
     pub(crate) rust_macro_expansions: BTreeMap<SymbolFqdn, RustMacroExpansion>,
+    /// Scopes of each Rust file where its crate replaces a prelude attribute macro.
+    pub(crate) rust_replaced_scopes: BTreeMap<String, Vec<rift_syntax::ByteRange>>,
     /// Separate logical Rust owners of the same checked physical source.
     pub(crate) shared_rust_modules: BTreeMap<String, Vec<rust::SharedRustModule>>,
     pub(crate) public_names: BTreeMap<String, BTreeSet<String>>,
@@ -284,6 +286,7 @@ fn finish_context(
     prepared.rust_module_sources = rust.rust_module_sources;
     prepared.rust_macro_items = rust.rust_macro_items;
     prepared.rust_macro_expansions = rust.rust_macro_expansions;
+    prepared.rust_replaced_scopes = rust.rust_replaced_scopes;
     prepared.public_names.extend(rust.public_names);
     prepared.shared_rust_modules = rust.shared_rust_modules;
     prepared.exports.extend(rust.exports);

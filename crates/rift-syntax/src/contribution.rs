@@ -644,6 +644,8 @@ pub struct DocumentPlacement {
     module_path: Vec<String>,
     aliases: Vec<PlacedAlias>,
     logical_declarations: BTreeMap<String, LogicalDeclaration>,
+    /// Sorted disjoint Rust scopes where the crate replaces a prelude attribute macro.
+    rust_replaced_scopes: Vec<crate::ByteRange>,
 }
 
 impl DocumentPlacement {
@@ -664,6 +666,7 @@ impl DocumentPlacement {
             module_path: Vec::new(),
             aliases: Vec::new(),
             logical_declarations: BTreeMap::new(),
+            rust_replaced_scopes: Vec::new(),
         }
     }
 
@@ -910,6 +913,25 @@ impl DocumentPlacement {
             .map_or_else(Vec::new, |module| module.path().module().to_vec());
         self.module = module.filter(|_| !self.module_path.is_empty());
         self
+    }
+
+    /// Supplies the sorted disjoint Rust scopes where this placement's crate replaces a
+    /// prelude attribute macro, so the attributed item expands there.
+    #[must_use]
+    pub fn with_rust_replaced_scopes(mut self, scopes: Vec<crate::ByteRange>) -> Self {
+        self.rust_replaced_scopes = scopes;
+        self
+    }
+
+    /// Whether a scope where a replaced prelude attribute expands encloses `range`. An
+    /// item the expansion adds can take any name there, so reads inside are unproved.
+    #[must_use]
+    pub fn rust_replaced_scope_encloses(&self, range: crate::ByteRange) -> bool {
+        self.rust_replaced_scopes
+            .partition_point(|scope| scope.start <= range.start)
+            .checked_sub(1)
+            .and_then(|index| self.rust_replaced_scopes.get(index))
+            .is_some_and(|scope| scope.encloses(range))
     }
 
     /// The established module of the document.

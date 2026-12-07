@@ -22,6 +22,15 @@ use crate::static_resolution::{
     admitted_facts,
 };
 
+/// Whether no local binding can be proved to hold the value read at `read`: it lies in
+/// an inactive or unsupported region, or in a scope where a replaced prelude attribute
+/// expands and an added item can take the name.
+fn unproved_read(file: &File<'_>, read: ByteRange, work: &mut Work) -> bool {
+    file.conditional(read, work)
+        || file.blocked(read.start, work)
+        || file.document.placement.rust_replaced_scope_encloses(read)
+}
+
 pub(super) enum ReceiverOwner<'source> {
     Target(Target<'source>),
     TypePath(ByteRange),
@@ -237,7 +246,7 @@ impl<'source> Index<'source> {
             let Some(name) = file.text(read) else {
                 continue;
             };
-            if file.conditional(read, work) || file.blocked(read.start, work) {
+            if unproved_read(file, read, work) {
                 continue;
             }
             let Binding::Found(binding) = file.binding(name, read.start, is_value_binding, work)
