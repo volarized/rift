@@ -107,9 +107,13 @@ impl Placement {
     }
 }
 
+/// Each fixture's module and its exported `outside`, the only declarations public in the entry:
+/// a namespace that is not exported keeps itself and every member private to the module.
+const EXPORTED: [&str; 2] = ["", "#outside"];
+
 /// The declarations a fixture should publish, each named by its identity after the module and
 /// located by its unique written source.
-fn expected(source: &str, public: bool, rows: &[(&str, &str)]) -> Vec<Declaration> {
+fn expected(source: &str, entry: bool, rows: &[(&str, &str)]) -> Vec<Declaration> {
     let mut declarations = rows
         .iter()
         .map(|(identity, written)| {
@@ -117,7 +121,7 @@ fn expected(source: &str, public: bool, rows: &[(&str, &str)]) -> Vec<Declaratio
             assert_eq!(source.matches(written).count(), 1, "unique: {written}");
             (
                 (*identity).to_owned(),
-                public,
+                entry && EXPORTED.contains(identity),
                 u64::try_from(start).expect("source offset"),
                 u64::try_from(start + written.len()).expect("source offset"),
                 (*written).to_owned(),

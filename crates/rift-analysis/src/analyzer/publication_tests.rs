@@ -34,6 +34,7 @@ mod rust_module_declarations;
 mod rust_root_imports;
 mod rust_thread_locals;
 mod stub_wheels;
+mod typescript_module_exports;
 mod value_parameters;
 
 fn publication(

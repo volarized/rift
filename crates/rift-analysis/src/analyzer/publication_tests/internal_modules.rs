@@ -2211,7 +2211,7 @@ fn checked_compound_argument_preserves_the_property_and_bare_value_read() {
     }
 }
 
-fn entry_callback_locals_1666(extension: &str, language: &str, plain_public: bool) {
+fn entry_callback_locals_1666(extension: &str, language: &str) {
     const SOURCE: &str = concat!(
         "[1].forEach(() => { const marker = prepare(); void marker; });\n",
         "[2].forEach(() => { const marker = prepare(); void marker; });\n",
@@ -2270,7 +2270,7 @@ fn entry_callback_locals_1666(extension: &str, language: &str, plain_public: boo
         .collect::<Vec<_>>();
     for (name, written, public) in [
         ("marker", "marker = 7", true),
-        ("plain", "plain = 8", plain_public),
+        ("plain", "plain = 8", false),
     ] {
         let start =
             u64::try_from(SOURCE.find(written).expect("top-level binding")).expect("source offset");
@@ -2325,15 +2325,15 @@ fn assert_entry_callback_owners_1666(analysis: &PackageAnalysis, module: &str, s
 
 #[test]
 fn typescript_entry_callback_locals_1666() {
-    entry_callback_locals_1666("ts", "typescript", true);
+    entry_callback_locals_1666("ts", "typescript");
 }
 
 #[test]
 fn tsx_entry_callback_locals_1666() {
-    entry_callback_locals_1666("tsx", "typescript:tsx", true);
+    entry_callback_locals_1666("tsx", "typescript:tsx");
 }
 
 #[test]
 fn javascript_entry_callback_locals_1666() {
-    entry_callback_locals_1666("js", "javascript", false);
+    entry_callback_locals_1666("js", "javascript");
 }
