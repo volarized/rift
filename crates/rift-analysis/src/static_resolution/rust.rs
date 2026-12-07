@@ -1381,7 +1381,7 @@ impl<'source> Namespaces<'source> {
         // admitted.
         match binding_module {
             Some(module) => {
-                let (_, declared) = path.split_last()?;
+                let declared = declaration_namespace(&path, target)?;
                 ((1..=declared.len()).all(|length| !self.module_unavailable(&declared[..length]))
                     && namespace_visible(module, declared, target.symbol.visibility.as_deref()))
                 .then_some(target)
@@ -1406,7 +1406,7 @@ impl<'source> Namespaces<'source> {
         target: Target<'source>,
         work: &mut Work,
     ) -> bool {
-        let Some((_, target_namespace)) = path.split_last() else {
+        let Some(target_namespace) = declaration_namespace(path, target) else {
             return false;
         };
         let Some(source) = self.module(file, position, work) else {
@@ -2247,6 +2247,19 @@ fn is_value_binding(kind: StaticBindingKind) -> bool {
             | StaticBindingKind::RustReceiver { .. }
             | StaticBindingKind::RustValue { .. }
     )
+}
+
+/// A variant inherits visibility in its enum's module, rather than in the enum path.
+fn declaration_namespace<'path>(
+    path: &'path [String],
+    target: Target<'_>,
+) -> Option<&'path [String]> {
+    let (_, namespace) = path.split_last()?;
+    if target.symbol.kinds.contains(&SymbolKind::Variant) {
+        namespace.split_last().map(|(_, module)| module)
+    } else {
+        Some(namespace)
+    }
 }
 
 fn namespace_visible(source: &[String], namespace: &[String], visibility: Option<&str>) -> bool {

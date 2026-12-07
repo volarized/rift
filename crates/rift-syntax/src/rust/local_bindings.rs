@@ -11,12 +11,14 @@ use crate::{
     ByteRange, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind, SyntaxElement, SyntaxSymbol,
 };
 
+use super::RustGrammarField;
+
 /// The physical identifier of a supported let statement or value parameter.
 pub(super) fn pattern(item: Node<'_>) -> Option<Node<'_>> {
     if item.has_error() {
         return None;
     }
-    if item.kind_id() == K::ShorthandFieldIdentifier.id() {
+    if item.kind_id() == K::ShorthandFieldIdentifier.id() || item.kind_id() == K::Identifier.id() {
         return Some(item);
     }
     if matches!(
@@ -37,6 +39,64 @@ pub(super) fn pattern(item: Node<'_>) -> Option<Node<'_>> {
         _ => false,
     };
     (eligible && pattern.kind_id() == K::Identifier.id()).then_some(pattern)
+}
+
+/// A tuple element uses the existing pattern facts for availability and lexical scope.
+pub(super) fn tuple_name<'source>(
+    visited: Visited<'_, '_>,
+    source: &'source str,
+) -> Option<&'source str> {
+    let mut pattern = visited;
+    let mut parent = pattern.parent()?;
+    let mut tuple = false;
+    loop {
+        match parent.syntax_element().kind_id() {
+            kind if kind == K::TuplePattern.id() => tuple = true,
+            kind if kind == K::RefPattern.id()
+                || kind == K::MutPattern.id()
+                || kind == K::ReferencePattern.id() => {}
+            kind if kind == K::TupleStructPattern.id()
+                && parent
+                    .syntax_element()
+                    .child_by_field_name(RustGrammarField::Type.as_str())
+                    != Some(pattern.syntax_element()) => {}
+            _ => break,
+        }
+        pattern = parent;
+        parent = pattern.parent()?;
+    }
+    if !tuple {
+        return None;
+    }
+    let name = source.get(visited.syntax_element().byte_range())?;
+    if !plain_name(name) {
+        return None;
+    }
+    let item = parent.syntax_element();
+    if item.has_error() {
+        return None;
+    }
+    match K::from_id(item.kind_id()) {
+        Some(K::LetDeclaration | K::LetCondition | K::Parameter | K::ForExpression)
+            if item.child_by_field_name(RustGrammarField::Pattern.as_str())
+                == Some(pattern.syntax_element()) => {}
+        Some(K::ClosureParameters) => {}
+        // The match wrapper's pattern is an unnamed child in the Rust grammar.
+        Some(K::MatchPattern)
+            if parent
+                .parent()
+                .is_some_and(|arm| arm.syntax_element().kind_id() == K::MatchArm.id()) => {}
+        _ => return None,
+    }
+    let mut ancestor = Some(parent);
+    while let Some(outer) = ancestor {
+        match K::from_id(outer.syntax_element().kind_id()) {
+            Some(K::FunctionItem) => return Some(name),
+            Some(K::AsyncBlock | K::ConstBlock | K::ConstItem | K::StaticItem) => return None,
+            _ => ancestor = outer.parent(),
+        }
+    }
+    None
 }
 
 /// The written `self` token, including the token in a typed receiver.
@@ -493,10 +553,12 @@ fn prepare_direct_reads(
         .iter()
         .filter(|read| !read.pattern)
         .map(|read| read.range);
-    let binary = elements.iter().filter_map(|element| {
+    let operators = elements.iter().filter_map(|element| {
         let parent = elements.get(element.parent?)?;
-        (K::Identifier.matches(element.kind) && K::BinaryExpression.matches(parent.kind))
-            .then_some(element.range)
+        (K::Identifier.matches(element.kind)
+            && (K::BinaryExpression.matches(parent.kind)
+                || K::UnaryExpression.matches(parent.kind)))
+        .then_some(element.range)
     });
     let match_values = elements.iter().filter_map(|element| {
         let parent = elements.get(element.parent?)?;
@@ -507,7 +569,7 @@ fn prepare_direct_reads(
         .then_some(element.range)
     });
     let reads = direct
-        .chain(binary)
+        .chain(operators)
         .chain(match_values)
         .filter(|&range| {
             source_name(source, Some(range)).is_some_and(|name| retained.contains(name))

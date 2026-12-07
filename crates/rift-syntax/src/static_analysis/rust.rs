@@ -64,7 +64,7 @@ pub(super) struct Kinds {
     parameter: u16,
     closure_parameters: u16,
     parameters: u16,
-    conditional: [u16; 4],
+    conditional: [u16; 5],
     attribute: u16,
     inner_attribute: u16,
     impl_item: u16,
@@ -157,6 +157,7 @@ fn resolve_kinds() -> Kinds {
             K::MatchArm,
             K::ForExpression,
             K::IfExpression,
+            K::WhileExpression,
         ]
         .map(K::id),
         attribute: id(K::AttributeItem),
