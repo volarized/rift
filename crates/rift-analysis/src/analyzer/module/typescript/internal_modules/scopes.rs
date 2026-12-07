@@ -49,8 +49,9 @@ enum Scope {
 }
 
 /// Separates physical lexical groups by their first declaration ordinal. With `one_function`,
-/// only names whose declarations share a function (including its nested shadows)
-/// or the module qualify.
+/// only names whose declarations share one owner qualify: their container, which is any
+/// declaration with a body (a function, method, namespace, class or initializer) holding them
+/// at any callback depth, or for a module name the module.
 pub(in crate::analyzer::module::typescript) fn private_local_identities(
     file: &SelectedFile<'_>,
     anchors: &BTreeMap<String, SymbolFqdn>,
@@ -1378,52 +1379,32 @@ impl<'source> FileScopes<'source> {
         (captured == scope && scope != self.source).then_some(scope)
     }
 
-    /// Whether every declaration shares a physical function or the module. The outermost
-    /// declaration's function also owns its same-named shadows inside nested callbacks.
+    /// Whether one owner holds every declaration, so its callbacks' locals split by lexical
+    /// scope. A name's container owns it: any declaration with a body (a function, method,
+    /// namespace, class or initializer), whose body holds the declarations at any callback
+    /// depth. A module name belongs to the module, so locals of sibling module callbacks split
+    /// by lexical scope as they do in an entry module.
     fn share_one_function(&self, syntax: &SyntaxFacts, declarations: &[&SyntaxSymbol]) -> bool {
-        // A named callable owns its sibling callbacks, while anonymous module callbacks
-        // retain their separate physical owners.
-        if declarations
+        let scopes = declarations
+            .iter()
+            .map(|symbol| self.bound.get(&symbol.name_range?).copied())
+            .collect::<Option<Vec<_>>>();
+        let Some(scopes) = scopes else {
+            return false;
+        };
+        let owner = match declarations
             .first()
             .and_then(|symbol| symbol.container.as_deref())
-            .is_some_and(|container| {
-                syntax.symbols().iter().any(|owner| {
-                    owner.qualified_name == container
-                        && owner.kinds.contains(&SymbolKind::Callable)
-                        && owner.body_range.is_some()
-                        && declarations.iter().all(|symbol| {
-                            symbol
-                                .name_range
-                                .and_then(|name| self.bound.get(&name))
-                                .is_some_and(|scope| owner.item_range.encloses(*scope))
-                        })
-                })
-            })
         {
-            return true;
-        }
-        let facts = syntax.static_facts();
-        let anchor = declarations
-            .iter()
-            .filter_map(|symbol| self.bound.get(&symbol.name_range?))
-            .max_by_key(|scope| scope.end - scope.start)
-            .copied();
-        let owner = |symbol: &SyntaxSymbol| {
-            let scope = *self.bound.get(&symbol.name_range?)?;
-            let facts = facts?;
-            facts
-                .function_scopes()
+            Some(container) => syntax
+                .symbols()
                 .iter()
-                .copied()
-                .chain(facts.function_values().iter().map(|(_, scope)| *scope))
-                .filter(|function| {
-                    function.encloses(scope)
-                        && anchor.is_none_or(|anchor| function.encloses(anchor))
-                })
-                .min_by_key(|function| function.end - function.start)
+                .filter(|owner| owner.qualified_name == container && owner.body_range.is_some())
+                .map(|owner| owner.item_range)
+                .find(|owner| scopes.iter().all(|scope| owner.encloses(*scope))),
+            None => Some(self.source),
         };
-        let first = declarations.first().and_then(|symbol| owner(symbol));
-        declarations.iter().all(|symbol| owner(symbol) == first)
+        owner.is_some_and(|owner| scopes.iter().all(|scope| owner.encloses(*scope)))
     }
 
     fn lexical_groups(

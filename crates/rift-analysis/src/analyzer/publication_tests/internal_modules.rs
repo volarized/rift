@@ -773,12 +773,83 @@ function build() { if (cond) return { part: 1 }; return { part: 2 } }
 module.exports = { A, B, F };
 ";
 
+type CallbackLocalRow = (String, bool, bool, Option<String>, u64, u64, String);
+
+/// Exact identity, privacy, ownership, range, and source of each callback local.
+fn local_rows(analysis: &PackageAnalysis, module: &str, name: &str) -> Vec<CallbackLocalRow> {
+    let publication = analysis.publication();
+    let mut rows = publication
+        .declarations
+        .iter()
+        .filter_map(|row| {
+            let path = spelled(row.symbol.as_str());
+            let last = path.last()?;
+            (path.len() == 2 && path[0] == module && last.split('#').next() == Some(name)).then(
+                || {
+                    let object = publication
+                        .objects
+                        .iter()
+                        .find(|object| object.fqdn.as_ref() == Some(&row.symbol))
+                        .expect("local object");
+                    assert!(row.source_complete);
+                    (
+                        last.clone(),
+                        row.public,
+                        object.document_local,
+                        object.container.as_ref().map(|id| id.as_str().to_owned()),
+                        row.range.start,
+                        row.range.end,
+                        row.source.clone(),
+                    )
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
+fn expected_helper_rows(module: &str) -> Vec<CallbackLocalRow> {
+    vec![
+        (
+            "helper#0".into(),
+            false,
+            true,
+            Some(format!(
+                "rift://symbol/npm/beacon/~/javascript/{module}#$callback%230"
+            )),
+            17,
+            37,
+            "function helper() {}".into(),
+        ),
+        (
+            "helper#1".into(),
+            false,
+            true,
+            Some(format!(
+                "rift://symbol/npm/beacon/~/javascript/{module}#$callback%231"
+            )),
+            63,
+            73,
+            "helper = 1".into(),
+        ),
+    ]
+}
+
 #[test]
-fn a_name_declared_in_several_scopes_takes_no_identity() {
+fn sibling_module_callbacks_give_their_locals_entry_identities() {
     let analysis = analyze(MAIN, &[("index.js", ""), ("lib/k.js", REPEATED)]);
+    assert_eq!(
+        local_rows(&analysis, "beacon/lib/k.js", "helper"),
+        expected_helper_rows("beacon/lib/k.js")
+    );
+    let entry = analyze(MAIN, &[("index.js", REPEATED)]);
+    assert_eq!(
+        local_rows(&entry, "beacon", "helper"),
+        expected_helper_rows("beacon")
+    );
     let counted = counted(&analysis, "beacon/lib/k.js");
     for name in [
-        "helper",
         "dup",
         "dup/secret",
         "dup/block",
@@ -805,7 +876,7 @@ fn a_name_declared_in_several_scopes_takes_no_identity() {
     ] {
         assert_eq!(counted.get(name), Some(&count), "{name} {counted:?}");
     }
-    for name in ["helper", "dup", "secret", "block", "s"] {
+    for name in ["dup", "secret", "block", "s"] {
         assert!(
             analysis
                 .publication()
@@ -1616,7 +1687,7 @@ fn repeated_typescript_bindings_keep_their_admitted_callback_scopes() {
         .collect::<Vec<_>>();
     assert_eq!(markers.len(), 2);
     let mut owners = BTreeSet::new();
-    for (ordinal, spelling) in ["const marker = prepare()", "const marker = prepare() + 1"]
+    for (ordinal, spelling) in ["marker = prepare()", "marker = prepare() + 1"]
         .into_iter()
         .enumerate()
     {
@@ -1697,7 +1768,7 @@ suite(() => {
         .into_iter()
         .enumerate()
     {
-        let written = format!("const marker = {expression}");
+        let written = format!("marker = {expression}");
         let expected = format!("marker#{ordinal}");
         let (object, id) = bindings
             .iter()
@@ -1749,13 +1820,16 @@ suite(() => {
 }
 
 #[test]
-fn repeated_typescript_bindings_refuse_incomplete_callback_groups() {
+fn repeated_typescript_bindings_take_entry_identities_in_every_callback_group() {
     let missing_owner = CALLBACK_BINDINGS.replace("prepare() + 1", "4");
     let unsupported = CALLBACK_BINDINGS.replace(
         "const marker = prepare() + 1; return marker;",
         "function marker() { return prepare() + 1; } return marker();",
     );
-    for source in [&missing_owner, &unsupported] {
+    for (source, second) in [
+        (&missing_owner, "marker = 4"),
+        (&unsupported, "function marker() { return prepare() + 1; }"),
+    ] {
         let found = analyze(
             CALLBACK_MANIFEST,
             &[
@@ -1763,13 +1837,41 @@ fn repeated_typescript_bindings_refuse_incomplete_callback_groups() {
                 ("lib/check.ts", source),
             ],
         );
-        assert!(
-            found
-                .publication()
-                .objects
-                .iter()
-                .all(|object| object.name != "marker" || object.fqdn.is_none())
+        let expected = |module: &str| {
+            [("marker#0", "marker = prepare()"), ("marker#1", second)]
+                .into_iter()
+                .enumerate()
+                .map(|(ordinal, (identity, written))| {
+                    let start = u64::try_from(source.find(written).expect("written binding"))
+                        .expect("source offset");
+                    let end = start + u64::try_from(written.len()).expect("source length");
+                    (
+                        identity.to_owned(),
+                        false,
+                        true,
+                        Some(format!(
+                            "rift://symbol/npm/beacon/~/typescript/{module}#$callback%23{}",
+                            ordinal + 1
+                        )),
+                        start,
+                        end,
+                        written.to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            local_rows(&found, "beacon/lib/check.ts", "marker"),
+            expected("beacon/lib/check.ts")
         );
+        let entry = analyze(
+            r#"{"name":"beacon","version":"1.0.0","main":"./index.js","types":"./lib/check.ts","type":"module"}"#,
+            &[
+                ("index.js", "export function prepare() { return 3; }"),
+                ("lib/check.ts", source),
+            ],
+        );
+        assert_eq!(local_rows(&entry, "beacon", "marker"), expected("beacon"));
     }
 }
 
@@ -2107,4 +2209,131 @@ fn checked_compound_argument_preserves_the_property_and_bare_value_read() {
                 || !row.source.starts_with("plugins:")
         }));
     }
+}
+
+fn entry_callback_locals_1666(extension: &str, language: &str) {
+    const SOURCE: &str = concat!(
+        "[1].forEach(() => { const marker = prepare(); void marker; });\n",
+        "[2].forEach(() => { const marker = prepare(); void marker; });\n",
+        "export const marker = 7;\n",
+        "const plain = 8;\n",
+    );
+    let file = format!("index.{extension}");
+    let manifest = format!(
+        r#"{{"name":"beacon","version":"1.0.0","main":"{file}","types":"{file}","type":"module"}}"#
+    );
+    let result = analyze(&manifest, &[(&file, SOURCE)]);
+    let graph = result.publication();
+    graph.validate_facts().expect("valid callback locals");
+    let module = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+    let mut actual = graph
+        .objects
+        .iter()
+        .filter(|object| matches!(object.name.as_str(), "marker" | "plain"))
+        .map(|object| {
+            let identity = object.fqdn.as_ref().expect("local identity");
+            let rows = graph
+                .declarations
+                .iter()
+                .filter(|row| row.symbol == *identity)
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 1);
+            let row = rows[0];
+            assert!(row.source_complete);
+            (
+                identity.as_str().to_owned(),
+                object.document_local,
+                object.container.as_ref().map(|id| id.as_str().to_owned()),
+                row.public,
+                row.range.start,
+                row.range.end,
+                row.source.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    actual.sort();
+    let mut expected = SOURCE
+        .match_indices("marker = prepare()")
+        .enumerate()
+        .map(|(ordinal, (start, written))| {
+            let start = u64::try_from(start).expect("source offset");
+            (
+                format!("{module}#marker%23{ordinal}"),
+                true,
+                Some(format!("{module}#$callback%23{ordinal}")),
+                false,
+                start,
+                start + u64::try_from(written.len()).expect("source length"),
+                written.to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (name, written, public) in [
+        ("marker", "marker = 7", true),
+        ("plain", "plain = 8", false),
+    ] {
+        let start =
+            u64::try_from(SOURCE.find(written).expect("top-level binding")).expect("source offset");
+        expected.push((
+            format!("{module}#{name}"),
+            false,
+            None,
+            public,
+            start,
+            start + u64::try_from(written.len()).expect("source length"),
+            written.to_owned(),
+        ));
+    }
+    expected.sort();
+    assert_eq!(actual, expected);
+    assert_entry_callback_owners_1666(&result, &module, SOURCE);
+}
+
+fn assert_entry_callback_owners_1666(analysis: &PackageAnalysis, module: &str, source: &str) {
+    let graph = analysis.publication();
+    for ordinal in 0..2 {
+        let owner = format!("{module}#$callback%23{ordinal}");
+        let written = "() => { const marker = prepare(); void marker; }";
+        let start = source
+            .match_indices(written)
+            .nth(ordinal)
+            .expect("written callback")
+            .0;
+        let start = u64::try_from(start).expect("source offset");
+        let rows = graph
+            .declarations
+            .iter()
+            .filter(|row| row.symbol.as_str() == owner)
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (
+                rows[0].range.start,
+                rows[0].range.end,
+                rows[0].source.as_str(),
+                rows[0].public
+            ),
+            (
+                start,
+                start + u64::try_from(written.len()).expect("source length"),
+                written,
+                false
+            )
+        );
+    }
+}
+
+#[test]
+fn typescript_entry_callback_locals_1666() {
+    entry_callback_locals_1666("ts", "typescript");
+}
+
+#[test]
+fn tsx_entry_callback_locals_1666() {
+    entry_callback_locals_1666("tsx", "typescript:tsx");
+}
+
+#[test]
+fn javascript_entry_callback_locals_1666() {
+    entry_callback_locals_1666("js", "javascript");
 }

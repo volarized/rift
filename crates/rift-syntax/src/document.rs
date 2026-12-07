@@ -143,6 +143,9 @@ pub struct SyntaxSymbol {
     pub python_overload: Option<PythonOverload>,
     /// Whether a Rust impl self type has a structural, rather than path, syntax.
     pub rust_structural_impl: bool,
+    /// Whether an ECMAScript declaration stands in an ambient module or namespace body that
+    /// exports each of its declarations implicitly: one with no export list or assignment.
+    pub ecmascript_implicit_export: bool,
 }
 
 impl SyntaxSymbol {
@@ -1047,6 +1050,7 @@ impl SyntaxFacts {
             module_path: None,
             python_overload: None,
             rust_structural_impl: false,
+            ecmascript_implicit_export: false,
         })
     }
 
@@ -1369,6 +1373,7 @@ mod tests {
             module_path: None,
             python_overload: None,
             rust_structural_impl: false,
+            ecmascript_implicit_export: false,
         }
     }
 
