@@ -375,9 +375,10 @@ pub(super) fn prepare(
     if !symbols.iter().any(SyntaxSymbol::is_rust_local_binding) {
         return;
     }
-    let opaque_file = facts.rust_uses().iter().any(|import| import.glob)
-        || !facts.rust_root_macro_calls().is_empty();
+    let opaque_file = !facts.rust_root_macro_calls().is_empty();
+    let has_globs = facts.rust_uses().iter().any(|import| import.glob);
     let established_explicit = opaque_file
+        || has_globs
         || !facts.unsupported_bindings().is_empty()
         || !facts.rust_textual_macro_calls().is_empty()
         || facts
@@ -396,7 +397,10 @@ pub(super) fn prepare(
         while let Some(scope) = pending.next_if(|scope| scope.start <= symbol.item_range.start) {
             opaque_end = opaque_end.max(scope.end);
         }
-        if scopes.is_none() || symbol.item_range.end <= opaque_end {
+        if scopes.is_none()
+            || symbol.item_range.end <= opaque_end
+            || (has_globs && glob_scope(symbol, elements, facts))
+        {
             return symbol.is_rust_receiver_binding()
                 || symbol.is_rust_generic_parameter()
                 || symbol.is_rust_explicit_local_binding();
@@ -409,6 +413,38 @@ pub(super) fn prepare(
     if symbols.iter().any(SyntaxSymbol::is_rust_local_binding) {
         prepare_bindings(source, elements, symbols, facts, scopes.is_none());
     }
+}
+
+/// Imports are visible through lexical blocks, but never through a module boundary.
+/// Follow existing parent indices without allocating a scope table for each file.
+fn glob_scope(symbol: &SyntaxSymbol, elements: &[SyntaxElement], facts: &StaticFacts) -> bool {
+    let Some(index) = elements
+        .partition_point(|element| element.range.start <= symbol.item_range.start)
+        .checked_sub(1)
+    else {
+        return true;
+    };
+    let mut current = elements.get(index);
+    while let Some(element) = current {
+        if facts
+            .rust_uses()
+            .iter()
+            .any(|import| import.glob && import.scope == element.range)
+        {
+            return true;
+        }
+        if K::SourceFile.matches(element.kind)
+            || (K::DeclarationList.matches(element.kind)
+                && element
+                    .parent
+                    .and_then(|parent| elements.get(parent))
+                    .is_some_and(|parent| K::ModItem.matches(parent.kind)))
+        {
+            return false;
+        }
+        current = element.parent.and_then(|parent| elements.get(parent));
+    }
+    true
 }
 
 /// Finds the enclosing callable of each opaque operation. A file-level or

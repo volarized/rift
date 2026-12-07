@@ -249,3 +249,59 @@ fn package_rust_custom_attributes_and_derives_keep_expansion_restrictions() {
         assert_eq!(reads(&result, &format!("{ROOT}#choose")), [], "{source}");
     }
 }
+
+#[test]
+fn package_rust_test_module_glob_keeps_parent_locals_and_reads() {
+    let source = format!("{CHOOSE}#[cfg(test)] mod tests {{ use super::*; #[test] fn t() {{}} }}");
+    let result = analyze(&[("src/lib.rs", &source)]);
+    assert_choose(&result, &source, &format!("{ROOT}#choose"));
+    assert_eq!(locals(&result, &format!("{ROOT}/tests#t")), []);
+    assert_eq!(reads(&result, &format!("{ROOT}/tests#t")), []);
+}
+
+#[test]
+fn package_rust_nested_glob_restricts_only_its_own_module() {
+    let source = format!(
+        "{CHOOSE}mod values {{ pub const constant: () = (); }} mod outer {{ fn parent(p: u8) {{ let q = p; q; }} mod inner {{ use crate::values::*; fn guarded() {{ let constant = (); constant; }} mod child {{ fn clear(c: u8) {{ let d = c; d; }} }} }} mod sibling {{ fn clear(s: u8) {{ let t = s; t; }} }} }}"
+    );
+    let result = analyze(&[("src/lib.rs", &source)]);
+    assert_choose(&result, &source, &format!("{ROOT}#choose"));
+    for (module, function, parameter, local) in [
+        ("outer", "parent", "p", "q"),
+        ("outer/inner/child", "clear", "c", "d"),
+        ("outer/sibling", "clear", "s", "t"),
+    ] {
+        let owner = format!("{ROOT}/{module}#{function}");
+        let p = at(&source, &format!("{parameter}: u8"));
+        let l = at(&source, &format!("{local} = {parameter}"));
+        let rp = at(&source, &format!("= {parameter};")) + 2;
+        let rl = at(&source, &format!("; {local};")) + 2;
+        let parameter = format!("{owner}/{parameter}%23parameter0");
+        let local = format!("{owner}/{local}%230");
+        assert_eq!(
+            locals(&result, &owner),
+            [(p, p + 1, parameter.clone()), (l, l + 1, local.clone())]
+        );
+        assert_eq!(
+            reads(&result, &owner),
+            [(rp, rp + 1, parameter), (rl, rl + 1, local)]
+        );
+    }
+    let owner = format!("{ROOT}/outer/inner#guarded");
+    assert_eq!(locals(&result, &owner), []);
+    // Glob-imported constants stay conservative: no local declaration or local read.
+    assert_eq!(reads(&result, &owner), []);
+}
+
+#[test]
+fn package_rust_root_glob_keeps_root_restriction() {
+    let source = format!(
+        "mod values {{ pub const constant: () = (); }} use crate::values::*; fn guarded() {{ let constant = (); constant; }} mod child {{ {CHOOSE} }}"
+    );
+    let result = analyze(&[("src/lib.rs", &source)]);
+    let owner = format!("{ROOT}#guarded");
+    assert_eq!(locals(&result, &owner), []);
+    // Glob-imported constants stay conservative: no local declaration or local read.
+    assert_eq!(reads(&result, &owner), []);
+    assert_choose(&result, &source, &format!("{ROOT}/child#choose"));
+}
