@@ -135,14 +135,19 @@ impl OutputStyle {
             Stream::Stdout => io::stdout().is_terminal(),
             Stream::Stderr => io::stderr().is_terminal(),
         };
-        Self::decide(
+        let style = Self::decide(
             choice,
             format,
             verbosity,
             terminal,
             Platform::CURRENT,
             |name| std::env::var_os(name),
-        )
+        );
+        let term = match stream {
+            Stream::Stdout => console::Term::stdout(),
+            Stream::Stderr => console::Term::stderr(),
+        };
+        crate::progress::with_terminal_width(style, term.size_checked().map(|(_, width)| width))
     }
 }
 

@@ -23,6 +23,7 @@ digest-io.workspace = true
 data-encoding.workspace = true
 clap.workspace = true
 fs4.workspace = true
+console.workspace = true
 indicatif.workspace = true
 jiff.workspace = true
 reqwest.workspace = true

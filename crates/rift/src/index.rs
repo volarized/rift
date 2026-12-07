@@ -632,12 +632,12 @@ impl SyncProgress {
 }
 
 fn running_style() -> ProgressStyle {
-    ProgressStyle::with_template("{msg} {spinner}")
+    ProgressStyle::with_template("{wide_msg} {spinner}")
         .unwrap_or_else(|_| ProgressStyle::default_spinner())
 }
 
 fn finished_style() -> ProgressStyle {
-    ProgressStyle::with_template("{msg}").unwrap_or_else(|_| ProgressStyle::default_spinner())
+    ProgressStyle::with_template("{wide_msg}").unwrap_or_else(|_| ProgressStyle::default_spinner())
 }
 
 /// A count and its noun, singular for one.
@@ -981,6 +981,43 @@ mod tests {
             .iter()
             .map(|line| line.render(style))
             .collect()
+    }
+
+    #[test]
+    fn index_stage_frames_fit_a_fixed_terminal_width() {
+        use crate::progress::tests::RecordingTerminal;
+        use unicode_width::UnicodeWidthStr as _;
+
+        let terminal = RecordingTerminal::new(40);
+        let message = super::stage_line(
+            super::Stage::Source,
+            super::StageState::Running,
+            super::Counts {
+                symbols: 123_456_789,
+                edges: 987_654_321,
+                ..super::Counts::default()
+            },
+        )
+        .render(OutputStyle::plain());
+        for style in [super::running_style(), super::finished_style()] {
+            let bar = indicatif::ProgressBar::new_spinner()
+                .with_style(style)
+                .with_message(message.clone());
+            bar.set_draw_target(indicatif::ProgressDrawTarget::term_like(Box::new(
+                terminal.clone(),
+            )));
+            bar.force_draw();
+            bar.finish_and_clear();
+        }
+        let frames: Vec<_> = terminal
+            .frames()
+            .into_iter()
+            .filter(|frame| !frame.is_empty())
+            .collect();
+        assert!(!frames.is_empty());
+        for frame in frames {
+            assert_eq!(frame.width(), 40, "{frame:?}");
+        }
     }
 
     #[test]
