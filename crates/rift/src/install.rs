@@ -371,25 +371,26 @@ fn merge_omnigent(text: &str, change: Change) -> Result<Merged, MergeError> {
 }
 
 /// The top-level `name` of an Omnigent server file in block style, with its
-/// quotes and trailing comment stripped. `None` when no unindented `name:` key
-/// exists, so a flow mapping or another document shape is refused.
+/// quotes and trailing comment stripped. `None` unless exactly one unindented
+/// `name:` key exists, so a flow mapping or another document shape is refused.
 fn omnigent_server_name(text: &str) -> Option<&str> {
-    text.lines().find_map(|line| {
-        let value = line.strip_prefix("name:")?;
-        if !value.is_empty() && !value.starts_with([' ', '\t']) {
-            return None;
-        }
-        let value = value.split(" #").next().unwrap_or(value).trim();
-        let unquoted = value
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
-            .or_else(|| {
-                value
-                    .strip_prefix('\'')
-                    .and_then(|value| value.strip_suffix('\''))
-            });
-        Some(unquoted.unwrap_or(value))
-    })
+    let mut names = text.lines().filter_map(|line| line.strip_prefix("name:"));
+    let value = names.next()?;
+    // Omnigent keeps the last of repeated keys; a second `name:` is refused
+    // rather than read differently.
+    if names.next().is_some() || !value.is_empty() && !value.starts_with([' ', '\t']) {
+        return None;
+    }
+    let value = value.split(" #").next().unwrap_or(value).trim();
+    let unquoted = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|value| value.strip_suffix('\''))
+        });
+    Some(unquoted.unwrap_or(value))
 }
 
 /// The merged text of a configuration file and what the merge did.
@@ -489,7 +490,7 @@ enum McpShape {
     ServersNotTable(&'static str),
     /// A `/*` comment never closes.
     UnclosedComment,
-    /// An Omnigent server file whose top-level `name` is not `rift`.
+    /// An Omnigent server file without exactly one top-level `name: rift`.
     NotRiftServer,
 }
 
@@ -501,7 +502,9 @@ impl fmt::Display for McpShape {
             }
             Self::ServersNotTable(key) => write!(formatter, "the `{key}` key is not an object"),
             Self::UnclosedComment => formatter.write_str("a `/*` comment never closes"),
-            Self::NotRiftServer => formatter.write_str("the file's top-level `name` is not `rift`"),
+            Self::NotRiftServer => {
+                formatter.write_str("the file does not carry exactly one top-level `name: rift`")
+            }
         }
     }
 }
@@ -1109,12 +1112,14 @@ mod tests {
             "  name: rift\n",
             "{name: rift}\n",
             "# Read me\n",
+            "name: rift\nname: github\n",
+            "name: github\nname: rift\n",
         ] {
             for change in [Change::Write, Change::Remove] {
                 let refused = format.merge(foreign, change).err();
                 assert_eq!(
                     refused.map(|error| error.to_string()),
-                    Some("the file's top-level `name` is not `rift`".to_owned()),
+                    Some("the file does not carry exactly one top-level `name: rift`".to_owned()),
                     "{foreign:?}"
                 );
             }

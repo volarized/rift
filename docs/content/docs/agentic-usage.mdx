@@ -36,8 +36,8 @@ Omnigent keeps one file per server, so for `omnigent` the command writes the who
 `--remove` deletes that file, or the link at that path without its target. In a folder without
 `config.yaml` the command is refused, and so is a `rift.yaml` whose top-level `name` is not `rift`.
 
-Both commands follow symbolic links only to targets inside the folder they
-run in, or inside the folder of an explicit `--path`, and refuse a link that resolves elsewhere.
+Both commands follow symbolic links only to targets inside the folder they run in, or inside the
+folder of an explicit `--path`, and refuse a link that resolves elsewhere.
 
 | Agent | `rift install skill` | `rift install mcp` |
 | --- | --- | --- |
