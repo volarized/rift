@@ -318,7 +318,7 @@ fn prepare_anchors(
     class_members: ScopedIdentityAnchors,
     prepared: &mut PreparedModule,
 ) -> bool {
-    let mut scoped = internal_modules::private_local_identities(file, &anchors);
+    let mut scoped = internal_modules::private_local_identities(file, &anchors, false);
     scoped.extend(class_members);
     if input.release_version().is_some()
         && matches!(

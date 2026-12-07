@@ -95,13 +95,10 @@ pub(super) fn distinct_binding(
             .iter()
             .filter(|other| other.qualified_name == parameter.qualified_name)
             .all(|other| {
-                crate::EcmaScriptSymbolKind::Variable.matches(other.kind)
-                    && other
-                        .name_range
-                        .and_then(|name| {
-                            facts.bindings().iter().find(|binding| binding.name == name)
-                        })
-                        .is_some_and(|binding| binding.scope != scope)
+                other
+                    .name_range
+                    .and_then(|name| facts.bindings().iter().find(|binding| binding.name == name))
+                    .is_some_and(|binding| binding.scope != scope)
             })
     })
 }

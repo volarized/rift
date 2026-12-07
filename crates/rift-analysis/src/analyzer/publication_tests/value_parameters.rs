@@ -1183,3 +1183,186 @@ fn package_javascript_shadow_1619_generator() {
         ],
     );
 }
+
+#[test]
+fn package_typescript_shadow_1620_function() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose(value) { { function value() {} void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("function value() {}", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1620_function() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose(value) { { function value() {} void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("function value() {}", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1620_function() {
+    ecmascript_shadow_publication(
+        2,
+        "export function choose(value) { { function value() {} void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("function value() {}", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1620_class() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose(value) { { class value {} void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("class value {}", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1620_class() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose(value) { { class value {} void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("class value {}", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1620_class() {
+    ecmascript_shadow_publication(
+        2,
+        "export function choose(value) { { class value {} void value; } return value; }",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("class value {}", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 2, "choose/value%231"),
+            ("choose", "value", 3, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1620_module_class() {
+    ecmascript_shadow_publication(
+        0,
+        "const value = 1; { class value {} void value; } export const result = value;",
+        &[
+            ("value = 1", 0, "value%230"),
+            ("class value {}", 0, "value%231"),
+        ],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 3, "value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1620_module_class() {
+    ecmascript_shadow_publication(
+        1,
+        "const value = 1; { class value {} void value; } export const result = value;",
+        &[
+            ("value = 1", 0, "value%230"),
+            ("class value {}", 0, "value%231"),
+        ],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 3, "value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1620_module_class() {
+    ecmascript_shadow_publication(
+        2,
+        "const value = 1; { class value {} void value; } export const result = value;",
+        &[
+            ("value = 1", 0, "value%230"),
+            ("class value {}", 0, "value%231"),
+        ],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 3, "value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_shadow_1620_module_catch() {
+    ecmascript_shadow_publication(
+        0,
+        "const value = 1; try {} catch (value) { void value; } export const result = value;",
+        &[("value = 1", 0, "value%230"), ("value", 1, "value%231")],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 3, "value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_shadow_1620_module_catch() {
+    ecmascript_shadow_publication(
+        1,
+        "const value = 1; try {} catch (value) { void value; } export const result = value;",
+        &[("value = 1", 0, "value%230"), ("value", 1, "value%231")],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 3, "value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_shadow_1620_module_catch() {
+    ecmascript_shadow_publication(
+        2,
+        "const value = 1; try {} catch (value) { void value; } export const result = value;",
+        &[("value = 1", 0, "value%230"), ("value", 1, "value%231")],
+        &[
+            ("", "value", 2, "value%231"),
+            ("result", "value", 3, "value%230"),
+        ],
+    );
+}

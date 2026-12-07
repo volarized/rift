@@ -142,15 +142,7 @@ fn module_scoped_anchors(
     let lexical = scopes.withheld_lexical_bindings(file, &withheld, anchors);
     let mut physical = scopes.literal_properties(file, &withheld, anchors);
     physical.extend(lexical);
-    physical.extend(
-        private_local_identities(file, anchors)
-            .into_iter()
-            .filter(|(name, _)| {
-                file.syntax.symbols().iter().any(|symbol| {
-                    symbol.qualified_name == *name && symbol.is_ecmascript_parameter()
-                })
-            }),
-    );
+    physical.extend(private_local_identities(file, anchors, true));
     physical.extend(arguments);
     if input.release_version().is_some() {
         physical.extend(scopes.withheld_private_return_functions(file, &withheld, anchors));
