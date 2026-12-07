@@ -21,8 +21,8 @@ pub(super) struct Scope {
     complete: bool,
     registry_cfg_if: bool,
     standard: Standard,
-    /// Prelude macros that textual macro definitions in this scope, or the crate root's
-    /// `extern crate` items, replace. Unknown effects keep the names already known.
+    /// Prelude macros that textual macro definitions in this scope replace. Unknown
+    /// effects keep the names already known.
     prelude: RustPreludeMacros,
 }
 
@@ -113,18 +113,21 @@ impl Scope {
         };
         Self {
             standard,
-            prelude: file.syntax.static_facts().map_or(
-                RustPreludeMacros::NONE,
-                rift_syntax::StaticFacts::rust_crate_prelude,
-            ),
             ..Self::default()
         }
     }
 
-    /// Prelude macros that textual macro definitions in this scope, or the crate
-    /// root's `extern crate` items, replace.
+    /// Prelude macros that textual macro definitions in this scope replace.
     pub(super) fn prelude_macros(&self) -> RustPreludeMacros {
         self.prelude
+    }
+
+    /// An empty scope that keeps only the prelude macros textual definitions replace.
+    fn textual(prelude: RustPreludeMacros) -> Self {
+        Self {
+            prelude,
+            ..Self::default()
+        }
     }
 
     /// Records a `macro_rules!` definition whose item the scope does not keep.
@@ -560,6 +563,16 @@ pub(super) fn configured_with_flags(
     }
 }
 
+/// Whether the attributes of a module item name `macro_use`, possibly under `cfg_attr`.
+fn writes_macro_use(tokens: &scope::Tokens<'_>, symbol: &SyntaxSymbol) -> bool {
+    tokens
+        .range(ByteRange {
+            start: symbol.range.start,
+            end: symbol.item_range.start,
+        })
+        .is_some_and(|prefix| prefix.contains(&RustAttribute::MACRO_USE))
+}
+
 fn macro_use(
     tokens: &scope::Tokens<'_>,
     symbol: &SyntaxSymbol,
@@ -964,8 +977,12 @@ impl Context<'_, '_> {
         tokens
     }
 
+    /// Applies a module item's `macro_use` to the textual scope after it. A module that
+    /// may import macros, under `cfg_attr` too, adds the prelude macros it exports, or
+    /// every prelude macro when its exports are not proved.
     fn import_module(
         &self,
+        file: &SelectedFile<'_>,
         symbol: &SyntaxSymbol,
         child: Option<&str>,
         tokens: Option<&scope::Tokens<'_>>,
@@ -973,21 +990,33 @@ impl Context<'_, '_> {
     ) {
         let imported =
             tokens.and_then(|tokens| macro_use(tokens, symbol, self.library, self.depth_max));
-        if imported == Some(true) {
-            if let Some(imported) = child.and_then(|path| {
-                self.exports(
-                    path,
-                    child_directory(path),
-                    scope.clone(),
-                    &mut BTreeSet::new(),
-                )
-            }) {
-                *scope = imported;
-            } else {
-                scope.clear();
-            }
-        } else if imported.is_none() {
-            scope.clear();
+        let possible = imported == Some(true)
+            || (imported.is_none()
+                && tokens.is_some_and(|tokens| writes_macro_use(tokens, symbol)));
+        let exports = possible
+            .then(|| {
+                child.and_then(|path| {
+                    self.exports(
+                        path,
+                        child_directory(path),
+                        scope.clone(),
+                        &mut BTreeSet::new(),
+                    )
+                })
+            })
+            .flatten();
+        let prelude = match (&exports, child, symbol.body_range) {
+            (Some(exported), ..) => exported.prelude,
+            (None, None, Some(body)) => defined_prelude(file, body),
+            (None, ..) => RustPreludeMacros::ALL,
+        };
+        match exports {
+            Some(exported) if imported == Some(true) => *scope = exported,
+            _ if imported != Some(false) => scope.clear(),
+            _ => {}
+        }
+        if possible {
+            scope.prelude.insert(prelude);
         }
     }
 
@@ -1160,6 +1189,8 @@ pub(super) fn standard_static_sites(
         .unwrap_or_default()
 }
 
+/// The child module files of `file` with their textual scopes, and the prelude macros
+/// that textual definitions replace by the end of `file`.
 pub(super) fn children<'a>(
     file: &'a SelectedFile<'a>,
     directory: &str,
@@ -1177,7 +1208,7 @@ pub(super) fn children<'a>(
         &[super::ChildModulePath],
         &super::configuration::Configurations<'_>,
     ),
-) -> Vec<Child> {
+) -> (Vec<Child>, RustPreludeMacros) {
     let (mut scope, admitted, exports, conditioned) = scope;
     let configuration = configurations.file(file.path.as_str());
     // An ordinary use binds this file module. Its children need their own import.
@@ -1201,11 +1232,9 @@ pub(super) fn children<'a>(
         .filter(|(_, local, _)| local.len() == 1)
         .map(|(path, local, item)| (*item, (path, local)))
         .collect::<BTreeMap<_, _>>();
-    let mut children = ordinary
-        .iter()
-        .filter(|(_, local, _)| local.len() > 1)
-        .map(|(path, local, _)| (path.clone(), local.clone(), Scope::default()))
-        .collect::<Vec<_>>();
+    // Files declared inside inline modules inherit the textual scope at their module.
+    let mut nested = nested_paths(ordinary);
+    let mut children = Vec::new();
     let tokens = context.tokens(file, directory, &scope);
     if file.syntax.macro_invocations().is_none() || tokens.is_none() {
         scope.clear();
@@ -1222,8 +1251,9 @@ pub(super) fn children<'a>(
                 if let Some((path, local)) = child {
                     children.push((path.clone(), local.clone(), scope.clone()));
                 }
+                nested_children(file, symbol, &scope, &mut nested, &mut children);
                 let path = child.map(|(path, _)| path.as_str());
-                context.import_module(symbol, path, tokens.as_ref(), &mut scope);
+                context.import_module(file, symbol, path, tokens.as_ref(), &mut scope);
             }
             Event::Invocation(invocation) => context.invocation_children(
                 (file, directory, &configuration),
@@ -1274,7 +1304,66 @@ pub(super) fn children<'a>(
             }
         }
     }
-    children
+    children.extend(
+        nested
+            .into_iter()
+            .flatten()
+            .map(|(_, path, local)| (path.clone(), local.clone(), Scope::default())),
+    );
+    (children, scope.prelude)
+}
+
+type Nested<'a> = Option<(ByteRange, &'a String, &'a Vec<String>)>;
+
+/// The files declared inside inline modules, keyed by their declaring item.
+fn nested_paths(ordinary: &[super::ChildModulePath]) -> Vec<Nested<'_>> {
+    ordinary
+        .iter()
+        .filter(|(_, local, _)| local.len() > 1)
+        .map(|(path, local, item)| Some((*item, path, local)))
+        .collect()
+}
+
+/// Queues the files declared inside the inline module `symbol` with the prelude macros
+/// of the textual scope at their declaration.
+fn nested_children(
+    file: &SelectedFile<'_>,
+    symbol: &SyntaxSymbol,
+    scope: &Scope,
+    nested: &mut [Nested<'_>],
+    children: &mut Vec<Child>,
+) {
+    for entry in nested {
+        if let Some((item, path, local)) =
+            entry.take_if(|(item, ..)| symbol.item_range.encloses(*item))
+        {
+            let prelude = scope.prelude_macros().union(defined_prelude(
+                file,
+                ByteRange {
+                    start: symbol.item_range.start,
+                    end: item.start,
+                },
+            ));
+            children.push((path.clone(), local.clone(), Scope::textual(prelude)));
+        }
+    }
+}
+
+/// Prelude macros that the macro definitions of `file` within `range` replace. The
+/// symbols are in source order, so one range query finds them.
+fn defined_prelude(file: &SelectedFile<'_>, range: ByteRange) -> RustPreludeMacros {
+    let symbols = file.syntax.symbols();
+    let first = symbols.partition_point(|symbol| symbol.range.start < range.start);
+    let mut prelude = RustPreludeMacros::NONE;
+    for symbol in symbols[first..]
+        .iter()
+        .take_while(|symbol| symbol.range.start < range.end)
+    {
+        if symbol.kind == RustSymbolKind::MACRO {
+            prelude.insert(RustPreludeMacros::named(&symbol.name));
+        }
+    }
+    prelude
 }
 
 fn top_level(file: &SelectedFile<'_>, range: ByteRange) -> bool {

@@ -621,17 +621,16 @@ fn package_rust_textual_macros_from_parent_files_shadow_prelude_attributes() {
 }
 
 #[test]
-fn package_rust_parent_globs_reaching_other_files_shadow_prelude_attributes() {
-    for (root, glob) in [
-        ("use test_log::test;\nmod child;\n", "use super::*;\n"),
-        ("use test_log::test;\nmod child;\n", "use crate::*;\n"),
-        (
-            "mod child;\n#[macro_export]\nmacro_rules! test {\n    () => {};\n}\n",
-            "use crate::*;\n",
-        ),
+fn package_rust_child_file_globs_drop_locals_whatever_the_root_holds() {
+    for root in [
+        "mod child;\n",
+        "use test_log::test;\nmod child;\n",
+        "mod child;\n#[macro_export]\nmacro_rules! test {\n    () => {};\n}\n",
     ] {
-        let child = format!("{glob}{CHILD_TEST}");
-        assert_child_shadowed(&[("src/lib.rs", root), ("src/child.rs", &child)]);
+        for glob in ["use super::*;\n", "use crate::*;\n"] {
+            let child = format!("{glob}{CHILD_TEST}");
+            assert_child_shadowed(&[("src/lib.rs", root), ("src/child.rs", &child)]);
+        }
     }
 }
 
@@ -683,4 +682,54 @@ fn package_rust_unshadowed_test_attributes_in_child_files_keep_exact_locals() {
         let result = analyze(&[("src/lib.rs", root), ("src/child.rs", CHILD_TEST)]);
         assert_choose(&result, CHILD_TEST, &format!("{ROOT}/child#choose"));
     }
+}
+
+const TEST_MACRO: &str = "macro_rules! test {\n    () => {};\n}\n";
+
+#[test]
+fn package_rust_files_under_inline_modules_inherit_prelude_shadowing() {
+    for root in [
+        "#[macro_use] extern crate custom;\nmod outer {\n    mod child;\n}\n".to_owned(),
+        format!("{TEST_MACRO}mod outer {{\n    mod child;\n}}\n"),
+        format!("mod outer {{\n    {TEST_MACRO}    mod child;\n}}\n"),
+    ] {
+        let result = analyze(&[("src/lib.rs", &root), ("src/outer/child.rs", CHILD_TEST)]);
+        let owner = format!("{ROOT}/outer/child#choose");
+        assert_eq!(locals(&result, &owner), [], "{root}");
+        assert_eq!(reads(&result, &owner), [], "{root}");
+    }
+    let root = format!("mod outer {{\n    mod child;\n}}\n{TEST_MACRO}");
+    let result = analyze(&[("src/lib.rs", &root), ("src/outer/child.rs", CHILD_TEST)]);
+    assert_choose(&result, CHILD_TEST, &format!("{ROOT}/outer/child#choose"));
+}
+
+#[test]
+fn package_rust_conditional_macro_use_modules_shadow_prelude_attributes() {
+    let root = format!(
+        "#[cfg_attr(feature = \"x\", macro_use)]\nmod defs;\n#[test]\n{CHOOSE}mod child;\n"
+    );
+    let result = analyze(&[
+        ("src/lib.rs", &root),
+        ("src/defs.rs", TEST_MACRO),
+        ("src/child.rs", CHILD_TEST),
+    ]);
+    for owner in [format!("{ROOT}#choose"), format!("{ROOT}/child#choose")] {
+        assert_eq!(locals(&result, &owner), [], "{owner}");
+        assert_eq!(reads(&result, &owner), [], "{owner}");
+    }
+}
+
+#[test]
+fn package_rust_macro_use_modules_with_unproved_exports_shadow_prelude_attributes() {
+    let unknown = format!("unknown_items! {{}}\n{TEST_MACRO}");
+    assert_child_shadowed(&[
+        ("src/lib.rs", "#[macro_use]\nmod defs;\nmod child;\n"),
+        ("src/defs.rs", &unknown),
+        ("src/child.rs", CHILD_TEST),
+    ]);
+    let inline = format!("#[macro_use]\nmod inner {{\n    {TEST_MACRO}}}\nmod child;\n");
+    assert_child_shadowed(&[("src/lib.rs", &inline), ("src/child.rs", CHILD_TEST)]);
+    let other = "#[macro_use]\nmod inner {\n    macro_rules! other {\n        () => {};\n    }\n}\nmod child;\n";
+    let result = analyze(&[("src/lib.rs", other), ("src/child.rs", CHILD_TEST)]);
+    assert_choose(&result, CHILD_TEST, &format!("{ROOT}/child#choose"));
 }

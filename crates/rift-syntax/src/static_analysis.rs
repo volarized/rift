@@ -158,6 +158,12 @@ impl RustPreludeMacros {
         self.0 |= other.0;
     }
 
+    /// Every macro of either set.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     /// Whether the two sets share a macro.
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {

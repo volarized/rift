@@ -77,7 +77,7 @@ pub(super) fn prepare(
     };
     let originals = original_sources(input);
     let configurations = configuration::Configurations::new(input);
-    let Some((mut assigned, mut pending, root)) =
+    let Some((mut assigned, mut pending, root, crate_preludes)) =
         library_roots_pending(input, &inventory, &configurations)
     else {
         return super::PreparedModule::default();
@@ -100,8 +100,8 @@ pub(super) fn prepare(
         retain_selected_module_routes(file, &configuration, &mut ordinary);
         routes.record(file, &namespace, &ordinary);
         let statics = thread_locals::collect(file, &configuration, &scope, library, input.syntax());
-        let prelude = scope.prelude_macros();
-        let children = macros::children(
+        let prelude = crate_prelude(&crate_preludes, &namespace).union(scope.prelude_macros());
+        let (children, defined) = macros::children(
             file,
             &directory,
             &inventory,
@@ -114,7 +114,7 @@ pub(super) fn prepare(
         requested.extend(reexports::qualify(&namespace, exports));
         record_module_declarations(&mut declaring, &path, ordinary, conditioned, &configuration);
         retain_file_declarations(
-            (input, file, &namespace, (&admitted, prelude)),
+            (input, file, &namespace, (&admitted, prelude.union(defined))),
             statics,
             &configuration,
             (&mut anchors, &mut macro_items, &mut expansions),
@@ -640,7 +640,25 @@ fn target_roots(
 }
 
 type Pending = VecDeque<(String, Vec<String>, String, macros::Scope, bool)>;
-type LibraryRoots = (BTreeMap<String, Vec<String>>, Pending, Option<String>);
+type LibraryRoots = (
+    BTreeMap<String, Vec<String>>,
+    Pending,
+    Option<String>,
+    BTreeMap<String, rift_syntax::RustPreludeMacros>,
+);
+
+/// Prelude macros that the crate root's `extern crate` items replace in every file of
+/// the crate that `namespace` belongs to.
+fn crate_prelude(
+    preludes: &BTreeMap<String, rift_syntax::RustPreludeMacros>,
+    namespace: &[String],
+) -> rift_syntax::RustPreludeMacros {
+    namespace
+        .first()
+        .and_then(|name| preludes.get(name))
+        .copied()
+        .unwrap_or(rift_syntax::RustPreludeMacros::NONE)
+}
 
 /// The selected library roots, assigned to their crate namespaces and queued for the
 /// module walk. Two roots of one path refuse the whole inventory.
@@ -651,6 +669,7 @@ fn library_roots_pending(
 ) -> Option<LibraryRoots> {
     let mut assigned = BTreeMap::new();
     let mut pending = VecDeque::new();
+    let mut preludes = BTreeMap::<String, rift_syntax::RustPreludeMacros>::new();
     for (root, name) in selected_libraries(input, inventory) {
         let Some((namespace, directory, library)) = library_root(input, &root, name) else {
             continue;
@@ -658,18 +677,23 @@ fn library_roots_pending(
         if assigned.insert(root.clone(), namespace.clone()).is_some() {
             return None;
         }
-        let scope = inventory
-            .get(root.as_str())
-            .map_or_else(macros::Scope::default, |file| {
-                macros::Scope::crate_root(file, &configurations.file(root.as_str()))
-            });
+        let file = inventory.get(root.as_str());
+        let scope = file.map_or_else(macros::Scope::default, |file| {
+            macros::Scope::crate_root(file, &configurations.file(root.as_str()))
+        });
+        if let Some(facts) = file.and_then(|file| file.syntax.static_facts())
+            && let Some(name) = namespace.first()
+        {
+            let prelude = preludes.entry(name.clone()).or_default();
+            *prelude = prelude.union(facts.rust_crate_prelude());
+        }
         pending.push_back((root, namespace, directory, scope, library));
     }
     let package_root = pending
         .front()
         .filter(|_| matches!(input.namespace(), SymbolNamespace::Package { .. }))
         .map(|(path, ..)| path.clone());
-    Some((assigned, pending, package_root))
+    Some((assigned, pending, package_root, preludes))
 }
 
 fn library_root(
@@ -872,6 +896,40 @@ fn module_paths(
     children
 }
 
+/// Scopes of `syntax` where an attribute whose prelude macro `prelude` replaces expands
+/// like any other attribute macro. Scopes are syntax nodes, so they nest or are
+/// disjoint: their sorted union answers each local with one search.
+fn shadowed_scopes(
+    syntax: &SyntaxFacts,
+    prelude: rift_syntax::RustPreludeMacros,
+) -> Vec<rift_syntax::ByteRange> {
+    let mut scopes = syntax
+        .static_facts()
+        .into_iter()
+        .flat_map(rift_syntax::StaticFacts::rust_macro_barriers)
+        .filter(|barrier| !barrier.expands && barrier.prelude.intersects(prelude))
+        .map(|barrier| barrier.scope)
+        .collect::<Vec<_>>();
+    scopes.sort_unstable();
+    let mut shadowed = Vec::<rift_syntax::ByteRange>::with_capacity(scopes.len());
+    for scope in scopes {
+        match shadowed.last_mut() {
+            Some(last) if scope.start <= last.end => last.end = last.end.max(scope.end),
+            _ => shadowed.push(scope),
+        }
+    }
+    shadowed
+}
+
+/// Whether one of the sorted disjoint `scopes` encloses `range`.
+fn encloses(scopes: &[rift_syntax::ByteRange], range: rift_syntax::ByteRange) -> bool {
+    scopes
+        .partition_point(|scope| scope.start <= range.start)
+        .checked_sub(1)
+        .and_then(|index| scopes.get(index))
+        .is_some_and(|scope| scope.encloses(range))
+}
+
 fn file_anchors(
     input: &ModulePlacementInput<'_>,
     syntax: &SyntaxFacts,
@@ -883,13 +941,7 @@ fn file_anchors(
 ) -> BTreeMap<String, SymbolFqdn> {
     // Macros from other files of the crate can replace a prelude attribute macro, which
     // then expands like any other attribute macro: locals in its scope are unproved.
-    let shadowed = syntax
-        .static_facts()
-        .into_iter()
-        .flat_map(rift_syntax::StaticFacts::rust_macro_barriers)
-        .filter(|barrier| !barrier.expands && barrier.prelude.intersects(prelude))
-        .map(|barrier| barrier.scope)
-        .collect::<Vec<_>>();
+    let shadowed = shadowed_scopes(syntax, prelude);
     let supported = |symbol: &rift_syntax::SyntaxSymbol| {
         let Some(invocations) = syntax.macro_invocations() else {
             return true;
@@ -911,9 +963,7 @@ fn file_anchors(
             if !symbol.is_rust_receiver_binding()
                 && !symbol.is_rust_generic_parameter()
                 && !symbol.is_rust_explicit_local_binding()
-                && shadowed
-                    .iter()
-                    .any(|scope| scope.encloses(symbol.item_range))
+                && encloses(&shadowed, symbol.item_range)
             {
                 continue;
             }
