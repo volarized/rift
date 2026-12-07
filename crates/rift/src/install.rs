@@ -39,7 +39,7 @@ pub(super) enum InstallCommand {
         /// Agents whose MCP configuration receives the entry, comma-separated.
         #[arg(long, value_enum, value_delimiter = ',', conflicts_with = "path")]
         agent: Vec<Agent>,
-        /// A `.json` (`mcpServers`) or `.toml` (`mcp_servers`) configuration file.
+        /// A `.json` (`mcpServers`), `.toml` (`mcp_servers`), or `.yaml` (Omnigent server) file.
         #[arg(long, value_name = "FILE")]
         path: Option<PathBuf>,
         /// Delete the `rift` entry instead of writing it.
@@ -95,12 +95,17 @@ impl Agent {
             },
             Self::Omnigent => AgentLocations {
                 skills: DEFAULT_SKILLS_DIR,
-                mcp: "tools/mcp/rift.yaml",
+                mcp: OMNIGENT_SERVER_FILE,
                 format: McpFormat::OmnigentYaml,
             },
         }
     }
 }
+
+/// Omnigent's server file for the `rift` entry, below its agent folder.
+const OMNIGENT_SERVER_FILE: &str = "tools/mcp/rift.yaml";
+/// The file that makes a folder an Omnigent agent folder.
+const OMNIGENT_AGENT_CONFIG: &str = "config.yaml";
 
 /// The skills folder `rift install skill` writes without `--agent` or `--path`.
 const DEFAULT_SKILLS_DIR: &str = ".agents/skills";
@@ -317,6 +322,7 @@ impl McpFormat {
         match path.extension().and_then(|extension| extension.to_str()) {
             Some("json") => Ok(Self::Json(JsonShape::McpServers)),
             Some("toml") => Ok(Self::CodexToml),
+            Some("yaml") => Ok(Self::OmnigentYaml),
             _ => errors::cli::install_mcp_path_unsupported()
                 .path(path)
                 .fail(),
@@ -329,7 +335,7 @@ impl McpFormat {
         match self {
             Self::Json(shape) => shape.merge(text, change),
             Self::CodexToml => merge_toml(text, change),
-            Self::OmnigentYaml => Ok(merge_omnigent(text, change)),
+            Self::OmnigentYaml => merge_omnigent(text, change),
         }
     }
 
@@ -344,8 +350,12 @@ impl McpFormat {
 const OMNIGENT_ENTRY: &str = "name: rift\ntransport: stdio\ncommand: rift\nargs:\n  - mcp\n";
 
 /// Writes or deletes Omnigent's `rift` server file. The file is the entry, so
-/// any other text in it is replaced.
-fn merge_omnigent(text: &str, change: Change) -> Merged {
+/// a stale `rift` entry is replaced whole; a file that does not name the `rift`
+/// server is refused.
+fn merge_omnigent(text: &str, change: Change) -> Result<Merged, MergeError> {
+    if !text.is_empty() && omnigent_server_name(text) != Some(MCP_SERVER) {
+        return Err(McpShape::NotRiftServer.into());
+    }
     let action = match change {
         Change::Write if text == OMNIGENT_ENTRY => McpAction::Unchanged,
         Change::Write if text.is_empty() => McpAction::Created,
@@ -357,7 +367,29 @@ fn merge_omnigent(text: &str, change: Change) -> Merged {
         Change::Write => OMNIGENT_ENTRY.to_owned(),
         Change::Remove => String::new(),
     };
-    Merged { rendered, action }
+    Ok(Merged { rendered, action })
+}
+
+/// The top-level `name` of an Omnigent server file in block style, with its
+/// quotes and trailing comment stripped. `None` when no unindented `name:` key
+/// exists, so a flow mapping or another document shape is refused.
+fn omnigent_server_name(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        let value = line.strip_prefix("name:")?;
+        if !value.is_empty() && !value.starts_with([' ', '\t']) {
+            return None;
+        }
+        let value = value.split(" #").next().unwrap_or(value).trim();
+        let unquoted = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .or_else(|| {
+                value
+                    .strip_prefix('\'')
+                    .and_then(|value| value.strip_suffix('\''))
+            });
+        Some(unquoted.unwrap_or(value))
+    })
 }
 
 /// The merged text of a configuration file and what the merge did.
@@ -457,6 +489,8 @@ enum McpShape {
     ServersNotTable(&'static str),
     /// A `/*` comment never closes.
     UnclosedComment,
+    /// An Omnigent server file whose top-level `name` is not `rift`.
+    NotRiftServer,
 }
 
 impl fmt::Display for McpShape {
@@ -467,6 +501,7 @@ impl fmt::Display for McpShape {
             }
             Self::ServersNotTable(key) => write!(formatter, "the `{key}` key is not an object"),
             Self::UnclosedComment => formatter.write_str("a `/*` comment never closes"),
+            Self::NotRiftServer => formatter.write_str("the file's top-level `name` is not `rift`"),
         }
     }
 }
@@ -766,6 +801,14 @@ fn install_mcp(
             })
             .collect(),
     };
+    // Omnigent reads `tools/mcp` only in an agent folder; elsewhere the file
+    // would be written and never read.
+    let agent_config = Path::new(OMNIGENT_AGENT_CONFIG);
+    if change == Change::Write && agents.contains(&Agent::Omnigent) && !agent_config.is_file() {
+        return errors::cli::install_mcp_agent_folder_missing()
+            .config(agent_config)
+            .fail();
+    }
     let plans = distinct(targets)
         .into_iter()
         .map(|(path, format)| plan_mcp(path, format, change, &allowed))
@@ -773,7 +816,8 @@ fn install_mcp(
     let mut files = Vec::with_capacity(plans.len());
     for plan in plans {
         match plan.merged.action {
-            McpAction::Removed if plan.format.is_entry_file() => remove_config(&plan.target)?,
+            // The path as named: removing a linked server file removes the link.
+            McpAction::Removed if plan.format.is_entry_file() => remove_config(&plan.path)?,
             action if action.changes_file() => write_config(&plan.target, &plan.merged.rendered)?,
             _ => {}
         }
@@ -840,11 +884,11 @@ fn write_config(target: &Path, rendered: &str) -> Result<(), RiftError> {
     write_atomic(target, rendered)
 }
 
-/// Deletes the resolved `target`, a file that holds the `rift` entry alone.
-fn remove_config(target: &Path) -> Result<(), RiftError> {
-    fs::remove_file(target).map_err(|source| {
+/// Deletes `path` as named, a file or link that holds the `rift` entry alone.
+fn remove_config(path: &Path) -> Result<(), RiftError> {
+    fs::remove_file(path).map_err(|source| {
         errors::cli::install_write_failed()
-            .path(target)
+            .path(path)
             .source(source)
             .error()
     })
@@ -1053,6 +1097,28 @@ mod tests {
             McpAction::Removed
         );
         assert_eq!(format.merge("", Change::Remove)?.action, McpAction::Absent);
+        assert_eq!(
+            format
+                .merge("# rift\nname: 'rift' # ours\n", Change::Write)?
+                .action,
+            McpAction::Updated
+        );
+        for foreign in [
+            "name: github\ntransport: http\n",
+            "name:rift\n",
+            "  name: rift\n",
+            "{name: rift}\n",
+            "# Read me\n",
+        ] {
+            for change in [Change::Write, Change::Remove] {
+                let refused = format.merge(foreign, change).err();
+                assert_eq!(
+                    refused.map(|error| error.to_string()),
+                    Some("the file's top-level `name` is not `rift`".to_owned()),
+                    "{foreign:?}"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1066,7 +1132,11 @@ mod tests {
             McpFormat::of_path(Path::new("config.toml")).ok(),
             Some(McpFormat::CodexToml)
         );
-        let refused = McpFormat::of_path(Path::new("mcp.yaml")).err();
+        assert_eq!(
+            McpFormat::of_path(Path::new("tools/mcp/rift.yaml")).ok(),
+            Some(McpFormat::OmnigentYaml)
+        );
+        let refused = McpFormat::of_path(Path::new("mcp.ini")).err();
         assert_eq!(
             refused.map(|error| error.slug()),
             Some(rift_error::errors::cli::install_mcp_path_unsupported::SLUG)

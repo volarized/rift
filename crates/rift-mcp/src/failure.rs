@@ -310,6 +310,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.cli.config_home_unresolved",
                 "rift.cli.config_write_failed",
                 "rift.cli.install_link_outside",
+                "rift.cli.install_mcp_agent_folder_missing",
                 "rift.cli.install_mcp_path_unsupported",
                 "rift.cli.install_mcp_unparsable",
                 "rift.cli.install_skill_remove_failed",

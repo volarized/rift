@@ -55,9 +55,17 @@ error_namespace! {
         },
     }
 
+    install_mcp_agent_folder_missing {
+        message = "`rift install mcp --agent omnigent` writes into an Omnigent agent folder, and this folder has no `{config}`",
+        action = "run the command from the Omnigent agent folder, the one with `config.yaml`, or name its server file with `--path <agent>/tools/mcp/rift.yaml`",
+        fields = {
+            config: required(path),
+        },
+    }
+
     install_mcp_path_unsupported {
-        message = "`rift install mcp --path` takes a `.json` or `.toml` file: {path}",
-        action = "name a `.json` file for the `mcpServers` shape or a `.toml` file for the Codex `mcp_servers` shape",
+        message = "`rift install mcp --path` takes a `.json`, `.toml`, or `.yaml` file: {path}",
+        action = "name a `.json` file for the `mcpServers` shape, a `.toml` file for the Codex `mcp_servers` shape, or a `.yaml` file for an Omnigent server file",
         fields = {
             path: required(path),
         },

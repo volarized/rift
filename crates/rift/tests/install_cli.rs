@@ -217,6 +217,7 @@ fn install_mcp_updates_a_stale_entry_and_keeps_other_keys_in_order() -> TestResu
 fn install_mcp_writes_each_agents_configuration() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
+    fs::write(root.join("config.yaml"), "name: agent\n")?;
     fs::create_dir_all(root.join(".codex"))?;
     fs::write(
         root.join(".codex/config.toml"),
@@ -272,6 +273,7 @@ fn install_mcp_writes_each_agents_configuration() -> TestResult {
 fn install_mcp_remove_deletes_only_omnigents_rift_server_file() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
+    fs::write(root.join("config.yaml"), "name: agent\n")?;
     let servers = root.join("tools/mcp");
     fs::create_dir_all(&servers)?;
     fs::write(servers.join("docs.yaml"), "name: docs\n")?;
@@ -316,6 +318,92 @@ fn install_mcp_remove_deletes_only_omnigents_rift_server_file() -> TestResult {
 }
 
 #[test]
+fn install_mcp_omnigent_refuses_a_folder_without_its_agent_config() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let output = rift(root, &["install", "mcp", "--agent", "claude,omnigent"])?;
+    assert!(!output.status.success(), "no config.yaml must be refused");
+    assert!(
+        String::from_utf8(output.stderr)?.contains("install_mcp_agent_folder_missing"),
+        "the refusal names its code"
+    );
+    assert!(!root.join("tools").exists());
+    assert!(!root.join(".mcp.json").exists(), "no target is written");
+    require_success(
+        &rift(root, &["install", "mcp", "--agent", "omnigent", "--remove"])?,
+        "--remove needs no agent folder",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn install_mcp_omnigent_refuses_a_file_naming_another_server() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(root.join("config.yaml"), "name: agent\n")?;
+    fs::create_dir_all(root.join("tools/mcp"))?;
+    let foreign = "name: github\ntransport: http\nurl: https://example.com/mcp\n";
+    fs::write(root.join("tools/mcp/rift.yaml"), foreign)?;
+    for remove in [false, true] {
+        let mut arguments = vec!["install", "mcp", "--agent", "omnigent"];
+        if remove {
+            arguments.push("--remove");
+        }
+        let output = rift(root, &arguments)?;
+        assert!(!output.status.success(), "remove {remove}: must be refused");
+        assert!(
+            String::from_utf8(output.stderr)?.contains("install_mcp_unparsable"),
+            "remove {remove}: the refusal names its code"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("tools/mcp/rift.yaml"))?,
+            foreign
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn install_mcp_omnigent_refuses_a_link_to_another_file() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(root.join("config.yaml"), "name: agent\n")?;
+    fs::write(root.join("README.md"), "# Read me\n")?;
+    fs::create_dir_all(root.join("tools/mcp"))?;
+    std::os::unix::fs::symlink("../../README.md", root.join("tools/mcp/rift.yaml"))?;
+    for remove in [false, true] {
+        let mut arguments = vec!["install", "mcp", "--agent", "omnigent"];
+        if remove {
+            arguments.push("--remove");
+        }
+        let output = rift(root, &arguments)?;
+        assert!(!output.status.success(), "remove {remove}: must be refused");
+        assert_eq!(fs::read_to_string(root.join("README.md"))?, "# Read me\n");
+        assert!(fs::symlink_metadata(root.join("tools/mcp/rift.yaml"))?.is_symlink());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn install_mcp_omnigent_remove_deletes_a_link_and_keeps_its_target() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let entry = "name: rift\ntransport: stdio\ncommand: rift\nargs:\n  - mcp\n";
+    fs::write(root.join("shared.yaml"), entry)?;
+    fs::create_dir_all(root.join("tools/mcp"))?;
+    std::os::unix::fs::symlink("../../shared.yaml", root.join("tools/mcp/rift.yaml"))?;
+    require_success(
+        &rift(root, &["install", "mcp", "--agent", "omnigent", "--remove"])?,
+        "install mcp --agent omnigent --remove",
+    )?;
+    assert!(fs::symlink_metadata(root.join("tools/mcp/rift.yaml")).is_err());
+    assert_eq!(fs::read_to_string(root.join("shared.yaml"))?, entry);
+    Ok(())
+}
+
+#[test]
 fn install_mcp_path_follows_the_extension() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
@@ -335,16 +423,24 @@ fn install_mcp_path_follows_the_extension() -> TestResult {
         fs::read_to_string(root.join("codex.toml"))?,
         "[mcp_servers.rift]\ncommand = \"rift\"\nargs = [\"mcp\"]\n"
     );
-    let refused = rift(
-        root,
-        &["--json", "install", "mcp", "--path", "servers.yaml"],
-    )?;
+    let refused = rift(root, &["--json", "install", "mcp", "--path", "servers.ini"])?;
     assert!(!refused.status.success());
     assert!(
         String::from_utf8(refused.stderr)?.contains("install_mcp_path_unsupported"),
         "an unsupported extension is refused by code"
     );
-    assert!(!root.join("servers.yaml").exists());
+    assert!(!root.join("servers.ini").exists());
+    require_success(
+        &rift(
+            root,
+            &["install", "mcp", "--path", "agent/tools/mcp/rift.yaml"],
+        )?,
+        "install mcp --path yaml",
+    )?;
+    assert_eq!(
+        fs::read_to_string(root.join("agent/tools/mcp/rift.yaml"))?,
+        "name: rift\ntransport: stdio\ncommand: rift\nargs:\n  - mcp\n"
+    );
     Ok(())
 }
 
