@@ -2138,11 +2138,11 @@ impl RiftMcp {
             .server_configuration()
     }
 
-    /// Sends a feedback report over HTTPS to the public Rift intake, or to the intake that
-    /// `RIFT_FEEDBACK_URL` names in the server's environment. The server sends the
-    /// caller's text and any selected diagnostic fields. The caller MUST omit secrets,
-    /// personal data, and private source material. The caller MUST obtain the user's
-    /// approval for any exact conversation excerpt before including it in a report.
+    /// Sends a feedback report over HTTPS to the Rift intake, which collects and aggregates
+    /// reports. The server sends the caller's text and any diagnostic fields named in `include`.
+    /// The caller MUST omit secrets, personal data, and private source material. Before including
+    /// an exact excerpt from the conversation, the caller MUST show the user that excerpt and get
+    /// approval to send it in this report.
     #[tool(annotations(
         read_only_hint = false,
         destructive_hint = false,
