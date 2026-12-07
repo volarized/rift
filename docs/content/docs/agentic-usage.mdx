@@ -226,41 +226,8 @@ rift index sync --initial
 rift index info
 ```
 
-`--initial`, the default, keeps unchanged rows. `--full` derives the rows again and reanalyzes the selected
-Git revisions. In a Git repository, worktrees share the index in the common Git directory. Both
-sync modes keep generations for the three newest first-parent commits on the default branch by
-default. A worktree generation inherits source and search facts and records replacements and
-deletions. Git history retains up to three additional first-parent commits from each live worktree
-outside the default branch's history, or selects releases when configured to do so.
-[`rift index info`](/docs/cli#rift-index-info) lists the project of the current folder, then
-each profile and `[mcp.extra]` project it serves as a child row named by its registration name.
-`rift index info --all` lists every project folder `rift mcp` serves from the current folder: the
-workspace, its worktrees, its profiles, each `[mcp.extra]` project, and that project's worktrees
-and profiles. Each row shows the server's indexing phase (`discovering`, `preparing`, or
-`assembling`), file progress, recent rate and time left when the server reports them, the size of
-every file in the folder's `.rift/` state except the worktrees Rift checks out under
-`.rift/worktrees/`, and symbol and edge counts. While a row indexes, the counts are the ones
-collected so far: symbols from each parsed batch, edges from the last assembled batch. Otherwise
-they come from the last recorded index publication. With `--all`, the header size adds the rows
-and each shared repository index once. A count reads `unknown` until something was counted. Sync
-needs the workspace's write lock.
-A detached sync writes errors to `.rift/index-sync.log`.
-
-Run [`rift index compact`](/docs/cli#rift-index-compact) while the workspace server is stopped. In Git repositories it deletes the
-rows of other analyzer revisions, folds unpinned generations into their children, removes
-unreferenced source and search rows, merges the search index segments, and returns the freed pages
-to the file system. Compaction is one-way: a folded generation can no longer be read. The command
-then checkpoints the write-ahead log, and an active reader can defer truncation of that log. In
-unversioned workspaces the command merges the standalone full-text index segments and checkpoints
-the log.
-
-```sh
-rift index prune --all --revisions=3
-```
-
-[`rift index prune`](/docs/cli#rift-index-prune) trims history outside the selected windows
-in the repository's shared store. The history provider can fill older revisions again if its
-configured `max_revisions` is larger.
+Index files themselves have a tendency to grow over time. Check the
+[index commands](/docs/cli#rift-index) to see how to manage them for advanced use cases.
 
 ## What the skill teaches
 
