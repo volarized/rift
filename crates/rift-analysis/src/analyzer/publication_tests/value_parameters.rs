@@ -438,6 +438,34 @@ fn ecmascript_loop_bindings(variant: usize) {
     );
 }
 
+fn ecmascript_var_loop_bindings(variant: usize) {
+    const SOURCE: &str = concat!(
+        "export function choose() {\n",
+        "  for (var item of values) { void item; }\n",
+        "  void item;\n",
+        "  for (const item of values) { void item; }\n",
+        "  for (var item in object) { void item; }\n",
+        "  void item;\n",
+        "}\n",
+    );
+    ecmascript_binding_publication(
+        variant,
+        SOURCE,
+        &[
+            ("item", 0, "item%230"),
+            ("item", 3, "item%231"),
+            ("item", 5, "item%230"),
+        ],
+        &[
+            ("item", 1, "item%230"),
+            ("item", 2, "item%230"),
+            ("item", 4, "item%231"),
+            ("item", 6, "item%230"),
+            ("item", 7, "item%230"),
+        ],
+    );
+}
+
 fn ecmascript_destructured_bindings(variant: usize) {
     const SOURCE: &str = concat!(
         "export function choose() {\n",
@@ -497,6 +525,18 @@ fn package_typescript_tsx_loop_bindings() {
 #[test]
 fn package_javascript_loop_bindings() {
     ecmascript_loop_bindings(2);
+}
+#[test]
+fn package_typescript_var_loop_bindings() {
+    ecmascript_var_loop_bindings(0);
+}
+#[test]
+fn package_typescript_tsx_var_loop_bindings() {
+    ecmascript_var_loop_bindings(1);
+}
+#[test]
+fn package_javascript_var_loop_bindings() {
+    ecmascript_var_loop_bindings(2);
 }
 #[test]
 fn package_typescript_destructured_bindings() {
