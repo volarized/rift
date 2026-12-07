@@ -26,5 +26,5 @@ pub use rust_declarations::{
     RustDeclarationKind, RustDeclarationToken, RustDeclarationTokens, RustMacroConstantToken,
     RustMacroDeclarationToken,
 };
-pub use session::{EngineLaunch, EngineSession, RustMacroExpansion};
+pub use session::{BatchAnswer, EngineLaunch, EngineSession, RustMacroExpansion};
 pub use uri::{EngineAddress, EngineRoots, PackageFile, PackageRoot, TreeRoot};

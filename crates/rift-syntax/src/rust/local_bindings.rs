@@ -58,7 +58,9 @@ pub(super) fn pattern_name<'source>(
     let mut composite = false;
     loop {
         match parent.syntax_element().kind_id() {
-            kind if kind == K::TuplePattern.id() => composite = true,
+            kind if kind == K::TuplePattern.id() || kind == K::SlicePattern.id() => {
+                composite = true;
+            }
             kind if kind == K::OrPattern.id() => {
                 if first_alternative(parent.syntax_element()) != Some(pattern.syntax_element()) {
                     return None;
@@ -68,13 +70,15 @@ pub(super) fn pattern_name<'source>(
             kind if kind == K::RefPattern.id()
                 || kind == K::MutPattern.id()
                 || kind == K::ReferencePattern.id()
-                || kind == K::CapturedPattern.id()
-                || kind == K::SlicePattern.id() => {}
+                || kind == K::CapturedPattern.id() => {}
             kind if (kind == K::TupleStructPattern.id() || kind == K::StructPattern.id())
                 && parent
                     .syntax_element()
                     .child_by_field_name(RustGrammarField::Type.as_str())
-                    != Some(pattern.syntax_element()) => {}
+                    != Some(pattern.syntax_element()) =>
+            {
+                composite = true;
+            }
             kind if kind == K::FieldPattern.id()
                 && parent
                     .syntax_element()
@@ -85,7 +89,12 @@ pub(super) fn pattern_name<'source>(
         pattern = parent;
         parent = pattern.parent()?;
     }
-    if !composite {
+    if !composite
+        && !matches!(
+            K::from_id(parent.syntax_element().kind_id()),
+            Some(K::MatchPattern | K::LetCondition)
+        )
+    {
         return None;
     }
     let name = source.get(visited.syntax_element().byte_range())?;
@@ -485,7 +494,6 @@ fn prepare_bindings(
     };
     let mut same_name = BTreeMap::new();
     let mut retained = BTreeSet::new();
-    let mut retained_shorthand = BTreeSet::new();
     let mut has_receivers = false;
     let mut conditions = facts
         .conditional_items()
@@ -552,14 +560,11 @@ fn prepare_bindings(
             has_receivers = true;
         } else if !generic && !explicit {
             retained.insert(name);
-            if shorthand {
-                retained_shorthand.insert(name);
-            }
         }
         true
     });
     if !retained.is_empty() {
-        prepare_direct_reads(source, elements, facts, &retained, &retained_shorthand);
+        prepare_direct_reads(source, facts, &retained);
     }
     if has_receivers {
         let reads = elements
@@ -569,28 +574,13 @@ fn prepare_bindings(
     }
 }
 
-fn prepare_direct_reads(
-    source: &str,
-    elements: &[SyntaxElement],
-    facts: &mut StaticFacts,
-    retained: &BTreeSet<&str>,
-    shorthand: &BTreeSet<&str>,
-) {
-    let direct = facts
+fn prepare_direct_reads(source: &str, facts: &mut StaticFacts, retained: &BTreeSet<&str>) {
+    let reads = facts
         .rust_value_reads()
         .iter()
         .filter(|read| !read.pattern)
-        .map(|read| read.range);
-    let match_values = elements.iter().filter_map(|element| {
-        let parent = elements.get(element.parent?)?;
-        (K::Identifier.matches(element.kind)
-            && K::MatchArm.matches(parent.kind)
-            && source_name(source, Some(element.range))
-                .is_some_and(|name| shorthand.contains(name)))
-        .then_some(element.range)
-    });
-    let reads = direct
-        .chain(match_values)
+        .map(|read| read.range)
+        .chain(facts.rust_argument_value_reads().iter().copied())
         .filter(|&range| {
             source_name(source, Some(range)).is_some_and(|name| retained.contains(name))
         })

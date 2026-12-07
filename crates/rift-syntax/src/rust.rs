@@ -517,6 +517,20 @@ grammar_kinds! {
     TryExpression => "try_expression",
     /// Grammar node `await_expression`.
     AwaitExpression => "await_expression",
+    /// Grammar node `match_expression`.
+    MatchExpression => "match_expression",
+    /// A pattern bounded by constant expressions.
+    RangePattern(RANGE_PATTERN) => "range_pattern",
+    /// Grammar node `range_expression`.
+    RangeExpression => "range_expression",
+    /// Grammar node `break_expression`.
+    BreakExpression => "break_expression",
+    /// Grammar node `yield_expression`.
+    YieldExpression => "yield_expression",
+    /// Grammar node `let_chain`.
+    LetChain => "let_chain",
+    /// Grammar node `base_field_initializer`.
+    BaseFieldInitializer => "base_field_initializer",
     /// An array type.
     ArrayType => "array_type",
     /// Grammar node `type_arguments`.

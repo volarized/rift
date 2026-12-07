@@ -15,6 +15,26 @@ use tokio::time::Instant;
 
 use super::{EngineSession, correlation, ends_session, require};
 
+/// One request's answer in a batch, in the same position as its input.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BatchAnswer<T> {
+    /// The engine answered before the wait ended, including an empty answer.
+    Answered(T),
+    /// The wait ended and the session survived cancellation of pending requests.
+    Expired,
+}
+
+/// Requires every slot for batch APIs that return only complete groups.
+pub(super) fn complete_batch<T>(answers: Vec<BatchAnswer<T>>) -> Result<Vec<T>, RiftError> {
+    answers
+        .into_iter()
+        .map(|answer| match answer {
+            BatchAnswer::Answered(answer) => Ok(answer),
+            BatchAnswer::Expired => errors::lsp::engine_analyzing().attempts(1_u64).fail(),
+        })
+        .collect()
+}
+
 impl EngineSession {
     /// Resolves source positions for a bounded group of declaration positions.
     ///
@@ -43,7 +63,10 @@ impl EngineSession {
                 })
             })
             .collect::<Result<Vec<_>, RiftError>>()?;
-        let answers = self.request_batch::<GotoDefinition>(params).await?;
+        let answers = self
+            .request_batch::<GotoDefinition>(params)
+            .await
+            .and_then(complete_batch)?;
         Ok(answers
             .into_iter()
             .map(super::edges::definition_locations)
@@ -76,7 +99,10 @@ impl EngineSession {
                 })
             })
             .collect::<Result<Vec<_>, RiftError>>()?;
-        let answers = self.request_batch::<GotoTypeDefinition>(params).await?;
+        let answers = self
+            .request_batch::<GotoTypeDefinition>(params)
+            .await
+            .and_then(complete_batch)?;
         Ok(answers
             .into_iter()
             .map(super::edges::definition_locations)
@@ -108,7 +134,10 @@ impl EngineSession {
                 })
             })
             .collect::<Result<Vec<_>, RiftError>>()?;
-        let answers = self.request_batch::<References>(params).await?;
+        let answers = self
+            .request_batch::<References>(params)
+            .await
+            .and_then(complete_batch)?;
         Ok(answers.into_iter().map(Option::unwrap_or_default).collect())
     }
 
@@ -136,11 +165,17 @@ impl EngineSession {
                 })
             })
             .collect::<Result<Vec<_>, RiftError>>()?;
-        let answers = self.request_batch::<CallHierarchyPrepare>(params).await?;
+        let answers = self
+            .request_batch::<CallHierarchyPrepare>(params)
+            .await
+            .and_then(complete_batch)?;
         Ok(answers.into_iter().map(Option::unwrap_or_default).collect())
     }
 
     /// Reads outgoing calls for a bounded group of prepared hierarchy items.
+    ///
+    /// Keeps answered slots when the wait expires and pending requests are cancelled
+    /// on an intact session. Unanswered slots are explicitly marked expired.
     ///
     /// # Errors
     /// Refuses an absent capability, an oversized group, or an exchange failure.
@@ -150,7 +185,7 @@ impl EngineSession {
     pub async fn outgoing_calls_batch(
         &mut self,
         items: Vec<CallHierarchyItem>,
-    ) -> Result<Vec<Vec<CallHierarchyOutgoingCall>>, RiftError> {
+    ) -> Result<Vec<BatchAnswer<Vec<CallHierarchyOutgoingCall>>>, RiftError> {
         require(
             self.capabilities.call_hierarchy,
             CallHierarchyOutgoingCalls::METHOD,
@@ -166,7 +201,13 @@ impl EngineSession {
         let answers = self
             .request_batch::<CallHierarchyOutgoingCalls>(params)
             .await?;
-        Ok(answers.into_iter().map(Option::unwrap_or_default).collect())
+        Ok(answers
+            .into_iter()
+            .map(|answer| match answer {
+                BatchAnswer::Answered(answer) => BatchAnswer::Answered(answer.unwrap_or_default()),
+                BatchAnswer::Expired => BatchAnswer::Expired,
+            })
+            .collect())
     }
 
     /// Prepares type hierarchy items for a bounded group of declaration positions.
@@ -194,7 +235,10 @@ impl EngineSession {
                 })
             })
             .collect::<Result<Vec<_>, RiftError>>()?;
-        let answers = self.request_batch::<TypeHierarchyPrepare>(params).await?;
+        let answers = self
+            .request_batch::<TypeHierarchyPrepare>(params)
+            .await
+            .and_then(complete_batch)?;
         Ok(answers.into_iter().map(Option::unwrap_or_default).collect())
     }
 
@@ -224,7 +268,8 @@ impl EngineSession {
             .collect();
         let answers = self
             .request_batch::<TypeHierarchySupertypes>(params)
-            .await?;
+            .await
+            .and_then(complete_batch)?;
         Ok(answers.into_iter().map(Option::unwrap_or_default).collect())
     }
 
@@ -254,7 +299,10 @@ impl EngineSession {
                 })
             })
             .collect::<Result<Vec<_>, RiftError>>()?;
-        let answers = self.request_batch::<GotoImplementation>(params).await?;
+        let answers = self
+            .request_batch::<GotoImplementation>(params)
+            .await
+            .and_then(complete_batch)?;
         Ok(answers
             .into_iter()
             .map(super::edges::definition_locations)
@@ -264,7 +312,7 @@ impl EngineSession {
     pub(super) async fn request_batch<R: Request>(
         &mut self,
         params: Vec<R::Params>,
-    ) -> Result<Vec<R::Result>, RiftError> {
+    ) -> Result<Vec<BatchAnswer<R::Result>>, RiftError> {
         self.refuse_ended()?;
         let maximum = correlation::PENDING_REQUESTS_MAX;
         if params.len() > maximum {
@@ -280,7 +328,16 @@ impl EngineSession {
         }
         let timeout = self.request_timeout;
         let (end, deadline_cut) = self.wait_end(Instant::now(), timeout);
-        let answer = match tokio::time::timeout_at(end, self.exchange_batch::<R>(params)).await {
+        let mut answers = std::iter::repeat_with(|| BatchAnswer::Expired)
+            .take(params.len())
+            .collect::<Vec<_>>();
+        let mut failure = None;
+        let answer = match tokio::time::timeout_at(
+            end,
+            self.exchange_batch::<R>(params, &mut answers, &mut failure),
+        )
+        .await
+        {
             Ok(Err(error)) if error.slug() == errors::lsp::engine_analyzing::SLUG => {
                 // The deadline passed between two frames: nothing waits for the frames
                 // already written.
@@ -292,7 +349,15 @@ impl EngineSession {
         if answer.as_ref().is_err_and(ends_session) {
             self.end().await;
         }
-        answer
+        match answer {
+            Ok(()) => {}
+            Err(error) if error.slug() == errors::lsp::engine_analyzing::SLUG => {}
+            Err(error) => return Err(error),
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(answers),
+        }
     }
 
     /// Discards cancelled responses only when the next exchange needs their slots.
@@ -321,7 +386,9 @@ impl EngineSession {
     async fn exchange_batch<R: Request>(
         &mut self,
         params: Vec<R::Params>,
-    ) -> Result<Vec<R::Result>, RiftError> {
+        answers: &mut [BatchAnswer<R::Result>],
+        failure: &mut Option<RiftError>,
+    ) -> Result<(), RiftError> {
         self.make_room(params.len(), R::METHOD).await?;
         let mut pending = BTreeMap::new();
         for (position, params) in params.into_iter().enumerate() {
@@ -339,8 +406,6 @@ impl EngineSession {
             self.write_payload(correlation::request(id, R::METHOD, &value), R::METHOD)
                 .await?;
         }
-        let mut answers = BTreeMap::new();
-        let mut failure = None;
         while !pending.is_empty() {
             let payload = self.next_payload(R::METHOD).await?;
             let incoming = correlation::classify(&payload)
@@ -356,17 +421,12 @@ impl EngineSession {
                 continue;
             };
             match super::response_result::<R>(method, incoming) {
-                Ok(answer) => {
-                    answers.insert(position, answer);
-                }
+                Ok(answer) => answers[position] = BatchAnswer::Answered(answer),
                 Err(error) => {
                     failure.get_or_insert(error);
                 }
             }
         }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(answers.into_values().collect()),
-        }
+        Ok(())
     }
 }

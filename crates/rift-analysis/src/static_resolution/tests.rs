@@ -3844,6 +3844,55 @@ fn rust_qualified_calls_read_the_written_module_and_type_tokens() {
 }
 
 #[test]
+fn rust_plain_let_names_matching_non_constant_imports_bind_without_omissions() {
+    let source = "pub mod values {\n\
+        pub const UNIT: () = ();\n\
+        pub fn helper() -> u8 { 1 }\n\
+        pub mod config {}\n\
+    }\n\
+    use values::helper;\n\
+    use values::config;\n\
+    use values::UNIT;\n\
+    pub fn examine() -> u8 { let helper = 1; let config = 2; let UNIT = (); helper + config }";
+    let result = resolution(
+        "rust",
+        &[("src/lib.rs", source)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+        WORK_MAX,
+    );
+    let read = result
+        .occurrences
+        .iter()
+        .filter(|edge| edge.role == ReferenceRole::Read && edge.edge_kind.is_none())
+        .map(|edge| (edge.binding.range().start(), target(edge)))
+        .collect::<Vec<_>>();
+    let unit = u64::try_from(source.find("UNIT = ()").expect("plain let")).expect("offset");
+    let module = "rift://symbol/local/~/rust/fixture/values";
+    assert_eq!(
+        read,
+        [
+            (unit, "rift://symbol/local/~/rust/fixture/values#UNIT"),
+            (
+                u64::try_from(source.find("values::helper").expect("import")).expect("offset"),
+                module
+            ),
+            (
+                u64::try_from(source.find("values::config").expect("import")).expect("offset"),
+                module
+            ),
+            (
+                u64::try_from(source.find("values::UNIT").expect("import")).expect("offset"),
+                module
+            ),
+        ],
+    );
+    assert_eq!(
+        result.omitted.get(&rift_protocol::read::EdgeKind::Reads),
+        None
+    );
+}
+
+#[test]
 fn rust_writes_value_path_terminal_reads_without_competing_call_facts() {
     let source = "pub mod values {\n\
         pub const MAX: u8 = 4;\n\

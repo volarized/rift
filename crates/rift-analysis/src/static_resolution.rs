@@ -2397,6 +2397,16 @@ impl<'source> File<'source> {
         accepts: impl Fn(StaticBindingKind) -> bool,
         work: &mut Work,
     ) -> Binding<'source> {
+        self.binding_where(name, position, |binding| accepts(binding.kind), work)
+    }
+
+    fn binding_where(
+        &self,
+        name: &str,
+        position: u64,
+        accepts: impl Fn(&StaticBinding) -> bool,
+        work: &mut Work,
+    ) -> Binding<'source> {
         let rust = self.document.facts.language().name == "rust";
         let mut best: Option<&StaticBinding> = None;
         let mut ambiguous = false;
@@ -2404,7 +2414,7 @@ impl<'source> File<'source> {
             name,
             position,
             work,
-            |binding| accepts(binding.kind) && !(rust && binding.available_from > position),
+            |binding| accepts(binding) && !(rust && binding.available_from > position),
             |binding, first| match best {
                 Some(current)
                     if !first && rust && binding.available_from > current.available_from =>

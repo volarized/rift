@@ -40,7 +40,7 @@ impl Kinds {
         // An opaque item or standalone statement can introduce a later binding.
         let statement = visited
             .parent()
-            .filter(|parent| parent.syntax_element().kind_id() == self.value_path_statements[1])
+            .filter(|parent| parent.syntax_element().kind_id() == self.expression_statement)
             .unwrap_or(visited);
         self.record_macro_scope_barrier(statement, facts)?;
 

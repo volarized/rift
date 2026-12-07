@@ -118,24 +118,38 @@ impl Kinds {
             return Ok(());
         };
         let id = parent.kind_id();
-        let terminal_pattern = [self.scoped_identifier, self.scoped_type_identifier]
-            .contains(&element.kind_id())
-            && ((id == self.match_pattern
-                && parent.child_by_field_id(self.condition) != Some(element))
-                || (self.named_value_patterns.contains(&id)
-                    && parent.child_by_field_id(self.value_type) == Some(element)));
+        let in_field = |field| parent.child_by_field_id(field) == Some(element);
+        let plain_let = id == self.let_declaration
+            && in_field(self.pattern)
+            && element.kind_id() == self.identifier
+            && !(0..parent.child_count()).any(|index| {
+                parent
+                    .child(index)
+                    .is_some_and(|child| child.kind_id() == self.else_token)
+            });
+        let terminal_pattern = ((self.binding_patterns.contains(&id)
+            && !(id == self.match_pattern && in_field(self.condition))
+            && !(self.named_value_patterns.contains(&id) && in_field(self.value_type)))
+            || id == self.range_pattern
+            || (id == self.field_pattern && in_field(self.pattern))
+            || ([self.let_declaration, self.conditional[0]].contains(&id)
+                && in_field(self.pattern))
+            || (self.named_value_patterns.contains(&id)
+                && in_field(self.value_type)
+                && element.kind_id() != self.identifier))
+            && (plain_let || self.refutable_pattern(visited));
+        // A path is read where its grammar slot holds an expression. Names, patterns, call
+        // and macro targets, paths, types and assignment targets hold none.
         let value = element.kind_id() != self.scoped_type_identifier
-            && ((id == self.let_declaration
-                && parent.child_by_field_id(self.value) == Some(element))
-                || (id == self.field_expression
-                    && parent.child_by_field_id(self.value) == Some(element))
-                || self.value_path_operands.contains(&id)
-                || id == self.scopes[1]
-                || self.value_path_statements.contains(&id));
+            && (self.value_path_parents.contains(&id)
+                || (self.value_path_items.contains(&id) && in_field(self.value))
+                || (id == self.assignment_value && in_field(self.right))
+                || (id == self.match_pattern && in_field(self.condition)));
         if terminal_pattern || value {
             facts.rust_value_reads.push(StaticRustValueRead {
                 range: byte_range(element)?,
                 pattern: terminal_pattern,
+                plain_let,
             });
         } else if parent.kind_id() == self.arguments_node
             && element.kind_id() != self.scoped_type_identifier
@@ -143,6 +157,34 @@ impl Kinds {
             facts.rust_argument_value_reads.push(byte_range(element)?);
         }
         Ok(())
+    }
+
+    /// Composite pattern candidates are kept in refutable positions.
+    fn refutable_pattern(&self, visited: Visited<'_, '_>) -> bool {
+        let mut ancestor = visited.parent();
+        while let Some(current) = ancestor {
+            let element = current.syntax_element();
+            let id = element.kind_id();
+            if id == self.match_pattern || id == self.conditional[0] {
+                return true;
+            }
+            if id == self.let_declaration {
+                return (0..element.child_count()).any(|index| {
+                    element
+                        .child(index)
+                        .is_some_and(|child| child.kind_id() == self.else_token)
+                });
+            }
+            if !(self.binding_patterns.contains(&id)
+                || self.named_patterns.contains(&id)
+                || id == self.range_pattern
+                || id == self.field_pattern)
+            {
+                return false;
+            }
+            ancestor = current.parent();
+        }
+        false
     }
 
     fn record_field_site(
