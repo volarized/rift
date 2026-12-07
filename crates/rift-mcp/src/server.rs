@@ -914,6 +914,20 @@ impl RiftMcp {
         .await)
     }
 
+    /// Replaces the fixture's complete publication with a new preparation snapshot.
+    pub(crate) async fn publish_preparing_fixture(&self) -> Result<(), RiftError> {
+        let current = Arc::clone(&self.published.read().await.current);
+        let (preparing, _) = crate::validation::empty_workspace_preparation(
+            &self.root,
+            self.limits,
+            current.configuration.clone(),
+            current.epoch,
+            &self.blocking.content_cache(),
+        )?;
+        self.published.write().await.current = preparing;
+        Ok(())
+    }
+
     /// Builds a storage-backed fixture after production preparation completes.
     async fn build_settled_with_storage(
         root: &Path,
@@ -3423,7 +3437,7 @@ impl RiftMcp {
 
     /// Returns one atomically published index and configuration policy.
     ///
-    /// The wait ends at `deadline`, which the request took once from
+    /// The wait reserves the evaluation share before `deadline`, which the request took once from
     /// `[server] readiness_timeout` on the last accepted `rift.toml` - the
     /// default table's value while the file is invalid, since the acceptance
     /// failure itself is what a request meets once the wait ends. Index
@@ -3450,8 +3464,12 @@ impl RiftMcp {
         phase: wire::ErrorPhase,
         deadline: RequestDeadline,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
-        let Ok(result) =
-            tokio::time::timeout_at(deadline.at(), self.reconcile_workspace(phase)).await
+        // Leave the existing evaluation share for reading the last publication.
+        let Ok(result) = tokio::time::timeout_at(
+            deadline.graph_acquisition_end(),
+            self.reconcile_workspace(phase),
+        )
+        .await
         else {
             let detail = self.readiness_stall(deadline.budget()).await;
             rift_tracing::warn!(
@@ -3461,6 +3479,33 @@ impl RiftMcp {
                 "a request spent its whole readiness budget"
             );
             rift_tracing::publish_in_flight("readiness_timeout");
+            let (current, failure) = read_published(&self.published).await.snapshot();
+            if current.preparation.is_none()
+                && failure.is_none()
+                && current.epoch < self.validation.observed_epoch()
+                && !self.validation.watch_failed.load(Ordering::Acquire)
+                && self.validation.supervisor_running.load(Ordering::Acquire)
+                && current.configuration.fingerprint
+                    == crate::validation::configuration_fingerprint(&self.root)
+            {
+                current.configuration.accepted_for_tool(phase)?;
+                // The old publication is complete at its own revision. Log preparation
+                // here: attaching it as missing coverage would refuse its valid facts again.
+                crate::output::log_warnings(&[ReadWarning::LocalIndexPreparing {
+                    prepared: 0,
+                    total: None,
+                    ready_in: None,
+                    detail: "a newer local index is being prepared; serving the last publication"
+                        .to_owned(),
+                }]);
+                return Ok(ResolvedWorkspace {
+                    published: current,
+                    verified_current: false,
+                    stale: None,
+                    current_tree_refusal: None,
+                    capture_elapsed: Duration::ZERO,
+                });
+            }
             return errors::server::read_unavailable()
                 .operation("current workspace read")
                 .detail(detail)
@@ -9940,29 +9985,28 @@ done
         Ok(())
     }
 
-    /// Changed content waits while no successful superseded capture proves movement.
+    /// A stalled source rebuild serves the last publication without requiring supersession.
     #[tokio::test]
-    async fn a_read_waits_for_a_pending_edit_without_a_superseded_capture() -> TestResult {
+    async fn a_read_of_a_pending_edit_serves_the_last_publication_without_a_superseded_capture()
+    -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
-        fs::write(
-            directory.path().join("lib.rs"),
-            "pub fn beacon() {}\npub fn lantern() {}\n",
-        )?;
+        fs::write(directory.path().join("lib.rs"), "pub fn lantern() {}\n")?;
         let epoch = observe_without_recording_a_failure(server, "lib.rs", 3)?;
         assert_eq!(epoch, 3);
         assert_eq!(server.published.read().await.current.epoch, 0);
-        let error = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
+        let answer = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
             .await
-            .map_err(|_| "a pending edit must resolve inside the readiness bound")?
-            .expect_err("a read waits for changed content before any superseded capture");
-        assert!(
-            error.message.contains("filesystem events behind the tree"),
-            "{error:?}"
+            .map_err(|_| "a pending edit must resolve inside the readiness bound")??;
+        assert_eq!(
+            answer.results.len(),
+            1,
+            "the last publication still holds beacon"
         );
+        assert_eq!(server.published.read().await.current.epoch, 0);
         Ok(())
     }
 
@@ -10786,17 +10830,16 @@ done
     /// ends at: the remainder of the deadline the request carries.
     const STALLED_PUBLICATION_BUDGET: Duration = Duration::from_secs(1);
 
-    /// A publication wait ends at the request's own deadline, and its refusal names the
-    /// whole budget the request was given.
+    /// A publication wait leaves time to read the last index within the request's deadline.
     #[tokio::test]
-    async fn a_publication_wait_ends_at_the_deadline_the_request_carries() -> TestResult {
+    async fn a_publication_wait_serves_the_last_index_at_the_deadline_the_request_carries()
+    -> TestResult {
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
             .capture("debug")
             .install()?;
         let (directory, assembled) = unsupervised_fixture().await?;
         let server = &assembled.server;
-        // The tree moves past the publication, so the read waits for a rebuild that the
-        // stopped supervisor never runs.
+        // A complete publication remains readable when its replacement misses the deadline.
         fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
         server
             .validation
@@ -10807,11 +10850,11 @@ done
         tokio::time::sleep(STALLED_PUBLICATION_BUDGET / 2).await;
 
         let started = std::time::Instant::now();
-        let Err(error) = server
+        let Ok(resolved) = server
             .published_workspace(rift_protocol::error::ErrorPhase::Read, deadline)
             .await
         else {
-            return Err("a rebuild nothing runs spends the request's remaining budget".into());
+            return Err("a pending rebuild must retain the last complete publication".into());
         };
         let waited = started.elapsed();
 
@@ -10819,12 +10862,8 @@ done
             waited < STALLED_PUBLICATION_BUDGET,
             "the wait ends at the request's deadline, not a fresh budget: {waited:?}"
         );
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("{}ms", STALLED_PUBLICATION_BUDGET.as_millis())),
-            "the refusal names the whole budget the request was given: {error:?}"
-        );
+        assert!(!resolved.verified_current);
+        assert_eq!(resolved.published.epoch, 0);
         let records = drain.queued_records();
         for event in [
             "request capture compared with publication",
@@ -10848,6 +10887,52 @@ done
             fields.get("observed_epoch").is_some() && fields.get("superseded_epoch").is_some(),
             "{waiting:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_preparing_project_serves_its_last_publication_with_a_warning() -> TestResult {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        fs::write(directory.path().join("lib.rs"), "pub fn replacement() {}\n")?;
+        server
+            .validation
+            .observe_paths([CoreProjectPath::new("lib.rs")?])?;
+        let resolved = server
+            .published_workspace(
+                super::wire::ErrorPhase::Read,
+                RequestDeadline::starting(Duration::from_millis(100)),
+            )
+            .await?;
+        assert!(!resolved.verified_current);
+        assert!(drain.queued_records().iter().any(|record| {
+            record.message() == "read warning" && record.fields().contains("local_index_preparing")
+        }));
+        assert_eq!(
+            resolved
+                .published
+                .reads
+                .lookup_symbol(&serde_json::from_value(json!({
+                    "name": "beacon", "scope": "local"
+                }))?)?
+                .hits
+                .len(),
+            1
+        );
+        let answer = super::LIST_DEADLINE
+            .scope(
+                RequestDeadline::starting(Duration::from_secs(1)),
+                server.graph_query(serde_json::from_value(json!({
+                    "query": "SELECT ?symbol { ?symbol a :Symbol; :name 'beacon' }"
+                }))?),
+            )
+            .await?
+            .0;
+        assert!(matches!(
+            answer.result,
+            rift_protocol::query::QueryReadResult::Results(_)
+        ));
         Ok(())
     }
 

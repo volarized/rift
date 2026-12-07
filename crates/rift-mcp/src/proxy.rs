@@ -4023,6 +4023,108 @@ mod tests {
         ))
     }
 
+    #[tokio::test]
+    async fn an_extra_project_with_a_published_index_stays_readable_while_root_prepares_again()
+    -> TestResult {
+        use rmcp::ServiceExt as _;
+        let primary = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(primary.path(), "")?;
+        let preparing = crate::server::RiftMcp::build_settled(
+            primary.path(),
+            rift_index::WorkspaceIndexLimits::default(),
+        )
+        .await?;
+        let root_control = preparing.clone();
+        let extra = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(extra.path(), "")?;
+        std::fs::write(
+            extra.path().join("index.ts"),
+            "export function known() { return 1; }\n",
+        )?;
+        let server = crate::server::RiftMcp::build_settled(
+            extra.path(),
+            rift_index::WorkspaceIndexLimits::default(),
+        )
+        .await?;
+        let proxy = named_proxy(primary.path(), extra.path())?;
+        let (root_half, root_client) = tokio::io::duplex(64 * 1024);
+        let (root_serving, root_running) = tokio::join!(
+            Box::pin(preparing.serve(root_half)),
+            Box::pin(().serve(root_client))
+        );
+        let root_serving = root_serving?;
+        proxy.upstream.lock().await.connected = Some(Upstream {
+            running: root_running?,
+            generation: 0,
+        });
+        let (extra_half, extra_client) = tokio::io::duplex(64 * 1024);
+        let (extra_serving, extra_running) = tokio::join!(
+            Box::pin(server.serve(extra_half)),
+            Box::pin(().serve(extra_client))
+        );
+        let extra_serving = extra_serving?;
+        proxy
+            .backends
+            .get("sample")
+            .ok_or("extra backend")?
+            .upstream
+            .lock()
+            .await
+            .connected = Some(Upstream {
+            running: extra_running?,
+            generation: 0,
+        });
+        let request =
+            CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(json!({
+                "fqdn": "rift://symbol/local@sample/~/typescript/@file/index.ts#known",
+                "exclude": ["documentation"]
+            }))?);
+        let mut previous = None;
+        for again in [false, true] {
+            if again {
+                root_control.publish_preparing_fixture().await?;
+            }
+            let CallToolResponse::Complete(answer) =
+                proxy.routed_read(&request).await?.ok_or("routed read")??
+            else {
+                return Err("complete symbol answer".into());
+            };
+            assert_ne!(answer.is_error, Some(true), "{answer:?}");
+            let value = answer.structured_content.ok_or("structured symbols")?;
+            assert_eq!(value["symbols"][0]["symbol"]["name"], "known", "{value}");
+            if let Some(previous) = &previous {
+                assert_eq!(&value, previous);
+            }
+            previous = Some(value);
+            for (tool, arguments) in [
+                (
+                    "edges",
+                    json!({"fqdn": "rift://symbol/local@sample/~/typescript/@file/index.ts#known"}),
+                ),
+                (
+                    "search",
+                    json!({"query": "SELECT ?symbol { SERVICE :search { ?hit :query 'known'; :scope 'local@sample'; :symbol ?symbol } }"}),
+                ),
+            ] {
+                let request = CallToolRequestParams::new(tool)
+                    .with_arguments(serde_json::from_value(arguments)?);
+                let CallToolResponse::Complete(answer) =
+                    proxy.routed_read(&request).await?.ok_or("routed read")??
+                else {
+                    return Err("complete project answer".into());
+                };
+                assert_ne!(answer.is_error, Some(true), "{answer:?}");
+                let value = answer
+                    .structured_content
+                    .ok_or("structured project answer")?;
+                assert!(!value.to_string().contains("unavailable"), "{value}");
+            }
+        }
+        root_serving.cancel().await?;
+        extra_serving.cancel().await?;
+        Ok(())
+    }
+
     fn profile_proxy(root: &std::path::Path) -> TestResult<RiftProxy> {
         std::fs::create_dir(root.join("docs"))?;
         let configuration: rift_protocol::configuration::WorkspaceConfiguration =

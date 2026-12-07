@@ -268,7 +268,7 @@ pub(in super::super) fn stored_flows(
     to: &rift_protocol::read::SymbolFqdn,
     limit: usize,
     warnings: &mut Vec<ReadWarning>,
-) -> Vec<Vec<rift_protocol::read::SymbolFqdn>> {
+) -> Result<Vec<Vec<rift_protocol::read::SymbolFqdn>>, RiftError> {
     let store = reads.edges();
     let seeds = [from, to].map(|subject| FlowSeed {
         subject: Arc::new(subject.clone()),
@@ -314,8 +314,7 @@ pub(in super::super) fn stored_flows(
         partial: !store.is_complete(),
         request_limit: false,
     };
-    let (flows, _) = acquired.finish(usize::MAX, warnings);
-    flows_between(&flows, from, to, limit)
+    acquired.between(from, to, limit, warnings)
 }
 
 impl AcquiredFlows {
@@ -327,9 +326,15 @@ impl AcquiredFlows {
         to: &rift_protocol::read::SymbolFqdn,
         limit: usize,
         warnings: &mut Vec<ReadWarning>,
-    ) -> Vec<Vec<rift_protocol::read::SymbolFqdn>> {
+    ) -> Result<Vec<Vec<rift_protocol::read::SymbolFqdn>>, RiftError> {
+        if self.partial || self.request_limit {
+            return Err(coverage_failure());
+        }
         let (flows, _) = self.finish(usize::MAX, warnings);
-        flows_between(&flows, from, to, limit)
+        if !flows.cuts.is_empty() {
+            return Err(coverage_failure());
+        }
+        Ok(flows_between(&flows, from, to, limit))
     }
 
     pub(in super::super) fn finish(
