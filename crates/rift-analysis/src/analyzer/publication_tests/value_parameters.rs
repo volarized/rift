@@ -335,3 +335,118 @@ fn package_ecmascript_lexical_locals_bind_innermost_reads() {
         );
     }
 }
+
+fn ecmascript_binding_publication(
+    variant: usize,
+    source: &str,
+    declarations: &[(&str, usize, &str)],
+    expected_reads: &[(&str, usize, &str)],
+) {
+    let (shipped, language, path, selector) = [
+        (
+            ShippedLanguage::TypeScript,
+            "typescript",
+            "index.ts",
+            "types",
+        ),
+        (
+            ShippedLanguage::TypeScriptTsx,
+            "typescript:tsx",
+            "index.tsx",
+            "types",
+        ),
+        (
+            ShippedLanguage::JavaScript,
+            "javascript",
+            "index.mjs",
+            "main",
+        ),
+    ][variant];
+    let metadata =
+        format!(r#"{{"name":"beacon","version":"1.0.0","type":"module","{selector}":"./{path}"}}"#);
+    let result = fixture::package_result_with_metadata(
+        shipped,
+        vec![(path, source)],
+        None,
+        Some(("package.json", &metadata)),
+    )
+    .expect("admitted bindings")
+    .publication()
+    .clone();
+    result.validate_facts().expect("valid binding publication");
+    let module = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+    let expected = expected_reads
+        .iter()
+        .map(|(name, occurrence, target)| {
+            read(
+                &module,
+                "choose",
+                &format!("choose/{target}"),
+                site(source, name, *occurrence),
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(reads(&result), expected, "{path}");
+    let actual = result
+        .declarations
+        .iter()
+        .filter(|row| {
+            row.symbol
+                .as_str()
+                .starts_with(&format!("{module}#choose/"))
+        })
+        .map(|row| {
+            (
+                row.symbol.as_str().to_owned(),
+                row.range.start,
+                row.range.end,
+                row.source.as_str(),
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    let expected = declarations
+        .iter()
+        .map(|(name, occurrence, target)| {
+            let (start, end) = site(source, name, *occurrence);
+            (format!("{module}#choose/{target}"), start, end, *name)
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual, expected, "{path}");
+}
+
+fn ecmascript_loop_bindings(variant: usize) {
+    const SOURCE: &str = concat!(
+        "export function choose() {\n",
+        "  for (const value of values) { void value; { for (let value in object) { void value; } } void value; }\n",
+        "  for (const value in object) { void value; }\n",
+        "}\n",
+    );
+    ecmascript_binding_publication(
+        variant,
+        SOURCE,
+        &[
+            ("value", 0, "value%230"),
+            ("value", 2, "value%231"),
+            ("value", 5, "value%232"),
+        ],
+        &[
+            ("value", 1, "value%230"),
+            ("value", 3, "value%231"),
+            ("value", 4, "value%230"),
+            ("value", 6, "value%232"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_loop_bindings() {
+    ecmascript_loop_bindings(0);
+}
+#[test]
+fn package_typescript_tsx_loop_bindings() {
+    ecmascript_loop_bindings(1);
+}
+#[test]
+fn package_javascript_loop_bindings() {
+    ecmascript_loop_bindings(2);
+}

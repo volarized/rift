@@ -2716,7 +2716,11 @@ impl Kinds {
             if syntax_element.child_by_field_id(self.loop_kind).is_none() {
                 self.record_mutation(syntax_element, self.left, facts)?;
             } else if let Some(left) = syntax_element.child_by_field_id(self.left) {
+                let start = facts.bindings.len();
                 self.record_parameter(left, syntax_element, facts)?;
+                for binding in &mut facts.bindings[start..] {
+                    binding.kind = StaticBindingKind::Local;
+                }
             }
         } else if id == self.parameters {
             self.record_parameters(visited, facts)?;
