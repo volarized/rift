@@ -1,6 +1,7 @@
 //! Authored value-path terminals in expressions and patterns.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 use rift_core::ReferenceRole;
 use rift_protocol::read::{EdgeKind, SymbolKind};
@@ -96,7 +97,13 @@ impl<'source> Index<'source> {
                     let binding;
                     (binding, pattern_lookup, plain_let) = match plain_binding {
                         Some(Some(binding)) => (binding, true, true),
-                        _ => file.rust_pattern_value_binding(name, position, read.pattern, work),
+                        _ => file.rust_pattern_value_binding(
+                            self.rust(),
+                            name,
+                            position,
+                            read.pattern,
+                            work,
+                        ),
                     };
                     let narrowed = match &binding {
                         Binding::Found(binding) => Some(binding.scope),
@@ -125,47 +132,78 @@ impl<'source> Index<'source> {
                 pattern: pattern_lookup,
                 ..read
             };
-            let target = match bare.as_ref() {
-                Some(Binding::Found(binding)) if binding.kind == StaticBindingKind::Local => {
-                    // Declarations inside initializers sometimes have the same stored name
-                    // as module items, but their lexical bounds still stop at the block.
-                    if !pattern_lookup
-                        && self.rust().module_scope(file, position, work) != Some(binding.scope)
-                    {
-                        continue;
-                    }
-                    let Some(value) = file.target_at(binding.name).filter(|target| {
-                        (pattern_lookup || file.is_module_item(target.symbol))
-                            && self.rust().available(*target)
-                            && !file.conditional(target.symbol.item_range, work)
-                    }) else {
-                        continue;
-                    };
-                    Self::rust_bound_value_target(file, value, binding.name, pattern_lookup, work)
-                }
-                Some(Binding::Found(binding))
-                    if !matches!(binding.kind, StaticBindingKind::RustUse { .. }) =>
-                {
-                    continue;
-                }
-                _ => {
-                    let missing = matches!(bare, Some(Binding::Missing));
-                    let target = self
-                        .rust()
-                        .value_read_target(file, read, &parts, bare, work);
-                    // A bare pattern or plain let name that names no visible constant binds,
-                    // so it and the uses of that binding are not reads.
-                    if target.is_none() && pattern_lookup && (missing || plain_let) {
-                        continue;
-                    }
-                    target
-                }
+            let ControlFlow::Continue(target) =
+                self.rust_value_target(file, read, &parts, bare, plain_let, work)
+            else {
+                continue;
             };
             let occurrence = target.and_then(|target| {
                 let range = value_terminal_range(position, text, parts.last()?)?;
-                self.occurrence(file, range, range, ReferenceRole::Read, target)
+                let mut occurrence =
+                    self.occurrence(file, range, range, ReferenceRole::Read, target)?;
+                if read.pattern
+                    && let Some(parent) = file.enclosing_callable(range)
+                {
+                    occurrence.edge_from = file
+                        .document
+                        .placement
+                        .logical_identity(&parent.symbol.qualified_name)
+                        .cloned();
+                }
+                Some(occurrence)
             });
             result.record_unit_kind(file.document.placement.unit(), occurrence, EdgeKind::Reads);
+        }
+    }
+
+    fn rust_value_target(
+        &self,
+        file: &File<'source>,
+        read: StaticRustValueRead,
+        parts: &[&str],
+        bare: Option<Binding<'source>>,
+        plain_let: bool,
+        work: &mut Work,
+    ) -> ControlFlow<(), Option<Target<'source>>> {
+        match bare.as_ref() {
+            Some(Binding::Found(binding)) if binding.kind == StaticBindingKind::Local => {
+                // Declarations inside initializers sometimes have the same stored name
+                // as module items, but their lexical bounds still stop at the block.
+                if !read.pattern
+                    && self.rust().module_scope(file, read.range.start, work) != Some(binding.scope)
+                {
+                    return ControlFlow::Break(());
+                }
+                let Some(value) = file.target_at(binding.name).filter(|target| {
+                    (read.pattern || file.is_module_item(target.symbol))
+                        && self.rust().available(*target)
+                        && !file.conditional(target.symbol.item_range, work)
+                }) else {
+                    return ControlFlow::Break(());
+                };
+                ControlFlow::Continue(Self::rust_bound_value_target(
+                    file,
+                    value,
+                    binding.name,
+                    read.pattern,
+                    work,
+                ))
+            }
+            Some(Binding::Found(binding))
+                if !matches!(binding.kind, StaticBindingKind::RustUse { .. }) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => {
+                let missing = matches!(bare, Some(Binding::Missing));
+                let target = self.rust().value_read_target(file, read, parts, bare, work);
+                // A bare pattern or plain let name that names no visible constant binds,
+                // so it and the uses of that binding are not reads.
+                if target.is_none() && read.pattern && (missing || plain_let) {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(target)
+            }
         }
     }
 
@@ -194,6 +232,51 @@ impl<'source> Index<'source> {
 }
 
 impl<'source> Namespaces<'source> {
+    /// A retained identifier pattern is a local unless its visible import names a
+    /// constant or unit constructor. Unknown imports stay opaque in refutable patterns.
+    pub(super) fn imported_pattern(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> bool {
+        let Some(read) = file.rust_pattern_read(range) else {
+            return false;
+        };
+        let Some(name) = file.text(range) else {
+            return false;
+        };
+        let binding = file.binding_where(
+            name,
+            range.start,
+            |binding| shadows_value(binding.kind) && file.rust_pattern_read(binding.name).is_none(),
+            work,
+        );
+        let Binding::Found(binding) = binding else {
+            return false;
+        };
+        let StaticBindingKind::RustUse { path } = binding.kind else {
+            return false;
+        };
+        let target = file.use_parts(path, work).and_then(|parts| {
+            let parts = parts.iter().map(String::as_str).collect::<Vec<_>>();
+            let path = self.absolute_path(file, path.start, &parts, work)?;
+            [
+                Namespace::ConstantOrStatic,
+                Namespace::Value,
+                Namespace::Type,
+            ]
+            .into_iter()
+            .find_map(|namespace| self.lookup(file, range.start, &path, namespace, work))
+        });
+        target.map_or(!read.plain_let, |target| {
+            RustSymbolKind::Constant.matches(target.symbol.kind)
+                || ((RustSymbolKind::Struct.matches(target.symbol.kind)
+                    || RustSymbolKind::Variant.matches(target.symbol.kind))
+                    && target.symbol.body_range.is_none())
+        })
+    }
+
     fn value_read_target(
         &self,
         file: &File<'source>,
@@ -261,7 +344,8 @@ impl<'source> Namespaces<'source> {
             let variant = self.values.get(&member).copied().flatten()?;
             return (RustSymbolKind::Variant.matches(variant.symbol.kind)
                 && self.available(variant)
-                && (read.pattern || value_constructor(variant)))
+                && (read.pattern || value_constructor(variant))
+                && (!read.plain_let || variant.symbol.body_range.is_none()))
             .then_some(variant);
         }
         let target = self
@@ -334,7 +418,9 @@ impl<'source> File<'source> {
                     && (!self
                         .rust_pattern_read(candidate.name)
                         .is_some_and(|read| read.plain_let)
-                        || self.target_at(candidate.name).is_some())
+                        || self
+                            .target_at(candidate.name)
+                            .is_some_and(|target| !target.symbol.is_rust_local_binding()))
             },
             work,
         );
@@ -365,6 +451,7 @@ impl<'source> File<'source> {
     /// whether a plain let name led to it.
     fn rust_pattern_value_binding(
         &self,
+        namespaces: &Namespaces<'source>,
         name: &str,
         position: u64,
         mut pattern: bool,
@@ -375,6 +462,7 @@ impl<'source> File<'source> {
             if self
                 .target_at(candidate.name)
                 .is_some_and(|target| target.symbol.is_rust_local_binding())
+                && !namespaces.imported_pattern(self, candidate.name, work)
             {
                 return (binding, false, false);
             }
@@ -395,12 +483,7 @@ impl<'source> File<'source> {
         let binding = self.binding_where(
             name,
             position,
-            |binding| {
-                shadows_value(binding.kind)
-                    && self
-                        .rust_pattern_read(binding.name)
-                        .is_none_or(|read| read.plain_let)
-            },
+            |binding| shadows_value(binding.kind) && self.rust_pattern_read(binding.name).is_none(),
             work,
         );
         (binding, true, false)
