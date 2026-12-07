@@ -1416,10 +1416,7 @@ fn body_range(
 }
 
 pub(crate) fn restored_symbol_kind(name: &str) -> Option<&'static str> {
-    <RustSymbolKind as strum::VariantArray>::VARIANTS
-        .iter()
-        .map(|kind| kind.as_str())
-        .find(|word| *word == name)
+    RustSymbolKind::parse(name).map(RustSymbolKind::as_str)
 }
 
 pub(crate) fn literal_function(

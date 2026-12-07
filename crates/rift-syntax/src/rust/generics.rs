@@ -70,31 +70,33 @@ fn reference_kind(
     parent: &str,
     types: &BTreeSet<ByteRange>,
 ) -> Option<(&'static str, ReferenceRole)> {
-    match K::parse(element.kind) {
-        Some(K::TypeIdentifier) if types.contains(&element.range) => {
-            Some((RustSymbolKind::TypeParameter.as_str(), ReferenceRole::Type))
-        }
-        Some(K::Identifier) if K::ArrayType.matches(parent) => {
-            Some((RustSymbolKind::ConstParameter.as_str(), ReferenceRole::Read))
-        }
-        Some(K::Lifetime)
-            if matches!(
-                K::parse(parent),
-                Some(
-                    K::ReferenceType
-                        | K::TypeArguments
-                        | K::TraitBounds
-                        | K::WherePredicate
-                        | K::BoundedType
-                )
-            ) =>
-        {
-            Some((
-                RustSymbolKind::LifetimeParameter.as_str(),
-                ReferenceRole::Type,
-            ))
-        }
-        _ => None,
+    // Runs for every recorded element: single-kind compares, no full kind parse.
+    let kind = element.kind;
+    if K::TypeIdentifier.matches(kind) {
+        types
+            .contains(&element.range)
+            .then_some((RustSymbolKind::TypeParameter.as_str(), ReferenceRole::Type))
+    } else if K::Identifier.matches(kind) {
+        K::ArrayType
+            .matches(parent)
+            .then_some((RustSymbolKind::ConstParameter.as_str(), ReferenceRole::Read))
+    } else if K::Lifetime.matches(kind) {
+        matches!(
+            K::parse(parent),
+            Some(
+                K::ReferenceType
+                    | K::TypeArguments
+                    | K::TraitBounds
+                    | K::WherePredicate
+                    | K::BoundedType
+            )
+        )
+        .then_some((
+            RustSymbolKind::LifetimeParameter.as_str(),
+            ReferenceRole::Type,
+        ))
+    } else {
+        None
     }
 }
 
