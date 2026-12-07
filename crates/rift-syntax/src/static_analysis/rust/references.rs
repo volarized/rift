@@ -119,6 +119,14 @@ impl Kinds {
         };
         let id = parent.kind_id();
         let in_field = |field| parent.child_by_field_id(field) == Some(element);
+        let plain_let = id == self.let_declaration
+            && in_field(self.pattern)
+            && element.kind_id() == self.identifier
+            && !(0..parent.child_count()).any(|index| {
+                parent
+                    .child(index)
+                    .is_some_and(|child| child.kind_id() == self.else_token)
+            });
         let terminal_pattern = ((self.binding_patterns.contains(&id)
             && !(id == self.match_pattern && in_field(self.condition))
             && !(self.named_value_patterns.contains(&id) && in_field(self.value_type)))
@@ -129,7 +137,7 @@ impl Kinds {
             || (self.named_value_patterns.contains(&id)
                 && in_field(self.value_type)
                 && element.kind_id() != self.identifier))
-            && self.refutable_pattern(visited);
+            && (plain_let || self.refutable_pattern(visited));
         // A path is read where its grammar slot holds an expression. Names, patterns, call
         // and macro targets, paths, types and assignment targets hold none.
         let value = element.kind_id() != self.scoped_type_identifier
@@ -141,6 +149,7 @@ impl Kinds {
             facts.rust_value_reads.push(StaticRustValueRead {
                 range: byte_range(element)?,
                 pattern: terminal_pattern,
+                plain_let,
             });
         } else if parent.kind_id() == self.arguments_node
             && element.kind_id() != self.scoped_type_identifier
@@ -150,7 +159,7 @@ impl Kinds {
         Ok(())
     }
 
-    /// Only refutable positions can interpret an identifier as a constant pattern.
+    /// Composite pattern candidates are kept in refutable positions.
     fn refutable_pattern(&self, visited: Visited<'_, '_>) -> bool {
         let mut ancestor = visited.parent();
         while let Some(current) = ancestor {
@@ -160,9 +169,11 @@ impl Kinds {
                 return true;
             }
             if id == self.let_declaration {
-                return element
-                    .children(&mut element.walk())
-                    .any(|child| child.kind_id() == self.else_token);
+                return (0..element.child_count()).any(|index| {
+                    element
+                        .child(index)
+                        .is_some_and(|child| child.kind_id() == self.else_token)
+                });
             }
             if !(self.binding_patterns.contains(&id)
                 || self.named_patterns.contains(&id)

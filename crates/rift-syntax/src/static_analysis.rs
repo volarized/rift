@@ -65,6 +65,8 @@ pub struct StaticRustValueRead {
     pub range: ByteRange,
     /// Whether the path appears in a pattern.
     pub pattern: bool,
+    /// Whether this is the single identifier of an ordinary let pattern.
+    pub plain_let: bool,
 }
 
 /// One written Rust macro invocation.

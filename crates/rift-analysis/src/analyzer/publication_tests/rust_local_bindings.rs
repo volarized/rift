@@ -153,30 +153,41 @@ fn package_rust_constants_in_patterns_publish_exact_reads() {
         "match (x,) { (LIMIT,) => 1, _ => 0 }",
         "match [x] { [LIMIT] => 1, _ => 0 }",
         "match x { LIMIT | 3 => 1, _ => 0 }",
+        "match x { 1 | LIMIT => 1, _ => 0 }",
+        "match [x, x] { [LIMIT, _] => 1, _ => 0 }",
+        "match (S { a: x }) { S { a: LIMIT } => 1, _ => 0 }",
+        "match &x { &LIMIT => 1, _ => 0 }",
+        "match x { LIMIT @ _ => 1 }",
+        "match x { LIMIT..=5 => 1, _ => 0 }",
+        "match x { n if n == LIMIT => LIMIT, _ => 0 }",
+        "if let A = x && let B(LIMIT) = y { 1 } else { 0 }",
         "if let LIMIT = x { 1 } else { 0 }",
         "let LIMIT = x else { return 0; }; 1",
     ] {
-        let source =
-            format!("pub const LIMIT: i32 = 2; pub fn pick(x: i32) -> i32 {{ {statement} }}");
+        let source = format!(
+            "pub const LIMIT: i32 = 2; struct S {{ a: i32 }} const A: i32 = 1; struct B(i32); pub fn pick(x: i32, y: B) -> i32 {{ {statement} }}"
+        );
         let result = analyze(&source);
-        let expected = source
-            .match_indices("LIMIT")
-            .skip(1)
-            .map(|(start, _)| {
+        let mut expected = ["LIMIT", "A"]
+            .into_iter()
+            .flat_map(|name| source.match_indices(name).skip(1))
+            .map(|(start, name)| {
                 let start = u64::try_from(start).expect("offset");
                 (
                     start,
-                    start + 5,
+                    start + u64::try_from(name.len()).expect("width"),
                     format!("{ROOT}#pick"),
-                    format!("{ROOT}#LIMIT"),
+                    format!("{ROOT}#{name}"),
                 )
             })
             .collect::<Vec<_>>();
+        expected.sort();
         let actual = result
             .edges
             .iter()
             .filter(|row| {
-                row.kinds == [EdgeKind::Reads] && row.to.as_str() == format!("{ROOT}#LIMIT")
+                row.kinds == [EdgeKind::Reads]
+                    && [format!("{ROOT}#LIMIT"), format!("{ROOT}#A")].contains(&row.to.to_string())
             })
             .map(|row| {
                 let site = row.occurrence.as_ref().expect("physical read");
@@ -200,6 +211,80 @@ fn package_rust_constants_in_patterns_publish_exact_reads() {
             0,
             "{source}"
         );
+    }
+}
+
+#[test]
+fn package_rust_plain_let_constants_and_unit_structs_publish_exact_reads() {
+    for (prefix, name, statement) in [
+        ("pub const UNIT: () = ();", "UNIT", "let UNIT = ();"),
+        (
+            "pub const UNIT: () = ();",
+            "UNIT",
+            "let UNIT = (); let UNIT = ();",
+        ),
+        ("pub struct Unit;", "Unit", "let Unit = Unit;"),
+        (
+            "pub struct Unit;",
+            "Unit",
+            "let Unit = Unit; let Unit = Unit;",
+        ),
+        (
+            "mod values { pub const UNIT: () = (); } use values::UNIT;",
+            "UNIT",
+            "let UNIT = ();",
+        ),
+        (
+            "mod values { pub struct Unit; } use values::Unit;",
+            "Unit",
+            "let Unit = Unit;",
+        ),
+        ("", "local", "let local = ();"),
+    ] {
+        let source = format!("{prefix} pub fn choose() {{ {statement} }}");
+        let result = analyze(&source);
+        let expected = statement
+            .match_indices(name)
+            .filter(|_| !prefix.is_empty())
+            .map(|(offset, _)| {
+                let start = position(&source, statement) + u64::try_from(offset).expect("offset");
+                (
+                    start,
+                    start + u64::try_from(name.len()).expect("width"),
+                    format!("{ROOT}#choose"),
+                    if prefix.starts_with("mod values") {
+                        format!("{ROOT}/values#{name}")
+                    } else {
+                        format!("{ROOT}#{name}")
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let actual = result
+            .edges
+            .iter()
+            .filter(|row| {
+                row.kinds == [EdgeKind::Reads] && row.from.as_str() == format!("{ROOT}#choose")
+            })
+            .map(|row| {
+                let site = row.occurrence.as_ref().expect("physical read");
+                (
+                    site.range.start,
+                    site.range.end,
+                    row.from.to_string(),
+                    row.to.to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{source}");
+        if !prefix.is_empty() {
+            assert!(
+                result
+                    .declarations
+                    .iter()
+                    .all(|row| row.range.start != position(&source, &format!("{name} =")))
+            );
+        }
     }
 }
 

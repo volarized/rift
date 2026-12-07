@@ -627,7 +627,7 @@ fn test_rust_value_paths_record_receivers_and_operands_once() {
 fn test_rust_value_paths_record_every_expression_position_once() {
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "const Q: [u8; AA] = [0; 1]; enum E { V = BB } \
-        fn f(p: u8) -> u8 { let l = CC[0]; xx += DD; yy = EE; (FF); &GG; HH as u8; [0; II]; \
+        fn f(p: u8) -> u8 { let local = CC[0]; xx += DD; yy = EE; (FF); &GG; HH as u8; [0; II]; \
         call(JJ); KK.m(); m!(LL); MM(1); match NN { OO => PP, _ if QQ => RR }; \
         S { a: TT, UU }; crate::VV as u8 }";
     let document = RustSyntaxProvider::default()
@@ -643,6 +643,7 @@ fn test_rust_value_paths_record_every_expression_position_once() {
     let expected = [
         "AA",
         "BB",
+        "local",
         "CC",
         "xx",
         "DD",
@@ -668,7 +669,7 @@ fn test_rust_value_paths_record_every_expression_position_once() {
         (
             u64::try_from(start).expect("start"),
             u64::try_from(offset).expect("end"),
-            text == "OO",
+            text == "OO" || text == "local",
         )
     });
     assert_eq!(
@@ -682,15 +683,15 @@ fn test_rust_value_paths_record_every_expression_position_once() {
 }
 
 #[test]
-fn test_rust_pattern_reads_only_in_refutable_positions() {
+fn test_rust_pattern_reads_in_refutable_positions_and_plain_lets() {
     let path = ProjectPath::new("src/lib.rs").expect("path");
     for (statement, refutable) in [
-        ("let LIMIT = x;", false),
+        ("let LIMIT = x;", true),
         ("let (LIMIT,) = (x,);", false),
         ("let Some(LIMIT) = x;", false),
         ("let ref LIMIT = x;", false),
         ("for LIMIT in x {}", false),
-        ("let closure = |LIMIT| 0;", false),
+        ("let _ = |LIMIT| 0;", false),
         ("match x { LIMIT => 0 }", true),
         ("match x { Some(Some(LIMIT)) => 0, _ => 1 }", true),
         ("if let Some(LIMIT) = x {}", true),

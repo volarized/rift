@@ -301,7 +301,22 @@ fn package_rust_value_receivers_and_operands_respect_local_shadowing() {
                 let source =
                     format!("{declaration} pub fn read() -> i32 {{ {binding} {expression} }}");
                 let publication = analyze(&source, MANIFEST);
-                assert_eq!(value_reads(&publication), [], "{source}");
+                // A plain name matching a constant is a pattern, including when
+                // this particular initializer would make that pattern refutable.
+                let expected = source
+                    .match_indices("VALUE")
+                    .skip(1)
+                    .filter(|_| declaration.starts_with("const ") && binding.starts_with("let "))
+                    .map(|(start, _)| {
+                        let start = u64::try_from(start).expect("offset");
+                        (
+                            "rift://symbol/cargo/beacon/~/rust/beacon#read",
+                            start,
+                            start + 5,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(value_reads(&publication), expected, "{source}");
                 publication.validate_facts().expect("valid publication");
             }
         }
@@ -436,7 +451,22 @@ fn package_rust_value_reads_in_every_position_respect_local_shadowing() {
                 let source =
                     format!("{declaration} pub fn read() -> i32 {{ {binding} {expression} }}");
                 let publication = analyze(&source, MANIFEST);
-                assert_eq!(value_reads(&publication), [], "{source}");
+                // A plain name matching a constant is a pattern, including when
+                // this particular initializer would make that pattern refutable.
+                let expected = source
+                    .match_indices("VALUE")
+                    .skip(1)
+                    .filter(|_| declaration.starts_with("const ") && binding.starts_with("let "))
+                    .map(|(start, _)| {
+                        let start = u64::try_from(start).expect("offset");
+                        (
+                            "rift://symbol/cargo/beacon/~/rust/beacon#read",
+                            start,
+                            start + 5,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(value_reads(&publication), expected, "{source}");
                 publication.validate_facts().expect("valid publication");
             }
             let source = format!("{declaration} pub fn read(VALUE: i32) -> i32 {{ {expression} }}");
