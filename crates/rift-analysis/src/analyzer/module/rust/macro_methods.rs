@@ -200,7 +200,7 @@ fn collect(
     let mut attributes = Vec::new();
     for &index in &children[0] {
         let row = &rows[index];
-        if row.kind.ends_with("_comment") {
+        if matches!(row.kind, K::LINE_COMMENT | K::BLOCK_COMMENT) {
             continue;
         }
         if row.kind == K::ATTRIBUTE_ITEM {
@@ -498,7 +498,7 @@ fn retain_methods<'source>(
     let mut attributes = Vec::new();
     for &index in &children[body_index] {
         let row = &rows[index];
-        if row.kind.ends_with("_comment") {
+        if matches!(row.kind, K::LINE_COMMENT | K::BLOCK_COMMENT) {
             continue;
         }
         if row.kind == K::ATTRIBUTE_ITEM {

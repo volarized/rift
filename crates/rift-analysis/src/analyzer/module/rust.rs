@@ -1671,12 +1671,17 @@ fn visible_within(visibility: Option<&str>, module: &[String]) -> Option<Vec<Str
             .filter(|character| !character.is_whitespace())
             .collect::<String>()
     });
-    match spelled.as_deref() {
-        None | Some("pub(self)") => Some(module.to_vec()),
-        Some("pub(crate)") => Some(vec![module.first()?.clone()]),
-        Some("pub(super)") => Some(module.split_last()?.1.to_vec()),
-        Some(spelled) => {
-            let path = spelled.strip_prefix("pub(in")?.strip_suffix(')')?;
+    // An item without a visibility modifier is visible as if it were `pub(self)`.
+    let spelled = spelled.as_deref().unwrap_or(RustKeyword::PubSelf.as_str());
+    match spelled {
+        _ if RustKeyword::PubSelf.matches(spelled) => Some(module.to_vec()),
+        _ if RustKeyword::PubCrate.matches(spelled) => Some(vec![module.first()?.clone()]),
+        _ if RustKeyword::PubSuper.matches(spelled) => Some(module.split_last()?.1.to_vec()),
+        _ => {
+            // Whitespace is gone from the spelling, so the prefix drops its trailing space.
+            let path = spelled
+                .strip_prefix(RustKeyword::PubIn.as_str().trim_end())?
+                .strip_suffix(')')?;
             let segments = path.split("::").map(str::to_owned).collect::<Vec<_>>();
             let resolved = requested_path(module, &segments)?;
             // The path names an ancestor of the item's module, or the module itself.

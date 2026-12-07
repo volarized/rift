@@ -289,7 +289,7 @@ fn opaque_macro_body(element: Node<'_>) -> bool {
     let Some(keyword) = children.next() else {
         return false;
     };
-    if keyword.kind() != "macro_rules!" || children.next() != Some(name) {
+    if !RustGrammarSyntaxKind::MacroRules.matches(keyword.kind()) || children.next() != Some(name) {
         return false;
     }
     let Some(open) = children.next() else {
@@ -302,7 +302,7 @@ fn opaque_macro_body(element: Node<'_>) -> bool {
         _ => return false,
     };
     children
-        .filter(|child| child.kind() != ";")
+        .filter(|child| !RustGrammarSyntaxKind::Semicolon.matches(child.kind()))
         .last()
         .is_some_and(|last| last.kind() == close && !last.is_missing())
 }

@@ -512,6 +512,8 @@ grammar_kinds! {
     Equals => "=",
     /// A statement terminator.
     Semicolon => ";",
+    /// The `macro_rules!` token that opens a macro definition.
+    MacroRules => "macro_rules!",
     /// A separator in a tuple type.
     Comma => ",",
 }
@@ -582,6 +584,7 @@ fn grammar_kind_ids() -> &'static (Vec<u16>, Vec<Option<RustGrammarSyntaxKind>>)
                             | RustGrammarSyntaxKind::OpenParen
                             | RustGrammarSyntaxKind::CloseParen
                             | RustGrammarSyntaxKind::Colon
+                            | RustGrammarSyntaxKind::MacroRules
                     ),
                 );
                 assert_ne!(id, 0, "unknown Rust grammar kind: {}", kind.as_str());
