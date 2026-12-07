@@ -28,10 +28,10 @@ fn local_named_and_profile_context_preserve_captured_paths_and_metadata() {
     for owner in [
         SymbolNamespace::Local,
         SymbolNamespace::NamedLocal {
-            name: "cloud".to_owned(),
+            name: "api".to_owned(),
         },
         SymbolNamespace::ProfileLocal {
-            name: "cloud".to_owned(),
+            name: "api".to_owned(),
         },
     ] {
         let context = ModulePlacementInput::project(

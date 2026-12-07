@@ -811,7 +811,7 @@ fn prepared_project(
 fn captured_project_metadata_keeps_local_and_named_owners_distinct() {
     let local = prepared_project(&SymbolNamespace::Local, Some(TYPES));
     let owner = SymbolNamespace::NamedLocal {
-        name: "cloud".to_owned(),
+        name: "api".to_owned(),
     };
     let named = prepared_project(&owner, Some(TYPES));
     let local_id = &local.anchors["index.d.ts"]["format"];

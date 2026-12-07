@@ -53,7 +53,7 @@ fn local_scope_renderer_refuses_released_invalid_and_overbound_owners() {
             name: "beacon".to_owned(),
         },
         SymbolNamespace::NamedLocal {
-            name: "Cloud".to_owned(),
+            name: "Api".to_owned(),
         },
     ] {
         assert_eq!(
@@ -95,7 +95,7 @@ fn invalid_local_scope_cannot_select_primary_or_release_owner() {
         "local@local",
         "local@global",
         "local@all",
-        "local@Cloud",
+        "local@Api",
         "local@sdk/path",
         "local@%63loud",
         "local@sdk ",

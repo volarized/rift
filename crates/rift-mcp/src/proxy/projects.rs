@@ -132,7 +132,7 @@ impl Registrations {
         let detail = if self.primary.as_ref() == Some(&path) {
             "profile names the primary project root"
         } else if self.roots.values().any(|other| other == &path) {
-            "profile and project name the same canonical root"
+            "profile and registered project name the same canonical root"
         } else if let std::collections::btree_map::Entry::Vacant(entry) = self.roots.entry(key) {
             entry.insert(path);
             return Ok(());
@@ -214,7 +214,8 @@ fn overlapping_profile(primary: &BTreeMap<String, PathBuf>, others: &[&PathBuf])
     })
 }
 
-/// The profile roots a registered project's own server serves, or that project's configuration refusal.
+/// The profile roots a registered project's own server serves, or that project's
+/// configuration refusal.
 fn project_profile_roots(project_root: &Path) -> Result<BTreeMap<String, PathBuf>, RiftError> {
     let configuration = rift_server::load_configuration(project_root)?;
     rift_server::profile_roots(project_root, &configuration)
@@ -232,7 +233,9 @@ fn checked_profile_key(project: &str, name: &str) -> Result<String, RiftError> {
         Err(_) => errors::core::configuration_invalid()
             .field("profiles")
             .name(super::identity::project_profile_key(project, name))
-            .detail("registered project profile scope exceeds the symbol FQDN byte bound")
+            .detail(
+                "the scope of a registered project's profile exceeds the symbol FQDN byte bound",
+            )
             .fail(),
     }
 }

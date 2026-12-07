@@ -130,7 +130,7 @@ mod tests {
             (json!({}), true),
             (json!({"root": root, "namespace": {"kind": "local"}}), true),
             (
-                json!({"root": root, "namespace": {"kind": "named_local", "name": "cloud"}}),
+                json!({"root": root, "namespace": {"kind": "named_local", "name": "api"}}),
                 true,
             ),
             (json!({"root": root}), false),

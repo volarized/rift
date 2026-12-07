@@ -77,7 +77,7 @@ impl ProjectsConfiguration {
             } else {
                 return None;
             };
-            Some(ConfigurationViolation::RegistrationInvalid {
+            Some(ConfigurationViolation::ScopeRegistrationInvalid {
                 field: "projects",
                 name: name.clone(),
                 detail,

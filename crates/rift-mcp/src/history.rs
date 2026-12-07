@@ -805,8 +805,8 @@ mod collection_tests {
         let first = tempfile::tempdir()?;
         let second = tempfile::tempdir()?;
         let configuration = ConfigurationState::accept(first.path());
-        let cloud = SymbolNamespace::NamedLocal {
-            name: "cloud".to_owned(),
+        let api = SymbolNamespace::NamedLocal {
+            name: "api".to_owned(),
         };
         let other = SymbolNamespace::NamedLocal {
             name: "other".to_owned(),
@@ -822,7 +822,7 @@ mod collection_tests {
             store_revision("analyzer", &configuration),
             "primary history keeps its existing key"
         );
-        let named = super::owner_store_revision(first.path(), &cloud, "analyzer", &configuration)?;
+        let named = super::owner_store_revision(first.path(), &api, "analyzer", &configuration)?;
         assert_ne!(local, named);
         assert_ne!(
             named,
@@ -830,7 +830,7 @@ mod collection_tests {
         );
         assert_ne!(
             named,
-            super::owner_store_revision(second.path(), &cloud, "analyzer", &configuration)?
+            super::owner_store_revision(second.path(), &api, "analyzer", &configuration)?
         );
         assert!(
             !first.path().join(".rift").exists(),

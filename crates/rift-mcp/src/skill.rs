@@ -226,7 +226,7 @@ fn skill_markdown(form: SkillForm) -> String {
          After creating a named profile, reconnect MCP to use its `local:name` scope. \
          Profiles are defined in the root `rift.toml`. The owner \
          `local@name` selects a project registered under `[projects]`, and \
-         `local@name:profile` selects a profile defined in that workspace's own `rift.toml`.\n\n",
+         `local@name:profile` selects a profile defined in that project's own `rift.toml`.\n\n",
     );
     rendered.push_str("## Which tool\n\n");
     rendered.push_str("| Situation | Tool |\n");

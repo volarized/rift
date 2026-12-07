@@ -3265,22 +3265,22 @@ mod tests {
             ("global", SearchScope::Global),
             ("all", SearchScope::All),
             (
-                "local@cloud",
+                "local@api",
                 SearchScope::NamedLocal {
-                    name: "cloud".to_owned(),
+                    name: "api".to_owned(),
                 },
             ),
             (
-                "local:cloud",
+                "local:api",
                 SearchScope::ProfileLocal {
-                    name: "cloud".to_owned(),
+                    name: "api".to_owned(),
                 },
             ),
             (
-                "local@cloud:docs",
+                "local@api:guide",
                 SearchScope::NamedProfileLocal {
-                    project: "cloud".to_owned(),
-                    name: "docs".to_owned(),
+                    project: "api".to_owned(),
+                    name: "guide".to_owned(),
                 },
             ),
         ] {
@@ -3299,25 +3299,25 @@ mod tests {
             "local@local",
             "local@global",
             "local@all",
-            "local@Cloud",
-            "local@cloud/path",
-            "local@cloud%2D",
+            "local@Api",
+            "local@api/path",
+            "local@api%2D",
             "local:",
             "local:local",
             "local:global",
             "local:all",
-            "local:Cloud",
-            "local:cloud/path",
-            "local:cloud%2D",
-            "local#cloud",
-            "local%23cloud",
-            "local@cloud:",
-            "local@cloud:all",
+            "local:Api",
+            "local:api/path",
+            "local:api%2D",
+            "local#api",
+            "local%23api",
+            "local@api:",
+            "local@api:all",
             "local@all:docs",
-            "local@cloud:Docs",
-            "local@cloud#docs",
-            "local:docs@cloud",
-            "local@cloud:docs:api",
+            "local@api:Guide",
+            "local@api#guide",
+            "local:guide@api",
+            "local@api:guide:web",
             "npm/npmjs.org/beacon@1.0.0",
         ] {
             assert!(!validator.is_valid(&json!(wire)));
@@ -3326,13 +3326,13 @@ mod tests {
         for name in [
             String::new(),
             "global".to_owned(),
-            "Cloud".to_owned(),
+            "Api".to_owned(),
             "x".repeat(crate::identity::SYMBOL_FQDN_BYTES_MAX + 1),
         ] {
             assert!(serde_json::to_value(SearchScope::NamedLocal { name: name.clone() }).is_err());
             assert!(
                 serde_json::to_value(SearchScope::NamedProfileLocal {
-                    project: "cloud".to_owned(),
+                    project: "api".to_owned(),
                     name: name.clone(),
                 })
                 .is_err()
@@ -3378,7 +3378,7 @@ mod tests {
             |word| format!("local@{word}"),
             |word| format!("local:{word}"),
             |word| format!("local@{word}:docs"),
-            |word| format!("local@cloud:{word}"),
+            |word| format!("local@api:{word}"),
         ];
         for (word, reserved) in [
             ("local", true),

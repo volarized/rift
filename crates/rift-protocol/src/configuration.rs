@@ -2452,8 +2452,8 @@ pub use failure::configuration_violation_error;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigurationViolation {
-    /// A `projects` entry or profile has an invalid registration name or path.
-    RegistrationInvalid {
+    /// A `projects` or `profiles` entry has an invalid registration name or path.
+    ScopeRegistrationInvalid {
         /// Configuration table carrying the entry.
         field: &'static str,
         /// Registration name carrying the entry.
@@ -2671,7 +2671,7 @@ impl ConfigurationViolation {
     #[must_use]
     pub fn evidence(&self) -> Vec<(&'static str, String)> {
         match self {
-            Self::RegistrationInvalid {
+            Self::ScopeRegistrationInvalid {
                 field,
                 name,
                 detail,

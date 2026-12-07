@@ -130,8 +130,8 @@ pub async fn serve_proxy(
 }
 
 /// The projects a proxy started at `root` serves besides `root` itself, by registration
-/// name: the primary project's profiles, each saved registered project, and each registered project's
-/// own profiles, ordered by name.
+/// name: the primary project's profiles, each saved project, and each registered
+/// project's own profiles, ordered by name.
 ///
 /// # Errors
 ///

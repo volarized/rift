@@ -1271,7 +1271,7 @@ mod tests {
         for local in [
             SymbolNamespace::Local,
             SymbolNamespace::NamedLocal {
-                name: "cloud".to_owned(),
+                name: "api".to_owned(),
             },
         ] {
             let error = ExactPackageInput::new(

@@ -15311,7 +15311,7 @@ mod tests {
     #[test]
     fn fixed_named_owner_survives_capture_rescan_and_incremental_rebuild() {
         fixed_owner_survives_capture_rescan_and_incremental_rebuild(&SymbolNamespace::NamedLocal {
-            name: "cloud".to_owned(),
+            name: "api".to_owned(),
         });
     }
 
@@ -15319,7 +15319,7 @@ mod tests {
     fn fixed_profile_owner_survives_capture_rescan_and_incremental_rebuild() {
         fixed_owner_survives_capture_rescan_and_incremental_rebuild(
             &SymbolNamespace::ProfileLocal {
-                name: "cloud".to_owned(),
+                name: "api".to_owned(),
             },
         );
     }
@@ -16214,7 +16214,7 @@ mod tests {
         };
         let primary = build(SymbolNamespace::Local);
         let named = build(SymbolNamespace::NamedLocal {
-            name: "cloud".to_owned(),
+            name: "api".to_owned(),
         });
         let identity = |index: &WorkspaceIndex| {
             let matched = index.symbols("open", 10).expect("name lookup");
@@ -16413,7 +16413,7 @@ mod tests {
             &index.files,
             &index.semantics,
             &SymbolNamespace::NamedLocal {
-                name: "cloud".to_owned(),
+                name: "api".to_owned(),
             },
             crate::documentation::AttachmentSelection::Scan,
             None,
@@ -16698,7 +16698,7 @@ mod tests {
             revision,
             root.path(),
             &SymbolNamespace::NamedLocal {
-                name: "cloud".to_owned(),
+                name: "api".to_owned(),
             },
         )
         .expect("named context");
@@ -16706,7 +16706,7 @@ mod tests {
             revision,
             root.path(),
             &SymbolNamespace::ProfileLocal {
-                name: "cloud".to_owned(),
+                name: "api".to_owned(),
             },
         )
         .expect("profile context");
@@ -16714,8 +16714,8 @@ mod tests {
             revision,
             root.path(),
             &SymbolNamespace::NamedProfileLocal {
-                project: "cloud".to_owned(),
-                name: "cloud".to_owned(),
+                project: "api".to_owned(),
+                name: "api".to_owned(),
             },
         )
         .expect("named profile context");

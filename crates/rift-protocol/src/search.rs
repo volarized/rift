@@ -591,8 +591,8 @@ pub struct SearchParams {
     /// defined in the root configuration. `local@name:profile` selects a profile defined in
     /// the root configuration of that project. `global` reaches collected package and
     /// runtime facts selected by the dependency context; `all` merges the primary project,
-    /// profiles, accepted projects with their profiles, and global results. Explicit `packages` replaces
-    /// versions of named packages or adds packages the context lacks.
+    /// profiles, accepted projects with their profiles, and global results. Explicit
+    /// `packages` replaces versions of named packages or adds packages the context lacks.
     /// The server refuses a scope beyond `local` together with a git `revision`, and `global`
     /// together with `traversal`, since a walk runs over local declarations.
     #[serde(default)]

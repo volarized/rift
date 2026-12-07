@@ -373,7 +373,7 @@ fn info_includes_registered_projects_worktree_indexes() -> TestResult {
     )?;
     std::fs::write(
         root.join("rift.toml"),
-        "[projects]\nextra = \"registered\"\n",
+        "[projects]\nregistered = \"registered\"\n",
     )?;
     let project_bytes = indexed_project(&registered, 100, 200, 7)?;
     let linked_bytes = indexed_project(&linked, 200, 300, 11)?;

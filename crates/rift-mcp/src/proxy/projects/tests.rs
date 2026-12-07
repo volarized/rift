@@ -9,16 +9,13 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
 fn cli_overrides_saved_names_but_duplicate_cli_names_are_refused() {
-    let saved = ProjectsConfiguration(BTreeMap::from([(
-        "cloud".to_owned(),
-        "../saved".to_owned(),
-    )]));
-    let accepted = merged(&saved, &["cloud=../cli=source".to_owned()]).expect("CLI override");
-    assert_eq!(accepted["cloud"], "../cli=source");
-    assert_eq!(saved["cloud"], "../saved");
+    let saved = ProjectsConfiguration(BTreeMap::from([("api".to_owned(), "../saved".to_owned())]));
+    let accepted = merged(&saved, &["api=../cli=source".to_owned()]).expect("CLI override");
+    assert_eq!(accepted["api"], "../cli=source");
+    assert_eq!(saved["api"], "../saved");
     let refused = merged(
         &saved,
-        &["cloud=../first".to_owned(), "cloud=../last".to_owned()],
+        &["api=../first".to_owned(), "api=../last".to_owned()],
     )
     .expect_err("duplicate CLI aliases must be refused before override");
     assert_eq!(refused.slug().as_str(), "rift.core.configuration_invalid");
@@ -32,7 +29,7 @@ fn cli_overrides_saved_names_but_duplicate_cli_names_are_refused() {
 #[test]
 fn merged_budget_is_checked_before_any_root_resolution() {
     let saved = ProjectsConfiguration::default();
-    let entry = format!("cloud={}", "x".repeat(256 << 10));
+    let entry = format!("api={}", "x".repeat(256 << 10));
     let refused = Registrations::accept(Path::new("missing-primary"), &saved, &[entry], None)
         .expect_err("aggregate input must be refused before filesystem access");
     assert_eq!(
@@ -46,23 +43,20 @@ fn merged_budget_is_checked_before_any_root_resolution() {
 fn relative_roots_use_primary_and_home_forms_use_supplied_home() -> TestResult {
     let directory = tempfile::tempdir()?;
     let primary = directory.path().join("primary");
-    let cloud = directory.path().join("cloud");
+    let api = directory.path().join("api");
     let home = directory.path().join("home");
     let app = home.join("app=source");
-    for path in [&primary, &cloud, &app] {
+    for path in [&primary, &api, &app] {
         std::fs::create_dir_all(path)?;
     }
     let saved = ProjectsConfiguration(BTreeMap::from([
-        ("cloud".to_owned(), "../cloud".to_owned()),
+        ("api".to_owned(), "../api".to_owned()),
         ("app".to_owned(), "~/app=source".to_owned()),
     ]));
     let accepted = Registrations::accept(&primary, &saved, &[], Some(&home))?;
-    assert_eq!(
-        accepted.root("cloud"),
-        Some(cloud.canonicalize()?.as_path())
-    );
+    assert_eq!(accepted.root("api"), Some(api.canonicalize()?.as_path()));
     assert_eq!(accepted.root("app"), Some(app.canonicalize()?.as_path()));
-    assert_eq!(accepted.names().collect::<Vec<_>>(), ["app", "cloud"]);
+    assert_eq!(accepted.names().collect::<Vec<_>>(), ["api", "app"]);
     assert_eq!(accepted.root("absent"), None);
     let no_home = Registrations::accept(&primary, &saved, &[], None).expect_err("home required");
     assert!(
@@ -82,7 +76,7 @@ fn canonical_duplicates_and_primary_root_are_refused() -> TestResult {
     std::fs::create_dir_all(&registered)?;
     let duplicate = ProjectsConfiguration(BTreeMap::from([
         ("app".to_owned(), "../registered".to_owned()),
-        ("cloud".to_owned(), "../registered/.".to_owned()),
+        ("api".to_owned(), "../registered/.".to_owned()),
     ]));
     assert!(
         Registrations::accept(&primary, &duplicate, &[], None)
@@ -105,11 +99,11 @@ fn malformed_cli_paths_and_missing_or_file_roots_are_refused() -> TestResult {
     let directory = tempfile::tempdir()?;
     let saved = ProjectsConfiguration::default();
     for entry in [
-        "cloud",
-        "Cloud=../cloud",
-        "local=../cloud",
-        "cloud=~someone/app",
-        "cloud=",
+        "api",
+        "Api=../api",
+        "local=../api",
+        "api=~someone/app",
+        "api=",
     ] {
         assert!(merged(&saved, &[entry.to_owned()]).is_err(), "{entry}");
     }
@@ -224,43 +218,43 @@ fn projects_register_their_own_profiles_without_following_their_projects() -> Te
     use rift_protocol::configuration::WorkspaceConfiguration;
     let directory = tempfile::tempdir()?;
     let primary = directory.path().join("primary");
-    let cloud = directory.path().join("cloud");
+    let api = directory.path().join("api");
     let other = directory.path().join("other");
     for path in [
         &primary,
-        &cloud.join(".git"),
-        &cloud.join("docs"),
-        &cloud.join("dev"),
+        &api.join(".git"),
+        &api.join("docs"),
+        &api.join("dev"),
         &other,
     ] {
         std::fs::create_dir_all(path)?;
     }
     std::fs::write(
-        cloud.join("rift.toml"),
-        "[projects]\nother = '../other'\n[profiles.docs]\nroot = 'docs'\n[profiles.dev]\nroot = 'dev'\n",
+        api.join("rift.toml"),
+        "[projects]\nother = '../other'\n[profiles.guide]\nroot = 'docs'\n[profiles.dev]\nroot = 'dev'\n",
     )?;
     let mut configuration = WorkspaceConfiguration::default();
     configuration
         .projects
-        .insert("cloud".to_owned(), "../cloud".to_owned());
+        .insert("api".to_owned(), "../api".to_owned());
     let accepted = Registrations::accept(&primary, &configuration.projects, &[], None)?
         .with_profiles(&primary, &configuration)?;
     assert_eq!(
         accepted.names().collect::<Vec<_>>(),
-        ["cloud", "cloud:dev", "cloud:docs"]
+        ["api", "api:dev", "api:guide"]
     );
     assert_eq!(
-        accepted.root("cloud:docs"),
-        Some(cloud.join("docs").canonicalize()?.as_path())
+        accepted.root("api:guide"),
+        Some(api.join("docs").canonicalize()?.as_path())
     );
     assert_eq!(accepted.root(":docs"), None);
     assert_eq!(accepted.root("other"), None);
-    let refusal = accepted.refusal("cloud:api", "search", "scope");
+    let refusal = accepted.refusal("api:missing", "search", "scope");
     assert_eq!(refusal.slug().as_str(), "rift.mcp.parameter_invalid");
     assert!(
         refusal
             .to_string()
-            .contains("local@cloud, local@cloud:dev, local@cloud:docs"),
+            .contains("local@api, local@api:dev, local@api:guide"),
         "{refusal}"
     );
     Ok(())
@@ -288,17 +282,17 @@ type Fixture = (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf);
 fn project_fixture(profiles: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let primary = directory.path().join("primary");
-    let cloud = directory.path().join("cloud");
+    let api = directory.path().join("api");
     for path in [
         &primary,
-        &cloud.join(".git"),
-        &cloud.join("docs"),
+        &api.join(".git"),
+        &api.join("docs"),
         &directory.path().join("outside"),
     ] {
         std::fs::create_dir_all(path)?;
     }
-    std::fs::write(cloud.join("rift.toml"), profiles)?;
-    Ok((directory, primary, cloud))
+    std::fs::write(api.join("rift.toml"), profiles)?;
+    Ok((directory, primary, api))
 }
 
 fn saved(entries: &[(&str, &str)]) -> rift_protocol::configuration::WorkspaceConfiguration {
@@ -313,15 +307,15 @@ fn saved(entries: &[(&str, &str)]) -> rift_protocol::configuration::WorkspaceCon
 
 #[test]
 fn project_profile_naming_a_registered_root_is_refused() -> TestResult {
-    let (_directory, primary, _cloud) = project_fixture("[profiles.docs]\nroot = 'docs'\n")?;
-    let configuration = saved(&[("cloud", "../cloud"), ("docs", "../cloud/docs")]);
+    let (_directory, primary, _api) = project_fixture("[profiles.guide]\nroot = 'docs'\n")?;
+    let configuration = saved(&[("api", "../api"), ("docs", "../api/docs")]);
     let refused = Registrations::accept(&primary, &configuration.projects, &[], None)?
         .with_profiles(&primary, &configuration)
         .expect_err("one root cannot be both a registered project and a project profile");
     assert_profile_refusal(
         &refused,
-        "docs",
-        "profile and project name the same canonical root",
+        "guide",
+        "profile and registered project name the same canonical root",
     );
     Ok(())
 }
@@ -348,23 +342,20 @@ fn refused_project_configuration_keeps_the_project_and_answers_its_profiles_with
 -> TestResult {
     for (document, detail) in [
         (
-            "[profiles.docs]\nroot = '../outside'\n",
+            "[profiles.guide]\nroot = '../outside'\n",
             Some("profile root must name a folder below this project using forward slashes"),
         ),
-        ("[profiles.docs\nroot = 'docs'\n", None),
+        ("[profiles.guide\nroot = 'docs'\n", None),
     ] {
-        let (_directory, primary, cloud) = project_fixture(document)?;
-        let configuration = saved(&[("cloud", "../cloud")]);
+        let (_directory, primary, api) = project_fixture(document)?;
+        let configuration = saved(&[("api", "../api")]);
         let accepted = Registrations::accept(&primary, &configuration.projects, &[], None)?
             .with_profiles(&primary, &configuration)?;
-        assert_eq!(accepted.names().collect::<Vec<_>>(), ["cloud"]);
-        assert_eq!(
-            accepted.root("cloud"),
-            Some(cloud.canonicalize()?.as_path())
-        );
-        let expected = rift_server::load_configuration(&cloud)
+        assert_eq!(accepted.names().collect::<Vec<_>>(), ["api"]);
+        assert_eq!(accepted.root("api"), Some(api.canonicalize()?.as_path()));
+        let expected = rift_server::load_configuration(&api)
             .expect_err("the fixture configuration is refused");
-        for scope in ["cloud:docs", "cloud:api"] {
+        for scope in ["api:guide", "api:missing"] {
             let refusal = accepted.refusal(scope, "search", "scope");
             assert_eq!(refusal.slug(), expected.slug(), "{refusal}");
             let evidence = evidence(&refusal);
@@ -380,7 +371,7 @@ fn refused_project_configuration_keeps_the_project_and_answers_its_profiles_with
         assert_eq!(unknown.slug().as_str(), "rift.mcp.parameter_invalid");
         assert_eq!(
             evidence(&unknown).get("accepted").map(String::as_str),
-            Some("local@cloud")
+            Some("local@api")
         );
     }
     Ok(())
@@ -388,11 +379,11 @@ fn refused_project_configuration_keeps_the_project_and_answers_its_profiles_with
 
 #[test]
 fn registered_scope_without_backend_answers_read_unavailable() -> TestResult {
-    let (_directory, primary, _cloud) = project_fixture("[profiles.docs]\nroot = 'docs'\n")?;
-    let configuration = saved(&[("cloud", "../cloud")]);
+    let (_directory, primary, _api) = project_fixture("[profiles.guide]\nroot = 'docs'\n")?;
+    let configuration = saved(&[("api", "../api")]);
     let accepted = Registrations::accept(&primary, &configuration.projects, &[], None)?
         .with_profiles(&primary, &configuration)?;
-    for scope in ["cloud", "cloud:docs"] {
+    for scope in ["api", "api:guide"] {
         let refusal = accepted.refusal(scope, "search", "scope");
         assert_eq!(
             refusal.slug().as_str(),
@@ -414,12 +405,12 @@ fn registered_scope_without_backend_answers_read_unavailable() -> TestResult {
 
 #[test]
 fn profile_key_already_registered_is_refused_instead_of_replaced() -> TestResult {
-    let (directory, primary, cloud) = project_fixture("[profiles.docs]\nroot = 'docs'\n")?;
+    let (directory, primary, api) = project_fixture("[profiles.guide]\nroot = 'docs'\n")?;
     let registrations = Registrations {
         roots: BTreeMap::from([
-            ("cloud".to_owned(), cloud.canonicalize()?),
+            ("api".to_owned(), api.canonicalize()?),
             (
-                "cloud:docs".to_owned(),
+                "api:guide".to_owned(),
                 directory.path().join("outside").canonicalize()?,
             ),
         ]),
@@ -431,7 +422,7 @@ fn profile_key_already_registered_is_refused_instead_of_replaced() -> TestResult
         .expect_err("a profile key cannot replace a registered project");
     assert_profile_refusal(
         &refused,
-        "docs",
+        "guide",
         "profile scope names an already registered project",
     );
     Ok(())
@@ -439,7 +430,7 @@ fn profile_key_already_registered_is_refused_instead_of_replaced() -> TestResult
 
 #[test]
 fn primary_profile_overlapping_a_registered_project_or_its_profile_is_refused() -> TestResult {
-    let (_directory, primary, _cloud) = project_fixture("[profiles.docs]\nroot = 'docs'\n")?;
+    let (_directory, primary, _api) = project_fixture("[profiles.guide]\nroot = 'docs'\n")?;
     std::fs::create_dir_all(primary.join("docs/api"))?;
     let mut configuration = saved(&[("api", "docs/api")]);
     configuration.profiles.insert(
@@ -485,9 +476,9 @@ fn project_profile_scope_past_the_identity_bound_is_refused() -> TestResult {
     let bound = rift_protocol::identity::SYMBOL_FQDN_BYTES_MAX;
     let project = "p".repeat(bound / 2);
     let profile = "d".repeat(bound - "local@:".len() - project.len());
-    let (_directory, primary, _cloud) =
+    let (_directory, primary, _api) =
         project_fixture(&format!("[profiles.{profile}]\nroot = 'docs'\n"))?;
-    let configuration = saved(&[(project.as_str(), "../cloud")]);
+    let configuration = saved(&[(project.as_str(), "../api")]);
     let accepted = Registrations::accept(&primary, &configuration.projects, &[], None)?
         .with_profiles(&primary, &configuration)?;
     assert_eq!(
@@ -496,7 +487,7 @@ fn project_profile_scope_past_the_identity_bound_is_refused() -> TestResult {
         "the exact scope bound is accepted"
     );
     let longer = format!("{profile}d");
-    let (_directory, primary, _cloud) =
+    let (_directory, primary, _api) =
         project_fixture(&format!("[profiles.{longer}]\nroot = 'docs'\n"))?;
     let refused = Registrations::accept(&primary, &configuration.projects, &[], None)?
         .with_profiles(&primary, &configuration)
@@ -504,14 +495,14 @@ fn project_profile_scope_past_the_identity_bound_is_refused() -> TestResult {
     assert_profile_refusal(
         &refused,
         &format!("{project}:{longer}"),
-        "registered project profile scope exceeds the symbol FQDN byte bound",
+        "the scope of a registered project's profile exceeds the symbol FQDN byte bound",
     );
     Ok(())
 }
 
 #[test]
 fn cli_registrations_the_primary_also_serves_are_refused_unless_saved() -> TestResult {
-    let (_directory, primary, _cloud) = project_fixture("")?;
+    let (_directory, primary, _api) = project_fixture("")?;
     std::fs::create_dir_all(primary.join("vendor/app"))?;
     let nested = ProjectsConfiguration(BTreeMap::from([(
         "app".to_owned(),

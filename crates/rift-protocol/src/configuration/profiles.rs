@@ -162,7 +162,7 @@ pub(super) fn violation(configuration: &WorkspaceConfiguration) -> Option<Config
             None
         };
         if let Some(detail) = detail {
-            return Some(ConfigurationViolation::RegistrationInvalid {
+            return Some(ConfigurationViolation::ScopeRegistrationInvalid {
                 field: "profiles",
                 name: name.clone(),
                 detail,

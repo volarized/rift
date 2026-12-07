@@ -96,13 +96,13 @@ mod tests {
     fn named_storage_and_history_bind_both_root_and_owner() {
         let first = tempfile::tempdir().expect("first workspace");
         let second = tempfile::tempdir().expect("second workspace");
-        let cloud = SymbolNamespace::NamedLocal {
-            name: "cloud".to_owned(),
+        let api = SymbolNamespace::NamedLocal {
+            name: "api".to_owned(),
         };
         let other = SymbolNamespace::NamedLocal {
             name: "other".to_owned(),
         };
-        let state = workspace_state_directory(first.path(), &cloud).expect("named storage");
+        let state = workspace_state_directory(first.path(), &api).expect("named storage");
         assert_ne!(
             state,
             workspace_state_directory(first.path(), &SymbolNamespace::Local).expect("primary")
@@ -111,7 +111,7 @@ mod tests {
             state,
             workspace_state_directory(first.path(), &other).expect("other owner")
         );
-        let identity = workspace_identity(first.path(), &cloud).expect("identity");
+        let identity = workspace_identity(first.path(), &api).expect("identity");
         assert_eq!(identity.len(), 64);
         assert!(
             identity
@@ -120,11 +120,11 @@ mod tests {
         );
         assert_ne!(
             identity,
-            workspace_identity(second.path(), &cloud).expect("other root")
+            workspace_identity(second.path(), &api).expect("other root")
         );
         assert_eq!(
             identity,
-            workspace_identity(&first.path().join("."), &cloud).expect("same root")
+            workspace_identity(&first.path().join("."), &api).expect("same root")
         );
         assert!(!state.exists(), "selection must not allocate storage");
     }
@@ -178,7 +178,7 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         let missing = root.path().join("missing");
         let invalid = SymbolNamespace::NamedLocal {
-            name: "../cloud".to_owned(),
+            name: "../api".to_owned(),
         };
         assert!(workspace_state_directory(&missing, &invalid).is_err());
         assert!(workspace_state_directory(&missing, &SymbolNamespace::Local).is_err());
