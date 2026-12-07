@@ -10,7 +10,7 @@ use rift_syntax::{
     StaticCallee, StaticRustUse, SyntaxSymbol,
 };
 
-use super::receivers::split_references;
+use super::receivers::{ArgumentSite, split_references};
 use super::{
     Namespace, Namespaces, RECEIVER_DEPTH_MAX, inherent_member, is_type_binding, is_value_binding,
     path_segments,
@@ -966,7 +966,13 @@ impl<'source> Namespaces<'source> {
         let type_path = match self.receiver_owner_at_depth(file, receiver, work, depth)? {
             ReceiverOwner::Target(owner) => {
                 return self
-                    .receiver_method_of(file, Some(receiver), receiver.start, (owner, member), work)
+                    .receiver_method_of(
+                        file,
+                        (Some(receiver), ArgumentSite::Receiver(receiver)),
+                        receiver.start,
+                        (owner, member),
+                        work,
+                    )
                     .or_else(|| {
                         self.returned_deref_member(file, receiver, owner, member, work, depth)
                     });
@@ -1005,7 +1011,9 @@ impl<'source> Namespaces<'source> {
             let owner = self
                 .edge_type_target(file, bound, work)
                 .filter(|owner| RustSymbolKind::Trait.matches(owner.symbol.kind))?;
-            let Some(target) = self.inherent_method(file, position, owner, member, work) else {
+            let Some(target) =
+                self.inherent_method(file, position, (owner, member), ArgumentSite::Unknown, work)
+            else {
                 continue;
             };
             if selected.is_some_and(|previous| previous.symbol != target.symbol) {

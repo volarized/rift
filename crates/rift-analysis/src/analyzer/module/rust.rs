@@ -18,6 +18,7 @@ use crate::ModulePlacementInput;
 
 pub(super) mod configuration;
 mod implementations;
+mod macro_enums;
 mod macro_methods;
 mod macros;
 mod module_sources;
@@ -82,8 +83,7 @@ pub(super) fn prepare(
         return super::PreparedModule::default();
     };
     let mut closed = true;
-    let mut anchors = BTreeMap::new();
-    let mut macro_items = BTreeMap::new();
+    let (mut anchors, mut macro_items) = (BTreeMap::new(), BTreeMap::new());
     let (mut requested, mut globs) = (Vec::new(), reexports::Globs::default());
     let mut routes = shared::Routes::default();
     let mut declaring = BTreeMap::<String, Vec<(String, Declaring)>>::new();
@@ -116,6 +116,7 @@ pub(super) fn prepare(
         retain_file_declarations(
             (input, file, &namespace, &admitted),
             statics,
+            &configuration,
             (&mut anchors, &mut macro_items),
             (&mut requested, &mut globs),
         );
@@ -218,6 +219,7 @@ fn retain_file_declarations(
         &std::collections::BTreeSet<rift_syntax::ByteRange>,
     ),
     statics: Vec<rift_syntax::SyntaxSymbol>,
+    configuration: &configuration::Configuration<'_>,
     (anchors, macro_items): (
         &mut super::Anchors,
         &mut BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
@@ -229,7 +231,15 @@ fn retain_file_declarations(
 ) {
     let declared = file_anchors(input, file.syntax, namespace, admitted);
     let mut declared = super::retain_valid_declarations(input, file, declared);
-    let retained = thread_locals::retain(input, namespace, file, statics, &mut declared);
+    let mut retained = thread_locals::retain(input, namespace, file, statics, &mut declared);
+    let enums = macro_enums::collect(file, configuration, input.syntax());
+    retained.extend(macro_enums::retain(
+        input,
+        namespace,
+        file,
+        enums,
+        &mut declared,
+    ));
     if !retained.is_empty() {
         macro_items.insert(file.path.as_str().to_owned(), retained);
     }
