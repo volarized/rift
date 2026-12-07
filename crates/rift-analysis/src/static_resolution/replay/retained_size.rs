@@ -262,6 +262,9 @@ impl Primary {
             tracker = next;
         }
         bytes = bytes.saturating_add(vec_bytes(&self.external));
+        let (patterns, next) = self.rust_pattern_locals.get_heap_size_with_tracker(tracker);
+        bytes = bytes.saturating_add(patterns);
+        tracker = next;
         for occurrence in &self.external {
             let (target, next) = occurrence.target.get_heap_size_with_tracker(tracker);
             let (source, next) = occurrence.binding.get_heap_size_with_tracker(next);

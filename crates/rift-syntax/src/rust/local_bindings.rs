@@ -632,26 +632,21 @@ fn opaque_names<'source>(
 ) -> BTreeSet<&'source str> {
     let mut opaque = BTreeSet::new();
     for symbol in symbols.iter().filter(|symbol| {
-        [
-            RustSymbolKind::Constant,
-            RustSymbolKind::Static,
-            RustSymbolKind::Struct,
-            RustSymbolKind::Variant,
-        ]
-        .iter()
-        .any(|kind| kind.matches(symbol.kind))
+        RustSymbolKind::Constant.matches(symbol.kind)
+            || RustSymbolKind::Static.matches(symbol.kind)
+            || (symbol.body_range.is_none()
+                && (RustSymbolKind::Struct.matches(symbol.kind)
+                    || RustSymbolKind::Variant.matches(symbol.kind)))
     }) {
         if let Some(name) = source_name(source, symbol.name_range) {
             opaque.insert(name.strip_prefix("r#").unwrap_or(name));
         }
     }
     for binding in facts.bindings() {
-        if let Some(name) = source_name(source, Some(binding.name)) {
-            if let Some(raw) = name.strip_prefix("r#") {
-                opaque.insert(raw);
-            } else if matches!(binding.kind, StaticBindingKind::RustUse { .. }) {
-                opaque.insert(name);
-            }
+        if let Some(name) = source_name(source, Some(binding.name))
+            && let Some(raw) = name.strip_prefix("r#")
+        {
+            opaque.insert(raw);
         }
     }
     opaque
