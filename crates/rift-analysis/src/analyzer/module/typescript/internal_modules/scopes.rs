@@ -49,7 +49,8 @@ enum Scope {
 }
 
 /// Separates physical lexical groups by their first declaration ordinal. With `one_function`,
-/// only names whose declarations all belong to one physical function or the module qualify.
+/// only names whose declarations share a function (including its nested shadows)
+/// or the module qualify.
 pub(in crate::analyzer::module::typescript) fn private_local_identities(
     file: &SelectedFile<'_>,
     anchors: &BTreeMap<String, SymbolFqdn>,
@@ -105,7 +106,11 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
                 && symbol.container.as_deref().is_none_or(|container| {
                     symbols
                         .iter()
-                        .filter(|owner| owner.qualified_name == container)
+                        // Overload signatures do not own implementation locals.
+                        .filter(|owner| {
+                            owner.qualified_name == container
+                                && !overload_signature(owner.syntax_element_kind)
+                        })
                         .count()
                         == 1
                 })
@@ -151,6 +156,16 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         identities_by_name.insert(name.to_owned(), overrides);
     }
     identities_by_name
+}
+
+fn overload_signature(kind: Option<&str>) -> bool {
+    [
+        EcmaScriptNodeKind::FunctionSignature.as_str(),
+        EcmaScriptNodeKind::MethodSignature.as_str(),
+        EcmaScriptNodeKind::AbstractMethodSignature.as_str(),
+    ]
+    .into_iter()
+    .any(|signature| kind == Some(signature))
 }
 
 /// Separates the static and instance declarations of one written class member name.
@@ -1363,10 +1378,36 @@ impl<'source> FileScopes<'source> {
         (captured == scope && scope != self.source).then_some(scope)
     }
 
-    /// Whether every declaration binds its name inside the same innermost function, or all at
-    /// module level.
+    /// Whether every declaration shares a physical function or the module. The outermost
+    /// declaration's function also owns its same-named shadows inside nested callbacks.
     fn share_one_function(&self, syntax: &SyntaxFacts, declarations: &[&SyntaxSymbol]) -> bool {
+        // A named callable owns its sibling callbacks, while anonymous module callbacks
+        // retain their separate physical owners.
+        if declarations
+            .first()
+            .and_then(|symbol| symbol.container.as_deref())
+            .is_some_and(|container| {
+                syntax.symbols().iter().any(|owner| {
+                    owner.qualified_name == container
+                        && owner.kinds.contains(&SymbolKind::Callable)
+                        && owner.body_range.is_some()
+                        && declarations.iter().all(|symbol| {
+                            symbol
+                                .name_range
+                                .and_then(|name| self.bound.get(&name))
+                                .is_some_and(|scope| owner.item_range.encloses(*scope))
+                        })
+                })
+            })
+        {
+            return true;
+        }
         let facts = syntax.static_facts();
+        let anchor = declarations
+            .iter()
+            .filter_map(|symbol| self.bound.get(&symbol.name_range?))
+            .max_by_key(|scope| scope.end - scope.start)
+            .copied();
         let owner = |symbol: &SyntaxSymbol| {
             let scope = *self.bound.get(&symbol.name_range?)?;
             let facts = facts?;
@@ -1375,7 +1416,10 @@ impl<'source> FileScopes<'source> {
                 .iter()
                 .copied()
                 .chain(facts.function_values().iter().map(|(_, scope)| *scope))
-                .filter(|function| function.encloses(scope))
+                .filter(|function| {
+                    function.encloses(scope)
+                        && anchor.is_none_or(|anchor| function.encloses(anchor))
+                })
                 .min_by_key(|function| function.end - function.start)
         };
         let first = declarations.first().and_then(|symbol| owner(symbol));

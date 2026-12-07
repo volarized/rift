@@ -692,9 +692,12 @@ fn ecmascript_shadow_modules(
             .declarations
             .iter()
             .filter(|row| {
-                row.source.starts_with("value")
+                declarations.iter().any(|(text, _, _)| row.source == *text)
+                    || row.source.starts_with("value")
                     || row.source.starts_with("function value")
                     || row.source.starts_with("class value")
+                    || row.source.starts_with("get value")
+                    || row.source.starts_with("set value")
             })
             .map(|row| {
                 (
@@ -2515,4 +2518,717 @@ fn package_tsx_type_literal_1613_satisfies() {
         &[("value: 1", 0, "choose/options/value")],
         &[("choose", "options", 1, "choose/options")],
     );
+}
+
+/// Every function form writing `{P}` as its only parameter and reading `value`
+/// in its body, with the function the parameter belongs to.
+const PARAMETER_FORMS: &[(&str, &str)] = &[
+    ("export function choose({P}) { return value; }\n", "choose"),
+    (
+        "export const choose = function ({P}) { return value; };\n",
+        "choose",
+    ),
+    ("export const choose = ({P}) => value;\n", "choose"),
+    (
+        "export const holder = { pick({P}) { return value; } };\n",
+        "holder/pick",
+    ),
+    (
+        "export class Holder { pick({P}) { return value; } }\n",
+        "Holder/pick",
+    ),
+];
+
+/// A rest parameter declares its name under every function form, and the
+/// body reads it, in TypeScript as in JavaScript.
+fn ecmascript_rest_parameters(variant: usize) {
+    let parameter = if variant < 2 {
+        "...value: number[]"
+    } else {
+        "...value"
+    };
+    for (form, owner) in PARAMETER_FORMS {
+        let source = form.replace("{P}", parameter);
+        ecmascript_shadow_publication(
+            variant,
+            &source,
+            &[("value", 0, &format!("{owner}/value"))],
+            &[(owner, "value", 1, &format!("{owner}/value"))],
+        );
+    }
+    let nested = format!(
+        "export function choose() {{\n  const g = ({parameter}) => value;\n  return g;\n}}\n"
+    );
+    ecmascript_shadow_publication(
+        variant,
+        &nested,
+        &[("value", 0, "choose/g/value")],
+        &[
+            ("choose/g", "value", 1, "choose/g/value"),
+            ("choose", "g", 1, "choose/g"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_rest_parameters_1637() {
+    ecmascript_rest_parameters(0);
+}
+#[test]
+fn package_tsx_rest_parameters_1637() {
+    ecmascript_rest_parameters(1);
+}
+#[test]
+fn package_javascript_rest_parameters_1637() {
+    ecmascript_rest_parameters(2);
+}
+
+/// A destructured or plain parameter with a default value declares the names
+/// it binds under every function form; the default value's object literal
+/// declares nothing, and its reads of outer names bind from the function.
+fn ecmascript_defaulted_patterns(variant: usize) {
+    let annotation = if variant < 2 {
+        ": { value?: number }"
+    } else {
+        ""
+    };
+    let parameters = [
+        format!("{{ value }}{annotation} = {{ value: fallback }}"),
+        format!("{{ value = fallback }}{annotation} = {{ other: fallback }}"),
+        "[value] = [fallback]".to_owned(),
+        "value = { value: fallback }".to_owned(),
+    ];
+    for parameter in &parameters {
+        for (form, owner) in PARAMETER_FORMS {
+            let source = format!("const fallback = 1;\n{}", form.replace("{P}", parameter));
+            let value = format!("{owner}/value");
+            let body_read = source.matches("value").count() - 1;
+            let mut expected = vec![(*owner, "value", body_read, value.as_str())];
+            expected.extend(
+                (1..source.matches("fallback").count())
+                    .map(|occurrence| (*owner, "fallback", occurrence, "fallback")),
+            );
+            ecmascript_shadow_publication(variant, &source, &[("value", 0, &value)], &expected);
+        }
+    }
+    ecmascript_shadow_publication(
+        variant,
+        "export function choose() {\n  const g = ({ value } = { value: 1 }) => value;\n  return g;\n}\n",
+        &[("value", 0, "choose/g/value")],
+        &[
+            ("choose/g", "value", 2, "choose/g/value"),
+            ("choose", "g", 1, "choose/g"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_defaulted_patterns_1638() {
+    ecmascript_defaulted_patterns(0);
+}
+#[test]
+fn package_tsx_defaulted_patterns_1638() {
+    ecmascript_defaulted_patterns(1);
+}
+#[test]
+fn package_javascript_defaulted_patterns_1638() {
+    ecmascript_defaulted_patterns(2);
+}
+
+#[test]
+fn package_typescript_defaulted_methods_1638() {
+    ecmascript_shadow_publication(
+        0,
+        "export function choose(value = { value() { return 1; } }) { return value; }\nexport class Box { pick(value = { get value() { return 1; } }) { return value; } }\n",
+        &[("value", 0, "choose/value"), ("value", 3, "Box/pick/value")],
+        &[
+            ("choose", "value", 2, "choose/value"),
+            ("Box/pick", "value", 5, "Box/pick/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_tsx_defaulted_methods_1638() {
+    ecmascript_shadow_publication(
+        1,
+        "export function choose(value = { value() { return 1; } }) { return value; }\nexport class Box { pick(value = { get value() { return 1; } }) { return value; } }\n",
+        &[("value", 0, "choose/value"), ("value", 3, "Box/pick/value")],
+        &[
+            ("choose", "value", 2, "choose/value"),
+            ("Box/pick", "value", 5, "Box/pick/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_javascript_defaulted_methods_1638() {
+    ecmascript_shadow_publication(
+        2,
+        "export function choose(value = { value() { return 1; } }) { return value; }\nexport class Box { pick(value = { get value() { return 1; } }) { return value; } }\n",
+        &[("value", 0, "choose/value"), ("value", 3, "Box/pick/value")],
+        &[
+            ("choose", "value", 2, "choose/value"),
+            ("Box/pick", "value", 5, "Box/pick/value"),
+        ],
+    );
+}
+
+fn ecmascript_parameter_default_reads(variant: usize) {
+    for parameter in [
+        "value, other = value",
+        "{ value }, [other, last = value]",
+        "[value, other = value]",
+    ] {
+        for (form, owner) in PARAMETER_FORMS {
+            let source = form.replace("{P}", parameter);
+            let target = format!("{owner}/value");
+            ecmascript_shadow_publication(
+                variant,
+                &source,
+                &[("value", 0, &target)],
+                &[(owner, "value", 1, &target), (owner, "value", 2, &target)],
+            );
+        }
+    }
+    for (form, owner) in PARAMETER_FORMS {
+        let source = format!(
+            "const fallback = 1;\n{}",
+            form.replace("{P}", "value = fallback")
+        );
+        let target = format!("{owner}/value");
+        ecmascript_shadow_publication(
+            variant,
+            &source,
+            &[("value", 0, &target)],
+            &[
+                (owner, "fallback", 1, "fallback"),
+                (owner, "value", 1, &target),
+            ],
+        );
+    }
+    ecmascript_shadow_publication(
+        variant,
+        "const fallback = 1;\nexport function choose(value = fallback) { const fallback = 2; return value; }\n",
+        &[("value", 0, "choose/value")],
+        &[
+            ("choose", "fallback", 1, "fallback"),
+            ("choose", "value", 1, "choose/value"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_parameter_default_reads_1617() {
+    ecmascript_parameter_default_reads(0);
+}
+#[test]
+fn package_tsx_parameter_default_reads_1617() {
+    ecmascript_parameter_default_reads(1);
+}
+#[test]
+fn package_javascript_parameter_default_reads_1617() {
+    ecmascript_parameter_default_reads(2);
+}
+
+fn ecmascript_body_object_property_parameter(variant: usize) {
+    ecmascript_shadow_publication(
+        variant,
+        "export function choose(value) { const o = { value: 1 }; return value; }\n",
+        &[
+            ("value", 0, "choose/value"),
+            ("value: 1", 0, "choose/o/value"),
+        ],
+        &[("choose", "value", 2, "choose/value")],
+    );
+    ecmascript_shadow_publication(
+        variant,
+        "export function choose(value) { void ({ value: 1 }); return value; }\n",
+        &[("value", 0, "choose/value")],
+        &[("choose", "value", 2, "choose/value")],
+    );
+    ecmascript_shadow_publication(
+        variant,
+        "export class Box { pick(value) { void [{ value: 1 }]; return value; } }\n",
+        &[("value", 0, "Box/pick/value")],
+        &[("Box/pick", "value", 2, "Box/pick/value")],
+    );
+}
+
+#[test]
+fn package_typescript_body_object_property_parameter_1645() {
+    ecmascript_body_object_property_parameter(0);
+}
+#[test]
+fn package_tsx_body_object_property_parameter_1645() {
+    ecmascript_body_object_property_parameter(1);
+}
+#[test]
+fn package_javascript_body_object_property_parameter_1645() {
+    ecmascript_body_object_property_parameter(2);
+}
+
+fn ecmascript_body_object_shorthand_parameter(variant: usize) {
+    let (declarations, target) = if variant == 2 {
+        (
+            vec![
+                ("value", 0, "choose/$parameter/value"),
+                ("value", 1, "choose/value"),
+            ],
+            "choose/$parameter/value",
+        )
+    } else {
+        (vec![("value", 0, "choose/value")], "choose/value")
+    };
+    ecmascript_shadow_publication(
+        variant,
+        "export function choose(value) { f({ value }); return value; }\n",
+        &declarations,
+        &[
+            ("choose", "value", 1, target),
+            ("choose", "value", 2, target),
+        ],
+    );
+    ecmascript_shadow_publication(
+        variant,
+        "const value = 1; export function choose(other) { f({ value }); return other; }\n",
+        &[("value = 1", 0, "value"), ("value", 1, "choose/value")],
+        &[
+            ("choose/value", "value", 1, "value"),
+            ("choose", "other", 1, "choose/other"),
+        ],
+    );
+}
+
+fn ecmascript_body_object_method_parameter(variant: usize, key: &str) {
+    let source = format!("export function choose(value) {{ void ({{ {key} }}); return value; }}\n");
+    ecmascript_shadow_publication(
+        variant,
+        &source,
+        &[("value", 0, "choose/value")],
+        &[("choose", "value", 2, "choose/value")],
+    );
+    let source = format!("export function choose(other) {{ void ({{ {key} }}); return other; }}\n");
+    ecmascript_shadow_publication(
+        variant,
+        &source,
+        &[(key, 0, "choose/value")],
+        &[("choose", "other", 1, "choose/other")],
+    );
+}
+
+#[test]
+fn package_typescript_body_object_shorthand_parameter_1645() {
+    ecmascript_body_object_shorthand_parameter(0);
+}
+
+#[test]
+fn package_typescript_body_object_method_parameter_1645() {
+    ecmascript_body_object_method_parameter(0, "value() { return 1; }");
+}
+
+#[test]
+fn package_typescript_body_object_getter_parameter_1645() {
+    ecmascript_body_object_method_parameter(0, "get value() { return 1; }");
+}
+
+#[test]
+fn package_typescript_body_object_setter_parameter_1645() {
+    ecmascript_body_object_method_parameter(0, "set value(next) {}");
+}
+
+#[test]
+fn package_tsx_body_object_shorthand_parameter_1645() {
+    ecmascript_body_object_shorthand_parameter(1);
+}
+
+#[test]
+fn package_tsx_body_object_method_parameter_1645() {
+    ecmascript_body_object_method_parameter(1, "value() { return 1; }");
+}
+
+#[test]
+fn package_tsx_body_object_getter_parameter_1645() {
+    ecmascript_body_object_method_parameter(1, "get value() { return 1; }");
+}
+
+#[test]
+fn package_tsx_body_object_setter_parameter_1645() {
+    ecmascript_body_object_method_parameter(1, "set value(next) {}");
+}
+
+#[test]
+fn package_javascript_body_object_shorthand_parameter_1645() {
+    ecmascript_body_object_shorthand_parameter(2);
+}
+
+#[test]
+fn package_javascript_body_object_method_parameter_1645() {
+    ecmascript_body_object_method_parameter(2, "value() { return 1; }");
+}
+
+#[test]
+fn package_javascript_body_object_getter_parameter_1645() {
+    ecmascript_body_object_method_parameter(2, "get value() { return 1; }");
+}
+
+#[test]
+fn package_javascript_body_object_setter_parameter_1645() {
+    ecmascript_body_object_method_parameter(2, "set value(next) {}");
+}
+
+/// A nested function declaration reads the enclosing function's parameter,
+/// and a nested parameter of the same name still shadows it.
+fn ecmascript_nested_declaration_outer_parameter(variant: usize) {
+    ecmascript_shadow_publication(
+        variant,
+        "export function choose(value) { function g() { return value; } function k(value) { return value; } return [g, k]; }",
+        &[("value", 0, "choose/value"), ("value", 2, "choose/k/value")],
+        &[
+            ("choose/g", "value", 1, "choose/value"),
+            ("choose/k", "value", 3, "choose/k/value"),
+            ("choose", "g", 1, "choose/g"),
+            ("choose", "k", 1, "choose/k"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_nested_declaration_outer_parameter_1623() {
+    ecmascript_nested_declaration_outer_parameter(0);
+}
+
+#[test]
+fn package_tsx_nested_declaration_outer_parameter_1623() {
+    ecmascript_nested_declaration_outer_parameter(1);
+}
+
+#[test]
+fn package_javascript_nested_declaration_outer_parameter_1623() {
+    ecmascript_nested_declaration_outer_parameter(2);
+}
+
+/// Anonymous function values read the enclosing function's parameter: a
+/// returned arrow, an arrow held by a `const`, and a callback argument whose
+/// block local shadows the parameter only inside its block.
+fn ecmascript_anonymous_arrow_outer_parameter(variant: usize) {
+    ecmascript_shadow_publication(
+        variant,
+        "export function choose(value) { const h = () => value; void h; return () => value; }",
+        &[("value", 0, "choose/value")],
+        &[
+            ("choose/h", "value", 1, "choose/value"),
+            ("choose", "value", 2, "choose/value"),
+            ("choose", "h", 1, "choose/h"),
+        ],
+    );
+    ecmascript_shadow_publication(
+        variant,
+        "export function choose(value) { return [value].map(() => value); }",
+        &[("value", 0, "choose/value")],
+        &[
+            ("choose", "value", 1, "choose/value"),
+            ("choose", "value", 2, "choose/value"),
+        ],
+    );
+    // The entry also pins reads beside a callback's block shadow.
+    ecmascript_shadow_modules(
+        variant,
+        "export const choose = (value) => [value].map(() => { { let value = 1; void value; } return value; });",
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 1, "choose/value%230"),
+            ("choose", "value", 3, "choose/value%231"),
+            ("choose", "value", 4, "choose/value%230"),
+        ],
+        &[false],
+    );
+}
+
+#[test]
+fn package_typescript_anonymous_arrow_outer_parameter_1628() {
+    ecmascript_anonymous_arrow_outer_parameter(0);
+}
+
+#[test]
+fn package_tsx_anonymous_arrow_outer_parameter_1628() {
+    ecmascript_anonymous_arrow_outer_parameter(1);
+}
+
+#[test]
+fn package_javascript_anonymous_arrow_outer_parameter_1628() {
+    ecmascript_anonymous_arrow_outer_parameter(2);
+}
+
+/// A callback's block shadow keeps both bindings in entry and internal modules.
+fn ecmascript_nested_callback_block_shadow(variant: usize, declaration: bool) {
+    let source = if declaration {
+        "export function choose(value) { return [value].map(() => { { let value = 1; void value; } return value; }); }"
+    } else {
+        "export const choose = (value) => [value].map(() => { { let value = 1; void value; } return value; });"
+    };
+    ecmascript_shadow_publication(
+        variant,
+        source,
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 1, "choose/value%230"),
+            ("choose", "value", 3, "choose/value%231"),
+            ("choose", "value", 4, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_arrow_nested_callback_block_shadow_1630_1650() {
+    ecmascript_nested_callback_block_shadow(0, false);
+}
+
+#[test]
+fn package_tsx_arrow_nested_callback_block_shadow_1630_1650() {
+    ecmascript_nested_callback_block_shadow(1, false);
+}
+
+#[test]
+fn package_javascript_arrow_nested_callback_block_shadow_1630_1650() {
+    ecmascript_nested_callback_block_shadow(2, false);
+}
+
+#[test]
+fn package_typescript_function_nested_callback_block_shadow_1630_1650() {
+    ecmascript_nested_callback_block_shadow(0, true);
+}
+
+#[test]
+fn package_tsx_function_nested_callback_block_shadow_1630_1650() {
+    ecmascript_nested_callback_block_shadow(1, true);
+}
+
+#[test]
+fn package_javascript_function_nested_callback_block_shadow_1630_1650() {
+    ecmascript_nested_callback_block_shadow(2, true);
+}
+
+/// An outer local keeps its identity beside a block shadow in a nested callback.
+fn ecmascript_nested_callback_outer_local(variant: usize, declaration: bool) {
+    for binding in ["let", "const", "var"] {
+        let source = if declaration {
+            format!(
+                "export function choose() {{ {binding} value = 0; return [value].map(() => {{ {{ let value = 1; void value; }} return value; }}); }}"
+            )
+        } else {
+            format!(
+                "export const choose = () => {{ {binding} value = 0; return [value].map(() => {{ {{ let value = 1; void value; }} return value; }}); }};"
+            )
+        };
+        ecmascript_shadow_publication(
+            variant,
+            &source,
+            &[
+                ("value = 0", 0, "choose/value%230"),
+                ("value = 1", 0, "choose/value%231"),
+            ],
+            &[
+                ("choose", "value", 1, "choose/value%230"),
+                ("choose", "value", 3, "choose/value%231"),
+                ("choose", "value", 4, "choose/value%230"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn package_typescript_arrow_nested_callback_outer_local_1630_1650() {
+    ecmascript_nested_callback_outer_local(0, false);
+}
+
+#[test]
+fn package_tsx_arrow_nested_callback_outer_local_1630_1650() {
+    ecmascript_nested_callback_outer_local(1, false);
+}
+
+#[test]
+fn package_javascript_arrow_nested_callback_outer_local_1630_1650() {
+    ecmascript_nested_callback_outer_local(2, false);
+}
+
+#[test]
+fn package_typescript_function_nested_callback_outer_local_1630_1650() {
+    ecmascript_nested_callback_outer_local(0, true);
+}
+
+#[test]
+fn package_tsx_function_nested_callback_outer_local_1630_1650() {
+    ecmascript_nested_callback_outer_local(1, true);
+}
+
+#[test]
+fn package_javascript_function_nested_callback_outer_local_1630_1650() {
+    ecmascript_nested_callback_outer_local(2, true);
+}
+
+fn ecmascript_sibling_callback_locals(variant: usize, ternary: bool) {
+    let source = if ternary {
+        "export const choose = () => true ? [1].map(() => { let value = 1; return value; }) : [2].map(() => { let value = 2; return value; });"
+    } else {
+        "export const choose = () => { [1].map(() => { let value = 1; return value; }); return [2].map(() => { let value = 2; return value; }); };"
+    };
+    ecmascript_shadow_publication(
+        variant,
+        source,
+        &[
+            ("value = 1", 0, "choose/value%230"),
+            ("value = 2", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 1, "choose/value%230"),
+            ("choose", "value", 3, "choose/value%231"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_sibling_callbacks_1655() {
+    ecmascript_sibling_callback_locals(0, false);
+}
+
+#[test]
+fn package_typescript_ternary_callbacks_1655() {
+    ecmascript_sibling_callback_locals(0, true);
+}
+
+#[test]
+fn package_tsx_sibling_callbacks_1655() {
+    ecmascript_sibling_callback_locals(1, false);
+}
+
+#[test]
+fn package_tsx_ternary_callbacks_1655() {
+    ecmascript_sibling_callback_locals(1, true);
+}
+
+#[test]
+fn package_javascript_sibling_callbacks_1655() {
+    ecmascript_sibling_callback_locals(2, false);
+}
+
+#[test]
+fn package_javascript_ternary_callbacks_1655() {
+    ecmascript_sibling_callback_locals(2, true);
+}
+
+fn typescript_overload_implementation_locals(variant: usize, internal: bool) {
+    const SOURCE: &str = "export function choose(a: number): number; export function choose(a: string): string; export function choose(a: unknown) { { let value = 1; void value; } return [a].map(() => { let value = 2; return value; }); }";
+    ecmascript_shadow_modules(
+        variant,
+        SOURCE,
+        &[
+            ("a", 0, "choose/$overload%230/a"),
+            ("a", 1, "choose/$overload%231/a"),
+            ("a", 2, "choose/$overload%232/a"),
+            ("value = 1", 0, "choose/value%230"),
+            ("value = 2", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 1, "choose/value%230"),
+            ("choose", "a", 3, "choose/$overload%232/a"),
+            ("choose", "value", 3, "choose/value%231"),
+        ],
+        &[internal],
+    );
+}
+
+#[test]
+fn package_typescript_overload_implementation_locals_entry_1656() {
+    typescript_overload_implementation_locals(0, false);
+}
+
+#[test]
+fn package_typescript_overload_implementation_locals_internal_1656() {
+    typescript_overload_implementation_locals(0, true);
+}
+
+#[test]
+fn package_tsx_overload_implementation_locals_entry_1656() {
+    typescript_overload_implementation_locals(1, false);
+}
+
+#[test]
+fn package_tsx_overload_implementation_locals_internal_1656() {
+    typescript_overload_implementation_locals(1, true);
+}
+
+fn typescript_class_overload_implementation_locals(
+    variant: usize,
+    internal: bool,
+    abstract_method: bool,
+) {
+    let source = if abstract_method {
+        "export abstract class C { abstract m(a: number): number; abstract m(a: string): string; m(a: unknown) { { let value = 1; void value; } return [a].map(() => { let value = 2; return value; }); } }"
+    } else {
+        "export class C { m(a: number): number; m(a: string): string; m(a: unknown) { { let value = 1; void value; } return [a].map(() => { let value = 2; return value; }); } }"
+    };
+    ecmascript_shadow_modules(
+        variant,
+        source,
+        &[
+            ("a", 0, "C/m/$overload%230/a"),
+            ("a", 1, "C/m/$overload%231/a"),
+            ("a", 2, "C/m/$overload%232/a"),
+            ("value = 1", 0, "C/m/value%230"),
+            ("value = 2", 0, "C/m/value%231"),
+        ],
+        &[
+            ("C/m", "value", 1, "C/m/value%230"),
+            ("C/m", "a", 3, "C/m/$overload%232/a"),
+            ("C/m", "value", 3, "C/m/value%231"),
+        ],
+        &[internal],
+    );
+}
+
+#[test]
+fn package_typescript_class_overload_implementation_locals_entry_1656() {
+    typescript_class_overload_implementation_locals(0, false, false);
+}
+
+#[test]
+fn package_typescript_class_overload_implementation_locals_internal_1656() {
+    typescript_class_overload_implementation_locals(0, true, false);
+}
+
+#[test]
+fn package_tsx_class_overload_implementation_locals_entry_1656() {
+    typescript_class_overload_implementation_locals(1, false, false);
+}
+
+#[test]
+fn package_tsx_class_overload_implementation_locals_internal_1656() {
+    typescript_class_overload_implementation_locals(1, true, false);
+}
+
+#[test]
+fn package_typescript_abstract_class_overload_implementation_locals_entry_1656() {
+    typescript_class_overload_implementation_locals(0, false, true);
+}
+
+#[test]
+fn package_typescript_abstract_class_overload_implementation_locals_internal_1656() {
+    typescript_class_overload_implementation_locals(0, true, true);
+}
+
+#[test]
+fn package_tsx_abstract_class_overload_implementation_locals_entry_1656() {
+    typescript_class_overload_implementation_locals(1, false, true);
+}
+
+#[test]
+fn package_tsx_abstract_class_overload_implementation_locals_internal_1656() {
+    typescript_class_overload_implementation_locals(1, true, true);
 }

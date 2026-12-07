@@ -1535,7 +1535,10 @@ fn package_stores_typescript_ordinary_parameters_and_their_body_reads() {
             "defaultsStable",
             "parameter",
             "defaultsStable(parameter",
-            &["return parameter + fallback;"][..],
+            &[
+                "defaultsStable(parameter: number = seed, fallback: number = parameter",
+                "return parameter + fallback;",
+            ][..],
         ),
     ] {
         let path = format!("/beacon#{owner}/{name}");
