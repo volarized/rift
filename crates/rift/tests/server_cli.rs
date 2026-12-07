@@ -1011,7 +1011,7 @@ fn start_serves_stop_shuts_down_and_both_repeat_idempotently() -> TestResult {
     let stopped_again = rift(root, &["server", "stop"])?;
     require_success(&stopped_again, "repeated stop")?;
     assert!(
-        stdout_of(&stopped_again).contains("no rift server is running for this workspace"),
+        stdout_of(&stopped_again).contains(&not_running_line(root)),
         "{:?}",
         stdout_of(&stopped_again)
     );
@@ -2796,7 +2796,7 @@ fn stop_without_a_server_reports_and_discards_stale_state() -> TestResult {
     let idle = rift(root, &["server", "stop"])?;
     require_success(&idle, "stop without any lock state")?;
     assert!(
-        stdout_of(&idle).contains("no rift server is running for this workspace"),
+        stdout_of(&idle).contains(&not_running_line(root)),
         "{:?}",
         stdout_of(&idle)
     );
@@ -2806,7 +2806,7 @@ fn stop_without_a_server_reports_and_discards_stale_state() -> TestResult {
     let stale = rift(root, &["server", "stop"])?;
     require_success(&stale, "stop over a stale document")?;
     assert!(
-        stdout_of(&stale).contains("no rift server is running for this workspace"),
+        stdout_of(&stale).contains(&not_running_line(root)),
         "{:?}",
         stdout_of(&stale)
     );
@@ -3011,7 +3011,7 @@ fn status_reports_absent_stale_and_serving_states() -> TestResult {
     let absent = rift(root, &["server", "status"])?;
     require_success(&absent, "status without any lock state")?;
     assert!(
-        stdout_of(&absent).contains("no rift server is running for this workspace"),
+        stdout_of(&absent).contains(&not_running_line(root)),
         "{:?}",
         stdout_of(&absent)
     );
@@ -3117,4 +3117,13 @@ fn a_misspelled_variable_refuses_every_request_naming_it() -> TestResult {
     require_success(&rift(root, &["server", "stop"])?, "stop")?;
     failure_window.passed();
     Ok(())
+}
+
+/// The line a status or stop prints when no server runs in the workspace folder `root`.
+fn not_running_line(root: &Path) -> String {
+    let folder = root.file_name().expect("a workspace folder has a name");
+    format!(
+        "Rift server is not currently running in {}.",
+        folder.to_string_lossy()
+    )
 }

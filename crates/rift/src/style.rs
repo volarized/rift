@@ -1048,7 +1048,7 @@ mod tests {
     #[test]
     fn quiet_keeps_the_last_outcome_line_and_never_the_hint() {
         let lines = vec![
-            StatusLine::new(Glyph::Idle).text("no rift server is running for this workspace"),
+            StatusLine::new(Glyph::Idle).text("Rift server is not currently running in app."),
             StatusLine::new(Glyph::Hint).command("rift server start"),
             StatusLine::bare(),
         ];
