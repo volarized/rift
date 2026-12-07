@@ -13,7 +13,7 @@ use rift_syntax::{
 use super::receivers::{ArgumentSite, split_references};
 use super::{
     Namespace, Namespaces, RECEIVER_DEPTH_MAX, inherent_member, is_type_binding, is_value_binding,
-    path_segments, unproved_read,
+    path_segments, replaced_item_use,
 };
 use crate::ModulePlacementInput;
 use crate::analyzer::module::RustConfigurations;
@@ -21,6 +21,15 @@ use crate::static_resolution::{
     Binding, File, Index, StaticOccurrence, StaticResolution, StaticSource, Target, Work,
     admitted_facts,
 };
+
+/// Whether no local binding can be proved to hold the value read at `read`: it lies in
+/// an inactive or unsupported region, or in a scope where a replaced prelude attribute
+/// expands and an added item can take the name.
+fn unproved_read(file: &File<'_>, read: ByteRange, work: &mut Work) -> bool {
+    file.conditional(read, work)
+        || file.blocked(read.start, work)
+        || file.document.placement.rust_replaced_scope_encloses(read)
+}
 
 pub(super) enum ReceiverOwner<'source> {
     Target(Target<'source>),
@@ -346,7 +355,8 @@ impl<'source> Index<'source> {
                     continue;
                 };
                 if file.text(reference.range) != Some(symbol.name.as_str())
-                    || unproved_read(file, reference.range, work)
+                    || file.conditional(reference.range, work)
+                    || replaced_item_use(file, reference.range)
                 {
                     continue;
                 }
@@ -620,7 +630,11 @@ impl<'source> Index<'source> {
             if !work.charge() {
                 return;
             }
-            if call.callee == StaticCallee::Qualified && !unproved_read(file, call.range, work) {
+            if call.callee == StaticCallee::Qualified
+                && !file.conditional(call.range, work)
+                && !file.blocked(call.range.start, work)
+                && !replaced_item_use(file, call.callee_range)
+            {
                 let _ = self.rust_qualified_callee(file, call, work, result);
             }
         }
@@ -758,7 +772,8 @@ impl<'source> Index<'source> {
                     .rust_generic_references()
                     .binary_search_by_key(&reference.target, |generic| generic.range)
                     .is_ok())
-                || unproved_read(file, reference.target, work)
+                || file.conditional(reference.target, work)
+                || replaced_item_use(file, reference.target)
                 || self
                     .rust()
                     .module(file, reference.target.start, work)

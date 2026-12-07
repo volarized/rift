@@ -96,6 +96,9 @@ pub struct StaticRustMacroBarrier {
     pub item: ByteRange,
     /// Source region whose textual macro scope the item can change.
     pub scope: ByteRange,
+    /// Whether the scope is a block rather than a module or the file. An item added to a
+    /// block can take a name that code in the block reads from outside it.
+    pub block: bool,
     /// Whether expansion at the item can also write items or bindings into the scope.
     /// A module declaration and its `macro_use` or `path` attributes change only which
     /// macros are in textual scope.

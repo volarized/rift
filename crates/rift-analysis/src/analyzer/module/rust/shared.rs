@@ -192,8 +192,12 @@ impl Routes {
                 let prelude =
                     file_prelude(crate_preludes, &scope, textual.prelude_macros(), defined);
                 let replaced = shadowed_scopes(file.syntax, prelude);
-                let anchors =
-                    file_anchors(input, file.syntax, &scope, (&BTreeSet::new(), &replaced));
+                let anchors = file_anchors(
+                    input,
+                    file.syntax,
+                    &scope,
+                    (&BTreeSet::new(), replaced.all()),
+                );
                 placed.push(SharedRustModule {
                     module: module_identity(input, &scope)?,
                     provider_suffix: scope.join("::"),

@@ -989,6 +989,51 @@ fn package_rust_replaced_attribute_scopes_drop_unproved_item_uses() {
     }
 }
 
+/// How many `kind` edges of the publication reach `target`.
+fn uses(publication: &PackagePublication, kind: EdgeKind, target: &str) -> usize {
+    publication
+        .edges
+        .iter()
+        .filter(|edge| edge.kinds == [kind] && edge.to.as_str() == target)
+        .count()
+}
+
+#[test]
+fn package_rust_replaced_block_scopes_keep_anchored_item_paths() {
+    let body = "const c: u8 = 0;\nfn helper() {}\npub struct Unit;\npub fn around() {\n    {\n        #[test]\n        fn probe() {}\n        c;\n        helper();\n        let _: Unit;\n        crate::child::c;\n        self::helper();\n        let _: self::Unit;\n    }\n}\npub mod inner {\n    pub fn deep() {\n        {\n            #[test]\n            fn probe() {}\n            super::c;\n            super::helper();\n            let _: super::Unit;\n        }\n    }\n}\n";
+    let textual = format!("{TEST_MACRO}mod child;\n");
+    for (root, each) in [(textual.as_str(), 2), ("mod child;\n", 3)] {
+        let result = analyze(&[("src/lib.rs", root), ("src/child.rs", body)]);
+        for (kind, target) in [
+            (EdgeKind::Reads, "c"),
+            (EdgeKind::Calls, "helper"),
+            (EdgeKind::HasType, "Unit"),
+        ] {
+            let target = format!("{ROOT}/child#{target}");
+            assert_eq!(uses(&result, kind, &target), each, "{root}: {target}");
+        }
+    }
+}
+
+#[test]
+fn package_rust_replaced_module_scopes_keep_item_uses() {
+    let body = "const c: u8 = 0;\nfn helper() {}\npub struct Unit;\n#[derive(Debug)]\npub struct Derived;\npub fn f() {\n    c;\n    helper();\n    let _: Unit;\n}\n";
+    for root in [
+        "#[macro_use] extern crate custom;\nmod child;\n",
+        "mod child;\n",
+    ] {
+        let result = analyze(&[("src/lib.rs", root), ("src/child.rs", body)]);
+        for (kind, target) in [
+            (EdgeKind::Reads, "c"),
+            (EdgeKind::Calls, "helper"),
+            (EdgeKind::HasType, "Unit"),
+        ] {
+            let target = format!("{ROOT}/child#{target}");
+            assert_eq!(uses(&result, kind, &target), 1, "{root}: {target}");
+        }
+    }
+}
+
 #[test]
 fn package_rust_shared_projections_keep_the_same_shadowed_explicit_locals() {
     let body = "#[test]\npub fn choose(x: u8) -> u8 {\n    let z = x;\n    let mut y = z;\n    let mut y = y;\n    y\n}\n";

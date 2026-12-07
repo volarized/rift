@@ -821,7 +821,7 @@ impl<'source> Index<'source> {
         value: bool,
         work: &mut Work,
     ) -> Option<rift_protocol::identity::SymbolFqdn> {
-        if super::rust::unproved_read(file, range, work) {
+        if super::rust::replaced_item_use(file, range) {
             return None;
         }
         let text = file.text(range)?;

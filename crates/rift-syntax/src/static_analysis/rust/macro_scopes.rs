@@ -88,6 +88,7 @@ impl Kinds {
             facts.rust_macro_barriers.push(StaticRustMacroBarrier {
                 item: byte_range(visited.syntax_element())?,
                 scope: byte_range(scope)?,
+                block: scope.kind_id() == self.scopes[1],
                 expands,
                 prelude,
             });
@@ -115,6 +116,7 @@ impl Kinds {
             facts.rust_macro_barriers.push(StaticRustMacroBarrier {
                 item: byte_range(attributed_item)?,
                 scope: byte_range(scope)?,
+                block: scope.kind_id() == self.scopes[1],
                 expands,
                 prelude,
             });

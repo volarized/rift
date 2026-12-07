@@ -216,7 +216,7 @@ struct FileProducts {
     macro_items: BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
     expansions: BTreeMap<SymbolFqdn, super::RustMacroExpansion>,
     /// Scopes of each file where its crate replaces a prelude attribute macro.
-    replaced: BTreeMap<String, Vec<rift_syntax::ByteRange>>,
+    replaced: BTreeMap<String, rift_syntax::RustReplacedScopes>,
     requested: Vec<(Vec<String>, macros::Export)>,
     globs: reexports::Globs,
 }
@@ -245,7 +245,7 @@ fn retain_file_declarations(
     files: &mut FileProducts,
 ) {
     let replaced = shadowed_scopes(file.syntax, prelude);
-    let declared = file_anchors(input, file.syntax, namespace, (admitted, &replaced));
+    let declared = file_anchors(input, file.syntax, namespace, (admitted, replaced.all()));
     let mut declared = super::retain_valid_declarations(input, file, declared);
     let mut retained = thread_locals::retain(input, namespace, file, statics, &mut declared);
     let types = macro_types::collect(file, configuration, input.syntax());
@@ -927,30 +927,19 @@ fn module_paths(
 }
 
 /// Scopes of `syntax` where an attribute whose prelude macro `prelude` replaces expands
-/// like any other attribute macro. Scopes are syntax nodes, so they nest or are
-/// disjoint: their sorted union answers each local with one search.
+/// like any other attribute macro.
 fn shadowed_scopes(
     syntax: &SyntaxFacts,
     prelude: rift_syntax::RustPreludeMacros,
-) -> Vec<rift_syntax::ByteRange> {
+) -> rift_syntax::RustReplacedScopes {
     let facts = syntax.static_facts();
     // The file's own imports and definitions replace a prelude macro like the crate's.
     let prelude = facts.map_or(prelude, |facts| prelude.union(facts.rust_file_prelude()));
-    let mut scopes = facts
+    let barriers = facts
         .into_iter()
         .flat_map(rift_syntax::StaticFacts::rust_macro_barriers)
-        .filter(|barrier| !barrier.expands && barrier.prelude.intersects(prelude))
-        .map(|barrier| barrier.scope)
-        .collect::<Vec<_>>();
-    scopes.sort_unstable();
-    let mut shadowed = Vec::<rift_syntax::ByteRange>::with_capacity(scopes.len());
-    for scope in scopes {
-        match shadowed.last_mut() {
-            Some(last) if scope.start <= last.end => last.end = last.end.max(scope.end),
-            _ => shadowed.push(scope),
-        }
-    }
-    shadowed
+        .filter(|barrier| !barrier.expands && barrier.prelude.intersects(prelude));
+    rift_syntax::RustReplacedScopes::new(barriers.map(|barrier| (barrier.scope, barrier.block)))
 }
 
 /// Whether one of the sorted disjoint `scopes` encloses `range`.

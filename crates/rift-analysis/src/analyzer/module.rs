@@ -81,7 +81,7 @@ pub(crate) struct PreparedModule {
     /// Invocation and selected definition of each declaration a local Rust macro generated.
     pub(crate) rust_macro_expansions: BTreeMap<SymbolFqdn, RustMacroExpansion>,
     /// Scopes of each Rust file where its crate replaces a prelude attribute macro.
-    pub(crate) rust_replaced_scopes: BTreeMap<String, Vec<rift_syntax::ByteRange>>,
+    pub(crate) rust_replaced_scopes: BTreeMap<String, rift_syntax::RustReplacedScopes>,
     /// Separate logical Rust owners of the same checked physical source.
     pub(crate) shared_rust_modules: BTreeMap<String, Vec<rust::SharedRustModule>>,
     pub(crate) public_names: BTreeMap<String, BTreeSet<String>>,
