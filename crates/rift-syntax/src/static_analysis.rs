@@ -1652,6 +1652,8 @@ impl StaticFacts {
                 .rust_local_types()
                 .iter()
                 .all(|(item, scope)| valid(*item) && valid(*scope) && scope.encloses(*item))
+            && self.rust_mutable_locals().iter().copied().all(valid)
+            && self.rust_mutable_locals().is_sorted()
             && self.rust_crate_paths().iter().copied().all(valid)
             && self.rust_crate_visibility().iter().copied().all(valid)
             && self
