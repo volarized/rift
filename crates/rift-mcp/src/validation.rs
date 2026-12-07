@@ -4772,13 +4772,10 @@ fn prepare_initial_batch(
         handoff,
         selection_moved,
     );
-    if selection_moved {
-        // The batch keeps what it prepared. The selection it no longer matches is owed a
-        // whole capture, and a publication that landed is behind that observation.
-        let observed = batch.validation.observe_whole_workspace()?;
-        if outcome == RebuildOutcome::Published {
-            batch.validation.record_superseded(observed);
-        }
+    if selection_moved && outcome == RebuildOutcome::Superseded {
+        // Nothing published, and the selection the batch no longer matches is still owed
+        // a whole capture.
+        batch.validation.observe_whole_workspace()?;
     }
     Ok((preparation, last, outcome))
 }
@@ -4960,7 +4957,7 @@ fn publish_preparation(
     lexical: Option<LexicalHandoff>,
     selection_moved: bool,
 ) -> RebuildOutcome {
-    let pending = validation.locked_pending();
+    let mut pending = validation.locked_pending();
     let observed_epoch = validation.observed_epoch();
     if pending.is_unscoped()
         || candidate.configuration.fingerprint != configuration_fingerprint(root)
@@ -4970,7 +4967,13 @@ fn publish_preparation(
         return RebuildOutcome::Superseded;
     }
     let answer = if selection_moved {
-        Some(Arc::clone(candidate))
+        // The same build-path proof every other answer starts with.
+        let cancelled = || validation.cancellation.is_cancelled();
+        matches!(
+            captured_build_paths_match(root, &candidate.reads, &cancelled),
+            Ok(true)
+        )
+        .then(|| Arc::clone(candidate))
     } else {
         answered_candidate(root, candidate, &pending, observed_epoch, &|| {
             validation.cancellation.is_cancelled()
@@ -5004,6 +5007,16 @@ fn publish_preparation(
     if let Some(handoff) = lexical {
         handoff.hand_over(Arc::clone(&answer));
     }
+    // A moved selection is owed a whole capture. Observed under the publication lane and
+    // the state lock, so no read meets this publication as current.
+    let observed_epoch = if selection_moved {
+        pending.escalate();
+        validation
+            .observe_locked(&mut pending, WATCH_ROUTE_WHOLE_WORKSPACE)
+            .unwrap_or(observed_epoch)
+    } else {
+        observed_epoch
+    };
     drop(state);
     drop(pending);
     if answer.epoch < observed_epoch {
@@ -7565,6 +7578,52 @@ pub(crate) mod tests {
             super::watch_event_impact(&roots, &validation, &hook_change),
             super::WatchImpact::WholeWorkspace
         );
+        Ok(())
+    }
+
+    /// A complete batch whose selection moved still proves its build paths before it
+    /// publishes behind: an entry that changed kind refuses it.
+    #[test]
+    fn a_moved_selection_with_a_changed_build_path_publishes_nothing() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let candidate = pdm_candidate(&root)?;
+        let (context, _invalidations) = initial_preparation_context(&root)?;
+        let before = context.published.blocking_read().current.epoch;
+        let publish = || {
+            super::publish_preparation(
+                &root,
+                &context.published,
+                &context.validation,
+                &candidate,
+                None,
+                true,
+            )
+        };
+        fs::create_dir(root.join("src"))?;
+        assert_eq!(publish(), RebuildOutcome::Superseded);
+        assert!(
+            context
+                .published
+                .blocking_read()
+                .current
+                .preparation
+                .is_some(),
+            "nothing published"
+        );
+        assert_eq!(context.validation.observed_epoch(), before);
+
+        fs::remove_dir(root.join("src"))?;
+        assert_eq!(publish(), RebuildOutcome::Published);
+        let current = Arc::clone(&context.published.blocking_read().current);
+        assert_eq!(current.epoch, candidate.epoch);
+        assert!(current.preparation.is_none());
+        assert_eq!(
+            context.validation.superseded_after(current.epoch),
+            Some(current.epoch + 1),
+            "the moved selection is observed as it publishes"
+        );
+        assert!(context.validation.locked_pending().covers_whole_workspace());
         Ok(())
     }
 

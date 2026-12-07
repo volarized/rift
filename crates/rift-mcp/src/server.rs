@@ -689,6 +689,16 @@ impl PreviousCapture {
 /// How a stale answer names a publication the tree has moved past.
 const PUBLISHED_BEHIND: &str = "published behind";
 
+/// What a publication is behind: `files` changed files, or the configuration alone when
+/// the request-time capture found no changed file.
+fn published_behind(files: usize) -> String {
+    match files {
+        0 => format!("{PUBLISHED_BEHIND} a configuration change"),
+        1 => format!("{PUBLISHED_BEHIND} 1 changed file"),
+        files => format!("{PUBLISHED_BEHIND} {files} changed files"),
+    }
+}
+
 /// Why an answer is served from a publication the request-time capture found behind the
 /// tree.
 enum StaleIndexReason<'a> {
@@ -728,11 +738,11 @@ impl StaleIndexReason<'_> {
                     || "the configuration file moved".to_owned(),
                     |named| format!("{named} moved"),
                 );
-                let behind = changes.paths().count();
+                let behind = published_behind(changes.paths().count());
                 format!(
-                    "the index is {PUBLISHED_BEHIND} {behind} changed files at epoch \
-                     {epoch}; the request-time capture found {found}{served}; \
-                     the index supervisor keeps rebuilding the changed files"
+                    "the index is {behind} at epoch {epoch}; the request-time capture \
+                     found {found}{served}; the index supervisor keeps rebuilding the \
+                     changed files"
                 )
             }
             Self::TreeKeptMoving { changes } => {
@@ -9437,6 +9447,22 @@ done
             .expect("the fixture write must land");
             captured_tree(&root, current)
         });
+    }
+
+    #[test]
+    fn a_behind_publication_names_what_it_is_behind() {
+        assert_eq!(
+            super::published_behind(0),
+            "published behind a configuration change"
+        );
+        assert_eq!(
+            super::published_behind(1),
+            "published behind 1 changed file"
+        );
+        assert_eq!(
+            super::published_behind(3),
+            "published behind 3 changed files"
+        );
     }
 
     /// Whether a stale answer names a tree that kept moving: either the read spent its
