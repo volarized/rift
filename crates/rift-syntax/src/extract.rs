@@ -213,6 +213,12 @@ pub(crate) trait GrammarRules {
         false
     }
 
+    /// Whether the visited ECMAScript declaration stands in an ambient module or namespace body
+    /// that exports each of its declarations implicitly: one with no export list or assignment.
+    fn ecmascript_implicit_export(&self, _syntax_element: Node<'_>) -> bool {
+        false
+    }
+
     /// Captured Python import and overload decorator association.
     fn python_overload(
         &self,
@@ -497,6 +503,7 @@ fn qualified_symbol(
         module_path: rules.module_path(visited, text)?,
         python_overload: rules.python_overload(visited, text)?,
         rust_structural_impl: rules.rust_structural_impl(syntax_element),
+        ecmascript_implicit_export: rules.ecmascript_implicit_export(syntax_element),
     })
 }
 

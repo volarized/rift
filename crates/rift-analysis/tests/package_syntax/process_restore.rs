@@ -71,6 +71,7 @@ struct CapturedSymbol {
     documentation_ranges: Vec<[u64; 2]>,
     module_path: Option<CapturedModulePath>,
     rust_structural_impl: bool,
+    ecmascript_implicit_export: bool,
 }
 
 fn captured_range(range: ByteRange) -> [u64; 2] {
@@ -108,6 +109,7 @@ impl CapturedSymbol {
                 .collect(),
             module_path: symbol.module_path.as_ref().map(CapturedModulePath::capture),
             rust_structural_impl: symbol.rust_structural_impl,
+            ecmascript_implicit_export: symbol.ecmascript_implicit_export,
         }
     }
 
@@ -141,6 +143,7 @@ impl CapturedSymbol {
             module_path: self.module_path.map(CapturedModulePath::restore),
             python_overload: None,
             rust_structural_impl: self.rust_structural_impl,
+            ecmascript_implicit_export: self.ecmascript_implicit_export,
         }
     }
 }

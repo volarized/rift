@@ -968,6 +968,15 @@ fn typescript_local_export_references_follow_existing_package_edges() {
         .iter()
         .find(|edge| callbacks.contains(&edge.from) && edge.kinds == [EdgeKind::Calls])
         .expect("one checked callback call");
+    let callee = publication
+        .edges
+        .iter()
+        .filter(|edge| callbacks.contains(&edge.from) && edge.kinds == [EdgeKind::Reads])
+        .collect::<Vec<_>>();
+    let [callee] = callee.as_slice() else {
+        panic!("one callee read in the module-level callback");
+    };
+    assert_eq!(callee.to, call.to);
     let prior = publication
         .edges
         .iter()
@@ -975,7 +984,7 @@ fn typescript_local_export_references_follow_existing_package_edges() {
         .cloned()
         .collect::<Vec<_>>();
     assert!(prior.iter().any(|edge| edge.kinds == [EdgeKind::Aliases]));
-    assert_eq!(publication.edges.len(), prior.len() + 2);
+    assert_eq!(publication.edges.len(), prior.len() + 3);
     for extra in 0..=2 {
         let mut records = Records {
             objects: publication
@@ -8988,6 +8997,41 @@ fn secondary_commonjs_function_refuses_unchecked_array_receivers() {
     }
 }
 
+type ConfiguredFunctionRow = (String, bool, bool, Option<String>, u64, u64, String);
+
+/// Exact function declarations, excluding the separate parameter declarations.
+fn configured_function_rows(analysis: &PackageAnalysis) -> Vec<ConfiguredFunctionRow> {
+    let publication = analysis.publication();
+    let mut configured = publication
+        .declarations
+        .iter()
+        .filter(|row| {
+            declaration_contains(row.symbol.as_str(), "configure")
+                && row.syntax_element_kind.as_deref()
+                    == Some(rift_syntax::EcmaScriptNodeKind::FunctionDeclaration.as_str())
+        })
+        .map(|row| {
+            let object = publication
+                .objects
+                .iter()
+                .find(|object| object.fqdn.as_ref() == Some(&row.symbol))
+                .expect("function object");
+            assert!(row.source_complete);
+            (
+                row.symbol.as_str().to_owned(),
+                row.public,
+                object.document_local,
+                object.container.as_ref().map(|id| id.as_str().to_owned()),
+                row.range.start,
+                row.range.end,
+                row.source.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    configured.sort();
+    configured
+}
+
 #[test]
 fn secondary_commonjs_callbacks_keep_separate_private_return_functions() {
     const SOURCE: &str = concat!(
@@ -9052,12 +9096,43 @@ fn secondary_commonjs_callbacks_keep_separate_private_return_functions() {
         declaration_ends_with(row.symbol.as_str(), "top/folder") && row.source == "folder: input"
     }));
 
+    // Without returned objects, each callback's function still takes its own identity, as in
+    // an entry module.
     let unproved = SOURCE.replace("return { folder: root };", "return root;");
     let contrast = analyze(&unproved);
-    assert!(!contrast.publication().declarations.iter().any(|row| {
-        row.source.starts_with("function configure(")
-            && declaration_contains(row.symbol.as_str(), "configure")
-    }));
+    let entry = fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        vec![("index.js", unproved.as_str())],
+        None,
+        Some(("package.json", MANIFEST)),
+    )
+    .expect("entry CommonJS callbacks");
+    for (analysis, module) in [
+        (
+            &contrast,
+            "rift://symbol/npm/beacon/~/javascript/beacon/worker.js",
+        ),
+        (&entry, "rift://symbol/npm/beacon/~/javascript/beacon"),
+    ] {
+        let written = "function configure(root) { return root; }";
+        let expected = unproved
+            .match_indices(written)
+            .enumerate()
+            .map(|(ordinal, (start, _))| {
+                let start = u64::try_from(start).expect("source offset");
+                (
+                    format!("{module}#configure%23{ordinal}"),
+                    false,
+                    true,
+                    Some(format!("{module}#$callback%23{ordinal}")),
+                    start,
+                    start + u64::try_from(written.len()).expect("source length"),
+                    written.to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(configured_function_rows(analysis), expected);
+    }
 }
 
 #[test]
@@ -10694,4 +10769,77 @@ fn checked_module_declaration<'graph>(
                     && object.kinds.contains(&SymbolKind::Module)
             })
     })
+}
+
+/// A read the checked `CommonJS` pass refuses stays unpublished; no later pass adds it.
+#[test]
+fn checked_commonjs_callbacks_keep_refused_reads_unpublished_1664() {
+    const MANIFEST: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"commonjs","main":"index.js"}"#;
+    const ENTRY: &str = "function load() { return 1; }\nmodule.exports = load;\n";
+    const CONSUMER: &str = concat!(
+        "const load = require('../');\n",
+        "const values = [];\n",
+        "function helper() { return 1; }\n",
+        "external.deliver(() => {\n",
+        "    sink(values);\n",
+        "    sink(helper);\n",
+        "});\n",
+    );
+    let result = fixture::package_result_with_metadata(
+        ShippedLanguage::JavaScript,
+        vec![("index.js", ENTRY), ("test/check.js", CONSUMER)],
+        None,
+        Some(("package.json", MANIFEST)),
+    )
+    .expect("selected sources");
+    let doc = result.publication();
+    doc.validate_facts().expect("valid package facts");
+    let unit = doc
+        .units
+        .iter()
+        .find(|unit| unit.path.0 == "test/check.js")
+        .expect("secondary source");
+    let callbacks = doc
+        .declarations
+        .iter()
+        .filter(|row| {
+            row.unit == unit.unit
+                && row.symbol.as_str().contains("$callback")
+                && row.syntax_element_kind.as_deref() == Some("arrow_function")
+        })
+        .collect::<Vec<_>>();
+    let [callback] = callbacks.as_slice() else {
+        panic!("expected one declared direct callback");
+    };
+    let reads = doc
+        .edges
+        .iter()
+        .filter(|edge| edge.from == callback.symbol)
+        .map(|edge| {
+            (
+                edge.kinds.clone(),
+                edge.occurrence.as_ref().map(|site| site.range.clone()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let start = CONSUMER.find("sink(values)").expect("direct argument") + "sink(".len();
+    assert_eq!(
+        reads,
+        [(
+            vec![EdgeKind::Reads],
+            Some(module_runtime_range(start, "values"))
+        )]
+    );
+    let refused = module_runtime_range(
+        CONSUMER.find("sink(helper)").expect("refused argument") + "sink(".len(),
+        "helper",
+    );
+    assert!(!doc.edges.iter().any(|edge| {
+        edge.kinds == [EdgeKind::Reads]
+            && edge
+                .occurrence
+                .as_ref()
+                .is_some_and(|site| site.unit == unit.unit && site.range == refused)
+    }));
 }
