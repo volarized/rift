@@ -56,11 +56,27 @@ pub struct ServerRegistration {
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerStatus {
+    /// Current index publication and explicit sync progress for the served workspace.
+    pub index: Option<ServerIndexStatus>,
     /// The server's work at the time of the request.
     pub tasks: ServerTasks,
     /// The server's resident set in bytes, its `process.memory.usage` reading; absent where
     /// the platform reports none.
     pub memory_bytes: Option<u64>,
+}
+
+/// Current index preparation or sync progress, read without starting work.
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerIndexStatus {
+    /// Whether source preparation, a rebuild, or an explicit sync remains in progress.
+    pub indexing: bool,
+    /// Files prepared so far, when the publication carries preparation progress.
+    pub prepared: Option<u64>,
+    /// Selected files, once discovery has finished.
+    pub total: Option<u64>,
+    /// Last completed step of an explicit sync, while it runs.
+    pub step: Option<IndexSyncStep>,
 }
 
 /// A server's work: what runs, and what could run.

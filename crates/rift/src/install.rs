@@ -1,25 +1,27 @@
 //! `rift install claude` writes and removes the Claude Code skill and the
 //! `rift` server entry in the project's `.mcp.json`.
 //!
-//! The skill comes from [`rift_mcp::skill::generate`]. [`merge_mcp_entry`]
-//! merges the server entry in memory; the filesystem shell writes files atomically.
+//! The skill is written by [`crate::skill::write_skill`], the writer
+//! `rift skill install` uses too. [`merge_mcp_entry`] merges the server entry
+//! in memory; the filesystem shell writes files atomically.
 
 use std::error::Error as StdError;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use rift_error::{RiftError, errors};
-use rift_mcp::skill::{GeneratedSkill, SKILL_NAME, SkillForm, TOOLS_REFERENCE_FILE};
+use rift_mcp::skill::SKILL_NAME;
 
+use crate::skill::{remove_skill, write_atomic, write_skill};
 use crate::style::{Glyph, OutputStyle, Report, StatusLine};
 use serde_json::{Value, json};
 
 /// Which agent's skill `rift install` generates. A single variant today;
-/// [`rift_mcp::skill::generate`] and the filesystem shell below are already
-/// keyed on it, so a second target is an added match arm, not a rewrite.
+/// the filesystem shell below is already keyed on it, so a second target is
+/// an added match arm, not a rewrite.
 /// Variants carry no
 /// documentation of their own: clap renders a value's doc comment as
 /// per-value help, which turns the whole command's help into its long form.
@@ -190,16 +192,17 @@ pub(super) fn run(
         .transpose()?;
     let skill_root = scope_root.join(".claude").join("skills").join(SKILL_NAME);
     let skill = if remove {
-        remove_skill(scope, skill_root)?
+        remove_skill(&skill_root)?;
+        SkillOutcome::Removed {
+            scope,
+            root: skill_root,
+        }
     } else {
-        let tools = rift_mcp::schema::tool_listing();
-        let generated =
-            rift_mcp::skill::generate(&tools, SkillForm::Installed).map_err(|missing| {
-                errors::cli::install_template_missing_tool()
-                    .tool(missing.name)
-                    .error()
-            })?;
-        write_skill(scope, skill_root, &generated)?
+        write_skill(&skill_root)?;
+        SkillOutcome::Written {
+            scope,
+            root: skill_root,
+        }
     };
     Ok(InstallOutcome { skill, mcp })
 }
@@ -229,83 +232,6 @@ fn home_directory(lookup: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> 
     set("HOME")
         .or_else(|| set("USERPROFILE"))
         .map(PathBuf::from)
-}
-
-/// Writes the generated skill under `skill_root`, replacing whatever was
-/// there. Each file lands through a temp-file rename within its own
-/// directory, so a reader never observes a partial write, and the rename
-/// target is always a regular file - never `.claude/skills` itself, which
-/// this repository symlinks to `.agents/skills`.
-fn write_skill(
-    scope: InstallScope,
-    skill_root: PathBuf,
-    generated: &GeneratedSkill,
-) -> Result<SkillOutcome, RiftError> {
-    let references = skill_root.join("references");
-    fs::create_dir_all(&references).map_err(|source| {
-        errors::cli::install_write_failed()
-            .path(references.clone())
-            .source(source)
-            .error()
-    })?;
-    write_atomic(&skill_root.join("SKILL.md"), &generated.skill_md)?;
-    write_atomic(&references.join(TOOLS_REFERENCE_FILE), &generated.tools_md)?;
-    Ok(SkillOutcome::Written {
-        scope,
-        root: skill_root,
-    })
-}
-
-/// Writes `content` to `path` through a sibling temp file, so a concurrent
-/// reader sees either the previous content or the complete new content,
-/// never a partial write.
-fn write_atomic(path: &Path, content: &str) -> Result<(), RiftError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|source| {
-        errors::cli::install_write_failed()
-            .path(path)
-            .source(source)
-            .error()
-    })?;
-    staged.write_all(content.as_bytes()).map_err(|source| {
-        errors::cli::install_write_failed()
-            .path(path)
-            .source(source)
-            .error()
-    })?;
-    staged.as_file().sync_all().map_err(|source| {
-        errors::cli::install_write_failed()
-            .path(path)
-            .source(source)
-            .error()
-    })?;
-    staged.persist(path).map_err(|error| {
-        errors::cli::install_write_failed()
-            .path(path)
-            .source(error.error)
-            .error()
-    })?;
-    Ok(())
-}
-
-/// Removes the generated skill directory, tolerating one that was never
-/// written. Removes only `skill_root` - the `rift` leaf below
-/// `.claude/skills` - never the `.claude/skills` directory or symlink above it.
-fn remove_skill(scope: InstallScope, skill_root: PathBuf) -> Result<SkillOutcome, RiftError> {
-    match fs::remove_dir_all(&skill_root) {
-        Ok(()) => {}
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return errors::cli::install_remove_failed()
-                .path(skill_root)
-                .source(source)
-                .fail();
-        }
-    }
-    Ok(SkillOutcome::Removed {
-        scope,
-        root: skill_root,
-    })
 }
 
 /// Why an existing `.mcp.json` document could not carry the server entry.
@@ -465,12 +391,10 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use rift_mcp::skill::{SKILL_NAME, SkillForm, TOOLS_REFERENCE_FILE, generate};
     use serde_json::json;
 
     use super::{
         InstallScope, SettingsShape, SkillOutcome, errors, home_directory, merge_mcp_entry,
-        remove_skill, write_skill,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -503,27 +427,6 @@ mod tests {
         );
 
         assert_eq!(home_directory(&|_| None), None);
-    }
-
-    #[test]
-    fn write_skill_writes_both_files_and_reruns_byte_identical() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let skill_root = directory
-            .path()
-            .join(".claude")
-            .join("skills")
-            .join(SKILL_NAME);
-        let generated = generate(&rift_mcp::schema::tool_listing(), SkillForm::Installed)?;
-        write_skill(InstallScope::Project, skill_root.clone(), &generated)?;
-        let skill_md = fs::read_to_string(skill_root.join("SKILL.md"))?;
-        let tools_md =
-            fs::read_to_string(skill_root.join("references").join(TOOLS_REFERENCE_FILE))?;
-        assert_eq!(skill_md, generated.skill_md);
-        assert_eq!(tools_md, generated.tools_md);
-
-        write_skill(InstallScope::Project, skill_root.clone(), &generated)?;
-        assert_eq!(fs::read_to_string(skill_root.join("SKILL.md"))?, skill_md);
-        Ok(())
     }
 
     #[test]
@@ -584,54 +487,6 @@ mod tests {
                 "🧹 removed the rift Claude Code skill (user scope) from /home/dev/.claude/skills/rift",
             ]
         );
-    }
-
-    #[test]
-    fn remove_skill_tolerates_a_directory_that_was_never_written() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let skill_root = directory
-            .path()
-            .join(".claude")
-            .join("skills")
-            .join(SKILL_NAME);
-        let outcome = remove_skill(InstallScope::Project, skill_root.clone())?;
-        assert_eq!(
-            outcome,
-            SkillOutcome::Removed {
-                scope: InstallScope::Project,
-                root: skill_root,
-            }
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_skill_writes_through_a_symlinked_skills_directory_without_replacing_it() -> TestResult
-    {
-        let directory = tempfile::tempdir()?;
-        let real_skills = directory.path().join(".agents").join("skills");
-        fs::create_dir_all(&real_skills)?;
-        fs::create_dir(directory.path().join(".claude"))?;
-        let claude_skills = directory.path().join(".claude").join("skills");
-        std::os::unix::fs::symlink(&real_skills, &claude_skills)?;
-
-        let skill_root = claude_skills.join(SKILL_NAME);
-        let generated = generate(&rift_mcp::schema::tool_listing(), SkillForm::Installed)?;
-        write_skill(InstallScope::Project, skill_root, &generated)?;
-
-        assert!(
-            fs::symlink_metadata(&claude_skills)?
-                .file_type()
-                .is_symlink(),
-            "the skills symlink itself must survive the write"
-        );
-        assert_eq!(
-            fs::read_to_string(real_skills.join(SKILL_NAME).join("SKILL.md"))?,
-            generated.skill_md,
-            "the write must land through the symlink, in the real directory"
-        );
-        Ok(())
     }
 
     #[test]

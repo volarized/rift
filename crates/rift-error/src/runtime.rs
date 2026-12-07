@@ -486,6 +486,12 @@ impl RiftError {
         &self.action
     }
 
+    /// Returns the registered action with sensitive evidence redacted.
+    #[must_use]
+    pub fn visible_action(&self) -> String {
+        render_visible(&self.action, &self.fields)
+    }
+
     /// Returns retained evidence.
     #[must_use]
     pub fn fields(&self) -> &[ErrorContext] {

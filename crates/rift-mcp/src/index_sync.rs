@@ -96,6 +96,15 @@ impl ServedSyncs {
         Ok(started)
     }
 
+    /// The running sync, if any, without starting or retaining another one.
+    pub(crate) fn running(&self) -> Option<IndexSyncStatus> {
+        locked(&self.recent)
+            .syncs
+            .back()
+            .map(|status| locked(status).clone())
+            .filter(|status| status.state == IndexSyncState::Running)
+    }
+
     /// The status of the retained sync `id`.
     fn status(&self, id: u64) -> Option<IndexSyncStatus> {
         locked(&self.recent)

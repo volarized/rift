@@ -413,7 +413,9 @@ impl<Failure> StartExit<Failure> {
 /// server start --foreground`. The marker matches `server_already_serving`,
 /// the CLI code for `rift.cli.server_already_serving`.
 fn lost_start_election(stderr: &str) -> bool {
-    stderr.contains("error[server_already_serving]")
+    stderr
+        .lines()
+        .any(|line| line == "    code: server_already_serving")
 }
 
 /// A server one start spawned, watched until it exits.
@@ -948,9 +950,7 @@ mod tests {
     }
 
     /// The refusal a spawned server prints when it loses the start election.
-    const LOST_ELECTION_STDERR: &[u8] = b"rift: error[server_already_serving]: another rift \
-        server already serves this workspace; connect to the listed server, or run `rift server \
-        stop` before serving again";
+    const LOST_ELECTION_STDERR: &[u8] = b"[error] another rift server already serves this workspace\n\n    code: server_already_serving\n    hint: connect to the listed server, or run `rift server stop` before serving again\n";
 
     /// Spawns watched through `stream` alone: one spawn ran, and its stderr is still draining.
     fn watching(stream: BlockingChannelStream) -> StartSpawns<StartupCapture> {
@@ -1147,6 +1147,12 @@ mod tests {
     #[test]
     fn lost_start_election_rejects_an_unrelated_startup_failure() {
         assert!(!lost_start_election("listener bind failed: address in use"));
+        assert!(!lost_start_election(
+            "[error] source contains code: server_already_serving\n\n    code: server_start_failed\n"
+        ));
+        assert!(!lost_start_election(
+            "    code: server_already_serving_extra\n"
+        ));
     }
 
     /// A detached server's exit is read from its status, and the stderr file this start

@@ -21,6 +21,7 @@ mod resource;
 pub mod schema;
 mod server;
 pub mod skill;
+mod skills;
 mod spawn;
 mod storage;
 pub mod telemetry;

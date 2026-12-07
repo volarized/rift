@@ -165,6 +165,7 @@ fn outcome_schema(path: &[String]) -> Option<schemars::Schema> {
         ["server", _] => Some(schemars::schema_for!(crate::server::ServerOutcome)),
         ["update"] => Some(schemars::schema_for!(crate::update::UpdateDocument)),
         ["install"] => Some(schemars::schema_for!(crate::install::InstallDocument)),
+        ["skill", "install"] => Some(schemars::schema_for!(crate::skill::SkillInstallOutcome)),
         _ => None,
     }?;
     Some(with_command(schema, &command))

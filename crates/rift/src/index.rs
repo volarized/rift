@@ -118,6 +118,8 @@ struct PathReport {
     symbols: Option<u64>,
     edges: Option<u64>,
     syncing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync: Option<rift_protocol::lock::ServerIndexStatus>,
 }
 
 impl From<IndexInfo> for InfoReport {
@@ -141,6 +143,7 @@ impl From<IndexInfo> for InfoReport {
                     symbols: workspace.counts.as_ref().map(|counts| counts.symbols),
                     edges: workspace.counts.as_ref().map(|counts| counts.edges),
                     syncing: workspace.syncing,
+                    sync: None,
                 })
                 .collect(),
         }
@@ -240,15 +243,43 @@ pub(super) async fn run(
                 bytes_after,
             })
         }
-        IndexCommand::Info => {
-            let home = std::env::home_dir();
-            super::update::run_blocking(move || {
-                index_management::served_info(root, home.as_deref())
-            })
-            .await
-            .map(|info| IndexOutcome::Info(info.into()))
+        IndexCommand::Info => info_report().await.map(IndexOutcome::Info),
+    }
+}
+
+/// Reads disk receipts, then takes one bounded status snapshot per live project. The
+/// snapshots run at once, so the command waits one status bound however many servers live.
+async fn info_report() -> Result<InfoReport, RiftError> {
+    let root = Path::new(".");
+    let home = std::env::home_dir();
+    let info =
+        super::update::run_blocking(move || index_management::served_info(root, home.as_deref()))
+            .await?;
+    let mut report = InfoReport::from(info);
+    let roots: Vec<_> = report.paths.iter().map(|path| path.path.clone()).collect();
+    let locks = super::update::run_blocking(move || {
+        Ok(roots
+            .iter()
+            .map(|root| rift_mcp::read_serving(root))
+            .collect::<Vec<_>>())
+    })
+    .await?;
+    let mut reads = tokio::task::JoinSet::new();
+    for (row, lock) in locks.into_iter().enumerate() {
+        if let Some(lock) = lock {
+            reads.spawn(async move { (row, rift_mcp::request_status(&lock).await) });
         }
     }
+    while let Some(joined) = reads.join_next().await {
+        if let Ok((row, Some(status))) = joined
+            && let Some(path) = report.paths.get_mut(row)
+        {
+            path.sync = status.index;
+            path.syncing |= path.sync.is_some_and(|sync| sync.indexing);
+        }
+    }
+    report.syncing = report.paths.iter().any(|path| path.syncing);
+    Ok(report)
 }
 
 /// How often a sync handed to the serving server reads how far it got.
@@ -778,7 +809,7 @@ impl InfoReport {
     }
 
     fn sync_state(&self) -> &'static str {
-        if self.syncing { "running" } else { "idle" }
+        if self.syncing { "indexing" } else { "idle" }
     }
 
     fn lines(&self) -> Vec<StatusLine> {
@@ -831,7 +862,7 @@ impl InfoReport {
                 known(row.symbols),
                 known(row.edges),
                 if row.syncing {
-                    ("syncing".to_owned(), Some(Role::Warning))
+                    (row.sync_text(), Some(Role::Warning))
                 } else {
                     ("idle".to_owned(), None)
                 },
@@ -867,7 +898,8 @@ impl InfoReport {
                 None => row.push_str(" | totals unknown"),
             }
             if path.syncing {
-                row.push_str(" | syncing");
+                row.push_str(" | ");
+                row.push_str(&path.sync_text());
             }
             lines.push(row);
         }
@@ -875,6 +907,38 @@ impl InfoReport {
             .into_iter()
             .map(|line| StatusLine::bare().plain(line))
             .collect()
+    }
+}
+
+impl PathReport {
+    /// The row's state, with the server's file progress and last completed sync step in one
+    /// parenthetical when it reports them: `indexing (3/10 files, source prepared)`.
+    fn sync_text(&self) -> String {
+        let state = if self.syncing { "indexing" } else { "idle" };
+        let Some(sync) = self.sync else {
+            return state.to_owned();
+        };
+        let mut details = Vec::new();
+        match (sync.prepared, sync.total) {
+            (Some(prepared), Some(total)) => details.push(format!("{prepared}/{total} files")),
+            (Some(prepared), None) => details.push(format!("{prepared} files")),
+            (None, _) => {}
+        }
+        if let Some(step) = sync.step {
+            details.push(
+                match step {
+                    IndexSyncStep::SourcePrepared => "source prepared",
+                    IndexSyncStep::DocumentationWritten => "documentation written",
+                    IndexSyncStep::SourceIndexed => "source indexed",
+                }
+                .to_owned(),
+            );
+        }
+        if details.is_empty() {
+            state.to_owned()
+        } else {
+            format!("{state} ({})", details.join(", "))
+        }
     }
 }
 
@@ -964,11 +1028,14 @@ mod tests {
         assert_eq!(crate::cli_code(&refused), "index_sync_served");
         let error = crate::CliError::Index(refused);
         let rendered = error.rendered();
-        assert!(
-            rendered.starts_with("rift: error[index_sync_served]: "),
-            "{rendered}"
+        assert_eq!(
+            rendered,
+            concat!(
+                "[error] a rift server serves this workspace and did not take the sync: detail the server is starting and has not published its address yet\n\n",
+                "    code: index_sync_served\n",
+                "    hint: wait until `rift server status` reports serving and retry, or run `rift server stop` and sync again\n",
+            )
         );
-        assert!(rendered.contains("`rift server stop`"), "{rendered}");
         let other = errors::mcp::election_storage_failed()
             .operation("read")
             .path(root.path())
@@ -1182,6 +1249,7 @@ mod tests {
                     symbols: Some(18_234),
                     edges: Some(40_112),
                     syncing: false,
+                    sync: None,
                 },
                 super::PathReport {
                     path: "/home/dev/project-spike".into(),
@@ -1189,6 +1257,7 @@ mod tests {
                     symbols: None,
                     edges: None,
                     syncing: true,
+                    sync: None,
                 },
             ],
         });
@@ -1197,11 +1266,11 @@ mod tests {
             [
                 "Index: 412.6 MB",
                 "Paths: 2",
-                "Index sync: running",
+                "Index sync: indexing",
                 "Indexed totals: 18234 symbols, 40112 edges (1/2 paths)",
                 "Shared repository index: 398.1 MB",
                 "/home/dev/project | 9.8 MB | 18234 symbols, 40112 edges",
-                "/home/dev/project-spike | 2.3 MB | totals unknown | syncing",
+                "/home/dev/project-spike | 2.3 MB | totals unknown | indexing",
             ]
         );
         let terminal = OutputStyle {
@@ -1211,13 +1280,13 @@ mod tests {
         assert_eq!(
             printed(&info, terminal),
             [
-                "🔍 Index 412.6 MB across 2 paths, index sync running",
+                "🔍 Index 412.6 MB across 2 paths, index sync indexing",
                 "   Indexed totals           18,234 symbols, 40,112 edges (1/2 paths)",
                 "   Shared repository index  398.1 MB",
                 "",
                 "PATH                       SIZE  SYMBOLS    EDGES  SYNC",
                 "/home/dev/project        9.8 MB   18,234   40,112  idle",
-                "/home/dev/project-spike  2.3 MB  unknown  unknown  syncing",
+                "/home/dev/project-spike  2.3 MB  unknown  unknown  indexing",
             ]
         );
         let document = info.json().to_string();

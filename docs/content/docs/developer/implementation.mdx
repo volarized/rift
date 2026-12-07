@@ -1017,8 +1017,8 @@ and the span's filters do not select it.
 Every request `rift server` answers records `mcp.server.operation.duration`, and every request
 `rift mcp` forwards to it records `mcp.client.operation.duration`, in seconds, bucketed at the
 boundaries the MCP semantic conventions advise, from 10 ms to 300 s. A series names
-`mcp.method.name`: `tools/call`, `tools/list`, `resources/list`, `resources/templates/list`, or
-`resources/read`, and on the server also `initialize` and `ping`. A request the server answers
+`mcp.method.name`: `tools/call`, `tools/list`, `resources/list`, `resources/templates/list`,
+`resources/read`, `skills/list`, or `skills/get`, and on the server also `initialize` and `ping`. A request the server answers
 also names `mcp.protocol.version`, the version rmcp knows or `_OTHER`, and `network.transport`
 `tcp`. A tool call also names `gen_ai.tool.name`, when the tool is `symbols`,
 `facets`, or `search`. A tool answered with `isError` records `error.type` `tool_error`. A

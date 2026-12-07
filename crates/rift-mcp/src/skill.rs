@@ -36,8 +36,9 @@ const INSTALL_COMMAND_POWERSHELL: &str = "irm https://volar.sh/rift/install.ps1 
 /// Which delivery the generated skill serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillForm {
-    /// Written below `.claude/skills` by `rift install claude`, beside a
-    /// workspace the `rift` executable already serves.
+    /// Written into an agent's skills folder by `rift install claude` or
+    /// `rift skill install`, beside a workspace the `rift` executable already
+    /// serves.
     Installed,
     /// Shipped in the repository's Claude Code plugin, where the reader may
     /// not have the `rift` executable yet.
@@ -309,7 +310,8 @@ fn decision_row_markdown(row: &DecisionRow) -> String {
 /// Renders `references/tools.md`: one section per served tool, name-sorted
 /// the same way `schema_document` sorts the exported document. The
 /// regeneration note names the path that owns the reader's copy: the
-/// installed form is rewritten by `rift install claude`, while the plugin
+/// installed form, also served over the MCP Skills extension, is rewritten by
+/// the install command that wrote it and names no agent, while the plugin
 /// form ships with the plugin and updates with it.
 fn tools_markdown(tools: &[Tool], form: SkillForm) -> String {
     let mut sorted: Vec<&Tool> = tools.iter().collect();
@@ -317,8 +319,8 @@ fn tools_markdown(tools: &[Tool], form: SkillForm) -> String {
     let mut rendered = String::from("# Rift MCP tools\n\n");
     rendered.push_str(match form {
         SkillForm::Installed => {
-            "Generated from the served tool surface. Regenerate with `rift install claude` \
-             (or `rift install claude --user`).\n\n"
+            "Generated from the served tool surface. After upgrading Rift, rerun the command \
+             that installed this skill to regenerate it.\n\n"
         }
         SkillForm::Plugin => "Generated from the served tool surface.\n\n",
     });
@@ -622,8 +624,10 @@ mod tests {
     fn regeneration_note_names_the_owning_path_per_form() {
         let tools = crate::schema::tool_listing();
         let installed = tools_markdown(&tools, SkillForm::Installed);
-        assert!(installed.contains("Regenerate with `rift install claude`"));
+        assert!(installed.contains("rerun the command that installed this skill"));
+        assert!(!installed.contains("rift install claude"));
         let plugin = tools_markdown(&tools, SkillForm::Plugin);
+        assert!(!plugin.contains("rerun the command"));
         assert!(!plugin.contains("rift install claude"));
     }
 
