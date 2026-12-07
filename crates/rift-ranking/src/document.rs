@@ -668,7 +668,7 @@ impl IndexDocument {
 /// The revision covers the field shape, the derivation the identifier terms
 /// were split with, the tokenizer, and the `bm25` weights. A publication
 /// stamped with another revision cannot be ranked against this one, so an
-/// incompatible change invalidates stored rows and vectors instead of silently
+/// incompatible change invalidates stored rows instead of silently
 /// mixing two corpora.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CorpusRevision(String);

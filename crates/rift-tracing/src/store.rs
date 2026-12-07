@@ -106,7 +106,7 @@ static TRANSACTION_STATEMENTS: Histogram<1, u64> = Histogram::declare_count(
     &STATEMENT_BOUNDARIES,
 );
 /// Upper bucket bounds of `sqlite.transaction.statement.count`, in statements, for every
-/// database that records it: the metrics database, the index and vectors workers, and the
+/// database that records it: the metrics database, the index worker, and the
 /// history store. One metrics append runs at most [`LOG_BATCH_RECORDS_MAX`] inserts and two
 /// statements more.
 pub const STATEMENT_BOUNDARIES: [f64; 13] = [

@@ -61,13 +61,13 @@ const SERVER_LOG_FLUSH_RESERVE: Duration = Duration::from_millis(500);
 /// Time the stop keeps for the final OTLP flush and shutdown after every stop record.
 /// Earlier stages leave this reserve; export can use all remaining stop time.
 const SERVER_EXPORT_STOP_RESERVE: Duration = Duration::from_millis(500);
-/// Time a workspace server's stop keeps for the stages after serving and the index and
-/// vectors close: the log drain's final flush, the metrics database's close, and the OTLP
+/// Time a workspace server's stop keeps for the stages after serving and the index
+/// close: the log drain's final flush, the metrics database's close, and the OTLP
 /// export.
 const SERVER_LATER_STAGES_RESERVE: Duration = SERVER_DATABASE_STOP_RESERVE
     .saturating_add(SERVER_LOG_FLUSH_RESERVE)
     .saturating_add(SERVER_EXPORT_STOP_RESERVE);
-// The reserves leave the serving stages and the index and vectors close a share of the
+// The reserves leave the serving stages and the index close a share of the
 // stop's deadline: the deadline less every reserve still lands after the instant the stop
 // began, so no subtraction of a reserve from the deadline underflows.
 const _: () = assert!(
@@ -1121,7 +1121,7 @@ fn process_absent(error: &io::Error) -> bool {
 ///
 /// The stop runs in one order under [`SERVER_STOP_DEADLINE`]: serving ends and the engines
 /// and index supervisor shut down by the later-stage reserves, leaving those reserves when
-/// a stage reaches its bound. The index and vectors databases close before the log drain's
+/// a stage reaches its bound. The index database closes before the log drain's
 /// final flush. The metrics database closes before OTLP shutdown. The export stage flushes
 /// traces, closes its stage span, shuts down traces and metrics, records each result through
 /// logs, then shuts down logs. Export failures do not fail the stop. The server releases
@@ -1134,7 +1134,7 @@ fn process_absent(error: &io::Error) -> bool {
 ///
 /// A repository server's drain routes each record to the consumer of the workspace it
 /// names. Each workspace stops inside the serving stage `repository workspaces shutdown`:
-/// its index and vectors databases close, its consumer flushes, and its metrics database
+/// its index database closes, its consumer flushes, and its metrics database
 /// closes. After serving, the server stops the routing drain and OTLP export. It has no
 /// metrics database of its own, so its later stages keep [`SERVER_EXPORT_STOP_RESERVE`]
 /// and [`SERVER_LOG_FLUSH_RESERVE`] before the deadline ([`later_stages_reserve`]).
@@ -1346,7 +1346,7 @@ fn foreground_selection(
 ///
 /// A workspace server (`repository` false) runs the log drain's final flush, the metrics
 /// database's close, and the OTLP export, and keeps [`SERVER_LATER_STAGES_RESERVE`]. A
-/// repository server opens no workspace storage of its own: its index, vectors, and
+/// repository server opens no workspace storage of its own: its index and
 /// metrics databases and its workspace log consumers belong to its workspaces and stop
 /// inside the serving stage `repository workspaces shutdown`, so its later stages are the
 /// stop of its routing log drain and the OTLP export, and it keeps

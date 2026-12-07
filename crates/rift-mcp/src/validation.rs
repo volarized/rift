@@ -4294,16 +4294,8 @@ impl PopulationLane {
 
     /// Hands `published` to the lane and returns, never awaiting the pass it asks for.
     ///
-    /// A publication older than the one the lane already holds is dropped. Two callers
-    /// ask for a pass - the supervisor as each publication lands, and the vector
-    /// preparation once its model is held - and the second reads the current publication
-    /// before it asks, so a publication landing between that read and the ask would
-    /// otherwise displace the newer tree with the older one. The lane would then embed a
-    /// tree nobody is served, and no later ask would correct it, because the newer
-    /// publication has already been sent. Epochs are minted in publication order, so
-    /// keeping the higher one keeps the newest tree. One publication asked for twice is
-    /// two passes over the same tree, which is what the vector preparation asks for when
-    /// nothing has published since the model started loading.
+    /// A publication older than the one the lane already holds is dropped.
+    /// Epochs are minted in publication order, so keeping the higher one keeps the newest tree.
     ///
     /// A closed channel is a server already shutting down: the lane's task ended with the
     /// cancellation token, and no later search will read the store this pass would have
@@ -7717,7 +7709,7 @@ pub(crate) mod tests {
 
     /// A server does not index its own state. The walk's hard floor prunes `.rift` by
     /// name before either lane sees it, so neither the syntax-indexed files nor the
-    /// recorded set holds the index, metrics, and vectors databases, whose bytes move for
+    /// recorded set holds the index and metrics databases, whose bytes move for
     /// as long as SQLite runs.
     #[test]
     fn the_index_holds_no_path_under_the_state_directory() -> TestResult {
@@ -7733,7 +7725,6 @@ pub(crate) mod tests {
             "index-wal",
             "metrics",
             "metrics-wal",
-            "vectors",
             "server.json",
         ] {
             fs::write(state.join(name), "state\n")?;

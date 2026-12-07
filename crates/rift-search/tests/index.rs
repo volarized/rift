@@ -81,7 +81,11 @@ async fn a_ranking_carries_the_full_text_input_and_an_empty_query_carries_none()
     else {
         return Err("the stamped tree must answer".into());
     };
-    let kinds: Vec<_> = ranking.inputs().iter().map(rift_ranking::RankingInput::kind).collect();
+    let kinds: Vec<_> = ranking
+        .inputs()
+        .iter()
+        .map(rift_ranking::RankingInput::kind)
+        .collect();
     assert_eq!(kinds, vec![RankingInputKind::Lexical]);
 
     let empty = ParsedQuery::parse("-- ...")?;

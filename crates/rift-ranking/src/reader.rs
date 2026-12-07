@@ -130,8 +130,7 @@ pub trait IndexReader: Send + Sync {
     /// Runs one ranking input for one phase, best first.
     ///
     /// An input this index does not carry answers with
-    /// [`RankingInput::unanswered`] rather than refusing: a missing vector
-    /// ranking must leave the identifier and full-text answers usable.
+    /// [`RankingInput::unanswered`] rather than refusing, leaving the other input usable.
     fn rank<'a>(
         &'a self,
         request: RankRequest<'a>,

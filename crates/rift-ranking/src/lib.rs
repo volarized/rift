@@ -3,7 +3,7 @@
 //! is classed, how ordered identities fuse into one answer, and which trigrams
 //! a regex pattern requires of the text it matches.
 //!
-//! Nothing here opens a database, loads a model, or resolves a project path. A
+//! Nothing here opens a database or resolves a project path. A
 //! reader hands this crate ordered identities and receives ordered identities
 //! back, so the project index and a later database-backed global index rank
 //! through one implementation instead of two that drift.

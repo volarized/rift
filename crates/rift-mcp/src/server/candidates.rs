@@ -258,7 +258,6 @@ impl RiftMcp {
         let weights = rift_ranking::RankingWeights::new(
             ranking.identifier_weight,
             ranking.lexical_weight,
-            0.0,
             60,
         )
         .map_err(read_failure)?;

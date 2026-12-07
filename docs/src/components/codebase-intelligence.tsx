@@ -18,8 +18,6 @@ import type { ReactNode } from "react";
 
 import { FlatDiagram } from "@/components/flat-diagram";
 import { Badge } from "@/components/ui/badge";
-import { HuggingFace } from "@/components/ui/svgs/huggingFace";
-import { Openai } from "@/components/ui/svgs/openai";
 
 const CHART = `
   flowchart BT
@@ -37,9 +35,7 @@ const CHART = `
       local_documentation["Documentation"]
       local_context["Revision + origin"]
       local_fts["FTS corpus<br/>Names + signatures + docs + file content"]
-      local_vector["Vector corpus<br/>Qualified name + declaration source"]
-      local_embeddings["Embedding"]
-      local_search["Hybrid search<br/>Identifier + BM25 + vector"]
+      local_search["Hybrid search<br/>Identifier + BM25"]
       local_ranking["Ranking<br/>Weighted reciprocal rank fusion"]
     end
 
@@ -51,7 +47,7 @@ const CHART = `
       global_semantics["Semantics<br/>Language engines"]
       global_documentation["Documentation"]
       global_context["Revision + origin"]
-      global_search["FTS + vector<br/>(hybrid)"]
+      global_search["Identifier + BM25"]
       global_ranking["Ranking"]
     end
 
@@ -60,10 +56,7 @@ const CHART = `
     local_syntax --> local_documentation
     local_source --> local_context
     local_documentation --> local_fts
-    local_syntax --> local_vector
-    local_vector --> local_embeddings
     local_fts --> local_search
-    local_embeddings --> local_search
     local_static --> local_mcp
     local_semantics --> local_mcp
     local_search --> local_ranking
@@ -116,8 +109,6 @@ const ICONS: Record<string, ReactNode> = {
   local_context: <ClockCounterClockwiseIcon size={24} />,
   global_context: <ClockCounterClockwiseIcon size={24} />,
   local_fts: <TextTIcon size={24} />,
-  local_vector: <GraphIcon size={24} />,
-  local_embeddings: <CpuIcon size={24} />,
   local_search: <MagnifyingGlassIcon size={24} />,
   global_search: <MagnifyingGlassIcon size={24} />,
   local_ranking: <RankingIcon size={24} />,
@@ -132,7 +123,7 @@ export function CodebaseIntelligence() {
       </div>
       <FlatDiagram
         chart={CHART}
-        alt="Static analysis connects calls to declarations using syntax. Language servers and in-process engines supply semantic facts, including jdtls for Java and kotlin-lsp for Kotlin when configured. The global index holds facts for collected package versions. Local hybrid search combines identifier, BM25, and vector rankings through weighted reciprocal rank fusion."
+        alt="Static analysis connects calls to declarations using syntax. Language servers and in-process engines supply semantic facts, including jdtls for Java and kotlin-lsp for Kotlin when configured. The global index holds facts for collected package versions. Local hybrid search combines identifier and BM25 rankings through weighted reciprocal rank fusion."
         variant="soft"
         icons={ICONS}
         nodeBadges={{
@@ -144,29 +135,6 @@ export function CodebaseIntelligence() {
         connectorRoutes={{
           "global_ranking->global_mcp": { from: "top", to: "bottom" },
           "global_ranking->local_mcp": { from: "left", to: "right" },
-        }}
-        nodePanels={{
-          local_embeddings: {
-            title: "Embedding",
-            layout: "column",
-            minWidth: 460,
-            minDepth: 220,
-            options: [
-              {
-                label: "Local",
-                note: "Hugging Face / workspace directory",
-                icon: <HuggingFace width="100%" height="100%" aria-hidden="true" />,
-                weight: 1.4,
-              },
-              {
-                label: "OpenAI-compatible",
-                badge: "Planned",
-                icon: (
-                  <Openai width="100%" height="100%" className="dark:invert" aria-hidden="true" />
-                ),
-              },
-            ],
-          },
         }}
         metrics={{
           label: 15,

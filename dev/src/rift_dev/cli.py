@@ -397,7 +397,7 @@ def archive(context: typer.Context) -> None:
 
 @test_app.command("live")
 def live_tests() -> None:
-    """Run the live language-engine and model suites."""
+    """Run the live language-engine suites."""
     suites.live()
 
 

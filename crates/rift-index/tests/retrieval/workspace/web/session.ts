@@ -14,5 +14,5 @@ export class WorkspaceSession {
 
 /** Reads the ranking weights the operator configured. */
 export function readRankingWeights(): Record<string, number> {
-  return { identifier: 0.35, lexical: 0.35, vector: 0.3 };
+  return { identifier: 0.5, lexical: 0.5 };
 }

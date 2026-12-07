@@ -338,22 +338,6 @@ The local baseline combines identifier-aware matching with a
 indexed files, which the index stores once. FTS5 ranks matching units with BM25.
 
 <VersionBadge
-  version="v0.0.16"
-  languages={["Rust", "JavaScript", "TypeScript", "Markdown", "JSON", "YAML", "TOML", "Python"]}
-/>
-
-Local search can add optional vector search to this baseline. The reviewed local model families
-are:
-
-- Model2Vec retrieval models, including the default `minishlab/potion-retrieval-32M`
-- BGE retrieval models that use Rift's supported BERT configuration and query contract, including
-  `BAAI/bge-small-en-v1.5`
-
-Rift can download supported model weights from Hugging Face or read them from a configured
-workspace directory. Both paths execute the model inside the local server, so neither path sends
-project text to an embedding service.
-
-<VersionBadge
   version="v0.0.39"
   languages={["Rust", "JavaScript", "TypeScript", "Markdown", "JSON", "YAML", "TOML", "Python"]}
 />
@@ -363,22 +347,11 @@ qualified name, the identifier words those two split into, the rendered signatur
 documentation, the declaration's own source, and the text of a selected file, each weighted so a
 name outranks a body. An answer states which of them carried the term.
 
-Identifier matching, full-text matching, and vector similarity now rank one query together,
-rather than answering as lanes in turn. They score in units nothing converts between, so Rift
+Identifier matching and full-text matching rank one query together. They score in units nothing
+converts between, so Rift
 reads the position each puts a result in and combines those by weighted reciprocal rank.
 [`[search.ranking]`](/docs/developer/configuration#search) carries `identifier_weight`,
-`lexical_weight`, `vector_weight`, and `fusion_k`. Only the rankings that answered take part, so
-a vector index still building changes no order.
-
-An OpenAI-compatible embedding endpoint adds optional remote embedding execution, configured
-through [`[search.vector.embedding]`](/docs/developer/configuration#search) with the credential
-read from the environment variable `api_key_env` names. Endpoint execution is explicit because it
-sends declaration text while building vectors and query text while searching, which is the one
-path that takes project text off the machine.
-
-Rift supports these local model families and OpenAI-compatible embedding endpoints. Hugging Face
-repository support does not mean that Rift can execute every model in that repository. Other model
-families, including Qwen3 embeddings, require a separate reviewed local runtime.
+`lexical_weight` and `fusion_k`. Only the rankings that answered take part.
 
 ### Global ranking
 
@@ -388,8 +361,7 @@ The global server ranks facts from collected OSS package versions. A local serve
 resolved package versions for its project, which keeps the remote answer within the dependencies
 that project can use.
 
-The local and global rankings do not need the same embedding model. Each index ranks its own
-corpus, then Rift merges their ranks rather than comparing their model-specific scores.
+Each index ranks its own corpus, then Rift merges their ranks.
 
 ### Query routing
 

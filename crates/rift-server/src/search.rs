@@ -145,7 +145,7 @@ impl StoreAnswer {
         &self.broad
     }
 
-    /// The shares the three inputs fuse under.
+    /// The shares the two inputs fuse under.
     #[must_use]
     pub const fn weights(&self) -> RankingWeights {
         self.weights
@@ -219,8 +219,8 @@ impl ReadService {
     /// Searches one publication, fusing the caller's identifiers with what the search
     /// store answered.
     ///
-    /// `store` carries the full-text and vector inputs for both query phases; this method
-    /// builds the identifier input over every selected index, fuses the three under one
+    /// `store` carries the full-text inputs for both query phases; this method
+    /// builds the identifier input over every selected index, fuses the two under one
     /// set of shares, and resolves the ordered identities into hits. A store that is
     /// unavailable, or whose stamped revision no longer matches what is published,
     /// contributes no input and the identifier ranking answers alone. The project's own
@@ -533,7 +533,7 @@ impl ReadService {
         })
     }
 
-    /// Fuses the three ranking inputs for one `query` and resolves what they ordered,
+    /// Fuses the two ranking inputs for one `query` and resolves what they ordered,
     /// answering the candidate bound when fusion stopped at it.
     ///
     /// The precise phase runs first, over the identifier ranking this method builds and
@@ -1835,7 +1835,7 @@ mod tests {
     /// The shares `[search.ranking]` fuses under when an operator sets none.
     fn configured_weights() -> RankingWeights {
         let ranking = RankingConfiguration::default();
-        RankingWeights::new(ranking.identifier_weight, ranking.lexical_weight, 0.0, 60)
+        RankingWeights::new(ranking.identifier_weight, ranking.lexical_weight, 60)
             .expect("the configured shares must fuse")
     }
 
@@ -2891,11 +2891,11 @@ impl Tower {
         Ok(())
     }
 
-    /// An input that did not answer carries no share, so adding an unanswered vector
-    /// ranking beside the identifier and full-text inputs changes neither the order nor
+    /// An input that did not answer carries no share, so adding an unanswered
+    /// ranking input changes neither the order nor
     /// the scores.
     #[test]
-    fn an_unanswered_vector_input_leaves_the_fused_order_unchanged() -> TestResult {
+    fn an_unanswered_input_leaves_the_fused_order_unchanged() -> TestResult {
         let alpha = DocumentIdentity::new("alpha")?;
         let beta = DocumentIdentity::new("beta")?;
         let gamma = DocumentIdentity::new("gamma")?;
@@ -2912,11 +2912,16 @@ impl Tower {
             (beta, FieldSet::of(SearchableField::Signature)),
         ]);
         let answered = vec![identifier, lexical];
-        let mut with_vector = answered.clone();
-        with_vector.push(RankingInput::unanswered(RankingInputKind::Vector));
+        let mut with_unanswered = answered.clone();
+        with_unanswered.push(RankingInput::unanswered(RankingInputKind::Lexical));
 
         let without = fuse(&answered, configured_weights(), QueryPhase::Precise, 32);
-        let with = fuse(&with_vector, configured_weights(), QueryPhase::Precise, 32);
+        let with = fuse(
+            &with_unanswered,
+            configured_weights(),
+            QueryPhase::Precise,
+            32,
+        );
 
         assert_eq!(
             with.candidates(),
@@ -4306,14 +4311,14 @@ impl Tower {
         );
 
         let ranked_alone = ranked_input(
-            RankingInputKind::Vector,
+            RankingInputKind::Lexical,
             vec![(DocumentIdentity::new("README.txt")?, FieldSet::EMPTY)],
         );
-        let by_vector = resolved_hits(&service, &[ranked_alone], files, resolution)?;
+        let by_rank = resolved_hits(&service, &[ranked_alone], files, resolution)?;
         assert_eq!(
-            by_vector.first().map(|hit| hit.matched_by.clone()),
+            by_rank.first().map(|hit| hit.matched_by.clone()),
             Some(vec![MatchedField::Ranked]),
-            "a candidate no column placed answers ranked: {by_vector:#?}"
+            "a candidate no column placed answers ranked: {by_rank:#?}"
         );
         Ok(())
     }

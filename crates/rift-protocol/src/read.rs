@@ -1545,17 +1545,13 @@ pub enum ReadWarning {
         #[schemars(length(max = 4096))]
         detail: String,
     },
-    /// The vector ranking holds no vectors for the tree this read captured, so the answer
-    /// was ranked lexically alone. The pass over that tree is still running, or the tree
-    /// was published after the corpus the ranking holds was described. `prepared` and
-    /// `total` state how far the ranking has got for the captured tree, and `ready_in` is
-    /// derived from workspace size and embedding progress.
+    /// Search ranking preparation is in progress for the captured tree.
     VectorIndexPreparing {
-        /// Declarations of the captured tree that already carry a vector.
+        /// Declarations of the captured tree already prepared.
         prepared: u64,
-        /// Declarations the set being embedded holds.
+        /// Declarations selected for preparation.
         total: u64,
-        /// Estimated wait before the vector ranking joins an answer, not a measurement
+        /// Estimated wait before ranking preparation finishes, not a measurement
         /// of this machine. A caller may report it and must not schedule against it.
         ready_in: Duration,
         /// Why the warning was raised - prose for a reader; nothing keys on it.
@@ -1582,9 +1578,7 @@ pub enum ReadWarning {
     /// The query requires a local symbol inventory that the server does not offer.
     /// Use `SERVICE :search` to select package facts.
     LocalSymbolInventoryUnavailable,
-    /// The vector ranking will not answer for the life of this server, so every answer
-    /// is ranked lexically alone. No retry is coming: fix the `[search.vector]`
-    /// configuration and start the server again.
+    /// A search ranking input is unavailable; `detail` states the cause.
     VectorRankingUnavailable {
         /// Why the warning was raised - prose for a reader; nothing keys on it.
         #[schemars(length(max = 4096))]
@@ -3957,14 +3951,14 @@ mod tests {
                     prepared: 1_200,
                     total: 4_800,
                     ready_in: Duration::from_millis(45_000),
-                    detail: "Vector search is being prepared".to_owned(),
+                    detail: "Search ranking is being prepared".to_owned(),
                 },
                 json!({
                     "code": "vector_index_preparing",
                     "prepared": 1_200,
                     "total": 4_800,
                     "ready_in": "45s",
-                    "detail": "Vector search is being prepared",
+                    "detail": "Search ranking is being prepared",
                 }),
             ),
             (
@@ -3982,11 +3976,11 @@ mod tests {
             ),
             (
                 ReadWarning::VectorRankingUnavailable {
-                    detail: "the model weights could not be acquired".to_owned(),
+                    detail: "the ranking input could not be prepared".to_owned(),
                 },
                 json!({
                     "code": "vector_ranking_unavailable",
-                    "detail": "the model weights could not be acquired",
+                    "detail": "the ranking input could not be prepared",
                 }),
             ),
             (

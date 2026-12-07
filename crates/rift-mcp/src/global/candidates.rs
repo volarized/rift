@@ -259,13 +259,9 @@ mod tests {
         .as_str()
         .to_owned();
         let pools = [pool("local", 0, Some(&id)), pool("extra", 0, Some(&id))];
-        let result = merge_candidate_pools(
-            &params,
-            &pools,
-            RankingWeights::fixed(0.5, 0.5, 0.0, 60),
-            10,
-        )
-        .expect("combined pools");
+        let result =
+            merge_candidate_pools(&params, &pools, RankingWeights::fixed(0.5, 0.5, 60), 10)
+                .expect("combined pools");
         assert_eq!(result.results.len(), 2);
     }
 
@@ -276,13 +272,9 @@ mod tests {
         let first = pool("local", 0, None);
         let second = pool("local", 20, None);
         let pools = [first.clone(), first, second];
-        let result = merge_candidate_pools(
-            &params,
-            &pools,
-            RankingWeights::fixed(0.5, 0.5, 0.0, 60),
-            10,
-        )
-        .expect("raw facts");
+        let result =
+            merge_candidate_pools(&params, &pools, RankingWeights::fixed(0.5, 0.5, 60), 10)
+                .expect("raw facts");
         assert_eq!(result.results.len(), 2);
         assert!(result.results.iter().all(|hit| matches!(&hit.hit, rift_protocol::read::SearchHitTarget::Symbol { symbol } if symbol.fqdn.is_none())));
     }
@@ -294,13 +286,9 @@ mod tests {
         let mut pool = pool("local", 0, None);
         pool.inputs.precise[0].order[0].hit.source =
             Some("\u{0001}".repeat(CANDIDATE_BYTES_MAX / 6));
-        let failure = merge_candidate_pools(
-            &params,
-            &[pool],
-            RankingWeights::fixed(0.5, 0.5, 0.0, 60),
-            10,
-        )
-        .expect_err("escaped aggregate exceeds bound");
+        let failure =
+            merge_candidate_pools(&params, &[pool], RankingWeights::fixed(0.5, 0.5, 60), 10)
+                .expect_err("escaped aggregate exceeds bound");
         assert_eq!(
             failure.slug(),
             rift_error::errors::mcp::forward_failed::SLUG

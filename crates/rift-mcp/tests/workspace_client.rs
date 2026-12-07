@@ -1,6 +1,6 @@
 //! Shared scaffolding for served workspace integration suites.
 //!
-//! Each workspace disables vector search through `hermetic_search.rs`
+//! Each workspace configures search through `hermetic_search.rs`
 //! and drives the read tools through a live rmcp client.
 
 use std::error::Error;
@@ -96,8 +96,8 @@ fn relative_workspace_parent() -> TestResult<PathBuf> {
     }
 }
 
-/// One temporary workspace holding `files` and a `rift.toml`: tables that keep vector
-/// acquisition and global HTTP off, then the LSP configuration when the suite drives one.
+/// One temporary workspace holding `files` and a `rift.toml`: manifest-pinned
+/// dependency resolution, then the LSP configuration when the suite drives one.
 ///
 /// A table header ends where the next one begins, so the LSP configuration follows
 /// unchanged and each suite still proves whatever its own table carries.

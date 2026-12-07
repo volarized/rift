@@ -50,9 +50,7 @@ pub enum MatchedField {
     Documentation,
     /// The file's contents matched.
     Content,
-    /// The vector ranking placed the hit, and no indexed field carries the query's
-    /// literal bytes. A hit any other ranking placed names the field that carried it
-    /// instead.
+    /// Ranking placed the hit without a literal match in an indexed field.
     Ranked,
     /// The project-relative path matched.
     Path,

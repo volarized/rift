@@ -2923,7 +2923,7 @@ fn a_start_lost_to_a_lingering_shared_lock_spawns_again() -> TestResult {
                 .filter(|printed| printed.contains("server_already_serving"))
         },
     );
-    for name in ["index", "metrics", "vectors"] {
+    for name in ["index", "metrics"] {
         assert!(
             !root.join(".rift").join(name).exists(),
             "a refused child opens no database: {name}"

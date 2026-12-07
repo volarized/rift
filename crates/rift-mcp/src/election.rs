@@ -2447,7 +2447,7 @@ mod tests {
                 .any(|(key, value)| key == "operation" && value == "validate workspace election")
         );
         assert!(!document_path(requested.path()).exists());
-        for name in ["index", "metrics", "vectors"] {
+        for name in ["index", "metrics"] {
             assert!(
                 !requested.path().join(".rift").join(name).exists(),
                 "{name}"
@@ -2464,7 +2464,7 @@ mod tests {
             .await
             .expect_err("a competing owner refuses the start");
         assert_eq!(error.slug(), errors::mcp::election_already_serving::SLUG);
-        for name in ["index", "metrics", "vectors"] {
+        for name in ["index", "metrics"] {
             assert!(
                 !directory.path().join(".rift").join(name).exists(),
                 "{name}"

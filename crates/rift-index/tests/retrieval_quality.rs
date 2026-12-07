@@ -162,7 +162,7 @@ async fn reader_input(
 
 /// The shares this gate fuses under: the shipped triple.
 fn weights() -> RankingWeights {
-    RankingWeights::new(0.35, 0.35, 0.30, 60).expect("the shipped shares must fuse")
+    RankingWeights::new(0.5, 0.5, 60).expect("the shipped shares must fuse")
 }
 
 /// Fuses one query's identifier and full-text inputs, widening when the precise phase

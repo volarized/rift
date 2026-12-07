@@ -385,9 +385,8 @@ jobs:
           key: deps-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
   # The live suites drive real language engines: rust-analyzer, the TypeScript
-  # server Bun installs from the fixture's lockfile, and the model hub the vector
-  # ranking reads. What they exercise is the engine integration, and any pull
-  # request can break it. They install and run third-party packages, so nothing
+  # server Bun installs from the fixture's lockfile. What they exercise is the engine
+  # integration, and any pull request can break it. They install and run third-party packages, so nothing
   # that holds a secret runs before or after them in the same job: the build
   # cache server, which holds the R2 write pair, stops first, the live step
   # compiles nothing, the job runs no step with a Codecov token (`coverage`

@@ -91,10 +91,10 @@ async fn an_async_method_returns_its_borrowed_value_through_the_await() {
         .install()
         .expect("the default filter parses");
     let store = Store {
-        name: "vectors".to_owned(),
+        name: "index".to_owned(),
     };
     let (value, name) = store.load(&7_u16).await;
-    assert_eq!((value, name), (7, "vectors"));
+    assert_eq!((value, name), (7, "index"));
     assert_eq!(
         calls(&recorder, "fixture.load"),
         Some(SeriesValue::Sum(1.0))
