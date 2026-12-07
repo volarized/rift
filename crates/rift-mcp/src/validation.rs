@@ -5815,7 +5815,18 @@ fn answered_candidate(
             // The capture ran to its end under rules that still hold. It publishes under
             // its own epoch, and the observation stays pending for the next whole capture.
             Ok(WholeWorkspaceStanding::FilesMoved) => CandidateAnswer::Behind,
-            Ok(WholeWorkspaceStanding::RulesChanged) | Err(_) => CandidateAnswer::Rescan,
+            Ok(WholeWorkspaceStanding::RulesChanged) => CandidateAnswer::Rescan,
+            Err(error) => {
+                // The candidate is refused, and this is the failed comparison's only trace.
+                rift_tracing::warn!(
+                    component = "index",
+                    operation = "index.build",
+                    error.slug = error.slug().as_str(),
+                    error = %error,
+                    "whole-workspace comparison of a captured candidate failed"
+                );
+                CandidateAnswer::Rescan
+            }
         };
     }
     if !candidate.holds_observed(root, &pending.paths) {
@@ -9824,6 +9835,39 @@ pub(crate) mod tests {
             fs::write(root.join(".gitignore"), "lib.rs\n").expect("the ignore file must land");
             let event =
                 Event::new(EventKind::Create(CreateKind::Any)).add_path(root.join(".gitignore"));
+            observing.observe_event(&super::WatchRoots::at(root), &event)?;
+            Ok(candidate)
+        };
+
+        let outcome = super::rebuild_workspace(&context, request, capture).await?;
+
+        assert_eq!(outcome, RebuildOutcome::Superseded);
+        assert_eq!(state.read().await.snapshot().0.epoch, before);
+        assert!(validation.take_pending().work.covers_whole_workspace());
+        Ok(())
+    }
+
+    /// Issue #1689: a new directory that brings its own ignore file changes the rules the
+    /// capture selected under, so the directory event refuses the candidate.
+    #[tokio::test]
+    async fn a_new_directory_with_ignore_rules_after_a_complete_capture_refuses_it() -> TestResult {
+        let (directory, validation, state, _epoch, _invalidations) = observed_rewrite()?;
+        let root = directory.path();
+        validation.observe_whole_workspace()?;
+        let request = validation.take_pending();
+        let state = Arc::new(state);
+        let before = state.read().await.snapshot().0.epoch;
+        let blocking = BlockingExecutor::isolated(1, 60_000);
+        let context = cancellation_context(root, &validation, &state, &blocking);
+        let observing = Arc::clone(&validation);
+        let capture = move |root: &std::path::Path, limits, request: &RebuildRequest| {
+            let candidate = build_workspace_candidate(root, limits, request)?;
+            fs::create_dir(root.join("fresh")).expect("the new directory must land");
+            fs::write(root.join("fresh/.gitignore"), "*.rs\n").expect("the ignore file must land");
+            fs::write(root.join("fresh/lib.rs"), "pub fn fresh() {}\n")
+                .expect("the ignored source must land");
+            let event =
+                Event::new(EventKind::Create(CreateKind::Folder)).add_path(root.join("fresh"));
             observing.observe_event(&super::WatchRoots::at(root), &event)?;
             Ok(candidate)
         };
