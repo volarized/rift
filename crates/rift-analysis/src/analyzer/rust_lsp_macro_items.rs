@@ -2701,7 +2701,125 @@ mod shadow {
     }
 
     #[test]
+    fn macro_members_publish_under_retained_struct_and_union_owners() {
+        let fixture = DependencyCase::new();
+        let path = &fixture.unit;
+        let limits = fixture.limits;
+        let producer = FactProducer {
+            name: ProducerName::parse("rust-analyzer").expect("producer"),
+            revision: ProducerRevision::parse("1").expect("revision"),
+        };
+        for declaration in ["pub struct SomeUnion;", "pub union SomeUnion { value: u8 }"] {
+            let source = format!(
+                "{declaration}\n\
+                 macro_rules! publish {{ ($name:ident) => {{}}; }}\n\
+                 impl SomeUnion {{ support::define!(fn f(&self);); }}\n\
+                 publish!(C);"
+            );
+            let digest = FileDigest::of(source.as_bytes());
+            let token = |text: &str, name: &str| {
+                let offset = text.find(name).expect("written token");
+                SourceRange::new(offset as u64, (offset + name.len()) as u64).expect("token range")
+            };
+            let member_site = PackageAnalyzer::rust_lsp_dependency_macro_member_sites(
+                path,
+                &source,
+                limits.syntax(),
+            )[0];
+            let expansion = "fn f(&self) {}";
+            let names = PackageAnalyzer::rust_lsp_macro_member_name_sites(
+                path,
+                &source,
+                member_site.invocation,
+                expansion,
+                limits.syntax(),
+            );
+            let member = RustLspMacroItems {
+                site: member_site,
+                definition: RustLspMacroDefinition {
+                    path: &fixture.locator,
+                    digest: FileDigest::of(DEPENDENCY_SOURCE.as_bytes()),
+                    range: token(DEPENDENCY_SOURCE, "define"),
+                },
+                expansion,
+                names: &names,
+            };
+            let mut graph = authored_macro_fixture(vec![(path.as_str(), &source)]);
+            let members = PackageAnalyzer::admit_rust_lsp_macro_items_with_dependencies(
+                &mut graph,
+                &[RustLspMacroFile {
+                    path,
+                    digest,
+                    expansions: &[member],
+                }],
+                &[fixture.authority()],
+                &producer,
+                limits,
+            )
+            .expect("checked member publication");
+            let constant = RustLspMacroItems {
+                site: PackageAnalyzer::rust_lsp_macro_sites(path, &source, limits.syntax())[0],
+                definition: RustLspMacroDefinition {
+                    path,
+                    digest,
+                    range: token(&source, "publish"),
+                },
+                expansion: "impl SomeUnion { fn f(&self) {} const C: u8 = 0; }",
+                names: &[],
+            };
+            let constants = PackageAnalyzer::admit_rust_lsp_macro_constants(
+                &mut graph,
+                &[RustLspMacroConstantFile {
+                    macros: RustLspMacroFile {
+                        path,
+                        digest,
+                        expansions: &[constant],
+                    },
+                    declarations: &[(token(&source, "C"), true)],
+                }],
+                &producer,
+                limits,
+            )
+            .expect("checked constant publication");
+            assert_eq!(
+                (members.admitted, constants.admitted),
+                (2, 1),
+                "method, receiver, and associated constant: {declaration}"
+            );
+            assert_nominal_member_publication(&graph);
+        }
+    }
+
+    fn assert_nominal_member_publication(graph: &PackagePublication) {
+        let owner = graph
+            .objects
+            .iter()
+            .find(|row| row.name == "SomeUnion")
+            .expect("retained nominal owner");
+        for name in ["f", "C"] {
+            let object = graph
+                .objects
+                .iter()
+                .find(|row| row.name == name)
+                .expect("published associated member");
+            assert_eq!(object.container, owner.fqdn);
+            let symbol = object.fqdn.as_ref().expect("member identity");
+            assert!(symbol.as_str().ends_with(&format!("#SomeUnion/{name}")));
+            assert!(graph.declarations.iter().any(|row| &row.symbol == symbol));
+        }
+        graph
+            .validate_facts()
+            .expect("valid nominal member publication");
+    }
+
+    #[test]
     fn dependency_impl_requires_a_concrete_nominal_type_or_an_independent_written_witness() {
+        for written_type in ["pub struct Product;", "pub union Product { field: u8 }"] {
+            assert_dependency_impl_type_witness(written_type);
+        }
+    }
+
+    fn assert_dependency_impl_type_witness(written_type: &str) {
         let source =
             "support::define!(Product);\nimpl Product { support::define!(fn show(&self);); }";
         let fixture = DependencyCase::new();
@@ -2709,7 +2827,6 @@ mod shadow {
         let root = PackageAnalyzer::rust_lsp_dependency_macro_sites(&fixture.unit, source, scope);
         let members =
             PackageAnalyzer::rust_lsp_dependency_macro_member_sites(&fixture.unit, source, scope);
-        let written_type = "pub struct Product;";
         let written_method = "pub fn show(&self) {}";
         let type_names = PackageAnalyzer::rust_lsp_macro_name_sites(
             &fixture.unit,
@@ -2748,7 +2865,7 @@ mod shadow {
         let Some(placeholder) = base.objects.iter().find(|row| row.name == "Product") else {
             panic!("retained authored implementation");
         };
-        assert_eq!(placeholder.kind.0, "impl_item");
+        assert!(RustSymbolKind::Impl.matches(&placeholder.kind.0));
         let producer = FactProducer {
             name: ProducerName::parse("rust-analyzer").expect("producer"),
             revision: ProducerRevision::parse("1").expect("revision"),

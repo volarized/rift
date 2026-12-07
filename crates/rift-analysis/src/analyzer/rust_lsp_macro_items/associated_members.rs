@@ -65,8 +65,8 @@ pub(super) fn owner<'a>(
 
 pub(super) fn nominal(kind: &str) -> bool {
     matches!(
-        kind,
-        RustSymbolKind::STRUCT | RustSymbolKind::ENUM | RustKeyword::UNION
+        RustSymbolKind::parse(kind),
+        Some(RustSymbolKind::Struct | RustSymbolKind::Enum | RustSymbolKind::Union)
     )
 }
 
