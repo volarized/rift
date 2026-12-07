@@ -30,6 +30,7 @@ mod rust_implementations;
 mod rust_local_bindings;
 mod rust_root_imports;
 mod stub_wheels;
+mod value_parameters;
 
 fn publication(
     files: &[(&str, &str)],
