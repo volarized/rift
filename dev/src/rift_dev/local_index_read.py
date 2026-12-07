@@ -64,7 +64,7 @@ def preparing_local(
     False
     >>> preparing_local({"outcome": "unavailable", "reason": "index_preparing"})
     False
-    >>> pending = {"outcome": "unavailable", "reason": "insufficient_coverage", "warnings": [{"code": "local_index_preparing"}]}
+    >>> pending = {"outcome": "unavailable", "reason": "index_preparing", "warnings": [{"code": "local_index_preparing"}]}
     >>> for code in ("source_unavailable", "framework_context_unresolved", "large_file_unparsed"):
     ...     mixed = {**pending, "warnings": [*pending["warnings"], {"code": code, "unit": "rift://source/project/lib.rs"}]}
     ...     assert preparing_local(mixed, selection="current")
@@ -87,10 +87,7 @@ def preparing_local(
     if any(warning.get("code") not in accepted for warning in observed):
         return False
     if "reason" in answer or answer.get("outcome") == "unavailable":
-        if answer.get("reason") == "index_preparing":
-            return True
-        if answer.get("reason") != "insufficient_coverage":
-            return False
+        return answer.get("reason") == "index_preparing"
     return any(
         warning.get("code") == "local_index_preparing" or _committing_lexical(warning)
         for warning in observed
@@ -130,8 +127,7 @@ async def settled_local(
 
     Callers name the original selection; the helper does not parse query text.
     A top-level captured view always keeps captured behavior. Current preparation
-    uses `index_preparing`. Older servers may return `insufficient_coverage` with
-    a local preparation warning. One inherited deadline bounds every call and poll.
+    uses `index_preparing`. One inherited deadline bounds every call and poll.
 
     The actual callback sequence retains typed refusals until current preparation
     completes, then preserves the strict SELECT answer.
@@ -140,7 +136,7 @@ async def settled_local(
     >>> from typing import cast
     >>> from unittest.mock import AsyncMock
     >>> from rift_dev.query import bindings
-    >>> pending = {'outcome': 'unavailable', 'reason': 'insufficient_coverage', 'view': {'id': '8bf7a1164e666a3553f4f67da9c82e1f3966f32ce1b5c20128d0f55840187d68', 'expires_at': '2026-10-25T23:14:44.867513397+00:00'}, 'warnings': [{'code': 'local_index_preparing', 'prepared': 0, 'total': 3138, 'detail': 'selected local files are still being prepared'}, {'code': 'lexical_ranking_unavailable', 'detail': 'local files are still being prepared, so the answer was ranked by identifier matching alone'}]}
+    >>> pending = {'outcome': 'unavailable', 'reason': 'index_preparing', 'view': {'id': '8bf7a1164e666a3553f4f67da9c82e1f3966f32ce1b5c20128d0f55840187d68', 'expires_at': '2026-10-25T23:14:44.867513397+00:00'}, 'warnings': [{'code': 'local_index_preparing', 'prepared': 0, 'total': 3138, 'detail': 'selected local files are still being prepared'}, {'code': 'lexical_ranking_unavailable', 'detail': 'local files are still being prepared, so the answer was ranked by identifier matching alone'}]}
     >>> ready = {"answer": {"result": "bindings", "variables": ["symbol"], "bindings": [{"symbol": {"type": "blank_node", "value": "original"}}]}}
     >>> async def read(sequence, *, selection="captured", request=None):
     ...     call = AsyncMock(side_effect=sequence)
@@ -150,7 +146,7 @@ async def settled_local(
     >>> answer, count = asyncio.run(read([pending, ready], selection="current"))
     >>> bindings(answer)[0]["symbol"]["type"], count
     ('blank_node', 2)
-    >>> committing = {"outcome": "unavailable", "reason": "insufficient_coverage", "warnings": [{"code": "lexical_ranking_unavailable", "detail": "the lexical index is still committing tree revision b0431b62, so the answer was ranked by identifier matching alone; resend the request once the commit lands"}]}
+    >>> committing = {"warnings": [{"code": "lexical_ranking_unavailable", "detail": "the lexical index is still committing tree revision b0431b62, so the answer was ranked by identifier matching alone; resend the request once the commit lands"}]}
     >>> answer, count = asyncio.run(read([committing, ready], selection="current"))
     >>> bindings(answer)[0]["symbol"]["type"], count
     ('blank_node', 2)

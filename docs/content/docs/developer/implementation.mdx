@@ -546,8 +546,10 @@ through [rusqlite](https://github.com/rusqlite/rusqlite) directly, as the histor
 An elected server opens the metrics database first, then the index database, so the index
 database's open lands as a record.
 
-Each open stands alone. A refused index database emits a `database.open` warning and the server
-starts without it, while logs keep recording and `rift server logs` prints that warning.
+A database that cannot open refuses startup with `index.database_failed`, which names the
+database, its path, and the source error, and leaves the file in place. A metrics database
+failure refuses before the index database opens; an index database failure closes the metrics
+writer before the refusal answers.
 
 <VersionBadge version="v0.0.47" />
 
@@ -913,6 +915,9 @@ subscriber with a filter per layer:
 - the OTLP log record export under `[logs]` `capture`, or under the default targets in a process
   without a capture, installed when `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` or
   `OTEL_EXPORTER_OTLP_ENDPOINT` is set
+
+An invalid `RIFT_OTLP_FILTER` refuses tracing startup with `tracing.otlp_filter_invalid`,
+including when no OTLP endpoint is configured. The error names the variable and the parse cause.
 
 Neither OTLP export layer hands on a span or event of the crates the export runs through: the
 OpenTelemetry API, SDK, and OTLP exporter, and the HTTP client stack (`EXPORT_OWN_TARGETS` in

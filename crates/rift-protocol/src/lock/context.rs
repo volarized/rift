@@ -15,8 +15,7 @@ pub(super) struct LockInput {
     token: String,
     pid: u32,
     identity: ProductIdentity,
-    #[serde(default)]
-    server: Option<ServerConfiguration>,
+    server: ServerConfiguration,
     #[serde(default, deserialize_with = "crate::index::warning::present")]
     root: (bool, Option<PathBuf>),
     #[serde(default, deserialize_with = "crate::index::warning::present")]
@@ -54,8 +53,7 @@ struct LockOutput<'a> {
     token: &'a str,
     pid: u32,
     identity: &'a ProductIdentity,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    server: Option<&'a ServerConfiguration>,
+    server: &'a ServerConfiguration,
     #[serde(skip_serializing_if = "Option::is_none")]
     root: Option<&'a Path>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,7 +75,7 @@ impl Serialize for ServerLock {
             token: &self.token,
             pid: self.pid,
             identity: &self.identity,
-            server: self.server.as_ref(),
+            server: &self.server,
             root: self.root.as_deref(),
             namespace: self.namespace.as_ref(),
         }
@@ -112,12 +110,13 @@ mod tests {
 
     use super::*;
 
-    fn legacy() -> serde_json::Value {
+    fn base_lock() -> serde_json::Value {
         json!({
             "port": 12345,
             "token": "a".repeat(super::super::SERVER_TOKEN_LENGTH),
             "pid": 42,
-            "identity": {"version": "0.0.11", "schema_digest": "b".repeat(64)}
+            "identity": {"version": "0.0.11", "schema_digest": "b".repeat(64)},
+            "server": {},
         })
     }
 
@@ -147,7 +146,7 @@ mod tests {
                 false,
             ),
         ] {
-            let mut wire = legacy();
+            let mut wire = base_lock();
             wire.as_object_mut()
                 .expect("lock object")
                 .extend(fields.as_object().expect("context fields").clone());
@@ -166,27 +165,27 @@ mod tests {
 
     #[test]
     fn constructed_invalid_context_cannot_serialize() {
-        let legacy: ServerLock = serde_json::from_value(legacy()).expect("legacy lock");
+        let base_lock: ServerLock = serde_json::from_value(base_lock()).expect("base lock");
         for lock in [
             ServerLock {
                 root: Some(PathBuf::from("/workspace")),
-                ..legacy.clone()
+                ..base_lock.clone()
             },
             ServerLock {
                 namespace: Some(SymbolNamespace::Local),
-                ..legacy.clone()
+                ..base_lock.clone()
             },
             ServerLock {
                 root: Some(PathBuf::from("relative")),
                 namespace: Some(SymbolNamespace::Local),
-                ..legacy.clone()
+                ..base_lock.clone()
             },
             ServerLock {
                 root: Some(PathBuf::from("/workspace")),
                 namespace: Some(SymbolNamespace::NamedLocal {
                     name: "bad/name".to_owned(),
                 }),
-                ..legacy
+                ..base_lock
             },
         ] {
             assert!(!lock.workspace_context_is_valid());

@@ -110,7 +110,7 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
 }
 
 #[test]
-fn worktree_only_pruning_preserves_shared_history_and_unrelated_files() -> TestResult {
+fn pruning_keeps_each_worktrees_window_in_the_shared_store_and_unrelated_files() -> TestResult {
     // A prune reads its sizes from the process's readings, which `rift index prune` installs.
     let (_runtime, _drain) = rift_tracing::TracingRuntime::builder()
         .readings()
@@ -140,12 +140,10 @@ fn worktree_only_pruning_preserves_shared_history_and_unrelated_files() -> TestR
         .commit_id();
     let root_config = ConfigurationState::accept(&root);
     let worktree_config = ConfigurationState::accept(&worktree);
-    let root_state = state::state_directory(&root)?;
     let worktree_state = state::state_directory(&worktree)?;
     assert_eq!(
         history::sync(
             &root,
-            &root_state,
             &root_config,
             SyncMode::Initial,
             3,
@@ -153,37 +151,11 @@ fn worktree_only_pruning_preserves_shared_history_and_unrelated_files() -> TestR
         )?,
         4
     );
-
     let revision = history::store_revision(&worktree_config);
     let shared = StoreLocation::repository(&root.join(".git"), &revision);
-    let local = StoreLocation::repository_worktree(&worktree_state, &revision);
-    let main = StoreLocation::repository_worktree(&root_state, &revision);
-    fs::create_dir_all(&worktree_state)?;
-    fs::create_dir_all(&root_state)?;
-    // Closing connections leave committed rows in the write-ahead log, so a copy carries it.
-    let copy = |to: &std::path::Path| -> std::io::Result<()> {
-        fs::copy(shared.database(), to)?;
-        let mut wal = shared.database().into_os_string();
-        wal.push("-wal");
-        let mut copied = to.as_os_str().to_owned();
-        copied.push("-wal");
-        if std::path::Path::new(&wal).is_file() {
-            fs::copy(&wal, &copied)?;
-        }
-        Ok(())
-    };
-    copy(&main.database())?;
-    copy(&local.database())?;
-    fs::write(worktree_state.join("operator-file"), b"keep")?;
-
-    assert_eq!(prune(&root, true, 1)?.revisions, 2);
-    let retained = held(&local)?;
-    assert_eq!(retained.len(), 2);
-    assert!(retained.contains_key(&default));
-    assert!(retained.contains_key(&side));
     assert_eq!(held(&shared)?.len(), 4);
-    assert_eq!(held(&main)?.len(), 4);
-    assert_eq!(fs::read(worktree_state.join("operator-file"))?, b"keep");
+    fs::create_dir_all(&worktree_state)?;
+    fs::write(worktree_state.join("operator-file"), b"keep")?;
     let workspaces = info(&root)?.workspaces;
     assert_eq!(workspaces.len(), 2);
     for workspace in &workspaces {
@@ -193,8 +165,10 @@ fn worktree_only_pruning_preserves_shared_history_and_unrelated_files() -> TestR
             "a worktree root reads without a trailing separator: {text}"
         );
     }
-    let pruned = prune(&root, false, 1)?;
-    assert_eq!(pruned.revisions, 4);
+
+    let pruned = prune(&root, 1)?;
+
+    assert_eq!(pruned.revisions, 2);
     assert!(
         pruned.bytes_after <= pruned.bytes_before,
         "a prune measures after the checkpoint, so removing rows never reads as growth: {pruned:?}"
@@ -203,7 +177,11 @@ fn worktree_only_pruning_preserves_shared_history_and_unrelated_files() -> TestR
         pruned.bytes_before > 0 && pruned.bytes_after > 0,
         "{pruned:?}"
     );
-    assert_eq!(held(&shared)?, retained);
+    let retained = held(&shared)?;
+    assert_eq!(retained.len(), 2);
+    assert!(retained.contains_key(&default));
+    assert!(retained.contains_key(&side));
+    assert_eq!(fs::read(worktree_state.join("operator-file"))?, b"keep");
     Ok(())
 }
 
@@ -279,5 +257,48 @@ async fn concurrent_source_history_and_workspace_open_the_same_fresh_wal_databas
     pooled
         .shutdown(tokio::time::Instant::now() + Duration::from_secs(5))
         .await?;
+    Ok(())
+}
+
+#[test]
+fn current_info_lists_the_project_and_its_extra_projects_by_name_without_worktrees() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("project");
+    let worktree = directory.path().join("linked");
+    let extra = directory.path().join("docs");
+    fs::create_dir(&root)?;
+    fs::create_dir(&extra)?;
+    init(&root);
+    fs::write(root.join(".gitignore"), ".rift/\n")?;
+    fs::write(root.join("rift.toml"), "[mcp.extra]\ndocs = \"../docs\"\n")?;
+    commit_all(&root, "configuration");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "linked",
+            worktree.to_str().expect("fixture path"),
+        ],
+    );
+    let rows = |info: super::IndexInfo| {
+        info.workspaces
+            .into_iter()
+            .map(|workspace| (workspace.root, workspace.name))
+            .collect::<Vec<_>>()
+    };
+    let root = root.canonicalize()?;
+    let extra = extra.canonicalize()?;
+    assert_eq!(
+        rows(super::current_info(&root, None)?),
+        [
+            (root.clone(), None),
+            (extra.clone(), Some("docs".to_owned()))
+        ]
+    );
+    let all = rows(super::served_info(&root, None)?);
+    assert!(all.contains(&(worktree.canonicalize()?, None)), "{all:?}");
+    assert!(all.contains(&(extra, None)), "{all:?}");
     Ok(())
 }

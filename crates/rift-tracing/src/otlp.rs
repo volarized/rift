@@ -621,7 +621,7 @@ pub(crate) fn layer<S>(
     log_filter: tracing_subscriber::EnvFilter,
     cardinality_limit: u32,
     readings: Option<SharedReader>,
-) -> (impl Layer<S> + Send + Sync, OtlpExport)
+) -> Result<(impl Layer<S> + Send + Sync, OtlpExport), rift_error::RiftError>
 where
     S: tracing::Subscriber + for<'span> LookupSpan<'span> + Send + Sync,
 {
@@ -637,12 +637,13 @@ where
     S: tracing::Subscriber + for<'span> LookupSpan<'span> + Send + Sync,
 {
     layer_inner(
-        otlp_filter(log_filter),
+        otlp_filter(log_filter).expect("valid test OTLP filter"),
         true,
         true,
         crate::metrics::LOGS_CARDINALITY_LIMIT_DEFAULT,
         None,
     )
+    .expect("valid test OTLP filter")
 }
 
 /// A scoped test exports logs and spans; its process owns the shared SDK meter.
@@ -654,12 +655,13 @@ where
     S: tracing::Subscriber + for<'span> LookupSpan<'span> + Send + Sync,
 {
     layer_inner(
-        otlp_filter(log_filter),
+        otlp_filter(log_filter).expect("valid test OTLP filter"),
         false,
         false,
         crate::metrics::LOGS_CARDINALITY_LIMIT_DEFAULT,
         None,
     )
+    .expect("valid test OTLP filter")
 }
 
 fn layer_inner<S>(
@@ -668,10 +670,11 @@ fn layer_inner<S>(
     retain_metric_reader: bool,
     cardinality_limit: u32,
     readings: Option<SharedReader>,
-) -> (impl Layer<S> + Send + Sync, OtlpExport)
+) -> Result<(impl Layer<S> + Send + Sync, OtlpExport), rift_error::RiftError>
 where
     S: tracing::Subscriber + for<'span> LookupSpan<'span> + Send + Sync,
 {
+    let span_filter = otlp_filter(tracing_subscriber::EnvFilter::new(DEFAULT_OTLP_FILTER))?;
     let resource = resource();
     let logs = if LOG_ENDPOINT_VARS
         .iter()
@@ -747,14 +750,11 @@ where
     } else {
         None
     };
-    let span_layer = tracer.as_ref().map(|provider| {
-        export_layer(
-            provider,
-            otlp_filter(tracing_subscriber::EnvFilter::new(DEFAULT_OTLP_FILTER)),
-        )
-    });
+    let span_layer = tracer
+        .as_ref()
+        .map(|provider| export_layer(provider, span_filter));
     let log_layer = logs.as_ref().map(|logs| log_record_layer(logs, log_filter));
-    (
+    Ok((
         Layer::<S>::and_then(log_layer, span_layer),
         OtlpExport::holding_with_recorder_metric_reader(
             tracer,
@@ -763,15 +763,29 @@ where
             reader,
             cardinality_limit,
         ),
-    )
+    ))
 }
 
-/// Uses `RIFT_OTLP_FILTER` when valid, otherwise keeps `fallback`.
-fn otlp_filter(fallback: tracing_subscriber::EnvFilter) -> tracing_subscriber::EnvFilter {
-    std::env::var(RIFT_OTLP_FILTER_VAR)
-        .ok()
-        .and_then(|value| tracing_subscriber::EnvFilter::try_new(value).ok())
-        .unwrap_or(fallback)
+/// Uses `RIFT_OTLP_FILTER` when set, refusing an invalid value.
+fn otlp_filter(
+    default: tracing_subscriber::EnvFilter,
+) -> Result<tracing_subscriber::EnvFilter, rift_error::RiftError> {
+    let value = match std::env::var(RIFT_OTLP_FILTER_VAR) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(default),
+        Err(source) => {
+            return Err(rift_error::errors::tracing::otlp_filter_invalid()
+                .variable(RIFT_OTLP_FILTER_VAR)
+                .source(source)
+                .error());
+        }
+    };
+    tracing_subscriber::EnvFilter::try_new(value).map_err(|source| {
+        rift_error::errors::tracing::otlp_filter_invalid()
+            .variable(RIFT_OTLP_FILTER_VAR)
+            .source(source)
+            .error()
+    })
 }
 
 /// The log record batch processor's settings: the SDK's, read from the `OTEL_BLRP_*`
@@ -1082,6 +1096,58 @@ mod tests {
         field_attributes, log_batch_config, log_record_layer, logger_export, meter_provider,
         resource, test_process_layer, tracer_provider,
     };
+
+    #[test]
+    fn invalid_otlp_filter_is_refused_at_startup() {
+        const PARSE_CAUSE: &str = r#"error parsing level filter: expected one of "off", "error", "warn", "info", "debug", "trace", or a number 0-5"#;
+        const CHILD: &str = "RIFT_INVALID_OTLP_FILTER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("test executable"))
+                    .args([
+                        "--exact",
+                        "otlp::tests::invalid_otlp_filter_is_refused_at_startup",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, "1")
+                    .env("RIFT_OTLP_FILTER", "rift=not_a_level")
+                    .env_remove("NEXTEST_ATTEMPT_ID")
+                    .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+                    .env_remove("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+                    .env_remove("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+                    .output()
+                    .expect("isolated test starts");
+            assert!(
+                output.status.success(),
+                "stdout: {}; stderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let error = crate::TracingRuntime::builder()
+            .install()
+            .err()
+            .expect("invalid OTLP filter must refuse startup");
+        let crate::InstallError::InvalidConfiguration(error) = error else {
+            panic!("expected invalid configuration");
+        };
+        assert_eq!(error.slug().as_str(), "rift.tracing.otlp_filter_invalid");
+        assert_eq!(
+            error.action(),
+            "set RIFT_OTLP_FILTER to valid target=level directives and retry"
+        );
+        assert_eq!(
+            error.message(),
+            format!("RIFT_OTLP_FILTER is not a valid tracing filter: {PARSE_CAUSE}")
+        );
+        assert_eq!(
+            std::error::Error::source(&error)
+                .expect("parse cause")
+                .to_string(),
+            PARSE_CAUSE
+        );
+    }
 
     /// Spans each test ends; enough that one lost span shows as a count mismatch.
     const SPANS: usize = 32;
@@ -2192,7 +2258,8 @@ mod tests {
             EnvFilter::new("rift=info"),
             crate::metrics::LOGS_CARDINALITY_LIMIT_DEFAULT,
             None,
-        );
+        )
+        .expect("valid OTLP filter");
         let holds_logs = export
             .providers
             .lock()

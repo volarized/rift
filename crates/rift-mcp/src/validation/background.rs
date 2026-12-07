@@ -614,7 +614,7 @@ mod tests {
         );
     }
 
-    /// Runs the supervisor over one edit whose rebuild is superseded at publication, with
+    /// Runs the supervisor over one edit whose rebuild publishes behind a later edit, with
     /// a second file created without an observation, and answers the paths each capture
     /// was asked for, in order, with the records the supervisor wrote.
     ///

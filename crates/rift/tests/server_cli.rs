@@ -2689,7 +2689,7 @@ fn stale_document_is_replaced_by_a_fresh_election() -> TestResult {
         token: "a".repeat(SERVER_TOKEN_LENGTH),
         pid: 1,
         identity: stale_identity(),
-        server: None,
+        server: rift_protocol::configuration::ServerConfiguration::default(),
         root: None,
         namespace: None,
     };
@@ -2982,7 +2982,7 @@ fn status_reports_absent_stale_and_serving_states() -> TestResult {
         token: "a".repeat(SERVER_TOKEN_LENGTH),
         pid: 1,
         identity: stale_identity(),
-        server: None,
+        server: rift_protocol::configuration::ServerConfiguration::default(),
         root: None,
         namespace: None,
     };

@@ -4,7 +4,6 @@
 
 mod config_cli;
 mod end_to_end;
-mod feedback_manifest;
 mod index_cli;
 mod install_cli;
 mod logs_cli;

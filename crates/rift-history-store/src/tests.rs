@@ -628,24 +628,7 @@ fn an_opener_refuses_a_lock_file_replaced_on_every_attempt() -> TestResult {
 
 #[cfg(unix)]
 #[test]
-fn a_read_only_common_git_directory_refuses_the_folder_without_a_fallback() -> TestResult {
-    use std::os::unix::fs::PermissionsExt as _;
-    let folder = tempfile::tempdir()?;
-    std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o555))?;
-    let opened = HistoryStore::open(&StoreLocation::new(folder.path(), "aa"));
-    std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o755))?;
-
-    let refused = opened.expect_err("the folder refuses the store");
-    let cause = std::error::Error::source(&refused)
-        .and_then(|source| source.downcast_ref::<std::io::Error>())
-        .ok_or("the refusal is the folder's")?;
-    assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
-    Ok(())
-}
-
-#[cfg(unix)]
-#[test]
-fn a_read_only_common_git_directory_keeps_the_store_in_the_worktree() -> TestResult {
+fn a_read_only_shared_history_folder_returns_the_typed_error() -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
     let checkout = tempfile::tempdir()?;
     let git = checkout.path().join(".git");
@@ -653,50 +636,31 @@ fn a_read_only_common_git_directory_keeps_the_store_in_the_worktree() -> TestRes
     std::fs::create_dir_all(&git)?;
     std::fs::create_dir_all(&worktree_state)?;
     std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o555))?;
-    let location = StoreLocation::repository(&git, "aa").or_worktree(&worktree_state);
+    let location = StoreLocation::repository(&git, "aa");
     let opened = HistoryStore::open(&location);
-    let second = HistoryStore::open(&location);
     std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755))?;
-    let (store, second) = (opened?, second?);
 
-    let fallback = store
-        .worktree_fallback()
-        .ok_or("the store names the refusal")?;
-    assert_eq!(fallback.refused(), git.join(STORE_FOLDER_NAME));
-    let cause = std::error::Error::source(fallback.cause())
+    let refused = opened.expect_err("the shared history folder must accept the store");
+    assert_eq!(refused.slug(), errors::history_store::folder::SLUG);
+    let cause = std::error::Error::source(&refused)
         .and_then(|source| source.downcast_ref::<std::io::Error>())
         .ok_or("the refusal is the folder's")?;
     assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
-    assert_eq!(store.location().folder(), worktree_state);
-    assert!(
-        worktree_state
-            .join(rift_core::constants::INDEX_DATABASE_FILE_NAME)
-            .is_file()
-    );
-    assert!(!worktree_state.join("store-aa.db").exists());
-    assert!(!git.join(STORE_FOLDER_NAME).exists());
-
-    let mut filler = store.filler()?.ok_or("the filler takes the lock")?;
-    filler.write_batch(&[commit("c1", None, 10, "Add lexical search")])?;
-    assert_eq!(
-        second.reader().connect()?.search_messages("lexical", 10)?,
-        ["c1"]
-    );
-    assert!(second.worktree_fallback().is_some());
-    assert!(store.sweep()?.deleted().is_empty());
+    assert_eq!(std::fs::read_dir(&worktree_state)?.count(), 0);
     Ok(())
 }
 
 #[test]
-fn a_folder_refusal_other_than_access_keeps_the_refusal_without_a_fallback() -> TestResult {
+fn a_store_folder_below_a_file_returns_the_typed_error() -> TestResult {
     let checkout = tempfile::tempdir()?;
     // A linked worktree's `.git` is a file, so no folder can be created below it.
     let git = checkout.path().join(".git");
     std::fs::write(&git, b"gitdir: elsewhere\n")?;
     let worktree_state = checkout.path().join(".rift");
-    let location = StoreLocation::new(&git, "aa").or_worktree(&worktree_state);
+    let location = StoreLocation::new(&git, "aa");
 
     let refused = HistoryStore::open(&location).expect_err("no folder is created below a file");
+    assert_eq!(refused.slug(), errors::history_store::folder::SLUG);
 
     let cause = std::error::Error::source(&refused)
         .and_then(|source| source.downcast_ref::<std::io::Error>())
@@ -708,7 +672,7 @@ fn a_folder_refusal_other_than_access_keeps_the_refusal_without_a_fallback() -> 
     );
     assert!(
         !worktree_state.exists(),
-        "only a refusal for want of write access moves the store"
+        "the refused store creates no worktree state"
     );
     Ok(())
 }
@@ -762,22 +726,6 @@ fn sweep_reports_a_file_it_cannot_delete_and_keeps_the_revisions_live_lock() -> 
         1,
         "a later sweep finds the revision again"
     );
-    Ok(())
-}
-
-#[test]
-fn a_writable_common_git_directory_keeps_the_store_there() -> TestResult {
-    let checkout = tempfile::tempdir()?;
-    let worktree_state = checkout.path().join(".rift");
-    let location =
-        StoreLocation::new(&checkout.path().join(".git"), "aa").or_worktree(&worktree_state);
-
-    let store = HistoryStore::open(&location)?;
-
-    assert!(store.worktree_fallback().is_none());
-    assert_eq!(store.location().revision(), "aa");
-    assert!(checkout.path().join(".git/.rift/store-aa.db").exists());
-    assert!(!worktree_state.exists());
     Ok(())
 }
 

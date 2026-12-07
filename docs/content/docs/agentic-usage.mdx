@@ -232,14 +232,18 @@ sync modes keep generations for the three newest first-parent commits on the def
 default. A worktree generation inherits source and search facts and records replacements and
 deletions. Git history retains up to three additional first-parent commits from each live worktree
 outside the default branch's history, or selects releases when configured to do so.
-[`rift index info`](/docs/cli#rift-index-info) lists every project folder `rift mcp` serves from the
-current folder: the workspace, its worktrees, its profiles, each `[mcp.extra]` project, and that
-project's worktrees and profiles. Each row shows the server's indexing state and available file
-progress or completed sync step, the size of every file in the
-folder's `.rift/` state except the worktrees Rift checks out under `.rift/worktrees/`, and symbol
-and edge counts from the last recorded index publication. The header size adds the rows and each
-shared repository index once. Counts are unknown
-until the server or a sync publishes them. Sync needs the workspace's write lock.
+[`rift index info`](/docs/cli#rift-index-info) lists the project of the current folder, then
+each profile and `[mcp.extra]` project it serves as a child row named by its registration name.
+`rift index info --all` lists every project folder `rift mcp` serves from the current folder: the
+workspace, its worktrees, its profiles, each `[mcp.extra]` project, and that project's worktrees
+and profiles. Each row shows the server's indexing phase (`discovering`, `preparing`, or
+`assembling`), file progress, recent rate and time left when the server reports them, the size of
+every file in the folder's `.rift/` state except the worktrees Rift checks out under
+`.rift/worktrees/`, and symbol and edge counts. While a row indexes, the counts are the ones
+collected so far: symbols from each parsed batch, edges from the last assembled batch. Otherwise
+they come from the last recorded index publication. With `--all`, the header size adds the rows
+and each shared repository index once. A count reads `unknown` until something was counted. Sync
+needs the workspace's write lock.
 A detached sync writes errors to `.rift/index-sync.log`.
 
 Run [`rift index compact`](/docs/cli#rift-index-compact) while the workspace server is stopped. In Git repositories it deletes the
@@ -255,7 +259,7 @@ rift index prune --all --revisions=3
 ```
 
 [`rift index prune`](/docs/cli#rift-index-prune) trims history outside the selected windows
-across the repository's shared store and worktree stores. The history provider can fill older revisions again if its
+in the repository's shared store. The history provider can fill older revisions again if its
 configured `max_revisions` is larger.
 
 ## What the skill teaches

@@ -150,16 +150,16 @@ fn environment() -> Vec<CliEnvironmentVariable> {
 }
 
 /// The JSON Schema of a command's `--json` outcome, or of each `server logs` record.
-fn outcome_schema(path: &[String]) -> Option<schemars::Schema> {
+fn outcome_schema(path: &[String]) -> Result<Option<schemars::Schema>, rift_error::RiftError> {
     let command = path.join(" ");
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
     let schema = match path.as_slice() {
         ["config", _] => Some(schemars::schema_for!(crate::config::ConfigDocument)),
         ["index", _] => Some(schemars::schema_for!(crate::index::IndexOutcome)),
         ["server", "logs"] => {
-            return Some(schemars::schema_for!(
+            return Ok(Some(schemars::schema_for!(
                 crate::server::LogRecordDocument<'static>
-            ));
+            )));
         }
         ["server", "list"] => Some(schemars::schema_for!(crate::server::ListDocument<'static>)),
         ["server", _] => Some(schemars::schema_for!(crate::server::ServerOutcome)),
@@ -167,17 +167,25 @@ fn outcome_schema(path: &[String]) -> Option<schemars::Schema> {
         ["install"] => Some(schemars::schema_for!(crate::install::InstallDocument)),
         ["skill", "install"] => Some(schemars::schema_for!(crate::skill::SkillInstallOutcome)),
         _ => None,
-    }?;
-    Some(with_command(schema, &command))
+    };
+    schema
+        .map(|schema| with_command(schema, &command))
+        .transpose()
 }
 
 /// `schema` with the top-level `command` member of a command outcome, fixed to `command`.
 /// The outcome's own schema moves to `$defs`, and its references to the
 /// document root (a recursive outcome, such as a restart holding its stop and start) follow
 /// it there, so a nested outcome carries no `command` member.
-fn with_command(schema: schemars::Schema, command: &str) -> schemars::Schema {
+fn with_command(
+    schema: schemars::Schema,
+    command: &str,
+) -> Result<schemars::Schema, rift_error::RiftError> {
     let serde_json::Value::Object(mut outcome) = schema.to_value() else {
-        return schema_fallback();
+        return Err(rift_error::errors::cli::command_schema_invalid()
+            .command(command)
+            .detail("expected an object schema")
+            .error());
     };
     let title = outcome
         .get("title")
@@ -212,12 +220,12 @@ fn with_command(schema: schemars::Schema, command: &str) -> schemars::Schema {
     if let (Some(dialect), Some(object)) = (dialect, document.as_object_mut()) {
         object.insert("$schema".to_owned(), dialect);
     }
-    schemars::Schema::try_from(document).unwrap_or(schema_fallback())
-}
-
-/// The schema that accepts any document, for a value that is not a schema object.
-fn schema_fallback() -> schemars::Schema {
-    schemars::Schema::from(true)
+    schemars::Schema::try_from(document).map_err(|detail| {
+        rift_error::errors::cli::command_schema_invalid()
+            .command(command)
+            .detail(detail)
+            .error()
+    })
 }
 
 /// Points every `$ref` to the document root inside `value` at `reference`.
@@ -293,7 +301,11 @@ fn argument(arg: &clap::Arg) -> CliArgument {
 }
 
 /// Appends `command` at `path`, then its subcommands, in declaration order.
-fn walk(command: &clap::Command, path: &[String], commands: &mut Vec<CliCommand>) {
+fn walk(
+    command: &clap::Command,
+    path: &[String],
+    commands: &mut Vec<CliCommand>,
+) -> Result<(), rift_error::RiftError> {
     let usage = command
         .clone()
         .render_usage()
@@ -314,7 +326,7 @@ fn walk(command: &clap::Command, path: &[String], commands: &mut Vec<CliCommand>
             .filter(|arg| !is_global(arg))
             .map(argument)
             .collect(),
-        outcome_schema: if leaf { outcome_schema(path) } else { None },
+        outcome_schema: if leaf { outcome_schema(path)? } else { None },
     });
     for subcommand in command.get_subcommands() {
         if subcommand.get_name() == "help" {
@@ -322,8 +334,9 @@ fn walk(command: &clap::Command, path: &[String], commands: &mut Vec<CliCommand>
         }
         let mut child = path.to_vec();
         child.push(subcommand.get_name().to_owned());
-        walk(subcommand, &child, commands);
+        walk(subcommand, &child, commands)?;
     }
+    Ok(())
 }
 
 /// Whether `arg` is one of the arguments every command accepts.
@@ -332,13 +345,17 @@ fn is_global(arg: &clap::Arg) -> bool {
 }
 
 /// The reference of this build's command tree.
-#[must_use]
-pub fn reference() -> CliReference {
+///
+/// # Errors
+///
+/// Returns a registered error naming the command when its generated outcome schema
+/// cannot be wrapped as a command document.
+pub fn reference() -> Result<CliReference, rift_error::RiftError> {
     let mut command = <crate::Cli as clap::CommandFactory>::command();
     command.build();
     let mut commands = Vec::new();
-    walk(&command, &[], &mut commands);
-    CliReference {
+    walk(&command, &[], &mut commands)?;
+    Ok(CliReference {
         error_schema: schemars::schema_for!(crate::ErrorDocument),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         global_arguments: command
@@ -348,7 +365,7 @@ pub fn reference() -> CliReference {
             .collect(),
         environment: environment(),
         commands,
-    }
+    })
 }
 
 /// The JSON Schema `docs/public/cli.schema.json` holds.
@@ -384,10 +401,27 @@ pub fn document(value: &impl Serialize) -> Result<String, serde_json::Error> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn malformed_command_schema_is_refused() {
+        for schema in [true, false] {
+            let error = super::with_command(schemars::Schema::from(schema), "server start")
+                .expect_err("malformed command schema must fail generation");
+            assert_eq!(error.slug().as_str(), "rift.cli.command_schema_invalid");
+            assert_eq!(
+                error.message(),
+                "the generated schema for command `rift server start` is malformed: expected an object schema"
+            );
+            assert_eq!(
+                error.action(),
+                "fix the command outcome schema and regenerate the CLI reference"
+            );
+        }
+    }
+
+    #[test]
     fn command_descriptions_come_from_clap() {
         let mut tree = <crate::Cli as clap::CommandFactory>::command();
         tree.build();
-        for command in super::reference().commands {
+        for command in super::reference().expect("valid command schemas").commands {
             let source = command.path.iter().fold(&tree, |parent, name| {
                 parent.find_subcommand(name).expect("command in clap")
             });

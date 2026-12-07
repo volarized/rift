@@ -323,6 +323,56 @@ pub fn named_member(steps: &[DocumentStep<'_>]) -> Option<String> {
     Some(name)
 }
 
+/// A TOML value kind used to describe a configuration schema.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum TomlValueKind {
+    /// A sequence of values.
+    Array,
+    /// A true or false value.
+    Boolean,
+    /// A TOML date or time.
+    Datetime,
+    /// A floating-point value.
+    Float,
+    /// A whole number.
+    Integer,
+    /// Either an integer or a floating-point value.
+    Number,
+    /// Text.
+    String,
+    /// A set of named values.
+    Table,
+}
+
+impl TomlValueKind {
+    fn from_schema(kind: &str) -> Option<Self> {
+        match kind {
+            "array" => Some(Self::Array),
+            "boolean" => Some(Self::Boolean),
+            "integer" => Some(Self::Integer),
+            "number" => Some(Self::Number),
+            "string" => Some(Self::String),
+            "object" => Some(Self::Table),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for TomlValueKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Array => "array",
+            Self::Boolean => "boolean",
+            Self::Datetime => "datetime",
+            Self::Float => "float",
+            Self::Integer => "integer",
+            Self::Number => "number",
+            Self::String => "string",
+            Self::Table => "table",
+        })
+    }
+}
+
 /// What a schema declares at one path: the members it accepts there, and an
 /// example of the value it takes.
 ///
@@ -334,6 +384,7 @@ pub struct ExpectedShape {
     accepted: Vec<String>,
     example: Option<Value>,
     followed: usize,
+    expected_type: Vec<TomlValueKind>,
 }
 
 impl ExpectedShape {
@@ -352,9 +403,14 @@ impl ExpectedShape {
         self.example.as_ref()
     }
 
-    /// How many steps of the requested path the schema declares. A caller
-    /// names the value it refused by this many steps, so a refusal never
-    /// addresses a member the served schema never had.
+    /// The expected TOML value type at the addressed path.
+    #[must_use]
+    pub fn expected_type(&self) -> &[TomlValueKind] {
+        &self.expected_type
+    }
+
+    /// How many steps of the requested path the schema declares. Fewer steps
+    /// than requested indicate an unknown member.
     #[must_use]
     pub const fn followed(&self) -> usize {
         self.followed
@@ -384,10 +440,27 @@ pub fn expected_shape(schema: &Value, path: &[DocumentStep<'_>]) -> ExpectedShap
             example = Some(found);
         }
     }
+    let mut types: Vec<_> = std::iter::once(syntax_element)
+        .chain(
+            value_branches(syntax_element)
+                .into_iter()
+                .map(|branch| resolved(root, branch)),
+        )
+        .filter_map(|schema| schema.get(keyword::TYPE))
+        .flat_map(|kind| match kind {
+            Value::String(kind) => vec![kind.as_str()],
+            Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        })
+        .filter_map(TomlValueKind::from_schema)
+        .collect();
+    types.sort_unstable();
+    types.dedup();
     ExpectedShape {
         accepted: accepted_members(syntax_element),
         example: example.cloned(),
         followed,
+        expected_type: types,
     }
 }
 
@@ -398,7 +471,14 @@ fn declared_member<'schema>(
     step: DocumentStep<'_>,
 ) -> Option<&'schema Value> {
     match step {
-        DocumentStep::Member(name) => syntax_element.get(keyword::PROPERTIES)?.get(name),
+        DocumentStep::Member(name) => syntax_element
+            .get(keyword::PROPERTIES)
+            .and_then(|properties| properties.get(name))
+            .or_else(|| {
+                syntax_element
+                    .get(keyword::ADDITIONAL_PROPERTIES)
+                    .filter(|schema| schema.is_object())
+            }),
         DocumentStep::Element => syntax_element.get(keyword::ITEMS),
     }
 }
@@ -2305,6 +2385,35 @@ mod tests {
     }
 
     #[test]
+    fn expected_configuration_types_follow_named_tables() {
+        let schema = configuration_schema();
+        let shape = expected_shape(
+            &schema,
+            &[
+                DocumentStep::Member("languages"),
+                DocumentStep::Member("rust"),
+                DocumentStep::Member("enabled"),
+            ],
+        );
+        assert_eq!(shape.followed(), 3);
+        assert_eq!(shape.expected_type(), &[TomlValueKind::Boolean]);
+        let shape = expected_shape(&schema, &[DocumentStep::Member("search")]);
+        assert_eq!(shape.expected_type(), &[TomlValueKind::Table]);
+        let shape = expected_shape(
+            &schema,
+            &[
+                DocumentStep::Member("languages"),
+                DocumentStep::Member("rust"),
+                DocumentStep::Member("lsp"),
+            ],
+        );
+        assert_eq!(
+            shape.expected_type(),
+            &[TomlValueKind::String, TomlValueKind::Table]
+        );
+    }
+
+    #[test]
     fn an_empty_path_answers_the_whole_document_shape() {
         let shape = expected_shape(&addressed_schema(), &[]);
         assert_eq!(shape.followed(), 0);
@@ -2424,8 +2533,7 @@ mod tests {
     }
 
     /// A step the schema does not declare stops the walk, and `followed`
-    /// reports the prefix it did declare: a refusal then names the member the
-    /// served schema has, never one it never had.
+    /// reports the prefix it did declare so callers can identify unknown members.
     #[test]
     fn a_step_outside_the_schema_stops_the_walk_at_the_declared_prefix() {
         let shape = expected_shape(

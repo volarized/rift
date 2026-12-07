@@ -173,8 +173,8 @@ struct RepositoryWorkspace {
     service: StreamableHttpService<RiftMcp, NeverSessionManager>,
     supervisor: IndexSupervisor,
     engines: Arc<EngineHold>,
-    database: Option<Arc<rift_index::WorkspaceDatabase>>,
-    logs: Option<Arc<rift_tracing::LogStore>>,
+    database: Arc<rift_index::WorkspaceDatabase>,
+    logs: Arc<rift_tracing::LogStore>,
     /// The consumer writing the records that name this workspace into `logs`, when the
     /// process runs a routing log drain.
     log_consumer: AsyncMutex<Option<RunningLogDrain>>,
@@ -488,10 +488,12 @@ impl RepositoryWorkspaceRegistry {
                 )
             })?;
         let lease = Arc::new(lease);
-        let storage = WorkspaceStorage::open_with_owner(&root, Some(Arc::clone(&lease))).await;
+        let storage = WorkspaceStorage::open_with_owner(&root, Some(Arc::clone(&lease)))
+            .await
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"))?;
         let database = storage.database();
         let logs = storage.logs();
-        let server = RiftMcp::build_with_storage_and_executor(
+        let Ok(server) = RiftMcp::build_with_storage_and_executor(
             &root,
             self.limits,
             storage,
@@ -499,7 +501,12 @@ impl RepositoryWorkspaceRegistry {
             self.blocking.clone(),
         )
         .await
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"))?;
+        else {
+            // The storage workers hold the store lease: the refusal answers once they
+            // stopped, so a retry meets the same refusal instead of a held lease.
+            close_refused_storage(&database, &logs, Instant::now() + timeout).await;
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"));
+        };
         let settings_changed = server.server_configuration().await != self.server_configuration;
         let supervisor = server.index_supervisor();
         let engines = server.engine_hold();
@@ -515,9 +522,8 @@ impl RepositoryWorkspaceRegistry {
         );
         // The consumer starts once the workspace serves: no record names a workspace before
         // its first request.
-        let log_consumer = logs.as_ref().and_then(|store| {
-            RunningLogDrain::for_workspace(&root.display().to_string(), Arc::clone(store))
-        });
+        let log_consumer =
+            RunningLogDrain::for_workspace(&root.display().to_string(), Arc::clone(&logs));
         let workspace = RepositoryWorkspace {
             service,
             supervisor,
@@ -720,12 +726,36 @@ async fn stop_repository_workspace(
     if let Some(consumer) = log_consumer {
         consumer.stop(flush_deadline).await;
     }
-    let logs = crate::http::close_logs(workspace.logs.as_deref(), deadline).await;
+    let logs = crate::http::close_logs(Some(&*workspace.logs), deadline).await;
     let outcome = indexing.and(logs);
     if outcome.is_ok() {
         drop(workspace.lease.lock().await.take());
     }
     outcome
+}
+
+/// Closes the index and metrics databases of a workspace refused before it served, by
+/// `deadline`. A close that fails or outlasts `deadline` is recorded; the workers then keep
+/// the store lease until they end.
+async fn close_refused_storage(
+    database: &rift_index::WorkspaceDatabase,
+    logs: &rift_tracing::LogStore,
+    deadline: Instant,
+) {
+    if let Err(error) = database.shutdown(deadline).await {
+        rift_tracing::warn!(
+            component = "mcp",
+            %error,
+            "the refused workspace's index database did not close"
+        );
+    }
+    if let Err(error) = crate::http::close_logs(Some(logs), deadline).await {
+        rift_tracing::warn!(
+            component = "mcp",
+            %error,
+            "the refused workspace's metrics database did not close"
+        );
+    }
 }
 
 /// The instant `reserve` before `deadline`, or `deadline` itself where the clock cannot
@@ -749,10 +779,7 @@ async fn stop_workspace_indexing(
                 .error()
         });
     let supervisor = workspace.supervisor.shutdown(deadline).await;
-    let index = match workspace.database.as_ref() {
-        Some(database) => database.shutdown(deadline).await,
-        None => Ok(()),
-    };
+    let index = workspace.database.shutdown(deadline).await;
     let database = index.map_err(|error| {
         errors::mcp::http_serve_failed()
             .operation("SQLite worker shutdown")
@@ -1181,7 +1208,7 @@ mod tests {
             token: server.token().to_owned(),
             pid: std::process::id(),
             identity: server.identity.clone(),
-            server: None,
+            server: rift_protocol::configuration::ServerConfiguration::default(),
             root: None,
             namespace: None,
         };
@@ -1369,10 +1396,10 @@ mod tests {
         Ok(())
     }
 
-    /// A workspace whose index database was refused has no database to stop, and its stop
-    /// still succeeds and releases the store lease.
+    /// A workspace whose repository index cannot open is refused, never served, and the
+    /// refusal releases its store lease.
     #[tokio::test]
-    async fn a_workspace_without_an_index_database_stops_and_releases_its_lease()
+    async fn a_workspace_whose_repository_index_cannot_open_is_refused()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = committed_workspace(directory.path())?;
@@ -1381,22 +1408,54 @@ mod tests {
             .ok_or("repository index path")?;
         std::fs::create_dir_all(index)?;
         let registry = unserved_registry(&root)?;
-        let workspace = registry
-            .build_workspace(root.clone())
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        assert!(
-            workspace.database.is_none(),
-            "a directory is not a database"
-        );
 
-        let deadline = tokio::time::Instant::now() + STEP_MAX;
-        super::stop_repository_workspace(&workspace, deadline).await?;
+        let Err(refused) = registry.build_workspace(root.clone()).await else {
+            return Err("a directory is not a database, so the workspace is refused".into());
+        };
 
-        assert!(
-            workspace.lease.lock().await.is_none(),
-            "a stop that succeeded releases the store lease"
+        assert_eq!(
+            refused,
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "workspace build failed"
+            )
         );
+        let _lease =
+            super::claim(&root).expect("a refused build releases the store lease before answering");
+        Ok(())
+    }
+
+    /// A workspace whose storage opens and whose server build then fails is refused, and
+    /// the refusal closes that storage and releases its store lease before it answers.
+    #[tokio::test]
+    async fn a_workspace_whose_build_fails_after_storage_opens_releases_its_lease()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = committed_workspace(directory.path())?;
+        // Index storage keeps a table outside its layout, so storage opens; the repository
+        // content store then refuses the build, as its index needs a column the table lacks.
+        let index = rift_index::WorkspaceContentCache::repository_database_path(&root)?
+            .ok_or("repository index path")?;
+        std::fs::create_dir_all(index.parent().ok_or("repository index directory")?)?;
+        rusqlite::Connection::open(&index)?
+            .execute_batch("CREATE TABLE source_syntax (key BLOB PRIMARY KEY) WITHOUT ROWID;")?;
+        // Storage alone opens over this file, so the refusal below comes from the build.
+        drop(crate::WorkspaceStorage::open(&root).await?);
+        let registry = unserved_registry(&root)?;
+
+        let Err(refused) = registry.build_workspace(root.clone()).await else {
+            return Err("the repository content store refuses the build".into());
+        };
+
+        assert_eq!(
+            refused,
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "workspace build failed"
+            )
+        );
+        let _lease =
+            super::claim(&root).expect("a refused build releases the store lease before answering");
         Ok(())
     }
 

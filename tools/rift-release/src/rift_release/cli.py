@@ -8,7 +8,7 @@ from typing import Annotated, TypeVar
 
 import typer
 
-from . import release, upgrade
+from . import release
 
 app = typer.Typer(
     help="Validate and package Rift binary releases.",
@@ -64,16 +64,6 @@ def package(
         return release.package_release(repository, tag, target, binary, output)
 
     typer.echo(invoke(create_archive))
-
-
-@app.command("verify-upgrade")
-def verify_upgrade(
-    previous_binary: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
-    archive: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
-    tag: Tag,
-) -> None:
-    """Verify the released Linux updater installs the candidate release archive."""
-    invoke(lambda: upgrade.verify_upgrade(previous_binary, archive, tag))
 
 
 @app.command("checksums")

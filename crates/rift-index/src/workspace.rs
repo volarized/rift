@@ -13,6 +13,7 @@ use std::fs;
 use std::io::Read as _;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator, ParallelSlice};
@@ -61,7 +62,8 @@ use crate::capture::recheck_denied_capture;
 use crate::capture::{
     CaptureBoundary, CaptureProof, CaptureSelection, CapturedFile, CapturedPath, DiscoveryInputs,
     HeldRecord, LastCapture, RootIdentity, SelectionInputs, StatusChangeTime, Verdict,
-    capture_io_error, capture_path, path_was_removed, root_identity,
+    after_catalog_read, capture_io_error, capture_path, path_was_removed, rewritten_path,
+    root_identity,
 };
 use crate::change_set::{FileDigest, FileRecord, PathChange, PathChanges, WorkspaceDigests};
 use crate::chunk::text_chunks;
@@ -1831,6 +1833,85 @@ pub struct WorkspaceIndexPreparation {
     source_position: usize,
     text_position: usize,
     lockfile_position: usize,
+    /// Live counts, read while the preparation runs.
+    progress: Arc<PreparationProgress>,
+    /// Prepared files a capture found rewritten while it read them. Each keeps the bytes
+    /// this preparation read, and later captures of this preparation leave it out.
+    pending: BTreeSet<PathBuf>,
+}
+
+/// Counts of one running preparation, read without waiting for it.
+///
+/// `files` counts files found while discovery runs, then files prepared, per file.
+/// `symbols` grows per parsed batch by the batch's syntax symbols. Each assembled snapshot
+/// sets `files`, `symbols` and `edges` to its own true values; edges exist only once a
+/// snapshot resolved them.
+#[derive(Debug)]
+pub struct PreparationProgress {
+    files: AtomicUsize,
+    symbols: AtomicU64,
+    edges: AtomicU64,
+}
+
+/// The `edges` value before any snapshot was assembled.
+const EDGES_UNCOUNTED: u64 = u64::MAX;
+
+impl Default for PreparationProgress {
+    fn default() -> Self {
+        Self {
+            files: AtomicUsize::new(0),
+            symbols: AtomicU64::new(0),
+            edges: AtomicU64::new(EDGES_UNCOUNTED),
+        }
+    }
+}
+
+impl PreparationProgress {
+    /// Files found while discovery runs, then files prepared.
+    #[must_use]
+    pub fn files(&self) -> usize {
+        self.files.load(Ordering::Relaxed)
+    }
+
+    /// Symbols counted so far; `None` before anything was counted.
+    #[must_use]
+    pub fn symbols(&self) -> Option<u64> {
+        let symbols = self.symbols.load(Ordering::Relaxed);
+        (symbols > 0 || self.edges().is_some()).then_some(symbols)
+    }
+
+    /// Edges of the last assembled snapshot; `None` before the first one.
+    #[must_use]
+    pub fn edges(&self) -> Option<u64> {
+        let edges = self.edges.load(Ordering::Relaxed);
+        (edges != EDGES_UNCOUNTED).then_some(edges)
+    }
+
+    fn found_file(&self) {
+        self.files.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn set_files(&self, files: usize) {
+        self.files.store(files, Ordering::Relaxed);
+    }
+
+    fn add_symbols(&self, symbols: usize) {
+        self.symbols.fetch_add(
+            u64::try_from(symbols).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Takes the true counts of an assembled snapshot.
+    fn assembled(&self, index: &WorkspaceIndex) {
+        let wide = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+        self.symbols.store(
+            wide(index.normalized_graph().record_count()),
+            Ordering::Relaxed,
+        );
+        self.edges
+            .store(wide(index.edges().edges().count()), Ordering::Relaxed);
+    }
 }
 
 impl fmt::Debug for WorkspaceIndexPreparation {
@@ -1903,7 +1984,17 @@ impl WorkspaceIndexPreparation {
             source_position: 0,
             text_position: 0,
             lockfile_position: 0,
+            progress: Arc::default(),
+            pending: BTreeSet::new(),
         })
+    }
+
+    /// The live counts: files found while discovery runs, then files prepared, and the
+    /// symbols and edges counted so far. They move between the publications that
+    /// [`Self::prepared`] counts.
+    #[must_use]
+    pub fn progress(&self) -> Arc<PreparationProgress> {
+        Arc::clone(&self.progress)
     }
 
     /// Uses shared content and syntax facts for matching source files.
@@ -1955,13 +2046,15 @@ impl WorkspaceIndexPreparation {
             "discovery runs once per preparation"
         );
         self.read = self.lineage.read(&self.root);
-        self.discovered = Some(discover_cancellable(
+        self.discovered = Some(discover_counted(
             &self.root,
             self.limits,
             visibility,
             &self.language,
+            &self.progress,
             cancelled,
         )?);
+        self.progress.set_files(self.prepared());
         Ok(self.total().expect("discovery has completed"))
     }
 
@@ -2035,15 +2128,33 @@ impl WorkspaceIndexPreparation {
         );
     }
 
+    /// Project-relative paths of the prepared files a capture found rewritten while it read
+    /// them. Each is a regular file the snapshot holds with the bytes this preparation
+    /// read, so the caller owes it to the next rebuild.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when a path cannot be made project-relative.
+    pub fn pending_paths(&self) -> Result<Vec<ProjectPath>, RiftError> {
+        self.pending
+            .iter()
+            .map(|path| project_path_below(&self.root, path))
+            .collect()
+    }
+
     /// Captures the paths this preparation has finished reading against `published`,
     /// reusing the previous capture only when the retained file stat and capture boundary
     /// still match.
     ///
+    /// A file rewritten while the capture reads it is left out of the capture and named
+    /// by [`Self::pending_paths`]; the capture answers for the other files.
+    ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when a prepared path cannot be read within limits.
+    /// Returns [`RiftError`] when a prepared path cannot be read within limits, was
+    /// removed, or no longer names a regular file.
     pub fn capture_prepared_paths(
-        &self,
+        &mut self,
         published: &WorkspaceIndex,
         last: &LastCapture,
         cancelled: &(dyn Fn() -> bool + Sync),
@@ -2057,29 +2168,54 @@ impl WorkspaceIndexPreparation {
         let text_count = remaining.min(paths.text.len());
         remaining -= text_count;
         let lockfile_count = remaining.min(paths.lockfiles.len());
-        let source = paths.source[..source_count]
+        let mut source = paths.source[..source_count]
             .iter()
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        let other = paths.text[..text_count]
-            .iter()
-            .chain(&paths.lockfiles[..lockfile_count])
+            .map(|(path, _)| path)
+            .filter(|path| !self.pending.contains(*path))
             .cloned()
             .collect::<Vec<_>>();
-        capture_path_lists_with_boundary(
-            &self.root,
-            self.limits,
-            &CapturePathLists {
-                source: &source,
-                other: &other,
-                published,
-                last,
-                boundary: last.boundary_at(&self.root),
-                root_identity: root_identity(&self.root),
-                key_unheld_content: false,
-                cancelled,
-            },
-        )
+        let mut other = paths.text[..text_count]
+            .iter()
+            .chain(&paths.lockfiles[..lockfile_count])
+            .filter(|path| !self.pending.contains(*path))
+            .cloned()
+            .collect::<Vec<_>>();
+        // Each refused attempt takes one file out of the lists, so the loop ends.
+        loop {
+            let captured = capture_path_lists_with_boundary(
+                &self.root,
+                self.limits,
+                &CapturePathLists {
+                    source: &source,
+                    other: &other,
+                    published,
+                    last,
+                    boundary: last.boundary_at(&self.root),
+                    root_identity: root_identity(&self.root),
+                    key_unheld_content: false,
+                    cancelled,
+                },
+            );
+            let error = match captured {
+                Ok((mut captured, next)) => {
+                    // A held file the lists leave out compares as removed. It is pending,
+                    // so this capture does not answer for it.
+                    for path in self.pending_paths()? {
+                        captured.forget(&path);
+                    }
+                    return Ok((captured, next));
+                }
+                Err(error) => error,
+            };
+            let Some(rewritten) = rewritten_path(&error).map(Path::to_path_buf) else {
+                return Err(error);
+            };
+            source.retain(|path| *path != rewritten);
+            other.retain(|path| *path != rewritten);
+            if !self.pending.insert(rewritten) {
+                return Err(error);
+            }
+        }
     }
 
     /// Project-relative paths whose completed reads form this snapshot, split by index class.
@@ -2311,9 +2447,12 @@ impl WorkspaceIndexPreparation {
                     self.advance_lockfiles(&paths, target, cancelled)?;
                 }
             }
-            self.snapshot(previous, target == total)
+            let index = self.snapshot(previous, target == total)?;
+            self.progress.assembled(&index);
+            Ok(index)
         })();
         self.discovered = Some(paths);
+        self.progress.set_files(self.prepared());
         advanced
     }
 
@@ -2331,7 +2470,7 @@ impl WorkspaceIndexPreparation {
             &mut self.workspace_bytes,
             None,
             &self.content_cache,
-            cancelled,
+            (&*self.progress, cancelled),
         );
         self.source_position += batch_completed(&completed);
         completed.map(|_| ()).map_err(|(_, error)| error)
@@ -2349,7 +2488,7 @@ impl WorkspaceIndexPreparation {
             &paths.text[self.text_position..end],
             (self.limits, &self.read),
             &mut self.workspace_bytes,
-            cancelled,
+            (&*self.progress, cancelled),
         );
         self.text_position += batch_completed(&completed);
         completed.map(|_| ()).map_err(|(_, error)| error)
@@ -2367,7 +2506,7 @@ impl WorkspaceIndexPreparation {
             &paths.lockfiles[self.lockfile_position..end],
             (self.limits, &self.read),
             &mut self.workspace_bytes,
-            cancelled,
+            (&*self.progress, cancelled),
         );
         self.lockfile_position += batch_completed(&completed);
         completed.map(|_| ()).map_err(|(_, error)| error)
@@ -2640,7 +2779,7 @@ impl IndexContents {
                 workspace_bytes,
                 previous,
                 content_cache,
-                cancelled,
+                (&PreparationProgress::default(), cancelled),
             )
             .map_err(|(_, error)| error)?;
         }
@@ -2659,23 +2798,26 @@ impl IndexContents {
         workspace_bytes: &mut usize,
         previous: Option<&WorkspaceIndex>,
         content_cache: &WorkspaceContentCache,
-        cancelled: &(dyn Fn() -> bool + Sync),
+        (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
         let read: Vec<Result<IndexRead<ParsedSource>, RiftError>> = sources
             .par_iter()
             .map(|(path, provider)| {
                 check_cancelled(cancelled)?;
-                ParsedSource::read(
+                let parsed = ParsedSource::read(
                     root,
                     path,
                     *provider,
                     (limits, read),
                     previous,
                     content_cache,
-                )
+                );
+                progress.found_file();
+                parsed
             })
             .collect();
         let mut completed = 0;
+        let mut symbols = 0_usize;
         for ((path, _), read) in sources.iter().zip(read) {
             if let Err(error) = check_cancelled(cancelled) {
                 return Err((completed, error));
@@ -2699,12 +2841,16 @@ impl IndexContents {
                             return Err((completed, error));
                         }
                     };
+                    if let IndexRead::Included(file) = &parsed {
+                        symbols += file.syntax().symbols().len();
+                    }
                     self.hold_parsed_source(text_file, parsed);
                 }
                 IndexRead::Skipped(warning) => self.leave_out(warning),
             }
             completed += 1;
         }
+        progress.add_symbols(symbols);
         Ok(completed)
     }
 
@@ -2719,8 +2865,14 @@ impl IndexContents {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
         for batch in texts.chunks(SOURCE_BATCH_FILES) {
-            self.hold_read_texts_progress(root, batch, limits, workspace_bytes, cancelled)
-                .map_err(|(_, error)| error)?;
+            self.hold_read_texts_progress(
+                root,
+                batch,
+                limits,
+                workspace_bytes,
+                (&PreparationProgress::default(), cancelled),
+            )
+            .map_err(|(_, error)| error)?;
         }
         Ok(())
     }
@@ -2731,13 +2883,15 @@ impl IndexContents {
         texts: &[PathBuf],
         (limits, read): (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
-        cancelled: &(dyn Fn() -> bool + Sync),
+        (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
         let read: Vec<Result<IndexRead<TextSourceFile>, RiftError>> = texts
             .par_iter()
             .map(|path| {
                 check_cancelled(cancelled)?;
-                catalog_file(root, path, limits, read)
+                let file = catalog_file(root, path, limits, read);
+                progress.found_file();
+                file
             })
             .collect();
         let mut completed = 0;
@@ -2776,9 +2930,15 @@ impl IndexContents {
         workspace_bytes: &mut usize,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
-        self.hold_read_lockfiles_progress(root, lockfiles, limits, workspace_bytes, cancelled)
-            .map(|_| ())
-            .map_err(|(_, error)| error)
+        self.hold_read_lockfiles_progress(
+            root,
+            lockfiles,
+            limits,
+            workspace_bytes,
+            (&PreparationProgress::default(), cancelled),
+        )
+        .map(|_| ())
+        .map_err(|(_, error)| error)
     }
 
     fn hold_read_lockfiles_progress(
@@ -2787,10 +2947,11 @@ impl IndexContents {
         lockfiles: &[PathBuf],
         (limits, read): (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
-        cancelled: &(dyn Fn() -> bool + Sync),
+        (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
         let mut completed = 0;
         for path in lockfiles {
+            progress.found_file();
             if let Err(error) = check_cancelled(cancelled) {
                 return Err((completed, error));
             }
@@ -6730,6 +6891,25 @@ fn discover_cancellable(
     language: &WorkspaceLanguagePolicy,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<DiscoveredPaths, RiftError> {
+    discover_counted(
+        root,
+        limits,
+        visibility,
+        language,
+        &PreparationProgress::default(),
+        cancelled,
+    )
+}
+
+/// [`discover_cancellable`], advancing `found` per selected file the walk yields.
+fn discover_counted(
+    root: &Path,
+    limits: WorkspaceIndexLimits,
+    visibility: &SourceVisibility,
+    language: &WorkspaceLanguagePolicy,
+    found: &PreparationProgress,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<DiscoveredPaths, RiftError> {
     let matcher = Arc::new(PathMatcher::build_with_force_include(
         root,
         visibility.include(),
@@ -6764,7 +6944,11 @@ fn discover_cancellable(
         {
             return Ok(None);
         }
-        language.classifies(path)
+        let class = language.classifies(path);
+        if matches!(class, Ok(Some(_))) {
+            found.found_file();
+        }
+        class
     })?;
     for (path, class) in selected {
         discovered.admit_classified(limits.files_max, &path, class, language)?;
@@ -7089,6 +7273,12 @@ impl TreeCapture {
     #[must_use]
     pub fn get(&self, path: &ProjectPath) -> Option<PathChange> {
         self.changes.get(path)
+    }
+
+    /// Drops what the capture found at `path`, for a path it does not answer for.
+    fn forget(&mut self, path: &ProjectPath) {
+        self.moved.remove(path);
+        self.changes.retain(|changed, _| changed != path);
     }
 
     fn record(&mut self, path: ProjectPath, change: PathChange, stat: Option<FileStat>) {
@@ -8452,7 +8642,8 @@ fn read_text_file(
 const SOURCE_BATCH_FILES: usize = 512;
 
 /// The publication count that follows `prepared` of `total` selected files.
-fn checkpoint_after(prepared: usize, total: usize) -> Option<usize> {
+#[must_use]
+pub fn checkpoint_after(prepared: usize, total: usize) -> Option<usize> {
     if prepared == total {
         None
     } else if prepared == 0 {
@@ -8656,6 +8847,7 @@ fn catalog_file(
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
     let bytes = read_file_bytes(&mut handle, path, limits)?;
+    after_catalog_read(path);
     let after = handle
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
@@ -9552,6 +9744,213 @@ mod tests {
             .discover(&visibility, &|| false)
             .expect("selected paths");
         (directory, preparation, total)
+    }
+
+    #[test]
+    fn live_progress_counts_found_files_then_each_prepared_file() {
+        let (directory, mut preparation, total) = prepared_fixture();
+        let root = canonical_root(directory.path()).expect("root");
+        let language = WorkspaceLanguagePolicy::build(
+            &root,
+            &LanguageFileSelections::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("language policy");
+        let found = PreparationProgress::default();
+        discover_counted(
+            &root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &language,
+            &found,
+            &|| false,
+        )
+        .expect("selected paths");
+        assert_eq!(found.files(), total);
+        let progress = preparation.progress();
+        assert_eq!(progress.files(), 0, "preparation counts anew");
+        assert_eq!((progress.symbols(), progress.edges()), (None, None));
+        for target in [100, 300, SOURCE_BATCH_FILES + 1, total] {
+            let index = preparation.advance_to(target, &|| false).expect("prepared");
+            assert_eq!(progress.files(), target);
+            let symbols = u64::try_from(index.normalized_graph().record_count()).expect("count");
+            let edges = u64::try_from(index.edges().edges().count()).expect("count");
+            assert!(symbols > 0);
+            assert_eq!(progress.symbols(), Some(symbols), "true counts at {target}");
+            assert_eq!(progress.edges(), Some(edges), "true counts at {target}");
+        }
+    }
+
+    #[test]
+    fn a_parsed_batch_adds_its_symbols_before_assembly() {
+        let (_directory, preparation, _) = prepared_fixture();
+        let source = preparation
+            .discovered
+            .as_ref()
+            .expect("discovered")
+            .source
+            .first()
+            .cloned()
+            .expect("the fixture source");
+        let progress = PreparationProgress::default();
+        let mut contents = IndexContents::default();
+        let mut bytes = 0;
+        contents
+            .hold_parsed_sources_progress(
+                &preparation.root,
+                std::slice::from_ref(&source),
+                (preparation.limits, &BuildRead::default()),
+                &mut bytes,
+                None,
+                &WorkspaceContentCache::default(),
+                (&progress, &|| false),
+            )
+            .expect("parsed batch");
+        assert_eq!(progress.files(), 1);
+        assert_eq!(progress.symbols(), Some(1), "the batch's syntax symbols");
+        assert_eq!(progress.edges(), None, "edges wait for assembly");
+    }
+
+    /// Two sources discovered by a preparation; `moving.rs` is the one the tests rewrite.
+    fn moving_file_fixture() -> (tempfile::TempDir, WorkspaceIndexPreparation, usize) {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        fs::write(directory.path().join("lib.rs"), "pub struct Beacon;\n").expect("held source");
+        fs::write(directory.path().join("moving.rs"), "pub fn moving() {}\n")
+            .expect("moving source");
+        let mut preparation = WorkspaceIndexPreparation::new(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation configuration");
+        let total = preparation
+            .discover(&SourceVisibility::default(), &|| false)
+            .expect("selected paths");
+        (directory, preparation, total)
+    }
+
+    /// Rewrites `path` once under its next index read.
+    fn rewrite_under_the_next_index_read(path: &Path) {
+        let rewritten = path.to_path_buf();
+        crate::capture::on_catalog_read(
+            path,
+            Box::new(move || {
+                fs::write(&rewritten, "pub fn rewritten_under_the_read() {}\n")
+                    .expect("rewrite under the read");
+            }),
+        );
+    }
+
+    #[test]
+    fn preparation_startup_read_accepts_a_file_rewritten_under_it() {
+        let (directory, mut preparation, total) = moving_file_fixture();
+        let moving = directory.path().join("moving.rs");
+        rewrite_under_the_next_index_read(&moving);
+
+        let index = preparation
+            .advance_to(total, &|| false)
+            .expect("a rewritten file does not refuse the startup read");
+
+        assert_eq!(
+            fs::read_to_string(&moving).expect("moving source"),
+            "pub fn rewritten_under_the_read() {}\n",
+            "the read ran the hook"
+        );
+        assert!(
+            index
+                .file(&ProjectPath::new("moving.rs").expect("path"))
+                .is_some()
+        );
+        assert_eq!(preparation.prepared(), total);
+        assert!(preparation.pending_paths().expect("paths").is_empty());
+    }
+
+    #[test]
+    fn preparation_rebuild_accepts_a_file_rewritten_under_it() {
+        let (directory, mut preparation, total) = moving_file_fixture();
+        let moving = directory.path().join("moving.rs");
+        let index = preparation
+            .advance_to(total, &|| false)
+            .expect("complete index");
+        fs::write(&moving, "pub fn moved() {}\npub fn again() {}\n").expect("stable rewrite");
+        let (captured, _) = preparation
+            .capture_prepared_paths(&index, &LastCapture::default(), &|| false)
+            .expect("capture of a stable tree");
+        let changes = captured.into_changes();
+        assert_eq!(changes.len(), 1);
+        rewrite_under_the_next_index_read(&moving);
+
+        let rebuilt = index
+            .rebuilt_cancellable(&changes, &|| false)
+            .expect("a rewritten file does not refuse the rebuild");
+
+        assert_eq!(
+            fs::read_to_string(&moving).expect("moving source"),
+            "pub fn rewritten_under_the_read() {}\n",
+            "the read ran the hook"
+        );
+        assert!(
+            rebuilt
+                .file(&ProjectPath::new("moving.rs").expect("path"))
+                .is_some()
+        );
+        assert!(preparation.pending_paths().expect("paths").is_empty());
+    }
+
+    #[test]
+    fn preparation_capture_leaves_a_rewritten_file_pending() {
+        let (directory, mut preparation, total) = moving_file_fixture();
+        let moving = directory.path().join("moving.rs");
+        let lib = ProjectPath::new("lib.rs").expect("path");
+        let index = preparation
+            .advance_to(total, &|| false)
+            .expect("complete index");
+        // A changed stat makes the capture read the file, and the hook rewrites it under
+        // that read.
+        fs::write(&moving, "pub fn moved() {}\npub fn again() {}\n").expect("stable rewrite");
+        let rewritten = moving.clone();
+        crate::capture::on_capture_read(
+            &moving,
+            Box::new(move || {
+                fs::write(&rewritten, "pub fn rewritten_under_the_read() {}\n")
+                    .expect("rewrite under the read");
+            }),
+        );
+
+        let (captured, _) = preparation
+            .capture_prepared_paths(&index, &LastCapture::default(), &|| false)
+            .expect("a rewritten file does not refuse the capture");
+
+        assert!(captured.is_current(), "the capture answers for the rest");
+        assert!(captured.get(&lib).is_none());
+        assert_eq!(
+            preparation.pending_paths().expect("paths"),
+            [ProjectPath::new("moving.rs").expect("path")]
+        );
+        assert_eq!(preparation.prepared(), total);
+        // The pending file differs from the held bytes and is read no more.
+        let (later, _) = preparation
+            .capture_prepared_paths(&index, &LastCapture::default(), &|| false)
+            .expect("the pending file is left out");
+        assert!(later.is_current());
+    }
+
+    #[test]
+    fn preparation_capture_refuses_a_removed_file() {
+        let (directory, mut preparation, total) = moving_file_fixture();
+        let index = preparation
+            .advance_to(total, &|| false)
+            .expect("complete index");
+        fs::remove_file(directory.path().join("moving.rs")).expect("remove prepared file");
+        let error = preparation
+            .capture_prepared_paths(&index, &LastCapture::default(), &|| false)
+            .expect_err("a removed file refuses the capture");
+        assert_eq!(
+            error.slug(),
+            errors::index::workspace_changed_during_capture::SLUG
+        );
+        assert!(preparation.pending_paths().expect("paths").is_empty());
     }
 
     fn assert_empty_and_selected(preparation: &WorkspaceIndexPreparation, total: usize) {

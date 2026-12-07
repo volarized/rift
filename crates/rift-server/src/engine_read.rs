@@ -860,7 +860,7 @@ async fn calls_on_engine(
                         }));
                     }
                 }
-                // The legacy walk can use neighbors from a prepared item outside the
+                // The call walk can use neighbors from a prepared item outside the
                 // selected declaration. Its ranges cannot verify occurrences in this file.
                 if !exact_caller {
                     for call in &mut calls {

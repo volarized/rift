@@ -77,6 +77,33 @@ pub struct ServerIndexStatus {
     pub total: Option<u64>,
     /// Last completed step of an explicit sync, while it runs.
     pub step: Option<IndexSyncStep>,
+    /// What the index work does now, while it runs.
+    pub phase: Option<IndexPhase>,
+    /// Files prepared per second over the server's recent progress window, once the window
+    /// holds progress.
+    pub files_per_second: Option<u64>,
+    /// Seconds until every selected file is prepared at the recent rate, once the total is
+    /// known and the rate is positive.
+    pub remaining_seconds: Option<u64>,
+    /// Symbols counted so far while the index work runs, once any were counted.
+    pub symbols: Option<u64>,
+    /// Edges of the last assembled part of the index while the work runs, once one was
+    /// assembled.
+    pub edges: Option<u64>,
+}
+
+/// What a server's index work does now.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexPhase {
+    /// Selecting the files to index; the total is not known yet.
+    Discovering,
+    /// Reading and analyzing the selected files.
+    Preparing,
+    /// Assembling the files read so far into the index.
+    Assembling,
+    /// Publishing prepared rows: a rebuild or a search index commit.
+    Publishing,
 }
 
 /// A server's work: what runs, and what could run.
@@ -185,10 +212,8 @@ pub const SERVER_TOKEN_PATTERN: &str = "^[A-Za-z0-9_-]{43}$";
 pub const SERVER_VERSION_PATTERN: &str = "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$";
 
 /// Exact Rift process and MCP tool identity.
-///
-/// A reader ignores identity members it does not know, so a lock written by a
-/// release that recorded other members still names the version it served.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProductIdentity {
     /// Package version as `MAJOR.MINOR.PATCH`, followed by the build the executable
     /// came from as semantic-versioning build metadata: `+` and the git commit, then
@@ -224,9 +249,8 @@ pub struct ServerLock {
     pub pid: u32,
     /// Exact identity of the serving process and MCP tools.
     pub identity: ProductIdentity,
-    /// Accepted `[server]` values held by the serving process, absent in older lock files.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server: Option<ServerConfiguration>,
+    /// Accepted `[server]` values held by the serving process.
+    pub server: ServerConfiguration,
     /// Canonical workspace root held by the serving process.
     /// Servers **MUST** record `root` and `namespace` together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -392,7 +416,7 @@ mod tests {
             token: "a".repeat(SERVER_TOKEN_LENGTH),
             pid: 4_242,
             identity: valid_identity(),
-            server: None,
+            server: crate::configuration::ServerConfiguration::default(),
             root: None,
             namespace: None,
         }
@@ -578,22 +602,29 @@ mod tests {
     }
 
     #[test]
-    fn older_lock_without_server_settings_remains_readable() {
+    fn lock_without_server_settings_is_refused() {
         let mut recorded = serde_json::to_value(valid_lock()).expect("lock serializes");
         recorded
             .as_object_mut()
             .expect("lock is an object")
             .remove("server");
 
-        let lock: ServerLock = serde_json::from_value(recorded).expect("older lock parses");
-
-        assert_eq!(lock.server, None);
+        let schema = serde_json::to_value(schema_for!(ServerLock)).expect("lock schema");
+        assert!(
+            schema["required"]
+                .as_array()
+                .expect("required fields")
+                .contains(&json!("server"))
+        );
+        let error = serde_json::from_value::<ServerLock>(recorded)
+            .expect_err("lock without server settings must be refused");
+        assert!(error.to_string().contains("missing field `server`"));
     }
 
     #[test]
     fn lock_round_trip_preserves_accepted_server_settings() {
         let mut lock = valid_lock();
-        lock.server = Some(crate::configuration::ServerConfiguration::default());
+        lock.server.num_workers = 2;
         let text = serde_json::to_string(&lock).expect("lock serializes");
 
         let restored: ServerLock = serde_json::from_str(&text).expect("lock parses");
@@ -608,32 +639,15 @@ mod tests {
             "token": "a".repeat(SERVER_TOKEN_LENGTH),
             "pid": 4_242,
             "identity": valid_identity(),
-            "transport": "http",
+            "server": crate::configuration::ServerConfiguration::default(),
+            "unknown": true,
         });
         assert!(serde_json::from_value::<ServerLock>(unknown).is_err());
+        let mut identity = serde_json::to_value(valid_identity()).expect("identity serializes");
+        identity["unknown"] = json!(true);
+        assert!(serde_json::from_value::<ProductIdentity>(identity).is_err());
         let missing = json!({ "port": 12_345 });
         assert!(serde_json::from_value::<ServerLock>(missing).is_err());
-    }
-
-    /// A lock an earlier release wrote records the executable's digest beside the
-    /// version. The reader keeps the version and ignores the digest, so a proxy can
-    /// still weigh that server's version against its own.
-    #[test]
-    fn a_lock_that_records_an_executable_digest_still_names_its_version() {
-        let recorded = json!({
-            "port": 12_345,
-            "token": "a".repeat(SERVER_TOKEN_LENGTH),
-            "pid": 4_242,
-            "identity": {
-                "version": "0.0.45",
-                "executable_digest": "e".repeat(64),
-                "schema_digest": "b".repeat(64),
-            },
-        });
-        let lock: ServerLock = serde_json::from_value(recorded).expect("the lock must parse");
-        assert_eq!(lock.validate(), Ok(()));
-        assert_eq!(lock.identity.version, "0.0.45");
-        assert_eq!(lock.identity.schema_digest, "b".repeat(64));
     }
 
     #[test]

@@ -160,7 +160,11 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
         expected.push((project.canonicalize()?, bytes, symbols));
     }
 
-    let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
+    let info = json(&rift(
+        &root,
+        home.path(),
+        &["index", "info", "--all", "--json"],
+    )?)?;
     let rows = info["paths"].as_array().cloned().unwrap_or_default();
     let listed: Vec<_> = rows
         .iter()
@@ -176,7 +180,11 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
     let bytes: u64 = expected.iter().map(|(_, bytes, _)| bytes).sum();
     assert_eq!(info["bytes"].as_u64(), Some(bytes), "{info}");
 
-    let table = rift(&root, home.path(), &["index", "info", "--color", "always"])?;
+    let table = rift(
+        &root,
+        home.path(),
+        &["index", "info", "--all", "--color", "always"],
+    )?;
     assert!(table.status.success(), "{table:?}");
     let table = String::from_utf8(table.stdout)?;
     assert!(table.contains(" paths, index sync "), "{table}");
@@ -188,6 +196,22 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
     );
     assert!(
         table.contains("23 symbols, 46 edges (3/3 paths)"),
+        "{table}"
+    );
+
+    let current = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
+    let names: Vec<_> = current["paths"]
+        .as_array()
+        .ok_or("project rows")?
+        .iter()
+        .map(|row| row["name"].as_str())
+        .collect();
+    assert_eq!(names, [None, Some("alpha"), Some("beta")], "{current}");
+    assert!(current.get("shared_index_bytes").is_none(), "{current}");
+    let table = String::from_utf8(rift(&root, home.path(), &["index", "info"])?.stdout)?;
+    assert!(!table.contains(" paths, index sync "), "{table}");
+    assert!(
+        table.lines().any(|line| line.starts_with("|- alpha | ")),
         "{table}"
     );
     Ok(())
@@ -225,7 +249,9 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
                 serde_json::json!({
                     "tasks": {"running": 1, "idle": 1}, "memory_bytes": null,
                     "index": {"indexing": true, "prepared": 3, "total": 10,
-                              "step": "source_prepared"}
+                              "step": "source_prepared", "phase": "preparing",
+                              "files_per_second": 38, "remaining_seconds": 64,
+                              "symbols": 48210, "edges": 9312}
                 })
                 .to_string(),
             ))
@@ -245,7 +271,7 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
         },
         root: None,
         namespace: None,
-        server: None,
+        server: rift_protocol::configuration::ServerConfiguration::default(),
     })?;
     let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
     let rows = info["paths"].as_array().ok_or("project rows")?;
@@ -269,11 +295,63 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
     assert!(output.status.success(), "{output:?}");
     let table = String::from_utf8(output.stdout)?;
     assert!(
-        table.contains("indexing (3/10 files, source prepared)"),
+        table.contains("preparing 3/10 files, 38 files/s, ~1m 04s, source prepared"),
         "{table}"
+    );
+    assert!(
+        table.lines().any(|line| line.contains("|- beta")
+            && line.contains("48,210")
+            && line.contains("9,312")),
+        "the counts so far replace the published ones while the row indexes: {table}"
     );
     assert_eq!(reads.load(Ordering::SeqCst), 2);
     server.abort();
+    Ok(())
+}
+
+#[test]
+fn info_reads_the_project_that_holds_the_current_folder() -> TestResult {
+    let workspace = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path().canonicalize()?;
+    let alpha = root.join("alpha");
+    std::fs::create_dir_all(root.join("sub"))?;
+    std::fs::create_dir_all(alpha.join("inner"))?;
+    git(&root, &["init", "-q"])?;
+    git(&alpha, &["init", "-q"])?;
+    std::fs::write(root.join("rift.toml"), "[mcp.extra]\nalpha = \"alpha\"\n")?;
+    indexed_project(&root, 100, 0, 5)?;
+    indexed_project(&alpha, 100, 0, 7)?;
+    let rows = |folder: &Path, arguments: &[&str]| -> Result<Vec<_>, Box<dyn std::error::Error>> {
+        let info = json(&rift(folder, home.path(), arguments)?)?;
+        Ok(info["paths"]
+            .as_array()
+            .ok_or("project rows")?
+            .iter()
+            .map(|row| {
+                (
+                    row["path"].as_str().unwrap_or_default().to_owned(),
+                    row["name"].as_str().map(str::to_owned),
+                    row["symbols"].as_u64(),
+                )
+            })
+            .collect())
+    };
+    let path = |folder: &Path| folder.to_string_lossy().into_owned();
+    let current = [
+        (path(&root), None, Some(5)),
+        (path(&alpha), Some("alpha".to_owned()), Some(7)),
+    ];
+    assert_eq!(
+        rows(&root.join("sub"), &["index", "info", "--json"])?,
+        current
+    );
+    let all = rows(&root.join("sub"), &["index", "info", "--all", "--json"])?;
+    assert_eq!(all.first(), Some(&(path(&root), None, Some(5))), "{all:?}");
+    assert_eq!(
+        rows(&alpha.join("inner"), &["index", "info", "--json"])?,
+        [(path(&alpha), None, Some(7))]
+    );
     Ok(())
 }
 
@@ -293,9 +371,22 @@ fn info_includes_extra_projects_worktree_indexes() -> TestResult {
     std::fs::write(root.join("rift.toml"), "[mcp.extra]\nextra = \"extra\"\n")?;
     let extra_bytes = indexed_project(&extra, 100, 200, 7)?;
     let linked_bytes = indexed_project(&linked, 200, 300, 11)?;
-    let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
-    let rows = info["paths"].as_array().ok_or("project rows")?;
+    let current = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
     let linked = linked.canonicalize()?;
+    assert!(
+        current["paths"]
+            .as_array()
+            .ok_or("project rows")?
+            .iter()
+            .all(|row| row["path"].as_str() != linked.to_str()),
+        "worktrees appear only with --all: {current}"
+    );
+    let info = json(&rift(
+        &root,
+        home.path(),
+        &["index", "info", "--all", "--json"],
+    )?)?;
+    let rows = info["paths"].as_array().ok_or("project rows")?;
     let row = rows
         .iter()
         .find(|row| row["path"].as_str() == linked.to_str())

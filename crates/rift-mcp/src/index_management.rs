@@ -12,7 +12,7 @@ use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use state::write_counts;
-pub use state::{IndexInfo, WorkspaceIndexInfo, info, served_info};
+pub use state::{IndexInfo, WorkspaceIndexInfo, current_info, info, served_info};
 
 use crate::{BuildCheckout, WorkspaceStorage};
 
@@ -95,7 +95,7 @@ pub async fn sync(
 ) -> Result<SyncResult, RiftError> {
     accept_revisions(max_revisions)?;
     let launch_root = root.to_path_buf();
-    let (directory, sync_lock, guard, configuration) = tokio::task::spawn_blocking(move || {
+    let (sync_lock, guard, configuration) = tokio::task::spawn_blocking(move || {
         let directory = state::state_directory(&launch_root)?;
         let configuration = crate::validation::ConfigurationState::accept(&launch_root);
         if let Err(error) = &configuration.accepted {
@@ -103,7 +103,7 @@ pub async fn sync(
         }
         let sync_lock = Arc::new(state::SyncLock::claim(&directory)?);
         let guard = Arc::new(crate::claim(&launch_root)?);
-        Ok::<_, RiftError>((directory, sync_lock, guard, configuration))
+        Ok::<_, RiftError>((sync_lock, guard, configuration))
     })
     .await
     .map_err(|error| unavailable("prepare index sync", error))??;
@@ -116,7 +116,6 @@ pub async fn sync(
         let _lock = history_lock;
         history::sync(
             &history_root,
-            &directory,
             &configuration,
             mode,
             max_revisions,
@@ -135,11 +134,8 @@ pub async fn sync(
         history
     );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let index_shutdown = match storage.database() {
-        Some(database) => database.shutdown(deadline).await,
-        None => Ok(()),
-    };
-    let logs_shutdown = crate::http::close_logs(storage.logs().as_deref(), deadline).await;
+    let index_shutdown = storage.database().shutdown(deadline).await;
+    let logs_shutdown = crate::http::close_logs(Some(&*storage.logs()), deadline).await;
     drop(storage);
     let (counts, pages) = counts?;
     index_shutdown.and(logs_shutdown)?;
@@ -202,9 +198,9 @@ pub struct Pruned {
 ///
 /// # Errors
 /// Reports a refused repository or configuration, a held history writer, or a failed trim.
-pub fn prune(root: &Path, only_worktrees: bool, revisions: u64) -> Result<Pruned, RiftError> {
+pub fn prune(root: &Path, revisions: u64) -> Result<Pruned, RiftError> {
     accept_revisions(revisions)?;
-    history::prune(root, only_worktrees, revisions)
+    history::prune(root, revisions)
 }
 
 /// Compacts the repository index of a Git workspace, or merges an unversioned workspace's

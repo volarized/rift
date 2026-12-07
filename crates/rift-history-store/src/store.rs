@@ -29,12 +29,10 @@ const LIVE_LOCK_SUFFIX: &str = ".live.lock";
 const FILL_LOCK_SUFFIX: &str = ".fill.lock";
 
 /// Where one derivation revision's store lives: the `.rift/` folder of the
-/// common git directory, with the worktree's state directory as the folder a
-/// refusal falls back to.
+/// common git directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreLocation {
     folder: PathBuf,
-    fallback: Option<PathBuf>,
     revision: String,
     shared: bool,
 }
@@ -45,18 +43,6 @@ impl StoreLocation {
     pub fn new(common_git_directory: &Path, revision: &str) -> Self {
         Self {
             folder: common_git_directory.join(STORE_FOLDER_NAME),
-            fallback: None,
-            revision: revision.to_owned(),
-            shared: false,
-        }
-    }
-
-    /// The store for `revision` in an existing worktree state directory.
-    #[must_use]
-    pub fn in_worktree_state(state: &Path, revision: &str) -> Self {
-        Self {
-            folder: state.to_owned(),
-            fallback: None,
             revision: revision.to_owned(),
             shared: false,
         }
@@ -68,15 +54,6 @@ impl StoreLocation {
         Self {
             shared: true,
             ..Self::new(common_git_directory, revision)
-        }
-    }
-
-    /// The history scope in a worktree fallback index.
-    #[must_use]
-    pub fn repository_worktree(state: &Path, revision: &str) -> Self {
-        Self {
-            shared: true,
-            ..Self::in_worktree_state(state, revision)
         }
     }
 
@@ -102,15 +79,6 @@ impl StoreLocation {
         }
     }
 
-    /// The same store, kept in `worktree_state`, the worktree's own state
-    /// directory, when the common git directory refuses its folder for want of
-    /// write access.
-    #[must_use]
-    pub fn or_worktree(mut self, worktree_state: &Path) -> Self {
-        self.fallback = Some(worktree_state.to_owned());
-        self
-    }
-
     /// The folder the store's files sit in.
     #[must_use]
     pub fn folder(&self) -> &Path {
@@ -121,24 +89,6 @@ impl StoreLocation {
     #[must_use]
     pub fn revision(&self) -> &str {
         &self.revision
-    }
-
-    /// This store in the fallback folder, when `refused` is the common git
-    /// directory refusing the folder for want of write access.
-    fn in_worktree(&self, refused: &RiftError) -> Option<Self> {
-        let denied = std::error::Error::source(refused)
-            .and_then(|source| source.downcast_ref::<std::io::Error>())
-            .is_some_and(|cause| {
-                matches!(
-                    cause.kind(),
-                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
-                )
-            });
-        let fallback = self.fallback.as_ref().filter(|_| denied)?;
-        Some(Self {
-            shared: self.shared,
-            ..Self::in_worktree_state(fallback, &self.revision)
-        })
     }
 
     /// The path of `revision`'s file carrying `suffix`.
@@ -163,29 +113,6 @@ impl StoreLocation {
         } else {
             self.file(&self.revision, DATABASE_SUFFIX)
         }
-    }
-}
-
-/// The refusal that moved a store out of the common git directory and into
-/// the worktree's state directory. Sharing across worktrees is lost for this
-/// repository while it holds.
-#[derive(Debug)]
-pub struct WorktreeFallback {
-    refused: PathBuf,
-    cause: RiftError,
-}
-
-impl WorktreeFallback {
-    /// The folder of the common git directory that was refused.
-    #[must_use]
-    pub fn refused(&self) -> &Path {
-        &self.refused
-    }
-
-    /// Why it was refused.
-    #[must_use]
-    pub const fn cause(&self) -> &RiftError {
-        &self.cause
     }
 }
 
@@ -216,40 +143,19 @@ impl SweptRevisions {
 #[derive(Debug)]
 pub struct HistoryStore {
     location: StoreLocation,
-    fallback: Option<WorktreeFallback>,
     scope: Namespace,
     live: Arc<Held<File>>,
 }
 
 impl HistoryStore {
     /// Opens or creates the store and takes its live lock shared, which keeps
-    /// every sweep off its files while this handle lives. When the common git
-    /// directory refuses the folder for want of write access and `location`
-    /// names a fallback, the store opens there and
-    /// [`Self::worktree_fallback`] says so.
+    /// every sweep off its files while this handle lives.
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when neither folder takes the store, the live
+    /// Returns [`RiftError`] when the folder refuses the store, the live
     /// lock cannot be held, or `SQLite` refuses the file.
     pub fn open(location: &StoreLocation) -> Result<Self, RiftError> {
-        match Self::open_in(location) {
-            Err(refused) => {
-                let Some(fallback) = location.in_worktree(&refused) else {
-                    return refused.fail();
-                };
-                let mut store = Self::open_in(&fallback)?;
-                store.fallback = Some(WorktreeFallback {
-                    refused: location.folder.clone(),
-                    cause: refused,
-                });
-                Ok(store)
-            }
-            opened => opened,
-        }
-    }
-
-    fn open_in(location: &StoreLocation) -> Result<Self, RiftError> {
         std::fs::create_dir_all(&location.folder).map_err(|source| {
             errors::history_store::folder()
                 .operation("create store folder")
@@ -264,24 +170,15 @@ impl HistoryStore {
         )?;
         Ok(Self {
             location: location.clone(),
-            fallback: None,
             scope,
             live: Arc::new(live),
         })
     }
 
-    /// Where the store opened: the common git directory's folder, or the
-    /// fallback folder after a refusal.
+    /// Where the store opened.
     #[must_use]
     pub const fn location(&self) -> &StoreLocation {
         &self.location
-    }
-
-    /// The refusal that moved the store into the worktree's state directory,
-    /// if one did.
-    #[must_use]
-    pub const fn worktree_fallback(&self) -> Option<&WorktreeFallback> {
-        self.fallback.as_ref()
     }
 
     /// Opens read connections to this store.

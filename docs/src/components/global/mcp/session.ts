@@ -18,8 +18,8 @@ import type {
 
 /**
  * The MCP client of the console: the official TypeScript SDK over Streamable
- * HTTP. The SDK owns the protocol (version negotiation, the `initialize`
- * handshake, request metadata headers, SSE). This module hands it a `fetch`
+ * HTTP. The SDK owns the protocol (version negotiation, request metadata
+ * headers, SSE). This module hands it a `fetch`
  * that records every HTTP exchange, so the history shows the messages as they
  * crossed the wire and not as the SDK parsed them.
  */
@@ -145,7 +145,7 @@ function recordingFetch(recorder: Recorder, wire: Wire): FetchLike {
   return async (input, init) => {
     const url = String(input);
     const httpMethod = (init?.method ?? "GET").toUpperCase();
-    // After `initialize` the SDK offers to open a standalone stream for
+    // The SDK offers to open a standalone stream for
     // messages the server starts on its own. The console reads none, so the
     // offer is declined here, as a server without that stream declines it, and
     // no request is sent.
@@ -267,14 +267,11 @@ function failureOf(error: unknown, wire: Wire): Failure {
   return { reason: "other", message: errorMessage(error) };
 }
 
-async function connect(
-  mode: "auto" | "legacy",
-  endpoint: URL,
-  fetchLike: FetchLike,
-  signal: AbortSignal,
-) {
+async function connect(endpoint: URL, fetchLike: FetchLike, signal: AbortSignal) {
   const transport = new StreamableHTTPClientTransport(endpoint, { fetch: fetchLike });
-  const client = new Client(CLIENT_INFO, { versionNegotiation: { mode } });
+  const client = new Client(CLIENT_INFO, {
+    versionNegotiation: { mode: { pin: "2026-07-28" } },
+  });
   try {
     await client.connect(transport, { signal });
   } catch (error) {
@@ -284,14 +281,7 @@ async function connect(
   return { client, transport };
 }
 
-/**
- * Opens a connection. The first attempt probes with `server/discover`, the
- * request a 2026-07-28 server answers, and falls back to `initialize` when the
- * server answers it as an earlier revision would. A probe that gets no
- * response is followed by a plain `initialize` as well: a server whose CORS
- * policy does not list the `Mcp-Method` header fails the probe in the browser
- * without being down.
- */
+/** Opens a connection using per-request protocol metadata. */
 export async function openSession({
   endpoint,
   recorder,
@@ -310,18 +300,7 @@ export async function openSession({
 
   let connection: Awaited<ReturnType<typeof connect>>;
   try {
-    try {
-      connection = await connect("auto", endpoint, fetchLike, signal);
-    } catch (error) {
-      // In a browser the SDK reads a probe without a response as an earlier
-      // revision and has sent `initialize` itself by now; elsewhere it stops
-      // at the probe, and the plain handshake is still untried.
-      const handshakeTried = [...wire.methods.values()].includes("initialize");
-      if (signal.aborted || !wire.unreachable || handshakeTried) throw error;
-      wire.unreachable = undefined;
-      wire.rejected = undefined;
-      connection = await connect("legacy", endpoint, fetchLike, signal);
-    }
+    connection = await connect(endpoint, fetchLike, signal);
   } catch (error) {
     throw new SessionError(failureOf(error, wire));
   } finally {
@@ -329,10 +308,8 @@ export async function openSession({
   }
 
   const { client, transport } = connection;
-  const era = client.getProtocolEra() === "modern" ? "modern" : "legacy";
   const server = client.getServerVersion();
   const info: SessionInfo = {
-    era,
     protocolVersion: client.getNegotiatedProtocolVersion(),
     server: server && { name: server.name, title: server.title, version: server.version },
     capabilities: client.getServerCapabilities() as Record<string, unknown> | undefined,
@@ -392,8 +369,7 @@ export async function openSession({
       wire.unreachable = undefined;
       wire.rejected = undefined;
       try {
-        if (era === "modern") await client.discover();
-        else await client.ping();
+        await client.discover();
       } catch (error) {
         throw new SessionError(failureOf(error, wire));
       }

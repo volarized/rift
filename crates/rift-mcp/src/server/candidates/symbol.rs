@@ -994,6 +994,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn flows_during_preparation_refuse_with_missing_coverage() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(
+            directory.path().join("index.ts"),
+            "export function leaf() { return 1; }\nexport function caller() { return leaf(); }\n",
+        )?;
+        let server =
+            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        let params: FlowsParams = serde_json::from_value(json!({
+            "from": "rift://symbol/local/~/typescript/@file/index.ts#caller",
+            "to": "rift://symbol/local/~/typescript/@file/index.ts#leaf"
+        }))?;
+        assert_eq!(server.read_flows(params.clone()).await?.0.flows.len(), 1);
+        server.publish_preparing_fixture().await?;
+        let Err(ToolFailure::Registered(failure, _)) = server.read_flows(params).await else {
+            return Err("preparation must refuse an unready walk, never answer no flow".into());
+        };
+        assert_eq!(
+            failure.registered().slug(),
+            errors::server::search_coverage_unavailable::SLUG
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn exact_source_of_a_git_revision_uses_committed_bytes() -> TestResult {
         let directory = tempfile::tempdir()?;
         rift_history::fixture::init(directory.path());

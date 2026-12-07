@@ -395,7 +395,10 @@ pub(crate) mod tests {
         };
         assert_eq!(
             crate::style::with_terminal_width(expected, Some(WIDE_TERMINAL_WIDTH)),
-            expected
+            OutputStyle {
+                width: Some(usize::from(WIDE_TERMINAL_WIDTH)),
+                ..expected
+            }
         );
     }
 

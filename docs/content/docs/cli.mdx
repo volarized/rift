@@ -37,12 +37,21 @@ executable when a newer release is available. The reference comes from the comma
 
 ### rift index info
 
-`rift index info` lists the root project, extra projects, their profiles and worktrees. Each path
-shows its index size, symbol and edge counts, and current indexing state. The command reads the
-status of each path's running server once, all paths at the same time, and shows file progress or
-the last completed sync step when the server reports one, as in `indexing (3/10 files)`. A path
-with no running server reads `indexing` only while a `rift index sync` process holds its index.
-The header totals include every listed path and each shared repository index once.
+`rift index info` lists the current project, then each extra project and profile it serves as a
+child row named by its registration name, as in `|- docs`. Each row shows its index size, symbol
+and edge counts, and current indexing state. With `--all`, it lists every project folder the
+current project serves, with their worktrees, and adds the totals and the shared repository index;
+those totals include every listed path and each shared repository index once.
+
+The command reads the status of each row's running server once, all rows at the same time. While a
+server indexes, the row shows the phase, its file progress, the server's recent rate, and the time
+left at that rate, as in `preparing 512/2,944 files, 38 files/s, ~1m 04s`; before discovery
+finishes it shows the count so far, as in `discovering 1,204 files`. Once a batch of files is read
+and the server assembles it into the index, the row reads `assembling` with the batch's file count
+and no time left. While a server indexes, the symbol and edge columns show the counts it has
+collected so far, read at the moment of the call: symbols grow with each parsed batch, and edges
+come with each assembled batch. A count reads `unknown` until something was counted. A row with no
+running server reads `indexing` only while a `rift index sync` process holds its index.
 
 <CliCommand path="index info" />
 

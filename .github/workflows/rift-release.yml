@@ -157,14 +157,6 @@ jobs:
           uv run --locked --project tools/rift-release rift-release package
           --binary "${{ matrix.binary }}"
           --output dist
-      - name: Verify upgrade from Rift v0.0.83
-        if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          bash tools/rift-release/verify-legacy-upgrade.sh "$RIFT_TAG" \
-            "dist/rift-$RIFT_TAG-x86_64-unknown-linux-gnu.tar.gz"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: rift-${{ matrix.target }}

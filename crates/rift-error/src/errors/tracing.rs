@@ -43,4 +43,14 @@ error_namespace! {
             observed: required(unsigned),
         },
     }
+
+    otlp_filter_invalid {
+        message = "{variable} is not a valid tracing filter: {source}",
+        action = "set {variable} to valid target=level directives and retry",
+        fields = {
+            source: required(source),
+            variable: required(string),
+        },
+    }
+
 }

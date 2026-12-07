@@ -508,7 +508,7 @@ mod tests {
             port: registration.port + 1,
             token: "a".repeat(SERVER_TOKEN_LENGTH),
             identity: registration.identity,
-            server: None,
+            server: rift_protocol::configuration::ServerConfiguration::default(),
             root: None,
             namespace: None,
         };
