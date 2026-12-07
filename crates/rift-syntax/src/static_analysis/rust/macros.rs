@@ -69,7 +69,7 @@ impl Kinds {
         let Some(parent) = visited.parent() else {
             return Ok(());
         };
-        let statement = if parent.syntax_element().kind_id() == self.value_path_statements[1] {
+        let statement = if parent.syntax_element().kind_id() == self.expression_statement {
             parent
         } else {
             visited

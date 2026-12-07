@@ -124,14 +124,14 @@ impl Kinds {
                 && parent.child_by_field_id(self.condition) != Some(element))
                 || (self.named_value_patterns.contains(&id)
                     && parent.child_by_field_id(self.value_type) == Some(element)));
+        // A path is read where its grammar slot holds an expression. Names, patterns, call
+        // and macro targets, paths, types and assignment targets hold none.
+        let in_field = |field| parent.child_by_field_id(field) == Some(element);
         let value = element.kind_id() != self.scoped_type_identifier
-            && ((id == self.let_declaration
-                && parent.child_by_field_id(self.value) == Some(element))
-                || (id == self.field_expression
-                    && parent.child_by_field_id(self.value) == Some(element))
-                || self.value_path_operands.contains(&id)
-                || id == self.scopes[1]
-                || self.value_path_statements.contains(&id));
+            && (self.value_path_parents.contains(&id)
+                || (self.value_path_items.contains(&id) && in_field(self.value))
+                || (id == self.assignment_value && in_field(self.right))
+                || (id == self.match_pattern && in_field(self.condition)));
         if terminal_pattern || value {
             facts.rust_value_reads.push(StaticRustValueRead {
                 range: byte_range(element)?,

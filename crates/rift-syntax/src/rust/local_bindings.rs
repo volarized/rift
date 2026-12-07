@@ -485,7 +485,6 @@ fn prepare_bindings(
     };
     let mut same_name = BTreeMap::new();
     let mut retained = BTreeSet::new();
-    let mut retained_shorthand = BTreeSet::new();
     let mut has_receivers = false;
     let mut conditions = facts
         .conditional_items()
@@ -552,14 +551,11 @@ fn prepare_bindings(
             has_receivers = true;
         } else if !generic && !explicit {
             retained.insert(name);
-            if shorthand {
-                retained_shorthand.insert(name);
-            }
         }
         true
     });
     if !retained.is_empty() {
-        prepare_direct_reads(source, elements, facts, &retained, &retained_shorthand);
+        prepare_direct_reads(source, facts, &retained);
     }
     if has_receivers {
         let reads = elements
@@ -569,28 +565,12 @@ fn prepare_bindings(
     }
 }
 
-fn prepare_direct_reads(
-    source: &str,
-    elements: &[SyntaxElement],
-    facts: &mut StaticFacts,
-    retained: &BTreeSet<&str>,
-    shorthand: &BTreeSet<&str>,
-) {
-    let direct = facts
+fn prepare_direct_reads(source: &str, facts: &mut StaticFacts, retained: &BTreeSet<&str>) {
+    let reads = facts
         .rust_value_reads()
         .iter()
         .filter(|read| !read.pattern)
-        .map(|read| read.range);
-    let match_values = elements.iter().filter_map(|element| {
-        let parent = elements.get(element.parent?)?;
-        (K::Identifier.matches(element.kind)
-            && K::MatchArm.matches(parent.kind)
-            && source_name(source, Some(element.range))
-                .is_some_and(|name| shorthand.contains(name)))
-        .then_some(element.range)
-    });
-    let reads = direct
-        .chain(match_values)
+        .map(|read| read.range)
         .filter(|&range| {
             source_name(source, Some(range)).is_some_and(|name| retained.contains(name))
         })

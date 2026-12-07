@@ -622,3 +622,60 @@ fn test_rust_value_paths_record_receivers_and_operands_once() {
         expected
     );
 }
+
+#[test]
+fn test_rust_value_paths_record_every_expression_position_once() {
+    let path = ProjectPath::new("src/lib.rs").expect("path");
+    let source = "const Q: [u8; AA] = [0; 1]; enum E { V = BB } \
+        fn f(p: u8) -> u8 { let l = CC[0]; xx += DD; yy = EE; (FF); &GG; HH as u8; [0; II]; \
+        call(JJ); KK.m(); m!(LL); MM(1); match NN { OO => PP, _ if QQ => RR }; \
+        S { a: TT, UU }; crate::VV as u8 }";
+    let document = RustSyntaxProvider::default()
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text: source,
+            },
+            SyntaxLimits::default(),
+        )
+        .expect("syntax");
+    let facts = document.facts().static_facts().expect("static facts");
+    let expected = [
+        "AA",
+        "BB",
+        "CC",
+        "xx",
+        "DD",
+        "EE",
+        "FF",
+        "GG",
+        "HH",
+        "II",
+        "KK",
+        "NN",
+        "PP",
+        "QQ",
+        "RR",
+        "TT",
+        "UU",
+        "crate::VV",
+    ];
+    let mut offset = 0;
+    let expected = expected.map(|text| {
+        let start = offset + source[offset..].find(text).expect("value path");
+        offset = start + text.len();
+        (
+            u64::try_from(start).expect("start"),
+            u64::try_from(offset).expect("end"),
+            false,
+        )
+    });
+    assert_eq!(
+        facts
+            .rust_value_reads()
+            .iter()
+            .map(|read| (read.range.start, read.range.end, read.pattern))
+            .collect::<Vec<_>>(),
+        expected
+    );
+}

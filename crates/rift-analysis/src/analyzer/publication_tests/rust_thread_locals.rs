@@ -314,3 +314,142 @@ fn package_rust_value_receivers_and_operands_respect_local_shadowing() {
         }
     }
 }
+
+const VALUE_URI: &str = "rift://symbol/cargo/beacon/~/rust/beacon#VALUE";
+
+const VALUE_DECLARATIONS: [&str; 3] = [
+    "static VALUE: i32 = 2;",
+    "const VALUE: i32 = 2;",
+    "thread_local! { static VALUE: i32 = 2; }",
+];
+
+/// Reads of `VALUE` as `(from, start, end)`.
+fn value_reads(publication: &PackagePublication) -> Vec<(&str, u64, u64)> {
+    publication
+        .edges
+        .iter()
+        .filter(|row| row.kinds == [EdgeKind::Reads] && row.to.as_str() == VALUE_URI)
+        .map(|row| {
+            let occurrence = row.occurrence.as_ref().expect("read occurrence");
+            (
+                row.from.as_str(),
+                occurrence.range.start,
+                occurrence.range.end,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn package_rust_value_reads_cover_every_expression_position() {
+    let read = "rift://symbol/cargo/beacon/~/rust/beacon#read";
+    let item = "rift://symbol/cargo/beacon/~/rust/beacon#B";
+    let variant = "rift://symbol/cargo/beacon/~/rust/beacon#E/A";
+    let cases = [
+        ("pub fn read() -> i32 { VALUE[0] }", read),
+        (
+            "pub fn read() -> i32 { let mut x = 0; x += VALUE; x }",
+            read,
+        ),
+        ("pub fn read() -> i32 { let mut x = 0; x = VALUE; x }", read),
+        ("pub fn read() -> i32 { (VALUE) }", read),
+        ("pub fn read() -> i32 { -(VALUE) }", read),
+        ("pub fn read() -> i32 { *&VALUE }", read),
+        ("pub fn read() -> i64 { VALUE as i64 }", read),
+        ("pub fn read() -> [i32; 1] { [0; VALUE] }", read),
+        ("pub fn read() -> [i32; 1] { [VALUE] }", read),
+        ("pub fn read() -> (i32, i32) { (1, VALUE) }", read),
+        ("pub fn read() -> i32 { match VALUE { _ => 0 } }", read),
+        ("pub fn read() -> i32 { match 0 { _ => VALUE } }", read),
+        (
+            "pub fn read() -> i32 { match 0 { _ if VALUE => 0, _ => 1 } }",
+            read,
+        ),
+        ("pub fn read() -> i32 { if VALUE { 0 } else { 1 } }", read),
+        ("pub fn read() { while VALUE {} }", read),
+        ("pub fn read() { for _ in VALUE {} }", read),
+        ("pub fn read() { if let 2 = VALUE {} }", read),
+        ("pub fn read() { let _ = 0..VALUE; }", read),
+        ("pub fn read() -> i32 { (|| VALUE)() }", read),
+        ("pub fn read() -> i32 { loop { break VALUE; } }", read),
+        ("pub fn read() -> i32 { return VALUE; }", read),
+        ("pub fn read() -> i32 { VALUE? }", read),
+        ("pub async fn read() -> i32 { VALUE.await }", read),
+        (
+            "pub struct S { a: i32 } pub fn read() -> S { S { a: VALUE } }",
+            read,
+        ),
+        (
+            "pub struct S { a: i32 } pub fn read() -> S { S { ..VALUE } }",
+            read,
+        ),
+        (
+            "pub struct S { VALUE: i32 } pub fn read() -> S { S { VALUE } }",
+            read,
+        ),
+        ("pub const B: i32 = VALUE;", item),
+        ("pub static B: i32 = VALUE;", item),
+        ("pub const B: [u8; VALUE] = [0; 2];", item),
+        ("pub enum E { A = VALUE }", variant),
+    ];
+    for declaration in VALUE_DECLARATIONS {
+        for (usage, from) in cases {
+            let source = format!("{declaration} {usage}");
+            let publication = analyze(&source, MANIFEST);
+            let start = u64::try_from(source.rfind("VALUE").expect("read name")).expect("offset");
+            assert_eq!(
+                value_reads(&publication),
+                [(from, start, start + 5)],
+                "{source}"
+            );
+            publication.validate_facts().expect("valid publication");
+        }
+    }
+}
+
+#[test]
+fn package_rust_value_assignment_target_is_not_read() {
+    let source = "static mut VALUE: i32 = 2; pub fn write() { unsafe { VALUE = 1; } }";
+    let publication = analyze(source, MANIFEST);
+    assert_eq!(value_reads(&publication), []);
+    publication.validate_facts().expect("valid publication");
+    let source = "static mut VALUE: i32 = 2; pub fn write() { unsafe { VALUE += 1; } }";
+    let publication = analyze(source, MANIFEST);
+    let start = u64::try_from(source.rfind("VALUE").expect("read name")).expect("offset");
+    assert_eq!(
+        value_reads(&publication),
+        [(
+            "rift://symbol/cargo/beacon/~/rust/beacon#write",
+            start,
+            start + 5
+        )]
+    );
+    publication.validate_facts().expect("valid publication");
+}
+
+#[test]
+fn package_rust_value_reads_in_every_position_respect_local_shadowing() {
+    for declaration in VALUE_DECLARATIONS {
+        for expression in [
+            "VALUE[0]",
+            "{ let mut x = 0; x += VALUE; x }",
+            "(VALUE)",
+            "*&VALUE",
+            "VALUE as i32",
+            "[0; VALUE][0]",
+            "match VALUE { _ => 0 }",
+        ] {
+            for binding in ["let VALUE = 3;", "const VALUE: i32 = 3;"] {
+                let source =
+                    format!("{declaration} pub fn read() -> i32 {{ {binding} {expression} }}");
+                let publication = analyze(&source, MANIFEST);
+                assert_eq!(value_reads(&publication), [], "{source}");
+                publication.validate_facts().expect("valid publication");
+            }
+            let source = format!("{declaration} pub fn read(VALUE: i32) -> i32 {{ {expression} }}");
+            let publication = analyze(&source, MANIFEST);
+            assert_eq!(value_reads(&publication), [], "{source}");
+            publication.validate_facts().expect("valid publication");
+        }
+    }
+}
