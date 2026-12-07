@@ -2516,3 +2516,66 @@ fn package_tsx_type_literal_1613_satisfies() {
         &[("choose", "options", 1, "choose/options")],
     );
 }
+
+/// Every function form writing `{P}` as its only parameter and reading `value`
+/// in its body, with the function the parameter belongs to.
+const PARAMETER_FORMS: &[(&str, &str)] = &[
+    ("export function choose({P}) { return value; }\n", "choose"),
+    (
+        "export const choose = function ({P}) { return value; };\n",
+        "choose",
+    ),
+    ("export const choose = ({P}) => value;\n", "choose"),
+    (
+        "export const holder = { pick({P}) { return value; } };\n",
+        "holder/pick",
+    ),
+    (
+        "export class Holder { pick({P}) { return value; } }\n",
+        "Holder/pick",
+    ),
+];
+
+/// A rest parameter declares its name under every function form, and the
+/// body reads it, in TypeScript as in JavaScript.
+fn ecmascript_rest_parameters(variant: usize) {
+    let parameter = if variant < 2 {
+        "...value: number[]"
+    } else {
+        "...value"
+    };
+    for (form, owner) in PARAMETER_FORMS {
+        let source = form.replace("{P}", parameter);
+        ecmascript_shadow_publication(
+            variant,
+            &source,
+            &[("value", 0, &format!("{owner}/value"))],
+            &[(owner, "value", 1, &format!("{owner}/value"))],
+        );
+    }
+    let nested = format!(
+        "export function choose() {{\n  const g = ({parameter}) => value;\n  return g;\n}}\n"
+    );
+    ecmascript_shadow_publication(
+        variant,
+        &nested,
+        &[("value", 0, "choose/g/value")],
+        &[
+            ("choose/g", "value", 1, "choose/g/value"),
+            ("choose", "g", 1, "choose/g"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_rest_parameters_1637() {
+    ecmascript_rest_parameters(0);
+}
+#[test]
+fn package_tsx_rest_parameters_1637() {
+    ecmascript_rest_parameters(1);
+}
+#[test]
+fn package_javascript_rest_parameters_1637() {
+    ecmascript_rest_parameters(2);
+}

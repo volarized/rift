@@ -40,6 +40,7 @@ pub(super) struct Kinds {
     type_alias: Option<u16>,
     type_field: Option<u16>,
     parameter_wrappers: Vec<u16>,
+    /// Object, array and rest binding patterns, in that order.
     patterns: [u16; 3],
     shorthand_pattern: u16,
     pair_pattern: u16,
@@ -2931,6 +2932,13 @@ impl Kinds {
             let name = if self.parameter_wrappers.contains(&parameter.kind_id()) {
                 self.pattern
                     .and_then(|field| parameter.child_by_field_id(field))
+                    .and_then(|pattern| {
+                        if pattern.kind_id() == self.patterns[2] {
+                            pattern.named_child(0)
+                        } else {
+                            Some(pattern)
+                        }
+                    })
             } else {
                 Some(parameter)
             };

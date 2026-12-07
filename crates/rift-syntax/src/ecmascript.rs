@@ -422,6 +422,8 @@ pub(crate) struct EcmaScriptKinds {
     readonly_token: Option<u16>,
     /// `pattern` field on a parameter; `None` on the JavaScript grammar.
     pattern: Option<NonZeroU16>,
+    /// `...name`, a rest parameter's pattern.
+    rest_pattern: u16,
     variable_declarator: u16,
     binding_patterns: Vec<u16>,
     pair_pattern: u16,
@@ -578,6 +580,7 @@ impl EcmaScriptKinds {
             formal_parameter_kinds: Vec::new(),
             readonly_token: None,
             pattern: None,
+            rest_pattern: node_id(Kind::RestPattern),
             variable_declarator: node_id(Kind::VariableDeclarator),
             binding_patterns: BINDING_PATTERN_KINDS.iter().copied().map(node_id).collect(),
             pair_pattern: node_id(Kind::PairPattern),
@@ -1055,7 +1058,21 @@ impl EcmaScriptKinds {
         None
     }
 
-    /// A simple parameter of a named function or method, with its JavaScript method class.
+    /// The pattern a TypeScript formal parameter writes, through a rest
+    /// pattern to the name it gathers: `value` in `...value: number[]`.
+    fn formal_parameter_name<'tree>(&self, parameter: Node<'tree>) -> Option<Node<'tree>> {
+        if !self.formal_parameter_kinds.contains(&parameter.kind_id()) {
+            return None;
+        }
+        let pattern = parameter.child_by_field_id(self.pattern?.get())?;
+        if pattern.kind_id() == self.rest_pattern {
+            return pattern.named_child(0);
+        }
+        Some(pattern)
+    }
+
+    /// A simple or rest parameter of a named function or method, with its JavaScript method
+    /// class.
     fn ordinary_parameter<'tree>(
         &self,
         visited: Visited<'_, 'tree>,
@@ -1063,10 +1080,8 @@ impl EcmaScriptKinds {
         let parameter = visited.syntax_element();
         let name = if parameter.kind_id() == self.identifier {
             parameter
-        } else if self.formal_parameter_kinds.contains(&parameter.kind_id()) {
-            parameter.child_by_field_id(self.pattern?.get())?
         } else {
-            return None;
+            self.formal_parameter_name(parameter)?
         };
         if parameter.has_error() || name.kind_id() != self.identifier || name.is_missing() {
             return None;
@@ -2102,13 +2117,7 @@ impl GrammarRules for EcmaScriptRules<'_> {
         if named_by_itself {
             return extract::byte_range(syntax_element).map(Some);
         }
-        let parameter_name = self
-            .kinds
-            .formal_parameter_kinds
-            .contains(&syntax_element.kind_id())
-            .then_some(self.kinds.pattern)
-            .flatten()
-            .and_then(|pattern| syntax_element.child_by_field_id(pattern.get()));
+        let parameter_name = self.kinds.formal_parameter_name(syntax_element);
         let wrapped_parameter = self
             .kinds
             .formal_parameter_kinds
