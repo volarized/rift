@@ -49,7 +49,7 @@ enum Scope {
 }
 
 /// Separates physical lexical groups by their first declaration ordinal. With `one_function`,
-/// only names whose declarations share a function (including its parameter shadows)
+/// only names whose declarations share a function (including its nested shadows)
 /// or the module qualify.
 pub(in crate::analyzer::module::typescript) fn private_local_identities(
     file: &SelectedFile<'_>,
@@ -1364,20 +1364,15 @@ impl<'source> FileScopes<'source> {
         (captured == scope && scope != self.source).then_some(scope)
     }
 
-    /// Whether every declaration shares a physical function or the module. A parameter's
-    /// function also owns its same-named shadows inside nested anonymous callbacks.
+    /// Whether every declaration shares a physical function or the module. The outermost
+    /// declaration's function also owns its same-named shadows inside nested callbacks.
     fn share_one_function(&self, syntax: &SyntaxFacts, declarations: &[&SyntaxSymbol]) -> bool {
         let facts = syntax.static_facts();
-        let parameter_function = declarations
+        let anchor = declarations
             .iter()
-            .filter(|symbol| symbol.is_ecmascript_parameter())
-            .find_map(|symbol| {
-                facts?
-                    .parameters()
-                    .iter()
-                    .find(|site| Some(site.name) == symbol.name_range)
-                    .map(|site| site.function)
-            });
+            .filter_map(|symbol| self.bound.get(&symbol.name_range?))
+            .max_by_key(|scope| scope.end - scope.start)
+            .copied();
         let owner = |symbol: &SyntaxSymbol| {
             let scope = *self.bound.get(&symbol.name_range?)?;
             let facts = facts?;
@@ -1388,7 +1383,7 @@ impl<'source> FileScopes<'source> {
                 .chain(facts.function_values().iter().map(|(_, scope)| *scope))
                 .filter(|function| {
                     function.encloses(scope)
-                        && parameter_function.is_none_or(|parameter| function.encloses(parameter))
+                        && anchor.is_none_or(|anchor| function.encloses(anchor))
                 })
                 .min_by_key(|function| function.end - function.start)
         };

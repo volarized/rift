@@ -3013,3 +3013,61 @@ fn package_tsx_function_nested_callback_block_shadow_1630_1650() {
 fn package_javascript_function_nested_callback_block_shadow_1630_1650() {
     ecmascript_nested_callback_block_shadow(2, true);
 }
+
+/// An outer local keeps its identity beside a block shadow in a nested callback.
+fn ecmascript_nested_callback_outer_local(variant: usize, declaration: bool) {
+    for binding in ["let", "const", "var"] {
+        let source = if declaration {
+            format!(
+                "export function choose() {{ {binding} value = 0; return [value].map(() => {{ {{ let value = 1; void value; }} return value; }}); }}"
+            )
+        } else {
+            format!(
+                "export const choose = () => {{ {binding} value = 0; return [value].map(() => {{ {{ let value = 1; void value; }} return value; }}); }};"
+            )
+        };
+        ecmascript_shadow_publication(
+            variant,
+            &source,
+            &[
+                ("value = 0", 0, "choose/value%230"),
+                ("value = 1", 0, "choose/value%231"),
+            ],
+            &[
+                ("choose", "value", 1, "choose/value%230"),
+                ("choose", "value", 3, "choose/value%231"),
+                ("choose", "value", 4, "choose/value%230"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn package_typescript_arrow_nested_callback_outer_local_1630_1650() {
+    ecmascript_nested_callback_outer_local(0, false);
+}
+
+#[test]
+fn package_tsx_arrow_nested_callback_outer_local_1630_1650() {
+    ecmascript_nested_callback_outer_local(1, false);
+}
+
+#[test]
+fn package_javascript_arrow_nested_callback_outer_local_1630_1650() {
+    ecmascript_nested_callback_outer_local(2, false);
+}
+
+#[test]
+fn package_typescript_function_nested_callback_outer_local_1630_1650() {
+    ecmascript_nested_callback_outer_local(0, true);
+}
+
+#[test]
+fn package_tsx_function_nested_callback_outer_local_1630_1650() {
+    ecmascript_nested_callback_outer_local(1, true);
+}
+
+#[test]
+fn package_javascript_function_nested_callback_outer_local_1630_1650() {
+    ecmascript_nested_callback_outer_local(2, true);
+}
