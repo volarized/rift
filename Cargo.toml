@@ -2,9 +2,6 @@
 resolver = "3"
 members = ["crates/*", "xtask"]
 exclude = [
-    "vendor/ty_ide",
-    "vendor/ty_project",
-    "vendor/ty_python_semantic",
     "tools/tracing-fixtures/consumer",
     "tools/tracing-fixtures/facade",
 ]
@@ -195,17 +192,15 @@ unicode-width = "0.2.2"
 zip = { version = "=9.8.1", default-features = false, features = ["deflate-flate2-zlib-rs", "zstd"] }
 zstd = { version = "=0.14.4", default-features = false }
 
-# Embedded ty pins the Ruff revision that moved its archive reader to zip 9.
-# Use deflate for the bundled typeshed archive.
-# `ty_project` and `ty_ide` are that revision's sources under `vendor/`, because they depend on
-# `ty_python_semantic`, which carries one patch (`vendor/ty_python_semantic/ORIGIN.md`). Every
-# other ruff and ty crate comes from the git revision; move all of them together.
-ty_project = { version = "=0.0.0", path = "vendor/ty_project", default-features = false, features = ["deflate"] }
-ty_ide = { version = "=0.0.0", path = "vendor/ty_ide" }
-ruff_db = { git = "https://github.com/astral-sh/ruff", rev = "fde7c6debc8ab1507d1e2bd74e5d8d8c394acef1", features = ["os"] }
-ruff_notebook = { git = "https://github.com/astral-sh/ruff", rev = "fde7c6debc8ab1507d1e2bd74e5d8d8c394acef1" }
-ruff_text_size = { git = "https://github.com/astral-sh/ruff", rev = "fde7c6debc8ab1507d1e2bd74e5d8d8c394acef1" }
-ty_python_core = { git = "https://github.com/astral-sh/ruff", rev = "fde7c6debc8ab1507d1e2bd74e5d8d8c394acef1" }
+# Embedded ty comes from the volarized/ruff fork: the Ruff revision that moved its archive
+# reader to zip 9, plus one patch to `ty_python_semantic`. Use deflate for the bundled typeshed
+# archive. Every ruff and ty crate comes from this one revision; move all of them together.
+ty_project = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af", default-features = false, features = ["deflate"] }
+ty_ide = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
+ruff_db = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af", features = ["os"] }
+ruff_notebook = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
+ruff_text_size = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
+ty_python_core = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

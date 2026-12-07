@@ -65,7 +65,7 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 oxrdf.workspace = true
-ty_vendored = { git = "https://github.com/astral-sh/ruff", rev = "fde7c6debc8ab1507d1e2bd74e5d8d8c394acef1" }
+ty_vendored = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
 stats_alloc = "=0.1.10"
 rift-history = { workspace = true, features = ["fixtures"] }
 rift-index = { workspace = true, features = ["fixtures"] }

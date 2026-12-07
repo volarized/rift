@@ -1266,6 +1266,12 @@ Syntax providers wrap [tree-sitter](https://tree-sitter.github.io/tree-sitter/) 
 a Rift-owned adapter: grammar syntax element kinds resolve to numeric ids once, and raw query and cursor
 APIs never leave the syntax crate.
 
+The JavaScript, TypeScript, Python, Rust, Kotlin, and Angular grammars, and the embedded ty
+engine, carry small Rift changes. Each comes from a fork in the `volarized` organization that
+the workspace `Cargo.toml` pins by commit. To change one, commit on the fork's `rift` branch,
+tag that commit `rift-<n+1>` (one increasing number per fork), and set `rev` in `Cargo.toml` to
+the new commit. `Cargo.lock` then records the commit, and the analyzer manifest follows it.
+
 The registry itself assembles from one shipped definition list in `rift-syntax`: each entry
 names a language's identity, the file extensions it claims, and the provider parsing it, so
 adding a language is one definition plus one list entry.
@@ -1539,7 +1545,7 @@ Two publications are comparable by their own fields. A stored publication that d
 into the current shape, or whose `analyzer_revision` differs from the current analyzer, is
 analyzed again.
 `analyzer_revision` is the digest of the analyzer manifest, which names each shipped grammar's
-version and checksum and the content digest of every source file that decides what a
+version and checksum, or its commit for a forked grammar, and the content digest of every source file that decides what a
 publication holds: all Rust source in `rift-core`, `rift-analysis`, `rift-index`, `rift-provider`,
 `rift-protocol`, `rift-ranking`, and `rift-syntax`, plus the history repository, MCP server and
 validation, and server read implementations.
