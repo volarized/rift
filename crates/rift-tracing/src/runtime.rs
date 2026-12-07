@@ -40,6 +40,12 @@ pub(crate) const DEFAULT_TRACING_FILTER: &str =
 pub(crate) const DEFAULT_STDERR_FILTER: &str = "rift=info,rift_mcp=info,rift_server=info,rift_index=warn,\
                                      rift_tracing::runtime=warn,rift_tracing::flight=warn,\
                                      rift_tracing::lock=warn";
+/// Stderr filter of a command that serves no workspace: warnings and errors of every rift
+/// target. `tracing` matches a directive's target as a prefix, so `rift` covers `rift_mcp`,
+/// `rift_server`, `rift_index`, and the lock, flight, and runtime targets of `rift_tracing`,
+/// all of which [`DEFAULT_STDERR_FILTER`] already keeps at `warn`. The command prints its own
+/// progress and outcome on that terminal; an `info` record would land inside them.
+pub(crate) const COMMAND_STDERR_FILTER: &str = "rift=warn";
 /// Stderr filter of a `--verbose` command: the default targets at `debug`, with only the
 /// stall reports of the table of operations in flight.
 pub(crate) const VERBOSE_STDERR_FILTER: &str = "rift=debug,rift_mcp=debug,rift_server=debug,\
@@ -73,6 +79,39 @@ impl StderrPolicy {
             Self::Bounded
         } else {
             Self::Unbounded
+        }
+    }
+}
+
+/// Who reads the process's standard error, which sets the records it shows when neither
+/// `RUST_LOG` nor [`TracingRuntimeBuilder::stderr_verbose`] chooses them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StderrAudience {
+    /// The log of a process that serves a workspace: the default targets at `info`.
+    ServerLog,
+    /// The terminal of a command that serves no workspace, which prints its own progress and
+    /// outcome there: warnings and errors of the rift targets alone.
+    Command,
+}
+
+impl StderrAudience {
+    /// The audience of this process's stderr, given whether it serves a workspace.
+    #[must_use]
+    pub const fn of_process(serves: bool) -> Self {
+        if serves {
+            Self::ServerLog
+        } else {
+            Self::Command
+        }
+    }
+
+    /// The stderr filter without `RUST_LOG`: [`VERBOSE_STDERR_FILTER`] when `verbose`,
+    /// otherwise this audience's own default.
+    const fn default_filter(self, verbose: bool) -> &'static str {
+        match (verbose, self) {
+            (true, _) => VERBOSE_STDERR_FILTER,
+            (false, Self::ServerLog) => DEFAULT_STDERR_FILTER,
+            (false, Self::Command) => COMMAND_STDERR_FILTER,
         }
     }
 }
@@ -184,12 +223,13 @@ pub const OTLP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 const OTLP_LOG_SHUTDOWN_RESERVE: Duration = Duration::from_millis(50);
 
 impl TracingRuntime {
-    /// A builder whose subscriber writes stderr unbounded, captures nothing, and reports
-    /// no stall.
+    /// A builder whose subscriber writes stderr unbounded for a server log, captures
+    /// nothing, and reports no stall.
     pub const fn builder() -> TracingRuntimeBuilder {
         TracingRuntimeBuilder {
             capture: None,
             stderr: StderrPolicy::Unbounded,
+            stderr_audience: StderrAudience::ServerLog,
             stderr_limit: SERVER_STDERR_BYTES_MAX,
             stall_delay: None,
             delivery: LogDeliveryOptions {
@@ -273,6 +313,7 @@ impl TracingRuntime {
 pub struct TracingRuntimeBuilder {
     capture: Option<String>,
     stderr: StderrPolicy,
+    stderr_audience: StderrAudience,
     stderr_limit: u64,
     stall_delay: Option<Duration>,
     delivery: LogDeliveryOptions,
@@ -323,6 +364,13 @@ impl TracingRuntimeBuilder {
     /// Bounds or frees the process's standard error.
     pub const fn stderr(mut self, policy: StderrPolicy) -> Self {
         self.stderr = policy;
+        self
+    }
+
+    /// Sets who reads the process's standard error, which chooses its default filter.
+    /// Without this call the audience is [`StderrAudience::ServerLog`].
+    pub const fn stderr_audience(mut self, audience: StderrAudience) -> Self {
+        self.stderr_audience = audience;
         self
     }
 
@@ -475,11 +523,7 @@ impl TracingRuntimeBuilder {
         } else {
             LevelColor::Plain
         };
-        let default_stderr_filter = if self.stderr_verbose {
-            VERBOSE_STDERR_FILTER
-        } else {
-            DEFAULT_STDERR_FILTER
-        };
+        let default_stderr_filter = self.stderr_audience.default_filter(self.stderr_verbose);
         let stderr_layer = StderrLines::new(writer, color);
         let flights = Arc::new(FlightTable::default());
         let installed = crate::capture::registry()
@@ -610,11 +654,34 @@ mod tests {
     use tracing_subscriber::layer::{Context, SubscriberExt as _};
     use tracing_subscriber::{EnvFilter, Layer};
 
-    use super::{StderrPolicy, validate_log_filter};
+    use super::{StderrAudience, StderrPolicy, validate_log_filter};
+
+    /// Whether the current subscriber admits an event of the literal `target` at `level`:
+    /// `event_enabled!` takes its target and level as constants of the callsite.
+    macro_rules! event_at {
+        ($target:literal, $level:expr) => {
+            match $level {
+                tracing::Level::DEBUG => {
+                    tracing::event_enabled!(target: $target, tracing::Level::DEBUG)
+                }
+                tracing::Level::INFO => {
+                    tracing::event_enabled!(target: $target, tracing::Level::INFO)
+                }
+                tracing::Level::WARN => {
+                    tracing::event_enabled!(target: $target, tracing::Level::WARN)
+                }
+                _ => tracing::event_enabled!(target: $target, tracing::Level::ERROR),
+            }
+        };
+    }
 
     #[test]
     fn both_stderr_filters_parse_and_the_verbose_one_admits_debug() {
-        for filter in [super::DEFAULT_STDERR_FILTER, super::VERBOSE_STDERR_FILTER] {
+        for filter in [
+            super::DEFAULT_STDERR_FILTER,
+            super::COMMAND_STDERR_FILTER,
+            super::VERBOSE_STDERR_FILTER,
+        ] {
             validate_log_filter(filter).expect("the stderr filter parses");
         }
         assert!(super::VERBOSE_STDERR_FILTER.starts_with("rift=debug,"));
@@ -630,6 +697,54 @@ mod tests {
             assert!(tracing::event_enabled!(target: "rift_tracing::lock", tracing::Level::WARN));
             assert!(tracing::event_enabled!(target: "rift", tracing::Level::INFO));
         });
+    }
+
+    /// A command's terminal shows warnings and errors alone, a server's log keeps `info`, and
+    /// `--verbose` admits `debug` for either.
+    #[test]
+    fn a_command_stderr_drops_info_records_a_server_log_keeps() {
+        let admits = |audience: StderrAudience, verbose: bool, target: &str| {
+            let filter = EnvFilter::new(audience.default_filter(verbose));
+            let subscriber = tracing_subscriber::registry().with(filter);
+            tracing::subscriber::with_default(subscriber, || {
+                [
+                    tracing::Level::DEBUG,
+                    tracing::Level::INFO,
+                    tracing::Level::WARN,
+                    tracing::Level::ERROR,
+                ]
+                .map(|level| match target {
+                    "rift" => event_at!("rift", level),
+                    "rift_mcp::spawn" => event_at!("rift_mcp::spawn", level),
+                    "rift_tracing::lock" => event_at!("rift_tracing::lock", level),
+                    _ => unreachable!("the test names its targets"),
+                })
+            })
+        };
+        for target in ["rift", "rift_mcp::spawn"] {
+            assert_eq!(
+                admits(StderrAudience::Command, false, target),
+                [false, false, true, true],
+                "{target}"
+            );
+            assert_eq!(
+                admits(StderrAudience::ServerLog, false, target),
+                [false, true, true, true],
+                "{target}"
+            );
+            for audience in [StderrAudience::Command, StderrAudience::ServerLog] {
+                assert_eq!(admits(audience, true, target), [true, true, true, true]);
+            }
+        }
+        for audience in [StderrAudience::Command, StderrAudience::ServerLog] {
+            assert_eq!(
+                admits(audience, false, "rift_tracing::lock"),
+                [false, false, true, true],
+                "lock waits stay off stderr"
+            );
+        }
+        assert_eq!(StderrAudience::of_process(true), StderrAudience::ServerLog);
+        assert_eq!(StderrAudience::of_process(false), StderrAudience::Command);
     }
 
     #[test]

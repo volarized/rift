@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use clap::{ArgMatches, Command, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use rift_mcp::McpErrorExt as _;
-use rift_tracing::{StderrPolicy, TracingRuntime};
+use rift_tracing::{StderrAudience, StderrPolicy, TracingRuntime};
 use style::{ColorChoice, Format, Glyph, Output, OutputStyle, Role, StatusLine, Stream, Verbosity};
 
 /// The checkout this binary was built from, as `build.rs` recorded it. Every server and
@@ -639,7 +639,9 @@ fn tracing_builder(
     serves: bool,
     logs: Option<&rift_protocol::configuration::LogsConfiguration>,
 ) -> rift_tracing::TracingRuntimeBuilder {
-    let builder = TracingRuntime::builder().stderr(StderrPolicy::of_process(serves));
+    let builder = TracingRuntime::builder()
+        .stderr(StderrPolicy::of_process(serves))
+        .stderr_audience(StderrAudience::of_process(serves));
     let Some(logs) = logs else {
         return builder;
     };

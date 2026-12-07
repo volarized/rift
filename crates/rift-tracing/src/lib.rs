@@ -100,8 +100,8 @@ pub use recorder::{
 };
 pub use render::LogLines;
 pub use runtime::{
-    InstallError, LogFilterError, OTLP_SHUTDOWN_TIMEOUT, StderrPolicy, TracingRuntime,
-    TracingRuntimeBuilder, validate_log_filter,
+    InstallError, LogFilterError, OTLP_SHUTDOWN_TIMEOUT, StderrAudience, StderrPolicy,
+    TracingRuntime, TracingRuntimeBuilder, validate_log_filter,
 };
 pub use span::Span;
 pub use stderr::SERVER_STDERR_BYTES_MAX;
