@@ -581,13 +581,6 @@ fn prepare_direct_reads(
         .iter()
         .filter(|read| !read.pattern)
         .map(|read| read.range);
-    let operators = elements.iter().filter_map(|element| {
-        let parent = elements.get(element.parent?)?;
-        (K::Identifier.matches(element.kind)
-            && (K::BinaryExpression.matches(parent.kind)
-                || K::UnaryExpression.matches(parent.kind)))
-        .then_some(element.range)
-    });
     let match_values = elements.iter().filter_map(|element| {
         let parent = elements.get(element.parent?)?;
         (K::Identifier.matches(element.kind)
@@ -597,7 +590,6 @@ fn prepare_direct_reads(
         .then_some(element.range)
     });
     let reads = direct
-        .chain(operators)
         .chain(match_values)
         .filter(|&range| {
             source_name(source, Some(range)).is_some_and(|name| retained.contains(name))

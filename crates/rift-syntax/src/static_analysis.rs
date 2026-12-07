@@ -2320,7 +2320,7 @@ mod rust_local_read_tests {
                 .iter()
                 .map(written)
                 .collect::<Vec<_>>(),
-            ["local"]
+            ["item", "local", "item"]
         );
         let mut earlier = facts.0.clone();
         earlier.references.truncate(split);

@@ -127,6 +127,9 @@ impl Kinds {
         let value = element.kind_id() != self.scoped_type_identifier
             && ((id == self.let_declaration
                 && parent.child_by_field_id(self.value) == Some(element))
+                || (id == self.field_expression
+                    && parent.child_by_field_id(self.value) == Some(element))
+                || self.value_path_operands.contains(&id)
                 || id == self.scopes[1]
                 || self.value_path_statements.contains(&id));
         if terminal_pattern || value {

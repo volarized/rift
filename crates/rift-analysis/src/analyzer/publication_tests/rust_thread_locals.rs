@@ -1,4 +1,4 @@
-//! Authored statics from verified standard thread-local invocations.
+//! Authored value reads and statics from verified standard thread-local invocations.
 
 use super::*;
 
@@ -236,5 +236,81 @@ fn package_rust_thread_local_refuses_unverified_bindings_and_arguments() {
                 .any(|row| row.kinds == [EdgeKind::Reads] && row.to.as_str().ends_with("#VALUE")),
             "no invented target: {source}"
         );
+    }
+}
+
+#[test]
+fn package_rust_value_receivers_and_operands_have_exact_reads() {
+    for declaration in [
+        "static VALUE: i32 = 2;",
+        "const VALUE: i32 = 2;",
+        "thread_local! { static VALUE: i32 = 2; }",
+    ] {
+        for expression in [
+            "VALUE.get()",
+            "VALUE + 1",
+            "1 + VALUE",
+            "VALUE - 1",
+            "1 - VALUE",
+            "-VALUE",
+            "crate::VALUE.get()",
+            "1 + crate::VALUE",
+            "-crate::VALUE",
+        ] {
+            let source = format!("{declaration} pub fn read() -> i32 {{ {expression} }}");
+            let publication = analyze(&source, MANIFEST);
+            let reads = publication
+                .edges
+                .iter()
+                .filter(|row| {
+                    row.kinds == [EdgeKind::Reads]
+                        && row.to.as_str() == "rift://symbol/cargo/beacon/~/rust/beacon#VALUE"
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(reads.len(), 1, "{source}: exactly one read");
+            let read = reads[0];
+            assert_eq!(
+                read.from.as_str(),
+                "rift://symbol/cargo/beacon/~/rust/beacon#read"
+            );
+            assert_eq!(
+                read.to.as_str(),
+                "rift://symbol/cargo/beacon/~/rust/beacon#VALUE"
+            );
+            let occurrence = read.occurrence.as_ref().expect("read occurrence");
+            let start = u64::try_from(source.rfind("VALUE").expect("read name")).expect("offset");
+            assert_eq!(
+                (occurrence.range.start, occurrence.range.end),
+                (start, start + 5),
+                "{source}"
+            );
+            publication.validate_facts().expect("valid publication");
+        }
+    }
+}
+
+#[test]
+fn package_rust_value_receivers_and_operands_respect_local_shadowing() {
+    for declaration in [
+        "static VALUE: i32 = 2;",
+        "const VALUE: i32 = 2;",
+        "thread_local! { static VALUE: i32 = 2; }",
+    ] {
+        for expression in ["VALUE.get()", "VALUE + 1", "1 - VALUE", "-VALUE"] {
+            for binding in ["let VALUE = 3;", "const VALUE: i32 = 3;"] {
+                let source =
+                    format!("{declaration} pub fn read() -> i32 {{ {binding} {expression} }}");
+                let publication = analyze(&source, MANIFEST);
+                assert!(
+                    !publication
+                        .edges
+                        .iter()
+                        .any(|row| row.kinds == [EdgeKind::Reads]
+                            && row.to.as_str() == "rift://symbol/cargo/beacon/~/rust/beacon#VALUE"),
+                    "local shadows module value: {source}"
+                );
+                publication.validate_facts().expect("valid publication");
+            }
+        }
     }
 }
