@@ -1859,30 +1859,12 @@ pub(super) fn js_binding<'source>(
                 // Repeated `var` declarations in one function declare one binding.
                 // Lexical declarations bind in blocks, not in this function scope.
                 let same_variable = best.is_some_and(|previous| {
-                    previous.kind == StaticBindingKind::Local
-                        && binding.kind == StaticBindingKind::Local
-                        && modes
-                            .scopes
-                            .get(file.document.path.as_str())
-                            .is_some_and(|scopes| {
-                                scopes
-                                    .functions
-                                    .resolve(binding.scope.start, binding.scope.end)
-                                    == Some(&binding.scope)
-                                    || scopes
-                                        .callable(file, binding.scope.start, binding.scope.end)
-                                        .is_some_and(|symbol| symbol.item_range == binding.scope)
-                            })
-                        && file
-                            .target_at(previous.name)
-                            .zip(file.target_at(binding.name))
-                            .is_some_and(|(left, right)| {
-                                left.symbol.kind == EcmaScriptSymbolKind::Variable.as_str()
-                                    && right.symbol.kind == EcmaScriptSymbolKind::Variable.as_str()
-                                    && left.symbol.qualified_name == right.symbol.qualified_name
-                            })
+                    shared_variable_binding(file, modes, previous, binding)
                 });
                 ambiguous |= !same_variable;
+                if same_variable && binding.kind == StaticBindingKind::Shadow {
+                    best = Some(binding);
+                }
             }
         },
     )?;
@@ -1900,6 +1882,58 @@ pub(super) fn js_binding<'source>(
     let written =
         role == rift_core::ReferenceRole::Call && file.javascript_binding_written(binding, work);
     (!ambiguous && available && !written).then_some(binding)
+}
+
+/// A parameter and `var`, or repeated `var`s, share a function or module binding.
+fn shared_variable_binding(
+    file: &File<'_>,
+    modes: &PackageModes<'_>,
+    previous: &StaticBinding,
+    binding: &StaticBinding,
+) -> bool {
+    let symbol_at = |binding: &StaticBinding| {
+        file.target_at(binding.name)
+            .map(|target| target.symbol)
+            .or_else(|| {
+                let name = file.text(binding.name)?;
+                file.ecmascript_parameters
+                    .get(name)
+                    .or_else(|| file.typescript_method_parameters.get(name))?
+                    .get(&binding.name)
+                    .map(|parameter| parameter.symbol)
+            })
+    };
+    let local = |kind| matches!(kind, StaticBindingKind::Local | StaticBindingKind::Shadow);
+    local(previous.kind)
+        && local(binding.kind)
+        && previous.scope == binding.scope
+        && modes
+            .scopes
+            .get(file.document.path.as_str())
+            .is_some_and(|scopes| {
+                (binding.scope.start == 0
+                    && usize::try_from(binding.scope.end).ok() == Some(file.document.source.len()))
+                    || scopes
+                        .functions
+                        .resolve(binding.scope.start, binding.scope.end)
+                        == Some(&binding.scope)
+                    || scopes
+                        .callable(file, binding.scope.start, binding.scope.end)
+                        .is_some_and(|symbol| symbol.item_range == binding.scope)
+            })
+        && symbol_at(previous)
+            .zip(symbol_at(binding))
+            .is_some_and(|(left, right)| {
+                let variable = |symbol: &rift_syntax::SyntaxSymbol| {
+                    EcmaScriptSymbolKind::Variable.matches(symbol.kind)
+                        || symbol.is_ecmascript_parameter()
+                };
+                variable(left)
+                    && variable(right)
+                    && (EcmaScriptSymbolKind::Variable.matches(left.kind)
+                        || EcmaScriptSymbolKind::Variable.matches(right.kind))
+                    && left.qualified_name == right.qualified_name
+            })
 }
 
 /// Whether a syntax facts language name is JavaScript or TypeScript.

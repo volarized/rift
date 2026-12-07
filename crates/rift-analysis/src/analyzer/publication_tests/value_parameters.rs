@@ -621,6 +621,22 @@ fn ecmascript_shadow_publication(
     declarations: &[(&str, usize, &str)],
     expected_reads: &[(&str, &str, usize, &str)],
 ) {
+    ecmascript_shadow_modules(
+        variant,
+        source,
+        declarations,
+        expected_reads,
+        &[false, true],
+    );
+}
+
+fn ecmascript_shadow_modules(
+    variant: usize,
+    source: &str,
+    declarations: &[(&str, usize, &str)],
+    expected_reads: &[(&str, &str, usize, &str)],
+    modules: &[bool],
+) {
     let (shipped, language, path, selector) = [
         (
             ShippedLanguage::TypeScript,
@@ -641,7 +657,7 @@ fn ecmascript_shadow_publication(
             "main",
         ),
     ][variant];
-    for internal in [false, true] {
+    for &internal in modules {
         let entry = if internal {
             "entry".to_owned() + &path[path.find('.').expect("extension")..]
         } else {
@@ -1364,5 +1380,221 @@ fn package_javascript_shadow_1620_module_catch() {
             ("", "value", 2, "value%231"),
             ("result", "value", 3, "value%230"),
         ],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1621_parameter_entry() {
+    ecmascript_shadow_modules(
+        0,
+        "export function pick(value) { var value = 2; return value; }",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1621_parameter_internal() {
+    ecmascript_shadow_modules(
+        0,
+        "export function pick(value) { var value = 2; return value; }",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[true],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1621_parameter_entry() {
+    ecmascript_shadow_modules(
+        1,
+        "export function pick(value) { var value = 2; return value; }",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1621_parameter_internal() {
+    ecmascript_shadow_modules(
+        1,
+        "export function pick(value) { var value = 2; return value; }",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[true],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1621_parameter_entry() {
+    ecmascript_shadow_modules(
+        2,
+        "export function pick(value) { var value = 2; return value; }",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1621_parameter_internal() {
+    ecmascript_shadow_modules(
+        2,
+        "export function pick(value) { var value = 2; return value; }",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[("pick", "value", 2, "pick/value")],
+        &[true],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1621_block_var_entry() {
+    ecmascript_shadow_modules(
+        0,
+        "export function pick(value) { { var value = 2; void value; } return value; }",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[
+            ("pick", "value", 2, "pick/value"),
+            ("pick", "value", 3, "pick/value"),
+        ],
+        &[false],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1621_block_var_internal() {
+    ecmascript_shadow_modules(
+        0,
+        "export function pick(value) { { var value = 2; void value; } return value; }",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[
+            ("pick", "value", 2, "pick/value"),
+            ("pick", "value", 3, "pick/value"),
+        ],
+        &[true],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1621_block_var_entry() {
+    ecmascript_shadow_modules(
+        1,
+        "export function pick(value) { { var value = 2; void value; } return value; }",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[
+            ("pick", "value", 2, "pick/value"),
+            ("pick", "value", 3, "pick/value"),
+        ],
+        &[false],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1621_block_var_internal() {
+    ecmascript_shadow_modules(
+        1,
+        "export function pick(value) { { var value = 2; void value; } return value; }",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[
+            ("pick", "value", 2, "pick/value"),
+            ("pick", "value", 3, "pick/value"),
+        ],
+        &[true],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1621_block_var_entry() {
+    ecmascript_shadow_modules(
+        2,
+        "export function pick(value) { { var value = 2; void value; } return value; }",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[
+            ("pick", "value", 2, "pick/value"),
+            ("pick", "value", 3, "pick/value"),
+        ],
+        &[false],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1621_block_var_internal() {
+    ecmascript_shadow_modules(
+        2,
+        "export function pick(value) { { var value = 2; void value; } return value; }",
+        &[("value", 0, "pick/value"), ("value = 2", 0, "pick/value")],
+        &[
+            ("pick", "value", 2, "pick/value"),
+            ("pick", "value", 3, "pick/value"),
+        ],
+        &[true],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1621_module_var_entry() {
+    ecmascript_shadow_modules(
+        0,
+        "var value = 1; { var value = 2; void value; } export const result = value;",
+        &[("value = 1", 0, "value"), ("value = 2", 0, "value")],
+        &[("", "value", 2, "value"), ("result", "value", 3, "value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1621_module_var_internal() {
+    ecmascript_shadow_modules(
+        0,
+        "var value = 1; { var value = 2; void value; } export const result = value;",
+        &[("value = 1", 0, "value"), ("value = 2", 0, "value")],
+        &[("", "value", 2, "value"), ("result", "value", 3, "value")],
+        &[true],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1621_module_var_entry() {
+    ecmascript_shadow_modules(
+        1,
+        "var value = 1; { var value = 2; void value; } export const result = value;",
+        &[("value = 1", 0, "value"), ("value = 2", 0, "value")],
+        &[("", "value", 2, "value"), ("result", "value", 3, "value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1621_module_var_internal() {
+    ecmascript_shadow_modules(
+        1,
+        "var value = 1; { var value = 2; void value; } export const result = value;",
+        &[("value = 1", 0, "value"), ("value = 2", 0, "value")],
+        &[("", "value", 2, "value"), ("result", "value", 3, "value")],
+        &[true],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1621_module_var_entry() {
+    ecmascript_shadow_modules(
+        2,
+        "var value = 1; { var value = 2; void value; } export const result = value;",
+        &[("value = 1", 0, "value"), ("value = 2", 0, "value")],
+        &[("", "value", 2, "value"), ("result", "value", 3, "value")],
+        &[false],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1621_module_var_internal() {
+    ecmascript_shadow_modules(
+        2,
+        "var value = 1; { var value = 2; void value; } export const result = value;",
+        &[("value = 1", 0, "value"), ("value = 2", 0, "value")],
+        &[("", "value", 2, "value"), ("result", "value", 3, "value")],
+        &[true],
     );
 }

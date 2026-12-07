@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{ByteRange, StaticBindingKind, StaticFacts, SyntaxSymbol};
+use crate::{ByteRange, EcmaScriptSymbolKind, StaticBindingKind, StaticFacts, SyntaxSymbol};
 
 pub(super) fn append_under_named_owner(
     symbols: &mut Vec<SyntaxSymbol>,
@@ -77,7 +77,7 @@ pub(super) fn append_under_checked_owner(
     }));
 }
 
-/// A repeated qualified name can still denote separate physical bindings.
+/// A repeated name can denote a separate binding or a `var` redeclaration of the parameter.
 pub(super) fn distinct_binding(
     symbols: &[SyntaxSymbol],
     facts: &StaticFacts,
@@ -98,7 +98,11 @@ pub(super) fn distinct_binding(
                 other
                     .name_range
                     .and_then(|name| facts.bindings().iter().find(|binding| binding.name == name))
-                    .is_some_and(|binding| binding.scope != scope)
+                    .is_some_and(|binding| {
+                        binding.scope != scope
+                            || (EcmaScriptSymbolKind::Variable.matches(other.kind)
+                                && binding.kind == StaticBindingKind::Local)
+                    })
             })
     })
 }
