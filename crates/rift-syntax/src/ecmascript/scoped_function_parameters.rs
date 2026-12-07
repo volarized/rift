@@ -1,5 +1,6 @@
 //! Physical parameters of functions that share a source name.
 
+use crate::EcmaScriptNodeKind;
 use crate::EcmaScriptSyntheticKind;
 use std::collections::BTreeMap;
 
@@ -22,7 +23,8 @@ pub(super) fn capture(
         if group.len() < 2
             || !group.iter().all(|symbol| {
                 symbol.container.is_none()
-                    && symbol.syntax_element_kind == Some("function_declaration")
+                    && symbol.syntax_element_kind
+                        == Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
                     && symbol.body_range.is_some()
             })
         {

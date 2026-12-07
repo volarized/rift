@@ -1,5 +1,6 @@
 //! Checks written import types against a byte-preserving TypeScript parse.
 
+use crate::EcmaScriptKeyword;
 use rift_core::constants::PROJECT_PATH_BYTES_MAX;
 use rift_error::errors;
 use tree_sitter::{Node, Parser, Tree};
@@ -112,9 +113,9 @@ fn original_tokens(root: Node<'_>, candidate: &Candidate) -> bool {
     let start = candidate.prefix.start;
     let dot = candidate.prefix.end - 1;
     let quoted = candidate.module.start - 1..candidate.module.end + 1;
-    root.descendant_for_byte_range(start, start + "import".len())
+    root.descendant_for_byte_range(start, start + EcmaScriptKeyword::Import.as_str().len())
         .is_some_and(|keyword| {
-            keyword.byte_range() == (start..start + "import".len())
+            keyword.byte_range() == (start..start + EcmaScriptKeyword::Import.as_str().len())
                 && matches!(
                     EcmaScriptNodeKind::parse(keyword.kind()),
                     Some(
@@ -134,7 +135,8 @@ fn original_tokens(root: Node<'_>, candidate: &Candidate) -> bool {
         && root
             .descendant_for_byte_range(dot, dot + 1)
             .is_some_and(|separator| {
-                separator.kind() == "." && separator.byte_range() == (dot..dot + 1)
+                EcmaScriptNodeKind::Dot.matches(separator.kind())
+                    && separator.byte_range() == (dot..dot + 1)
             })
 }
 
@@ -145,7 +147,7 @@ fn candidates(
 ) -> Option<Vec<Candidate>> {
     let mut results = Vec::new();
     let mut consumed = 0;
-    for (position, _) in text.match_indices("import") {
+    for (position, _) in text.match_indices(EcmaScriptKeyword::Import.as_str()) {
         if position < consumed
             || position
                 .checked_sub(1)
@@ -174,7 +176,10 @@ fn candidate_at(
     start: usize,
     module_prefix: &impl Fn(&[u8]) -> bool,
 ) -> Option<Candidate> {
-    let open = after_space(bytes, start.checked_add("import".len())?);
+    let open = after_space(
+        bytes,
+        start.checked_add(EcmaScriptKeyword::Import.as_str().len())?,
+    );
     if bytes.get(open) != Some(&b'(') {
         return None;
     }

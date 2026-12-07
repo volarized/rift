@@ -1,5 +1,6 @@
 //! Calls through an object returned by a checked local binding.
 
+use rift_syntax::EcmaScriptWellKnownName;
 use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,9 +58,9 @@ impl SourceTree {
             locations.insert((node.range, node.kind), index);
             if node.kind == EcmaScriptNodeKind::WithStatement.as_str()
                 || (binding_token(node.kind)
-                    && file
-                        .text(node.range)
-                        .is_some_and(|name| name.contains('\\') || name == "eval"))
+                    && file.text(node.range).is_some_and(|name| {
+                        name.contains('\\') || name == EcmaScriptWellKnownName::Eval.as_str()
+                    }))
             {
                 unchecked_bindings.insert(node.range);
             }
@@ -156,7 +157,9 @@ impl SourceTree {
                 _ => return false,
             };
             file.text(key.range).is_some_and(|name| {
-                name != "__proto__" && !name.contains('\\') && names.insert(name)
+                name != EcmaScriptWellKnownName::Proto.as_str()
+                    && !name.contains('\\')
+                    && names.insert(name)
             })
         })
     }
@@ -212,9 +215,10 @@ impl SourceTree {
                         )
                     )
                     && (node.kind != EcmaScriptNodeKind::Identifier.as_str()
-                        || file
-                            .text(node.range)
-                            .is_some_and(|name| name != "arguments" && !name.contains('\\')))
+                        || file.text(node.range).is_some_and(|name| {
+                            !EcmaScriptWellKnownName::Arguments.matches(name)
+                                && !name.contains('\\')
+                        }))
             })
     }
 }

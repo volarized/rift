@@ -108,7 +108,7 @@ pub use property_selectors::{CheckedKeyofBound, CheckedPropertySelector};
 pub(crate) use property_selectors::{check as checked_property_selectors, closed_keyof_members};
 pub use text::{
     EcmaScriptDocTag, EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind,
-    EcmaScriptSyntheticKind,
+    EcmaScriptSyntheticKind, EcmaScriptToken, EcmaScriptWellKnownName,
 };
 pub(crate) use wrapped_parameters::arrow_body_with_wrapped_parameters;
 
@@ -125,24 +125,24 @@ const BINDING_PATTERN_KINDS: [&str; 3] = ["object_pattern", "array_pattern", "re
 /// Patterns with a default, `a = b`; only their left side binds.
 const DEFAULT_PATTERN_KINDS: [&str; 2] = ["assignment_pattern", "object_assignment_pattern"];
 /// The method name a class constructor carries.
-const CONSTRUCTOR_NAME: &str = "constructor";
+const CONSTRUCTOR_NAME: &str = EcmaScriptWellKnownName::Constructor.as_str();
 /// The name a module exports its default export under, which an anonymous
 /// default class declares as.
-const DEFAULT_EXPORT_NAME: &str = "default";
+const DEFAULT_EXPORT_NAME: &str = EcmaScriptKeyword::Default.as_str();
 /// Qualification of declarations in an authored augmentation of the global scope.
-pub(crate) const GLOBAL_AUGMENTATION_NAME: &str = "global";
+pub(crate) const GLOBAL_AUGMENTATION_NAME: &str = EcmaScriptWellKnownName::Global.as_str();
 /// Grammar spelling of the anonymous `=` token, the one direct token that
 /// separates the TypeScript `export = value` form from every other `export`.
-const EQUALS_TOKEN: &str = "=";
+const EQUALS_TOKEN: &str = EcmaScriptToken::Equals.as_str();
 /// The variable naming the running module, `module` in `module.exports`.
-const MODULE_VARIABLE: &str = "module";
+const MODULE_VARIABLE: &str = EcmaScriptWellKnownName::Module.as_str();
 /// The property of `module`, and the variable, holding a module's exports:
 /// `module.exports`, `exports.name`.
-const EXPORTS_NAME: &str = "exports";
+const EXPORTS_NAME: &str = EcmaScriptWellKnownName::Exports.as_str();
 /// Opens a `JSDoc` block: a block comment whose first delimiter carries a second `*`.
-const JSDOC_OPEN: &str = "/**";
+const JSDOC_OPEN: &str = EcmaScriptToken::JsDocOpen.as_str();
 /// Closes every block comment, a `JSDoc` block included.
-const BLOCK_COMMENT_CLOSE: &str = "*/";
+const BLOCK_COMMENT_CLOSE: &str = EcmaScriptToken::BlockCommentClose.as_str();
 /// Leads each continuation line inside a `JSDoc` block.
 const JSDOC_LINE_MARKER: char = '*';
 
@@ -174,6 +174,8 @@ pub enum EcmaScriptSymbolKind {
     /// Class field, or a constructor parameter property (TypeScript). It
     /// carries the `property` kind word, the same declaration a property
     /// signature names, and belongs to its class.
+    ClassProperty,
+    /// Field kind carried by external ECMAScript symbol facts.
     Field,
     /// Member of an enumeration (TypeScript).
     EnumMember,
@@ -193,7 +195,8 @@ impl EcmaScriptSymbolKind {
             Self::Enum => "enum",
             Self::TypeAlias => "type_alias",
             Self::Namespace => "namespace",
-            Self::Property | Self::Field => "property",
+            Self::Property | Self::ClassProperty => "property",
+            Self::Field => "field",
             Self::EnumMember => "enum_member",
         }
     }
@@ -202,6 +205,7 @@ impl EcmaScriptSymbolKind {
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         match text {
+            text if Self::Field.matches(text) => Some(Self::Field),
             text if Self::Function.matches(text) => Some(Self::Function),
             text if Self::Class.matches(text) => Some(Self::Class),
             text if Self::Variable.matches(text) => Some(Self::Variable),
@@ -231,7 +235,7 @@ impl EcmaScriptSymbolKind {
             Self::Class | Self::Interface | Self::Enum => vec![SymbolKind::Type],
             Self::TypeAlias => vec![SymbolKind::Type, SymbolKind::Alias],
             Self::Variable | Self::Property | Self::Object => vec![SymbolKind::Value],
-            Self::Field => vec![SymbolKind::Value, SymbolKind::Member],
+            Self::ClassProperty | Self::Field => vec![SymbolKind::Value, SymbolKind::Member],
             Self::EnumMember => vec![SymbolKind::Variant],
             Self::Namespace => vec![SymbolKind::Namespace],
         }
@@ -251,6 +255,7 @@ impl EcmaScriptSymbolKind {
             Self::Variable
             | Self::TypeAlias
             | Self::Property
+            | Self::ClassProperty
             | Self::Field
             | Self::EnumMember
             | Self::Object => EcmaScriptGrammarField::Value,
@@ -272,6 +277,7 @@ impl EcmaScriptSymbolKind {
                 | Self::Method
                 | Self::Variable
                 | Self::Property
+                | Self::ClassProperty
                 | Self::Field
                 | Self::TypeAlias
         )
@@ -427,7 +433,7 @@ impl EcmaScriptKinds {
         let mut kinds = Self::resolve_core(language);
         kinds.declarations.push((
             kind_id(language, Kind::FieldDefinition.as_str()),
-            EcmaScriptSymbolKind::Field,
+            EcmaScriptSymbolKind::ClassProperty,
         ));
         kinds
     }
@@ -614,7 +620,7 @@ impl EcmaScriptKinds {
             ),
             (
                 kind_id(language, Kind::PublicFieldDefinition.as_str()),
-                EcmaScriptSymbolKind::Field,
+                EcmaScriptSymbolKind::ClassProperty,
             ),
             (
                 kind_id(language, Kind::AbstractClassDeclaration.as_str()),
@@ -935,7 +941,7 @@ impl EcmaScriptKinds {
         }
         self.child(syntax_element, EcmaScriptGrammarField::Name)
             .or_else(|| {
-                (self.symbol_kind(syntax_element) == Some(EcmaScriptSymbolKind::Field))
+                (self.symbol_kind(syntax_element) == Some(EcmaScriptSymbolKind::ClassProperty))
                     .then(|| self.child(syntax_element, EcmaScriptGrammarField::Property))
                     .flatten()
             })
@@ -1248,7 +1254,7 @@ impl<'text> ModuleExports<'text> {
             let last = later.insert(unquoted) && settled;
             if property.kind_id() != kinds.pair
                 || key.kind_id() != kinds.property_identifier
-                || name == "__proto__"
+                || name == EcmaScriptWellKnownName::Proto.as_str()
                 || !last
             {
                 continue;
@@ -1629,7 +1635,7 @@ impl EcmaScriptRules<'_> {
         }
         if matches!(
             kind,
-            EcmaScriptSymbolKind::Field
+            EcmaScriptSymbolKind::ClassProperty
                 | EcmaScriptSymbolKind::Method
                 | EcmaScriptSymbolKind::Property
         ) && let Some(name) = literal_property_fragment(name, self.kinds.literal_property, text)
@@ -1795,8 +1801,8 @@ impl EcmaScriptRules<'_> {
             let name = text.get(name.byte_range()).unwrap_or_default();
             (
                 name,
-                EcmaScriptSymbolKind::Field,
-                EcmaScriptSymbolKind::Field.kinds(),
+                EcmaScriptSymbolKind::ClassProperty,
+                EcmaScriptSymbolKind::ClassProperty.kinds(),
             )
         } else if self.kinds.is_bare_enum_member(syntax_element, parent) {
             let name = text.get(syntax_element.byte_range()).unwrap_or_default();
@@ -2109,7 +2115,7 @@ impl GrammarRules for EcmaScriptRules<'_> {
         if matches!(
             kind,
             EcmaScriptSymbolKind::Variable
-                | EcmaScriptSymbolKind::Field
+                | EcmaScriptSymbolKind::ClassProperty
                 | EcmaScriptSymbolKind::Property
         ) && self.kinds.declaration_type.is_some_and(|field| {
             syntax_element
@@ -2126,7 +2132,7 @@ impl GrammarRules for EcmaScriptRules<'_> {
         if matches!(
             kind,
             EcmaScriptSymbolKind::Variable
-                | EcmaScriptSymbolKind::Field
+                | EcmaScriptSymbolKind::ClassProperty
                 | EcmaScriptSymbolKind::Property
         ) && !kinds.contains(&SymbolKind::Callable)
             && self
@@ -3117,7 +3123,8 @@ mod tests {
             (EcmaScriptSymbolKind::TypeAlias, "type_alias"),
             (EcmaScriptSymbolKind::Namespace, "namespace"),
             (EcmaScriptSymbolKind::Property, "property"),
-            (EcmaScriptSymbolKind::Field, "property"),
+            (EcmaScriptSymbolKind::ClassProperty, "property"),
+            (EcmaScriptSymbolKind::Field, "field"),
             (EcmaScriptSymbolKind::EnumMember, "enum_member"),
         ];
         assert_eq!(EcmaScriptSymbolKind::parse(""), None);

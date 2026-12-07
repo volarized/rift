@@ -4,6 +4,8 @@
 //! Declaration rules live in [`crate::ecmascript`], shared with the
 //! TypeScript providers.
 
+use crate::EcmaScriptToken;
+use crate::EcmaScriptWellKnownName;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -327,13 +329,15 @@ fn short_circuited_export_member(node: tree_sitter::Node<'_>, source: &str) -> b
         || target.child_by_field_name("optional_chain").is_some()
         || target.child_by_field_name("object").is_none_or(|receiver| {
             receiver.kind() != EcmaScriptNodeKind::Identifier.as_str()
-                || source.get(receiver.byte_range()) != Some("module")
+                || source.get(receiver.byte_range())
+                    != Some(EcmaScriptWellKnownName::Module.as_str())
         })
         || target
             .child_by_field_name("property")
             .is_none_or(|property| {
                 property.kind() != EcmaScriptNodeKind::PropertyIdentifier.as_str()
-                    || source.get(property.byte_range()) != Some("exports")
+                    || source.get(property.byte_range())
+                        != Some(EcmaScriptWellKnownName::Exports.as_str())
             })
     {
         return false;
@@ -349,14 +353,14 @@ fn short_circuited_export_member(node: tree_sitter::Node<'_>, source: &str) -> b
             && parent.child_by_field_name("right") == Some(wrapped)
             && parent
                 .child_by_field_name("operator")
-                .is_some_and(|operator| operator.kind() == "&&")
+                .is_some_and(|operator| EcmaScriptNodeKind::LogicalAnd.matches(operator.kind()))
     }) else {
         return false;
     };
     guard.child_by_field_name("left").is_some_and(|condition| {
         condition.kind() == EcmaScriptKeyword::False.as_str()
             || (condition.kind() == EcmaScriptNodeKind::Number.as_str()
-                && source.get(condition.byte_range()) == Some("0"))
+                && source.get(condition.byte_range()) == Some(EcmaScriptToken::Zero.as_str()))
     }) && guard.parent().is_some_and(|statement| {
         statement.kind() == EcmaScriptNodeKind::ExpressionStatement.as_str()
             && statement

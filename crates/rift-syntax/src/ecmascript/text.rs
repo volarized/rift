@@ -52,25 +52,67 @@ macro_rules! text_enum {
 text_enum! {
     /// ECMAScript keywords and recognized language terms.
     EcmaScriptKeyword, ecmascript_keywords_round_trip {
+        Export => "export",
+        Never => "never",
+        In => "in",
+        Out => "out",
+        Extends => "extends",
+        Import => "import",
         This => "this",
         Super => "super",
         Static => "static",
         Async => "async",
-        Module => "module",
-        Exports => "exports",
-        Require => "require",
         Commonjs => "commonjs",
         Default => "default",
-        Constructor => "constructor",
         Get => "get",
         True => "true",
         False => "false",
         Const => "const",
-        FunctionType => "Function",
         Null => "null",
         Undefined => "undefined",
+    }
+}
+
+text_enum! {
+    /// Well-known ECMAScript names and exact standard constructs recognized by resolution.
+    EcmaScriptWellKnownName, ecmascript_well_known_names_round_trip {
+        Module => "module",
+        Exports => "exports",
+        Require => "require",
+        Constructor => "constructor",
+        FunctionType => "Function",
         ArrayType => "Array",
         ReadonlyArray => "ReadonlyArray",
+        Partial => "Partial",
+        Readonly => "Readonly",
+        Required => "Required",
+        ThisPrefix => "this.",
+        PrototypeSuffix => ".prototype",
+        ModuleExports => "module.exports",
+        Object => "Object",
+        ObjectDefineProperty => "Object.defineProperty",
+        ObjectAssign => "Object.assign",
+        Prototype => "prototype",
+        Proto => "__proto__",
+        EsModule => "__esModule",
+        Eval => "eval",
+        Arguments => "arguments",
+        ExportStar => "__exportStar",
+        Export => "__export",
+        Value => "value",
+        Name => "name",
+        Length => "length",
+        Caller => "caller",
+        Dirname => "__dirname",
+        Filename => "__filename",
+        Global => "global",
+        ModuleExportsPrefix => "module.exports.",
+        ExportsPrefix => "exports.",
+        ModuleExportsDefault => "module.exports.default",
+        ExportsDefault => "exports.default",
+        ObjectDefinePropertyCall => "Object.defineProperty(",
+        QuotedEsModule => "\"__esModule\"",
+        SingleQuotedEsModule => "'__esModule'",
     }
 }
 
@@ -78,6 +120,17 @@ text_enum! {
     /// Tree-sitter node kinds of the pinned JavaScript and TypeScript grammars
     /// that resolution compares by name.
     EcmaScriptNodeKind, ecmascript_node_kinds_round_trip {
+        Dot => ".",
+        Semicolon => ";",
+        LogicalAnd => "&&",
+        Error => "ERROR",
+        Comma => ",",
+        OpenBrace => "{",
+        CloseBrace => "}",
+        TemplateSubstitution => "${",
+        LessThan => "<",
+        Typeof => "typeof",
+        GlobalNamespace => "global_namespace",
         Function => "function",
         WithStatement => "with_statement",
         This => "this",
@@ -239,5 +292,19 @@ text_enum! {
         DestructuredParameter => "javascript_destructured_parameter",
         TypedDestructuredParameter => "typescript_destructured_parameter",
         ShorthandParameter => "javascript_shorthand_parameter",
+    }
+}
+
+text_enum! {
+    /// Exact ECMAScript tokens and token sequences recognized in source text.
+    EcmaScriptToken, ecmascript_tokens_round_trip {
+        VoidZero => "void 0",
+        Zero => "0",
+        Spread => "...",
+        Arrow => "=>",
+        ArraySuffix => "[]",
+        JsDocOpen => "/**",
+        BlockCommentClose => "*/",
+        Equals => "=",
     }
 }

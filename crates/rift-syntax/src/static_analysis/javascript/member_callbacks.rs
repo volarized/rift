@@ -1,5 +1,6 @@
 //! Written types of callbacks in object literals assigned to TypeScript members.
 
+use crate::EcmaScriptKeyword;
 use crate::EcmaScriptNodeKind;
 use rift_error::RiftError;
 use tree_sitter::Node;
@@ -193,8 +194,8 @@ fn single_inhabited_branch<'tree>(shape: Node<'tree>, source: &str) -> Option<No
     let consequence = shape.child_by_field_name("consequence")?;
     let alternative = shape.child_by_field_name("alternative")?;
     match (text(consequence, source), text(alternative, source)) {
-        (Some("never"), _) => Some(alternative),
-        (_, Some("never")) => Some(consequence),
+        (Some(left_kind), _) if EcmaScriptKeyword::Never.matches(left_kind) => Some(alternative),
+        (_, Some(left_kind)) if EcmaScriptKeyword::Never.matches(left_kind) => Some(consequence),
         _ => None,
     }
 }

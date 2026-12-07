@@ -1,6 +1,7 @@
 //! Resolves explicit ECMAScript receivers and statically named base members.
 
 use rift_syntax::EcmaScriptKeyword;
+use rift_syntax::EcmaScriptWellKnownName;
 use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::BTreeSet;
 
@@ -506,7 +507,13 @@ impl<'source> Index<'source> {
             let Some(property) = property else {
                 continue;
             };
-            if ![member, "constructor", "prototype"].contains(&property) {
+            if ![
+                member,
+                EcmaScriptWellKnownName::Constructor.as_str(),
+                EcmaScriptWellKnownName::Prototype.as_str(),
+            ]
+            .contains(&property)
+            {
                 continue;
             }
             let end = start.saturating_add(target.len() as u64);
@@ -538,7 +545,10 @@ impl<'source> Index<'source> {
             // The written signature establishes a direct call after a write through
             // `this` or a checked copy of the same field between instances.
             if property == member
-                && !matches!(property, "constructor" | "prototype")
+                && !matches!(
+                    EcmaScriptWellKnownName::parse(property),
+                    Some(EcmaScriptWellKnownName::Constructor | EcmaScriptWellKnownName::Prototype)
+                )
                 && field.is_some_and(|field| {
                     (receiver.trim() == EcmaScriptKeyword::This.as_str()
                         || (!field.symbol.kinds.contains(&SymbolKind::Static)
@@ -686,7 +696,7 @@ impl<'source> Index<'source> {
                 .is_some_and(|(owner, _)| same(owner));
         }
         let name = receiver
-            .strip_suffix(".prototype")
+            .strip_suffix(EcmaScriptWellKnownName::PrototypeSuffix.as_str())
             .unwrap_or(receiver)
             .trim();
         if name.contains(['.', '[', '(', ' ']) {

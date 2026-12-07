@@ -75,7 +75,7 @@ impl Scopes {
                         .and_modify(|owner| *owner = None)
                         .or_insert(Some(ordinal));
                 }
-                if symbol.kind == "field" {
+                if EcmaScriptSymbolKind::Field.matches(symbol.kind) {
                     fields.insert(range);
                 }
             }

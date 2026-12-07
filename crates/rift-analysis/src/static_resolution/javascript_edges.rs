@@ -1,6 +1,7 @@
 //! ECMAScript containment, access, type usage, and override facts.
 
 use rift_syntax::EcmaScriptKeyword;
+use rift_syntax::EcmaScriptWellKnownName;
 use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -418,8 +419,16 @@ impl<'source> Index<'source> {
             (None, None) => scopes
                 .definition(file, range.start, range.end)
                 .filter(|symbol| match symbol.syntax_element_kind {
-                    Some("field_definition" | "public_field_definition") => true,
-                    Some("variable_declarator" | "pair") => {
+                    Some(kind)
+                        if EcmaScriptNodeKind::FieldDefinition.matches(kind)
+                            || EcmaScriptNodeKind::PublicFieldDefinition.matches(kind) =>
+                    {
+                        true
+                    }
+                    Some(kind)
+                        if EcmaScriptNodeKind::VariableDeclarator.matches(kind)
+                            || EcmaScriptNodeKind::Pair.matches(kind) =>
+                    {
                         matches!(
                             file.document.placement.origin().location(),
                             Some(SourceLocation::Dependency { .. })
@@ -680,17 +689,24 @@ impl<'source> Index<'source> {
             left.symbol.syntax_element_kind,
             right.symbol.syntax_element_kind,
         ) {
-            (_, Some("internal_module")) => (left, right),
-            (Some("internal_module"), _) => (right, left),
+            (_, Some(left_kind)) if EcmaScriptNodeKind::InternalModule.matches(left_kind) => {
+                (left, right)
+            }
+            (Some(left_kind), _) if EcmaScriptNodeKind::InternalModule.matches(left_kind) => {
+                (right, left)
+            }
             _ => return None,
         };
         if !matches!(
-            typed.symbol.syntax_element_kind,
+            typed
+                .symbol
+                .syntax_element_kind
+                .and_then(EcmaScriptNodeKind::parse),
             Some(
-                "interface_declaration"
-                    | "type_alias_declaration"
-                    | "class_declaration"
-                    | "enum_declaration"
+                EcmaScriptNodeKind::InterfaceDeclaration
+                    | EcmaScriptNodeKind::TypeAliasDeclaration
+                    | EcmaScriptNodeKind::ClassDeclaration
+                    | EcmaScriptNodeKind::EnumDeclaration
             )
         ) || !typed.symbol.kinds.contains(&SymbolKind::Type)
             || typed.symbol.kinds.contains(&SymbolKind::Public)
@@ -736,8 +752,18 @@ impl<'source> Index<'source> {
             left.symbol.syntax_element_kind,
             right.symbol.syntax_element_kind,
         ) {
-            (Some("type_alias_declaration"), Some("internal_module")) => (left, right),
-            (Some("internal_module"), Some("type_alias_declaration")) => (right, left),
+            (Some(left_kind), Some(right_kind))
+                if EcmaScriptNodeKind::TypeAliasDeclaration.matches(left_kind)
+                    && EcmaScriptNodeKind::InternalModule.matches(right_kind) =>
+            {
+                (left, right)
+            }
+            (Some(left_kind), Some(right_kind))
+                if EcmaScriptNodeKind::InternalModule.matches(left_kind)
+                    && EcmaScriptNodeKind::TypeAliasDeclaration.matches(right_kind) =>
+            {
+                (right, left)
+            }
             _ => return None,
         };
         if alias.symbol.kinds.contains(&SymbolKind::Public)
@@ -779,7 +805,7 @@ impl<'source> Index<'source> {
             && symbol.container.is_some()
             && file
                 .text(symbol.range)
-                .is_some_and(|text| text.starts_with("this"))
+                .is_some_and(|text| text.starts_with(EcmaScriptKeyword::This.as_str()))
         {
             let outside = ByteRange {
                 start: symbol.range.start.checked_sub(1)?,
@@ -879,7 +905,14 @@ impl<'source> Index<'source> {
                     result.record(None);
                 }
             }
-            if matches!(symbol.kind, "method" | "property" | "field") {
+            if matches!(
+                EcmaScriptSymbolKind::parse(symbol.kind),
+                Some(
+                    EcmaScriptSymbolKind::Method
+                        | EcmaScriptSymbolKind::Property
+                        | EcmaScriptSymbolKind::Field
+                )
+            ) {
                 self.javascript_overrides(file, symbol, work, result);
             }
         }
@@ -905,8 +938,18 @@ impl<'source> Index<'source> {
             return None;
         }
         let (alias, namespace) = match (left.syntax_element_kind, right.syntax_element_kind) {
-            (Some("type_alias_declaration"), Some("internal_module")) => (left, right),
-            (Some("internal_module"), Some("type_alias_declaration")) => (right, left),
+            (Some(left_kind), Some(right_kind))
+                if EcmaScriptNodeKind::TypeAliasDeclaration.matches(left_kind)
+                    && EcmaScriptNodeKind::InternalModule.matches(right_kind) =>
+            {
+                (left, right)
+            }
+            (Some(left_kind), Some(right_kind))
+                if EcmaScriptNodeKind::InternalModule.matches(left_kind)
+                    && EcmaScriptNodeKind::TypeAliasDeclaration.matches(right_kind) =>
+            {
+                (right, left)
+            }
             _ => return None,
         };
         if alias.container != namespace.container
@@ -1258,7 +1301,7 @@ impl<'source> Index<'source> {
         }
         // A constructor is invoked through `super`, never inherited and replaced. A member
         // assigned through `this` writes the inherited member; it declares no override.
-        if symbol.name == EcmaScriptKeyword::Constructor.as_str()
+        if symbol.name == EcmaScriptWellKnownName::Constructor.as_str()
             || symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
         {
             return;
@@ -1545,7 +1588,7 @@ impl<'source> Index<'source> {
 /// Recognizes the retained full call range in the import reference carrier.
 fn commonjs_argument_call(file: &File<'_>, range: ByteRange) -> bool {
     file.text(range)
-        .and_then(|text| text.strip_prefix("require"))
+        .and_then(|text| text.strip_prefix(EcmaScriptWellKnownName::Require.as_str()))
         .is_some_and(|tail| tail.trim_ascii_start().starts_with('(') && tail.ends_with(')'))
 }
 
@@ -1625,7 +1668,7 @@ pub(crate) fn commonjs_literal_require(source: &str, call: &StaticCall) -> Optio
         source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
     };
     if call.callee != StaticCallee::Direct
-        || text(call.callee_range)? != EcmaScriptKeyword::Require.as_str()
+        || text(call.callee_range)? != EcmaScriptWellKnownName::Require.as_str()
     {
         return None;
     }

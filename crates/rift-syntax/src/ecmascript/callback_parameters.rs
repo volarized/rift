@@ -1,6 +1,7 @@
 //! Authored bindings of ECMAScript function values.
 
 use crate::EcmaScriptKeyword;
+use crate::EcmaScriptNodeKind;
 use crate::EcmaScriptSyntheticKind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -159,7 +160,7 @@ fn parameter(
         declaration_ordinal: 0,
         container,
         kind,
-        syntax_element_kind: Some("identifier"),
+        syntax_element_kind: Some(EcmaScriptNodeKind::Identifier.as_str()),
         kinds: vec![SymbolKind::Value, SymbolKind::Parameter],
         visibility: None,
         range: name_range,

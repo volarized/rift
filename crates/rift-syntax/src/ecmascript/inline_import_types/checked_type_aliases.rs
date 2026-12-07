@@ -1,5 +1,6 @@
 //! Scoped draft for correcting an already captured TypeScript alias's full item range.
 
+use crate::EcmaScriptKeyword;
 use crate::EcmaScriptSymbolKind;
 use std::collections::BTreeMap;
 
@@ -47,7 +48,7 @@ pub(in crate::ecmascript) fn recover(
         symbol.range.end = alias.item.end;
         symbol.item_range = alias.item;
         symbol.body_range = Some(alias.value);
-        symbol.syntax_element_kind = Some("type_alias_declaration");
+        symbol.syntax_element_kind = Some(EcmaScriptNodeKind::TypeAliasDeclaration.as_str());
     }
     Ok(())
 }
@@ -87,7 +88,7 @@ fn complete_type_alias(
     depth_max: usize,
 ) -> Option<Alias> {
     let prefix = candidate.prefix.start;
-    let keyword_end = prefix.checked_add("import".len())?;
+    let keyword_end = prefix.checked_add(EcmaScriptKeyword::Import.as_str().len())?;
     let keyword = root.named_descendant_for_byte_range(prefix, keyword_end)?;
     if keyword.kind() != EcmaScriptNodeKind::TypeIdentifier.as_str()
         || keyword.byte_range() != (prefix..keyword_end)
@@ -111,7 +112,7 @@ fn complete_type_alias(
     let value = checked.child_by_field_name("value")?;
     if qualifier.kind() != EcmaScriptNodeKind::TypeIdentifier.as_str()
         || qualifier.start_byte() != candidate.qualifier
-        || kind != "type_alias_declaration"
+        || kind != EcmaScriptNodeKind::TypeAliasDeclaration.as_str()
         || value.start_byte() != qualifier.start_byte()
         || !(value == qualifier
             || matches!(
@@ -122,7 +123,8 @@ fn complete_type_alias(
         || checked.start_byte() != original.start_byte()
         || !top_level(checked, compared)
         || checked.has_error()
-        || text.get(value.end_byte()..checked.end_byte())?.trim() != ";"
+        || text.get(value.end_byte()..checked.end_byte())?.trim()
+            != EcmaScriptNodeKind::Semicolon.as_str()
     {
         return None;
     }
@@ -154,7 +156,7 @@ fn only_missing_separator(item: Node<'_>, offset: usize) -> bool {
         .filter(|child| child.has_error() || child.is_missing());
     errors.next().is_some_and(|missing| {
         missing.is_missing()
-            && missing.kind() == ";"
+            && EcmaScriptNodeKind::Semicolon.matches(missing.kind())
             && missing.start_byte() == offset
             && missing.end_byte() == offset
     }) && errors.next().is_none()

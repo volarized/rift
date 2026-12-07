@@ -94,12 +94,14 @@ fn is_overload_group(group: &[(&SyntaxSymbol, usize)]) -> bool {
 fn callable_region(root: Node<'_>, declaration: &SyntaxSymbol) -> Option<ByteRange> {
     let kind = declaration.syntax_element_kind?;
     if !matches!(
-        kind,
-        "function_declaration"
-            | "function_signature"
-            | "method_definition"
-            | "method_signature"
-            | "abstract_method_signature"
+        EcmaScriptNodeKind::parse(kind),
+        Some(
+            EcmaScriptNodeKind::FunctionDeclaration
+                | EcmaScriptNodeKind::FunctionSignature
+                | EcmaScriptNodeKind::MethodDefinition
+                | EcmaScriptNodeKind::MethodSignature
+                | EcmaScriptNodeKind::AbstractMethodSignature
+        )
     ) {
         return None;
     }

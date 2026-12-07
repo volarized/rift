@@ -1,3 +1,4 @@
+use crate::EcmaScriptWellKnownName;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::OnceLock,
@@ -260,7 +261,7 @@ fn edge_type_kinds(grammar: &tree_sitter::Language) -> Vec<u16> {
         "type_alias_declaration",
         "enum_declaration",
         "internal_module",
-        "module",
+        EcmaScriptWellKnownName::Module.as_str(),
     ]
     .into_iter()
     .map(|name| kind(grammar, name))
@@ -546,7 +547,7 @@ impl Kinds {
         enclosing(visited, &scopes).is_some_and(|scope| {
             let method = scope.syntax_element();
             let mut cursor = method.walk();
-            method.kind() == EcmaScriptNodeKind::MethodDefinition.as_str()
+            method.kind_id() == self.function_scopes[6]
                 && !method
                     .children(&mut cursor)
                     .any(|child| child.kind() == EcmaScriptKeyword::Static.as_str())
@@ -632,9 +633,7 @@ impl Kinds {
                 |shapes| element.child_by_field_id(shapes.body),
             );
             match body {
-                Some(body) if body.kind() != EcmaScriptNodeKind::StatementBlock.as_str() => {
-                    (visited, Some(body))
-                }
+                Some(body) if body.kind_id() != self.scopes[1] => (visited, Some(body)),
                 _ => return Ok(()),
             }
         } else {
@@ -826,7 +825,7 @@ impl Kinds {
                 Some(EcmaScriptNodeKind::TypeArguments) => {
                     expression = parent
                         .parent()
-                        .filter(|node| node.kind() == EcmaScriptNodeKind::GenericType.as_str())?;
+                        .filter(|node| Some(node.kind_id()) == self.generic)?;
                 }
                 Some(EcmaScriptNodeKind::TypeAliasDeclaration) => {
                     // Existing direct unions keep their original placement proof.
@@ -854,7 +853,7 @@ impl Kinds {
         }
         if let Some(arguments) = holder.parent().filter(|arguments| {
             let node = arguments.syntax_element();
-            node.kind() == EcmaScriptNodeKind::Arguments.as_str()
+            node.kind_id() == self.argument_list
                 && arguments.parent().is_some_and(|parent| {
                     let call = parent.syntax_element();
                     call.kind_id() == self.call
@@ -940,12 +939,12 @@ impl Kinds {
         let element = visited.syntax_element();
         if element.kind_id() != self.assignment[0]
             || !element.child_by_field_id(self.left).is_some_and(|left| {
-                text(left, source) == Some("module.exports")
+                text(left, source) == Some(EcmaScriptWellKnownName::ModuleExports.as_str())
                     || (left.kind_id() == self.subscript
                         && left
                             .child_by_field_id(self.object)
                             .and_then(|object| text(object, source))
-                            == Some("module"))
+                            == Some(EcmaScriptWellKnownName::Module.as_str()))
             })
         {
             return Ok(());
@@ -966,16 +965,18 @@ impl Kinds {
             always &= called
                 || same_branches(candidate.syntax_element(), source)
                 || matches!(
-                    candidate.syntax_element().kind(),
-                    "assignment_expression"
-                        | "call_expression"
-                        | "else_clause"
-                        | "expression_statement"
-                        | "lexical_declaration"
-                        | "parenthesized_expression"
-                        | "statement_block"
-                        | "variable_declaration"
-                        | "variable_declarator"
+                    EcmaScriptNodeKind::parse(candidate.syntax_element().kind()),
+                    Some(
+                        EcmaScriptNodeKind::AssignmentExpression
+                            | EcmaScriptNodeKind::CallExpression
+                            | EcmaScriptNodeKind::ElseClause
+                            | EcmaScriptNodeKind::ExpressionStatement
+                            | EcmaScriptNodeKind::LexicalDeclaration
+                            | EcmaScriptNodeKind::ParenthesizedExpression
+                            | EcmaScriptNodeKind::StatementBlock
+                            | EcmaScriptNodeKind::VariableDeclaration
+                            | EcmaScriptNodeKind::VariableDeclarator
+                    )
                 );
             parent = candidate.parent();
         }
@@ -1028,7 +1029,7 @@ impl Kinds {
     fn immediately_called(&self, function: Visited<'_, '_>) -> bool {
         let element = function.syntax_element();
         if element.kind_id() != self.named_expression[0]
-            || element.child(0).map(|first| first.kind()) == Some("async")
+            || element.child(0).map(|first| first.kind()) == Some(EcmaScriptKeyword::Async.as_str())
         {
             return false;
         }
@@ -1108,7 +1109,8 @@ impl Kinds {
         let id = element.kind_id();
         if [self.import, self.export].contains(&id)
             || (id == self.module_syntax.meta_property
-                && element.child(0).and_then(|first| text(first, source)) == Some("import"))
+                && element.child(0).and_then(|first| text(first, source))
+                    == Some(EcmaScriptKeyword::Import.as_str()))
         {
             facts.javascript_module_syntax = true;
             return;
@@ -1130,8 +1132,14 @@ impl Kinds {
 
     fn wrapper_name(name: Option<&str>) -> bool {
         matches!(
-            name,
-            Some("require" | "module" | "exports" | "__dirname" | "__filename")
+            name.and_then(EcmaScriptWellKnownName::parse),
+            Some(
+                EcmaScriptWellKnownName::Require
+                    | EcmaScriptWellKnownName::Module
+                    | EcmaScriptWellKnownName::Exports
+                    | EcmaScriptWellKnownName::Dirname
+                    | EcmaScriptWellKnownName::Filename
+            )
         )
     }
 
@@ -1185,7 +1193,7 @@ impl Kinds {
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let element = visited.syntax_element();
-        if element.kind() == EcmaScriptNodeKind::ClassStaticBlock.as_str() {
+        if element.kind_id() == self.scopes[6] {
             facts.static_blocks.push(byte_range(element)?);
         }
         if element.kind_id() != self.arrow
@@ -1281,7 +1289,7 @@ impl Kinds {
             object = inner.named_child(0);
         }
         let asserted = object
-            .filter(|node| node.kind() == EcmaScriptNodeKind::AsExpression.as_str())
+            .filter(|node| Some(node.kind_id()) == self.asserted)
             .and_then(|node| node.named_child(1))
             .map(|written| Self::unparenthesized(written, shapes));
         let Some((asserted, member)) = asserted
@@ -1602,8 +1610,13 @@ impl Kinds {
             || !matches!(
                 written
                     .child_by_field_id(self.name)
-                    .and_then(|name| text(name, source)),
-                Some("Partial" | "Readonly" | "Required")
+                    .and_then(|name| text(name, source))
+                    .and_then(EcmaScriptWellKnownName::parse),
+                Some(
+                    EcmaScriptWellKnownName::Partial
+                        | EcmaScriptWellKnownName::Readonly
+                        | EcmaScriptWellKnownName::Required
+                )
             )
         {
             return None;
@@ -1647,7 +1660,10 @@ impl Kinds {
                 );
                 continue;
             }
-            if matches!(text(member, source), Some("null" | "undefined")) {
+            if matches!(
+                text(member, source).and_then(EcmaScriptKeyword::parse),
+                Some(EcmaScriptKeyword::Null | EcmaScriptKeyword::Undefined)
+            ) {
                 continue;
             }
             if named.replace(member).is_some() {
@@ -1672,8 +1688,9 @@ impl Kinds {
             && matches!(
                 written
                     .child_by_field_id(self.name)
-                    .and_then(|name| text(name, source)),
-                Some("Array" | "ReadonlyArray")
+                    .and_then(|name| text(name, source))
+                    .and_then(EcmaScriptWellKnownName::parse),
+                Some(EcmaScriptWellKnownName::ArrayType | EcmaScriptWellKnownName::ReadonlyArray)
             )
         {
             let mut cursor = written.walk();
@@ -1773,7 +1790,7 @@ impl Kinds {
             return Ok(());
         };
         let shape = if callee.kind_id() == self.identifier {
-            if text(callee, source) == Some("eval") {
+            if text(callee, source) == Some(EcmaScriptWellKnownName::Eval.as_str()) {
                 let root = enclosing(visited, &self.scopes[..1])
                     .map_or(syntax_element, Visited::syntax_element);
                 facts.unsupported_bindings.push(byte_range(root)?);
@@ -1787,7 +1804,7 @@ impl Kinds {
         facts.calls.push(call(syntax_element, callee, shape)?);
         if self.type_identifier.is_none()
             && shape == StaticCallee::Direct
-            && text(callee, source) == Some("require")
+            && text(callee, source) == Some(EcmaScriptWellKnownName::Require.as_str())
             && self.argument_require(syntax_element, source)?
         {
             // Keep the call range for the checked binding join. Module statements
@@ -1805,7 +1822,8 @@ impl Kinds {
         let named_require = syntax_element
             .child_by_field_id(self.callee)
             .is_some_and(|callee| {
-                callee.kind_id() == self.identifier && text(callee, source) == Some("require")
+                callee.kind_id() == self.identifier
+                    && text(callee, source) == Some(EcmaScriptWellKnownName::Require.as_str())
             });
         let Some(arguments) = syntax_element.parent() else {
             return Ok(false);
@@ -2456,7 +2474,7 @@ impl Kinds {
             });
         }
         if let Some((call, require, export)) = self.require_shape(value)
-            && text(require, source) == Some("require")
+            && text(require, source) == Some(EcmaScriptWellKnownName::Require.as_str())
             && let Some(arguments) = call.child_by_field_id(self.arguments)
             && arguments.named_child_count() == 1
             && let Some(module) = arguments
@@ -2723,7 +2741,7 @@ impl Kinds {
             })
             .and_then(Visited::parent)
             .map(Visited::syntax_element)
-            .filter(|block| block.kind() == EcmaScriptNodeKind::StatementBlock.as_str())
+            .filter(|block| block.kind_id() == self.scopes[1])
         else {
             return Ok(());
         };

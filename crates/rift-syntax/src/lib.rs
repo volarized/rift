@@ -44,7 +44,7 @@ pub use document::{
 pub use ecmascript::{
     CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, EcmaScriptDocTag,
     EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind,
-    EcmaScriptSyntheticKind, syntax_cache_path_mode,
+    EcmaScriptSyntheticKind, EcmaScriptToken, EcmaScriptWellKnownName, syntax_cache_path_mode,
 };
 pub use html::HtmlSyntaxProvider;
 pub use javascript::JavaScriptSyntaxProvider;

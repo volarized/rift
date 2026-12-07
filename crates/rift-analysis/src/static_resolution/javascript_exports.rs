@@ -5,6 +5,8 @@ use super::{File, Target, Work};
 use crate::analyzer::module::typescript::{binding_name_from_token, folder_path};
 use rift_syntax::EcmaScriptKeyword;
 use rift_syntax::EcmaScriptLanguage;
+use rift_syntax::EcmaScriptToken;
+use rift_syntax::EcmaScriptWellKnownName;
 use rift_syntax::{
     ByteRange, JavaScriptSyntaxProvider, StaticBindingKind, SyntaxExportBinding, SyntaxExportKind,
 };
@@ -52,7 +54,7 @@ impl<'source> ExportName<'source> {
     }
 
     fn is_default(&self) -> bool {
-        self.written() == Some("default")
+        self.written() == Some(EcmaScriptKeyword::Default.as_str())
     }
 }
 
@@ -212,7 +214,7 @@ impl<'source> Exports<'_, 'source> {
                                 name == EcmaScriptKeyword::Default.as_str()
                                     || (mode == ModuleMode::Esm
                                         && literal_binding_name(file, binding, name).as_deref()
-                                            == Some("default"))
+                                            == Some(EcmaScriptKeyword::Default.as_str()))
                             }))
             })
     }
@@ -274,7 +276,9 @@ impl<'source> Exports<'_, 'source> {
                 && binding.container.is_none()
                 && binding.source.is_none()
                 && file.text(binding.range).is_some_and(|written| {
-                    written.starts_with("exports.") || written.starts_with("module.exports.")
+                    written.starts_with(EcmaScriptWellKnownName::ExportsPrefix.as_str())
+                        || written
+                            .starts_with(EcmaScriptWellKnownName::ModuleExportsPrefix.as_str())
                 })
             {
                 return true;
@@ -526,7 +530,7 @@ impl<'source> Exports<'_, 'source> {
             } if super::javascript::builtin_commonjs_name(
                 file,
                 self.modes,
-                "require",
+                EcmaScriptWellKnownName::Require.as_str(),
                 require.start,
                 work,
             ) =>
@@ -563,7 +567,7 @@ impl<'source> Exports<'_, 'source> {
             && super::javascript::builtin_commonjs_name(
                 file,
                 self.modes,
-                "require",
+                EcmaScriptWellKnownName::Require.as_str(),
                 require.start,
                 work,
             ))
@@ -614,7 +618,7 @@ impl<'source> Exports<'_, 'source> {
                 super::javascript::builtin_commonjs_name(
                     file,
                     self.modes,
-                    "require",
+                    EcmaScriptWellKnownName::Require.as_str(),
                     require.start,
                     work,
                 ) && file
@@ -736,7 +740,8 @@ impl<'source> Exports<'_, 'source> {
                 };
                 stars.push(ExportStar {
                     module,
-                    replaces_module: written.starts_with("module.exports"),
+                    replaces_module: written
+                        .starts_with(EcmaScriptWellKnownName::ModuleExports.as_str()),
                     settled,
                     conditional: value == ModuleValue::Forward && values.modules.len() > 1,
                 });
@@ -1517,11 +1522,11 @@ impl<'source> File<'source> {
                 super::Binding::Missing
             ) {
                 if receiver == member.receiver
-                    && self.text(receiver) == Some("module")
+                    && self.text(receiver) == Some(EcmaScriptWellKnownName::Module.as_str())
                     && self
                         .written_key(member)
                         .and_then(literal_contents)
-                        .is_none_or(|key| key == EcmaScriptKeyword::Exports.as_str())
+                        .is_none_or(|key| key == EcmaScriptWellKnownName::Exports.as_str())
                 {
                     self.module_value.writes.push(range.start);
                 }
@@ -1748,8 +1753,8 @@ impl<'source> File<'source> {
     ) -> Option<()> {
         let Some(name) = self.text(member.receiver).and_then(|receiver| {
             receiver
-                .strip_prefix("module.exports.")
-                .or_else(|| receiver.strip_prefix("exports."))
+                .strip_prefix(EcmaScriptWellKnownName::ModuleExportsPrefix.as_str())
+                .or_else(|| receiver.strip_prefix(EcmaScriptWellKnownName::ExportsPrefix.as_str()))
                 .filter(|name| !name.contains(['.', '[', '(']))
         }) else {
             return Some(());
@@ -1802,9 +1807,11 @@ impl<'source> File<'source> {
         let receiver = self.text(member.receiver)?;
         let name = member.member.and_then(|range| self.text(range));
         let slot = match receiver {
-            "exports" => name.map_or(ExportSlot::Unknown, ExportSlot::Named),
-            "module" => match name {
-                Some("exports") => ExportSlot::Default,
+            text if EcmaScriptWellKnownName::Exports.matches(text) => {
+                name.map_or(ExportSlot::Unknown, ExportSlot::Named)
+            }
+            text if EcmaScriptWellKnownName::Module.matches(text) => match name {
+                Some(text) if EcmaScriptWellKnownName::Exports.matches(text) => ExportSlot::Default,
                 None => ExportSlot::Unknown,
                 _ => return None,
             },
@@ -1831,8 +1838,9 @@ impl<'source> File<'source> {
     /// The name written as the key of `exports[key]` or `module.exports[key]`.
     fn javascript_export_key(&self, member: &rift_syntax::StaticMember) -> Option<&'source str> {
         if !matches!(
-            self.text(member.receiver),
-            Some("exports" | "module.exports")
+            self.text(member.receiver)
+                .and_then(EcmaScriptWellKnownName::parse),
+            Some(EcmaScriptWellKnownName::Exports | EcmaScriptWellKnownName::ModuleExports)
         ) {
             return None;
         }
@@ -1852,7 +1860,11 @@ impl<'source> File<'source> {
                     start: 0,
                     end: target.symbol.item_range.start,
                 })
-                .is_some_and(|before| before.trim_end().ends_with("const"))
+                .is_some_and(|before| {
+                    before
+                        .trim_end()
+                        .ends_with(EcmaScriptKeyword::Const.as_str())
+                })
             && self.is_symbol_initializer(target)
     }
 
@@ -1908,7 +1920,9 @@ impl<'source> File<'source> {
             start: property.symbol.item_range.end,
             end: literal.end,
         })
-        .is_some_and(|later| !later.contains("...") && !later.contains('['))
+        .is_some_and(|later| {
+            !later.contains(EcmaScriptToken::Spread.as_str()) && !later.contains('[')
+        })
     }
 
     /// Whether no write through `exports` can give the export `name` a second value.
@@ -1956,12 +1970,12 @@ impl<'source> File<'source> {
         member: &rift_syntax::StaticMember,
     ) -> Option<(rift_syntax::ByteRange, ExportSlot<'source>)> {
         let parent = self.members.get(&member.receiver).copied().flatten()?;
-        if self.text(parent.receiver)? != EcmaScriptKeyword::Module.as_str() {
+        if self.text(parent.receiver)? != EcmaScriptWellKnownName::Module.as_str() {
             return None;
         }
         let name = parent.member.and_then(|range| self.text(range));
         let slot = match name {
-            Some("exports") => member
+            Some(text) if EcmaScriptWellKnownName::Exports.matches(text) => member
                 .member
                 .and_then(|range| self.text(range))
                 .map_or(ExportSlot::Unknown, ExportSlot::Named),
@@ -2047,8 +2061,13 @@ impl<'source> File<'source> {
             return true;
         };
         // Only a whole leading name is the module's own object, not `exportsApi`.
-        if written.starts_with("Object.defineProperty(")
-            || ["exports", "module.exports"].iter().any(|name| {
+        if written.starts_with(EcmaScriptWellKnownName::ObjectDefinePropertyCall.as_str())
+            || [
+                EcmaScriptWellKnownName::Exports.as_str(),
+                EcmaScriptWellKnownName::ModuleExports.as_str(),
+            ]
+            .iter()
+            .any(|name| {
                 written.strip_prefix(name).is_some_and(|rest| {
                     !rest.starts_with(|next: char| {
                         next.is_alphanumeric() || matches!(next, '_' | '$')
@@ -2176,11 +2195,13 @@ impl File<'_> {
 
 pub(super) fn matches_export_form(source: &str, mode: ModuleMode) -> bool {
     let source = source.trim_start();
-    let esm = source.strip_prefix("export").is_some_and(|rest| {
-        rest.starts_with(|character: char| {
-            character.is_whitespace() || matches!(character, '{' | '*' | '/')
-        })
-    });
+    let esm = source
+        .strip_prefix(EcmaScriptKeyword::Export.as_str())
+        .is_some_and(|rest| {
+            rest.starts_with(|character: char| {
+                character.is_whitespace() || matches!(character, '{' | '*' | '/')
+            })
+        });
     match mode {
         ModuleMode::Esm => esm,
         ModuleMode::CommonJs => !esm,

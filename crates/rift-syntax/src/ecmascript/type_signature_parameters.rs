@@ -401,7 +401,7 @@ pub(super) fn append_mapped_types(
     let owners = symbols
         .iter()
         .filter(|symbol| {
-            symbol.syntax_element_kind == Some("type_alias_declaration")
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::TypeAliasDeclaration.as_str())
                 && names.get(symbol.qualified_name.as_str()) == Some(&1)
         })
         .map(|symbol| (symbol.item_range, symbol.qualified_name.as_str()))

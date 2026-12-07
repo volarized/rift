@@ -9,6 +9,8 @@
 //! holds for the JavaScript grammar only.
 
 use crate::EcmaScriptNodeKind;
+use crate::EcmaScriptToken;
+use crate::EcmaScriptWellKnownName;
 use crate::{EcmaScriptDocTag, EcmaScriptKeyword};
 use rift_error::RiftError;
 use tree_sitter::Node;
@@ -49,7 +51,9 @@ impl Kinds {
             return Ok(());
         }
         let range = byte_range(comment)?;
-        let Some(text) = range_text(source, range).filter(|text| text.starts_with("/**")) else {
+        let Some(text) = range_text(source, range)
+            .filter(|text| text.starts_with(EcmaScriptToken::JsDocOpen.as_str()))
+        else {
             return Ok(());
         };
         documentation.pending = Some(range);
@@ -256,7 +260,7 @@ fn adjacent(source: &str, from: u64, to: u64) -> bool {
                 character.is_whitespace()
                     || character.is_alphanumeric()
                     || matches!(character, '_' | '$' | '.' | '=' | ':')
-            }) && !code.contains("=>")
+            }) && !code.contains(EcmaScriptToken::Arrow.as_str())
         })
     })
 }
@@ -288,14 +292,16 @@ fn element_type(source: &str, written: ByteRange) -> Option<ByteRange> {
         ) {
             continue;
         }
-        let (inner, inner_at) = if let Some(inner) = trimmed.strip_suffix("[]") {
+        let (inner, inner_at) = if let Some(inner) =
+            trimmed.strip_suffix(EcmaScriptToken::ArraySuffix.as_str())
+        {
             (inner.trim(), at)
         } else {
             let open = trimmed.find('<')?;
             let head = trimmed[..open].trim_end_matches('.');
             if !matches!(
-                EcmaScriptKeyword::parse(head),
-                Some(EcmaScriptKeyword::ArrayType | EcmaScriptKeyword::ReadonlyArray)
+                EcmaScriptWellKnownName::parse(head),
+                Some(EcmaScriptWellKnownName::ArrayType | EcmaScriptWellKnownName::ReadonlyArray)
             ) {
                 return None;
             }
@@ -436,7 +442,7 @@ fn named_type(source: &str, written: ByteRange) -> Option<ByteRange> {
 fn type_import(source: &str, written: ByteRange) -> Option<(ByteRange, ByteRange)> {
     let text = range_text(source, written)?;
     let leading = text.len() - text.trim_start().len();
-    let rest = text[leading..].strip_prefix("import")?;
+    let rest = text[leading..].strip_prefix(EcmaScriptNodeKind::Import.as_str())?;
     let open = rest.find('(')?;
     if !rest[..open].trim().is_empty() {
         return None;

@@ -160,7 +160,14 @@ fn contextual_names(
             return None;
         }
         let kind = node.kind();
-        if matches!(kind, "export_clause" | "export_specifier" | "ERROR") {
+        if matches!(
+            EcmaScriptNodeKind::parse(kind),
+            Some(
+                EcmaScriptNodeKind::ExportClause
+                    | EcmaScriptNodeKind::ExportSpecifier
+                    | EcmaScriptNodeKind::Error
+            )
+        ) {
             let first = pending.len();
             for child in node.children(&mut cursor) {
                 budget.consume().ok()?;
@@ -168,15 +175,24 @@ fn contextual_names(
             }
             pending[first..].reverse();
         } else if !node.is_missing() && !node.is_extra() {
-            if matches!(kind, "," | "}") {
+            if matches!(
+                EcmaScriptNodeKind::parse(kind),
+                Some(EcmaScriptNodeKind::Comma | EcmaScriptNodeKind::CloseBrace)
+            ) {
                 names.extend(name.take());
             }
             name = (after_separator
-                && matches!(kind, "type" | "typeof")
+                && matches!(
+                    EcmaScriptNodeKind::parse(kind),
+                    Some(EcmaScriptNodeKind::Type | EcmaScriptNodeKind::Typeof)
+                )
                 && !node.is_named()
                 && source.get(node.byte_range()) == Some(kind))
             .then_some(node.start_byte());
-            after_separator = matches!(kind, "{" | ",");
+            after_separator = matches!(
+                EcmaScriptNodeKind::parse(kind),
+                Some(EcmaScriptNodeKind::OpenBrace | EcmaScriptNodeKind::Comma)
+            );
         }
     }
     Some(())
@@ -198,10 +214,12 @@ fn open_before_first_error(root: Node<'_>) -> Option<u64> {
                 return open.last().copied().flatten();
             }
             if node.child_count() == 0 {
-                match node.kind() {
-                    "{" => open.push(Some(node.start_byte() as u64)),
-                    "${" => open.push(None),
-                    "}" => {
+                match EcmaScriptNodeKind::parse(node.kind()) {
+                    Some(EcmaScriptNodeKind::OpenBrace) => {
+                        open.push(Some(node.start_byte() as u64));
+                    }
+                    Some(EcmaScriptNodeKind::TemplateSubstitution) => open.push(None),
+                    Some(EcmaScriptNodeKind::CloseBrace) => {
                         open.pop();
                     }
                     _ => {}

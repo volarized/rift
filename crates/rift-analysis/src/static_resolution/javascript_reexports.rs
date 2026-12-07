@@ -1,5 +1,6 @@
 //! Admits ECMAScript re-export declarations before graph normalization.
 
+use rift_syntax::EcmaScriptWellKnownName;
 pub(super) mod directory;
 
 use directory::{Directory, Row};
@@ -452,8 +453,15 @@ fn commonjs_forward<'source>(
     let local = export.local?;
     let exported = file.text(export.exported?)?;
     if matches!(
-        exported,
-        "__proto__" | "prototype" | "name" | "length" | "arguments" | "caller"
+        EcmaScriptWellKnownName::parse(exported),
+        Some(
+            EcmaScriptWellKnownName::Proto
+                | EcmaScriptWellKnownName::Prototype
+                | EcmaScriptWellKnownName::Name
+                | EcmaScriptWellKnownName::Length
+                | EcmaScriptWellKnownName::Arguments
+                | EcmaScriptWellKnownName::Caller
+        )
     ) {
         return None;
     }
@@ -480,7 +488,13 @@ fn commonjs_forward<'source>(
         .binary_search(&binding.name)
         .is_ok()
         && !file.javascript_binding_reassigned(binding)
-        && builtin_commonjs_name(file, resolver.modes, "require", require.start, work))
+        && builtin_commonjs_name(
+            file,
+            resolver.modes,
+            EcmaScriptWellKnownName::Require.as_str(),
+            require.start,
+            work,
+        ))
     .then_some((exported, file.text(module)?))
 }
 

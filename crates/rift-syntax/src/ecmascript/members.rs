@@ -1,5 +1,6 @@
 //! Callable property assignments whose receiver has an unambiguous lexical binding.
 
+use crate::EcmaScriptWellKnownName;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -58,15 +59,17 @@ impl<'source> Bindings<'source> {
                 if let Some((receiver, property)) = property
                     .zip(members.get(&member.receiver))
                     .and_then(|(property, base)| {
-                        (base.member.and_then(|name| text(source, name)) == Some("prototype"))
-                            .then_some((text(source, base.receiver)?, property))
+                        (base.member.and_then(|name| text(source, name))
+                            == Some(EcmaScriptWellKnownName::Prototype.as_str()))
+                        .then_some((text(source, base.receiver)?, property))
                     })
                 {
                     *prototype_writes
                         .entry((receiver, property))
                         .or_insert(0_usize) += 1;
                 }
-                if (property.is_none() || property == Some("prototype"))
+                if (property.is_none()
+                    || property == Some(EcmaScriptWellKnownName::Prototype.as_str()))
                     && let Some(name) = text(source, member.receiver)
                 {
                     replaced.insert(name);
@@ -122,7 +125,7 @@ impl<'source> Bindings<'source> {
         }
         let (binding, target) = self.lexical_owner(method.visited, name)?;
         let target = &symbols[target];
-        (target.syntax_element_kind == Some("function_declaration")
+        (target.syntax_element_kind == Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
             && target.kinds.contains(&SymbolKind::Callable)
             && binding.available_from <= extract::byte_range(method.assignment).ok()?.start)
             .then_some(binding.name)
@@ -198,7 +201,7 @@ fn member_function<'walk, 'tree>(
     let prototype = object.kind_id() == kinds.member_expression;
     let receiver = if prototype {
         let property = kinds.child(object, EcmaScriptGrammarField::Property)?;
-        if source.get(property.byte_range()) != Some("prototype") {
+        if source.get(property.byte_range()) != Some(EcmaScriptWellKnownName::Prototype.as_str()) {
             return None;
         }
         kinds.child(object, EcmaScriptGrammarField::Object)?
@@ -296,7 +299,7 @@ fn this_owner(
         }
         // An arrow function keeps the surrounding `this`, so the walk passes it. Computed
         // field and method names keep it too; their class receiver applies only outside the key.
-        let initializer = kinds.symbol_kind(element) == Some(EcmaScriptSymbolKind::Field)
+        let initializer = kinds.symbol_kind(element) == Some(EcmaScriptSymbolKind::ClassProperty)
             && kinds
                 .child(element, EcmaScriptGrammarField::Value)
                 .is_some_and(|value| {
@@ -797,7 +800,7 @@ fn method_declaration(
     let symbol_kind = if inline_callable || named_callable {
         EcmaScriptSymbolKind::Method
     } else {
-        EcmaScriptSymbolKind::Field
+        EcmaScriptSymbolKind::ClassProperty
     };
     let body_range = if inline_callable {
         function
@@ -856,7 +859,7 @@ fn method(
         declaration_ordinal: 0,
         container: Some(container),
         kind: declaration.kind,
-        syntax_element_kind: Some("assignment_expression"),
+        syntax_element_kind: Some(EcmaScriptNodeKind::AssignmentExpression.as_str()),
         kinds: declaration.kinds,
         visibility: None,
         range: ByteRange {

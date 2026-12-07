@@ -1,5 +1,6 @@
 //! Proves when the TypeScript parser's errors are solely authored variance modifiers.
 
+use crate::EcmaScriptKeyword;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tree_sitter::{Node, Parser};
@@ -122,10 +123,12 @@ fn parameter_errors(
     candidates: &mut BTreeMap<Span, Modifiers>,
 ) -> bool {
     let mut cursor = list.walk();
-    for boundary in list
-        .children(&mut cursor)
-        .filter(|child| matches!(child.kind(), "<" | ",") && !child.is_missing())
-    {
+    for boundary in list.children(&mut cursor).filter(|child| {
+        matches!(
+            EcmaScriptNodeKind::parse(child.kind()),
+            Some(EcmaScriptNodeKind::LessThan | EcmaScriptNodeKind::Comma)
+        ) && !child.is_missing()
+    }) {
         let Some((modifiers, name)) = prefix(source, boundary.end_byte(), list.end_byte()) else {
             continue;
         };
@@ -150,18 +153,26 @@ fn prefix(source: &str, start: usize, end: usize) -> Option<(Modifiers, Span)> {
     let bytes = source.as_bytes().get(..end)?;
     let first = identifier(bytes, start)?;
     let keyword = source.get(first.0..first.1)?;
-    if !matches!(keyword, "in" | "out") {
+    if !matches!(
+        EcmaScriptKeyword::parse(keyword),
+        Some(EcmaScriptKeyword::In | EcmaScriptKeyword::Out)
+    ) {
         return None;
     }
     let next = identifier(bytes, first.1)?;
-    let second = (keyword == "in" && source.get(next.0..next.1) == Some("out")).then_some(next);
+    let second = (keyword == EcmaScriptKeyword::In.as_str()
+        && source.get(next.0..next.1) == Some(EcmaScriptKeyword::Out.as_str()))
+    .then_some(next);
     let name = if second.is_some() {
         identifier(bytes, next.1)?
     } else {
         next
     };
-    (!matches!(source.get(name.0..name.1)?, "in" | "out" | "extends"))
-        .then_some((Modifiers(first, second), name))
+    (!matches!(
+        EcmaScriptKeyword::parse(source.get(name.0..name.1)?),
+        Some(EcmaScriptKeyword::In | EcmaScriptKeyword::Out | EcmaScriptKeyword::Extends)
+    ))
+    .then_some((Modifiers(first, second), name))
 }
 
 fn identifier(bytes: &[u8], start: usize) -> Option<Span> {

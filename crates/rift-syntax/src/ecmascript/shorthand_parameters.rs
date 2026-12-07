@@ -54,7 +54,8 @@ pub(super) fn capture(
         };
         if !properties.iter().all(|property| {
             property.kind == EcmaScriptSymbolKind::Property.as_str()
-                && property.syntax_element_kind == Some("shorthand_property_identifier")
+                && property.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::ShorthandPropertyIdentifier.as_str())
                 && property.container.as_deref() == Some(container)
         }) {
             continue;
