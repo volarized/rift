@@ -380,7 +380,10 @@ pub(super) fn prepare(
     let established_explicit = opaque_file
         || !facts.unsupported_bindings().is_empty()
         || !facts.rust_textual_macro_calls().is_empty()
-        || !facts.rust_macro_barriers().is_empty();
+        || facts
+            .rust_macro_barriers()
+            .iter()
+            .any(|barrier| barrier.expands);
     let scopes = (!opaque_file)
         .then(|| opaque_macro_scopes(elements, symbols, facts, has_errors))
         .flatten();
@@ -430,7 +433,14 @@ fn opaque_macro_scopes(
     {
         return None;
     }
-    hazards.extend(facts.rust_macro_barriers().iter().map(|(_, scope)| *scope));
+    // Module loading changes only the textual macro scope, whose calls are hazards above.
+    hazards.extend(
+        facts
+            .rust_macro_barriers()
+            .iter()
+            .filter(|barrier| barrier.expands)
+            .map(|barrier| barrier.scope),
+    );
     if hazards.is_empty() {
         return Some(Vec::new());
     }

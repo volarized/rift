@@ -72,7 +72,7 @@ pub use static_analysis::{
     StaticDeclaredReturn, StaticFacts, StaticFactsParts, StaticFunctionContext, StaticInherentImpl,
     StaticMember, StaticMemberAlias, StaticMemberCallback, StaticMemberCopy, StaticParameter,
     StaticPythonInitializer, StaticPythonInitializerField, StaticReexport, StaticReference,
-    StaticRustFieldSite, StaticRustGenericReference, StaticRustMacroCall,
+    StaticRustFieldSite, StaticRustGenericReference, StaticRustMacroBarrier, StaticRustMacroCall,
     StaticRustMacroDefinition, StaticRustUse, StaticRustValueRead, StaticTypeUnionBranch,
 };
 pub use toml::TomlSyntaxProvider;
