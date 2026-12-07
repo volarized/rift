@@ -990,6 +990,7 @@ impl SyntaxFacts {
     pub fn with_rust_macro_items(mut self, methods: Vec<SyntaxSymbol>) -> Self {
         self.symbols.extend(methods);
         self.symbols.sort_by_key(|symbol| symbol.item_range.start);
+        number_declarations(&mut self.symbols);
         self
     }
 

@@ -29,6 +29,7 @@ mod rust_attributes;
 mod rust_guard;
 mod rust_implementations;
 mod rust_local_bindings;
+mod rust_macro_variants;
 mod rust_module_declarations;
 mod rust_root_imports;
 mod rust_thread_locals;
