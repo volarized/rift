@@ -18,8 +18,8 @@ use crate::ModulePlacementInput;
 
 pub(super) mod configuration;
 mod implementations;
-mod macro_enums;
 mod macro_methods;
+mod macro_types;
 mod macros;
 mod module_sources;
 mod reexports;
@@ -232,12 +232,12 @@ fn retain_file_declarations(
     let declared = file_anchors(input, file.syntax, namespace, admitted);
     let mut declared = super::retain_valid_declarations(input, file, declared);
     let mut retained = thread_locals::retain(input, namespace, file, statics, &mut declared);
-    let enums = macro_enums::collect(file, configuration, input.syntax());
-    retained.extend(macro_enums::retain(
+    let types = macro_types::collect(file, configuration, input.syntax());
+    retained.extend(macro_types::retain(
         input,
         namespace,
         file,
-        enums,
+        types,
         &mut declared,
     ));
     if !retained.is_empty() {

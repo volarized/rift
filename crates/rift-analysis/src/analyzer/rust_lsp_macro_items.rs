@@ -1842,7 +1842,7 @@ mod tests {
     const SOURCE: &str = r"
 pub mod api {
     macro_rules! define_type {
-        ($name:ident) => { pub struct $name { generated: u8 } };
+        ($name:ident $(,)?) => { pub struct $name { generated: u8 } };
     }
     define_type!(Produced);
     pub fn make() -> Produced { Produced { generated: 7 } }
@@ -2227,7 +2227,7 @@ use support::define;
 define!(Bare);
 support::define!(Qualified);
 pub mod shadow {
-    macro_rules! define { ($name:ident) => { pub struct $name; }; }
+    macro_rules! define { ($name:ident $(,)?) => { pub struct $name; }; }
     define!(Shadowed);
     support::define!(StillQualified);
 }

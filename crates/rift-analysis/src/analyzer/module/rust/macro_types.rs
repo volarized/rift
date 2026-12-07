@@ -1,16 +1,20 @@
-//! Enum declarations from a selected local identifier repetition, with original name tokens.
+//! Nominal types from a selected local identifier rule, with original name tokens.
+//!
+//! One path expands a same-file `macro_rules!` arm that takes one identifier or an identifier
+//! repetition and emits enums or structs. Generated names point at the written argument or the
+//! arm token; no generated body is attributed to an authored span.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::{SymbolFqdn, SymbolPath};
 use rift_syntax::{
     ByteRange, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind, RustSyntaxProvider,
-    SyntaxLimits, SyntaxProvider, SyntaxSource, SyntaxSymbol,
+    SyntaxElement, SyntaxLimits, SyntaxProvider, SyntaxSource, SyntaxSymbol,
 };
 
 use super::super::SelectedFile;
 use super::configuration::Configuration;
-use super::macros::{consume, group, inert_attribute, module_shadows_macros, text_range};
+use super::macros::{consume, group, inert_attribute, text_range};
 
 type Token<'a> = (ByteRange, &'a str);
 
@@ -27,8 +31,10 @@ fn tokens(source: &str, range: ByteRange, limits: SyntaxLimits) -> Option<Vec<To
     .then_some(result)
 }
 
+#[derive(Clone)]
 struct Rule<'a> {
     variable: &'a str,
+    repeated: bool,
     output: Vec<Token<'a>>,
     trailing: bool,
     separator: Option<&'a str>,
@@ -48,6 +54,9 @@ fn rule<'a>(tokens: &[Token<'a>], name: &str) -> Option<Rule<'a>> {
     let mut pattern = group(&mut arm, "(", ")")?;
     if !consume(&mut pattern, &["$"]) {
         return None;
+    }
+    if let [variable, ":", RustKeyword::IDENT] = pattern {
+        return single(tokens, &values, arm, variable);
     }
     let ["$", variable, ":", RustKeyword::IDENT] = group(&mut pattern, "(", ")")? else {
         return None;
@@ -78,6 +87,7 @@ fn rule<'a>(tokens: &[Token<'a>], name: &str) -> Option<Rule<'a>> {
     }
     Some(Rule {
         variable,
+        repeated: true,
         output: tokens
             .get(start..start.checked_add(output.len())?)?
             .to_vec(),
@@ -87,12 +97,48 @@ fn rule<'a>(tokens: &[Token<'a>], name: &str) -> Option<Rule<'a>> {
     })
 }
 
+/// Reads the output of an arm whose matcher is one `$variable:ident`.
+fn single<'a>(
+    tokens: &[Token<'a>],
+    values: &[&str],
+    mut arm: &[&str],
+    variable: &'a str,
+) -> Option<Rule<'a>> {
+    if !consume(&mut arm, &["=", ">"]) {
+        return None;
+    }
+    let start = values.len().checked_sub(arm.len())?;
+    let output = group(&mut arm, "{", "}")?;
+    if !arm.is_empty() && arm != [";"] {
+        return None;
+    }
+    Some(Rule {
+        variable,
+        repeated: false,
+        output: tokens
+            .get(start..start.checked_add(output.len())?)?
+            .to_vec(),
+        trailing: false,
+        separator: None,
+        at_least_one: true,
+    })
+}
+
 fn expand<'a>(rule: &Rule<'a>, arguments: &[Token<'a>], limit: usize) -> Option<Vec<Token<'a>>> {
     let mut result = Vec::new();
     let mut index = 0;
     while index < rule.output.len() {
         let token = rule.output[index];
-        if token.1 == "$" {
+        if token.1 == "$" && !rule.repeated {
+            let [argument] = arguments else {
+                return None;
+            };
+            if rule.output.get(index + 1)?.1 != rule.variable {
+                return None;
+            }
+            result.push(*argument);
+            index += 2;
+        } else if token.1 == "$" {
             let rest = &rule.output[index + 1..];
             let values = rest.iter().map(|(_, text)| *text).collect::<Vec<_>>();
             let mut tail = values.as_slice();
@@ -147,6 +193,7 @@ fn expand<'a>(rule: &Rule<'a>, arguments: &[Token<'a>], limit: usize) -> Option<
 fn declarations(
     file: &SelectedFile<'_>,
     output: &[Token<'_>],
+    module: &[&str],
     limits: SyntaxLimits,
 ) -> Option<Vec<SyntaxSymbol>> {
     let mut source = String::new();
@@ -189,10 +236,24 @@ fn declarations(
     }
     let mut result = Vec::new();
     for symbol in document.symbols() {
-        if !matches!(symbol.kind, RustSymbolKind::ENUM | RustSymbolKind::VARIANT) {
+        if !matches!(
+            symbol.kind,
+            RustSymbolKind::ENUM
+                | RustSymbolKind::VARIANT
+                | RustSymbolKind::STRUCT
+                | RustSymbolKind::FIELD
+        ) {
             return None;
         }
         let mut symbol = symbol.clone();
+        if !module.is_empty() {
+            let module = module.join("::");
+            symbol.qualified_name = format!("{module}::{}", symbol.qualified_name);
+            symbol.container = Some(symbol.container.map_or_else(
+                || module.clone(),
+                |container| format!("{module}::{container}"),
+            ));
+        }
         let range = *provenance.get(&symbol.name_range?)?;
         symbol.range = range;
         symbol.item_range = range;
@@ -211,6 +272,7 @@ fn invocation<'a>(
     file: &SelectedFile<'a>,
     range: ByteRange,
     definitions: &BTreeMap<&str, Option<Rule<'a>>>,
+    module: &[&str],
     limits: SyntaxLimits,
     budget: &mut usize,
 ) -> Option<Vec<SyntaxSymbol>> {
@@ -258,16 +320,19 @@ fn invocation<'a>(
             index += 1;
         }
     }
+    if !rule.repeated && arguments.len() != 1 {
+        return None;
+    }
     let output = expand(rule, &arguments, *budget)?;
     *budget = budget.checked_sub(output.len())?;
-    declarations(file, &output, limits)
+    declarations(file, &output, module, limits)
 }
 
 pub(super) fn collect(
     file: &SelectedFile<'_>,
     configuration: &Configuration<'_>,
     limits: SyntaxLimits,
-) -> Vec<SyntaxSymbol> {
+) -> Vec<Generated> {
     if !file.source.contains(RustKeyword::MACRO_RULES)
         || file.syntax.has_errors()
         || file.syntax.left_out_declaration_count() != 0
@@ -283,90 +348,165 @@ pub(super) fn collect(
     ) else {
         return Vec::new();
     };
-    let mut definitions = BTreeMap::new();
-    let mut result = Vec::new();
-    let mut attributes = Vec::new();
-    let mut symbols = file.syntax.symbols();
-    let mut invocations = file.syntax.macro_invocations().unwrap_or_default();
-    let mut budget = limits.syntax_elements_max();
-    for (index, row) in document
-        .syntax_elements()
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| row.parent == Some(0))
-    {
-        if matches!(row.kind, K::LINE_COMMENT | K::BLOCK_COMMENT) {
-            continue;
-        }
-        if row.kind == K::ATTRIBUTE_ITEM {
-            attributes.push(row.range);
-            continue;
-        }
-        let has_attributes = !attributes.is_empty();
-        let plain = attributes
-            .iter()
-            .all(|range| inert_attribute(file.source, *range));
-        attributes.clear();
-        if row.kind == K::MOD_ITEM
-            && module_shadows_macros(document.syntax_elements(), index, has_attributes)
-        {
-            definitions.clear();
-            continue;
-        }
-        if row.kind == K::MACRO_DEFINITION {
-            symbols = &symbols
-                [symbols.partition_point(|symbol| symbol.item_range.start < row.range.start)..];
-            let Some(name) = symbols
-                .first()
-                .filter(|symbol| symbol.item_range == row.range)
-                .map(|symbol| symbol.name.as_str())
-            else {
-                definitions.clear();
-                continue;
-            };
-            let checked = (plain
-                && configuration.admitted(file.syntax, file.source, row.range) == Some(true))
-            .then(|| tokens(file.source, row.range, limits).and_then(|tokens| rule(&tokens, name)))
-            .flatten();
-            definitions.insert(name, checked);
-        } else if matches!(row.kind, K::MACRO_INVOCATION | K::EXPRESSION_STATEMENT) {
-            if definitions.is_empty() {
-                continue;
-            }
-            invocations = &invocations
-                [invocations.partition_point(|(range, _, _)| range.start < row.range.start)..];
-            let site = invocations
-                .first()
-                .filter(|(range, _, _)| row.range.encloses(*range))
-                .map(|(range, _, _)| *range);
-            let generated = site
-                .filter(|_| plain)
-                .filter(|range| {
-                    configuration.admitted(file.syntax, file.source, *range) == Some(true)
-                })
-                .and_then(|range| invocation(file, range, &definitions, limits, &mut budget));
-            if let Some(generated) = generated {
-                result.extend(generated);
-            } else {
-                definitions.clear();
-            }
+    let rows = document.syntax_elements();
+    let mut children = vec![Vec::new(); rows.len()];
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(parent) = row.parent {
+            children[parent].push(index);
         }
     }
+    let mut scan = Scan {
+        file,
+        configuration,
+        limits,
+        rows,
+        children: &children,
+        symbols: file.syntax.symbols(),
+        budget: limits.syntax_elements_max(),
+        result: Vec::new(),
+    };
+    scan.items(0, &mut Vec::new(), BTreeMap::new());
     let mut seen = BTreeSet::new();
-    if result
+    if scan
+        .result
         .iter()
-        .any(|symbol| !seen.insert(&symbol.qualified_name))
+        .any(|(_, symbol)| !seen.insert(&symbol.qualified_name))
     {
         return Vec::new();
     }
-    result
+    scan.result
+}
+
+/// A generated declaration with the count of inline module names leading its qualified name.
+pub(super) type Generated = (usize, SyntaxSymbol);
+
+/// Source-order cursors over one file while macro definitions follow their textual scope.
+struct Scan<'a, 'file> {
+    file: &'file SelectedFile<'a>,
+    configuration: &'file Configuration<'file>,
+    limits: SyntaxLimits,
+    rows: &'file [SyntaxElement],
+    children: &'file [Vec<usize>],
+    symbols: &'a [SyntaxSymbol],
+    budget: usize,
+    result: Vec<Generated>,
+}
+
+impl<'a> Scan<'a, '_> {
+    /// Visits the items of one module body; an inline module sees the definitions before it.
+    fn items(
+        &mut self,
+        list: usize,
+        module: &mut Vec<&'a str>,
+        mut definitions: BTreeMap<&'a str, Option<Rule<'a>>>,
+    ) {
+        let (file, rows, children) = (self.file, self.rows, self.children);
+        let mut attributes = Vec::new();
+        for &index in &children[list] {
+            let row = &rows[index];
+            if matches!(row.kind, K::LINE_COMMENT | K::BLOCK_COMMENT) {
+                continue;
+            }
+            if row.kind == K::ATTRIBUTE_ITEM {
+                attributes.push(row.range);
+                continue;
+            }
+            let has_attributes = !attributes.is_empty();
+            let plain = attributes
+                .iter()
+                .all(|range| inert_attribute(file.source, *range));
+            attributes.clear();
+            if row.kind == K::MOD_ITEM {
+                if has_attributes {
+                    definitions.clear();
+                } else if let Some(body) = self.module_body(index) {
+                    let Some(name) = children[index]
+                        .iter()
+                        .find(|&&child| rows[child].kind == K::IDENTIFIER)
+                        .and_then(|&child| text_range(file.source, rows[child].range))
+                    else {
+                        definitions.clear();
+                        continue;
+                    };
+                    module.push(name);
+                    self.items(body, module, definitions.clone());
+                    module.pop();
+                }
+            } else if row.kind == K::MACRO_DEFINITION {
+                self.symbols = &self.symbols[self
+                    .symbols
+                    .partition_point(|symbol| symbol.item_range.start < row.range.start)..];
+                let Some(name) = self
+                    .symbols
+                    .first()
+                    .filter(|symbol| symbol.item_range == row.range)
+                    .map(|symbol| symbol.name.as_str())
+                else {
+                    definitions.clear();
+                    continue;
+                };
+                let checked = (plain && self.admitted(row.range))
+                    .then(|| {
+                        tokens(file.source, row.range, self.limits)
+                            .and_then(|tokens| rule(&tokens, name))
+                    })
+                    .flatten();
+                definitions.insert(name, checked);
+            } else if matches!(row.kind, K::MACRO_INVOCATION | K::EXPRESSION_STATEMENT) {
+                if definitions.is_empty() {
+                    continue;
+                }
+                let site = if row.kind == K::MACRO_INVOCATION {
+                    Some(row.range)
+                } else {
+                    children[index]
+                        .iter()
+                        .map(|&child| &rows[child])
+                        .find(|child| child.kind == K::MACRO_INVOCATION)
+                        .map(|child| child.range)
+                };
+                let generated = site
+                    .filter(|range| plain && self.admitted(*range))
+                    .and_then(|range| {
+                        invocation(
+                            file,
+                            range,
+                            &definitions,
+                            module,
+                            self.limits,
+                            &mut self.budget,
+                        )
+                    });
+                if let Some(generated) = generated {
+                    let depth = module.len();
+                    self.result
+                        .extend(generated.into_iter().map(|symbol| (depth, symbol)));
+                } else {
+                    definitions.clear();
+                }
+            }
+        }
+    }
+
+    fn module_body(&self, index: usize) -> Option<usize> {
+        self.children[index]
+            .iter()
+            .copied()
+            .find(|&child| self.rows[child].kind == K::DECLARATION_LIST)
+    }
+
+    fn admitted(&self, range: ByteRange) -> bool {
+        self.configuration
+            .admitted(self.file.syntax, self.file.source, range)
+            == Some(true)
+    }
 }
 
 pub(super) fn retain(
     input: &crate::ModulePlacementInput<'_>,
     namespace: &[String],
     file: &SelectedFile<'_>,
-    symbols: Vec<SyntaxSymbol>,
+    symbols: Vec<Generated>,
     declared: &mut BTreeMap<String, SymbolFqdn>,
 ) -> Vec<SyntaxSymbol> {
     let written = file
@@ -378,20 +518,16 @@ pub(super) fn retain(
         .collect::<BTreeSet<_>>();
     if symbols
         .iter()
-        .any(|generated| written.contains(generated.qualified_name.as_str()))
+        .any(|(_, generated)| written.contains(generated.qualified_name.as_str()))
     {
         return Vec::new();
     }
     let mut retained = Vec::new();
-    for symbol in symbols {
-        let path = SymbolPath::declaration(
-            namespace.to_vec(),
-            symbol
-                .qualified_name
-                .split("::")
-                .map(str::to_owned)
-                .collect(),
-        );
+    for (depth, symbol) in symbols {
+        let mut names = symbol.qualified_name.split("::").map(str::to_owned);
+        let mut module = namespace.to_vec();
+        module.extend(names.by_ref().take(depth));
+        let path = SymbolPath::declaration(module, names.collect());
         if let Ok(identity) =
             SymbolFqdn::new(input.namespace().clone(), file.syntax.language(), &path)
         {
