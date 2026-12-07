@@ -612,6 +612,57 @@ fn a_declaration_file_top_level_export_assignment_exports_only_what_it_names() {
 }
 
 #[test]
+fn a_declaration_file_namespace_export_keeps_implicit_exports() {
+    let source =
+        "export as namespace Lib;\nexport declare function f(): void;\ndeclare const x: number;\n";
+    assert_published(
+        &Placement::all(&["d.ts", "d.mts", "d.cts"]),
+        source,
+        &[
+            ("#f", "function f(): void;", true),
+            ("#x", "x: number", true),
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn a_declaration_file_namespace_export_does_not_override_an_export_assignment() {
+    let source = "export as namespace Lib;\ndeclare const a: number;\ndeclare const b: number;\nexport = a;\n";
+    assert_published(
+        &Placement::all(&["d.ts", "d.mts", "d.cts"]),
+        source,
+        &[("#a", "a: number", true), ("#b", "b: number", false)],
+        &[],
+    );
+}
+
+#[test]
+fn a_declaration_file_top_level_default_export_exports_only_what_it_names() {
+    let source = "declare const a: number;\ndeclare const b: number;\nexport default a;\n";
+    assert_published(
+        &Placement::all(&["d.ts", "d.mts", "d.cts"]),
+        source,
+        &[("#a", "a: number", true), ("#b", "b: number", false)],
+        &[],
+    );
+}
+
+#[test]
+fn a_declaration_file_default_function_keeps_implicit_exports() {
+    let source = "export default function f(): void;\ndeclare const x: number;\n";
+    assert_published(
+        &Placement::all(&["d.ts", "d.mts", "d.cts"]),
+        source,
+        &[
+            ("#f", "function f(): void;", true),
+            ("#x", "x: number", true),
+        ],
+        &[],
+    );
+}
+
+#[test]
 fn a_declaration_file_top_level_without_an_export_list_exports_everything() {
     let source =
         "declare const a: number;\ndeclare const b: number;\nexport declare const c: number;\n";

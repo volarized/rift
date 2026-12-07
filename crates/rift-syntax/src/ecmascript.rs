@@ -381,6 +381,7 @@ pub(crate) struct EcmaScriptKinds {
     star_token: u16,
     type_tokens: Vec<u16>,
     equals_token: u16,
+    namespace_token: Option<u16>,
     expression_statement: u16,
     assignment_expression: u16,
     member_expression: u16,
@@ -534,6 +535,7 @@ impl EcmaScriptKinds {
             star_token: token_id(language, EcmaScriptToken::Star.as_str()),
             type_tokens: Vec::new(),
             equals_token: token_id(language, EQUALS_TOKEN),
+            namespace_token: None,
             expression_statement: node_id(Kind::ExpressionStatement),
             assignment_expression: node_id(Kind::AssignmentExpression),
             member_expression: node_id(Kind::MemberExpression),
@@ -546,10 +548,7 @@ impl EcmaScriptKinds {
             for_in: kind_id(language, EcmaScriptNodeKind::ForInStatement.as_str()),
             loop_kind: field_id(language, "kind"),
             parameter: field_id(language, "parameter"),
-            parenthesized: kind_id(
-                language,
-                EcmaScriptNodeKind::ParenthesizedExpression.as_str(),
-            ),
+            parenthesized: node_id(Kind::ParenthesizedExpression),
             name: field_id(language, "name"),
             body: field_id(language, "body"),
             value: field_id(language, "value"),
@@ -691,6 +690,7 @@ impl EcmaScriptKinds {
         kinds.accessibility_modifier =
             Some(kind_id(language, Kind::AccessibilityModifier.as_str()));
         kinds.ambient_declaration = Some(kind_id(language, Kind::AmbientDeclaration.as_str()));
+        kinds.namespace_token = Some(token_id(language, EcmaScriptKeyword::Namespace.as_str()));
         kinds.module_scopes = Some(ModuleScopeKinds {
             declarations: [
                 kind_id(language, Kind::InternalModule.as_str()),
@@ -698,10 +698,7 @@ impl EcmaScriptKinds {
             ],
             declaration: field_id(language, "declaration"),
         });
-        kinds.global_namespace = Some(kind_id(
-            language,
-            EcmaScriptNodeKind::GlobalNamespace.as_str(),
-        ));
+        kinds.global_namespace = Some(kind_id(language, Kind::GlobalNamespace.as_str()));
         kinds.global_token = Some(token_id(language, EcmaScriptWellKnownName::Global.as_str()));
         kinds.function_type = Some(kind_id(language, Kind::FunctionType.as_str()));
         kinds.type_annotation = Some(kind_id(language, Kind::TypeAnnotation.as_str()));
@@ -1331,6 +1328,9 @@ impl<'text> ModuleExports<'text> {
                             if statement
                                 .child_by_field_id(modules.declaration.get())
                                 .is_none()
+                                && !kinds.namespace_token.is_some_and(|token| {
+                                    EcmaScriptRules::has_token(statement, &[token])
+                                })
                             {
                                 exports.closed_bodies.insert(node.id());
                             }
