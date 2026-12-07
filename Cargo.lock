@@ -6286,9 +6286,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-javascript"
-version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68204f2abc0627a90bdf06e605f5c470aa26fdcb2081ea553a04bdad756693f5"
+version = "0.25.0+rift.1"
 dependencies = [
  "cc",
  "tree-sitter-language",

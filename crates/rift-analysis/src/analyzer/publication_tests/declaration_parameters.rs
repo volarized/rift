@@ -4,6 +4,123 @@ use super::*;
 use rift_protocol::read::{EdgeDerivation, EdgeProvider};
 
 #[test]
+fn typescript_merged_namespace_types_have_edges_inside_and_outside() {
+    for path in ["index.d.ts", "index.ts"] {
+        for (ambient, implementation, members) in [
+            (
+                "declare class Dock { a(p: Dock.Opt): void; b(cb: Cb<Dock.Opt>): Promise<Dock.Opt[]> }",
+                "class Dock { a(p: Dock.Opt): void {} b(cb: Cb<Dock.Opt>): Promise<Dock.Opt[]> { throw 0; } }",
+                &["Dock/a", "Dock/b"][..],
+            ),
+            (
+                "declare function Dock(p: Dock.Opt): Dock.Opt;",
+                "function Dock(p: Dock.Opt): Dock.Opt { return p; }",
+                &["Dock"][..],
+            ),
+            (
+                "declare enum Dock { First }",
+                "enum Dock { First }",
+                &[][..],
+            ),
+        ] {
+            let (declaration, namespace) = if path == "index.d.ts" {
+                (
+                    ambient,
+                    "declare namespace Dock { interface Opt { x: number } type Inside = Dock.Opt; }",
+                )
+            } else {
+                (
+                    implementation,
+                    "namespace Dock { export interface Opt { x: number } export type Inside = Dock.Opt; }",
+                )
+            };
+            let source = format!(
+                "{declaration}\n\
+                 {namespace}\n\
+                 interface Cb<T> {{ (t: T): void }}\n\
+                 export type Q = Dock.Opt;\n\
+                 export {{ Dock, Cb }};\n"
+            );
+            let manifest = format!(r#"{{"name":"beacon","version":"1.0.0","types":"{path}"}}"#);
+            let result = fixture::package_result_with_metadata(
+                ShippedLanguage::TypeScript,
+                vec![(path, source.as_str())],
+                None,
+                Some(("package.json", &manifest)),
+            )
+            .expect("merged namespace package");
+            assert!(
+                result
+                    .files()
+                    .iter()
+                    .all(|held| !held.file().syntax().has_errors())
+            );
+            let graph = result.publication();
+            graph
+                .validate_facts()
+                .expect("valid merged namespace facts");
+            for (offset, spelling) in source.match_indices("Dock.Opt") {
+                let range = TextRange {
+                    start: u64::try_from(offset).expect("type start"),
+                    end: u64::try_from(offset + spelling.len()).expect("type end"),
+                };
+                assert!(
+                    graph.edges.iter().any(|edge| {
+                        edge.to.as_str().ends_with("#Dock/Opt")
+                            && edge.kinds == [EdgeKind::HasType]
+                            && edge
+                                .occurrence
+                                .as_ref()
+                                .is_some_and(|site| site.range == range)
+                    }),
+                    "missing type occurrence at {offset} in {path}: {declaration}"
+                );
+            }
+            for owner in ["Q", "Dock/Inside"]
+                .into_iter()
+                .chain(members.iter().copied())
+            {
+                assert!(
+                    graph.edges.iter().any(|edge| {
+                        edge.from.as_str().ends_with(&format!("#{owner}"))
+                            && edge.to.as_str().ends_with("#Dock/Opt")
+                            && edge.kinds.contains(&EdgeKind::HasType)
+                    }),
+                    "missing {owner} has_type Dock.Opt in {path}: {declaration}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn typescript_merged_namespace_lookup_preserves_shadowing_and_ambiguity() {
+    const MANIFEST: &str = r#"{"name":"beacon","version":"1.0.0","types":"index.d.ts"}"#;
+    for source in [
+        "declare class Dock {} declare class Dock {} declare namespace Dock { interface Opt {} } export type Q = Dock.Opt;",
+        "declare class Dock {} declare namespace Dock { interface Opt {} } export declare function shadow<Dock>(p: Dock.Opt): void;",
+    ] {
+        let result = fixture::package_result_with_metadata(
+            ShippedLanguage::TypeScript,
+            vec![("index.d.ts", source)],
+            None,
+            Some(("package.json", MANIFEST)),
+        )
+        .expect("competing namespace package");
+        let graph = result.publication();
+        graph
+            .validate_facts()
+            .expect("valid competing namespace facts");
+        assert!(
+            graph.edges.iter().all(|edge| {
+                edge.kinds != [EdgeKind::HasType] || !edge.to.as_str().ends_with("#Dock/Opt")
+            }),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn declaration_keyof_index_recovers_every_checked_nested_member() {
     const ROUTES: &str = concat!(
         "export interface Routes {\n",

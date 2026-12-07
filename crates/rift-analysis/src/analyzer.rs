@@ -3902,9 +3902,10 @@ impl<'facts> PythonExports<'facts> {
 /// An ES module, a file with an import or export statement or a `.mts` or `.cts` source,
 /// exports only what it names, as a JavaScript module does: a top-level declaration is public
 /// when an `export` wraps or names it. A script declares in the global scope, so each of its
-/// top-level declarations stays public, and so does each one of a declaration file, whose
-/// implicit exports this rule does not model. An ambient module named by a string (`declare
-/// module "m"`) and a `declare global` block stay public wherever they stand.
+/// top-level declarations stays public. A declaration file exports implicitly unless its
+/// top-level body contains an export list or assignment, as an ambient namespace does.
+/// An ambient module named by a string (`declare module "m"`) and a `declare global` block
+/// stay public wherever they stand.
 ///
 /// A member of a namespace or module body is public when its body is public and exports it:
 /// by an `export` on the member, or implicitly, as an ambient body with no export list or
@@ -3912,23 +3913,19 @@ impl<'facts> PythonExports<'facts> {
 /// enum, is public when its container is and no `private` or `protected` modifier hides it.
 struct TypeScriptExports<'facts> {
     module: bool,
-    declaration_file: bool,
     by_name: BTreeMap<&'facts str, &'facts SyntaxSymbol>,
 }
 
 impl<'facts> TypeScriptExports<'facts> {
     fn new(path: &str, facts: &'facts SyntaxFacts) -> Self {
-        let declaration_file = crate::static_resolution::is_declaration_file(path);
-        let module = !declaration_file
-            && ([".mts", ".cts"]
-                .iter()
-                .any(|extension| path.ends_with(extension))
-                || facts
-                    .static_facts()
-                    .is_some_and(rift_syntax::StaticFacts::has_javascript_module_statement));
+        let module = [".mts", ".cts"]
+            .iter()
+            .any(|extension| path.ends_with(extension))
+            || facts
+                .static_facts()
+                .is_some_and(rift_syntax::StaticFacts::has_javascript_module_statement);
         Self {
             module,
-            declaration_file,
             by_name: facts
                 .symbols()
                 .iter()
@@ -3945,7 +3942,10 @@ impl<'facts> TypeScriptExports<'facts> {
         // Each container name is a proper prefix of its declaration's name.
         loop {
             let Some(container) = current.container.as_deref() else {
-                return !self.module || is_exported(current) || is_string_module(current);
+                return !self.module
+                    || is_exported(current)
+                    || current.ecmascript_implicit_export
+                    || is_string_module(current);
             };
             if EcmaScriptWellKnownName::Global.matches(container) {
                 return true;
@@ -3963,10 +3963,7 @@ impl<'facts> TypeScriptExports<'facts> {
             else {
                 return !self.module;
             };
-            if is_module_body(owner)
-                && !self.declaration_file
-                && !is_exported(current)
-                && !current.ecmascript_implicit_export
+            if is_module_body(owner) && !is_exported(current) && !current.ecmascript_implicit_export
             {
                 return false;
             }
