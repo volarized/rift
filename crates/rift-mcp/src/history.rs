@@ -248,7 +248,6 @@ impl OpenedStore {
         let root = root.to_path_buf();
         let history = history.clone();
         let revision = owner_store_revision(&root, owner, analyzer_revision, configuration);
-        let state_directory = crate::storage::workspace_state_directory(&root, owner);
         let policy = (
             configuration.source_visibility(),
             configuration.text_inclusion(),
@@ -261,9 +260,6 @@ impl OpenedStore {
             let revision = revision
                 .map_err(|error| open_failed("history.open", &error))
                 .ok()?;
-            let state_directory = state_directory
-                .map_err(|error| open_failed("history.open", &error))
-                .ok()?;
             let syntax = syntax
                 .map_err(|error| open_failed("history.open", &error))
                 .ok()?;
@@ -271,8 +267,7 @@ impl OpenedStore {
                 HistoryAnalysis::open(&root, &history, (&policy.0, &policy.1, &policy.2), syntax)
                     .map_err(|error| open_failed("history.open", &error))
                     .ok()?;
-            let location = StoreLocation::repository(&analysis.common_directory(), &revision)
-                .or_worktree(&state_directory);
+            let location = StoreLocation::repository(&analysis.common_directory(), &revision);
             let store = HistoryStore::open(&location)
                 .map_err(|error| {
                     rift_tracing::warn!(
@@ -283,7 +278,6 @@ impl OpenedStore {
                     );
                 })
                 .ok()?;
-            record_fallback(&store);
             sweep(&store);
             let plan = observed_plan(&store, &analysis)
                 .map_err(|error| fill_failed(&error))
@@ -328,26 +322,6 @@ fn open_failed(operation: &'static str, error: &RiftError) {
             "the history store could not open; symbol history walks git per request"
         );
     }
-}
-
-/// Records, once per server, that the store sits in the worktree's state
-/// directory because the common git directory refused it.
-fn record_fallback(store: &HistoryStore) {
-    let Some(fallback) = store.worktree_fallback() else {
-        return;
-    };
-    let refused = fallback.refused().display().to_string();
-    let folder = store.location().folder().display().to_string();
-    let cause = fallback.cause();
-    rift_tracing::warn!(
-        component = "history",
-        operation = "history.open",
-        refused = refused.as_str(),
-        folder = folder.as_str(),
-        error = %cause,
-        "the common git directory refused the history store, so it sits in the worktree's \
-         state directory and other worktrees of this repository analyze their commits again"
-    );
 }
 
 /// Deletes the store files no live server holds, logging each released

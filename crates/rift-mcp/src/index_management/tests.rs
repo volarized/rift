@@ -145,7 +145,6 @@ fn worktree_only_pruning_preserves_shared_history_and_unrelated_files() -> TestR
     assert_eq!(
         history::sync(
             &root,
-            &root_state,
             &root_config,
             SyncMode::Initial,
             3,

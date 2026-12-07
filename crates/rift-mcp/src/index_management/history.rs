@@ -16,7 +16,6 @@ use crate::validation::ConfigurationState;
 
 pub(super) fn sync(
     root: &Path,
-    state: &Path,
     configuration: &ConfigurationState,
     mode: SyncMode,
     max_revisions: u64,
@@ -33,8 +32,7 @@ pub(super) fn sync(
         Err(error) => return Err(error),
     };
     let revision = scoped_revision(root, configuration)?;
-    let location =
-        StoreLocation::repository(&analysis.common_directory(), &revision).or_worktree(state);
+    let location = StoreLocation::repository(&analysis.common_directory(), &revision);
     state::ensure_directory(location.folder())?;
     let store = HistoryStore::open(&location)?;
     let mut writer = filler(&store, "sync index history")?;

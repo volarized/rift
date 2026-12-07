@@ -95,7 +95,7 @@ pub async fn sync(
 ) -> Result<SyncResult, RiftError> {
     accept_revisions(max_revisions)?;
     let launch_root = root.to_path_buf();
-    let (directory, sync_lock, guard, configuration) = tokio::task::spawn_blocking(move || {
+    let (sync_lock, guard, configuration) = tokio::task::spawn_blocking(move || {
         let directory = state::state_directory(&launch_root)?;
         let configuration = crate::validation::ConfigurationState::accept(&launch_root);
         if let Err(error) = &configuration.accepted {
@@ -103,7 +103,7 @@ pub async fn sync(
         }
         let sync_lock = Arc::new(state::SyncLock::claim(&directory)?);
         let guard = Arc::new(crate::claim(&launch_root)?);
-        Ok::<_, RiftError>((directory, sync_lock, guard, configuration))
+        Ok::<_, RiftError>((sync_lock, guard, configuration))
     })
     .await
     .map_err(|error| unavailable("prepare index sync", error))??;
@@ -116,7 +116,6 @@ pub async fn sync(
         let _lock = history_lock;
         history::sync(
             &history_root,
-            &directory,
             &configuration,
             mode,
             max_revisions,

@@ -366,45 +366,6 @@ async fn a_settled_wait_ends_at_its_bound_or_when_the_last_request_completes() {
     assert!(waiting.await, "the last completion settles the wait");
 }
 
-#[cfg(unix)]
-#[test]
-fn a_read_only_common_git_directory_keeps_the_store_in_the_worktree_and_warns_once() -> TestResult {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let directory = committed_workspace("")?;
-    let root = directory.path();
-    fs::create_dir_all(root.join(".rift"))?;
-    let configuration = ConfigurationState::accept(root);
-    let history = configuration.history_configuration();
-    fs::set_permissions(root.join(".git"), fs::Permissions::from_mode(0o555))?;
-    let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-    let opened = OpenedStore::open_with_owner(
-        (root, &rift_protocol::identity::SymbolNamespace::Local),
-        &configuration,
-        &history,
-        ANALYZER_A,
-    )();
-    drop(recorder);
-    fs::set_permissions(root.join(".git"), fs::Permissions::from_mode(0o755))?;
-
-    let opened = opened.ok_or("the worktree's state directory takes the store")?;
-    assert_eq!(
-        opened.store.location().folder(),
-        root.canonicalize()?.join(".rift")
-    );
-    assert!(!root.join(".git").join(STORE_FOLDER_NAME).exists());
-    let records = drain.queued_records();
-    let first = records.first().ok_or("no record was captured")?;
-    assert_eq!(first.level(), "warn");
-    assert_eq!(first.operation(), "history.open");
-    assert_eq!(
-        records.len(),
-        1,
-        "the fallback is recorded once, when the server opens its store"
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn a_disabled_history_provider_opens_no_store() -> TestResult {
     let directory = committed_workspace("[providers.history]\nenabled = false\n")?;
