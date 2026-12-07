@@ -79,12 +79,7 @@ async fn answer(
     Ok(StoreAnswer::new(
         precise.into_inputs(),
         Vec::new(),
-        RankingWeights::new(
-            weights.identifier_weight,
-            weights.lexical_weight,
-            weights.vector_weight,
-            weights.fusion_k,
-        )?,
+        RankingWeights::new(weights.identifier_weight, weights.lexical_weight, 0.0, 60)?,
     )
     .with_file_rows(Some(frequencies)))
 }

@@ -61,9 +61,8 @@ fn assigned_port() -> TestResult<u16> {
     Ok(port)
 }
 
-/// One workspace whose `rift.toml` turns the vector ranking off and then carries
-/// `configuration`, so a suite about ports never reaches the model hub. Without a
-/// configuration, the `[server]` table pins an [`assigned_port`].
+/// One workspace whose `rift.toml` carries `configuration`. Without a configuration,
+/// the `[server]` table pins an [`assigned_port`].
 fn workspace_with(configuration: Option<&str>) -> TestResult<tempfile::TempDir> {
     let directory = tempfile::tempdir()?;
     fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;

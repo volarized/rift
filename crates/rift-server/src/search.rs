@@ -1321,8 +1321,7 @@ impl ResolvedCandidate<'_> {
 /// The wire fields one fused candidate matched through.
 ///
 /// A candidate the full-text ranking placed names the columns that carried the term. A
-/// candidate only the vector ranking placed names no column at all, because no literal
-/// byte of the query appears in it, and answers [`MatchedField::Ranked`] instead.
+/// candidate with no matched column answers [`MatchedField::Ranked`] instead.
 #[must_use]
 pub fn matched_fields(candidate: &FusedCandidate) -> Vec<MatchedField> {
     let mut fields: Vec<MatchedField> = Vec::new();
@@ -1836,16 +1835,11 @@ mod tests {
     /// The shares `[search.ranking]` fuses under when an operator sets none.
     fn configured_weights() -> RankingWeights {
         let ranking = RankingConfiguration::default();
-        RankingWeights::new(
-            ranking.identifier_weight,
-            ranking.lexical_weight,
-            ranking.vector_weight,
-            ranking.fusion_k,
-        )
-        .expect("the configured shares must fuse")
+        RankingWeights::new(ranking.identifier_weight, ranking.lexical_weight, 0.0, 60)
+            .expect("the configured shares must fuse")
     }
 
-    /// One search store over `database`, vector ranking off, holding `service`'s own index
+    /// One search store over `database`, holding `service`'s own index
     /// documents. A [`RankingInput`] the store produces has no constructor a test can
     /// reach, so publishing to a real store is the only way to obtain one.
     async fn published_store(database: &Path, service: &ReadService) -> TestResult<SearchIndex> {
@@ -4261,7 +4255,7 @@ impl Tower {
 
     /// `matched_by` names the columns that placed a candidate: the three name columns
     /// collapse to one member, the content column is another, and a candidate no
-    /// column placed - one the vector ranking alone reached - answers `ranked`.
+    /// column placed answers `ranked`.
     #[test]
     fn matched_by_names_the_columns_that_placed_a_candidate() -> TestResult {
         let (_directory, service) = fixture()?;

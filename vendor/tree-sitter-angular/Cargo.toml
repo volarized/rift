@@ -20,7 +20,6 @@ path = "bindings/rust/lib.rs"
 
 [dependencies]
 tree-sitter = "=0.27.0"
-tree-sitter-html = "~0.23"
 
 [build-dependencies]
 cc = "1.0"

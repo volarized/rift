@@ -9,7 +9,7 @@ retries = 0
 leak-timeout = { period = "200ms", result = "fail" }
 
 # These suites take a resource the machine holds once: the language engines and
-# the model download cache, and the loopback port range one elected server binds.
+# the loopback port range one elected server binds.
 # Nextest runs each test in a process, so an in-process mutex cannot serialize
 # them, and only a group keeps two of them off the resource at once.
 [test-groups]

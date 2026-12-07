@@ -277,7 +277,7 @@ impl RankingWeights {
         }
         if !constant_valid(fusion_k) {
             return errors::ranking::fusion_constant_invalid()
-                .subject("search.ranking.fusion_k")
+                .subject("fusion constant")
                 .fail();
         }
         Ok(Self {

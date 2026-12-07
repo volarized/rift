@@ -172,7 +172,6 @@ impl ProviderSymbolId {
     }
 }
 define_id!(CompositionId, "Provider composition identity.");
-define_id!(ModelId, "Resolved embedding model identity.");
 
 /// Stable identity of one source resolver.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -540,7 +539,6 @@ define_revision!(SourceRevision, "Source catalog revision.");
 define_revision!(ProviderRevision, "Provider fact revision.");
 define_revision!(CompositionRevision, "Provider composition revision.");
 define_revision!(IndexRevision, "Published index revision.");
-define_revision!(ModelRevision, "Resolved model revision.");
 
 impl get_size2::GetSize for SourceUnitId {
     fn get_size(&self) -> usize {
@@ -577,9 +575,9 @@ mod tests {
     use std::str::FromStr as _;
 
     use super::{
-        CompositionId, CompositionRevision, IndexRevision, ModelId, ModelRevision, ProviderId,
-        ProviderRevision, ProviderSymbolId, SourceResolverId, SourceRevision, SourceUnitId,
-        TreeRevision, WorkspaceId, declaration_address, encode_path,
+        CompositionId, CompositionRevision, IndexRevision, ProviderId, ProviderRevision,
+        ProviderSymbolId, SourceResolverId, SourceRevision, SourceUnitId, TreeRevision,
+        WorkspaceId, declaration_address, encode_path,
     };
     use crate::constants::{
         SOURCE_RESOLVER_ID_BYTES_MAX, SOURCE_UNIT_ID_BYTES_MAX, SOURCE_UNIT_URI_PREFIX,
@@ -1096,12 +1094,6 @@ mod tests {
             CompositionId::new("default").expect("valid id").to_string(),
             "default"
         );
-        assert_eq!(
-            ModelId::new("owner/model@revision")
-                .expect("valid id")
-                .to_string(),
-            "owner/model@revision"
-        );
     }
 
     #[test]
@@ -1113,7 +1105,6 @@ mod tests {
             3
         );
         assert_eq!(IndexRevision::new(4).expect("valid revision").get(), 4);
-        assert_eq!(ModelRevision::new(5).expect("valid revision").get(), 5);
     }
 
     fn package(manager: &str, name: &str, version: &str) -> PackageIdentity {

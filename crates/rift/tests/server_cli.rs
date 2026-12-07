@@ -109,16 +109,6 @@ fn stale_identity() -> ProductIdentity {
     }
 }
 
-/// The `[search.vector]` table every fixture here declares.
-///
-/// Rift ships the vector ranking on, so a fixture carrying no such table would acquire
-/// the default model from the hub. A hermetic suite must not write into the developer's
-/// own Hugging Face cache, and on a runner with no network a default-on tier would spend
-/// its whole retry budget inside a detached task nobody waits on. `rift-mcp`'s
-/// `tests/hermetic_search.rs` states the same policy for that crate's suites, and its
-/// `live_vector_search` suite is the one place the shipped default is exercised.
-const VECTOR_DISABLED: &str = "[search.vector]\ndisabled = true\n";
-
 /// The `[dependencies]` table of every fixture but [`probing_workspace`].
 ///
 /// Rift runs the standard library version probes by default, and a server start spawns
@@ -126,8 +116,7 @@ const VECTOR_DISABLED: &str = "[search.vector]\ndisabled = true\n";
 /// fixture that reads none of their answers pins its package context.
 const PROBES_DISABLED: &str = "[dependencies]\nresolution = \"static\"\n";
 
-/// A workspace fixture: one Rust source and a `rift.toml` that turns the vector
-/// ranking and the version probes off, whose `[server]` idle timeout reaps any orphaned
+/// A workspace fixture: one Rust source and a `rift.toml` that turns the version probes off, whose `[server]` idle timeout reaps any orphaned
 /// server within a minute, and whose server binds an [`assigned_port`].
 fn workspace() -> TestResult<tempfile::TempDir> {
     workspace_with_server_keys(&format!("port = {}\n", assigned_port()?))
@@ -157,7 +146,7 @@ fn workspace_with_tables(tables: &str, keys: &str) -> TestResult<tempfile::TempD
     fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
     fs::write(
         directory.path().join("rift.toml"),
-        format!("{VECTOR_DISABLED}{tables}[server]\nidle_timeout = \"60s\"\n{keys}"),
+        format!("{tables}[server]\nidle_timeout = \"60s\"\n{keys}"),
     )?;
     Ok(directory)
 }

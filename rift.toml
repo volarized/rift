@@ -16,11 +16,6 @@ exclude = [".claude/**", ".agents/**", ".codex/**", "docs/public/**", "plugins/c
 force_include = [".plans/**"]
 respect_gitignore = true
 
-# The vector ranking runs by default; the explicit table pins that intent so a future
-# default change cannot silently drop the capability.
-[search.vector]
-disabled = false
-
 # Text indexing defaults to every unclaimed visible file. The list keeps docs, scripts,
 # and tooling text searchable while the lockfiles stay out: a lockfile hit restates a
 # manifest entry the same answer already carries.

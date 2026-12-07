@@ -94,8 +94,8 @@ static WORKER_PERMIT_COUNT: rift_tracing::ObservableUpDownCounter<1> =
         &["worker_pool.permit.state"],
     );
 
-// Each retained workspace owns three databases whose sizes and queues are observed (index,
-// vectors, metrics) and one executor; the observation bound holds them all.
+// Each retained workspace owns two databases whose sizes and queues are observed (index,
+// metrics) and one executor; the observation bound holds them all.
 const _: () = assert!(
     rift_tracing::OBSERVATIONS_MAX as u64
         >= 3 * rift_protocol::configuration::SERVER_WORKSPACES_MAX
@@ -416,20 +416,15 @@ fn lexical_index_limits(search: &SearchConfiguration) -> LexicalIndexLimits {
     )
 }
 
-/// The shares the three ranking inputs fuse under, as `[search.ranking]` set them.
+/// The shares the two ranking inputs fuse under, as `[search.ranking]` set them.
 ///
-/// Acceptance already refused a share outside its range, a triple of zeroes, and a rank
-/// constant outside 1 to 1000, so the refusal arm here is a programmer invariant rather
+/// Acceptance already refused a share outside its range or a pair of zeroes,
+/// so the refusal arm here is a programmer invariant rather
 /// than an operating failure.
 fn ranking_weights(search: &SearchConfiguration) -> RankingWeights {
     let ranking = &search.ranking;
-    RankingWeights::new(
-        ranking.identifier_weight,
-        ranking.lexical_weight,
-        ranking.vector_weight,
-        ranking.fusion_k,
-    )
-    .unwrap_or_else(|error| unreachable!("accepted ranking shares must fuse: error={error}"))
+    RankingWeights::new(ranking.identifier_weight, ranking.lexical_weight, 0.0, 60)
+        .unwrap_or_else(|error| unreachable!("accepted ranking shares must fuse: error={error}"))
 }
 
 /// Attaches the search tier to the process's index database.
@@ -1393,25 +1388,9 @@ fn exact_lexical_path(params: &SearchParams) -> Option<rift_core::ProjectPath> {
     rift_core::ProjectPath::new(path).ok()
 }
 
-/// The `[search.vector]` and `[dependencies]` tables every unit-test fixture in this crate
-/// declares.
-///
-/// Rift ships the vector ranking on, so a fixture carrying no `rift.toml` would acquire the
-/// default model from the hub. A hermetic suite must not write into the developer's own
-/// Hugging Face cache, and on a runner with no network a default-on tier would spend its
-/// whole retry budget inside a detached task nobody waits on. The standard library version
-/// probes run by default too, and answer from the machine's own `rustc` and `syntax element`, so
-/// `resolution = "static"` keeps a fixture's package context on its pins alone. The
-/// integration suites declare the same tables from `tests/hermetic_search.rs`: a unit test
-/// and an integration test are two crates, and one value shared between them would have to
-/// leave the library's public surface.
-///
-/// Three fixtures do not use it. Two drive `[search.vector]` themselves and neither
-/// reaches a network. The third serves a `rift.toml` acceptance refuses, where
-/// [`RiftMcp::build`]'s own gate is what holds the acquisition back.
+/// Fixture package context uses manifest pins without running version probes.
 #[cfg(test)]
-pub(crate) const HERMETIC_TABLES: &str =
-    "[search.vector]\ndisabled = true\n\n[dependencies]\nresolution = \"static\"\n";
+pub(crate) const HERMETIC_TABLES: &str = "[dependencies]\nresolution = \"static\"\n";
 
 /// Writes `root`'s `rift.toml`: the hermetic tables, then `configuration`.
 ///
@@ -1491,7 +1470,7 @@ pub struct RiftMcp {
     /// startup; `search` then serves identifier matching alone and says so in
     /// every answer's warnings.
     search_index: Option<Arc<SearchIndex>>,
-    /// The shares the identifier, full-text, and vector rankings fuse under, as
+    /// The shares the identifier and full-text rankings fuse under, as
     /// `[search.ranking]` set them.
     ranking_weights: RankingWeights,
     /// The bounds one `pattern` search runs under, as the `[search]` table set them.
@@ -1968,10 +1947,7 @@ impl RiftMcp {
     /// Nothing here waits for a pass. The lexical lane commits the initial unit set behind
     /// the first answers, and a `search` that arrives before that transaction lands is told
     /// so and answers from identifier matching; awaiting the commit here held every first
-    /// request on a large workspace until a transaction of every unit ended. The population
-    /// lane runs the run's first pass afterwards, which establishes the vector set, because
-    /// a store found on disk was written by an earlier process, possibly under another
-    /// model.
+    /// request on a large workspace until a transaction of every unit ended.
     fn open_search_tier(
         startup_configuration: &ConfigurationState,
         storage: &WorkspaceStorage,
@@ -11725,11 +11701,7 @@ done
             (weights.share(RankingInputKind::Lexical) - search.ranking.lexical_weight).abs()
                 < f64::EPSILON
         );
-        assert!(
-            (weights.share(RankingInputKind::Vector) - search.ranking.vector_weight).abs()
-                < f64::EPSILON
-        );
-        assert_eq!(weights.fusion_k(), search.ranking.fusion_k);
+        assert_eq!(weights.fusion_k(), 60);
     }
 
     /// The shares `[search.ranking]` ships, for the ranking cases that fuse a store

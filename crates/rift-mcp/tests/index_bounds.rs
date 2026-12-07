@@ -146,7 +146,7 @@ async fn a_workspace_past_units_max_serves_and_search_names_the_key() -> TestRes
         |_, warnings| {
             warning_detail(warnings, "lexical_ranking_unavailable").is_some_and(|detail| {
                 detail.ends_with(
-                    "lexical index received more units than its accepted limit of 1000: field units_max, observed 1109; resend the same request after a short delay",
+                    "lexical index received more units than its accepted limit of 1000: field units_max, observed 1107; resend the same request after a short delay",
                 )
             })
         },
@@ -359,7 +359,7 @@ async fn a_workspace_past_workspace_size_refuses_to_build_naming_the_key() -> Te
     assert!(
         refusal.message
             == format!(
-                "workspace source bytes exceed their accepted limit of 16777216: field source.workspace_size, observed 16777322, path {}; reduce workspace source bytes below 16777216 and retry",
+                "workspace source bytes exceed their accepted limit of 16777216: field source.workspace_size, observed 16777289, path {}; reduce workspace source bytes below 16777216 and retry",
                 refused_path.display()
             ),
         "the read refusal must retain its exact bound and path: {}",
@@ -370,7 +370,7 @@ async fn a_workspace_past_workspace_size_refuses_to_build_naming_the_key() -> Te
     assert!(
         refusal
             .text
-            .contains("limit source.workspace_size: 16777322 over 16777216"),
+            .contains("limit source.workspace_size: 16777289 over 16777216"),
         "the refusal must carry exact bound evidence: {}",
         refusal.text
     );
@@ -420,7 +420,7 @@ async fn the_same_workspace_serves_under_the_default_workspace_size_and_a_change
     let failed_path = directory.path().canonicalize()?.join("bulk-15.txt");
     assert!(
         detail.ends_with(&format!(
-            "workspace source bytes exceed their accepted limit of 16777216: field source.workspace_size, observed 16777322, path {}; reduce workspace source bytes below 16777216 and retry; the next filesystem event retries the rebuild",
+            "workspace source bytes exceed their accepted limit of 16777216: field source.workspace_size, observed 16777289, path {}; reduce workspace source bytes below 16777216 and retry; the next filesystem event retries the rebuild",
             failed_path.display()
         )),
         "the warning must retain the exact bound, path, and recovery: {detail}"

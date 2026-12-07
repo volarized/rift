@@ -449,8 +449,8 @@ impl RiftProxy {
         let weights = rift_ranking::RankingWeights::new(
             policy.identifier_weight,
             policy.lexical_weight,
-            policy.vector_weight,
-            policy.fusion_k,
+            0.0,
+            60,
         )?;
         let mut merged = crate::global::candidates::merge_candidate_pools(
             &params,

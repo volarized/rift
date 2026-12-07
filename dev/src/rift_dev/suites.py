@@ -289,7 +289,7 @@ def group_live(group: TestGroup, *, coverage: bool) -> None:
         if coverage
         else CargoCommand("nextest", "run", *run)
     )
-    nextest_run.run(command.with_env(RIFT_ENGINE_LIVE="1", RIFT_LIVE_SEARCH="1"))
+    nextest_run.run(command.with_env(RIFT_ENGINE_LIVE="1"))
 
 
 def coverage_merge(output: Path, reports: Sequence[Path]) -> None:
@@ -309,7 +309,7 @@ def coverage_merge(output: Path, reports: Sequence[Path]) -> None:
 
 
 def live() -> None:
-    """Runs the live suites, which drive real language engines and the model hub.
+    """Runs the live suites, which drive real language engines.
 
     They read the same build the unit suites do: what they exercise is the
     engine, not the speed of Rift's own code. They report no coverage. Measured
@@ -328,7 +328,7 @@ def live() -> None:
             "--all-targets",
             "--all-features",
             "--locked",
-        ).with_env(RIFT_ENGINE_LIVE="1", RIFT_LIVE_SEARCH="1")
+        ).with_env(RIFT_ENGINE_LIVE="1")
     )
 
 

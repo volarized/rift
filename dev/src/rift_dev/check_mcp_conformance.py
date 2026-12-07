@@ -62,9 +62,7 @@ RUNNER_SECONDS_MAX = 300.0
 BUILD_SECONDS_MAX = 1800.0
 BUILD_OUTPUT_BYTES_MAX = 64 * 1024 * 1024
 
-FIXTURE_CONFIGURATION = """[search.vector]
-disabled = true
-"""
+FIXTURE_CONFIGURATION = """"""
 FIXTURE_SOURCE = 'fn main() {\n    println!("beacon");\n}\n'
 
 
@@ -75,8 +73,6 @@ def lay_out_workspace(root: Path) -> None:
     `cargo metadata --format-version 1 --locked --offline` refuse, and the
     degraded resolution that follows rebuilds the index while the server is
     still capturing its first tree, so the server exits before it publishes.
-    The configuration keeps the vector ranking off, so the run reaches no
-    model hub.
     """
     (root / "src").mkdir(parents=True, exist_ok=True)
     (root / "rift.toml").write_text(FIXTURE_CONFIGURATION, encoding="utf-8")

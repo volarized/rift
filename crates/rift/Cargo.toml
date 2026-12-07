@@ -39,9 +39,7 @@ rift-tracing.workspace = true
 rift-mcp.workspace = true
 rift-protocol.workspace = true
 rift-search.workspace = true
-rift-provider.workspace = true
 rift-server.workspace = true
-rift-syntax.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tokio-util.workspace = true

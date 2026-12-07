@@ -139,16 +139,6 @@ pub(crate) fn rust_engine_workspace() -> TestResult<tempfile::TempDir> {
     )
 }
 
-/// The `[search.vector]` table every fixture here declares.
-///
-/// Rift ships the vector ranking on, so a fixture carrying no such table would acquire
-/// the default model from the hub. A hermetic suite must not write into the developer's
-/// own Hugging Face cache, and on a runner with no network a default-on tier would spend
-/// its whole retry budget inside a detached task nobody waits on. `rift-mcp`'s
-/// `tests/hermetic_search.rs` states the same policy for that crate's suites, and its
-/// `live_vector_search` suite is the one place the shipped default is exercised.
-const VECTOR_DISABLED: &str = "[search.vector]\ndisabled = true\n";
-
 /// The `[dependencies]` table of every fixture but the ones [`bounded_workspace`] lays out
 /// without it.
 ///
@@ -159,8 +149,7 @@ const VECTOR_DISABLED: &str = "[search.vector]\ndisabled = true\n";
 /// `rift-mcp`'s `tests/hermetic_search.rs` does.
 const PROBES_DISABLED: &str = "[dependencies]\nresolution = \"static\"\n";
 
-/// One fixture workspace holding `files` and a `rift.toml` carrying the disabled
-/// vector ranking, the orphan-safety idle timeout, the request bounds
+/// One fixture workspace holding `files` and a `rift.toml` carrying the orphan-safety idle timeout, the request bounds
 /// [`FIXTURE_READINESS_TIMEOUT`] and [`FIXTURE_WORKER_QUEUE_TIMEOUT`], and
 /// `extra_toml` - an LSP configuration, a `[source]` policy, or another
 /// table a case needs beyond what every fixture already carries. It runs no
@@ -206,9 +195,7 @@ fn fixture_workspace(
     }
     fs::write(
         directory.path().join("rift.toml"),
-        format!(
-            "{VECTOR_DISABLED}{tables}[server]\nidle_timeout = \"60s\"\n{server_keys}{extra_toml}"
-        ),
+        format!("{tables}[server]\nidle_timeout = \"60s\"\n{server_keys}{extra_toml}"),
     )?;
     Ok(directory)
 }

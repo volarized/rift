@@ -1223,44 +1223,6 @@ pub fn declare_query_ranges(schema: &mut Schema) {
     );
 }
 
-/// An [`EmbeddingConfiguration`](crate::configuration::EmbeddingConfiguration) states the
-/// `Duration` bounds of each arm that carries one as `rift:range` on the key: schema
-/// validation alone cannot compare `"5m"` against a ceiling, so the server enforces the
-/// bounds at load and the schema carries them for readers.
-pub fn declare_embedding_ranges(schema: &mut Schema) {
-    use crate::configuration::{
-        Duration, EMBEDDING_DOWNLOAD_TIMEOUT_MS_MAX, EMBEDDING_DOWNLOAD_TIMEOUT_MS_MIN,
-        EMBEDDING_REQUEST_TIMEOUT_MS_MAX, EMBEDDING_REQUEST_TIMEOUT_MS_MIN,
-    };
-    const EMBEDDING_KIND_TAG: &str = "kind";
-    const EMBEDDING_HF: &str = "hf";
-    const EMBEDDING_OPENAI_COMPATIBLE: &str = "openai_compatible";
-    const EMBEDDING_DOWNLOAD_TIMEOUT: &str = "download_timeout";
-    const EMBEDDING_REQUEST_TIMEOUT: &str = "request_timeout";
-    if let Some(arm) = tagged_union_arm(schema, EMBEDDING_KIND_TAG, EMBEDDING_HF) {
-        annotate_property_in(
-            arm,
-            EMBEDDING_DOWNLOAD_TIMEOUT,
-            RIFT_RANGE,
-            range(
-                &Duration::from_millis(EMBEDDING_DOWNLOAD_TIMEOUT_MS_MIN),
-                &Duration::from_millis(EMBEDDING_DOWNLOAD_TIMEOUT_MS_MAX),
-            ),
-        );
-    }
-    if let Some(arm) = tagged_union_arm(schema, EMBEDDING_KIND_TAG, EMBEDDING_OPENAI_COMPATIBLE) {
-        annotate_property_in(
-            arm,
-            EMBEDDING_REQUEST_TIMEOUT,
-            RIFT_RANGE,
-            range(
-                &Duration::from_millis(EMBEDDING_REQUEST_TIMEOUT_MS_MIN),
-                &Duration::from_millis(EMBEDDING_REQUEST_TIMEOUT_MS_MAX),
-            ),
-        );
-    }
-}
-
 /// A [`TextSearchConfiguration`](crate::configuration::TextSearchConfiguration) states its
 /// `ByteSize` ceiling as `rift:range` on the key: schema validation alone cannot compare
 /// `"1mb"` against a ceiling, so the server enforces the bound at load and the schema carries
@@ -3136,7 +3098,6 @@ mod tests {
         assert_eq!(find("providers.syntax.max_file"), Some(true));
         assert_eq!(find("providers.syntax.max_syntax_elements"), Some(false));
         assert_eq!(find("dependencies.resolution"), Some(true));
-        assert_eq!(find("search.vector.embedding"), Some(false));
         assert_eq!(find("server.port_range.min"), Some(false));
         assert_eq!(
             find("server.port_range"),

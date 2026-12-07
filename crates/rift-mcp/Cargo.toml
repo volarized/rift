@@ -23,7 +23,6 @@ data-encoding.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
 notify.workspace = true
-percent-encoding.workspace = true
 reqwest.workspace = true
 rmcp = { workspace = true, features = [
     "client",

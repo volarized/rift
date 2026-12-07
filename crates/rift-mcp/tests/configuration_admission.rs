@@ -55,12 +55,7 @@ resolution_ttl = "1m"
 failure_ttl = "1h"
 "#;
 
-/// One workspace whose `rift.toml` turns the vector ranking off and then carries
-/// `configuration`, so the suite still proves what acceptance does with that block.
-///
-/// A fixture serving a block acceptance refuses falls back to the shipped tables,
-/// the disabling one included; the server's own acquisition gate is what keeps that
-/// case from reaching the hub.
+/// One workspace whose `rift.toml` carries the configuration under test.
 fn workspace_with(configuration: Option<&str>) -> TestResult<tempfile::TempDir> {
     let directory = tempfile::tempdir()?;
     fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
