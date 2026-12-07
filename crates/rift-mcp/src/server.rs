@@ -1272,10 +1272,20 @@ fn ranking_of(
 /// whose check takes longer.
 const WALK_BUDGET_RESERVE_DIVISOR: u32 = 10;
 
-/// The share of the request budget a read that holds a complete publication behind the
-/// tree keeps for answering from it: a tenth. Reading the publication and building the
-/// answer with its `stale_index` warning fit inside it.
-const READINESS_ANSWER_RESERVE_DIVISOR: u32 = 10;
+/// How long a read that holds a complete publication behind the tree waits for the pending
+/// rebuild to publish before it answers from that publication, marked stale.
+///
+/// The window covers the republication of a small edit, so a read that follows one still
+/// answers current. It is a bound of its own, not a share of the request budget, and only
+/// the first read of a pending rebuild spends it
+/// ([`IndexValidation::fell_back_from`](crate::validation::IndexValidation::fell_back_from)).
+const STALE_FRESHNESS_WAIT: Duration = Duration::from_secs(1);
+
+/// The time a read that answers from a publication behind the tree keeps before its
+/// deadline for that answer: preparing the graph, evaluating, and building the answer
+/// with its `stale_index` warning. A request whose budget is no longer than this reserve
+/// does not wait for the pending rebuild at all.
+const STALE_ANSWER_RESERVE: Duration = Duration::from_secs(2);
 
 /// How long past its own deadline one engine read of an inventory file may run before the
 /// read is dropped.
@@ -1295,6 +1305,33 @@ const ENGINE_READ_GRACE: Duration = Duration::from_millis(50);
 /// The factor covers a check that runs slower than the capture it is predicted from,
 /// such as one queued behind other work on the worker pool.
 const WALK_CAPTURE_RESERVE_FACTOR: u32 = 2;
+
+/// One read's wait for pending rebuilds while it holds a complete publication behind the
+/// tree: every such wait the read makes ends at the same instant, set when the first one
+/// begins.
+struct FreshnessWait {
+    deadline: RequestDeadline,
+    end: Option<tokio::time::Instant>,
+}
+
+impl FreshnessWait {
+    /// The wait of a read that carries `deadline`, not yet begun.
+    const fn within(deadline: RequestDeadline) -> Self {
+        Self {
+            deadline,
+            end: None,
+        }
+    }
+
+    /// The instant the read stops waiting, [`RequestDeadline::freshness_end`] of the
+    /// moment its first wait began.
+    fn end(&mut self) -> tokio::time::Instant {
+        let deadline = self.deadline;
+        *self
+            .end
+            .get_or_insert_with(|| deadline.freshness_end(tokio::time::Instant::now()))
+    }
+}
 
 tokio::task_local! {
     /// The deadline a list read set for every entry it reads.
@@ -1342,14 +1379,19 @@ impl RequestDeadline {
         self.budget.saturating_sub(self.remaining())
     }
 
-    /// The instant a read stops waiting for a newer publication and answers from the
-    /// complete one its last capture found behind the tree, marked stale.
+    /// The instant a read that began waiting for a pending rebuild at `wait_started` stops
+    /// waiting and answers from the complete publication its last capture found behind the
+    /// tree, marked stale.
     ///
-    /// It holds [`READINESS_ANSWER_RESERVE_DIVISOR`] of the budget back for that answer.
-    /// Only that wait ends here: a read with no complete publication to answer from waits
-    /// until [`RequestDeadline::at`].
-    fn readiness_end(self) -> tokio::time::Instant {
-        self.at - self.budget / READINESS_ANSWER_RESERVE_DIVISOR
+    /// The wait lasts [`STALE_FRESHNESS_WAIT`] and never runs into the
+    /// [`STALE_ANSWER_RESERVE`] kept before the deadline. Only that wait ends here: a read
+    /// with no complete publication to answer from waits until [`RequestDeadline::at`].
+    fn freshness_end(self, wait_started: tokio::time::Instant) -> tokio::time::Instant {
+        let answer_start = self
+            .at
+            .checked_sub(STALE_ANSWER_RESERVE)
+            .unwrap_or(wait_started);
+        (wait_started + STALE_FRESHNESS_WAIT).min(answer_start)
     }
 
     /// What is left of the budget for readiness waits, zero once it is spent.
@@ -3538,8 +3580,10 @@ impl RiftMcp {
         phase: wire::ErrorPhase,
         deadline: RequestDeadline,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
+        let freshness = FreshnessWait::within(deadline);
         let Ok(result) =
-            tokio::time::timeout_at(deadline.at(), self.reconcile_workspace(phase, deadline)).await
+            tokio::time::timeout_at(deadline.at(), self.reconcile_workspace(phase, freshness))
+                .await
         else {
             let detail = self.readiness_stall(deadline.waited()).await;
             rift_tracing::warn!(
@@ -3678,14 +3722,14 @@ impl RiftMcp {
     async fn reconcile_workspace(
         &self,
         phase: wire::ErrorPhase,
-        deadline: RequestDeadline,
+        mut freshness: FreshnessWait,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
         let mut spent: Option<SpentCapture> = None;
         let mut wait = ReadWait::Capture;
         let mut previous: Option<PreviousCapture> = None;
         let mut attempts = 0;
         while attempts < INDEX_CAPTURE_ATTEMPTS_MAX {
-            let reconciled = self.await_reconciliation(phase, wait, spent.as_ref(), deadline);
+            let reconciled = self.await_reconciliation(phase, wait, spent.as_ref(), &mut freshness);
             let Some((current, rebuild_failure)) = reconciled.await? else {
                 return finish_reconciliation(wait, spent, phase);
             };
@@ -3780,29 +3824,38 @@ impl RiftMcp {
         finish_reconciliation(wait, spent, phase)
     }
 
-    /// The publication one reconciliation attempt compares, or `None` once the request's
-    /// readiness end passes while `spent` holds a complete publication behind the tree the
-    /// read can answer from, marked stale. Without one, the wait runs to the request's
-    /// deadline.
+    /// The publication one reconciliation attempt compares, or `None` once the read stops
+    /// waiting for the pending rebuild while `spent` holds a complete publication behind
+    /// the tree the read can answer from, marked stale. Without one, the wait runs to the
+    /// request's deadline.
+    ///
+    /// The first read of a pending rebuild waits until `freshness` ends and records that
+    /// it fell back. A read that finds the record does not wait: its wait is polled once,
+    /// so it still takes a publication the server holds by then.
     async fn await_reconciliation(
         &self,
         phase: wire::ErrorPhase,
         wait: ReadWait,
         spent: Option<&SpentCapture>,
-        deadline: RequestDeadline,
+        freshness: &mut FreshnessWait,
     ) -> Result<Option<(Arc<PublishedWorkspace>, Option<RecordedRebuildFailure>)>, ToolFailure>
     {
-        let answers_stale = matches!(wait, ReadWait::Rebuild { .. })
-            && spent.is_some_and(|spent| spent.current.preparation.is_none());
-        if !answers_stale {
+        let behind = spent.filter(|spent| {
+            matches!(wait, ReadWait::Rebuild { .. }) && spent.current.preparation.is_none()
+        });
+        let Some(behind) = behind else {
             return self.await_current_workspace(phase, wait).await.map(Some);
-        }
-        let Ok(waited) = tokio::time::timeout_at(
-            deadline.readiness_end(),
-            self.await_current_workspace(phase, wait),
-        )
-        .await
+        };
+        let published_epoch = behind.current.epoch;
+        let stale_at = if self.validation.fell_back_from(published_epoch) {
+            tokio::time::Instant::now()
+        } else {
+            freshness.end()
+        };
+        let Ok(waited) =
+            tokio::time::timeout_at(stale_at, self.await_current_workspace(phase, wait)).await
         else {
+            self.validation.record_stale_fallback(published_epoch);
             rift_tracing::debug!(
                 component = "index",
                 operation = "index.reconcile",
@@ -10876,10 +10929,11 @@ done
     /// ends at: the remainder of the deadline the request carries.
     const STALLED_PUBLICATION_BUDGET: Duration = Duration::from_secs(1);
 
-    /// A publication wait over a complete publication behind the tree ends at the request's
-    /// readiness end and answers from that publication, marked stale.
+    /// A publication wait over a complete publication behind the tree does not run into
+    /// the answer reserve the request's deadline carries: a request with less than the
+    /// reserve left answers from that publication at once, marked stale.
     #[tokio::test]
-    async fn a_publication_wait_answers_stale_at_the_readiness_end_the_request_carries()
+    async fn a_publication_wait_keeps_the_answer_reserve_of_the_deadline_the_request_carries()
     -> TestResult {
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
             .capture("debug")
@@ -10905,7 +10959,7 @@ done
 
         assert!(
             waited < STALLED_PUBLICATION_BUDGET / 2,
-            "the wait ends at the request's readiness end, not a fresh budget: {waited:?}"
+            "the wait keeps the request's answer reserve, not a fresh budget: {waited:?}"
         );
         assert!(!resolved.verified_current);
         assert_eq!(resolved.published.epoch, 0);
@@ -10938,6 +10992,54 @@ done
         assert!(
             fields.get("observed_epoch").is_some() && fields.get("superseded_epoch").is_some(),
             "{waiting:?}"
+        );
+        Ok(())
+    }
+
+    /// The first read that meets a pending rebuild over a complete publication waits its
+    /// freshness window, far short of the request budget, and every later read of the same
+    /// pending rebuild answers stale without waiting.
+    #[tokio::test]
+    async fn a_second_read_of_one_pending_rebuild_answers_stale_without_waiting() -> TestResult {
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        // The tree moves past the publication, so each read waits for a rebuild that the
+        // stopped supervisor never runs.
+        fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
+        let budget = Duration::from_secs(30);
+        let stale_read = || async {
+            let started = std::time::Instant::now();
+            let resolved = server
+                .published_workspace(
+                    rift_protocol::error::ErrorPhase::Read,
+                    RequestDeadline::starting(budget),
+                )
+                .await?;
+            assert_eq!(resolved.published.epoch, 0);
+            assert!(
+                matches!(
+                    &resolved.stale,
+                    Some(ReadWarning::StaleIndex { detail, .. }) if detail.contains("lantern.rs")
+                ),
+                "the answer names the publication behind the tree: {:?}",
+                resolved.stale
+            );
+            TestResult::Ok(started.elapsed())
+        };
+
+        let first = stale_read().await?;
+        assert!(
+            first >= super::STALE_FRESHNESS_WAIT,
+            "the first read gives the pending rebuild its freshness window: {first:?}"
+        );
+        assert!(
+            first < super::STALE_FRESHNESS_WAIT + UNWAITED_READ_MAX,
+            "the first read waits the freshness window, not the request budget: {first:?}"
+        );
+        let second = stale_read().await?;
+        assert!(
+            second < super::STALE_FRESHNESS_WAIT,
+            "a later read of the same pending rebuild does not wait again: {second:?}"
         );
         Ok(())
     }

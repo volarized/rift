@@ -836,6 +836,16 @@ impl IndexState {
     }
 }
 
+/// The pending rebuild one read waited its freshness window for, named by the publication
+/// it has yet to replace.
+///
+/// Every restart of that rebuild leaves the publication in place, so the identity holds
+/// until a rebuild publishes or fails.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StaleFallback {
+    published_epoch: u64,
+}
+
 /// Filesystem observation and supervisor ownership shared with handlers.
 #[derive(Debug)]
 pub(crate) struct IndexValidation {
@@ -850,6 +860,8 @@ pub(crate) struct IndexValidation {
     /// or at publication, or the observed epoch a publication landed behind. A publication at or
     /// beyond this epoch makes the recorded movement obsolete.
     superseded_epoch: AtomicU64,
+    /// The pending rebuild a read already waited out before it answered stale.
+    stale_fallback: SyncMutex<Option<StaleFallback>>,
     /// The publication linearization point, holding the work the next rebuild owes.
     /// Observation and publication both take it, so a path observed between a rebuild's
     /// capture and its publication cannot be lost.
@@ -1220,6 +1232,7 @@ impl IndexValidation {
                 changed: Arc::new(Notify::new()),
                 read_capture: Notify::new(),
                 superseded_epoch: AtomicU64::new(0),
+                stale_fallback: SyncMutex::new(None),
                 publication_lane: SyncMutex::new(PendingWork::default()),
                 paths_max,
                 warm_reads,
@@ -1477,6 +1490,32 @@ impl IndexValidation {
     /// Zero before the first one.
     pub(crate) fn superseded_epoch(&self) -> u64 {
         self.superseded_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Records that a read waited its freshness window for the rebuild past the
+    /// publication at `published_epoch` and answered stale from that publication.
+    pub(crate) fn record_stale_fallback(&self, published_epoch: u64) {
+        *self.locked_stale_fallback() = Some(StaleFallback { published_epoch });
+    }
+
+    /// Whether a read already waited out the rebuild past the publication at
+    /// `published_epoch`, so another read of that publication answers stale at once.
+    ///
+    /// A publication moves the published epoch, so the record names no later one; a
+    /// recorded rebuild failure forgets it.
+    pub(crate) fn fell_back_from(&self, published_epoch: u64) -> bool {
+        *self.locked_stale_fallback() == Some(StaleFallback { published_epoch })
+    }
+
+    /// Forgets the recorded fallback: the rebuild it named ended without a publication.
+    fn forget_stale_fallback(&self) {
+        *self.locked_stale_fallback() = None;
+    }
+
+    fn locked_stale_fallback(&self) -> std::sync::MutexGuard<'_, Option<StaleFallback>> {
+        self.stale_fallback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Records that `epoch` has no publication yet, and wakes the reads waiting on one so
@@ -5794,6 +5833,9 @@ pub(crate) fn record_rebuild_failure(
     let publication = validation.locked_pending();
     let observed_epoch = validation.observed_epoch();
     let recorded = write_published(published).record_failure(epoch, observed_epoch, error);
+    if recorded {
+        validation.forget_stale_fallback();
+    }
     drop(publication);
     recorded
 }
