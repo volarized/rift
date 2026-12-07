@@ -4,7 +4,7 @@
 //! declarations stay public.
 
 use super::internal_modules::analyze;
-use rift_protocol::read::EdgeKind;
+use rift_protocol::read::{EdgeKind, SymbolKind};
 use std::collections::BTreeSet;
 
 /// Exported and local bindings in each export form TypeScript writes.
@@ -438,7 +438,7 @@ fn a_declaration_file_namespace_uses_its_body_export_rule() {
     for declare in ["declare ", ""] {
         for (export, b_public) in [
             (" export { a };", false),
-            (" export = a;", false),
+            (" export type { a };", false),
             ("", true),
         ] {
             let namespace = format!("namespace N {{ const a: number; const b: number;{export} }}");
@@ -455,6 +455,53 @@ fn a_declaration_file_namespace_uses_its_body_export_rule() {
                 &[("#N", "#N/a"), ("#N", "#N/b")],
             );
         }
+    }
+}
+
+#[test]
+fn an_ambient_namespace_export_alias_keeps_the_local_and_alias_public() {
+    let namespace = "namespace N { const a: number; const b: number; export { a as c }; }";
+    for (extension, prefix) in [("d.ts", "declare "), ("ts", "export declare ")] {
+        let source = format!("{prefix}{namespace}\n");
+        let exports = BTreeSet::from(["N".to_owned(), "N.a".to_owned()]);
+        let placement = Placement {
+            extension,
+            entry: true,
+        };
+        let (declarations, published_owners) = placement.publish(&source, &exports);
+        assert_eq!(
+            declarations,
+            expected(
+                &source,
+                &[
+                    ("#N", namespace, placement.entry),
+                    ("#N/a", "a: number", placement.entry),
+                    ("#N/b", "b: number", false),
+                    ("#N/c", "export { a as c };", placement.entry),
+                ],
+            ),
+            "declarations of {placement:?}"
+        );
+        assert_eq!(
+            published_owners,
+            owners(&[("#N", "#N/a"), ("#N", "#N/b")]),
+            "owners of {placement:?}"
+        );
+        let entry = format!("index.{extension}");
+        let manifest = format!(r#"{{"name":"beacon","version":"1.0.0","exports":"./{entry}"}}"#);
+        let found = analyze(&manifest, &[(entry.as_str(), source.as_str())]);
+        let alias = found
+            .publication()
+            .objects
+            .iter()
+            .find(|object| {
+                object
+                    .fqdn
+                    .as_ref()
+                    .is_some_and(|name| name.as_str().ends_with("#N/c"))
+            })
+            .expect("namespace export alias");
+        assert!(alias.kinds.contains(&SymbolKind::Alias));
     }
 }
 

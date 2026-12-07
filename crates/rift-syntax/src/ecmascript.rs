@@ -1320,20 +1320,28 @@ impl<'text> ModuleExports<'text> {
             }
         }
         if let Some(modules) = &kinds.module_scopes {
-            let mut pending = vec![program];
-            while let Some(node) = pending.pop() {
-                if modules.declarations.contains(&node.kind_id())
-                    && let Some(body) = kinds.child(node, EcmaScriptGrammarField::Body)
-                {
-                    for statement in named_children(body)
-                        .filter(|statement| statement.kind_id() == kinds.export_statement)
-                    {
-                        for exported in kinds.export_statement_exports(statement) {
-                            exports.add(body.id(), exported, text, kinds);
+            let mut pending = vec![(program, true)];
+            let mut cursor = program.walk();
+            while let Some((node, is_body)) = pending.pop() {
+                if is_body {
+                    for statement in node.named_children(&mut cursor) {
+                        if node != program && statement.kind_id() == kinds.export_statement {
+                            for exported in kinds.export_statement_exports(statement) {
+                                exports.add(node.id(), exported, text, kinds);
+                            }
                         }
+                        pending.push((statement, false));
                     }
+                } else if modules.declarations.contains(&node.kind_id()) {
+                    if let Some(body) = kinds.child(node, EcmaScriptGrammarField::Body) {
+                        pending.push((body, true));
+                    }
+                } else if node.kind_id() == kinds.export_statement
+                    || kinds.ambient_declaration == Some(node.kind_id())
+                    || node.kind_id() == kinds.expression_statement
+                {
+                    pending.extend(node.named_children(&mut cursor).map(|child| (child, false)));
                 }
-                pending.extend(named_children(node));
             }
         }
         Ok(exports)
@@ -2123,17 +2131,23 @@ impl EcmaScriptRules<'_> {
 
     /// Whether the declaration's own file, namespace or module body exports its name.
     fn named_export(&self, visited: Visited<'_, '_>, name: &str) -> bool {
-        let mut statement = visited.syntax_element();
+        if self.exports.names.is_empty() {
+            return false;
+        }
+        let mut statement = visited;
         while let Some(parent) = statement.parent().filter(|parent| {
-            self.kinds.is_declaration_statement(*parent)
-                || self.kinds.ambient_declaration == Some(parent.kind_id())
-                || parent.kind_id() == self.kinds.export_statement
+            let node = parent.syntax_element();
+            self.kinds.is_declaration_statement(node)
+                || self.kinds.ambient_declaration == Some(node.kind_id())
+                || node.kind_id() == self.kinds.export_statement
         }) {
             statement = parent;
         }
-        statement
-            .parent()
-            .is_some_and(|scope| self.exports.names.contains(&(scope.id(), name)))
+        statement.parent().is_some_and(|scope| {
+            self.exports
+                .names
+                .contains(&(scope.syntax_element().id(), name))
+        })
     }
 
     /// The authored `accessibility_modifier` text on `syntax element`; `None` when the
@@ -2168,24 +2182,30 @@ impl GrammarRules for EcmaScriptRules<'_> {
     /// The nearest namespace or module body around the declaration exports it implicitly when
     /// the file or an enclosing declaration is ambient and the body states no export list,
     /// export assignment, or other export without a declaration.
-    fn ecmascript_implicit_export(&self, syntax_element: Node<'_>) -> bool {
+    fn ecmascript_implicit_export(&self, visited: Visited<'_, '_>) -> bool {
         let (Some(ambient), Some(modules)) =
             (self.kinds.ambient_declaration, &self.kinds.module_scopes)
         else {
             return false;
         };
-        let mut ancestors = std::iter::successors(syntax_element.parent(), Node::parent);
-        let Some(scope) = ancestors.find(|node| modules.declarations.contains(&node.kind_id()))
-        else {
+        let mut ancestors = std::iter::successors(visited.parent(), |node| node.parent());
+        let Some(scope) = ancestors.find(|node| {
+            modules
+                .declarations
+                .contains(&node.syntax_element().kind_id())
+        }) else {
             return false;
         };
         if !self.declaration_file
-            && !std::iter::successors(Some(scope), Node::parent)
-                .any(|node| node.kind_id() == ambient)
+            && !std::iter::successors(Some(scope), |node| node.parent())
+                .any(|node| node.syntax_element().kind_id() == ambient)
         {
             return false;
         }
-        let Some(body) = self.kinds.child(scope, EcmaScriptGrammarField::Body) else {
+        let Some(body) = self
+            .kinds
+            .child(scope.syntax_element(), EcmaScriptGrammarField::Body)
+        else {
             return true;
         };
         let mut cursor = body.walk();
@@ -2553,7 +2573,10 @@ pub(crate) fn analyze_included(
         parsed.ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
     let mut rules = EcmaScriptRules {
         kinds,
-        declaration_file: syntax_cache_path_mode(language, source.path) != 0,
+        declaration_file: matches!(
+            syntax_cache_path_mode(language, source.path),
+            DECLARATION_TS | DECLARATION_MTS_CTS
+        ),
         exports: ModuleExports::read(tree.root_node(), source.text, kinds)?,
     };
     let commonjs = commonjs::record(
