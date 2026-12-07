@@ -221,7 +221,9 @@ outside the default branch's history, or selects releases when configured to do 
 [`rift index info`](/docs/cli#rift-index-info) lists every project folder `rift mcp` serves from the
 current folder: the workspace, its worktrees, its profiles, each `[mcp.extra]` project, and that
 project's profiles. Each row shows whether a sync is running, the size of every file in the
-folder's `.rift/` state, and symbol and edge counts from the last recorded index publication. Counts are unknown
+folder's `.rift/` state except the worktrees Rift checks out under `.rift/worktrees/`, and symbol
+and edge counts from the last recorded index publication. The header size adds the rows and each
+shared repository index once. Counts are unknown
 until the server or a sync publishes them. Sync needs the workspace's write lock.
 A detached sync writes errors to `.rift/index-sync.log`.
 
