@@ -3,49 +3,11 @@ import reference from "../../public/cli.json";
 
 const document = reference as CliReference;
 
-/** The anchor of a command's section: `rift-server-start`. */
-function anchor(command: CliCommand): string {
-  return ["rift", ...command.path].join("-");
-}
-
-function title(command: CliCommand): string {
-  return ["rift", ...command.path].join(" ");
-}
-
 /** One command of the reference, by its path below `rift`: `server start`. */
 export function CliCommandReference({ path }: { path: string }) {
   const command = document.commands.find((candidate) => candidate.path.join(" ") === path);
   if (!command) throw new Error(`CLI reference has no command named ${path}`);
   return <CliCommandView command={command} />;
-}
-
-/** Every visible command with its one-line description. */
-export function CliCommandIndex() {
-  const commands = document.commands.filter(
-    (command) => command.path.length > 0 && !command.hidden,
-  );
-  return (
-    <table>
-      <thead>
-        <tr>
-          <th>Command</th>
-          <th>Description</th>
-        </tr>
-      </thead>
-      <tbody>
-        {commands.map((command) => (
-          <tr key={anchor(command)}>
-            <td>
-              <a href={`#${anchor(command)}`}>
-                <code>{title(command)}</code>
-              </a>
-            </td>
-            <td>{command.about}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  );
 }
 
 /** The environment variables the CLI reads, and the global arguments. */
