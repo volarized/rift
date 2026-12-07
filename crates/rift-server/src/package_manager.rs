@@ -137,13 +137,11 @@ fn read_text(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Reuses dependency discovery's toolchain file parser. rustup run without --install
-/// selects the explicit toolchain without inheriting `RUSTUP_TOOLCHAIN` or downloading it.
-/// At most the configuration parent bound is inspected; a deeper pin is not selected.
-fn cargo_command(root: &Path, search: Option<&OsStr>) -> Option<CommandInput> {
-    which::which_in("rustup", search, root).ok()?;
-    let channel = root
-        .ancestors()
+/// The toolchain channel pinned for `root` by the nearest `rust-toolchain.toml` or
+/// `rust-toolchain`, read with dependency discovery's toolchain file parser. At most the
+/// configuration parent bound is inspected; a deeper pin is not selected.
+pub(crate) fn rust_toolchain_channel(root: &Path) -> Option<String> {
+    root.ancestors()
         .take(crate::configuration::CONFIGURATION_PARENTS_MAX)
         .find_map(|directory| {
             [("rust-toolchain.toml", false), ("rust-toolchain", true)]
@@ -154,7 +152,14 @@ fn cargo_command(root: &Path, search: Option<&OsStr>) -> Option<CommandInput> {
                         *legacy,
                     )
                 })
-        })?;
+        })
+}
+
+/// rustup run without --install selects the pinned toolchain without inheriting
+/// `RUSTUP_TOOLCHAIN` or downloading it.
+fn cargo_command(root: &Path, search: Option<&OsStr>) -> Option<CommandInput> {
+    which::which_in("rustup", search, root).ok()?;
+    let channel = rust_toolchain_channel(root)?;
     Some(CommandInput::ProgramAndArguments(vec![
         "rustup".to_owned(),
         "run".to_owned(),

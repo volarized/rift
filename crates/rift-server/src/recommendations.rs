@@ -494,9 +494,11 @@ impl Selection {
     }
 }
 
-/// The command that installs the default server of `manager` in the project at `relative`,
-/// a folder relative to the primary project or an absolute registered folder.
-fn install_command(manager: LspPackageManager, relative: &str) -> String {
+/// The command that installs the default server of `manager` in the project at `root`, which
+/// is `relative` to the primary project or an absolute registered folder. npm and Bun skip the
+/// workspace's lifecycle scripts and still link `node_modules/.bin`. A Rust project's pinned
+/// toolchain receives the component. uv has none: Python falls back to the embedded engine.
+fn install_command(manager: LspPackageManager, root: &Path, relative: &str) -> Option<String> {
     let directory = |flag: &str| {
         if relative == "." {
             String::new()
@@ -505,16 +507,26 @@ fn install_command(manager: LspPackageManager, relative: &str) -> String {
         }
     };
     match manager {
-        LspPackageManager::Cargo => "rustup component add rust-analyzer".to_owned(),
-        LspPackageManager::Npm => format!(
-            "npm install{} --save-dev typescript-language-server typescript",
+        LspPackageManager::Cargo => Some(
+            crate::package_manager::rust_toolchain_channel(root).map_or_else(
+                || "rustup component add rust-analyzer".to_owned(),
+                |channel| {
+                    format!(
+                        "rustup component add --toolchain {} rust-analyzer",
+                        quote(&channel)
+                    )
+                },
+            ),
+        ),
+        LspPackageManager::Npm => Some(format!(
+            "npm install --ignore-scripts{} --save-dev typescript-language-server typescript",
             directory("--prefix")
-        ),
-        LspPackageManager::Bun => format!(
-            "bun add{} --dev typescript-language-server typescript",
+        )),
+        LspPackageManager::Bun => Some(format!(
+            "bun add --ignore-scripts{} --dev typescript-language-server typescript",
             directory("--cwd")
-        ),
-        LspPackageManager::Uv => format!("uv add{} --dev ty", directory("--directory")),
+        )),
+        LspPackageManager::Uv => None,
     }
 }
 
@@ -595,7 +607,7 @@ impl Candidate {
         Some(Selection::Missing {
             manager,
             program: self.program.to_owned(),
-            install: install_command(manager, relative),
+            install: install_command(manager, root, relative)?,
         })
     }
 }
@@ -1385,14 +1397,14 @@ mod tests {
                 (
                     ".",
                     vec![
-                        "npm install --save-dev typescript-language-server typescript",
+                        "npm install --ignore-scripts --save-dev typescript-language-server typescript",
                         "rift config set 'languages.typescript.lsp' '{ package_manager = \"npm\" }'",
                     ]
                 ),
                 (
                     "docs",
                     vec![
-                        "bun add --cwd 'docs' --dev typescript-language-server typescript",
+                        "bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript",
                         "rift config set 'profiles.docs' '{ root = \"docs\", languages = { \"typescript\" = { lsp = { package_manager = \"bun\" } } } }'",
                     ]
                 ),
@@ -1413,6 +1425,60 @@ mod tests {
         )?;
         assert_eq!(available.items, complete.items);
         assert!(!available.truncated);
+        Ok(())
+    }
+
+    /// A Rust folder that pins a toolchain is recommended the component for that toolchain,
+    /// the channel Rift then probes; a folder without a pin keeps the default toolchain.
+    #[test]
+    fn test_missing_rust_server_installs_into_the_pinned_toolchain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+        std::fs::create_dir(root.join("tools"))?;
+        std::fs::write(
+            root.join("tools/rust-toolchain.toml"),
+            "[toolchain]\nchannel = 'nightly-2026-10-20'\n",
+        )?;
+        let projects = BTreeMap::from([
+            ((root.clone(), "rust".to_owned()), root.join("main.rs")),
+            (
+                (root.join("tools"), "rust".to_owned()),
+                root.join("tools/main.rs"),
+            ),
+        ]);
+        let batch = decisions(
+            &root,
+            &WorkspaceConfiguration::default(),
+            projects,
+            &BTreeMap::new(),
+            RecommendationSelection::Complete,
+            Some(OsStr::new("/missing")),
+        )?;
+        let steps: Vec<_> = batch
+            .items
+            .iter()
+            .map(|item| (item.root.as_str(), item.status.steps()))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (
+                    ".",
+                    vec![
+                        "rustup component add rust-analyzer",
+                        "rift config set 'languages.rust.lsp' '{ package_manager = \"cargo\" }'",
+                    ]
+                ),
+                (
+                    "tools",
+                    vec![
+                        "rustup component add --toolchain 'nightly-2026-10-20' rust-analyzer",
+                        "rift config set 'profiles.tools' '{ root = \"tools\", languages = { \"rust\" = { lsp = { package_manager = \"cargo\" } } } }'",
+                    ]
+                ),
+            ]
+        );
         Ok(())
     }
 

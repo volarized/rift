@@ -342,14 +342,14 @@ mod tests {
                     "typescript",
                     ".",
                     "main.ts",
-                    "npm install --save-dev typescript-language-server typescript",
+                    "npm install --ignore-scripts --save-dev typescript-language-server typescript",
                     primary,
                 ),
                 missing(
                     "typescript",
                     "docs",
                     "docs/page.ts",
-                    "bun add --cwd 'docs' --dev typescript-language-server typescript",
+                    "bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript",
                     profile,
                 ),
             ],
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(
             output,
             format!(
-                "typescript in .\n  origin: main.ts\n  executable missing: typescript-language-server\n  npm install --save-dev typescript-language-server typescript\n  {primary}\ntypescript in docs\n  origin: docs/page.ts\n  executable missing: typescript-language-server\n  bun add --cwd 'docs' --dev typescript-language-server typescript\n  {profile}\n  scope: local:docs\n  primary source excludes this project folder\n"
+                "typescript in .\n  origin: main.ts\n  executable missing: typescript-language-server\n  npm install --ignore-scripts --save-dev typescript-language-server typescript\n  {primary}\ntypescript in docs\n  origin: docs/page.ts\n  executable missing: typescript-language-server\n  bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript\n  {profile}\n  scope: local:docs\n  primary source excludes this project folder\n"
             )
         );
         for command in output
@@ -367,13 +367,26 @@ mod tests {
         {
             apply_recommendation(root.path(), command)?;
         }
-        let configuration = rift_server::load_configuration(root.path())?;
-        assert!(configuration.languages["typescript"].lsp.is_some());
-        assert_eq!(configuration.profiles["docs"].root, "docs");
-        assert!(
-            rift_server::load_configuration(&root.path().join("docs"))?.languages["typescript"]
-                .lsp
-                .is_some()
+        let package_manager = |folder: &Path| -> Result<_, Box<dyn std::error::Error>> {
+            let configuration = rift_server::load_configuration(folder)?;
+            let Some(rift_protocol::configuration::LanguageLspConfiguration::Inline(lsp)) =
+                &configuration.languages["typescript"].lsp
+            else {
+                return Err("the command writes an inline lsp table".into());
+            };
+            Ok(lsp.package_manager)
+        };
+        assert_eq!(
+            package_manager(root.path())?,
+            Some(rift_protocol::configuration::LspPackageManager::Npm)
+        );
+        assert_eq!(
+            rift_server::load_configuration(root.path())?.profiles["docs"].root,
+            "docs"
+        );
+        assert_eq!(
+            package_manager(&root.path().join("docs"))?,
+            Some(rift_protocol::configuration::LspPackageManager::Bun)
         );
         Ok(())
     }

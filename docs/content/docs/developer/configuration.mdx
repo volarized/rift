@@ -761,9 +761,12 @@ rustup component add rust-analyzer
 rift config set 'languages.rust.lsp' '{ package_manager = "cargo" }'
 ```
 
-Rift installs `rust-analyzer` with `rustup component add`, and `typescript-language-server` with
-`npm install --save-dev` or `bun add --dev` in the project folder. A language whose
-configuration already selects a server is listed as already configured, with no command.
+Rift recommends `rustup component add rust-analyzer` for Rust, with `--toolchain` when the
+project pins a toolchain. For `typescript-language-server` it recommends
+`npm install --ignore-scripts --save-dev` or `bun add --ignore-scripts --dev` in the project
+folder, so the install runs none of the project's package scripts. Read each install command
+before you run it. A language whose configuration already selects a server is listed as already
+configured, with no command.
 The command reads visible files and installed executables, leaves `rift.toml` unchanged, and
 starts no language server or package installation.
 
@@ -792,8 +795,9 @@ primary project root.
 
 The [map](/docs/mcp#resource-map) lists actionable recommendations in `recommendations`,
 with each entry's `language`, `root`, `command`, and, for a missing server, the `install`
-command to run first. Both answers come from one source, so they print the same commands. Once the matching configuration is accepted,
-the next map publication leaves that recommendation out.
+command for the user to confirm before `command`. The map and `rift config recommend` print the
+same commands. Once the matching configuration is accepted, the next map publication leaves that
+recommendation out.
 
 Select a package manager for a language by setting its `lsp` table:
 
