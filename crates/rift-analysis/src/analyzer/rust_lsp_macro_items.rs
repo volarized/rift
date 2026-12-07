@@ -3309,6 +3309,19 @@ mod shadow {
             usize::from(authorized),
             "{selected}: {root} / {branch}"
         );
+        let target = if trait_method {
+            "rift://symbol/cargo/beacon/~/rust/beacon/branch/deeper#Reader/read"
+        } else {
+            "rift://symbol/cargo/beacon/~/rust/beacon/branch/deeper#VALUE"
+        };
+        let declared = graph
+            .declarations
+            .iter()
+            .map(|row| row.symbol.as_str())
+            .filter(|symbol| symbol.ends_with(name))
+            .collect::<Vec<_>>();
+        let expected = if authorized { vec![target] } else { vec![] };
+        assert_eq!(declared, expected, "{selected}: {root} / {branch}");
         graph.validate_facts().expect("valid publication");
     }
 
