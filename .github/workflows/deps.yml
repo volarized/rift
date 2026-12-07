@@ -1,0 +1,70 @@
+name: deps
+
+# Saves the Cargo downloads of `Cargo.lock`, one cache per runner OS, which the
+# `ci` test groups restore. Only `main` writes it: a pull request reads the
+# caches of its base branch, and `main` cannot read a pull request's. A job whose
+# cache already holds the lockfile's downloads stops after the lookup.
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: deps
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  deps:
+    name: deps (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-24.04
+            home: ~/.cargo
+          - name: macos
+            os: macos-15
+            home: ~/.cargo
+          - name: windows
+            os: windows-2025
+            home: D:/cargo-home
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - id: saved
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            ${{ matrix.home }}/registry/index
+            ${{ matrix.home }}/registry/cache
+            ${{ matrix.home }}/git/db
+          key: deps-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          lookup-only: true
+      # Long paths for Ruff's snapshot files, and the Cargo home `test-windows` reads.
+      - name: Prepare Windows
+        if: ${{ steps.saved.outputs.cache-hit != 'true' && runner.os == 'Windows' }}
+        run: |
+          git config --global core.longpaths true
+          echo "CARGO_HOME=${{ matrix.home }}" >> "$GITHUB_ENV"
+      - name: Fetch dependencies
+        if: ${{ steps.saved.outputs.cache-hit != 'true' }}
+        run: |
+          rustup toolchain install 1.98 --profile minimal
+          cargo fetch --locked
+      - uses: actions/cache/save@v6.1.0
+        if: ${{ steps.saved.outputs.cache-hit != 'true' }}
+        with:
+          path: |
+            ${{ matrix.home }}/registry/index
+            ${{ matrix.home }}/registry/cache
+            ${{ matrix.home }}/git/db
+          key: deps-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}

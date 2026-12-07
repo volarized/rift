@@ -24,7 +24,7 @@ env:
 
 # The job budget: GitHub's Free plan runs 20 jobs at once, 5 of them on macOS.
 # A run starts at most 14: 12 test jobs (4 on macOS), `lint`, and `generate`.
-# A push to `main` adds the three `deps` jobs, one of them on macOS.
+# A push to `main` also starts the `deps` workflow: three jobs, one of them on macOS.
 jobs:
   # Whether the Rust jobs run. A pull request that changes only files under
   # `docs/` and Markdown files at the repository root runs `generate`, `docs`,
@@ -166,7 +166,7 @@ jobs:
       # sccache holds the compiled crates; this cache keeps only the Cargo
       # registry and the Git dependencies, and only a push to main writes it.
       # `generate` and the release workflow restore it; the test groups restore
-      # the downloads `deps` saves.
+      # the downloads the `deps` workflow saves.
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           shared-key: lint
@@ -330,60 +330,6 @@ jobs:
   # them and runs no build script and no other third-party code, so this job is
   # the one that saves them; the test groups only restore. It runs on a push to
   # `main` and ends at once when the lockfile's downloads are already saved.
-  deps:
-    name: deps (${{ matrix.name }})
-    if: ${{ github.event_name == 'push' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: linux
-            os: ubuntu-24.04
-            home: ~/.cargo
-          - name: macos
-            os: macos-15
-            home: ~/.cargo
-          - name: windows
-            os: windows-2025
-            home: D:/cargo-home
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - id: saved
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: |
-            ${{ matrix.home }}/registry/index
-            ${{ matrix.home }}/registry/cache
-            ${{ matrix.home }}/git/db
-          key: deps-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          lookup-only: true
-      # Long paths for Ruff's snapshot files, and the Cargo home `test-windows` reads.
-      - name: Prepare Windows
-        if: ${{ steps.saved.outputs.cache-hit != 'true' && runner.os == 'Windows' }}
-        run: |
-          git config --global core.longpaths true
-          echo "CARGO_HOME=${{ matrix.home }}" >> "$GITHUB_ENV"
-      - name: Fetch dependencies
-        if: ${{ steps.saved.outputs.cache-hit != 'true' }}
-        run: |
-          rustup toolchain install 1.98 --profile minimal
-          cargo fetch --locked
-      - uses: actions/cache/save@v6.1.0
-        if: ${{ steps.saved.outputs.cache-hit != 'true' }}
-        with:
-          path: |
-            ${{ matrix.home }}/registry/index
-            ${{ matrix.home }}/registry/cache
-            ${{ matrix.home }}/git/db
-          key: deps-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-
   # The live suites drive real language engines: rust-analyzer, the TypeScript
   # server Bun installs from the fixture's lockfile. What they exercise is the engine
   # integration, and any pull request can break it. They install and run third-party packages, so nothing
@@ -412,7 +358,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      # The downloads `deps` saved on `main`; a miss downloads them.
+      # The downloads the `deps` workflow saved on `main`; a miss downloads them.
       - uses: actions/cache/restore@v6.1.0
         with:
           path: |
@@ -524,7 +470,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      # The downloads `deps` saved on `main`; a miss downloads them.
+      # The downloads the `deps` workflow saved on `main`; a miss downloads them.
       - uses: actions/cache/restore@v6.1.0
         with:
           path: |
@@ -632,7 +578,7 @@ jobs:
       # Cargo's libgit2 checkout needs this for Ruff's snapshot paths.
       - name: Enable long Git paths
         run: git config --global core.longpaths true
-      # The downloads `deps` saved on `main`; a miss downloads them.
+      # The downloads the `deps` workflow saved on `main`; a miss downloads them.
       - uses: actions/cache/restore@v6.1.0
         with:
           path: |
@@ -834,13 +780,11 @@ jobs:
   # The required check: the `main` ruleset requires `gate`. A job whose
   # dependency failed is skipped, and a skipped job reports success to a required
   # check, so this job runs under `always()` and refuses any result other than
-  # `success`. Two exceptions: a job `changes` turned off for a
-  # documentation-only pull request may be skipped, and so may `deps` on a
-  # pull request, where it never runs.
+  # `success`. One exception: a job `changes` turned off for a
+  # documentation-only pull request may be skipped.
   gate:
     needs:
       - changes
-      - deps
       - docs
       - generate
       - lint
@@ -858,14 +802,12 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           RUST: ${{ needs.changes.outputs.rust }}
-          EVENT: ${{ github.event_name }}
         run: |
           filtered='["lint","test-linux","test-macos","test-windows","coverage","artifact"]'
-          failed=$(jq -r --arg rust "$RUST" --arg event "$EVENT" --argjson filtered "$filtered" '
+          failed=$(jq -r --arg rust "$RUST" --argjson filtered "$filtered" '
             to_entries[]
             | select(.value.result != "success")
             | select(($rust == "false" and .value.result == "skipped" and (.key | IN($filtered[]))) | not)
-            | select(($event != "push" and .value.result == "skipped" and .key == "deps") | not)
             | "\(.key): \(.value.result)"' <<< "$NEEDS")
           if [ -n "$failed" ]; then
             echo "$failed"
