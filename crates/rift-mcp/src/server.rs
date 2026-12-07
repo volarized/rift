@@ -11000,11 +11000,19 @@ done
     /// complete publication, and each answer carries the `stale_index` warning.
     #[tokio::test]
     async fn a_preparing_project_answers_from_its_last_publication_marked_stale() -> TestResult {
+        use rift_protocol::query::{QueryAnswer, RdfTerm};
+
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname = 'stale_fixture'\nversion = '1.0.0'\n[lib]\npath = 'lib.rs'\n",
+        )?;
         super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
+        let published = current_publication(server).await;
+        let beacon = captured_traversal_seed(&published.reads, "beacon")?;
         fs::write(directory.path().join("lib.rs"), "pub fn replacement() {}\n")?;
         server
             .validation
@@ -11021,11 +11029,13 @@ done
         );
         assert!(search.warnings.iter().any(is_stale), "{search:?}");
 
+        // The pending rebuild spends nine tenths of the request budget before answering
+        // stale. Leave the exact graph read room under coverage and worker contention.
         let answer = super::LIST_DEADLINE
             .scope(
-                RequestDeadline::starting(Duration::from_secs(1)),
+                RequestDeadline::starting(Duration::from_secs(5)),
                 server.graph_query(serde_json::from_value(json!({
-                    "query": "SELECT ?name { ?symbol a :Symbol; :name ?name }"
+                    "query": format!("SELECT ?name {{ <{beacon}> :name ?name }}")
                 }))?),
             )
             .await?
@@ -11034,8 +11044,10 @@ done
             return Err("a stale publication still answers graph reads".into());
         };
         assert!(
-            format!("{:?}", result.answer).contains("beacon")
-                && !format!("{:?}", result.answer).contains("replacement"),
+            matches!(&result.answer, QueryAnswer::Bindings { bindings, .. }
+                if bindings.len() == 1
+                    && matches!(&bindings[0]["name"], RdfTerm::Literal { value, .. }
+                        if value == "beacon")),
             "the graph answer holds the published beacon: {result:?}"
         );
         assert!(result.warnings.iter().any(is_stale), "{result:?}");
