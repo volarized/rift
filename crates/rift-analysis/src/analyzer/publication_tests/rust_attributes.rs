@@ -801,6 +801,81 @@ fn package_rust_cross_file_shadowing_keeps_the_same_explicit_locals() {
 }
 
 #[test]
+fn package_rust_shadowed_mutable_locals_shadow_lowercase_items() {
+    let body = "#[test]\npub fn choose() {\n    let mut y = 1;\n    y;\n}\n";
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for item in ["const y: u8 = 0;", "static y: u8 = 0;", "struct y;"] {
+        let child = format!("{item}\n{body}");
+        let same = format!("{TEST_MACRO}{child}");
+        let textual = format!("{TEST_MACRO}mod child;\n");
+        for (files, module, offset) in [
+            (
+                vec![("src/lib.rs", same.as_str())],
+                ROOT.to_owned(),
+                TEST_MACRO.len(),
+            ),
+            (
+                vec![
+                    ("src/lib.rs", textual.as_str()),
+                    ("src/child.rs", child.as_str()),
+                ],
+                format!("{ROOT}/child"),
+                0,
+            ),
+            (
+                vec![
+                    ("src/lib.rs", "#[macro_use]\nmod defs;\nmod child;\n"),
+                    ("src/defs.rs", TEST_MACRO),
+                    ("src/child.rs", child.as_str()),
+                ],
+                format!("{ROOT}/child"),
+                0,
+            ),
+            (
+                vec![
+                    (
+                        "src/lib.rs",
+                        "#[macro_use] extern crate custom;\nmod child;\n",
+                    ),
+                    ("src/child.rs", child.as_str()),
+                ],
+                format!("{ROOT}/child"),
+                0,
+            ),
+        ] {
+            let result = analyze(&files);
+            let owner = format!("{module}#choose");
+            let offset = u64::try_from(offset).expect("source offset");
+            let rows = [locals(&result, &owner), reads(&result, &owner)].map(|rows| {
+                rows.into_iter()
+                    .map(|(start, end, symbol)| {
+                        let symbol = symbol.strip_prefix(&module).expect("module symbol");
+                        (start - offset, end - offset, symbol.to_owned())
+                    })
+                    .collect::<Vec<_>>()
+            });
+            actual.push((item, offset, rows));
+            let declaration = at(&child, "y = 1");
+            // The declaration shadows the item; it cannot also be a read of that item.
+            expected.push((
+                item,
+                offset,
+                [
+                    vec![(
+                        declaration,
+                        declaration + 1,
+                        "#choose/y%23explicit0".to_owned(),
+                    )],
+                    vec![],
+                ],
+            ));
+        }
+    }
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn package_rust_same_file_shadowing_restricts_only_the_attribute_scope() {
     let body = "pub fn outside(x: u8) -> u8 {\n    let mut m = x;\n    let p = m;\n    p\n}\nmod tests {\n    #[test]\n    fn t() {\n        let a = 1;\n        let mut b = a;\n        b;\n    }\n}\npub fn around(x: u8) -> u8 {\n    let before = x;\n    let mut w = before;\n    {\n        #[test]\n        fn probe() {}\n        let inside = w;\n        let mut n = inside;\n        n;\n    }\n    let after = w;\n    after\n}\n";
     let functions = ["#outside", "/tests#t", "#around"];
