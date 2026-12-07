@@ -273,15 +273,24 @@ fn signature<'source>(
     }
     let (spans, words): (Vec<_>, Vec<_>) = words.into_iter().unzip();
     if role == Role::Static {
-        // A foreign static is a complete `name: Type;` with no initializer.
-        return (words.get(name_index + 1) == Some(&":") && !words[name_index..].contains(&"="))
-            .then_some(Signature {
-                words,
-                role,
-                name: name_index,
-                parameters: Vec::new(),
-                visibility,
+        // A foreign static is a complete `name: Type;`: its type element ends at the last
+        // token before `;`, so the item has no value element.
+        let typed = spans
+            .get(name_index + 2)
+            .zip(spans.last())
+            .is_some_and(|(first, last)| {
+                children[index].iter().any(|&child| {
+                    elements[child].range.start == first.start
+                        && elements[child].range.end == last.end
+                })
             });
+        return (words.get(name_index + 1) == Some(&":") && typed).then_some(Signature {
+            words,
+            role,
+            name: name_index,
+            parameters: Vec::new(),
+            visibility,
+        });
     }
     let list = *children[index]
         .iter()
@@ -863,6 +872,59 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(visible, expected, "{expansion}");
+        }
+    }
+
+    #[test]
+    fn foreign_statics_refuse_values_by_syntax_and_keep_linked_names() {
+        let path = ProjectPath::new("src/lib.rs").expect("source path");
+        let initialized = "imports! { pub static mut written: u32 = 0; }";
+        let bound = "imports! { pub static written: Option<&'static dyn Iterator<Item = u8>>; }";
+        let linked = "imports! { #[link_name = \"native_word\"] pub static mut written: u32; }";
+        for (source, expansion, admitted) in [
+            (
+                initialized,
+                "unsafe extern \"C\" { pub static mut written:u32 = 0; }",
+                false,
+            ),
+            (
+                bound,
+                "unsafe extern \"C\" { pub static written:Option<&'static dyn Iterator<Item = u8>>; }",
+                true,
+            ),
+            (
+                linked,
+                "unsafe extern \"C\" { #[link_name = \"native_word\"] pub static mut written:u32; }",
+                true,
+            ),
+            (
+                linked,
+                "unsafe extern \"C\" { #[link_name = \"other_word\"] pub static mut written:u32; }",
+                false,
+            ),
+            (
+                linked,
+                "unsafe extern \"C\" { pub static mut written:u32; }",
+                false,
+            ),
+        ] {
+            let outer = SourceRange::new(0, source.len() as u64).expect("full invocation");
+            let matching = candidates(&path, source, outer, expansion, SyntaxLimits::DEFAULT);
+            let start = source.rfind("written").expect("written name") as u64;
+            let expected = admitted
+                .then(|| SourceRange::new(start, start + 7).expect("name range"))
+                .into_iter()
+                .collect::<Vec<_>>();
+            assert_eq!(
+                matching.keys().copied().collect::<Vec<_>>(),
+                expected,
+                "{expansion}"
+            );
+            for (role, candidate) in matching.values() {
+                assert_eq!(*role, Role::Static);
+                assert_eq!(candidate.kind.exact, RustSymbolKind::Static.as_str());
+                assert_eq!(candidate.relative, ["written"]);
+            }
         }
     }
 
