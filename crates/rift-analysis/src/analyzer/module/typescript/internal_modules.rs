@@ -142,17 +142,14 @@ fn module_scoped_anchors(
     let lexical = scopes.withheld_lexical_bindings(file, &withheld, anchors);
     let mut physical = scopes.literal_properties(file, &withheld, anchors);
     physical.extend(lexical);
-    let parameters = file
-        .syntax
-        .symbols()
-        .iter()
-        .filter(|symbol| rift_syntax::EcmaScriptSyntheticKind::Parameter.matches(symbol.kind))
-        .map(|symbol| symbol.qualified_name.as_str())
-        .collect::<BTreeSet<_>>();
     physical.extend(
         private_local_identities(file, anchors)
             .into_iter()
-            .filter(|(name, _)| parameters.contains(name.as_str())),
+            .filter(|(name, _)| {
+                file.syntax.symbols().iter().any(|symbol| {
+                    symbol.qualified_name == *name && symbol.is_ecmascript_parameter()
+                })
+            }),
     );
     physical.extend(arguments);
     if input.release_version().is_some() {

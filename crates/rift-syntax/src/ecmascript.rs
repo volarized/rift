@@ -2796,23 +2796,29 @@ fn append_parameters(
     if parameters.is_empty() {
         return;
     }
-    let mut counts = BTreeMap::new();
-    for symbol in symbols.iter().chain(&parameters) {
-        *counts
-            .entry(symbol.qualified_name.as_str())
-            .or_insert(0_usize) += 1;
+    // Declarations of each qualified name, and how many of them are parameters.
+    let mut counts = BTreeMap::<&str, (usize, usize)>::new();
+    for symbol in symbols.iter() {
+        counts.entry(symbol.qualified_name.as_str()).or_default().0 += 1;
     }
-    let mut parameter_counts = BTreeMap::new();
     for parameter in &parameters {
-        *parameter_counts
-            .entry(parameter.qualified_name.as_str())
-            .or_insert(0_usize) += 1;
+        let count = counts.entry(parameter.qualified_name.as_str()).or_default();
+        count.0 += 1;
+        count.1 += 1;
     }
-    let bound = facts
-        .bindings()
-        .iter()
-        .map(|binding| (binding.name, binding.scope))
-        .collect::<BTreeMap<_, _>>();
+    // Scopes are needed only where a lone parameter shares its name.
+    let bound = if counts
+        .values()
+        .any(|&(declarations, parameter_count)| parameter_count == 1 && declarations > 1)
+    {
+        facts
+            .bindings()
+            .iter()
+            .map(|binding| (binding.name, binding.scope))
+            .collect::<BTreeMap<_, _>>()
+    } else {
+        BTreeMap::new()
+    };
     let signatures = symbols
         .iter()
         .filter(|symbol| {
@@ -2828,8 +2834,9 @@ fn append_parameters(
     let retained = parameters
         .iter()
         .filter(|symbol| {
-            parameter_counts.get(symbol.qualified_name.as_str()) == Some(&1)
-                && (counts.get(symbol.qualified_name.as_str()) == Some(&1)
+            let count = counts.get(symbol.qualified_name.as_str()).copied();
+            count.is_some_and(|(_, parameter_count)| parameter_count == 1)
+                && (count.is_some_and(|(declarations, _)| declarations == 1)
                     || symbol
                         .name_range
                         .and_then(|name| bound.get(&name))
@@ -2849,7 +2856,7 @@ fn append_parameters(
                     .container
                     .as_deref()
                     .and_then(|owner| counts.get(owner))
-                    == Some(&1)
+                    .is_some_and(|&(declarations, _)| declarations == 1)
         })
         .filter(|symbol| rift_core::is_portable_name(&symbol.qualified_name))
         .filter(|symbol| {
