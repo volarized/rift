@@ -836,14 +836,16 @@ impl IndexState {
     }
 }
 
-/// The pending rebuild one read waited its freshness window for, named by the publication
-/// it has yet to replace.
+/// The pending rebuild one read waited its freshness window for: the publication it has
+/// yet to replace, and the tree observation it answers.
 ///
-/// Every restart of that rebuild leaves the publication in place, so the identity holds
-/// until a rebuild publishes or fails.
+/// A restart of that rebuild moves neither, so the identity holds across restarts. A
+/// publication moves the published epoch and an edit moves the observed one, so the
+/// rebuild either of them asks for gets a window of its own.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct StaleFallback {
     published_epoch: u64,
+    observed_epoch: u64,
 }
 
 /// Filesystem observation and supervisor ownership shared with handlers.
@@ -1343,6 +1345,9 @@ impl IndexValidation {
         }
         publication.requested_by_read |= named_by_read;
         let result = self.observe_locked(&mut publication, WATCH_ROUTE_PATHS);
+        if let (Ok(epoch), true) = (&result, requested_by_read) {
+            self.carry_stale_fallback(*epoch);
+        }
         let wake = result.is_ok() && named_by_read && publication.has_read_capture();
         drop(publication);
         if wake {
@@ -1492,19 +1497,44 @@ impl IndexValidation {
         self.superseded_epoch.load(Ordering::SeqCst)
     }
 
-    /// Records that a read waited its freshness window for the rebuild past the
+    /// Records that a read waited its whole freshness window for the rebuild past the
     /// publication at `published_epoch` and answered stale from that publication.
+    ///
+    /// The observation is read under the publication lane, where every observation is
+    /// made, so the record names exactly the tree the read gave up on.
     pub(crate) fn record_stale_fallback(&self, published_epoch: u64) {
-        *self.locked_stale_fallback() = Some(StaleFallback { published_epoch });
+        let publication = self.locked_pending();
+        *self.locked_stale_fallback() = Some(StaleFallback {
+            published_epoch,
+            observed_epoch: self.observed_epoch(),
+        });
+        drop(publication);
     }
 
-    /// Whether a read already waited out the rebuild past the publication at
-    /// `published_epoch`, so another read of that publication answers stale at once.
+    /// Whether a read already waited out the pending rebuild past the publication at
+    /// `published_epoch`, so another read of it answers stale at once.
     ///
-    /// A publication moves the published epoch, so the record names no later one; a
-    /// recorded rebuild failure forgets it.
+    /// The record holds while that publication stands and no observation moved the tree
+    /// past the recorded one. A recorded rebuild failure forgets it.
     pub(crate) fn fell_back_from(&self, published_epoch: u64) -> bool {
-        *self.locked_stale_fallback() == Some(StaleFallback { published_epoch })
+        self.locked_stale_fallback().is_some_and(|fallback| {
+            fallback.published_epoch == published_epoch
+                && self.observed_epoch() <= fallback.observed_epoch
+        })
+    }
+
+    /// Moves the recorded fallback to `epoch`, the observation a read's own rebuild
+    /// request just made, when nothing else was observed since the record.
+    ///
+    /// The request names what the read captured of the tree the record already gave up
+    /// on, not a new edit, so it does not earn another window. The caller holds the
+    /// publication lane.
+    fn carry_stale_fallback(&self, epoch: u64) {
+        if let Some(fallback) = self.locked_stale_fallback().as_mut()
+            && fallback.observed_epoch.checked_add(1) == Some(epoch)
+        {
+            fallback.observed_epoch = epoch;
+        }
     }
 
     /// Forgets the recorded fallback: the rebuild it named ended without a publication.
@@ -7083,6 +7113,52 @@ pub(crate) mod tests {
             Some(rift_tracing::SeriesValue::Last(f64::from(u32::try_from(
                 observed
             )?)))
+        );
+        Ok(())
+    }
+
+    /// The fallback record names one pending rebuild: it holds across a read's own rebuild
+    /// request, and ends with a publication, a new observation, or a recorded failure.
+    #[test]
+    fn a_stale_fallback_holds_until_its_rebuild_publishes_fails_or_the_tree_moves() -> TestResult {
+        let fixture = publication_fixture()?;
+        let validation = &fixture.validation;
+        let path = || rift_core::ProjectPath::new("lib.rs");
+        let published_epoch = fixture.state.blocking_read().current.epoch;
+        let observed = validation.observe_paths([path()?])?;
+        assert!(!validation.fell_back_from(published_epoch));
+
+        validation.record_stale_fallback(published_epoch);
+        assert!(validation.fell_back_from(published_epoch));
+        assert!(
+            !validation.fell_back_from(observed),
+            "a publication moves the published epoch past the record"
+        );
+        validation.observe_read_paths([path()?])?;
+        assert!(
+            validation.fell_back_from(published_epoch),
+            "a read's own rebuild request is not a new edit"
+        );
+        validation.observe_paths([path()?])?;
+        assert!(
+            !validation.fell_back_from(published_epoch),
+            "a new observation asks for a rebuild with a window of its own"
+        );
+
+        validation.record_stale_fallback(published_epoch);
+        assert!(validation.fell_back_from(published_epoch));
+        assert!(record_rebuild_failure(
+            &fixture.state,
+            validation,
+            validation.observed_epoch(),
+            errors::server::read_unavailable()
+                .operation("test rebuild")
+                .detail("failed")
+                .error()
+        ));
+        assert!(
+            !validation.fell_back_from(published_epoch),
+            "a recorded failure ends the pending rebuild"
         );
         Ok(())
     }

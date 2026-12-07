@@ -712,7 +712,7 @@ enum StaleIndexReason<'a> {
         /// What this request's exact capture found ahead of the publication.
         changes: &'a PathChanges,
     },
-    /// The tree kept moving ahead of the publication until the request's readiness wait
+    /// The tree kept moving ahead of the publication until the read's wait for the rebuild
     /// ended or its bounded reconciliation attempts ran out, so the request never captured
     /// the tree the publication was built for.
     TreeKeptMoving {
@@ -751,9 +751,9 @@ impl StaleIndexReason<'_> {
                     |named| format!("{named} moved"),
                 );
                 format!(
-                    "the workspace stayed ahead of the publication through the \
-                     request's readiness wait (at most {INDEX_CAPTURE_ATTEMPTS_MAX} bounded \
-                     reconciliation attempts), and the last capture found {found}{served}; \
+                    "the workspace stayed ahead of the publication while the read waited \
+                     for its rebuild (at most {STALE_FRESHNESS_WAIT:?} and \
+                     {INDEX_CAPTURE_ATTEMPTS_MAX} bounded reconciliation attempts), and the last capture found {found}{served}; \
                      the rebuild those changes asked for publishes next"
                 )
             }
@@ -1311,7 +1311,26 @@ const WALK_CAPTURE_RESERVE_FACTOR: u32 = 2;
 /// begins.
 struct FreshnessWait {
     deadline: RequestDeadline,
-    end: Option<tokio::time::Instant>,
+    end: Option<FreshnessEnd>,
+}
+
+/// Where one read's wait for a pending rebuild ends.
+#[derive(Clone, Copy, Debug)]
+struct FreshnessEnd {
+    at: tokio::time::Instant,
+    window: FreshnessWindow,
+}
+
+/// Whether a read's wait gave the pending rebuild its whole freshness window.
+///
+/// Only a whole window is recorded as a fallback: a read whose answer reserve cut the wait
+/// short proves nothing about the rebuild, so it must not spare a later read the wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FreshnessWindow {
+    /// The wait lasted [`STALE_FRESHNESS_WAIT`].
+    Whole,
+    /// [`STALE_ANSWER_RESERVE`] ended the wait first.
+    CutByReserve,
 }
 
 impl FreshnessWait {
@@ -1323,9 +1342,9 @@ impl FreshnessWait {
         }
     }
 
-    /// The instant the read stops waiting, [`RequestDeadline::freshness_end`] of the
-    /// moment its first wait began.
-    fn end(&mut self) -> tokio::time::Instant {
+    /// Where the read stops waiting, [`RequestDeadline::freshness_end`] of the moment its
+    /// first wait began.
+    fn end(&mut self) -> FreshnessEnd {
         let deadline = self.deadline;
         *self
             .end
@@ -1386,12 +1405,18 @@ impl RequestDeadline {
     /// The wait lasts [`STALE_FRESHNESS_WAIT`] and never runs into the
     /// [`STALE_ANSWER_RESERVE`] kept before the deadline. Only that wait ends here: a read
     /// with no complete publication to answer from waits until [`RequestDeadline::at`].
-    fn freshness_end(self, wait_started: tokio::time::Instant) -> tokio::time::Instant {
-        let answer_start = self
-            .at
-            .checked_sub(STALE_ANSWER_RESERVE)
-            .unwrap_or(wait_started);
-        (wait_started + STALE_FRESHNESS_WAIT).min(answer_start)
+    fn freshness_end(self, wait_started: tokio::time::Instant) -> FreshnessEnd {
+        let window_end = wait_started + STALE_FRESHNESS_WAIT;
+        match self.at.checked_sub(STALE_ANSWER_RESERVE) {
+            Some(answer_start) if window_end <= answer_start => FreshnessEnd {
+                at: window_end,
+                window: FreshnessWindow::Whole,
+            },
+            reserve => FreshnessEnd {
+                at: reserve.unwrap_or(wait_started),
+                window: FreshnessWindow::CutByReserve,
+            },
+        }
     }
 
     /// What is left of the budget for readiness waits, zero once it is spent.
@@ -3829,8 +3854,9 @@ impl RiftMcp {
     /// the tree the read can answer from, marked stale. Without one, the wait runs to the
     /// request's deadline.
     ///
-    /// The first read of a pending rebuild waits until `freshness` ends and records that
-    /// it fell back. A read that finds the record does not wait: its wait is polled once,
+    /// The first read of a pending rebuild waits until `freshness` ends, and records that
+    /// it fell back when that gave the rebuild its whole window. A read that finds the
+    /// record does not wait: its wait is polled once,
     /// so it still takes a publication the server holds by then.
     async fn await_reconciliation(
         &self,
@@ -3847,15 +3873,14 @@ impl RiftMcp {
             return self.await_current_workspace(phase, wait).await.map(Some);
         };
         let published_epoch = behind.current.epoch;
-        let stale_at = if self.validation.fell_back_from(published_epoch) {
-            tokio::time::Instant::now()
-        } else {
-            freshness.end()
-        };
+        let waits = (!self.validation.fell_back_from(published_epoch)).then(|| freshness.end());
+        let stale_at = waits.map_or_else(tokio::time::Instant::now, |end| end.at);
         let Ok(waited) =
             tokio::time::timeout_at(stale_at, self.await_current_workspace(phase, wait)).await
         else {
-            self.validation.record_stale_fallback(published_epoch);
+            if waits.is_some_and(|end| end.window == FreshnessWindow::Whole) {
+                self.validation.record_stale_fallback(published_epoch);
+            }
             rift_tracing::debug!(
                 component = "index",
                 operation = "index.reconcile",
@@ -10996,6 +11021,84 @@ done
         Ok(())
     }
 
+    /// A request budget far past the freshness window and the answer reserve.
+    const PENDING_REBUILD_BUDGET: Duration = Duration::from_secs(30);
+
+    /// How long one read under `budget` takes to answer stale from the first publication,
+    /// naming `lantern.rs` ahead of it.
+    async fn stale_read_elapsed(server: &RiftMcp, budget: Duration) -> TestResult<Duration> {
+        let started = std::time::Instant::now();
+        let resolved = server
+            .published_workspace(
+                rift_protocol::error::ErrorPhase::Read,
+                RequestDeadline::starting(budget),
+            )
+            .await?;
+        assert_eq!(resolved.published.epoch, 0);
+        assert!(
+            matches!(
+                &resolved.stale,
+                Some(ReadWarning::StaleIndex { detail, .. }) if detail.contains("lantern.rs")
+            ),
+            "the answer names the publication behind the tree: {:?}",
+            resolved.stale
+        );
+        Ok(started.elapsed())
+    }
+
+    /// A read whose answer reserve left no room to wait says nothing about the pending
+    /// rebuild, so a later read with room still gives it the freshness window.
+    #[tokio::test]
+    async fn a_read_that_could_not_wait_leaves_the_freshness_window_to_a_later_read() -> TestResult
+    {
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
+
+        let unwaited = stale_read_elapsed(server, Duration::from_secs(1)).await?;
+        assert!(
+            unwaited < super::STALE_FRESHNESS_WAIT,
+            "a budget inside the answer reserve does not wait: {unwaited:?}"
+        );
+        let waited = stale_read_elapsed(server, PENDING_REBUILD_BUDGET).await?;
+        assert!(
+            waited >= super::STALE_FRESHNESS_WAIT,
+            "the first read with room gives the rebuild its window: {waited:?}"
+        );
+        Ok(())
+    }
+
+    /// An edit made after a read fell back asks for a rebuild of its own, so the next read
+    /// waits one freshness window again, and the read after that does not.
+    #[tokio::test]
+    async fn an_edit_after_a_stale_fallback_gets_its_own_freshness_window() -> TestResult {
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        let stale_read = || stale_read_elapsed(server, PENDING_REBUILD_BUDGET);
+        fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
+        stale_read().await?;
+
+        fs::write(directory.path().join("ember.rs"), "pub fn ember() {}\n")?;
+        server
+            .validation
+            .observe_paths([CoreProjectPath::new("ember.rs")?])?;
+        let after_edit = stale_read().await?;
+        assert!(
+            after_edit >= super::STALE_FRESHNESS_WAIT,
+            "the rebuild the new edit asked for gets its window: {after_edit:?}"
+        );
+        assert!(
+            after_edit < super::STALE_FRESHNESS_WAIT + UNWAITED_READ_MAX,
+            "the wait is one window, not the request budget: {after_edit:?}"
+        );
+        let repeated = stale_read().await?;
+        assert!(
+            repeated < super::STALE_FRESHNESS_WAIT,
+            "a later read of the same pending rebuild does not wait again: {repeated:?}"
+        );
+        Ok(())
+    }
+
     /// The first read that meets a pending rebuild over a complete publication waits its
     /// freshness window, far short of the request budget, and every later read of the same
     /// pending rebuild answers stale without waiting.
@@ -11006,26 +11109,7 @@ done
         // The tree moves past the publication, so each read waits for a rebuild that the
         // stopped supervisor never runs.
         fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
-        let budget = Duration::from_secs(30);
-        let stale_read = || async {
-            let started = std::time::Instant::now();
-            let resolved = server
-                .published_workspace(
-                    rift_protocol::error::ErrorPhase::Read,
-                    RequestDeadline::starting(budget),
-                )
-                .await?;
-            assert_eq!(resolved.published.epoch, 0);
-            assert!(
-                matches!(
-                    &resolved.stale,
-                    Some(ReadWarning::StaleIndex { detail, .. }) if detail.contains("lantern.rs")
-                ),
-                "the answer names the publication behind the tree: {:?}",
-                resolved.stale
-            );
-            TestResult::Ok(started.elapsed())
-        };
+        let stale_read = || stale_read_elapsed(server, PENDING_REBUILD_BUDGET);
 
         let first = stale_read().await?;
         assert!(
@@ -11131,11 +11215,9 @@ done
         );
         assert!(search.warnings.iter().any(is_stale), "{search:?}");
 
-        // The pending rebuild spends nine tenths of the request budget before answering
-        // stale. Leave the exact graph read room under coverage and worker contention.
         let answer = super::LIST_DEADLINE
             .scope(
-                RequestDeadline::starting(Duration::from_secs(5)),
+                RequestDeadline::starting(Duration::from_secs(1)),
                 server.graph_query(serde_json::from_value(json!({
                     "query": format!("SELECT ?name {{ <{beacon}> :name ?name }}")
                 }))?),
