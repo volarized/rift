@@ -37,6 +37,8 @@ pub struct WorkspaceIndexInfo {
     pub counts: Option<IndexCounts>,
     /// Whether an explicit sync holds the workspace's sync lock.
     pub syncing: bool,
+    /// The registration name of an extra project or profile the current project serves.
+    pub name: Option<String>,
 }
 
 /// Most entries one walk of a state folder reads.
@@ -73,7 +75,12 @@ pub fn served_info(root: &Path, home: Option<&Path>) -> Result<IndexInfo, RiftEr
     };
     let mut shared = Vec::new();
     project(root, &mut output, &mut shared)?;
-    for served in crate::proxy::served_roots(root, home)? {
+    let mut served: Vec<_> = crate::proxy::served_projects(root, home)?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    served.sort();
+    for served in served {
         if output
             .workspaces
             .iter()
@@ -83,6 +90,69 @@ pub fn served_info(root: &Path, home: Option<&Path>) -> Result<IndexInfo, RiftEr
         }
     }
     Ok(output)
+}
+
+/// Reads the project folder at `root`, then each project it serves by registration name:
+/// its profiles, each extra project, and each extra project's profiles. Worktrees and other
+/// indexes stay out, and so does the shared repository index size.
+///
+/// # Errors
+/// Reports a configuration the proxy refuses, or unreadable workspace state.
+pub fn current_info(root: &Path, home: Option<&Path>) -> Result<IndexInfo, RiftError> {
+    let mut workspaces = vec![workspace(root, None)?];
+    for (name, path) in crate::proxy::served_projects(root, home)? {
+        workspaces.push(workspace(&path, Some(name))?);
+    }
+    Ok(IndexInfo {
+        workspaces,
+        shared_index_bytes: 0,
+    })
+}
+
+/// The row of the one project folder at `root`.
+fn workspace(root: &Path, name: Option<String>) -> Result<WorkspaceIndexInfo, RiftError> {
+    let root = root.canonicalize().map_err(|error| disk(root, error))?;
+    let repository = match Repository::open(&root) {
+        Ok(repository) => Some(repository),
+        Err(error) if error.slug() == errors::history::unversioned::SLUG => None,
+        Err(error) => return Err(error),
+    };
+    let shared_ready = shared_index_ready(repository.as_ref())?;
+    workspace_row(root, shared_ready, name)
+}
+
+/// Whether the shared repository index of `repository` holds an index database.
+fn shared_index_ready(repository: Option<&Repository>) -> Result<bool, RiftError> {
+    repository
+        .map(|repository| {
+            regular_file(
+                &DatabaseName::Index
+                    .path(&repository.common_directory().join(RIFT_STATE_DIRECTORY)),
+            )
+        })
+        .transpose()
+        .map(|ready| ready.unwrap_or(false))
+}
+
+/// One project folder's row, reading counts when an index database is ready.
+fn workspace_row(
+    root: PathBuf,
+    shared_ready: bool,
+    name: Option<String>,
+) -> Result<WorkspaceIndexInfo, RiftError> {
+    let directory = state_directory(&root)?;
+    let local_ready = !shared_ready && regular_file(&DatabaseName::Index.path(&directory))?;
+    Ok(WorkspaceIndexInfo {
+        bytes: state_bytes(&directory)?,
+        counts: if shared_ready || local_ready {
+            read_counts(&directory)?
+        } else {
+            None
+        },
+        syncing: sync_running(&directory)?,
+        root,
+        name,
+    })
 }
 
 /// Appends the rows of the project at `root` and its linked worktrees,
@@ -99,17 +169,13 @@ fn project(
         Err(error) => return Err(error),
     };
     let roots = match repository.as_ref() {
-        Some(repo) => history::workspace_roots(repo, true)?,
+        Some(repo) => history::workspace_roots(repo)?,
         _ => vec![root],
     };
     let shared_directory = repository
         .as_ref()
         .map(|repository| repository.common_directory().join(RIFT_STATE_DIRECTORY));
-    let shared_ready = shared_directory
-        .as_deref()
-        .map(|directory| regular_file(&DatabaseName::Index.path(directory)))
-        .transpose()?
-        .unwrap_or(false);
+    let shared_ready = shared_index_ready(repository.as_ref())?;
     if let Some(directory) = shared_directory
         && !shared.contains(&directory)
     {
@@ -126,18 +192,9 @@ fn project(
         {
             continue;
         }
-        let directory = state_directory(&root)?;
-        let local_ready = !shared_ready && regular_file(&DatabaseName::Index.path(&directory))?;
-        output.workspaces.push(WorkspaceIndexInfo {
-            bytes: state_bytes(&directory)?,
-            counts: if shared_ready || local_ready {
-                read_counts(&directory)?
-            } else {
-                None
-            },
-            syncing: sync_running(&directory)?,
-            root,
-        });
+        output
+            .workspaces
+            .push(workspace_row(root, shared_ready, None)?);
     }
     Ok(())
 }

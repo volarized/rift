@@ -128,26 +128,24 @@ pub async fn serve_proxy(
     outcome
 }
 
-/// The roots a proxy started at `root` serves besides `root` itself: the primary
-/// project's profiles, each saved extra project, and each extra project's own profiles,
-/// ordered by path.
+/// The projects a proxy started at `root` serves besides `root` itself, by registration
+/// name: the primary project's profiles, each saved extra project, and each extra project's
+/// own profiles, ordered by name.
 ///
 /// # Errors
 ///
 /// Returns the configuration refusal the proxy would answer with at start.
-pub(crate) fn served_roots(
+pub(crate) fn served_projects(
     root: &Path,
     home: Option<&Path>,
-) -> Result<Vec<std::path::PathBuf>, RiftError> {
+) -> Result<Vec<(String, std::path::PathBuf)>, RiftError> {
     let configuration = rift_server::load_configuration(root)?;
     let registrations = extra::Registrations::accept(root, &configuration.mcp, &[], home)?
         .with_profiles(root, &configuration)?;
-    let mut roots: Vec<_> = registrations
+    Ok(registrations
         .entries()
-        .map(|(_, path)| path.to_path_buf())
-        .collect();
-    roots.sort();
-    Ok(roots)
+        .map(|(name, path)| (name.to_owned(), path.to_path_buf()))
+        .collect())
 }
 
 /// Serves one proxy over `transport` through initialization, quit, and
@@ -1422,7 +1420,7 @@ async fn connect_repository_server(
             presence: format!("{presence:?}"),
         });
     };
-    let settings_match = lock.server.as_ref() == Some(&server);
+    let settings_match = lock.server == server;
     let identity_adopted = matches!(
         ServerStanding::of(identity, &lock.identity),
         ServerStanding::Adopt
@@ -2061,7 +2059,7 @@ mod tests {
             token: "a".repeat(SERVER_TOKEN_LENGTH),
             pid: 4_242,
             identity: identity(BUILD_A, SCHEMA_DIGEST_A),
-            server: None,
+            server: rift_protocol::configuration::ServerConfiguration::default(),
             root: None,
             namespace: None,
         }
@@ -3553,6 +3551,12 @@ mod tests {
                     Ok(CallToolResult::structured(
                         serde_json::to_value(response).expect("typed candidate response"),
                     )
+                    .with_meta(Some(
+                        serde_json::from_value(json!({
+                            crate::server::candidates::RETRIEVAL_COVERAGE_KEY: null
+                        }))
+                        .expect("complete candidate coverage"),
+                    ))
                     .into())
                 }
                 "search_retrieval"
@@ -3581,8 +3585,14 @@ mod tests {
                             },
                         );
                         return std::future::ready(Ok(CallToolResult::structured(
-                            serde_json::to_value(answer).expect("legacy retrieval result"),
+                            serde_json::to_value(answer).expect("retrieval result"),
                         )
+                        .with_meta(Some(
+                            serde_json::from_value(json!({
+                                crate::server::candidates::RETRIEVAL_COVERAGE_KEY: null
+                            }))
+                            .expect("complete retrieval coverage"),
+                        ))
                         .into()));
                     }
                     assert!(matches!(pattern, "beacon" | "partial"));
@@ -3594,12 +3604,14 @@ mod tests {
                     })).expect("typed latest search result");
                     let mut meta = rmcp::model::MetaObject::new();
                     meta.insert("traceparent".to_owned(), json!("selected-search"));
-                    if pattern == "partial" {
-                        meta.insert(
-                            crate::server::candidates::RETRIEVAL_COVERAGE_KEY.to_owned(),
-                            json!("read_failed"),
-                        );
-                    }
+                    meta.insert(
+                        crate::server::candidates::RETRIEVAL_COVERAGE_KEY.to_owned(),
+                        if pattern == "partial" {
+                            json!("read_failed")
+                        } else {
+                            json!(null)
+                        },
+                    );
                     Ok(CallToolResult::structured(
                         serde_json::to_value(answer).expect("search result"),
                     )
@@ -4021,6 +4033,155 @@ mod tests {
             &rift_protocol::configuration::ServerConfiguration::default(),
             extra,
         ))
+    }
+
+    #[tokio::test]
+    async fn an_extra_project_with_a_published_index_stays_readable_while_root_prepares_again()
+    -> TestResult {
+        use rmcp::ServiceExt as _;
+        let primary = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(primary.path(), "")?;
+        let preparing = crate::server::RiftMcp::build_settled(
+            primary.path(),
+            rift_index::WorkspaceIndexLimits::default(),
+        )
+        .await?;
+        let root_control = preparing.clone();
+        let extra = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(extra.path(), "")?;
+        std::fs::write(
+            extra.path().join("index.ts"),
+            "export function known() { return 1; }\n",
+        )?;
+        let server = crate::server::RiftMcp::build_settled(
+            extra.path(),
+            rift_index::WorkspaceIndexLimits::default(),
+        )
+        .await?;
+        // Both projects answer a graph search only once their initial publication's
+        // lexical commit lands; until then they answer that the index is preparing.
+        root_control.lexical_committed().await?;
+        server.lexical_committed().await?;
+        let proxy = named_proxy(primary.path(), extra.path())?;
+        let (root_half, root_client) = tokio::io::duplex(64 * 1024);
+        let (root_serving, root_running) = tokio::join!(
+            Box::pin(preparing.serve(root_half)),
+            Box::pin(().serve(root_client))
+        );
+        let root_serving = root_serving?;
+        proxy.upstream.lock().await.connected = Some(Upstream {
+            running: root_running?,
+            generation: 0,
+        });
+        let (extra_half, extra_client) = tokio::io::duplex(64 * 1024);
+        let (extra_serving, extra_running) = tokio::join!(
+            Box::pin(server.serve(extra_half)),
+            Box::pin(().serve(extra_client))
+        );
+        let extra_serving = extra_serving?;
+        proxy
+            .backends
+            .get("sample")
+            .ok_or("extra backend")?
+            .upstream
+            .lock()
+            .await
+            .connected = Some(Upstream {
+            running: extra_running?,
+            generation: 0,
+        });
+        let request =
+            CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(json!({
+                "fqdn": "rift://symbol/local@sample/~/typescript/@file/index.ts#known",
+                "exclude": ["documentation"]
+            }))?);
+        let known = "rift://symbol/local@sample/~/typescript/@file/index.ts#known";
+        let mut previous = None;
+        for again in [false, true] {
+            if again {
+                root_control.publish_preparing_fixture().await?;
+            }
+            let CallToolResponse::Complete(answer) =
+                proxy.routed_read(&request).await?.ok_or("routed read")??
+            else {
+                return Err("complete symbol answer".into());
+            };
+            assert_ne!(answer.is_error, Some(true), "{answer:?}");
+            let value = answer.structured_content.ok_or("structured symbols")?;
+            assert_eq!(value["symbols"][0]["symbol"]["name"], "known", "{value}");
+            if let Some(previous) = &previous {
+                assert_eq!(&value, previous);
+            }
+            previous = Some(value);
+            assert_extra_reads(&proxy, known).await?;
+            // Control: the root itself is preparing, so its own read answers unavailable.
+            let value = root_search(&proxy).await?;
+            if again {
+                assert_eq!(
+                    value,
+                    json!({"outcome": "unavailable", "reason": "index_preparing"}),
+                    "the root reads its preparation while the extra project answers"
+                );
+            } else {
+                assert_ne!(value["outcome"], "unavailable", "{value}");
+            }
+        }
+        root_serving.cancel().await?;
+        extra_serving.cancel().await?;
+        Ok(())
+    }
+
+    /// Asserts the extra project's edges and search answer for `known` through `proxy`.
+    async fn assert_extra_reads(proxy: &RiftProxy, known: &str) -> TestResult {
+        for (tool, arguments) in [
+            ("edges", json!({"fqdn": known})),
+            (
+                "search",
+                json!({"query": "SELECT ?symbol { SERVICE :search { ?hit :query 'known'; :scope 'local@sample'; :symbol ?symbol } }"}),
+            ),
+        ] {
+            let request =
+                CallToolRequestParams::new(tool).with_arguments(serde_json::from_value(arguments)?);
+            let CallToolResponse::Complete(answer) =
+                proxy.routed_read(&request).await?.ok_or("routed read")??
+            else {
+                return Err("complete project answer".into());
+            };
+            assert_ne!(answer.is_error, Some(true), "{answer:?}");
+            let value = answer
+                .structured_content
+                .ok_or("structured project answer")?;
+            if tool == "edges" {
+                assert_eq!(value["symbols"][0]["outcome"], "found", "{value}");
+                assert_eq!(value["symbols"][0]["fqdn"], known, "{value}");
+            } else {
+                assert_eq!(
+                    value["answer"]["bindings"].as_array().map(Vec::len),
+                    Some(1),
+                    "{value}"
+                );
+                assert_eq!(
+                    value["answer"]["bindings"][0]["symbol"]["value"], known,
+                    "{value}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The structured answer the proxy's root gives a local search for `known`.
+    async fn root_search(proxy: &RiftProxy) -> TestResult<serde_json::Value> {
+        let request = CallToolRequestParams::new("search").with_arguments(
+            serde_json::from_value(json!({
+                "query": "SELECT ?symbol { SERVICE :search { ?hit :query 'known'; :scope 'local'; :symbol ?symbol } }"
+            }))?,
+        );
+        let CallToolResponse::Complete(answer) =
+            proxy.routed_read(&request).await?.ok_or("routed read")??
+        else {
+            return Err("complete root answer".into());
+        };
+        Ok(answer.structured_content.ok_or("structured root answer")?)
     }
 
     fn profile_proxy(root: &std::path::Path) -> TestResult<RiftProxy> {
@@ -5182,7 +5343,7 @@ mod tests {
     }
 
     async fn recorded_repository_server(
-        server: Option<rift_protocol::configuration::ServerConfiguration>,
+        server: rift_protocol::configuration::ServerConfiguration,
     ) -> TestResult<RecordedRepositoryServer> {
         let directory = tempfile::tempdir()?;
         let root = std::fs::canonicalize(directory.path())?;
@@ -5214,7 +5375,11 @@ mod tests {
     #[tokio::test]
     async fn a_repository_server_recording_other_settings_misses_the_ask_terminally() -> TestResult
     {
-        let recorded = recorded_repository_server(None).await?;
+        let settings = rift_protocol::configuration::ServerConfiguration {
+            num_workers: 2,
+            ..rift_protocol::configuration::ServerConfiguration::default()
+        };
+        let recorded = recorded_repository_server(settings).await?;
 
         let asked = super::connect_repository_server(&recorded.root, &test_identity()).await;
 
@@ -5239,7 +5404,7 @@ mod tests {
     -> TestResult {
         let directory = tempfile::tempdir()?;
         let accepted = crate::validation::ConfigurationState::accept(directory.path());
-        let recorded = recorded_repository_server(Some(accepted.server_configuration())).await?;
+        let recorded = recorded_repository_server(accepted.server_configuration()).await?;
 
         let asked = super::connect_repository_server(&recorded.root, &test_identity()).await;
 

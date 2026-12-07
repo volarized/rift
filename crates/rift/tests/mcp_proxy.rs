@@ -616,13 +616,7 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
         fs::write(root.join("rift.toml"), &changed)?;
     }
     let (mut reopened, serving) = repository_foreground(&roots[1], &state_directory).await?;
-    assert_eq!(
-        serving
-            .server
-            .ok_or("repository records accepted server settings")?
-            .num_workers,
-        2
-    );
+    assert_eq!(serving.server.num_workers, 2);
     stop_repository_foreground(&roots[1], &mut reopened).await?;
     failure_window.passed();
     Ok(())
@@ -1295,7 +1289,7 @@ async fn stale_lock_document_yields_a_fresh_election() -> TestResult {
         token: "a".repeat(SERVER_TOKEN_LENGTH),
         pid: 1,
         identity: rift_binary_identity()?,
-        server: None,
+        server: rift_protocol::configuration::ServerConfiguration::default(),
         root: None,
         namespace: None,
     };
@@ -1390,9 +1384,8 @@ struct RecordedServer {
 }
 
 impl RecordedServer {
-    /// Holds the election, binds a port, and publishes a lock recording `version`, in the
-    /// shape a release that digested its executable wrote: `executable_digest` beside the
-    /// version. Answers the guard, the bound port, and the token the lock records.
+    /// Holds the election, binds a port, and publishes a lock recording `version`.
+    /// Answers the guard, the bound port, and the token the lock records.
     async fn published(
         root: &Path,
         version: &str,
@@ -1406,9 +1399,9 @@ impl RecordedServer {
             "pid": std::process::id(),
             "identity": {
                 "version": version,
-                "executable_digest": "e".repeat(64),
                 "schema_digest": "b".repeat(64),
             },
+            "server": rift_protocol::configuration::ServerConfiguration::default(),
         });
         fs::write(document_path(root), serde_json::to_vec(&document)?)?;
         Ok((guard, listener, token))
@@ -1510,9 +1503,7 @@ impl RecordedServer {
 }
 
 /// A proxy asks the server of an older release to stop, starts one from its own binary
-/// once the election releases, and serves the request. The older server's lock carries
-/// `executable_digest`, as every lock before the build identity did, so this is also what
-/// an existing `.rift/` meets after an upgrade.
+/// once the election releases, and serves the request.
 #[tokio::test]
 async fn an_older_server_is_replaced_and_the_request_served() -> TestResult {
     let directory = laid_out_workspace(&[("lib.rs", LIBRARY)], "")?;
@@ -1699,7 +1690,7 @@ async fn held_election_without_a_server_refuses_with_operator_guidance() -> Test
         token: "a".repeat(SERVER_TOKEN_LENGTH),
         pid: 1,
         identity: rift_binary_identity()?,
-        server: None,
+        server: rift_protocol::configuration::ServerConfiguration::default(),
         root: None,
         namespace: None,
     })?;

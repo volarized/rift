@@ -2940,9 +2940,9 @@ pub struct ReadWarning {
     /// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
     /// lowercase hex characters, and the serial moves on each publication that changes a file.
     pub captured_tree_revision: Option<String>,
-    /// Declarations of the captured tree already prepared.
+    /// Selected workspace files whose capture and analysis have finished.
     pub prepared: Option<u64>,
-    /// Declarations selected for preparation.
+    /// Selected workspace files, once discovery has finished.
     pub total: Option<u64>,
     /// A duration: an integer magnitude with a required unit suffix `ms`, `s`, `m`, `h`, or `d`.
     pub ready_in: Option<String>,

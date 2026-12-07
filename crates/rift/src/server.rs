@@ -1277,20 +1277,17 @@ fn register_serving(root: &Path, repository: bool) -> Option<list::Registered> {
 /// workspace `storage` opened, or, for a repository server, which opens no `storage`,
 /// routing each record to the consumer of the workspace it names.
 ///
-/// A workspace whose metrics database did not open records nothing, and neither does a
-/// process that built no `drain`.
+/// A process that built no `drain` records nothing.
 fn start_log_drain(
     drain: Option<LogDrain>,
     storage: Option<&WorkspaceStorage>,
     retention_records: u64,
 ) -> Option<RunningLogDrain> {
     let drain = drain?;
-    match storage {
-        Some(storage) => storage
-            .logs()
-            .map(|store| RunningLogDrain::spawn(drain, store, retention_records)),
-        None => Some(RunningLogDrain::spawn_routed(drain, retention_records)),
-    }
+    Some(match storage {
+        Some(storage) => RunningLogDrain::spawn(drain, storage.logs(), retention_records),
+        None => RunningLogDrain::spawn_routed(drain, retention_records),
+    })
 }
 
 /// Retires `server.json` and drops this stop's election guard, immediately before the
@@ -2450,7 +2447,7 @@ mod tests {
                 version: "0.0.11".to_owned(),
                 schema_digest: "b".repeat(64),
             },
-            server: None,
+            server: rift_protocol::configuration::ServerConfiguration::default(),
             root: None,
             namespace: None,
         }

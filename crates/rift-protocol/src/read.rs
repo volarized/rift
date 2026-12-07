@@ -1545,19 +1545,6 @@ pub enum ReadWarning {
         #[schemars(length(max = 4096))]
         detail: String,
     },
-    /// Search ranking preparation is in progress for the captured tree.
-    VectorIndexPreparing {
-        /// Declarations of the captured tree already prepared.
-        prepared: u64,
-        /// Declarations selected for preparation.
-        total: u64,
-        /// Estimated wait before ranking preparation finishes, not a measurement
-        /// of this machine. A caller may report it and must not schedule against it.
-        ready_in: Duration,
-        /// Why the warning was raised - prose for a reader; nothing keys on it.
-        #[schemars(length(max = 4096))]
-        detail: String,
-    },
     /// The local index is still preparing selected workspace files. The answer covers only
     /// files whose capture and analysis have finished; `total` is absent until discovery ends.
     LocalIndexPreparing {
@@ -1578,12 +1565,6 @@ pub enum ReadWarning {
     /// The query requires a local symbol inventory that the server does not offer.
     /// Use `SERVICE :search` to select package facts.
     LocalSymbolInventoryUnavailable,
-    /// A search ranking input is unavailable; `detail` states the cause.
-    VectorRankingUnavailable {
-        /// Why the warning was raised - prose for a reader; nothing keys on it.
-        #[schemars(length(max = 4096))]
-        detail: String,
-    },
     /// The full-text tier did not rank this answer, so it came from identifier matching
     /// alone: a query phrased as prose finds nothing. The tier is still committing the
     /// captured tree, missed a commit, holds no indexed tree, failed to load, got no
@@ -3162,7 +3143,7 @@ mod tests {
     use crate::dependencies::{PackageAvailability, PackageContextEntry, PackageSelector};
 
     use super::{
-        Digest, Duration, EdgeKind, GLOBAL_WARNING_DETAIL_CHARS_MAX, GlobalFailureClass,
+        Digest, EdgeKind, GLOBAL_WARNING_DETAIL_CHARS_MAX, GlobalFailureClass,
         GlobalPageWarningCode, LANGUAGE_IDENTITY_PATTERN, Language, PAGE_DEFAULT, PAGE_LIMIT_MAX,
         PackageIdentity, REVISION_ID_BYTES_MAX, ReadWarning, RevisionId, RevisionIdViolation,
         SOURCE_WARNINGS_MAX, SearchScope, SourceUnitId, Symbol, SymbolFqdn, SymbolLookupParams,
@@ -3276,7 +3257,7 @@ mod tests {
     }
 
     #[test]
-    fn search_scope_uses_the_shared_named_codec_and_preserves_legacy_spelling() {
+    fn search_scope_uses_the_shared_named_codec_and_preserves_local_spelling() {
         let schema = serde_json::to_value(schema_for!(SearchScope)).expect("scope schema");
         let validator = jsonschema::validator_for(&schema).expect("scope schema compiles");
         for (wire, scope) in [
@@ -3947,21 +3928,6 @@ mod tests {
     fn every_tier_warning_round_trips_under_its_code_tag() {
         let cases = [
             (
-                ReadWarning::VectorIndexPreparing {
-                    prepared: 1_200,
-                    total: 4_800,
-                    ready_in: Duration::from_millis(45_000),
-                    detail: "Search ranking is being prepared".to_owned(),
-                },
-                json!({
-                    "code": "vector_index_preparing",
-                    "prepared": 1_200,
-                    "total": 4_800,
-                    "ready_in": "45s",
-                    "detail": "Search ranking is being prepared",
-                }),
-            ),
-            (
                 ReadWarning::HistoryStoreFilling {
                     analyzed: 40,
                     total: 100,
@@ -3972,15 +3938,6 @@ mod tests {
                     "analyzed": 40,
                     "total": 100,
                     "detail": "the history store has analyzed 40 of 100 commits",
-                }),
-            ),
-            (
-                ReadWarning::VectorRankingUnavailable {
-                    detail: "the ranking input could not be prepared".to_owned(),
-                },
-                json!({
-                    "code": "vector_ranking_unavailable",
-                    "detail": "the ranking input could not be prepared",
                 }),
             ),
             (
@@ -4366,8 +4323,6 @@ mod tests {
             .collect();
         for code in [
             "stale_index",
-            "vector_index_preparing",
-            "vector_ranking_unavailable",
             "lexical_ranking_unavailable",
             "query_narrowed",
             "lexical_ranking_truncated",

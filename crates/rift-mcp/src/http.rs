@@ -127,7 +127,7 @@ pub async fn serve_http(
     shutdown: CancellationToken,
     check: TokenCheck,
 ) -> Result<HttpServer, RiftError> {
-    let storage = WorkspaceStorage::open(root).await;
+    let storage = WorkspaceStorage::open(root).await?;
     serve_http_with_storage(
         root,
         shutdown,
@@ -175,7 +175,7 @@ pub(crate) async fn serve_http_with_storage_for_owner(
         phase = "start",
         "MCP server starting"
     );
-    let logs = storage.logs();
+    let logs = Some(storage.logs());
     let server =
         RiftMcp::build_with_storage_for_owner((root, owner), limits, storage, checkout).await?;
     let identity = server.product_identity().clone();
@@ -220,7 +220,7 @@ pub(crate) async fn serve_http_with_storage_for_owner(
         repository_idle_watch: None,
         supervisor: Some(supervisor),
         engines: Some(engines),
-        search_index,
+        search_index: Some(search_index),
         logs,
         repository_workspaces: None,
     })
@@ -1381,7 +1381,7 @@ mod tests {
                 version: "0.0.9".to_owned(),
                 schema_digest: "b".repeat(64),
             },
-            server: None,
+            server: rift_protocol::configuration::ServerConfiguration::default(),
             root: None,
             namespace: None,
         };
@@ -2207,6 +2207,11 @@ mod tests {
                 prepared: Some(u64::MAX),
                 total: Some(u64::MAX),
                 step: Some(rift_protocol::lock::IndexSyncStep::DocumentationWritten),
+                phase: Some(rift_protocol::lock::IndexPhase::Publishing),
+                files_per_second: Some(u64::MAX),
+                remaining_seconds: Some(u64::MAX),
+                symbols: Some(u64::MAX),
+                edges: Some(u64::MAX),
             }),
             tasks: rift_protocol::lock::ServerTasks {
                 running: u64::MAX,
@@ -2252,7 +2257,7 @@ mod tests {
                     version: "0.0.109".to_owned(),
                     schema_digest: "0".repeat(64),
                 },
-                server: None,
+                server: rift_protocol::configuration::ServerConfiguration::default(),
                 root: None,
                 namespace: None,
             };

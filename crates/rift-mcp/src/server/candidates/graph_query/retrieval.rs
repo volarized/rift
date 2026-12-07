@@ -16,46 +16,11 @@ impl RiftMcp {
         selection: &RetrievalSelection,
         limits: rift_search::sparql::GraphLimits,
     ) -> Result<Result<Box<SearchResult>, SearchUnavailable>, ToolFailure> {
-        let coverage = if selection.flow_limit.is_some() {
-            RetrievalCoverage::LexicalFallback
-        } else {
-            RetrievalCoverage::Complete
-        };
-        collect_with_coverage(
-            selection.request.clone(),
-            limits,
-            coverage,
-            read_failure,
-            |request| self.graph_search(request),
-        )
+        collect_retrieval(selection.request.clone(), limits, read_failure, |request| {
+            self.graph_search(request)
+        })
         .await
     }
-}
-
-/// Acquires the producer pages selected by one query service and validates their common context.
-pub(crate) async fn collect_retrieval<E, F>(
-    request: SearchParams,
-    limits: rift_search::sparql::GraphLimits,
-    map_error: impl Fn(RiftError) -> E,
-    read: impl FnMut(SearchParams) -> F,
-) -> Result<Result<Box<SearchResult>, SearchUnavailable>, E>
-where
-    F: std::future::Future<Output = Result<SearchReadResult, E>>,
-{
-    collect_with_coverage(
-        request,
-        limits,
-        RetrievalCoverage::Complete,
-        map_error,
-        read,
-    )
-    .await
-}
-
-#[derive(Clone, Copy)]
-enum RetrievalCoverage {
-    Complete,
-    LexicalFallback,
 }
 
 /// Acquires the producer pages one query service selects, up to the retrieval's bounds.
@@ -68,10 +33,9 @@ enum RetrievalCoverage {
 /// over those rows, so `pagination.total` counts what the producer returned. Each cut is
 /// written to the log once per retrieval and never reaches the answer. Missing facts (a
 /// preparing index, a stale view, an absent package, a failed global read) still refuse.
-async fn collect_with_coverage<E, F>(
+pub(crate) async fn collect_retrieval<E, F>(
     mut request: SearchParams,
     limits: rift_search::sparql::GraphLimits,
-    coverage: RetrievalCoverage,
     map_error: impl Fn(RiftError) -> E,
     mut read: impl FnMut(SearchParams) -> F,
 ) -> Result<Result<Box<SearchResult>, SearchUnavailable>, E>
@@ -92,7 +56,7 @@ where
             SearchReadResult::Unavailable(reason) => return Ok(Err(reason)),
         };
         cuts.take_reported(&mut page.warnings);
-        if let Some(reason) = page_failure(&request, &page, held.as_deref(), coverage) {
+        if let Some(reason) = page_failure(&request, &page, held.as_deref()) {
             return Ok(Err(unavailable(reason, page)));
         }
         let next = request
@@ -146,7 +110,6 @@ fn page_failure(
     request: &SearchParams,
     page: &SearchResult,
     held: Option<&SearchResult>,
-    coverage: RetrievalCoverage,
 ) -> Option<SymbolUnavailableReason> {
     let moved = page.pagination.page != request.page
         || held.is_some_and(|held| {
@@ -155,16 +118,8 @@ fn page_failure(
     if moved {
         return Some(SymbolUnavailableReason::ViewContext);
     }
-    let warnings = page.warnings.iter().filter(|warning| {
-        !matches!(coverage, RetrievalCoverage::LexicalFallback)
-            || !matches!(
-                warning,
-                ReadWarning::VectorIndexPreparing { .. }
-                    | ReadWarning::VectorRankingUnavailable { .. }
-            )
-    });
     retrieval_coverage_for(
-        warnings,
+        page.warnings.iter(),
         request.view.is_none() && request.revision.is_none(),
     )
 }
@@ -403,8 +358,6 @@ fn incomplete_retrieval(warning: &ReadWarning) -> bool {
         warning,
         ReadWarning::StaleIndex { .. }
             | ReadWarning::LocalIndexPreparing { .. }
-            | ReadWarning::VectorIndexPreparing { .. }
-            | ReadWarning::VectorRankingUnavailable { .. }
             | ReadWarning::LexicalRankingUnavailable { .. }
             | ReadWarning::PatternIndexPreparing { .. }
             | ReadWarning::HistoryStoreFilling { .. }

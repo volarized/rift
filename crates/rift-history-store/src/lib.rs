@@ -5,7 +5,7 @@
 //! its comparison base, changed paths, renames and declaration changes. In a Git
 //! repository each derivation has its own tables in the common `.rift/index` file.
 //! `history_scopes` maps a derivation to its table prefix. A folder permission refusal
-//! selects the worktree's fallback index and appears in [`HistoryStore::worktree_fallback`].
+//! returns the typed history store folder error.
 //!
 //! Each scope has one exclusive filler. Open stores, readers and fillers hold a shared
 //! live lock. A sweep takes that lock exclusively before dropping an inactive scope.
@@ -24,7 +24,7 @@ mod store;
 
 pub use database::{HeldCommit, StoreFiller, StoreReader, StoreReads, StoredCommit};
 pub use record::{ChangedPath, CommitRecord, DeclarationChange, MovedDeclaration, RenamedPath};
-pub use store::{HistoryStore, STORE_FOLDER_NAME, StoreLocation, SweptRevisions, WorktreeFallback};
+pub use store::{HistoryStore, STORE_FOLDER_NAME, StoreLocation, SweptRevisions};
 
 #[cfg(test)]
 mod tests;

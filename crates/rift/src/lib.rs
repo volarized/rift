@@ -370,11 +370,14 @@ impl CliError {
         } else {
             format!("[{}] {}", Glyph::Error.name(), error.detail())
         };
-        let mut lines = vec![if color {
-            StatusLine::bare().styled(Role::Failure, headline)
-        } else {
-            StatusLine::bare().plain(headline)
-        }];
+        let mut lines = vec![
+            if color {
+                StatusLine::bare().styled(Role::Failure, headline)
+            } else {
+                StatusLine::bare().plain(headline)
+            }
+            .hanging_indent(if glyphs { 2 } else { 8 }),
+        ];
         let causes = rift_error::causes(self);
         for (index, cause) in causes.iter().enumerate() {
             let last = index + 1 == causes.len();
@@ -384,7 +387,11 @@ impl CliError {
                 (false, false) => "|->",
                 (false, true) => "`->",
             };
-            lines.push(StatusLine::bare().plain(format!("{branch} {cause}")));
+            lines.push(
+                StatusLine::bare()
+                    .plain(format!("{branch} {cause}"))
+                    .hanging_indent(4),
+            );
         }
         lines.push(StatusLine::bare());
         lines.push(StatusLine::bare().plain(format!("    code: {}", self.code())));
@@ -401,6 +408,9 @@ impl CliError {
             });
         }
         lines
+            .into_iter()
+            .flat_map(|line| line.wrapped(style.width.filter(|_| style.terminal)))
+            .collect()
     }
 
     /// The registered failure, including its detail and suggested action.
@@ -1382,6 +1392,203 @@ mod tests {
             terminal: true,
             ..super::OutputStyle::plain()
         }
+    }
+
+    fn configuration_shape_error(raw: &str) -> CliError {
+        CliError::Config(
+            rift_core::acceptance::accept_configuration::<
+                rift_protocol::configuration::WorkspaceConfiguration,
+            >(
+                Some(raw),
+                &rift_core::acceptance::ConfigurationEnvironment::default(),
+            )
+            .expect_err("invalid configuration"),
+        )
+    }
+
+    #[test]
+    fn configuration_shape_unknown_nested_table_rendered() {
+        assert_eq!(
+            configuration_shape_error("[search.vector]\ndisabled = false\n").rendered(),
+            concat!(
+                "[error] workspace configuration does not match its documented shape: accepted busy_timeout, default_scope, journal_size_limit, lexical, pattern_candidate_rows, pattern_compiled_size, pattern_matches_per_file, pattern_verified_size, pool_slots, query, ranking, results, symbol_alternatives_lowercase_work, symbol_alternatives_work, text, example {\"query\":{\"local_symbol_inventory\":true,\"page_limit\":\"4mb\",\"retained_views\":256,\"retained_size\":\"8gb\"}}, key search.vector, location line 1 column 9\n",
+                "`-> not a documented key\n",
+                "\n",
+                "    code: configuration_invalid\n",
+                "    hint: remove the unknown key or rename it to a documented key\n",
+            )
+        );
+    }
+
+    #[test]
+    fn configuration_shape_unknown_key_rendered() {
+        assert_eq!(
+            configuration_shape_error("[telemetry]\nmisspelled = false\n").rendered(),
+            concat!(
+                "[error] workspace configuration does not match its documented shape: accepted disabled, example {\"disabled\":false}, key telemetry.misspelled, location line 2 column 1\n",
+                "`-> not a documented key\n",
+                "\n",
+                "    code: configuration_invalid\n",
+                "    hint: remove the unknown key or rename it to a documented key\n",
+            )
+        );
+    }
+
+    #[test]
+    fn configuration_shape_wrong_type_rendered() {
+        assert_eq!(
+            configuration_shape_error("[search]\nresults = false\n").rendered(),
+            concat!(
+                "[error] workspace configuration does not match its documented shape: example 1000, key search.results, location line 2 column 11\n",
+                "`-> wrong type: expected integer, found boolean\n",
+                "\n",
+                "    code: configuration_invalid\n",
+                "    hint: set the key to an accepted value, then retry\n",
+            )
+        );
+    }
+
+    #[test]
+    fn configuration_shape_error_wraps_to_terminal_width() {
+        use unicode_width::UnicodeWidthStr as _;
+        let style = super::style::with_terminal_width(
+            super::OutputStyle {
+                terminal: true,
+                glyphs: false,
+                ..super::OutputStyle::plain()
+            },
+            Some(48),
+        );
+        let error = configuration_shape_error("[search.vector]\ndisabled = false\n");
+        let text = super::style::rendered(&error.lines(style), style);
+        assert_eq!(
+            text,
+            concat!(
+                "[error] workspace configuration does not match\n",
+                "        its documented shape: accepted\n",
+                "        busy_timeout, default_scope,\n",
+                "        journal_size_limit, lexical,\n",
+                "        pattern_candidate_rows,\n",
+                "        pattern_compiled_size,\n",
+                "        pattern_matches_per_file,\n",
+                "        pattern_verified_size, pool_slots,\n",
+                "        query, ranking, results,\n",
+                "        symbol_alternatives_lowercase_work,\n",
+                "        symbol_alternatives_work, text, example\n",
+                "        {\"query\":{\"local_symbol_inventory\":true,\n",
+                "        \"page_limit\":\"4mb\",\"retained_views\":256,\n",
+                "        \"retained_size\":\"8gb\"}}, key\n",
+                "        search.vector, location line 1 column 9\n",
+                "`-> not a documented key\n",
+                "\n",
+                "    code: configuration_invalid\n",
+                "    hint: remove the unknown key or rename it to\n",
+                "    a documented key\n",
+            )
+        );
+        assert!(text.lines().all(|line| line.width() <= 48));
+    }
+
+    #[test]
+    fn configuration_shape_invalid_value_rendered() {
+        assert_eq!(
+            configuration_shape_error("[search]\ndefault_scope = \"everything\"\n").rendered(),
+            concat!(
+                "[error] workspace configuration does not match its documented shape: accepted all, global, local, example \"local\", key search.default_scope, location line 2 column 17\n",
+                "`-> invalid value: expected string\n",
+                "\n",
+                "    code: configuration_invalid\n",
+                "    hint: set the key to an accepted value, then retry\n",
+            )
+        );
+    }
+
+    #[test]
+    fn configuration_shape_invalid_toml_document_rendered() {
+        assert_eq!(
+            configuration_shape_error("[search\n").rendered(),
+            concat!(
+                "[error] workspace configuration does not match its documented shape: location line 1 column 8\n",
+                "`-> unclosed table, expected `]`\n",
+                "\n",
+                "    code: configuration_invalid\n",
+                "    hint: correct the TOML syntax, then retry\n",
+            )
+        );
+    }
+
+    #[test]
+    fn configuration_shape_json_keeps_diagnostics_in_causes() {
+        let error = configuration_shape_error("[telemetry]\nmisspelled = false\n");
+        let document =
+            serde_json::to_value(error.document("index info")).expect("error serializes");
+        assert_eq!(
+            document["error"]["message"],
+            "workspace configuration does not match its documented shape: accepted disabled, example {\"disabled\":false}, key telemetry.misspelled, location line 2 column 1; remove the unknown key or rename it to a documented key"
+        );
+        assert_eq!(
+            document["error"]["causes"],
+            serde_json::json!(["not a documented key",])
+        );
+    }
+
+    #[test]
+    fn configuration_style_wraps_colored_headline_and_hint() {
+        let style = super::style::with_terminal_width(
+            super::OutputStyle {
+                color: true,
+                glyphs: true,
+                terminal: true,
+                ..super::OutputStyle::plain()
+            },
+            Some(48),
+        );
+        let error = configuration_shape_error("[search.vector]\ndisabled = false\n");
+        assert_eq!(
+            super::style::rendered(&error.lines(style), style),
+            concat!(
+                "\x1b[1m\x1b[31m× workspace configuration does not match its\x1b[0m\n",
+                "  \x1b[1m\x1b[31mdocumented shape: accepted busy_timeout,\x1b[0m\n",
+                "  \x1b[1m\x1b[31mdefault_scope, journal_size_limit, lexical,\x1b[0m\n",
+                "  \x1b[1m\x1b[31mpattern_candidate_rows, pattern_compiled_size,\x1b[0m\n",
+                "  \x1b[1m\x1b[31mpattern_matches_per_file,\x1b[0m\n",
+                "  \x1b[1m\x1b[31mpattern_verified_size, pool_slots, query,\x1b[0m\n",
+                "  \x1b[1m\x1b[31mranking, results,\x1b[0m\n",
+                "  \x1b[1m\x1b[31msymbol_alternatives_lowercase_work,\x1b[0m\n",
+                "  \x1b[1m\x1b[31msymbol_alternatives_work, text, example\x1b[0m\n",
+                "  \x1b[1m\x1b[31m{\"query\":{\"local_symbol_inventory\":true,\"page_\x1b[0m\n",
+                "  \x1b[1m\x1b[31mlimit\":\"4mb\",\"retained_views\":256,\"retained_si\x1b[0m\n",
+                "  \x1b[1m\x1b[31mze\":\"8gb\"}}, key search.vector, location line\x1b[0m\n",
+                "  \x1b[1m\x1b[31m1 column 9\x1b[0m\n",
+                "╰─▶ not a documented key\n",
+                "\n",
+                "    code: configuration_invalid\n",
+                "    \x1b[32mhint: remove the unknown key or rename it to\x1b[0m\n",
+                "    \x1b[32ma documented key\x1b[0m\n",
+            )
+        );
+    }
+
+    #[test]
+    fn style_wraps_tree_error_causes_past_the_branch() {
+        let style = super::style::with_terminal_width(
+            super::OutputStyle {
+                glyphs: true,
+                terminal: true,
+                ..super::OutputStyle::plain()
+            },
+            Some(48),
+        );
+        assert_eq!(
+            super::style::rendered(&tree_error(true, false).lines(style), style),
+            concat!(
+                "× Failed to synchronize workspace\n",
+                "├─▶ Another process is already serving this\n",
+                "    workspace.\n",
+                "╰─▶ Could not acquire exclusive server lock.\n\n",
+                "    code: index_sync_failed\n",
+            )
+        );
     }
 
     #[test]

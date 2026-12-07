@@ -8,7 +8,7 @@ name: release-cache
 # moved, missed 211 to 298 and built in 843 to over 1800 s.
 #
 # This workflow runs the release build and checks archive bounds on each native
-# runner. Linux x86_64 also exercises the released v0.0.83 updater.
+# runner.
 # Dispatch it with `just release-cache` on the commit to tag. `just release`
 # requires it to pass before creating the tag.
 on:
@@ -113,14 +113,3 @@ jobs:
           uv run --locked --project tools/rift-release rift-release package \
             --tag "v${version#rift }" --binary "$RIFT_BINARY" \
             --output "$RUNNER_TEMP/rift-release-package"
-      - name: Verify upgrade from Rift v0.0.83
-        if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RIFT_BINARY: ${{ matrix.binary }}
-        shell: bash
-        run: |
-          version="$("$RIFT_BINARY" --version)"
-          tag="v${version#rift }"
-          bash tools/rift-release/verify-legacy-upgrade.sh "$tag" \
-            "$RUNNER_TEMP/rift-release-package/rift-$tag-x86_64-unknown-linux-gnu.tar.gz"

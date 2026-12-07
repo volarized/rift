@@ -45,7 +45,7 @@ fn position(value: &str, release: &str) -> SourcePosition {
 }
 
 #[test]
-fn position_selectors_accept_released_units_and_refuse_legacy_owners() {
+fn position_selectors_accept_released_units_and_refuse_invalid_members() {
     let mut request = request();
     assert!(request.is_valid());
     request.positions = vec![position(RUNTIME, RUNTIME_RELEASE)];
@@ -73,7 +73,7 @@ fn position_selectors_accept_released_units_and_refuse_legacy_owners() {
     assert!(request.is_valid(), "a unit no release owns names none");
     for refused in [
         json!({"unit":"rift://source/stdlib/cpython@3.12.9/~/pathlib.py","revision":RUNTIME_RELEASE,"line":0,"character":0}),
-        json!({"unit":PACKAGE,"revision":PACKAGE_RELEASE,"line":0,"character":0,"name":"beacon"}),
+        json!({"unit":PACKAGE,"revision":PACKAGE_RELEASE,"line":0,"character":0,"unknown":true}),
     ] {
         assert!(
             serde_json::from_value::<SourcePosition>(refused.clone()).is_err(),
@@ -173,12 +173,10 @@ fn position_results_keep_order_without_conflating_physical_and_logical_owner() {
     result.results.swap(0, 1);
     assert!(!result.is_valid_for(&request));
     result.results.swap(0, 1);
-    let legacy = json!({"outcome":"found","position":{"unit":PACKAGE,"revision":PACKAGE_RELEASE,"line":0,"character":0},"fqdn":"rift://symbol/rust/src/lib.rs/beacon#","kind":"function","revision":PACKAGE_RELEASE});
-    assert!(serde_json::from_value::<DeclarationPositionResult>(legacy).is_err());
-    let viewed = json!({"outcome":"missing","position":{"unit":PACKAGE,"revision":PACKAGE_RELEASE,"line":0,"character":0},"view":{"id":"payload.signature","expires_at":"2026-10-10T03:00:00Z"}});
-    assert!(serde_json::from_value::<DeclarationPositionResult>(viewed).is_err());
-    let request_view = json!({"position_encoding":"utf-8","positions":[{"unit":PACKAGE,"revision":PACKAGE_RELEASE,"line":0,"character":0}],"view":"payload.signature"});
-    assert!(serde_json::from_value::<FindDeclarationsParams>(request_view).is_err());
+    let unknown_result = json!({"outcome":"missing","position":{"unit":PACKAGE,"revision":PACKAGE_RELEASE,"line":0,"character":0},"unknown":true});
+    assert!(serde_json::from_value::<DeclarationPositionResult>(unknown_result).is_err());
+    let unknown = json!({"position_encoding":"utf-8","positions":[{"unit":PACKAGE,"revision":PACKAGE_RELEASE,"line":0,"character":0}],"unknown":true});
+    assert!(serde_json::from_value::<FindDeclarationsParams>(unknown).is_err());
 }
 
 #[test]

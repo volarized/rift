@@ -477,55 +477,75 @@ impl WorkspaceDatabase {
         )
         .await
         .map_err(|source| name.failed(database_path, source))?;
-        let database = builder
-            .build(SqliteThreadDriver::new(sqlite, Arc::clone(&thread)))
-            .await
-            .map_err(|source| name.failed(database_path, source))?;
-        let mut connection = database
-            .connection()
-            .await
-            .map_err(|source| name.failed(database_path, source))?;
-        configure_journal(
-            &mut connection,
-            name,
-            database_path,
-            Duration::from_millis(u64::from(pool.busy_timeout_ms())),
-        )
-        .await?;
-        configure_connection(
-            &mut connection,
-            name,
-            database_path,
-            pool,
-            ConnectionAccess::Write,
-        )
-        .await?;
-        prepare_layout(&mut connection, name, database_path).await?;
-        drop(connection);
-        drop(open_lock);
-        checkpoint_at_open(&database, name, database_path, pool).await;
-        let queue_length = thread.observe_queue_length();
-        let transactions_active = thread.observe_transactions_active();
-        let sizes = database_path.to_owned();
-        let file_sizes =
-            FILE_SIZE.observe(move |observation| observe_file_sizes(name, &sizes, observation));
-        let pages = database_path.to_owned();
-        let page_counts =
-            PAGE_COUNT.observe(move |observation| observe_page_counts(name, &pages, observation));
-        let opened = Self {
-            name,
-            path: database_path.to_owned(),
-            database,
-            pool,
-            thread,
-            writes: Mutex::new(()),
-            checkpointed: AtomicBool::new(false),
-            readings: Arc::new(DatabaseReadings {
-                _guards: [file_sizes, page_counts, queue_length, transactions_active],
-            }),
-        };
-        opened.record_pool();
-        Ok(Arc::new(opened))
+        let opened = async {
+            let database = builder
+                .build(SqliteThreadDriver::new(sqlite, Arc::clone(&thread)))
+                .await
+                .map_err(|source| name.failed(database_path, source))?;
+            let mut connection = database
+                .connection()
+                .await
+                .map_err(|source| name.failed(database_path, source))?;
+            configure_journal(
+                &mut connection,
+                name,
+                database_path,
+                Duration::from_millis(u64::from(pool.busy_timeout_ms())),
+            )
+            .await?;
+            configure_connection(
+                &mut connection,
+                name,
+                database_path,
+                pool,
+                ConnectionAccess::Write,
+            )
+            .await?;
+            prepare_layout(&mut connection, name, database_path).await?;
+            drop(connection);
+            drop(open_lock);
+            checkpoint_at_open(&database, name, database_path, pool).await;
+            let queue_length = thread.observe_queue_length();
+            let transactions_active = thread.observe_transactions_active();
+            let sizes = database_path.to_owned();
+            let file_sizes =
+                FILE_SIZE.observe(move |observation| observe_file_sizes(name, &sizes, observation));
+            let pages = database_path.to_owned();
+            let page_counts = PAGE_COUNT
+                .observe(move |observation| observe_page_counts(name, &pages, observation));
+            let opened = Self {
+                name,
+                path: database_path.to_owned(),
+                database,
+                pool,
+                thread: Arc::clone(&thread),
+                writes: Mutex::new(()),
+                checkpointed: AtomicBool::new(false),
+                readings: Arc::new(DatabaseReadings {
+                    _guards: [file_sizes, page_counts, queue_length, transactions_active],
+                }),
+            };
+            opened.record_pool();
+            Ok(Arc::new(opened))
+        }
+        .await;
+        if opened.is_err() {
+            // The refused open joins its worker, so the owner is released before the
+            // refusal answers. The open's own busy-wait budget bounds the stop.
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(u64::from(pool.busy_timeout_ms()));
+            if let Err(failure) = thread.stop(deadline).await {
+                let error = failure.into_error();
+                rift_tracing::warn!(
+                    component = "storage",
+                    operation = "database.close",
+                    database = name.label(),
+                    %error,
+                    "SQLite worker of a refused database open did not stop cleanly"
+                );
+            }
+        }
+        opened
     }
 
     /// Records the pool's connections, its bound, and its waiting checkouts.
