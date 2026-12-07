@@ -1019,7 +1019,7 @@ impl EcmaScriptKinds {
     fn ordinary_parameter<'tree>(
         &self,
         visited: Visited<'_, 'tree>,
-    ) -> Option<(Node<'tree>, bool)> {
+    ) -> Option<(Node<'tree>, &'static str)> {
         let parameter = visited.syntax_element();
         let name = if parameter.kind_id() == self.identifier {
             parameter
@@ -1032,13 +1032,24 @@ impl EcmaScriptKinds {
             return None;
         }
         let list = visited.parent()?;
-        if list.syntax_element().kind() != EcmaScriptNodeKind::FormalParameters.as_str() {
-            return None;
-        }
-        let function = list.parent()?.syntax_element();
+        let function =
+            if list.syntax_element().kind() == EcmaScriptNodeKind::FormalParameters.as_str() {
+                list.parent()?.syntax_element()
+            } else if self
+                .function_values
+                .contains(&list.syntax_element().kind_id())
+                && list
+                    .syntax_element()
+                    .child_by_field_id(self.parameter.get())
+                    == Some(parameter)
+            {
+                list.syntax_element()
+            } else {
+                return None;
+            };
         let direct = function.kind_id() == self.function_declaration;
-        let generator = self.formal_parameter_kinds.is_empty()
-            && function.kind() == EcmaScriptNodeKind::GeneratorFunctionDeclaration.as_str();
+        let generator = self.receiver_resets.contains(&function.kind_id())
+            && !self.function_values.contains(&function.kind_id());
         let method = function.kind_id() == self.method_definition
             && !self.parameter_property_marked(parameter);
         let signature = matches!(
@@ -1049,14 +1060,30 @@ impl EcmaScriptKinds {
                     | EcmaScriptNodeKind::AbstractMethodSignature
             )
         );
-        if !(direct || generator || method || signature) {
+        let value = self.function_values.contains(&function.kind_id());
+        let held = value
+            && function.parent().is_some_and(|parent| {
+                (parent.kind_id() == self.variable_declarator
+                    && self.child(parent, EcmaScriptGrammarField::Value) == Some(function))
+                    || parent.kind_id() == self.export_statement
+            });
+        if !(direct || generator || method || signature || held) {
             return None;
         }
-        self.child(function, EcmaScriptGrammarField::Name)?;
+        if !held && self.child(function, EcmaScriptGrammarField::Name).is_none() {
+            return None;
+        }
         if !signature {
             self.child(function, EcmaScriptGrammarField::Body)?;
         }
-        Some((name, method && self.formal_parameter_kinds.is_empty()))
+        let kind = if self.formal_parameter_kinds.is_empty() && held {
+            EcmaScriptSyntheticKind::CallbackParameter
+        } else if method && self.formal_parameter_kinds.is_empty() {
+            EcmaScriptSyntheticKind::MethodParameter
+        } else {
+            EcmaScriptSyntheticKind::Parameter
+        };
+        Some((name, kind.as_str()))
     }
 
     /// The name a constructor parameter property declares: `name` in
@@ -1728,18 +1755,7 @@ impl EcmaScriptRules<'_> {
                         .map(|name| (name, Kind::TypedDestructuredParameter.as_str()))
                 }
             })
-            .or_else(|| {
-                self.kinds
-                    .ordinary_parameter(visited)
-                    .map(|(name, method)| {
-                        let kind = if method {
-                            Kind::MethodParameter.as_str()
-                        } else {
-                            Kind::Parameter.as_str()
-                        };
-                        (name, kind)
-                    })
-            })
+            .or_else(|| self.kinds.ordinary_parameter(visited))
     }
 
     fn parameter_declaration(&self, visited: Visited<'_, '_>, text: &str) -> Option<Declaration> {
@@ -2806,19 +2822,6 @@ fn append_parameters(
         count.0 += 1;
         count.1 += 1;
     }
-    // Scopes are needed only where a lone parameter shares its name.
-    let bound = if counts
-        .values()
-        .any(|&(declarations, parameter_count)| parameter_count == 1 && declarations > 1)
-    {
-        facts
-            .bindings()
-            .iter()
-            .map(|binding| (binding.name, binding.scope))
-            .collect::<BTreeMap<_, _>>()
-    } else {
-        BTreeMap::new()
-    };
     let signatures = symbols
         .iter()
         .filter(|symbol| {
@@ -2829,7 +2832,12 @@ fn append_parameters(
     let anchors = facts
         .parameters()
         .iter()
-        .filter_map(|parameter| Some((parameter.name, parameter.owner?)))
+        .map(|parameter| {
+            (
+                parameter.name,
+                parameter.owner.unwrap_or(parameter.function),
+            )
+        })
         .collect::<BTreeMap<_, _>>();
     let retained = parameters
         .iter()
@@ -2837,21 +2845,7 @@ fn append_parameters(
             let count = counts.get(symbol.qualified_name.as_str()).copied();
             count.is_some_and(|(_, parameter_count)| parameter_count == 1)
                 && (count.is_some_and(|(declarations, _)| declarations == 1)
-                    || symbol
-                        .name_range
-                        .and_then(|name| bound.get(&name))
-                        .is_some_and(|scope| {
-                            symbols
-                                .iter()
-                                .filter(|other| other.qualified_name == symbol.qualified_name)
-                                .all(|other| {
-                                    EcmaScriptSymbolKind::Variable.matches(other.kind)
-                                        && other
-                                            .name_range
-                                            .and_then(|name| bound.get(&name))
-                                            .is_some_and(|other_scope| other_scope != scope)
-                                })
-                        }))
+                    || checked_parameters::distinct_binding(symbols, facts, symbol))
                 && symbol
                     .container
                     .as_deref()

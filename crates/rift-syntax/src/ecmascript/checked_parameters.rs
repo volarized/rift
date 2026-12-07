@@ -10,8 +10,20 @@ pub(super) fn append_under_named_owner(
     facts: &StaticFacts,
     accepts_owner: impl Fn(&str) -> bool,
 ) {
-    append_under_checked_owner(symbols, parameters, facts, |owner, _| {
-        accepts_owner(owner.syntax_element_kind?).then_some(owner.item_range)
+    append_under_checked_owner(symbols, parameters, facts, |owner, name| {
+        if accepts_owner(owner.syntax_element_kind?) {
+            return Some(owner.item_range);
+        }
+        owner
+            .kinds
+            .contains(&rift_protocol::read::SymbolKind::Callable)
+            .then_some(())?;
+        let scope = facts
+            .bindings()
+            .iter()
+            .find(|binding| binding.name == name)?
+            .scope;
+        owner.item_range.encloses(scope).then_some(scope)
     });
 }
 
@@ -49,7 +61,8 @@ pub(super) fn append_under_checked_owner(
             let owner = owners.get(parameter.container.as_deref()?)?.as_ref()?;
             let name = parameter.name_range?;
             let scope = binding_scope(owner, name)?;
-            (!owners.contains_key(parameter.qualified_name.as_str())
+            ((!owners.contains_key(parameter.qualified_name.as_str())
+                || distinct_binding(symbols, facts, parameter))
                 && counts.get(parameter.qualified_name.as_str()) == Some(&1)
                 && checked.contains(&(name, scope))
                 && rift_core::is_portable_name(&parameter.qualified_name)
@@ -62,4 +75,33 @@ pub(super) fn append_under_checked_owner(
             .name_range
             .is_some_and(|name| retained.contains(&name))
     }));
+}
+
+/// A repeated qualified name can still denote separate physical bindings.
+pub(super) fn distinct_binding(
+    symbols: &[SyntaxSymbol],
+    facts: &StaticFacts,
+    parameter: &SyntaxSymbol,
+) -> bool {
+    let scope = parameter.name_range.and_then(|name| {
+        facts
+            .bindings()
+            .iter()
+            .find(|binding| binding.name == name)
+            .map(|binding| binding.scope)
+    });
+    scope.is_some_and(|scope| {
+        symbols
+            .iter()
+            .filter(|other| other.qualified_name == parameter.qualified_name)
+            .all(|other| {
+                crate::EcmaScriptSymbolKind::Variable.matches(other.kind)
+                    && other
+                        .name_range
+                        .and_then(|name| {
+                            facts.bindings().iter().find(|binding| binding.name == name)
+                        })
+                        .is_some_and(|binding| binding.scope != scope)
+            })
+    })
 }

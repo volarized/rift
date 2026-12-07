@@ -639,6 +639,12 @@ mod tests {
                 ("BannerProps", "interface", true, None),
                 ("BannerProps.label", "property", false, None),
                 ("render", "variable", false, None),
+                (
+                    "render.value",
+                    crate::EcmaScriptSyntheticKind::Parameter.as_str(),
+                    false,
+                    None
+                ),
                 ("Banner", "class", true, None),
                 ("Banner.draw", "method", false, Some("private")),
             ]
