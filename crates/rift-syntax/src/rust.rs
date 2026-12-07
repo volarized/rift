@@ -221,6 +221,8 @@ macro_rules! grammar_kinds {
 }
 
 grammar_kinds! {
+    /// A pattern that destructures a reference.
+    ReferencePattern => "reference_pattern",
     /// A pattern bound by reference.
     RefPattern => "ref_pattern",
     /// A mutable binding pattern.
@@ -936,7 +938,7 @@ impl GrammarRules for RustGrammarRules {
             .or_else(|| {
                 (syntax_element.kind_id() == RustGrammarSyntaxKind::ShorthandFieldIdentifier.id()
                     || syntax_element.kind_id() == RustGrammarSyntaxKind::Identifier.id())
-                    .then_some(syntax_element)
+                .then_some(syntax_element)
             })
             .or_else(|| {
                 matches!(

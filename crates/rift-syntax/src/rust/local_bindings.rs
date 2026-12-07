@@ -48,17 +48,15 @@ pub(super) fn tuple_name<'source>(
 ) -> Option<&'source str> {
     let mut pattern = visited;
     let mut parent = pattern.parent()?;
-    let name = source.get(visited.syntax_element().byte_range())?;
-    if !plain_name(name) {
-        return None;
-    }
     let mut tuple = false;
     loop {
-        match K::from_id(parent.syntax_element().kind_id()) {
-            Some(K::TuplePattern) => tuple = true,
-            Some(K::RefPattern | K::MutPattern) => {}
-            Some(K::TupleStructPattern)
-                if parent
+        match parent.syntax_element().kind_id() {
+            kind if kind == K::TuplePattern.id() => tuple = true,
+            kind if kind == K::RefPattern.id()
+                || kind == K::MutPattern.id()
+                || kind == K::ReferencePattern.id() => {}
+            kind if kind == K::TupleStructPattern.id()
+                && parent
                     .syntax_element()
                     .child_by_field_name(RustGrammarField::Type.as_str())
                     != Some(pattern.syntax_element()) => {}
@@ -68,6 +66,10 @@ pub(super) fn tuple_name<'source>(
         parent = pattern.parent()?;
     }
     if !tuple {
+        return None;
+    }
+    let name = source.get(visited.syntax_element().byte_range())?;
+    if !plain_name(name) {
         return None;
     }
     let item = parent.syntax_element();
@@ -81,9 +83,9 @@ pub(super) fn tuple_name<'source>(
         Some(K::ClosureParameters) => {}
         // The match wrapper's pattern is an unnamed child in the Rust grammar.
         Some(K::MatchPattern)
-            if parent.parent().is_some_and(|arm| {
-                arm.syntax_element().kind_id() == K::MatchArm.id()
-            }) => {}
+            if parent
+                .parent()
+                .is_some_and(|arm| arm.syntax_element().kind_id() == K::MatchArm.id()) => {}
         _ => return None,
     }
     let mut ancestor = Some(parent);
@@ -554,7 +556,8 @@ fn prepare_direct_reads(
     let operators = elements.iter().filter_map(|element| {
         let parent = elements.get(element.parent?)?;
         (K::Identifier.matches(element.kind)
-            && (K::BinaryExpression.matches(parent.kind) || K::UnaryExpression.matches(parent.kind)))
+            && (K::BinaryExpression.matches(parent.kind)
+                || K::UnaryExpression.matches(parent.kind)))
         .then_some(element.range)
     });
     let match_values = elements.iter().filter_map(|element| {

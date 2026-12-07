@@ -108,6 +108,8 @@ fn package_rust_wrapped_tuple_patterns_keep_their_tokens_and_reads() {
         "while let (left, right) = (2u16, 4u16) { return left + right; }",
         "if let Some((left, right)) = Some((2u16, 4u16)) { return left + right; }",
         "while let Some((left, right)) = Some((2u16, 4u16)) { return left + right; }",
+        "let v = [(2u16, 4u16)]; for &(left, right) in v.iter() { return left + right; }",
+        "let _ = (|&(left, right)| left + right)(&(2u16, 4u16));",
         "let (ref left, mut right) = (2u16, 4u16); right += *left; return left + right;",
         "let (ref mut left, mut right) = (2u16, 4u16); right += *left; return *left + right;",
         "let Some((ref left, mut right)) = Some((2u16, 4u16)) else { return 0; }; right += *left; return left + right;",
