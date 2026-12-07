@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use rift_syntax::{
     ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustMacroName, RustQuery,
-    RustStdName, RustSymbolKind, SyntaxSymbol,
+    RustStdName, RustSymbolKind, SyntaxElement, SyntaxSymbol,
 };
 
 use super::super::SelectedFile;
@@ -211,6 +211,45 @@ pub(super) fn tokens(source: &str) -> Option<Vec<&str>> {
         output.push(source.get(start..offset)?);
     }
     Some(output)
+}
+
+pub(super) fn inert_attribute(source: &str, range: ByteRange) -> bool {
+    let Some(value) = text_range(source, range).and_then(tokens) else {
+        return false;
+    };
+    matches!(
+        value.as_slice(),
+        [
+            "#",
+            "[",
+            RustAttribute::DERIVE
+                | RustAttribute::REPR
+                | RustAttribute::MACRO_EXPORT
+                | RustAttribute::DOC
+                | RustAttribute::ALLOW
+                | RustAttribute::EXPECT
+                | RustAttribute::WARN
+                | RustAttribute::DENY
+                | RustAttribute::FORBID
+                | RustAttribute::INLINE
+                | RustAttribute::MUST_USE
+                | RustAttribute::DEPRECATED,
+            ..,
+            "]"
+        ]
+    )
+}
+
+pub(super) fn module_shadows_macros(
+    rows: &[SyntaxElement],
+    index: usize,
+    attributed: bool,
+) -> bool {
+    attributed
+        || rows[index + 1..]
+            .iter()
+            .take_while(|row| row.range.start < rows[index].range.end)
+            .any(|row| row.kind == K::MACRO_DEFINITION)
 }
 
 pub(super) fn consume(input: &mut &[&str], expected: &[&str]) -> bool {

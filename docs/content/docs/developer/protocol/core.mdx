@@ -45,6 +45,12 @@ For example, `rift://symbol/npm/@types/node/~/typescript/node:buffer#Buffer` nam
 `node:buffer` under the `npm/@types/node` namespace. The package name keeps its canonical
 spelling, with one extra `~` in each slash-separated element that consists only of tildes.
 
+A Rust method's fragment names the type, then the method: `Slot/written`. Every `impl`
+block of a type is a facet of the type's symbol, and a method of the same name in two
+blocks, as in `impl Slot<u8>` and `impl Slot<u16>`, is two facets of one method symbol.
+Generic arguments never enter the FQDN. A call edge names the method symbol, and its
+`target_facet` names the declaration the call resolves to.
+
 A package namespace starts with the authority that names the package. Yarn, pnpm, and Bun
 use `npm` names. uv and Poetry use `pypi` names. The authority stays the same when the
 resolver changes.

@@ -34,6 +34,7 @@ use exchange::{ScriptedEngine, full_capabilities, zero_range};
 use lsp_types::{FileChangeType, Position};
 use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
+use rift_lsp::RustMacroDeclarationKind::{Function, Parameter, Static};
 use rift_lsp::capabilities::PositionEncoding;
 use rift_lsp::session::{EngineLaunch, EngineReadiness, EngineSession, OPEN_DOCUMENTS_MAX};
 use rift_lsp::uri::TreeRoot;
@@ -2953,7 +2954,7 @@ async fn answer_rust_declaration_requests(mut engine: ScriptedEngine<DuplexStrea
             "semanticTokensProvider": {
                 "full": true,
                 "legend": {
-                    "tokenTypes": ["parameter", "variable", "string", "comment", "function", "const", "method"],
+                    "tokenTypes": ["parameter", "variable", "string", "comment", "function", "const", "method", "static"],
                     "tokenModifiers": ["macro", "definition", "declaration", "attribute", "documentation", "constant", "associated", "trait"]
                 }
             }
@@ -2999,6 +3000,7 @@ async fn answer_rust_declaration_requests(mut engine: ScriptedEngine<DuplexStrea
         [0, 9, 6, 6, 133],
         [0, 7, 5, 6, 196],
         [0, 6, 4, 6, 193],
+        [1, 0, 4, 7, 5],
     ];
     engine.respond(&id, json!({"data": tokens.concat()})).await;
     for bad_token in BAD_RUST_DECLARATION_TOKENS {
@@ -3025,7 +3027,7 @@ async fn rust_declarations_require_the_exact_open_source_and_decode_the_negotiat
     const SOURCE: &str = concat!(
         "é🪿 alpha beta\r\n\r\n\r\n\r\n hold\r\n gamma delta",
         "\r\n\r\n\r\n fenced\r\n after\r\nTOP FIELD RAW NOT TAG USE",
-        "\r\ntrait inherent orphan plain used",
+        "\r\ntrait inherent orphan plain used\r\nword",
     );
     let (_workspace, mut session, task) = started(answer_rust_declaration_requests).await;
 
@@ -3081,10 +3083,11 @@ async fn rust_declarations_require_the_exact_open_source_and_decode_the_negotiat
         .map(|token| {
             let start = usize::try_from(token.range.start()).expect("start");
             let end = usize::try_from(token.range.end()).expect("end");
-            (&SOURCE[start..end], token.function)
+            (&SOURCE[start..end], token.kind)
         })
         .collect::<Vec<_>>();
-    assert_eq!(macro_bindings, [("beta", true), ("delta", false)]);
+    let expected = [("beta", Function), ("delta", Parameter), ("word", Static)];
+    assert_eq!(macro_bindings, expected);
     let constants = observations
         .macro_constants()
         .iter()

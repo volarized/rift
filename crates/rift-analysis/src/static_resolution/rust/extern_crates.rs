@@ -12,7 +12,9 @@ use rift_syntax::{
 use super::super::external::RUST_RUNTIME_CRATES;
 use super::super::replay::Recovered;
 use super::super::{Bindings, ExternalOccurrence, Index, StaticResolution};
-use super::{Binding, ExternCallee, File, Namespace, Namespaces, Target, Work, is_type_binding};
+use super::{
+    ArgumentSite, Binding, ExternCallee, File, Namespace, Namespaces, Target, Work, is_type_binding,
+};
 use crate::EnclosingDefinitions;
 
 impl<'source> File<'source> {
@@ -215,8 +217,9 @@ impl<'source> Namespaces<'source> {
         if RustKeyword::SelfValue.matches(spelling) && crate_name != binding.name {
             path.push(module.first()?.clone());
             path.extend(tail.iter().map(|part| (*part).to_owned()));
+            let site = super::owner_site(file, call.callee_range, &parts);
             return self
-                .extern_local_callee(file, position, &path, work)
+                .extern_local_callee(file, call, &path, site, work)
                 .map(ExternCallee::Local);
         }
         if !RUST_RUNTIME_CRATES.contains(&spelling) {
@@ -307,10 +310,12 @@ impl<'source> Namespaces<'source> {
     pub(super) fn extern_local_callee(
         &self,
         file: &File<'source>,
-        position: u64,
+        call: &StaticCall,
         path: &[String],
+        site: ArgumentSite,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        let position = call.range.start;
         self.lookup(file, position, path, Namespace::Value, work)
             .or_else(|| {
                 self.lookup(file, position, path, Namespace::Type, work)
@@ -319,7 +324,7 @@ impl<'source> Namespaces<'source> {
             .or_else(|| {
                 let (member, receiver) = path.split_last()?;
                 let receiver = self.lookup(file, position, receiver, Namespace::Type, work)?;
-                self.inherent_method(file, position, receiver, member, work)
+                self.inherent_method(file, position, (receiver, member), site, work)
             })
     }
 

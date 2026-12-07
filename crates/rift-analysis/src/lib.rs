@@ -31,10 +31,11 @@ mod traversal;
 pub use analyzer::{
     AnalyzedFile, PackageAnalysis, PackageAnalyzer, PackageLanguage, RustLspDeclaration,
     RustLspDeclarationAdmission, RustLspDeclarationFile, RustLspForeignDeclarationFile,
-    RustLspMacroAdmission, RustLspMacroConstantFile, RustLspMacroDefinition,
-    RustLspMacroDependency, RustLspMacroFile, RustLspMacroItems, RustLspMacroReference,
-    RustLspMacroReferenceEdges, RustLspMacroSite, RustLspOperatorDefinition, RustLspOperatorEdges,
-    RustLspOperatorSite, RustLspTraitMethodFile, StubForm, public_qualified_names,
+    RustLspForeignDeclarationRole, RustLspMacroAdmission, RustLspMacroConstantFile,
+    RustLspMacroDefinition, RustLspMacroDependency, RustLspMacroFile, RustLspMacroItems,
+    RustLspMacroReference, RustLspMacroReferenceEdges, RustLspMacroSite, RustLspOperatorDefinition,
+    RustLspOperatorEdges, RustLspOperatorSite, RustLspTraitMethodFile, StubForm,
+    public_qualified_names,
 };
 pub use chunk::{TextChunk, text_chunks};
 #[cfg(feature = "collector")]

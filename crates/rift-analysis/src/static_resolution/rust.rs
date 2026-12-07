@@ -27,6 +27,7 @@ use rift_syntax::{
     StaticCallMatch, StaticCallee, SyntaxSymbol,
 };
 
+use self::receivers::ArgumentSite;
 use super::{Binding, File, StaticSource, Target, Work};
 pub(super) use emissions::{Emissions, FileEmissions, PriorEmissions};
 pub(super) use imports::Imports;
@@ -195,12 +196,7 @@ impl<'source> Namespaces<'source> {
         name: &str,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let implementation = file
-            .facts
-            .inherent_impls()
-            .iter()
-            .filter(|implementation| work.charge() && implementation.range.contains(position))
-            .min_by_key(|implementation| implementation.range.end - implementation.range.start)?;
+        let implementation = enclosing_inherent_impl(file, position, work)?;
         let header = file.target_at(implementation.type_path)?;
         let qualified = format!("{}::{name}", header.symbol.qualified_name);
         file.named(qualified.as_str())
@@ -960,6 +956,20 @@ impl<'source> Namespaces<'source> {
         value: bool,
         work: &mut Work,
     ) -> Option<Vec<String>> {
+        let text = text.strip_prefix("::").unwrap_or(text);
+        let parts = path_segments(text, work)?;
+        self.spelled_parts(file, position, &parts, value, work)
+    }
+
+    /// Resolve already parsed path segments through the file's use declarations.
+    fn spelled_parts(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        parts: &[&str],
+        value: bool,
+        work: &mut Work,
+    ) -> Option<Vec<String>> {
         let range = ByteRange {
             start: position,
             end: position,
@@ -967,8 +977,6 @@ impl<'source> Namespaces<'source> {
         if file.conditional(range, work) {
             return None;
         }
-        let text = text.strip_prefix("::").unwrap_or(text);
-        let parts = path_segments(text, work)?;
         let (head, tail) = parts.split_first()?;
         let accepts = if value && tail.is_empty() {
             is_value_binding
@@ -1150,7 +1158,13 @@ impl<'source> Namespaces<'source> {
             if self.standard_associated(file, owner, member, work)? {
                 return None;
             }
-            return self.inherent_method(file, position, owner, member, work);
+            return self.inherent_method(
+                file,
+                position,
+                (owner, member),
+                ArgumentSite::Enclosing,
+                work,
+            );
         }
         if let [parameter, member] = parts.as_slice()
             && let Binding::Found(binding) =
@@ -1171,7 +1185,8 @@ impl<'source> Namespaces<'source> {
         }
         let (member, receiver) = path.split_last()?;
         if let Some(owner) = self.lookup(file, position, receiver, Namespace::Type, work) {
-            return self.inherent_method(file, position, owner, member, work);
+            let site = owner_site(file, call.callee_range, &parts);
+            return self.inherent_method(file, position, (owner, member), site, work);
         }
         self.trait_path_call(file, call, &parts, work)
     }
@@ -1253,8 +1268,8 @@ impl<'source> Namespaces<'source> {
         &self,
         file: &File<'source>,
         position: u64,
-        owner: Target<'source>,
-        member: &str,
+        (owner, member): (Target<'source>, &str),
+        site: ArgumentSite,
         work: &mut Work,
     ) -> Option<Target<'source>> {
         if RustSymbolKind::Trait.matches(owner.symbol.kind) {
@@ -1306,6 +1321,10 @@ impl<'source> Namespaces<'source> {
         let target = match (inherent.as_slice(), implemented.as_slice()) {
             ([method], _) | ([], [method]) => method.target,
             ([], methods) => receivers::enclosing_method(file, position, methods)?.target,
+            (methods, _) if methods.len() > 1 => {
+                self.method_for_arguments((file, position, site), methods, work)?
+                    .target
+            }
             _ => return None,
         };
         (target.symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str())
@@ -1581,12 +1600,7 @@ impl<'source> Namespaces<'source> {
         position: u64,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let implementation = file
-            .facts
-            .inherent_impls()
-            .iter()
-            .filter(|implementation| work.charge() && implementation.range.contains(position))
-            .min_by_key(|implementation| implementation.range.end - implementation.range.start)?;
+        let implementation = enclosing_inherent_impl(file, position, work)?;
         file.target_at(implementation.type_path)
             .filter(|target| structural_owner(*target) && self.available(*target))
     }
@@ -1829,6 +1843,46 @@ impl File<'_> {
                 .is_some_and(|target| RustSymbolKind::Module.matches(target.symbol.kind))
         })
     }
+}
+
+/// Where a qualified call `Owner::member` writes the arguments of its owner.
+///
+/// Locating the owner segment is pointer arithmetic on the written callee; a callee it
+/// cannot place gives no arguments, so the call still resolves when one method applies.
+fn owner_site(file: &File<'_>, callee: ByteRange, parts: &[&str]) -> ArgumentSite {
+    let Some(owner) = parts
+        .len()
+        .checked_sub(2)
+        .and_then(|index| parts.get(index))
+    else {
+        return ArgumentSite::Unknown;
+    };
+    if RustKeyword::SelfType.matches(owner) {
+        return ArgumentSite::Enclosing;
+    }
+    let range = file.text(callee).and_then(|written| {
+        let offset = written.as_bytes().subslice_range(owner.as_bytes())?;
+        Some(ByteRange {
+            start: callee
+                .start
+                .checked_add(u64::try_from(offset.start).ok()?)?,
+            end: callee.start.checked_add(u64::try_from(offset.end).ok()?)?,
+        })
+    });
+    range.map_or(ArgumentSite::Unknown, ArgumentSite::Owner)
+}
+
+/// The innermost inherent implementation whose range contains `position`.
+fn enclosing_inherent_impl<'source>(
+    file: &File<'source>,
+    position: u64,
+    work: &mut Work,
+) -> Option<&'source rift_syntax::StaticInherentImpl> {
+    file.facts
+        .inherent_impls()
+        .iter()
+        .filter(|implementation| work.charge() && implementation.range.contains(position))
+        .min_by_key(|implementation| implementation.range.end - implementation.range.start)
 }
 
 fn inherent_member<'source>(
