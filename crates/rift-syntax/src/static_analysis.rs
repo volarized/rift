@@ -158,6 +158,12 @@ impl RustPreludeMacros {
         self.0 |= other.0;
     }
 
+    /// Every macro of either set.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     /// Whether the two sets share a macro.
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {
@@ -724,6 +730,13 @@ pub struct StaticFactsParts {
     pub rust_macro_definitions: Vec<StaticRustMacroDefinition>,
     /// Items and scopes where expansion or module loading may introduce macros.
     pub rust_macro_barriers: Vec<StaticRustMacroBarrier>,
+    /// Sorted `let mut` declarations named as plain locals in a file whose prelude
+    /// attributes another file of the crate can replace.
+    pub rust_mutable_locals: Vec<ByteRange>,
+    /// Prelude macros that crate-root `extern crate` items replace in every file of a
+    /// crate whose root this file is: through the `macro_use` prelude, or by giving
+    /// another crate the extern prelude name `std`, `core` or `alloc`.
+    pub rust_crate_prelude: RustPreludeMacros,
     /// Authored Rust implementations.
     pub inherent_impls: Vec<StaticInherentImpl>,
     /// Items whose admission depends on Rust configuration.
@@ -1244,6 +1257,25 @@ impl StaticFacts {
         &self.0.rust_macro_barriers
     }
 
+    /// Sorted `let mut` declarations that this file names as plain locals. They keep
+    /// their explicit identity where the crate replaces the attribute above them.
+    #[must_use]
+    pub fn rust_mutable_locals(&self) -> &[ByteRange] {
+        &self.0.rust_mutable_locals
+    }
+
+    pub(crate) fn set_rust_mutable_locals(&mut self, mut locals: Vec<ByteRange>) {
+        locals.sort_unstable();
+        self.0.rust_mutable_locals = locals;
+    }
+
+    /// Prelude macros that this file's crate-root `extern crate` items replace in
+    /// every file of the crate.
+    #[must_use]
+    pub fn rust_crate_prelude(&self) -> RustPreludeMacros {
+        self.0.rust_crate_prelude
+    }
+
     /// Hoisted block-local value names and their scopes.
     #[must_use]
     pub fn rust_local_values(&self) -> &[(ByteRange, ByteRange)] {
@@ -1414,6 +1446,7 @@ impl StaticFacts {
             vector_capacity(&self.0.rust_textual_macro_calls),
             vector_capacity(&self.0.rust_macro_definitions),
             vector_capacity(&self.0.rust_macro_barriers),
+            vector_capacity(&self.0.rust_mutable_locals),
             vector_capacity(&self.0.conditional_items),
             vector_capacity(&self.0.receiver_arguments),
             vector_capacity(&self.0.loops),
@@ -1437,9 +1470,8 @@ impl StaticFacts {
         .saturating_add(
             self.python_initializers()
                 .iter()
-                .fold(0_usize, |bytes, initializer| {
-                    bytes.saturating_add(vector_capacity(&initializer.fields))
-                }),
+                .map(|row| vector_capacity(&row.fields))
+                .fold(0, usize::saturating_add),
         )
         .saturating_add(
             self.0
@@ -1517,6 +1549,7 @@ impl StaticFacts {
             self.rust_textual_macro_calls().len(),
             self.rust_macro_definitions().len(),
             self.rust_macro_barriers().len(),
+            self.rust_mutable_locals().len(),
             self.conditional_items().len(),
             self.receiver_arguments().len(),
             self.loops().len(),
@@ -2183,6 +2216,7 @@ impl<'source> Capture<'source> {
             Grammar::Rust(_, _, unread, macros) => {
                 rust::Kinds::close_unread(unread, &mut self.facts.0);
                 rust::Kinds::expand_shadowed(macros.shadowed(), &mut self.facts.0);
+                self.facts.0.rust_crate_prelude = macros.crate_shadowed();
             }
             Grammar::JavaScript(_, _) => {
                 javascript::settle_class_values(self.source, &mut self.facts.0);

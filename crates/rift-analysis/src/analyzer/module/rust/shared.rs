@@ -160,7 +160,12 @@ impl Routes {
                 {
                     return None;
                 }
-                let anchors = file_anchors(input, file.syntax, &scope, &BTreeSet::new());
+                let anchors = file_anchors(
+                    input,
+                    file.syntax,
+                    &scope,
+                    (&BTreeSet::new(), rift_syntax::RustPreludeMacros::NONE),
+                );
                 placed.push(SharedRustModule {
                     module: module_identity(input, &scope)?,
                     provider_suffix: scope.join("::"),

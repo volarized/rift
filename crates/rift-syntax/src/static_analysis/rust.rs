@@ -521,8 +521,12 @@ impl Kinds {
         let name = name.and_then(|name| source.get(name.byte_range()));
         let conditional_attribute = name.is_some_and(|name| RustAttribute::Cfg.matches(name))
             || (name.is_some_and(|name| RustAttribute::CfgAttr.matches(name))
-                && self.contains_cfg(syntax_element, source));
+                && self.contains_attribute(syntax_element, source, RustAttribute::Cfg));
         let attribute = name.and_then(RustAttribute::parse);
+        // `cfg_attr(predicate, macro_use)` imports macros whenever the predicate holds.
+        let macro_use = attribute == Some(RustAttribute::MacroUse)
+            || (attribute == Some(RustAttribute::CfgAttr)
+                && self.contains_attribute(syntax_element, source, RustAttribute::MacroUse));
         let opaque_macro_attribute = !matches!(
             attribute,
             Some(
@@ -556,13 +560,17 @@ impl Kinds {
             next
         };
         if let Some(item) = conditional {
-            if attribute == Some(RustAttribute::MacroUse)
-                && ((item.kind_id() == self.extern_crate
-                    && !item
-                        .child_by_field_id(self.name)
-                        .is_some_and(|name| self.standard_root(name, source)))
-                    || (K::from_id(item.kind_id()) == Some(K::ModItem)
-                        && item.child_by_field_id(self.body).is_none()))
+            let extern_crate = macro_use
+                && item.kind_id() == self.extern_crate
+                && !item
+                    .child_by_field_id(self.name)
+                    .is_some_and(|name| self.standard_root(name, source));
+            if extern_crate && item.parent().is_some_and(|scope| scope.parent().is_none()) {
+                macros.shadow_crate();
+            } else if extern_crate
+                || (attribute == Some(RustAttribute::MacroUse)
+                    && K::from_id(item.kind_id()) == Some(K::ModItem)
+                    && item.child_by_field_id(self.body).is_none())
             {
                 macros.shadow_all();
             }
@@ -585,14 +593,19 @@ impl Kinds {
         Ok(())
     }
 
-    fn contains_cfg(&self, element: Node<'_>, source: &str) -> bool {
+    fn contains_attribute(
+        &self,
+        element: Node<'_>,
+        source: &str,
+        attribute: RustAttribute,
+    ) -> bool {
         let mut pending = vec![element];
         let mut cursor = element.walk();
         while let Some(element) = pending.pop() {
             if element.kind_id() == self.identifier
                 && source
                     .get(element.byte_range())
-                    .is_some_and(|text| RustAttribute::Cfg.matches(text))
+                    .is_some_and(|text| attribute.matches(text))
             {
                 return true;
             }

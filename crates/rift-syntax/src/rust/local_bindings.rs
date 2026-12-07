@@ -294,7 +294,18 @@ pub(crate) fn plain_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
+/// Ordinal category of declarations that a written `mut` establishes in an opaque scope.
+const EXPLICIT: &str = "explicit";
+
 impl SyntaxSymbol {
+    /// The path component of this plain local as the `ordinal`th explicit declaration
+    /// of its name in its owner: the one it has in a file that holds the macro hazard.
+    #[must_use]
+    pub fn rust_explicit_local_component(&self, ordinal: usize) -> Option<String> {
+        (RustSymbolKind::LocalBinding.matches(self.kind) && plain_name(&self.name))
+            .then(|| format!("{}#{EXPLICIT}{ordinal}", self.name))
+    }
+
     /// Whether this is a source-local Rust binding candidate.
     #[must_use]
     pub fn is_rust_local_binding(&self) -> bool {
@@ -344,7 +355,7 @@ impl SyntaxSymbol {
         let (owner, component) = self.qualified_name.rsplit_once("::")?;
         let (name, ordinal) = component.rsplit_once('#')?;
         let ordinal = if self.is_rust_explicit_local_binding() {
-            ordinal.strip_prefix("explicit")?
+            ordinal.strip_prefix(EXPLICIT)?
         } else if self.is_rust_shorthand_binding() {
             ordinal.strip_prefix("shorthand")?
         } else if self.is_rust_generic_parameter() {
@@ -394,6 +405,13 @@ pub(super) fn prepare(
     let scopes = (!opaque_file)
         .then(|| opaque_macro_scopes(elements, symbols, facts, has_errors))
         .flatten();
+    // Another file of the crate can replace these attributes; only the crate knows.
+    let replaceable = !established_explicit
+        && facts
+            .rust_macro_barriers()
+            .iter()
+            .any(|barrier| barrier.prelude.intersects(crate::RustPreludeMacros::ALL));
+    let mut mutable = Vec::new();
     let mut pending = scopes.iter().flatten().peekable();
     let mut opaque_end = 0;
     symbols.retain_mut(|symbol| {
@@ -413,9 +431,13 @@ pub(super) fn prepare(
         }
         if !established_explicit && symbol.is_rust_explicit_local_binding() {
             symbol.kind = RustSymbolKind::LocalBinding.as_str();
+            if replaceable {
+                mutable.push(symbol.item_range);
+            }
         }
         true
     });
+    facts.set_rust_mutable_locals(mutable);
     if symbols.iter().any(SyntaxSymbol::is_rust_local_binding) {
         prepare_bindings(source, elements, symbols, facts, scopes.is_none());
     }
@@ -599,7 +621,7 @@ fn prepare_bindings(
             .or_insert(0_usize);
         // A Rust identifier cannot contain this ordinal separator.
         let category = if explicit {
-            "explicit"
+            EXPLICIT
         } else if shorthand {
             "shorthand"
         } else if generic {
