@@ -67,17 +67,21 @@ fn a_json_failure_is_one_document_on_stderr_and_exits_one() -> TestResult {
 }
 
 #[test]
-fn a_piped_failure_keeps_the_plain_error_line() -> TestResult {
+fn a_piped_failure_keeps_the_ascii_error_tree() -> TestResult {
     let root = tempfile::tempdir()?;
     let output = rift(root.path(), &["update"])?;
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8(output.stderr)?;
-    assert!(stderr.starts_with("rift: error[update_"), "{stderr}");
+    assert!(stderr.starts_with("[error] "), "{stderr}");
+    assert!(stderr.contains("\n\n    code: update_"), "{stderr}");
+    assert!(stderr.contains("\n    hint: "), "{stderr}");
     assert_eq!(stderr.matches("retry `rift update`").count(), 1, "{stderr}");
     assert!(!stderr.contains('\u{1b}'), "{stderr}");
     let forced = rift(root.path(), &["update", "--color", "always"])?;
     let stderr = String::from_utf8(forced.stderr)?;
-    assert!(stderr.starts_with("❌ rift: \u{1b}["), "{stderr}");
+    assert!(stderr.starts_with("[error] "), "{stderr}");
+    assert!(stderr.is_ascii(), "{stderr}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr}");
     Ok(())
 }
 

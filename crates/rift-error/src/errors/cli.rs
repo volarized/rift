@@ -46,8 +46,8 @@ error_namespace! {
     }
 
     install_remove_failed {
-        message = "the generated Claude Code skill could not be removed: {path}",
-        action = "ensure the target directory is writable and retry `rift install claude --remove`",
+        message = "the generated Rift skill could not be removed: {path}",
+        action = "ensure the target directory is writable, then run the same command again",
         fields = {
             path: required(path),
             source: required(source),
@@ -64,16 +64,16 @@ error_namespace! {
     }
 
     install_template_missing_tool {
-        message = "the generated Claude Code skill names a tool the served MCP surface does not have: {tool}",
-        action = "rebuild rift so the binary and its served tool surface match, then retry `rift install claude`",
+        message = "the generated Rift skill names a tool the served MCP surface does not have: {tool}",
+        action = "rebuild rift so the binary and its served tool surface match, then run the same command again",
         fields = {
             tool: required(string),
         },
     }
 
     install_write_failed {
-        message = "the generated Claude Code skill could not be written: {path}",
-        action = "ensure the target directory is writable and retry `rift install claude`",
+        message = "the install target could not be written: {path}",
+        action = "ensure the target directory is writable, then run the same command again",
         fields = {
             path: required(path),
             source: required(source),

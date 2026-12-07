@@ -193,6 +193,121 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn info_reads_each_projects_live_index_status_once() -> TestResult {
+    use axum::{Router, routing::get};
+    use rift_protocol::lock::{ProductIdentity, ServerLock};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let workspace = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path().canonicalize()?;
+    std::fs::write(
+        root.join("rift.toml"),
+        "[mcp.extra]\nalpha = \"alpha\"\nbeta = \"beta\"\n",
+    )?;
+    for (name, symbols) in [("", 5), ("alpha", 7), ("beta", 11)] {
+        let project = root.join(name);
+        std::fs::create_dir_all(&project)?;
+        indexed_project(&project, 100, 200, symbols)?;
+    }
+    let reads = Arc::new(AtomicUsize::new(0));
+    let requested = Arc::clone(&reads);
+    let router = Router::new().route(
+        "/api/status",
+        get(move || {
+            requested.fetch_add(1, Ordering::SeqCst);
+            std::future::ready((
+                [("content-type", "application/json")],
+                serde_json::json!({
+                    "tasks": {"running": 1, "idle": 1}, "memory_bytes": null,
+                    "index": {"indexing": true, "prepared": 3, "total": 10,
+                              "step": "source_prepared"}
+                })
+                .to_string(),
+            ))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let guard = rift_mcp::claim(&root.join("beta"))?;
+    guard.publish(&ServerLock {
+        pid: std::process::id(),
+        port,
+        token: "s".repeat(43),
+        identity: ProductIdentity {
+            version: "0.0.1".to_owned(),
+            schema_digest: "a".repeat(64),
+        },
+        root: None,
+        namespace: None,
+        server: None,
+    })?;
+    let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
+    let rows = info["paths"].as_array().ok_or("project rows")?;
+    assert_eq!(rows.len(), 3, "{info}");
+    for (row, symbols) in rows.iter().zip([5, 7, 11]) {
+        assert_eq!(row["symbols"], symbols, "{info}");
+        assert_eq!(row["edges"], symbols * 2, "{info}");
+    }
+    assert_eq!(
+        rows[2]["syncing"], true,
+        "a server indexing must not read idle: {info}"
+    );
+    assert_eq!(rows[2]["sync"]["prepared"], 3, "{info}");
+    assert_eq!(rows[2]["sync"]["total"], 10, "{info}");
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1,
+        "one bounded status read per live server"
+    );
+    let output = rift(&root, home.path(), &["index", "info", "--color", "always"])?;
+    assert!(output.status.success(), "{output:?}");
+    let table = String::from_utf8(output.stdout)?;
+    assert!(
+        table.contains("indexing (3/10 files, source prepared)"),
+        "{table}"
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    server.abort();
+    Ok(())
+}
+
+#[test]
+fn info_includes_extra_projects_worktree_indexes() -> TestResult {
+    let workspace = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path().canonicalize()?;
+    let extra = root.join("extra");
+    let linked = root.join("linked");
+    std::fs::create_dir(&extra)?;
+    git(&extra, &["init", "-q"])?;
+    std::fs::write(extra.join("lib.rs"), "pub fn beacon() {}")?;
+    git(&extra, &["add", "."])?;
+    git(&extra, &["commit", "-qm", "add source"])?;
+    git(&extra, &["worktree", "add", "-qb", "linked", "../linked"])?;
+    std::fs::write(root.join("rift.toml"), "[mcp.extra]\nextra = \"extra\"\n")?;
+    let extra_bytes = indexed_project(&extra, 100, 200, 7)?;
+    let linked_bytes = indexed_project(&linked, 200, 300, 11)?;
+    let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
+    let rows = info["paths"].as_array().ok_or("project rows")?;
+    let linked = linked.canonicalize()?;
+    let row = rows
+        .iter()
+        .find(|row| row["path"].as_str() == linked.to_str())
+        .ok_or_else(|| format!("extra project worktree must be listed: {info}"))?;
+    assert_eq!(rows.len(), 3, "{info}");
+    assert_eq!(row["symbols"], 11, "{info}");
+    assert_eq!(row["edges"], 22, "{info}");
+    assert_eq!(row["bytes"], linked_bytes, "{info}");
+    assert_eq!(info["bytes"], extra_bytes + linked_bytes, "{info}");
+    Ok(())
+}
+
 #[test]
 fn installation_prompt_names_the_initial_sync_command() {
     let page = include_str!("../../../docs/content/docs/installation.mdx").replace("\r\n", "\n");

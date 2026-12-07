@@ -51,6 +51,10 @@ pub(crate) const RESOURCES_LIST: &str = "resources/list";
 pub(crate) const RESOURCE_TEMPLATES_LIST: &str = "resources/templates/list";
 /// The `mcp.method.name` of a resource read.
 pub(crate) const RESOURCES_READ: &str = "resources/read";
+/// The `mcp.method.name` of a skill listing.
+pub(crate) const SKILLS_LIST: &str = "skills/list";
+/// The `mcp.method.name` of a skill manifest read.
+pub(crate) const SKILLS_GET: &str = "skills/get";
 
 /// The tools `RiftMcp` serves, the only values `gen_ai.tool.name` takes.
 pub(crate) const SERVED_TOOLS: [&str; 6] = [

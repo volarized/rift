@@ -52,8 +52,8 @@ pub(crate) const STATUS_PATH: &str = api_path!("/status");
 pub(crate) const INDEX_SYNC_PATH: &str = api_path!("/index/sync");
 /// Path an authorized `GET` reads one index sync's status through, by its id.
 const INDEX_SYNC_STATUS_PATH: &str = api_path!("/index/sync/{id}");
-/// Room for the status document's fixed fields and their decimal u64 values.
-const STATUS_RESPONSE_BYTES_MAX: usize = 256;
+/// Room for task, memory, and index progress fields at their largest decimal u64 values.
+const STATUS_RESPONSE_BYTES_MAX: usize = 512;
 /// Header selecting one workspace behind a repository server.
 pub(crate) const WORKSPACE_ROOT_HEADER: &str = "x-rift-workspace-root";
 /// Bytes of entropy behind one minted bearer token.
@@ -814,6 +814,8 @@ fn authenticated_router(
     idle: &Arc<IdleTracker>,
 ) -> Router {
     let syncs = crate::index_sync::ServedSyncs::new(server.clone(), Arc::clone(idle));
+    let status_server = server.clone();
+    let status_syncs = syncs.clone();
     let mcp_service = StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(NeverSessionManager::default()),
@@ -837,7 +839,27 @@ fn authenticated_router(
         .route(STOP_PATH, post(stop_server))
         .route(
             STATUS_PATH,
-            get(move || std::future::ready(status_response(&status_idle))),
+            get(move || {
+                let server = status_server.clone();
+                let syncs = status_syncs.clone();
+                let idle = Arc::clone(&status_idle);
+                async move {
+                    let mut status = server_status(&idle);
+                    let mut index = server.index_status().await;
+                    if let Some(sync) = syncs.running() {
+                        index.indexing = true;
+                        index.step = sync.reached.last().copied();
+                    }
+                    status.index = Some(index);
+                    (
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/json"),
+                        )],
+                        serde_json::to_string(&status).unwrap_or_default(),
+                    )
+                }
+            }),
         )
         .with_state(stop.clone())
         .merge(syncs)
@@ -985,6 +1007,7 @@ pub(crate) fn server_status(idle: &IdleTracker) -> rift_protocol::lock::ServerSt
     )
     .unwrap_or(0);
     rift_protocol::lock::ServerStatus {
+        index: None,
         tasks: rift_protocol::lock::ServerTasks {
             running: u64::try_from(requests)
                 .unwrap_or(u64::MAX)
@@ -2179,11 +2202,17 @@ mod tests {
     #[tokio::test]
     async fn status_refuses_a_document_that_exceeds_its_byte_bound() {
         let status = rift_protocol::lock::ServerStatus {
+            index: Some(rift_protocol::lock::ServerIndexStatus {
+                indexing: true,
+                prepared: Some(u64::MAX),
+                total: Some(u64::MAX),
+                step: Some(rift_protocol::lock::IndexSyncStep::DocumentationWritten),
+            }),
             tasks: rift_protocol::lock::ServerTasks {
-                running: 0,
-                idle: 4,
+                running: u64::MAX,
+                idle: u64::MAX,
             },
-            memory_bytes: Some(81_400_000),
+            memory_bytes: Some(u64::MAX),
         };
         let mut bytes = serde_json::to_vec(&status).expect("status");
         assert!(bytes.len() < super::STATUS_RESPONSE_BYTES_MAX);

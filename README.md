@@ -54,6 +54,9 @@ Pass `--user` to install under the operator's home directory instead of the work
 `--remove` to delete what the command wrote. The command also adds the `rift` server entry to
 the workspace's `.mcp.json`.
 
+For any other agent, `rift skill install --path <dir>` writes the same skill into `<dir>/rift/`,
+for example `--path .agents/skills`, and touches no agent settings.
+
 ## Update
 
 ```sh

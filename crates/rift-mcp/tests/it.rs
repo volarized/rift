@@ -18,6 +18,7 @@ mod index_bounds;
 mod map_resource;
 mod search_change;
 mod search_traversal;
+mod skills_extension;
 mod source_exclusion;
 mod surface_validation;
 

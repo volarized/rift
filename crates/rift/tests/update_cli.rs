@@ -32,7 +32,7 @@ fn update_reports_a_typed_failure_off_the_runtime() {
         "an unreachable release lookup must fail typed, stderr: {stderr}"
     );
     assert!(
-        stderr.contains("rift: error["),
+        stderr.contains("\n    code: update_"),
         "the failure must carry a registry code, stderr: {stderr}"
     );
     assert!(

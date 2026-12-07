@@ -1351,8 +1351,9 @@ async fn a_start_lost_to_a_lingering_shared_lock_spawns_again() -> TestResult {
             "the lost election's stderr refusal",
             || {
                 let printed = stderr.snapshot();
+                // The startup trace quotes the child's multiline stderr.
                 printed
-                    .contains("error[server_already_serving]")
+                    .contains(r"\n    code: server_already_serving\n")
                     .then_some(printed)
             },
         )
