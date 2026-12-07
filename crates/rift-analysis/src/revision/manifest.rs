@@ -31,7 +31,7 @@ const GRAMMAR_PREFIX: &str = "tree-sitter";
 ///
 /// Naming single files here was not enough. A grammar rule set in `rift-syntax` changes
 /// what a publication holds while `extract.rs` and `analyzer.rs` stay byte-identical.
-pub(super) const ANALYZED_SOURCES: [&str; 102] = [
+pub(super) const ANALYZED_SOURCES: [&str; 88] = [
     "crates/rift-core/src",
     "crates/rift-analysis/src",
     "crates/rift-dependency/src",
@@ -45,20 +45,6 @@ pub(super) const ANALYZED_SOURCES: [&str; 102] = [
     "crates/rift-ranking/src",
     "crates/rift-server/src/read.rs",
     "crates/rift-syntax/src",
-    "vendor/tree-sitter-angular/Cargo.toml",
-    "vendor/tree-sitter-angular/bindings/rust",
-    "vendor/tree-sitter-angular/grammar.js",
-    "vendor/tree-sitter-angular/src/grammar.json",
-    "vendor/tree-sitter-angular/src/node-types.json",
-    "vendor/tree-sitter-angular/src/parser.c",
-    "vendor/tree-sitter-angular/src/scanner.c",
-    "vendor/tree-sitter-angular/src/html.scanner.c",
-    "vendor/tree-sitter-angular/src/tag.h",
-    "vendor/tree-sitter-angular/src/html.tag.h",
-    "vendor/tree-sitter-angular/src/tree_sitter/alloc.h",
-    "vendor/tree-sitter-angular/src/tree_sitter/array.h",
-    "vendor/tree-sitter-angular/src/tree_sitter/parser.h",
-    "vendor/tree-sitter-angular/src/tree_sitter/html.parser.h",
     "vendor/tree-sitter-javascript/Cargo.toml",
     "vendor/tree-sitter-javascript/bindings/rust",
     "vendor/tree-sitter-javascript/grammar.js",
@@ -470,10 +456,6 @@ mod tests {
             "crates/rift-syntax/src/rust.rs",
             "crates/rift-syntax/src/rust/attachment.rs",
             "crates/rift-syntax/src/typescript.rs",
-            "vendor/tree-sitter-angular/src/parser.c",
-            "vendor/tree-sitter-angular/src/scanner.c",
-            "vendor/tree-sitter-angular/src/node-types.json",
-            "vendor/tree-sitter-angular/bindings/rust/lib.rs",
             "vendor/tree-sitter-javascript/bindings/rust/lib.rs",
             "vendor/tree-sitter-javascript/grammar.js",
             "vendor/tree-sitter-javascript/src/parser.c",
