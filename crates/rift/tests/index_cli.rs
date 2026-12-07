@@ -160,7 +160,11 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
         expected.push((project.canonicalize()?, bytes, symbols));
     }
 
-    let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
+    let info = json(&rift(
+        &root,
+        home.path(),
+        &["index", "info", "--all", "--json"],
+    )?)?;
     let rows = info["paths"].as_array().cloned().unwrap_or_default();
     let listed: Vec<_> = rows
         .iter()
@@ -176,7 +180,11 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
     let bytes: u64 = expected.iter().map(|(_, bytes, _)| bytes).sum();
     assert_eq!(info["bytes"].as_u64(), Some(bytes), "{info}");
 
-    let table = rift(&root, home.path(), &["index", "info", "--color", "always"])?;
+    let table = rift(
+        &root,
+        home.path(),
+        &["index", "info", "--all", "--color", "always"],
+    )?;
     assert!(table.status.success(), "{table:?}");
     let table = String::from_utf8(table.stdout)?;
     assert!(table.contains(" paths, index sync "), "{table}");
@@ -188,6 +196,22 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
     );
     assert!(
         table.contains("23 symbols, 46 edges (3/3 paths)"),
+        "{table}"
+    );
+
+    let current = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
+    let names: Vec<_> = current["paths"]
+        .as_array()
+        .ok_or("project rows")?
+        .iter()
+        .map(|row| row["name"].as_str())
+        .collect();
+    assert_eq!(names, [None, Some("alpha"), Some("beta")], "{current}");
+    assert!(current.get("shared_index_bytes").is_none(), "{current}");
+    let table = String::from_utf8(rift(&root, home.path(), &["index", "info"])?.stdout)?;
+    assert!(!table.contains(" paths, index sync "), "{table}");
+    assert!(
+        table.lines().any(|line| line.starts_with("|- alpha | ")),
         "{table}"
     );
     Ok(())
@@ -225,7 +249,8 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
                 serde_json::json!({
                     "tasks": {"running": 1, "idle": 1}, "memory_bytes": null,
                     "index": {"indexing": true, "prepared": 3, "total": 10,
-                              "step": "source_prepared"}
+                              "step": "source_prepared", "phase": "preparing",
+                              "files_per_second": 38, "remaining_seconds": 64}
                 })
                 .to_string(),
             ))
@@ -269,7 +294,7 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
     assert!(output.status.success(), "{output:?}");
     let table = String::from_utf8(output.stdout)?;
     assert!(
-        table.contains("indexing (3/10 files, source prepared)"),
+        table.contains("preparing 3/10 files · 38 files/s · ~1m 04s · source prepared"),
         "{table}"
     );
     assert_eq!(reads.load(Ordering::SeqCst), 2);
@@ -293,9 +318,22 @@ fn info_includes_extra_projects_worktree_indexes() -> TestResult {
     std::fs::write(root.join("rift.toml"), "[mcp.extra]\nextra = \"extra\"\n")?;
     let extra_bytes = indexed_project(&extra, 100, 200, 7)?;
     let linked_bytes = indexed_project(&linked, 200, 300, 11)?;
-    let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
-    let rows = info["paths"].as_array().ok_or("project rows")?;
+    let current = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
     let linked = linked.canonicalize()?;
+    assert!(
+        current["paths"]
+            .as_array()
+            .ok_or("project rows")?
+            .iter()
+            .all(|row| row["path"].as_str() != linked.to_str()),
+        "worktrees appear only with --all: {current}"
+    );
+    let info = json(&rift(
+        &root,
+        home.path(),
+        &["index", "info", "--all", "--json"],
+    )?)?;
+    let rows = info["paths"].as_array().ok_or("project rows")?;
     let row = rows
         .iter()
         .find(|row| row["path"].as_str() == linked.to_str())

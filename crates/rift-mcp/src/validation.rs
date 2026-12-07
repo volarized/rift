@@ -2,6 +2,9 @@
 //! and atomic publication of the workspace snapshot.
 
 mod background;
+mod progress_rate;
+
+use progress_rate::PreparationRate;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -559,6 +562,8 @@ pub(crate) struct LocalIndexPreparation {
     pub(crate) other_paths: Arc<Vec<ProjectPath>>,
     pub(crate) map_source_paths: Arc<Vec<(ProjectPath, rift_protocol::read::Language)>>,
     pub(crate) map_text_paths: Arc<Vec<ProjectPath>>,
+    /// Recent prepared-file readings, carried from the publication before.
+    pub(crate) rate: PreparationRate,
 }
 
 impl LocalIndexPreparation {
@@ -2424,6 +2429,7 @@ pub(crate) fn empty_workspace_preparation_with_owner(
         other_paths: Arc::new(Vec::new()),
         map_source_paths: Arc::new(Vec::new()),
         map_text_paths: Arc::new(Vec::new()),
+        rate: PreparationRate::default().observed(std::time::Instant::now(), 0),
     };
     let published = Arc::new(PublishedWorkspace {
         engine_inventory: Arc::default(),
@@ -4520,6 +4526,7 @@ async fn publish_initial_empty(
                     other_paths: Arc::new(Vec::new()),
                     map_source_paths: Arc::clone(&map_source_paths_for_publish),
                     map_text_paths: Arc::clone(&map_text_paths_for_publish),
+                    rate: PreparationRate::default().observed(std::time::Instant::now(), 0),
                 });
                 let candidate = preparation_publication(
                     &root,
@@ -4729,6 +4736,11 @@ fn prepare_initial_batch(
             preparation.advance_to(batch.target, &cancelled)
         }
     }?;
+    let rate = current
+        .preparation
+        .as_ref()
+        .map(|preparation| preparation.rate.clone())
+        .unwrap_or_default();
     drop(current);
     let (captured, mut last) =
         preparation.capture_prepared_paths(&index, &batch.previous_capture, &cancelled)?;
@@ -4754,6 +4766,7 @@ fn prepare_initial_batch(
         other_paths: Arc::new(other_paths),
         map_source_paths: batch.map_source_paths,
         map_text_paths: batch.map_text_paths,
+        rate: rate.observed(std::time::Instant::now(), preparation.prepared()),
     });
     let mut candidate = preparation_publication(
         &batch.root,
@@ -13601,6 +13614,7 @@ pub(crate) mod tests {
             other_paths: Arc::default(),
             map_source_paths: Arc::default(),
             map_text_paths: Arc::default(),
+            rate: crate::validation::PreparationRate::default(),
         };
         let SearchUnavailable::Unavailable {
             reason,

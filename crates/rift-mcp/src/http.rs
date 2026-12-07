@@ -2207,6 +2207,9 @@ mod tests {
                 prepared: Some(u64::MAX),
                 total: Some(u64::MAX),
                 step: Some(rift_protocol::lock::IndexSyncStep::DocumentationWritten),
+                phase: Some(rift_protocol::lock::IndexPhase::Publishing),
+                files_per_second: Some(u64::MAX),
+                remaining_seconds: Some(u64::MAX),
             }),
             tasks: rift_protocol::lock::ServerTasks {
                 running: u64::MAX,

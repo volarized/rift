@@ -232,13 +232,15 @@ sync modes keep generations for the three newest first-parent commits on the def
 default. A worktree generation inherits source and search facts and records replacements and
 deletions. Git history retains up to three additional first-parent commits from each live worktree
 outside the default branch's history, or selects releases when configured to do so.
-[`rift index info`](/docs/cli#rift-index-info) lists every project folder `rift mcp` serves from the
-current folder: the workspace, its worktrees, its profiles, each `[mcp.extra]` project, and that
-project's worktrees and profiles. Each row shows the server's indexing state and available file
-progress or completed sync step, the size of every file in the
+[`rift index info`](/docs/cli#rift-index-info) lists the project of the current folder, then
+each profile and `[mcp.extra]` project it serves as a child row named by its registration name.
+`rift index info --all` lists every project folder `rift mcp` serves from the current folder: the
+workspace, its worktrees, its profiles, each `[mcp.extra]` project, and that project's worktrees
+and profiles. Each row shows the server's indexing phase, file progress, recent rate and time left
+when the server reports them, the size of every file in the
 folder's `.rift/` state except the worktrees Rift checks out under `.rift/worktrees/`, and symbol
-and edge counts from the last recorded index publication. The header size adds the rows and each
-shared repository index once. Counts are unknown
+and edge counts from the last recorded index publication. With `--all`, the header size adds the
+rows and each shared repository index once. Counts are unknown
 until the server or a sync publishes them. Sync needs the workspace's write lock.
 A detached sync writes errors to `.rift/index-sync.log`.
 

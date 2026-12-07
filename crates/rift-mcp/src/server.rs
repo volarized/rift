@@ -2022,6 +2022,7 @@ impl RiftMcp {
 
     /// Reads publication progress without capturing files or scheduling a rebuild.
     pub(crate) async fn index_status(&self) -> rift_protocol::lock::ServerIndexStatus {
+        use rift_protocol::lock::IndexPhase;
         let (current, failure) = read_published(&self.published).await.snapshot();
         let preparation = current.preparation.as_ref();
         let observed = self.validation.observed_epoch();
@@ -2032,15 +2033,32 @@ impl RiftMcp {
                 .state,
             LexicalCommitState::Committing
         );
+        let rebuilding = !failed && current.epoch != observed;
+        let phase = match preparation {
+            Some(progress) if !failed => Some(if progress.total.is_none() {
+                IndexPhase::Discovering
+            } else {
+                IndexPhase::Preparing
+            }),
+            _ if committing || rebuilding => Some(IndexPhase::Publishing),
+            _ => None,
+        };
+        let rate = preparation.and_then(|progress| {
+            progress
+                .rate
+                .reading(std::time::Instant::now(), progress.total)
+        });
         rift_protocol::lock::ServerIndexStatus {
-            indexing: committing
-                || (!failed && (preparation.is_some() || current.epoch != observed)),
+            indexing: committing || rebuilding || (!failed && preparation.is_some()),
             prepared: preparation
                 .map(|progress| u64::try_from(progress.prepared).unwrap_or(u64::MAX)),
             total: preparation
                 .and_then(|progress| progress.total)
                 .map(|total| u64::try_from(total).unwrap_or(u64::MAX)),
             step: None,
+            phase,
+            files_per_second: rate.map(|rate| rate.files_per_second),
+            remaining_seconds: rate.and_then(|rate| rate.remaining_seconds),
         }
     }
 

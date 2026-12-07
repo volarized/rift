@@ -259,3 +259,46 @@ async fn concurrent_source_history_and_workspace_open_the_same_fresh_wal_databas
         .await?;
     Ok(())
 }
+
+#[test]
+fn current_info_lists_the_project_and_its_extra_projects_by_name_without_worktrees() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("project");
+    let worktree = directory.path().join("linked");
+    let extra = directory.path().join("docs");
+    fs::create_dir(&root)?;
+    fs::create_dir(&extra)?;
+    init(&root);
+    fs::write(root.join(".gitignore"), ".rift/\n")?;
+    fs::write(root.join("rift.toml"), "[mcp.extra]\ndocs = \"../docs\"\n")?;
+    commit_all(&root, "configuration");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "linked",
+            worktree.to_str().expect("fixture path"),
+        ],
+    );
+    let rows = |info: super::IndexInfo| {
+        info.workspaces
+            .into_iter()
+            .map(|workspace| (workspace.root, workspace.name))
+            .collect::<Vec<_>>()
+    };
+    let root = root.canonicalize()?;
+    let extra = extra.canonicalize()?;
+    assert_eq!(
+        rows(super::current_info(&root, None)?),
+        [
+            (root.clone(), None),
+            (extra.clone(), Some("docs".to_owned()))
+        ]
+    );
+    let all = rows(super::served_info(&root, None)?);
+    assert!(all.contains(&(worktree.canonicalize()?, None)), "{all:?}");
+    assert!(all.contains(&(extra, None)), "{all:?}");
+    Ok(())
+}

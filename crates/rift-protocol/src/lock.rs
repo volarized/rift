@@ -77,6 +77,26 @@ pub struct ServerIndexStatus {
     pub total: Option<u64>,
     /// Last completed step of an explicit sync, while it runs.
     pub step: Option<IndexSyncStep>,
+    /// What the index work does now, while it runs.
+    pub phase: Option<IndexPhase>,
+    /// Files prepared per second over the server's recent progress window, once the window
+    /// holds progress.
+    pub files_per_second: Option<u64>,
+    /// Seconds until every selected file is prepared at the recent rate, once the total is
+    /// known and the rate is positive.
+    pub remaining_seconds: Option<u64>,
+}
+
+/// What a server's index work does now.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexPhase {
+    /// Selecting the files to index; the total is not known yet.
+    Discovering,
+    /// Reading and analyzing the selected files.
+    Preparing,
+    /// Publishing prepared rows: a rebuild or a search index commit.
+    Publishing,
 }
 
 /// A server's work: what runs, and what could run.
