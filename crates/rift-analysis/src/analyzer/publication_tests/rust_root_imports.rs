@@ -1564,6 +1564,23 @@ fn assert_nested_rust_reexport(
 }
 
 #[test]
+fn package_rust_reexports_keep_file_scope_with_leading_trivia() {
+    for prefix in ["", "\n", " \t\r\n", "\u{feff}", "\u{feff}\n", "\n// c\n"] {
+        for statement in ["pub(crate) use ffi::Counter;", "pub(crate) use ffi::*;"] {
+            let source = format!("{prefix}mod ffi {{ pub(crate) struct Counter; }} {statement}");
+            let analysis = analyze_rust_root(
+                vec![
+                    ("src/lib.rs", "mod outlined;"),
+                    ("src/outlined.rs", &source),
+                ],
+                MANIFEST,
+            );
+            assert_nested_rust_reexport(&analysis, "outlined", "Counter", "pub(crate)", statement);
+        }
+    }
+}
+
+#[test]
 fn package_refuses_wider_or_shadowed_reexports_in_nested_inline_rust_modules() {
     for source in [
         "mod aead { mod aes { mod ffi { pub(super) struct Counter; } pub(crate) use ffi::Counter; } }",

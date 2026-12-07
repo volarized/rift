@@ -9,8 +9,7 @@ use rift_protocol::{
 };
 use rift_syntax::{
     ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustModulePath,
-    RustSymbolKind, SyntaxDocument,
-    SyntaxElement, SyntaxLimits,
+    RustSymbolKind, SyntaxDocument, SyntaxElement, SyntaxLimits,
 };
 
 use super::{
