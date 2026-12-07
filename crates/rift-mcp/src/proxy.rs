@@ -4060,6 +4060,10 @@ mod tests {
             rift_index::WorkspaceIndexLimits::default(),
         )
         .await?;
+        // Both projects answer a graph search only once their initial publication's
+        // lexical commit lands; until then they answer that the index is preparing.
+        root_control.lexical_committed().await?;
+        server.lexical_committed().await?;
         let proxy = named_proxy(primary.path(), extra.path())?;
         let (root_half, root_client) = tokio::io::duplex(64 * 1024);
         let (root_serving, root_running) = tokio::join!(
@@ -4155,7 +4159,8 @@ mod tests {
             } else {
                 assert_eq!(
                     value["answer"]["bindings"].as_array().map(Vec::len),
-                    Some(1)
+                    Some(1),
+                    "{value}"
                 );
                 assert_eq!(
                     value["answer"]["bindings"][0]["symbol"]["value"], known,

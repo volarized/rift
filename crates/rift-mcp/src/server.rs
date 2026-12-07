@@ -929,6 +929,42 @@ impl RiftMcp {
         Ok(())
     }
 
+    /// Waits until the lexical lane has committed the current publication, so a graph
+    /// search ranks from the store instead of answering that the commit is still pending.
+    /// The initial preparation hands that write to the lane when it publishes and returns
+    /// without waiting for it.
+    pub(crate) async fn lexical_committed(&self) -> Result<(), RiftError> {
+        const LEXICAL_COMMIT_MAX: Duration = Duration::from_secs(120);
+        let Some(lane) = self.lexical.as_ref() else {
+            return Ok(());
+        };
+        let published = Arc::clone(&self.published.read().await.current);
+        let revision = published.reads.tree_revision();
+        let wait = async {
+            loop {
+                let landed = lane.landed();
+                match lane.commit_report(revision).state {
+                    LexicalCommitState::Settled => return Ok(()),
+                    LexicalCommitState::Owed { cause } => {
+                        return Err(crate::index_management::unavailable(
+                            "lexical commit",
+                            cause,
+                        ));
+                    }
+                    LexicalCommitState::Committing => landed.await,
+                }
+            }
+        };
+        tokio::time::timeout(LEXICAL_COMMIT_MAX, wait)
+            .await
+            .map_err(|_| {
+                crate::index_management::unavailable(
+                    "lexical commit",
+                    "the lexical write did not land",
+                )
+            })?
+    }
+
     /// Builds a storage-backed fixture after production preparation completes.
     async fn build_settled_with_storage(
         root: &Path,
