@@ -417,16 +417,7 @@ impl<'a> ImportedOwners<'a> {
             let Some(original) = parse(&path, &unit.source, limits) else {
                 continue;
             };
-            for symbol in original.facts().symbols() {
-                if symbol.syntax_element_kind == Some(K::MACRO_DEFINITION) {
-                    proof.shadows.push((
-                        unit.unit.as_str(),
-                        symbol.container.clone(),
-                        symbol.name.clone(),
-                        symbol.item_range.end,
-                    ));
-                }
-            }
+            proof.capture_shadows(unit, &original);
             let modules = original
                 .facts()
                 .symbols()
@@ -484,6 +475,23 @@ impl<'a> ImportedOwners<'a> {
         }
         proof.capture_imported_shadows();
         proof
+    }
+
+    /// Records the unit's module-level macro definitions; block-scoped ones shadow nothing outside.
+    fn capture_shadows(&mut self, unit: &'a PackageSourceUnit, original: &SyntaxDocument) {
+        let elements = original.syntax_elements();
+        for symbol in original.facts().symbols() {
+            if symbol.syntax_element_kind == Some(K::MacroDefinition.as_str())
+                && module_level(elements, symbol.item_range)
+            {
+                self.shadows.push((
+                    unit.unit.as_str(),
+                    symbol.container.clone(),
+                    symbol.name.clone(),
+                    symbol.item_range.end,
+                ));
+            }
+        }
     }
 
     fn capture_imported_shadows(&mut self) {
@@ -667,6 +675,25 @@ impl<'a> ImportedOwners<'a> {
                 .and_then(Option::as_ref)
                 .is_some_and(|outline| outline.inline && outline.root.unit.as_str() == unit)
     }
+}
+
+/// Whether a macro definition sits directly in a file or inline module body. A definition
+/// inside a block (a function body, a constant initializer) is scoped to that block.
+fn module_level(elements: &[SyntaxElement], item: ByteRange) -> bool {
+    let first = elements.partition_point(|element| element.range.start < item.start);
+    elements[first..]
+        .iter()
+        .take_while(|element| element.range.start == item.start)
+        .find(|element| K::MacroDefinition.matches(element.kind) && element.range == item)
+        .and_then(|element| elements.get(element.parent?))
+        .is_some_and(|parent| {
+            K::SourceFile.matches(parent.kind)
+                || (K::DeclarationList.matches(parent.kind)
+                    && parent
+                        .parent
+                        .and_then(|index| elements.get(index))
+                        .is_some_and(|owner| K::ModItem.matches(owner.kind)))
+        })
 }
 
 fn macro_use(

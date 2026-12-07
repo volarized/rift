@@ -3183,6 +3183,39 @@ mod shadow {
         same_file_foreign_shadows(2);
     }
 
+    #[test]
+    fn foreign_macro_publication_ignores_block_scoped_definitions() {
+        for block in [
+            format!("fn helper() {{ {FOREIGN_DEFINITION} }}"),
+            format!("const _: () = {{ {FOREIGN_DEFINITION} }};"),
+            format!("struct Holder; impl Holder {{ fn make() {{ {FOREIGN_DEFINITION} }} }}"),
+        ] {
+            for inline in [false, true] {
+                let body = format!("{block} {FOREIGN_WRITTEN}");
+                let (body, owner) = if inline {
+                    (format!("pub mod inner {{ {body} }}"), "/inner")
+                } else {
+                    (body, "")
+                };
+                let source = format!("{FOREIGN_DEFINITION} {body}");
+                let declared = foreign_module_publication(
+                    vec![("src/lib.rs", &source)],
+                    "src/lib.rs",
+                    "src/lib.rs",
+                    true,
+                );
+                let expected = [
+                    "first",
+                    "first/item%23parameter0",
+                    "second",
+                    "second/item%23parameter0",
+                ]
+                .map(|name| format!("rift://symbol/cargo/beacon/~/rust/beacon{owner}#{name}"));
+                assert_eq!(declared, expected, "{source}");
+            }
+        }
+    }
+
     fn same_file_foreign_shadows(depth: usize) {
         let written = if depth == 2 {
             format!("pub mod deeper {{ {FOREIGN_WRITTEN} }}")
