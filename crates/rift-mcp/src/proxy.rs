@@ -4079,6 +4079,7 @@ mod tests {
                 "fqdn": "rift://symbol/local@sample/~/typescript/@file/index.ts#known",
                 "exclude": ["documentation"]
             }))?);
+        let known = "rift://symbol/local@sample/~/typescript/@file/index.ts#known";
         let mut previous = None;
         for again in [false, true] {
             if again {
@@ -4096,33 +4097,74 @@ mod tests {
                 assert_eq!(&value, previous);
             }
             previous = Some(value);
-            for (tool, arguments) in [
-                (
-                    "edges",
-                    json!({"fqdn": "rift://symbol/local@sample/~/typescript/@file/index.ts#known"}),
-                ),
-                (
-                    "search",
-                    json!({"query": "SELECT ?symbol { SERVICE :search { ?hit :query 'known'; :scope 'local@sample'; :symbol ?symbol } }"}),
-                ),
-            ] {
-                let request = CallToolRequestParams::new(tool)
-                    .with_arguments(serde_json::from_value(arguments)?);
-                let CallToolResponse::Complete(answer) =
-                    proxy.routed_read(&request).await?.ok_or("routed read")??
-                else {
-                    return Err("complete project answer".into());
-                };
-                assert_ne!(answer.is_error, Some(true), "{answer:?}");
-                let value = answer
-                    .structured_content
-                    .ok_or("structured project answer")?;
-                assert!(!value.to_string().contains("unavailable"), "{value}");
+            assert_extra_reads(&proxy, known).await?;
+            // Control: the root itself is preparing, so its own read answers unavailable.
+            let value = root_search(&proxy).await?;
+            if again {
+                assert_eq!(
+                    value,
+                    json!({"outcome": "unavailable", "reason": "index_preparing"}),
+                    "the root reads its preparation while the extra project answers"
+                );
+            } else {
+                assert_ne!(value["outcome"], "unavailable", "{value}");
             }
         }
         root_serving.cancel().await?;
         extra_serving.cancel().await?;
         Ok(())
+    }
+
+    /// Asserts the extra project's edges and search answer for `known` through `proxy`.
+    async fn assert_extra_reads(proxy: &RiftProxy, known: &str) -> TestResult {
+        for (tool, arguments) in [
+            ("edges", json!({"fqdn": known})),
+            (
+                "search",
+                json!({"query": "SELECT ?symbol { SERVICE :search { ?hit :query 'known'; :scope 'local@sample'; :symbol ?symbol } }"}),
+            ),
+        ] {
+            let request =
+                CallToolRequestParams::new(tool).with_arguments(serde_json::from_value(arguments)?);
+            let CallToolResponse::Complete(answer) =
+                proxy.routed_read(&request).await?.ok_or("routed read")??
+            else {
+                return Err("complete project answer".into());
+            };
+            assert_ne!(answer.is_error, Some(true), "{answer:?}");
+            let value = answer
+                .structured_content
+                .ok_or("structured project answer")?;
+            if tool == "edges" {
+                assert_eq!(value["symbols"][0]["outcome"], "found", "{value}");
+                assert_eq!(value["symbols"][0]["fqdn"], known, "{value}");
+            } else {
+                assert_eq!(
+                    value["answer"]["bindings"].as_array().map(Vec::len),
+                    Some(1)
+                );
+                assert_eq!(
+                    value["answer"]["bindings"][0]["symbol"]["value"], known,
+                    "{value}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The structured answer the proxy's root gives a local search for `known`.
+    async fn root_search(proxy: &RiftProxy) -> TestResult<serde_json::Value> {
+        let request = CallToolRequestParams::new("search").with_arguments(
+            serde_json::from_value(json!({
+                "query": "SELECT ?symbol { SERVICE :search { ?hit :query 'known'; :scope 'local'; :symbol ?symbol } }"
+            }))?,
+        );
+        let CallToolResponse::Complete(answer) =
+            proxy.routed_read(&request).await?.ok_or("routed read")??
+        else {
+            return Err("complete root answer".into());
+        };
+        Ok(answer.structured_content.ok_or("structured root answer")?)
     }
 
     fn profile_proxy(root: &std::path::Path) -> TestResult<RiftProxy> {

@@ -994,7 +994,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flows_during_preparation_answers_unavailable_or_last_publication() -> TestResult {
+    async fn flows_during_preparation_refuse_with_missing_coverage() -> TestResult {
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(directory.path(), "")?;
         std::fs::write(
@@ -1009,8 +1009,13 @@ mod tests {
         }))?;
         assert_eq!(server.read_flows(params.clone()).await?.0.flows.len(), 1);
         server.publish_preparing_fixture().await?;
-        let answer = server.read_flows(params).await;
-        assert!(answer.is_err(), "preparation must refuse an unready walk");
+        let Err(ToolFailure::Registered(failure, _)) = server.read_flows(params).await else {
+            return Err("preparation must refuse an unready walk, never answer no flow".into());
+        };
+        assert_eq!(
+            failure.registered().slug(),
+            errors::server::search_coverage_unavailable::SLUG
+        );
         Ok(())
     }
 

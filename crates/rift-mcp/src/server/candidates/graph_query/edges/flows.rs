@@ -270,27 +270,46 @@ pub(in super::super) fn stored_flows(
     warnings: &mut Vec<ReadWarning>,
 ) -> Result<Vec<Vec<rift_protocol::read::SymbolFqdn>>, RiftError> {
     let store = reads.edges();
-    let seeds = [from, to].map(|subject| FlowSeed {
-        subject: Arc::new(subject.clone()),
-        score: 1.0,
-    });
-    let mut discovery = FlowDiscovery::<Subject, FlowCallSite>::new(seeds, FlowLimits::default());
-    while let Some(request) = discovery.next_adjacency() {
-        let records = match request.direction {
-            HopDirection::In => store.incoming(&request.subject),
-            HopDirection::Out => store.outgoing(&request.subject),
+    let acquired = stored_acquisition(from, to, store.is_complete(), |subject, direction| {
+        let records = match direction {
+            HopDirection::In => store.incoming(subject),
+            HopDirection::Out => store.outgoing(subject),
         };
         let mut reached = BTreeSet::new();
         for record in records
             .iter()
             .filter(|record| record.kind() == StoredEdgeKind::Calls)
         {
-            let end = match request.direction {
+            let end = match direction {
                 HopDirection::In => record.from(),
                 HopDirection::Out => record.to(),
             };
             reached.insert(end.clone());
         }
+        reached
+    });
+    acquired.between(from, to, limit, warnings)
+}
+
+/// The discovery a committed revision's flows run, seeded with `from` and `to`, each hop
+/// answered by `called`: the call ends one stored edge direction reaches. `complete` says
+/// whether the edge store covers every selected call direction.
+fn stored_acquisition(
+    from: &rift_protocol::read::SymbolFqdn,
+    to: &rift_protocol::read::SymbolFqdn,
+    complete: bool,
+    mut called: impl FnMut(
+        &rift_protocol::read::SymbolFqdn,
+        HopDirection,
+    ) -> BTreeSet<rift_protocol::read::SymbolFqdn>,
+) -> AcquiredFlows {
+    let seeds = [from, to].map(|subject| FlowSeed {
+        subject: Arc::new(subject.clone()),
+        score: 1.0,
+    });
+    let mut discovery = FlowDiscovery::<Subject, FlowCallSite>::new(seeds, FlowLimits::default());
+    while let Some(request) = discovery.next_adjacency() {
+        let reached = called(&request.subject, request.direction);
         let mut neighbors = Vec::with_capacity(reached.len());
         for symbol in reached {
             let continuation = if symbol.namespace().is_local() {
@@ -309,12 +328,11 @@ pub(in super::super) fn stored_flows(
         }
         discovery.accept_adjacency(request, neighbors);
     }
-    let acquired = AcquiredFlows {
+    AcquiredFlows {
         discovery,
-        partial: !store.is_complete(),
+        partial: !complete,
         request_limit: false,
-    };
-    acquired.between(from, to, limit, warnings)
+    }
 }
 
 impl AcquiredFlows {
@@ -327,14 +345,16 @@ impl AcquiredFlows {
         limit: usize,
         warnings: &mut Vec<ReadWarning>,
     ) -> Result<Vec<Vec<rift_protocol::read::SymbolFqdn>>, RiftError> {
-        if self.partial || self.request_limit {
-            return Err(coverage_failure());
-        }
+        let limited = self.partial || self.request_limit;
         let (flows, _) = self.finish(usize::MAX, warnings);
-        if !flows.cuts.is_empty() {
+        let incomplete = limited || !flows.cuts.is_empty();
+        let between = flows_between(&flows, from, to, limit);
+        // An incomplete walk that found no flow cannot say there is none; flows it found
+        // answer with the coverage warnings `finish` attached.
+        if between.is_empty() && incomplete {
             return Err(coverage_failure());
         }
-        Ok(flows_between(&flows, from, to, limit))
+        Ok(between)
     }
 
     pub(in super::super) fn finish(
@@ -393,5 +413,117 @@ fn cut_name(cut: FlowCut) -> &'static str {
         FlowCut::Hops => "hops",
         FlowCut::Candidates => "candidate paths",
         FlowCut::Steps => "returned steps",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use rift_error::errors;
+    use rift_protocol::read::{HopDirection, ReadWarning, SymbolFqdn};
+
+    use super::{AcquiredFlows, stored_acquisition};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn symbol(name: &str) -> Result<SymbolFqdn, serde_json::Error> {
+        serde_json::from_value(serde_json::json!(format!(
+            "rift://symbol/local/~/typescript/@file/index.ts#{name}"
+        )))
+    }
+
+    /// A walk over `caller -> leaf` when `linked`, over no call at all otherwise.
+    fn walk(caller: &SymbolFqdn, leaf: &SymbolFqdn, complete: bool, linked: bool) -> AcquiredFlows {
+        stored_acquisition(caller, leaf, complete, |subject, direction| {
+            let mut reached = BTreeSet::new();
+            if linked {
+                match direction {
+                    HopDirection::Out if subject == caller => {
+                        reached.insert(leaf.clone());
+                    }
+                    HopDirection::In if subject == leaf => {
+                        reached.insert(caller.clone());
+                    }
+                    _ => {}
+                }
+            }
+            reached
+        })
+    }
+
+    fn assert_coverage_refusal(
+        answer: Result<Vec<Vec<SymbolFqdn>>, rift_error::RiftError>,
+    ) -> TestResult {
+        let Err(error) = answer else {
+            return Err(format!("an empty incomplete walk must refuse: {answer:?}").into());
+        };
+        assert_eq!(
+            error.slug(),
+            errors::server::search_coverage_unavailable::SLUG,
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stored_flows_from_an_incomplete_store_return_found_flows_with_a_warning() -> TestResult {
+        let (caller, leaf) = (symbol("caller")?, symbol("leaf")?);
+        let mut warnings = Vec::new();
+        let flows = walk(&caller, &leaf, false, true).between(&caller, &leaf, 8, &mut warnings)?;
+        assert_eq!(flows, vec![vec![caller, leaf]]);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| matches!(warning, ReadWarning::EdgeCoverageMissing { .. })),
+            "{warnings:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stored_flows_from_an_incomplete_store_refuse_an_empty_walk() -> TestResult {
+        let (caller, leaf) = (symbol("caller")?, symbol("leaf")?);
+        assert_coverage_refusal(walk(&caller, &leaf, false, false).between(
+            &caller,
+            &leaf,
+            8,
+            &mut Vec::new(),
+        ))
+    }
+
+    #[test]
+    fn a_complete_empty_flow_walk_answers_no_flow() -> TestResult {
+        let (caller, leaf) = (symbol("caller")?, symbol("leaf")?);
+        let mut warnings = Vec::new();
+        let flows = walk(&caller, &leaf, true, false).between(&caller, &leaf, 8, &mut warnings)?;
+        assert!(flows.is_empty());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_limited_flow_walk_returns_found_flows_with_a_warning() -> TestResult {
+        let (caller, leaf) = (symbol("caller")?, symbol("leaf")?);
+        let mut limited = walk(&caller, &leaf, true, true);
+        limited.request_limit = true;
+        let mut warnings = Vec::new();
+        let flows = limited.between(&caller, &leaf, 8, &mut warnings)?;
+        assert_eq!(flows, vec![vec![caller, leaf]]);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| matches!(warning, ReadWarning::TraversalTruncated { .. })),
+            "{warnings:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_limited_empty_flow_walk_refuses() -> TestResult {
+        let (caller, leaf) = (symbol("caller")?, symbol("leaf")?);
+        let mut limited = walk(&caller, &leaf, true, false);
+        limited.request_limit = true;
+        assert_coverage_refusal(limited.between(&caller, &leaf, 8, &mut Vec::new()))
     }
 }
