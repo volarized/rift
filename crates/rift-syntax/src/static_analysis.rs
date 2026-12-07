@@ -112,6 +112,12 @@ pub struct StaticRustMacroBarrier {
 #[serde(transparent)]
 pub struct RustPreludeMacros(u16);
 
+const _: () = assert!(
+    RustPreludeMacros::DERIVES as usize
+        + <crate::RustStandardDerive as strum::VariantArray>::VARIANTS.len()
+        <= u16::BITS as usize
+);
+
 impl RustPreludeMacros {
     /// The empty set.
     pub const NONE: Self = Self(0);

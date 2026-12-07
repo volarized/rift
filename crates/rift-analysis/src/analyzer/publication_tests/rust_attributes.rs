@@ -411,6 +411,14 @@ fn package_rust_shadowed_prelude_attributes_keep_expansion_restrictions() {
         format!("use test_log::test;\n{TEST}{CHOOSE}"),
         format!("{TEST}{CHOOSE}use test_log::test;\n"),
         format!("use test_log::{{test, other}};\n{TEST}{CHOOSE}"),
+        format!("use a::{{b::{{test}}}};\n{TEST}{CHOOSE}"),
+        format!("use custom::test::{{self}};\n{TEST}{CHOOSE}"),
+        format!("fn f() {{ use a::{{b::{{test}}}}; }}\n{TEST}{CHOOSE}"),
+        format!("fn f() {{ use custom::test::{{self}}; }}\n{TEST}{CHOOSE}"),
+        format!("fn f() {{ use test_log::test; }}\n{TEST}{CHOOSE}"),
+        format!("mod m {{ use a::{{b::{{test}}}}; }}\n{TEST}{CHOOSE}"),
+        format!("mod m {{ use custom::test::{{self}}; }}\n{TEST}{CHOOSE}"),
+        format!("mod m {{ use test_log::test; }}\n{TEST}{CHOOSE}"),
         format!("use ::test_log::test;\n{TEST}{CHOOSE}"),
         format!("use crate::checks::check as test;\n{TEST}{CHOOSE}"),
         format!("macro_rules! test {{\n    () => {{}};\n}}\n{TEST}{CHOOSE}"),
@@ -436,10 +444,13 @@ fn package_rust_standard_imports_of_prelude_names_keep_exact_locals_and_reads() 
     for imports in [
         "",
         "use std::fmt::Debug;\n",
+        "use std::{fmt::{Debug}};\n",
         "use core::fmt::{Debug, Display};\n",
         "use ::std::hash::Hash as Hash;\n",
         "use alloc::fmt::Debug;\n",
         "use test_log::other;\nuse custom::Serialize;\n",
+        "use test_log::test as log_test;\n",
+        "use test_log::test as _;\n",
     ] {
         let source = format!("{imports}#[derive(Debug, Hash)] struct S;\n{TEST}{CHOOSE}");
         let result = analyze(&[("src/lib.rs", &source)]);

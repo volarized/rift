@@ -18,6 +18,10 @@ pub(in crate::static_analysis) struct Macros<'source> {
 
 impl Macros<'_> {
     /// Records that the file brings `name` into scope.
+    ///
+    /// Shadowing is file-wide and based on the written name. Known limits, tracked in
+    /// #1648, are glob imports, `#[macro_use] extern crate`, `extern crate x as std`,
+    /// and `macro_rules!` definitions from other files.
     pub(super) fn shadow(&mut self, name: &str) {
         self.shadowed.insert(RustPreludeMacros::named(name));
     }
