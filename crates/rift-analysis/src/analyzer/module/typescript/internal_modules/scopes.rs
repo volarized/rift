@@ -49,7 +49,8 @@ enum Scope {
 }
 
 /// Separates physical lexical groups by their first declaration ordinal. With `one_function`,
-/// only names whose declarations all belong to one physical function or the module qualify.
+/// only names whose declarations share a function (including its parameter shadows)
+/// or the module qualify.
 pub(in crate::analyzer::module::typescript) fn private_local_identities(
     file: &SelectedFile<'_>,
     anchors: &BTreeMap<String, SymbolFqdn>,
@@ -1363,10 +1364,20 @@ impl<'source> FileScopes<'source> {
         (captured == scope && scope != self.source).then_some(scope)
     }
 
-    /// Whether every declaration binds its name inside the same innermost function, or all at
-    /// module level.
+    /// Whether every declaration shares a physical function or the module. A parameter's
+    /// function also owns its same-named shadows inside nested anonymous callbacks.
     fn share_one_function(&self, syntax: &SyntaxFacts, declarations: &[&SyntaxSymbol]) -> bool {
         let facts = syntax.static_facts();
+        let parameter_function = declarations
+            .iter()
+            .filter(|symbol| symbol.is_ecmascript_parameter())
+            .find_map(|symbol| {
+                facts?
+                    .parameters()
+                    .iter()
+                    .find(|site| Some(site.name) == symbol.name_range)
+                    .map(|site| site.function)
+            });
         let owner = |symbol: &SyntaxSymbol| {
             let scope = *self.bound.get(&symbol.name_range?)?;
             let facts = facts?;
@@ -1375,7 +1386,10 @@ impl<'source> FileScopes<'source> {
                 .iter()
                 .copied()
                 .chain(facts.function_values().iter().map(|(_, scope)| *scope))
-                .filter(|function| function.encloses(scope))
+                .filter(|function| {
+                    function.encloses(scope)
+                        && parameter_function.is_none_or(|parameter| function.encloses(parameter))
+                })
                 .min_by_key(|function| function.end - function.start)
         };
         let first = declarations.first().and_then(|symbol| owner(symbol));

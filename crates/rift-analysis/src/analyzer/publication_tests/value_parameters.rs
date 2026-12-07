@@ -2930,7 +2930,7 @@ fn ecmascript_anonymous_arrow_outer_parameter(variant: usize) {
             ("choose", "value", 2, "choose/value"),
         ],
     );
-    // An internal module publishes no parameter of this arrow (#1650); the entry pins the reads.
+    // The entry also pins reads beside a callback's block shadow.
     ecmascript_shadow_modules(
         variant,
         "export const choose = (value) => [value].map(() => { { let value = 1; void value; } return value; });",
@@ -2960,4 +2960,56 @@ fn package_tsx_anonymous_arrow_outer_parameter_1628() {
 #[test]
 fn package_javascript_anonymous_arrow_outer_parameter_1628() {
     ecmascript_anonymous_arrow_outer_parameter(2);
+}
+
+/// A callback's block shadow keeps both bindings in entry and internal modules.
+fn ecmascript_nested_callback_block_shadow(variant: usize, declaration: bool) {
+    let source = if declaration {
+        "export function choose(value) { return [value].map(() => { { let value = 1; void value; } return value; }); }"
+    } else {
+        "export const choose = (value) => [value].map(() => { { let value = 1; void value; } return value; });"
+    };
+    ecmascript_shadow_publication(
+        variant,
+        source,
+        &[
+            ("value", 0, "choose/value%230"),
+            ("value = 1", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 1, "choose/value%230"),
+            ("choose", "value", 3, "choose/value%231"),
+            ("choose", "value", 4, "choose/value%230"),
+        ],
+    );
+}
+
+#[test]
+fn package_typescript_arrow_nested_callback_block_shadow_1630_1650() {
+    ecmascript_nested_callback_block_shadow(0, false);
+}
+
+#[test]
+fn package_tsx_arrow_nested_callback_block_shadow_1630_1650() {
+    ecmascript_nested_callback_block_shadow(1, false);
+}
+
+#[test]
+fn package_javascript_arrow_nested_callback_block_shadow_1630_1650() {
+    ecmascript_nested_callback_block_shadow(2, false);
+}
+
+#[test]
+fn package_typescript_function_nested_callback_block_shadow_1630_1650() {
+    ecmascript_nested_callback_block_shadow(0, true);
+}
+
+#[test]
+fn package_tsx_function_nested_callback_block_shadow_1630_1650() {
+    ecmascript_nested_callback_block_shadow(1, true);
+}
+
+#[test]
+fn package_javascript_function_nested_callback_block_shadow_1630_1650() {
+    ecmascript_nested_callback_block_shadow(2, true);
 }
