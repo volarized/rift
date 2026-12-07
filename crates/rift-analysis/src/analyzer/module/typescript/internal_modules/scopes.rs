@@ -48,8 +48,8 @@ enum Scope {
     Body(ByteRange, bool),
 }
 
-/// Keeps the older identity of the first private lexical group and names later groups
-/// by the source ordinal of their first physical declaration.
+/// Separates physical lexical groups. Function locals qualify every group by its
+/// first declaration ordinal; module bindings retain their direct anchor.
 pub(in crate::analyzer::module::typescript) fn private_local_identities(
     file: &SelectedFile<'_>,
     anchors: &BTreeMap<String, SymbolFqdn>,
@@ -62,7 +62,7 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         .iter()
         .filter(|symbol| {
             symbol.declaration_ordinal > 0
-                && private_local_declaration(symbol)
+                && (private_local_declaration(symbol) || nested_local_declaration(symbol))
                 && anchors.contains_key(&symbol.qualified_name)
         })
         .map(|symbol| symbol.qualified_name.as_str())
@@ -96,7 +96,7 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
     for (name, declarations) in named {
         if !declarations
             .iter()
-            .all(|symbol| private_local_declaration(symbol))
+            .all(|symbol| private_local_declaration(symbol) || nested_local_declaration(symbol))
         {
             continue;
         }
@@ -106,9 +106,15 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         let Some(first) = anchors.get(name) else {
             continue;
         };
+        if groups.len() < 2 {
+            continue;
+        }
+        let nested = declarations
+            .iter()
+            .all(|symbol| nested_local_declaration(symbol));
         let identities = groups
             .into_iter()
-            .skip(1)
+            .skip(usize::from(!nested))
             .map(|ordinals| {
                 let identity = local_group_identity(first, ordinals.first().copied()?)?;
                 (!occupied.contains(&identity)).then_some((ordinals, identity))
@@ -235,6 +241,22 @@ fn private_local_declaration(symbol: &SyntaxSymbol) -> bool {
         && symbol.syntax_element_kind.is_some_and(|kind| {
             EcmaScriptNodeKind::FunctionDeclaration.matches(kind)
                 || EcmaScriptNodeKind::VariableDeclarator.matches(kind)
+        })
+}
+
+fn nested_local_declaration(symbol: &SyntaxSymbol) -> bool {
+    symbol.container.is_some()
+        && symbol.kind == EcmaScriptSymbolKind::Variable.as_str()
+        && !symbol.kinds.contains(&SymbolKind::Public)
+        && symbol.syntax_element_kind.is_some_and(|kind| {
+            matches!(
+                EcmaScriptNodeKind::parse(kind),
+                Some(
+                    EcmaScriptNodeKind::VariableDeclarator
+                        | EcmaScriptNodeKind::Identifier
+                        | EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern
+                )
+            )
         })
 }
 

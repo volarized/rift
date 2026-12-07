@@ -1852,9 +1852,37 @@ pub(super) fn js_binding<'source>(
             }
         },
         |binding, first| {
-            ambiguous = !first;
             if first {
                 best = Some(binding);
+                ambiguous = false;
+            } else {
+                // Repeated `var` declarations in one function declare one binding.
+                // Lexical declarations bind in blocks, not in this function scope.
+                let same_variable = best.is_some_and(|previous| {
+                    previous.kind == StaticBindingKind::Local
+                        && binding.kind == StaticBindingKind::Local
+                        && modes
+                            .scopes
+                            .get(file.document.path.as_str())
+                            .is_some_and(|scopes| {
+                                scopes
+                                    .functions
+                                    .resolve(binding.scope.start, binding.scope.end)
+                                    == Some(&binding.scope)
+                                    || scopes
+                                        .callable(file, binding.scope.start, binding.scope.end)
+                                        .is_some_and(|symbol| symbol.item_range == binding.scope)
+                            })
+                        && file
+                            .target_at(previous.name)
+                            .zip(file.target_at(binding.name))
+                            .is_some_and(|(left, right)| {
+                                left.symbol.kind == EcmaScriptSymbolKind::Variable.as_str()
+                                    && right.symbol.kind == EcmaScriptSymbolKind::Variable.as_str()
+                                    && left.symbol.qualified_name == right.symbol.qualified_name
+                            })
+                });
+                ambiguous |= !same_variable;
             }
         },
     )?;

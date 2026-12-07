@@ -1972,6 +1972,7 @@ impl Kinds {
             if parent.child_by_field_id(self.name) == Some(current)
                 || id == self.parameters
                 || (id == self.arrow && parent.child_by_field_id(self.parameter) == Some(current))
+                || (id == self.catch && parent.child_by_field_id(self.parameter) == Some(current))
                 || (self.parameter_wrappers.contains(&id)
                     && self
                         .pattern
@@ -2998,7 +2999,13 @@ impl Kinds {
                     StaticBindingKind::Local,
                 )?);
             } else {
+                let start = facts.bindings.len();
                 self.record_parameter(name, syntax_element, facts)?;
+                if syntax_element.kind_id() == self.catch {
+                    for binding in &mut facts.bindings[start..] {
+                        binding.kind = StaticBindingKind::Local;
+                    }
+                }
             }
         }
         Ok(())
