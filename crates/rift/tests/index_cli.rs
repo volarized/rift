@@ -195,7 +195,7 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
 
 #[test]
 fn installation_prompt_names_the_initial_sync_command() {
-    let page = include_str!("../../../docs/content/docs/installation.mdx");
+    let page = include_str!("../../../docs/content/docs/installation.mdx").replace("\r\n", "\n");
     let (_, configuration) = page
         .split_once("## MCP configuration\n")
         .expect("MCP setup");
