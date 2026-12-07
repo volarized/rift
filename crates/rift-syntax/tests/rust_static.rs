@@ -187,6 +187,32 @@ fn test_rust_use_paths_stay_inside_their_recorded_scope() {
 }
 
 #[test]
+fn test_rust_mutable_locals_restore_only_sorted_source_ranges() {
+    use rift_syntax::{ByteRange, StaticFacts, StaticFactsParts};
+    let restore = |source: &str, ranges: &[(u64, u64)]| {
+        let parts = StaticFactsParts {
+            rust_mutable_locals: ranges
+                .iter()
+                .map(|&(start, end)| ByteRange { start, end })
+                .collect(),
+            ..StaticFactsParts::default()
+        };
+        StaticFacts::from_parts(source, SyntaxLimits::default(), parts)
+    };
+    let restored = restore("a b", &[(0, 1), (2, 3)]).expect("sorted source ranges");
+    assert_eq!(restored.rust_mutable_locals().len(), 2);
+    for (source, ranges) in [
+        ("x", &[(0, 2)][..]),
+        ("x", &[(1, 1)][..]),
+        ("ab", &[(2, 1)][..]),
+        ("é", &[(0, 1)][..]),
+        ("a b", &[(2, 3), (0, 1)][..]),
+    ] {
+        assert!(restore(source, ranges).is_err(), "{source:?} {ranges:?}");
+    }
+}
+
+#[test]
 fn test_rust_use_path_components_share_the_syntax_bound() {
     use rift_syntax::{ByteRange, StaticFacts, StaticFactsParts, StaticRustUse};
     let range = ByteRange { start: 0, end: 1 };
