@@ -837,15 +837,16 @@ impl IndexState {
 }
 
 /// The pending rebuild one read waited its freshness window for: the publication it has
-/// yet to replace, and the tree observation it answers.
+/// yet to replace, and the tree that read captured ahead of it.
 ///
 /// A restart of that rebuild moves neither, so the identity holds across restarts. A
-/// publication moves the published epoch and an edit moves the observed one, so the
-/// rebuild either of them asks for gets a window of its own.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// publication moves the published epoch and an edit moves the capture, reported by the
+/// watcher or not, so the rebuild either of them asks for gets a window of its own. One
+/// record is held, and its capture is bounded as every request-time capture is.
+#[derive(Debug)]
 struct StaleFallback {
     published_epoch: u64,
-    observed_epoch: u64,
+    capture: TreeCapture,
 }
 
 /// Filesystem observation and supervisor ownership shared with handlers.
@@ -1345,9 +1346,6 @@ impl IndexValidation {
         }
         publication.requested_by_read |= named_by_read;
         let result = self.observe_locked(&mut publication, WATCH_ROUTE_PATHS);
-        if let (Ok(epoch), true) = (&result, requested_by_read) {
-            self.carry_stale_fallback(*epoch);
-        }
         let wake = result.is_ok() && named_by_read && publication.has_read_capture();
         drop(publication);
         if wake {
@@ -1497,44 +1495,29 @@ impl IndexValidation {
         self.superseded_epoch.load(Ordering::SeqCst)
     }
 
-    /// Records that a read waited its whole freshness window for the rebuild past the
-    /// publication at `published_epoch` and answered stale from that publication.
-    ///
-    /// The observation is read under the publication lane, where every observation is
-    /// made, so the record names exactly the tree the read gave up on.
-    pub(crate) fn record_stale_fallback(&self, published_epoch: u64) {
-        let publication = self.locked_pending();
+    /// Records that a read captured `capture` ahead of the publication at
+    /// `published_epoch`, waited its whole freshness window for the rebuild, and answered
+    /// stale from that publication.
+    pub(crate) fn record_stale_fallback(&self, published_epoch: u64, capture: &TreeCapture) {
         *self.locked_stale_fallback() = Some(StaleFallback {
             published_epoch,
-            observed_epoch: self.observed_epoch(),
+            capture: capture.clone(),
         });
-        drop(publication);
     }
 
-    /// Whether a read already waited out the pending rebuild past the publication at
-    /// `published_epoch`, so another read of it answers stale at once.
+    /// Whether a read already waited out the pending rebuild a read that captured
+    /// `capture` ahead of the publication at `published_epoch` would wait for, so this
+    /// read answers stale at once.
     ///
-    /// The record holds while that publication stands and no observation moved the tree
-    /// past the recorded one. A recorded rebuild failure forgets it.
-    pub(crate) fn fell_back_from(&self, published_epoch: u64) -> bool {
-        self.locked_stale_fallback().is_some_and(|fallback| {
-            fallback.published_epoch == published_epoch
-                && self.observed_epoch() <= fallback.observed_epoch
-        })
-    }
-
-    /// Moves the recorded fallback to `epoch`, the observation a read's own rebuild
-    /// request just made, when nothing else was observed since the record.
-    ///
-    /// The request names what the read captured of the tree the record already gave up
-    /// on, not a new edit, so it does not earn another window. The caller holds the
-    /// publication lane.
-    fn carry_stale_fallback(&self, epoch: u64) {
-        if let Some(fallback) = self.locked_stale_fallback().as_mut()
-            && fallback.observed_epoch.checked_add(1) == Some(epoch)
-        {
-            fallback.observed_epoch = epoch;
-        }
+    /// The record holds while that publication stands and the tree is as the recorded
+    /// read captured it: the same paths moved under the same stats, with no content read.
+    /// A recorded rebuild failure forgets it.
+    pub(crate) fn fell_back_from(&self, published_epoch: u64, capture: &TreeCapture) -> bool {
+        self.locked_stale_fallback()
+            .as_ref()
+            .is_some_and(|fallback| {
+                fallback.published_epoch == published_epoch && fallback.capture == *capture
+            })
     }
 
     /// Forgets the recorded fallback: the rebuild it named ended without a publication.
@@ -7117,47 +7100,60 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The fallback record names one pending rebuild: it holds across a read's own rebuild
-    /// request, and ends with a publication, a new observation, or a recorded failure.
+    /// The fallback record names one pending rebuild by the tree a read captured ahead of
+    /// one publication, and ends with a publication, a tree that moved again, or a
+    /// recorded failure.
     #[test]
     fn a_stale_fallback_holds_until_its_rebuild_publishes_fails_or_the_tree_moves() -> TestResult {
         let fixture = publication_fixture()?;
         let validation = &fixture.validation;
-        let path = || rift_core::ProjectPath::new("lib.rs");
-        let published_epoch = fixture.state.blocking_read().current.epoch;
-        let observed = validation.observe_paths([path()?])?;
-        assert!(!validation.fell_back_from(published_epoch));
+        let capture = || {
+            super::capture_prepared_workspace(
+                fixture.root(),
+                &fixture.before,
+                &rift_index::LastCapture::default(),
+                &|| false,
+            )
+            .map(|(tree, _)| tree)
+        };
+        let published_epoch = fixture.before.epoch;
+        fs::write(fixture.root().join("lib.rs"), "pub fn first_edit() {}\n")?;
+        let first_edit = capture()?;
+        assert!(!validation.fell_back_from(published_epoch, &first_edit));
 
-        validation.record_stale_fallback(published_epoch);
-        assert!(validation.fell_back_from(published_epoch));
+        validation.record_stale_fallback(published_epoch, &first_edit);
         assert!(
-            !validation.fell_back_from(observed),
+            validation.fell_back_from(published_epoch, &capture()?),
+            "a later capture of the same tree names the same pending rebuild"
+        );
+        assert!(
+            !validation.fell_back_from(published_epoch + 1, &first_edit),
             "a publication moves the published epoch past the record"
         );
-        validation.observe_read_paths([path()?])?;
+        fs::write(
+            fixture.root().join("lib.rs"),
+            "pub fn second_edit_of_another_length() {}\n",
+        )?;
+        let second_edit = capture()?;
         assert!(
-            validation.fell_back_from(published_epoch),
-            "a read's own rebuild request is not a new edit"
-        );
-        validation.observe_paths([path()?])?;
-        assert!(
-            !validation.fell_back_from(published_epoch),
-            "a new observation asks for a rebuild with a window of its own"
+            !validation.fell_back_from(published_epoch, &second_edit),
+            "a tree that moved again asks for a rebuild with a window of its own"
         );
 
-        validation.record_stale_fallback(published_epoch);
-        assert!(validation.fell_back_from(published_epoch));
+        validation.record_stale_fallback(published_epoch, &second_edit);
+        assert!(validation.fell_back_from(published_epoch, &second_edit));
+        let observed = validation.observe_whole_workspace()?;
         assert!(record_rebuild_failure(
             &fixture.state,
             validation,
-            validation.observed_epoch(),
+            observed,
             errors::server::read_unavailable()
                 .operation("test rebuild")
                 .detail("failed")
                 .error()
         ));
         assert!(
-            !validation.fell_back_from(published_epoch),
+            !validation.fell_back_from(published_epoch, &second_edit),
             "a recorded failure ends the pending rebuild"
         );
         Ok(())

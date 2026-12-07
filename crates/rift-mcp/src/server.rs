@@ -753,7 +753,8 @@ impl StaleIndexReason<'_> {
                 format!(
                     "the workspace stayed ahead of the publication while the read waited \
                      for its rebuild (at most {STALE_FRESHNESS_WAIT:?} and \
-                     {INDEX_CAPTURE_ATTEMPTS_MAX} bounded reconciliation attempts), and the last capture found {found}{served}; \
+                     {INDEX_CAPTURE_ATTEMPTS_MAX} bounded reconciliation attempts), \
+                     and the last capture found {found}{served}; \
                      the rebuild those changes asked for publishes next"
                 )
             }
@@ -3873,13 +3874,17 @@ impl RiftMcp {
             return self.await_current_workspace(phase, wait).await.map(Some);
         };
         let published_epoch = behind.current.epoch;
-        let waits = (!self.validation.fell_back_from(published_epoch)).then(|| freshness.end());
+        let fell_back = self
+            .validation
+            .fell_back_from(published_epoch, &behind.tree);
+        let waits = (!fell_back).then(|| freshness.end());
         let stale_at = waits.map_or_else(tokio::time::Instant::now, |end| end.at);
         let Ok(waited) =
             tokio::time::timeout_at(stale_at, self.await_current_workspace(phase, wait)).await
         else {
             if waits.is_some_and(|end| end.window == FreshnessWindow::Whole) {
-                self.validation.record_stale_fallback(published_epoch);
+                self.validation
+                    .record_stale_fallback(published_epoch, &behind.tree);
             }
             rift_tracing::debug!(
                 component = "index",
@@ -11068,10 +11073,18 @@ done
         Ok(())
     }
 
+    /// Whether the watcher has reported an edit by the time the next read captures it.
+    #[derive(Clone, Copy)]
+    enum EditReport {
+        /// The read sees the edit through its own capture alone.
+        Unreported,
+        /// An observation naming the edited path came first.
+        Reported,
+    }
+
     /// An edit made after a read fell back asks for a rebuild of its own, so the next read
     /// waits one freshness window again, and the read after that does not.
-    #[tokio::test]
-    async fn an_edit_after_a_stale_fallback_gets_its_own_freshness_window() -> TestResult {
+    async fn an_edit_after_a_stale_fallback_waits_one_window(report: EditReport) -> TestResult {
         let (directory, assembled) = unsupervised_fixture().await?;
         let server = &assembled.server;
         let stale_read = || stale_read_elapsed(server, PENDING_REBUILD_BUDGET);
@@ -11079,9 +11092,11 @@ done
         stale_read().await?;
 
         fs::write(directory.path().join("ember.rs"), "pub fn ember() {}\n")?;
-        server
-            .validation
-            .observe_paths([CoreProjectPath::new("ember.rs")?])?;
+        if matches!(report, EditReport::Reported) {
+            server
+                .validation
+                .observe_paths([CoreProjectPath::new("ember.rs")?])?;
+        }
         let after_edit = stale_read().await?;
         assert!(
             after_edit >= super::STALE_FRESHNESS_WAIT,
@@ -11097,6 +11112,20 @@ done
             "a later read of the same pending rebuild does not wait again: {repeated:?}"
         );
         Ok(())
+    }
+
+    /// The read's own capture is enough to tell a new edit from the pending rebuild an
+    /// earlier read gave up on: no watcher report names the edit.
+    #[tokio::test]
+    async fn an_unreported_edit_after_a_stale_fallback_gets_its_own_freshness_window() -> TestResult
+    {
+        an_edit_after_a_stale_fallback_waits_one_window(EditReport::Unreported).await
+    }
+
+    /// A watcher report of the new edit changes nothing: the edit still gets one window.
+    #[tokio::test]
+    async fn a_reported_edit_after_a_stale_fallback_gets_its_own_freshness_window() -> TestResult {
+        an_edit_after_a_stale_fallback_waits_one_window(EditReport::Reported).await
     }
 
     /// The first read that meets a pending rebuild over a complete publication waits its
