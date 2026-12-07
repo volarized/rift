@@ -502,8 +502,8 @@ fn opaque_macro_scopes(
                 .syntax_element_kind
                 .is_some_and(|kind| K::FunctionItem.matches(kind))
         })
-        .filter_map(|symbol| Some((symbol.item_range, symbol.body_range?)))
-        .collect::<BTreeMap<_, _>>();
+        .filter_map(|symbol| symbol.body_range.map(|_| symbol.item_range))
+        .collect::<BTreeSet<_>>();
     let mut enclosing: Vec<Option<usize>> = Vec::with_capacity(elements.len());
     let mut opaque = BTreeSet::new();
     for (index, element) in elements.iter().enumerate() {
@@ -519,7 +519,8 @@ fn opaque_macro_scopes(
         enclosing.push(owner);
         if hazards.remove(&element.range) {
             let owner = elements.get(owner?)?.range;
-            if !callables.get(&owner)?.encloses(element.range) {
+            // Parameter patterns belong to the function item, before its body.
+            if !callables.contains(&owner) || !owner.encloses(element.range) {
                 return None;
             }
             opaque.insert(owner);

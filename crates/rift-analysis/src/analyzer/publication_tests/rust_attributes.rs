@@ -1,4 +1,4 @@
-//! Rust local bindings in files with compiler attributes and standard derives.
+//! Rust local bindings in files with compiler attributes, standard derives and macro calls.
 
 use rift_core::ProjectPath;
 use rift_protocol::index::PackagePublication;
@@ -357,5 +357,241 @@ fn package_rust_other_qualified_attributes_keep_expansion_restrictions() {
         let result = analyze(&[("src/lib.rs", &source)]);
         assert_eq!(locals(&result, &format!("{ROOT}#choose")), [], "{source}");
         assert_eq!(reads(&result, &format!("{ROOT}#choose")), [], "{source}");
+    }
+}
+
+#[test]
+fn package_rust_pattern_macro_calls_keep_other_functions_exact() {
+    let definition = "macro_rules! three {\n    () => {\n        3\n    };\n}\n";
+    for function in [
+        "pub fn m(v: u8) -> u8 {\n    match v {\n        three!() => 0,\n        other => other,\n    }\n}\n",
+        "pub fn m(v: u8) -> u8 {\n    let three!() = v;\n    v\n}\n",
+        "pub fn m(v: u8) -> u8 {\n    if let three!() = v { 0 } else { v }\n}\n",
+    ] {
+        let source = format!("{definition}{function}{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        assert_choose(&result, &source, &format!("{ROOT}#choose"));
+        assert_eq!(locals(&result, &format!("{ROOT}#m")), [], "{source}");
+        assert_eq!(reads(&result, &format!("{ROOT}#m")), [], "{source}");
+    }
+}
+
+#[test]
+fn package_rust_parameter_pattern_macro_calls_keep_other_functions_exact() {
+    let definition = "macro_rules! three { () => { 3 }; }\n";
+    for function in [
+        "pub fn m(three!(): u8) -> u8 { let a = 0; a }\n",
+        "pub fn m(v: u8) -> u8 { (|three!(): u8| 0)(v) }\n",
+    ] {
+        let source = format!("{definition}{function}{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        assert_choose(&result, &source, &format!("{ROOT}#choose"));
+        assert_eq!(locals(&result, &format!("{ROOT}#m")), [], "{source}");
+        assert_eq!(reads(&result, &format!("{ROOT}#m")), [], "{source}");
+    }
+}
+
+#[test]
+fn package_rust_pattern_macro_calls_in_methods_and_nested_functions_keep_other_functions_exact() {
+    let definition = "macro_rules! three {\n    () => {\n        3\n    };\n}\n";
+    for item in [
+        "pub struct S;\nimpl S {\n    pub fn m(&self, v: u8) -> u8 {\n        match v {\n            three!() => 0,\n            other => other,\n        }\n    }\n}\n",
+        "pub fn outer(v: u8) -> u8 {\n    fn m(v: u8) -> u8 {\n        let three!() = v;\n        v\n    }\n    m(v)\n}\n",
+    ] {
+        let source = format!("{definition}{item}{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        assert_choose(&result, &source, &format!("{ROOT}#choose"));
+    }
+}
+
+#[test]
+fn package_rust_top_level_and_path_qualified_pattern_macro_calls_keep_file_restrictions() {
+    let definition = "macro_rules! three {\n    () => {\n        3\n    };\n}\n";
+    for item in [
+        "pub const C: u8 = match 3 {\n    three!() => 0,\n    _ => 1,\n};\n",
+        "pub const F: fn(u8) -> u8 = |three!(): u8| 0;\n",
+        "pub fn m(v: u8) -> u8 {\n    match v {\n        other::three!() => 0,\n        x => x,\n    }\n}\n",
+    ] {
+        let source = format!("{definition}{item}{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        assert_eq!(locals(&result, &format!("{ROOT}#choose")), [], "{source}");
+        assert_eq!(reads(&result, &format!("{ROOT}#choose")), [], "{source}");
+    }
+}
+
+const TEST: &str = "#[test]\nfn t() {\n    let a = 1;\n    a;\n}\n";
+
+#[test]
+fn package_rust_shadowed_prelude_attributes_keep_expansion_restrictions() {
+    for source in [
+        format!("use test_log::test;\n{TEST}{CHOOSE}"),
+        format!("{TEST}{CHOOSE}use test_log::test;\n"),
+        format!("use test_log::{{test, other}};\n{TEST}{CHOOSE}"),
+        format!("use a::{{b::{{test}}}};\n{TEST}{CHOOSE}"),
+        format!("use custom::test::{{self}};\n{TEST}{CHOOSE}"),
+        format!("fn f() {{ use a::{{b::{{test}}}}; }}\n{TEST}{CHOOSE}"),
+        format!("fn f() {{ use custom::test::{{self}}; }}\n{TEST}{CHOOSE}"),
+        format!("fn f() {{ use test_log::test; }}\n{TEST}{CHOOSE}"),
+        format!("mod m {{ use a::{{b::{{test}}}}; }}\n{TEST}{CHOOSE}"),
+        format!("mod m {{ use custom::test::{{self}}; }}\n{TEST}{CHOOSE}"),
+        format!("mod m {{ use test_log::test; }}\n{TEST}{CHOOSE}"),
+        format!("use ::test_log::test;\n{TEST}{CHOOSE}"),
+        format!("use crate::checks::check as test;\n{TEST}{CHOOSE}"),
+        format!("macro_rules! test {{\n    () => {{}};\n}}\n{TEST}{CHOOSE}"),
+        format!(
+            "macro_rules! derive {{\n    () => {{}};\n}}\n#[derive(Debug)] struct S;\n{TEST}{CHOOSE}"
+        ),
+        format!("use custom::Debug;\n#[derive(Clone, Debug)] struct S;\n{CHOOSE}"),
+        format!("use custom::Clone;\n#[cfg_attr(test, derive(Clone))] struct S;\n{CHOOSE}"),
+        format!("use custom::bench;\n#[bench]\n{CHOOSE}"),
+        format!("use custom::global_allocator;\n#[global_allocator] static A: u8 = 0;\n{CHOOSE}"),
+    ] {
+        let result = analyze(&[("src/lib.rs", &source)]);
+        for function in ["t", "choose"] {
+            let owner = format!("{ROOT}#{function}");
+            assert_eq!(locals(&result, &owner), [], "{source}");
+            assert_eq!(reads(&result, &owner), [], "{source}");
+        }
+    }
+}
+
+#[test]
+fn package_rust_standard_imports_of_prelude_names_keep_exact_locals_and_reads() {
+    for imports in [
+        "",
+        "use std::fmt::Debug;\n",
+        "use std::{fmt::{Debug}};\n",
+        "use core::fmt::{Debug, Display};\n",
+        "use ::std::hash::Hash as Hash;\n",
+        "use alloc::fmt::Debug;\n",
+        "use test_log::other;\nuse custom::Serialize;\n",
+        "use test_log::test as log_test;\n",
+        "use test_log::test as _;\n",
+    ] {
+        let source = format!("{imports}#[derive(Debug, Hash)] struct S;\n{TEST}{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        assert_choose(&result, &source, &format!("{ROOT}#choose"));
+        let owner = format!("{ROOT}#t");
+        let a = at(&source, "a = 1");
+        let read = at(&source, "    a;\n") + 4;
+        let local = format!("{owner}/a%230");
+        assert_eq!(
+            locals(&result, &owner),
+            [(a, a + 1, local.clone())],
+            "{source}"
+        );
+        assert_eq!(
+            reads(&result, &owner),
+            [(read, read + 1, local)],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn package_rust_external_globs_shadow_prelude_attributes() {
+    for import in [
+        "use custom::*;",
+        "use ::custom::*;",
+        "use custom::{*};",
+        "use custom::{nested::{*}};",
+    ] {
+        for attribute in [
+            "test",
+            "bench",
+            "global_allocator",
+            "derive(Debug)",
+            "cfg_attr(test, derive(Clone))",
+        ] {
+            let source = format!("{import}\nmod nested {{ #[{attribute}]\n{CHOOSE} }}");
+            let result = analyze(&[("src/lib.rs", &source)]);
+            let owner = format!("{ROOT}/nested#choose");
+            assert_eq!(locals(&result, &owner), [], "{source}");
+            assert_eq!(reads(&result, &owner), [], "{source}");
+        }
+    }
+}
+
+#[test]
+fn package_rust_macro_use_extern_crates_shadow_prelude_attributes() {
+    for import in [
+        "#[macro_use] extern crate custom;",
+        "#[macro_use(test)] extern crate custom;",
+        "#[macro_use] #[allow(unused)] extern crate custom;",
+    ] {
+        for attribute in ["test", "bench", "global_allocator", "derive(Debug)"] {
+            let source = format!("{import}\n#[{attribute}]\n{CHOOSE}");
+            let result = analyze(&[("src/lib.rs", &source)]);
+            let owner = format!("{ROOT}#choose");
+            assert_eq!(locals(&result, &owner), [], "{source}");
+            assert_eq!(reads(&result, &owner), [], "{source}");
+        }
+    }
+}
+
+#[test]
+fn package_rust_standard_crate_aliases_shadow_prelude_attributes() {
+    for alias in ["std", "core", "alloc"] {
+        for import in [format!("use {alias}::*;"), format!("use {alias}::test;")] {
+            let source = format!("extern crate custom as {alias};\n{import}\n#[test]\n{CHOOSE}");
+            let result = analyze(&[("src/lib.rs", &source)]);
+            let owner = format!("{ROOT}#choose");
+            assert_eq!(locals(&result, &owner), [], "{source}");
+            assert_eq!(reads(&result, &owner), [], "{source}");
+        }
+    }
+}
+
+#[test]
+fn package_rust_macro_use_external_modules_shadow_prelude_attributes() {
+    for import in [
+        "#[macro_use] mod m;",
+        "#[macro_use(test)] mod m;",
+        "#[macro_use] #[allow(unused)] mod m;",
+    ] {
+        let source = format!("{import}\n#[test]\n{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        let owner = format!("{ROOT}#choose");
+        assert_eq!(locals(&result, &owner), [], "{source}");
+        assert_eq!(reads(&result, &owner), [], "{source}");
+    }
+}
+
+#[test]
+fn package_rust_standard_and_local_globs_keep_prelude_attributes_exact() {
+    for import in [
+        "use std::*;",
+        "use ::core::*;",
+        "use alloc::*;",
+        "use std::{fmt::{*}};",
+        "use super::*;",
+        "use self::*;",
+        "use crate::*;",
+        "use super::{nested::{*}};",
+        "extern crate custom;",
+        "extern crate std as core;",
+        "#[macro_use] extern crate std;",
+        "#[macro_use] extern crate core;",
+        "#[macro_use] extern crate alloc;",
+        "#[macro_use] mod m {}",
+    ] {
+        let source =
+            format!("mod imports {{ {import} }}\n#[derive(Debug)] struct S;\n{TEST}{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        assert_choose(&result, &source, &format!("{ROOT}#choose"));
+        let owner = format!("{ROOT}#t");
+        let a = at(&source, "a = 1");
+        let read = at(&source, "    a;\n") + 4;
+        let local = format!("{owner}/a%230");
+        assert_eq!(
+            locals(&result, &owner),
+            [(a, a + 1, local.clone())],
+            "{source}"
+        );
+        assert_eq!(
+            reads(&result, &owner),
+            [(read, read + 1, local)],
+            "{source}"
+        );
     }
 }

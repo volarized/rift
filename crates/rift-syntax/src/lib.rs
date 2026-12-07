@@ -67,9 +67,9 @@ pub use rust::{
     RustToolNamespace,
 };
 pub use static_analysis::{
-    HeritageEdge, PythonDeletion, PythonPosition, StaticAssignedCall, StaticAssignedObject,
-    StaticBinding, StaticBindingKind, StaticBodyMember, StaticCall, StaticCallLookup,
-    StaticCallMatch, StaticCallee, StaticCommonJsExport, StaticConditionalItem,
+    HeritageEdge, PythonDeletion, PythonPosition, RustPreludeMacros, StaticAssignedCall,
+    StaticAssignedObject, StaticBinding, StaticBindingKind, StaticBodyMember, StaticCall,
+    StaticCallLookup, StaticCallMatch, StaticCallee, StaticCommonJsExport, StaticConditionalItem,
     StaticDeclaredReturn, StaticFacts, StaticFactsParts, StaticFunctionContext, StaticInherentImpl,
     StaticMember, StaticMemberAlias, StaticMemberCallback, StaticMemberCopy, StaticParameter,
     StaticPythonInitializer, StaticPythonInitializerField, StaticReexport, StaticReference,
