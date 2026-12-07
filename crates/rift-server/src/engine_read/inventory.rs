@@ -574,13 +574,13 @@ async fn read_calls(
             .outgoing_calls_batch(chunk.iter().map(|(_, item)| item.clone()).collect())
             .await?;
         for ((position, _), calls) in chunk.iter().zip(answers) {
+            // `calls: None` reads as a declaration with no call hierarchy; an expired
+            // request is an unknown answer, so the read stays incomplete as a whole.
             let BatchAnswer::Answered(calls) = calls else {
-                report.calls[*position].calls = None;
-                continue;
+                return rift_error::errors::lsp::engine_analyzing()
+                    .attempts(1_u64)
+                    .fail();
             };
-            if report.calls[*position].calls.is_none() {
-                continue;
-            }
             report.charge(calls.len())?;
             let stored = report.calls[*position]
                 .calls

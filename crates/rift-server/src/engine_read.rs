@@ -5363,4 +5363,46 @@ done
         assert!(references.outgoing(&caller).is_empty());
         Ok(())
     }
+
+    /// An outgoing calls request the read's deadline cuts leaves the seed's engine edges
+    /// unknown: the answer keeps the captured edges, reads incomplete, and warns, rather
+    /// than reading the expired request as a declaration with no call hierarchy.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_expired_outgoing_request_reads_incomplete_with_a_warning() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        let reads = reads(directory.path())?;
+        let engine = tempfile::tempdir()?;
+        let steps = MethodSteps {
+            capabilities: CALL_HIERARCHY,
+            prepare: PREPARED_BEACON,
+            outgoing: ":",
+        };
+        let engines = method_engine(directory.path(), engine.path(), &steps)?;
+        let beacon = symbol(&reads, "beacon");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let result = Box::pin(super::inventory::outgoing_calls(
+            &reads,
+            &engines,
+            &CalleeRoots::default(),
+            &beacon,
+            deadline,
+        ))
+        .await;
+        engines.shutdown().await;
+        let answer = result?;
+        assert!(!answer.complete, "{answer:?}");
+        assert!(
+            answer.local.is_empty() && answer.edges.is_empty(),
+            "{answer:?}"
+        );
+        let warnings = serde_json::to_value(&answer.edge_warnings)?;
+        assert_eq!(warnings.as_array().map(Vec::len), Some(1), "{warnings}");
+        assert_eq!(
+            warnings[0]["code"], "engine_analysis_unavailable",
+            "{warnings}"
+        );
+        Ok(())
+    }
 }
