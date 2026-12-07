@@ -1,10 +1,13 @@
 //! Authored value-path terminals in expressions and patterns.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
 use rift_protocol::read::{EdgeKind, SymbolKind};
-use rift_syntax::{ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticRustValueRead};
+use rift_syntax::{
+    ByteRange, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind, RustSyntaxProvider,
+    StaticBindingKind, StaticRustValueRead, SyntaxProvider, SyntaxSource,
+};
 
 use super::{Namespace, Namespaces, is_value_binding, path_segments};
 use crate::static_resolution::{Binding, File, Index, StaticResolution, Target, Work};
@@ -16,9 +19,60 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
+        let statics = file
+            .rust_macro_statics()
+            .map(|symbol| symbol.name.as_str())
+            .collect::<BTreeSet<_>>();
+        let written = file
+            .facts
+            .rust_value_reads()
+            .iter()
+            .map(|read| read.range)
+            .collect::<BTreeSet<_>>();
+        let mut authored = Vec::new();
+        if !statics.is_empty()
+            && let Some(limits) = file.document.facts.syntax_limits()
+            && let Ok(document) = RustSyntaxProvider::default().analyze(
+                SyntaxSource {
+                    path: file.document.path,
+                    text: file.document.source,
+                },
+                limits,
+            )
+        {
+            for element in document.syntax_elements() {
+                if !work.charge() {
+                    return;
+                }
+                let Some(parent) = element
+                    .parent
+                    .and_then(|index| document.syntax_elements().get(index))
+                else {
+                    continue;
+                };
+                if K::Identifier.matches(element.kind)
+                    && (K::FieldExpression.matches(parent.kind)
+                        || K::BinaryExpression.matches(parent.kind)
+                        || K::UnaryExpression.matches(parent.kind))
+                    && !written.contains(&element.range)
+                    && file
+                        .text(element.range)
+                        .is_some_and(|name| statics.contains(name))
+                {
+                    authored.push(StaticRustValueRead {
+                        range: element.range,
+                        pattern: false,
+                    });
+                }
+            }
+        }
         self.rust_value_candidates(
             file,
-            file.facts.rust_value_reads().iter().copied(),
+            file.facts
+                .rust_value_reads()
+                .iter()
+                .copied()
+                .chain(authored),
             work,
             result,
         );
@@ -267,4 +321,15 @@ fn value_constructor(target: Target<'_>) -> bool {
             .and_then(|start| target.file.source.as_bytes().get(start))
             == Some(&b'(')
     })
+}
+
+impl<'source> File<'source> {
+    pub(in crate::static_resolution) fn rust_macro_statics(
+        &self,
+    ) -> impl Iterator<Item = &'source rift_syntax::SyntaxSymbol> {
+        self.document.facts.symbols().iter().filter(|symbol| {
+            RustSymbolKind::Static.matches(symbol.kind)
+                && symbol.name_range == Some(symbol.item_range)
+        })
+    }
 }

@@ -23,6 +23,7 @@ mod macros;
 mod module_sources;
 mod reexports;
 mod shared;
+mod thread_locals;
 
 pub(crate) use shared::SharedRustModule;
 
@@ -70,13 +71,9 @@ pub(super) fn prepare(
     input: &ModulePlacementInput<'_>,
     selected: &[super::SelectedFile<'_>],
 ) -> super::PreparedModule {
-    let inventory = selected
-        .iter()
-        .map(|file| (file.path.as_str(), file))
-        .collect::<BTreeMap<_, _>>();
-    if inventory.len() != selected.len() {
+    let Some(inventory) = selected_inventory(selected) else {
         return super::PreparedModule::default();
-    }
+    };
     let originals = original_sources(input);
     let configurations = configuration::Configurations::new(input);
     let Some((mut assigned, mut pending, root)) =
@@ -86,18 +83,15 @@ pub(super) fn prepare(
     };
     let mut closed = true;
     let mut anchors = BTreeMap::new();
+    let mut macro_items = BTreeMap::new();
     let (mut requested, mut globs) = (Vec::new(), reexports::Globs::default());
     let mut routes = shared::Routes::default();
     let mut declaring = BTreeMap::<String, Vec<(String, Declaring)>>::new();
     while let Some((path, namespace, directory, scope, library)) = pending.pop_front() {
-        let Some(file) = inventory.get(path.as_str()) else {
+        let Some(file) = original_file(&inventory, &originals, &path) else {
             closed = false;
             continue;
         };
-        if !original_source_is_valid(file, &originals) {
-            closed = false;
-            continue;
-        }
         let mut admitted = std::collections::BTreeSet::new();
         let mut exports = Vec::new();
         let mut conditioned = Vec::new();
@@ -106,6 +100,7 @@ pub(super) fn prepare(
             module_children(file, &directory, &inventory, input.syntax(), &configuration);
         retain_selected_module_routes(file, &configuration, &mut ordinary);
         routes.record(file, &namespace, &ordinary);
+        let statics = thread_locals::collect(file, &configuration, &scope, library, input.syntax());
         let children = macros::children(
             file,
             &directory,
@@ -118,10 +113,12 @@ pub(super) fn prepare(
         closed &= module_traversal_is_closed(file, &ordinary, &admitted, input.syntax());
         requested.extend(reexports::qualify(&namespace, exports));
         record_module_declarations(&mut declaring, &path, ordinary, conditioned, &configuration);
-        let declared = file_anchors(input, file.syntax, &namespace, &admitted);
-        let declared = super::retain_valid_declarations(input, file, declared);
-        reexports::collect(file, &namespace, &declared, &mut requested, &mut globs);
-        anchors.insert(path.clone(), declared.into());
+        retain_file_declarations(
+            (input, file, &namespace, &admitted),
+            statics,
+            (&mut anchors, &mut macro_items),
+            (&mut requested, &mut globs),
+        );
         if !queue_module_children(
             input.namespace(),
             file.syntax.language(),
@@ -154,11 +151,13 @@ pub(super) fn prepare(
     );
     let mut prepared = super::PreparedModule {
         anchors,
+        rust_macro_items: macro_items,
         rust_modules,
         shared_rust_modules,
         outside_modules: target_paths(input, &inventory, &originals, &assigned, closed),
         ..Default::default()
     };
+    thread_locals::retain_public(&mut prepared);
     module_sources::retain(input, &inventory, &declaring, &admitted, &mut prepared);
     macro_methods::retain(input, selected, &configurations, &admitted, &mut prepared);
     local_exports(
@@ -170,6 +169,57 @@ pub(super) fn prepare(
     );
     retain_root_anchor(input, root, &inventory, &assigned, &mut prepared);
     prepared
+}
+
+/// Validates the path inventory before any namespace traversal can retain declarations.
+fn selected_inventory<'a, 'source>(
+    selected: &'a [super::SelectedFile<'source>],
+) -> Option<BTreeMap<&'a str, &'a super::SelectedFile<'source>>> {
+    let inventory = selected
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect::<BTreeMap<_, _>>();
+    (inventory.len() == selected.len()).then_some(inventory)
+}
+
+/// Selects only a file whose syntax still describes the captured original bytes.
+fn original_file<'a, 'source>(
+    inventory: &BTreeMap<&str, &'a super::SelectedFile<'source>>,
+    originals: &BTreeMap<&str, &str>,
+    path: &str,
+) -> Option<&'a super::SelectedFile<'source>> {
+    inventory
+        .get(path)
+        .copied()
+        .filter(|file| original_source_is_valid(file, originals))
+}
+
+/// Retains one file's ordinary and verified macro declarations before collecting exports.
+fn retain_file_declarations(
+    (input, file, namespace, admitted): (
+        &ModulePlacementInput<'_>,
+        &super::SelectedFile<'_>,
+        &[String],
+        &std::collections::BTreeSet<rift_syntax::ByteRange>,
+    ),
+    statics: Vec<rift_syntax::SyntaxSymbol>,
+    (anchors, macro_items): (
+        &mut super::Anchors,
+        &mut BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
+    ),
+    (requested, globs): (
+        &mut Vec<(Vec<String>, macros::Export)>,
+        &mut reexports::Globs,
+    ),
+) {
+    let declared = file_anchors(input, file.syntax, namespace, admitted);
+    let mut declared = super::retain_valid_declarations(input, file, declared);
+    let retained = thread_locals::retain(input, namespace, file, statics, &mut declared);
+    if !retained.is_empty() {
+        macro_items.insert(file.path.as_str().to_owned(), retained);
+    }
+    reexports::collect(file, namespace, &declared, requested, globs);
+    anchors.insert(file.path.as_str().to_owned(), declared.into());
 }
 
 fn record_module_declarations(

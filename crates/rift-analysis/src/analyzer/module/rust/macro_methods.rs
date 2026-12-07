@@ -87,10 +87,11 @@ pub(super) fn retain(
                     public_methods.insert(method.qualified_name.clone());
                 }
             }
-            prepared.rust_macro_methods.insert(
-                file.path.as_str().to_owned(),
-                methods.into_iter().map(|(symbol, _)| symbol).collect(),
-            );
+            prepared
+                .rust_macro_items
+                .entry(file.path.as_str().to_owned())
+                .or_default()
+                .extend(methods.into_iter().map(|(symbol, _)| symbol));
         }
     }
 }

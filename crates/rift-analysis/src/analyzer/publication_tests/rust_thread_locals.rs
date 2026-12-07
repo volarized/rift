@@ -1,0 +1,240 @@
+//! Authored statics from verified standard thread-local invocations.
+
+use super::*;
+
+const MANIFEST: &str = "[package]\nname='beacon'\nversion='1.0.0'\nedition='2024'\n";
+const SOURCE: &str = "use std::thread_local;\nthread_local! {\n    pub(crate) static VALUE: std::cell::Cell<u8> =\n        const { std::cell::Cell::new(2) };\n}\npub fn read() -> u8 { VALUE.with(|value| value.get()) }\n";
+
+fn analyze(source: &str, manifest: &str) -> PackagePublication {
+    let package = fixture::identity();
+    let owner = package.namespace().expect("package owner");
+    let language = fixture::language(ShippedLanguage::Rust);
+    let origin = fixture::origin(&package);
+    let root = ProjectPath::new("src/lib.rs").expect("library path");
+    let path = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let files = [PackageSource::new(&root, source)];
+    let metadata = [PackageSource::new(&path, manifest)];
+    let input = ExactPackageInput::new(
+        &owner,
+        &language,
+        &origin,
+        &files,
+        ExactPackageLimits::new(2, 1 << 20),
+    )
+    .expect("bounded package")
+    .with_framework_context(&metadata, &[])
+    .expect("manifest")
+    .with_library(&owner, metadata[0], files[0])
+    .expect("selected Cargo library");
+    PackageAnalyzer::analyze(input, 1)
+        .expect("captured Rust package")
+        .into_parts()
+        .0
+}
+
+#[test]
+fn package_rust_thread_local_static_has_exact_read_target() {
+    let publication = analyze(SOURCE, MANIFEST);
+    let declaration = publication
+        .declarations
+        .iter()
+        .find(|row| row.source == "VALUE")
+        .expect("authored thread-local static");
+    let start = u64::try_from(SOURCE.find("VALUE:").expect("authored name")).expect("offset");
+    assert_eq!(
+        (declaration.range.start, declaration.range.end),
+        (start, start + 5)
+    );
+    let read = publication
+        .edges
+        .iter()
+        .find(|row| {
+            row.kinds == [EdgeKind::Reads]
+                && row.from.as_str().ends_with("#read")
+                && row.to == declaration.symbol
+        })
+        .expect("read targets exact authored static");
+    assert_eq!(
+        read.to.as_str(),
+        "rift://symbol/cargo/beacon/~/rust/beacon#VALUE"
+    );
+    let occurrence = read.occurrence.as_ref().expect("read occurrence");
+    let start = u64::try_from(SOURCE.find("VALUE.with").expect("read")).expect("offset");
+    assert_eq!(
+        (occurrence.range.start, occurrence.range.end),
+        (start, start + 5)
+    );
+    publication.validate_facts().expect("valid publication");
+}
+
+#[test]
+fn package_rust_thread_local_statics_keep_names_kinds_and_visibility() {
+    for prefix in [
+        "",
+        "use std::thread_local;",
+        "#[macro_use] extern crate std;",
+    ] {
+        for path in ["thread_local", "std::thread_local", "::std::thread_local"] {
+            let source = format!(
+                "{prefix} {path}! {{ /// First.\n #[allow(dead_code)] pub(crate) static FIRST: u8 = const {{ 1 }}; pub static SECOND: u8 = 2; static THIRD: u8 = 3; }} pub fn read() -> u8 {{ FIRST + SECOND + THIRD }}"
+            );
+            let publication = analyze(&source, MANIFEST);
+            for (name, visibility, public) in [
+                ("FIRST", "pub(crate)", false),
+                ("SECOND", "pub", true),
+                ("THIRD", "private", false),
+            ] {
+                let declaration = publication
+                    .declarations
+                    .iter()
+                    .find(|row| row.source == name)
+                    .unwrap_or_else(|| panic!("{prefix} {path}: {name}"));
+                let start =
+                    u64::try_from(source.find(&format!("{name}:")).expect("name")).expect("offset");
+                assert_eq!(
+                    (declaration.range.start, declaration.range.end),
+                    (
+                        start,
+                        start + u64::try_from(name.len()).expect("name length")
+                    )
+                );
+                assert_eq!(
+                    declaration.symbol.as_str(),
+                    format!("rift://symbol/cargo/beacon/~/rust/beacon#{name}")
+                );
+                assert_eq!(declaration.public, public);
+                let object = publication
+                    .objects
+                    .iter()
+                    .find(|row| row.fqdn.as_ref() == Some(&declaration.symbol))
+                    .expect("static object");
+                assert_eq!(object.kind.0, "static");
+                assert_eq!(object.visibility.as_deref(), Some(visibility));
+                let read = publication
+                    .edges
+                    .iter()
+                    .find(|row| {
+                        row.kinds == [EdgeKind::Reads]
+                            && row.from.as_str().ends_with("#read")
+                            && row.to == declaration.symbol
+                    })
+                    .unwrap_or_else(|| panic!("{prefix} {path}: missing read of {name}"));
+                let occurrence = read.occurrence.as_ref().expect("read occurrence");
+                let start = u64::try_from(source.rfind(name).expect("read name")).expect("offset");
+                assert_eq!(
+                    (occurrence.range.start, occurrence.range.end),
+                    (
+                        start,
+                        start + u64::try_from(name.len()).expect("name length")
+                    ),
+                    "{prefix} {path}: exact read of {name}"
+                );
+            }
+            publication.validate_facts().expect("valid publication");
+        }
+    }
+}
+
+#[test]
+fn package_rust_thread_local_refuses_unverified_bindings_and_arguments() {
+    for (prefix, path, body, manifest) in [
+        (
+            "macro_rules! thread_local { ($($t:tt)*) => {}; }",
+            "thread_local",
+            "static VALUE: u8 = 1;",
+            MANIFEST,
+        ),
+        (
+            "use std::thread_local; macro_rules! thread_local { ($($t:tt)*) => {}; }",
+            "thread_local",
+            "static VALUE: u8 = 1;",
+            MANIFEST,
+        ),
+        (
+            "#![no_implicit_prelude]",
+            "thread_local",
+            "static VALUE: u8 = 1;",
+            MANIFEST,
+        ),
+        (
+            "use other::thread_local;",
+            "thread_local",
+            "static VALUE: u8 = 1;",
+            MANIFEST,
+        ),
+        (
+            "mod std { macro_rules! thread_local { ($($t:tt)*) => {}; } }",
+            "std::thread_local",
+            "static VALUE: u8 = 1;",
+            MANIFEST,
+        ),
+        (
+            "",
+            "std::thread_local",
+            "static VALUE: u8 = 1;",
+            "[package]\nname='beacon'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nstd='1'\n",
+        ),
+        (
+            "",
+            "thread_local",
+            "static VALUE: u8 = 1; struct Hidden;",
+            MANIFEST,
+        ),
+        (
+            "",
+            "thread_local",
+            "static VALUE: u8 = 1; #[cfg(test)] static OTHER: u8 = 2;",
+            MANIFEST,
+        ),
+        (
+            "",
+            "thread_local",
+            "#[unknown] static VALUE: u8 = 1;",
+            MANIFEST,
+        ),
+        (
+            "",
+            "thread_local",
+            "#[cfg_attr(test, allow(dead_code))] static VALUE: u8 = 1;",
+            MANIFEST,
+        ),
+        (
+            "",
+            "thread_local",
+            "static VALUE: u8 = line!() as u8;",
+            MANIFEST,
+        ),
+        ("", "thread_local", "static mut VALUE: u8 = 1;", MANIFEST),
+        ("", "thread_local", "static VALUE: u8 = 1", MANIFEST),
+        (
+            "#![no_std] use std::thread_local;",
+            "thread_local",
+            "static VALUE: u8 = 1;",
+            MANIFEST,
+        ),
+        (
+            "#![no_std]",
+            "std::thread_local",
+            "static VALUE: u8 = 1;",
+            MANIFEST,
+        ),
+        ("", "other", "static VALUE: u8 = 1;", MANIFEST),
+    ] {
+        let source = format!("{prefix} {path}! {{ {body} }} pub fn read() -> u8 {{ VALUE }}");
+        let publication = analyze(&source, manifest);
+        assert!(
+            !publication
+                .declarations
+                .iter()
+                .any(|row| row.source == "VALUE" || row.source == "OTHER"),
+            "refused: {source}"
+        );
+        assert!(
+            !publication
+                .edges
+                .iter()
+                .any(|row| row.kinds == [EdgeKind::Reads] && row.to.as_str().ends_with("#VALUE")),
+            "no invented target: {source}"
+        );
+    }
+}

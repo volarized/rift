@@ -70,12 +70,14 @@ impl Scope {
                         )
                 })
             });
+        let mut no_std = true;
         let prelude = u64::try_from(file.source.len())
             .ok()
             .zip(file.syntax.syntax_limits())
             .is_some_and(|(end, limits)| {
                 let whole = ByteRange { start: 0, end };
                 chain::token_texts(file.source, whole, limits).is_some_and(|tokens| {
+                    no_std = tokens.contains(&RustAttribute::NO_STD);
                     !tokens.iter().any(|token| {
                         [
                             RustAttribute::NO_STD,
@@ -86,7 +88,12 @@ impl Scope {
                     })
                 })
             });
-        let standard = match (standard_crate, prelude) {
+        let explicit_std = file.syntax.static_facts().is_some_and(|facts| facts.bindings().iter().any(|binding| {
+            text_range(file.source, binding.name) == Some(RustStdName::STD)
+                && binding.scope.start == 0 && binding.scope.end == u64::try_from(file.source.len()).unwrap_or_default()
+                && matches!(binding.kind, rift_syntax::StaticBindingKind::RustExternCrate { crate_name } if text_range(file.source, crate_name) == Some(RustStdName::STD))
+        }));
+        let standard = match (standard_crate && (!no_std || explicit_std), prelude) {
             (false, _) => Standard::Unknown,
             (true, false) => Standard::Crate,
             (true, true) => Standard::Prelude,
@@ -1069,6 +1076,17 @@ pub(super) type Export = (
     Vec<String>,
     Option<ByteRange>,
 );
+
+pub(super) fn standard_static_sites(
+    file: &SelectedFile<'_>,
+    configuration: &super::configuration::Configuration<'_>,
+    scope: &Scope,
+    library: bool,
+) -> BTreeSet<ByteRange> {
+    scope::Tokens::new(file, Some(configuration))
+        .and_then(|mut tokens| tokens.verified_thread_locals(file, scope, library))
+        .unwrap_or_default()
+}
 
 pub(super) fn children<'a>(
     file: &'a SelectedFile<'a>,

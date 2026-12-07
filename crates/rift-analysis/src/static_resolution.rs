@@ -3494,6 +3494,7 @@ impl<'source> Index<'source> {
                 self.rust_references(file, work, result);
                 (!file.facts.calls().is_empty()
                     || !file.facts.rust_value_reads().is_empty()
+                    || file.rust_macro_statics().next().is_some()
                     || !file.facts.rust_field_sites().is_empty()
                     || !file.facts.rust_root_macro_calls().is_empty()
                     || !file.facts.rust_textual_macro_calls().is_empty()

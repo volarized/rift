@@ -983,11 +983,11 @@ impl SyntaxFacts {
         Some(self)
     }
 
-    /// Adds checked authored Rust macro method names after other syntax declarations.
+    /// Adds checked authored Rust macro items after other syntax declarations.
     ///
-    /// The caller establishes the selected macro arm and the admitted inherent owner.
+    /// The caller establishes the selected macro and the admitted declaration owner.
     #[must_use]
-    pub fn with_rust_macro_methods(mut self, methods: Vec<SyntaxSymbol>) -> Self {
+    pub fn with_rust_macro_items(mut self, methods: Vec<SyntaxSymbol>) -> Self {
         self.symbols.extend(methods);
         self.symbols.sort_by_key(|symbol| symbol.item_range.start);
         self

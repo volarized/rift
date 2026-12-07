@@ -1266,13 +1266,13 @@ fn place_namespace(
         {
             place_rust_module_source(held, module);
         }
-        if let Some(methods) = namespace.rust_macro_methods.remove(path.as_str()) {
+        if let Some(methods) = namespace.rust_macro_items.remove(path.as_str()) {
             held.item_kinds.extend(item_kinds(&methods));
             let facts = held
                 .placed_syntax
                 .take()
                 .map_or_else(|| held.file.syntax().clone(), |facts| *facts);
-            held.placed_syntax = Some(Box::new(facts.with_rust_macro_methods(methods)));
+            held.placed_syntax = Some(Box::new(facts.with_rust_macro_items(methods)));
         }
         held.shared_rust_placements = namespace
             .shared_rust_modules
