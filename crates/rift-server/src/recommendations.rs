@@ -943,10 +943,25 @@ fn slash(path: &Path) -> String {
 
 fn quote(value: &str) -> String {
     if cfg!(windows) {
-        format!("'{}'", value.replace('\'', "''"))
+        powershell_quote(value)
     } else {
         format!("'{}'", value.replace('\'', "'\"'\"'"))
     }
+}
+
+/// A PowerShell single-quoted string. PowerShell also ends such a string at the Unicode
+/// single quotes U+2018 to U+201B, so each of them is doubled like `'`.
+fn powershell_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for character in value.chars() {
+        if matches!(character, '\'' | '\u{2018}'..='\u{201B}') {
+            quoted.push(character);
+        }
+        quoted.push(character);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 #[cfg(test)]
@@ -1426,6 +1441,16 @@ mod tests {
         assert_eq!(available.items, complete.items);
         assert!(!available.truncated);
         Ok(())
+    }
+
+    /// Every single quote PowerShell accepts is doubled, so a value stays one string.
+    #[test]
+    fn test_powershell_quote_doubles_every_single_quote() {
+        assert_eq!(
+            powershell_quote("a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}f\u{201C}"),
+            "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f\u{201C}'"
+        );
+        assert_eq!(powershell_quote(""), "''");
     }
 
     /// A pin that is not a toolchain name is never printed: the plain install remains.
