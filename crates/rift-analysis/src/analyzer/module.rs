@@ -51,9 +51,8 @@ pub(crate) struct ExportBinding {
     pub(crate) qualified_name: String,
 }
 
-/// Established declaration anchors and explicit export bindings from one selected inventory.
 /// Extension naming the invocation and definition of a statically expanded Rust macro item.
-pub(crate) const RUST_MACRO_EXPANSION: &str = "org.rust.macro-expansion";
+pub(crate) const RUST_MACRO_EXPANSION: &str = "org.rift.rust-macro-expansion";
 
 /// Where a statically expanded Rust macro declaration came from, in one source file.
 #[derive(Clone, Debug)]
@@ -66,6 +65,7 @@ pub(crate) struct RustMacroExpansion {
     pub(crate) definition: rift_syntax::ByteRange,
 }
 
+/// Established declaration anchors and explicit export bindings from one selected inventory.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PreparedModule {
     pub(crate) anchors: Anchors,

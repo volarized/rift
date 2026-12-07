@@ -126,7 +126,7 @@ fn assert_expansion(publication: &PackagePublication, source: &str, identity: &s
     let definition = range_of(source, "define_type {", 0, "define_type".len());
     assert_eq!(
         object.extensions.0
-            [&rift_protocol::read::ExtensionKey("org.rust.macro-expansion".to_owned())]
+            [&rift_protocol::read::ExtensionKey("org.rift.rust-macro-expansion".to_owned())]
             .data,
         serde_json::json!({
             "invocation": [invocation.0, invocation.1],

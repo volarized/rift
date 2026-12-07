@@ -761,6 +761,87 @@ pub fn unrelated() -> u8 {
         publication.validate_facts().expect("valid authored edges");
     }
 
+    const STATIC_SOURCE: &str = r"
+pub mod api {
+    macro_rules! define_type {
+        ($name:ident) => { pub struct $name { pub value: u8 } };
+    }
+    define_type!(Produced);
+    pub fn make() -> Produced { Produced { value: 7 } }
+    pub fn read() -> u8 { make().value }
+}";
+
+    fn static_range(context: &str, name: &str) -> SourceRange {
+        let start = STATIC_SOURCE.find(context).expect("written context")
+            + context.find(name).expect("written name");
+        SourceRange::new(start as u64, (start + name.len()) as u64).expect("written range")
+    }
+
+    #[test]
+    fn statically_expanded_fields_accept_only_uncovered_macro_uses() {
+        let path = ProjectPath::new("src/lib.rs").expect("fixture path");
+        let limits = ExactPackageLimits::new(1024, 2 * 1024 * 1024);
+        let publication = fixture::package_result_with_metadata(
+            ShippedLanguage::Rust,
+            vec![("src/lib.rs", STATIC_SOURCE)],
+            None,
+            Some(("Cargo.toml", MANIFEST)),
+        )
+        .expect("authored fixture")
+        .publication()
+        .clone();
+        let digest = FileDigest::of(STATIC_SOURCE.as_bytes());
+        let observed = |context: &str| RustLspMacroReference {
+            source: &path,
+            source_digest: digest,
+            occurrence: static_range(context, "value"),
+            target: &path,
+            target_digest: digest,
+            target_name: static_range("value: u8", "value"),
+            lexical_companion: None,
+        };
+        let uncovered = observed("make().value");
+        let checked = PackageAnalyzer::rust_lsp_macro_reference_edges(
+            &publication,
+            &[uncovered],
+            &producer(),
+            limits,
+        );
+        let edges = checked
+            .edges
+            .iter()
+            .map(|edge| {
+                let range = &edge.occurrence.as_ref().expect("exact occurrence").range;
+                (
+                    edge.kinds.clone(),
+                    edge.from.as_str().to_owned(),
+                    edge.to.as_str().to_owned(),
+                    (range.start, range.end),
+                )
+            })
+            .collect::<Vec<_>>();
+        let root = "rift://symbol/cargo/beacon/~/rust/beacon/api";
+        assert_eq!(
+            edges,
+            [(
+                vec![EdgeKind::References],
+                format!("{root}#read"),
+                format!("{root}#Produced/value"),
+                (uncovered.occurrence.start(), uncovered.occurrence.end()),
+            )]
+        );
+        let covered = PackageAnalyzer::rust_lsp_macro_reference_edges(
+            &publication,
+            &[observed("value: 7")],
+            &producer(),
+            limits,
+        );
+        assert!(covered.edges.is_empty());
+        assert!(publication.edges.iter().any(|edge| {
+            edge.to.as_str() == format!("{root}#Produced/value") && edge.kinds == [EdgeKind::Writes]
+        }));
+    }
+
     #[test]
     fn macro_uses_refuse_changed_ambiguous_and_non_macro_authority() {
         let path = ProjectPath::new("src/lib.rs").expect("fixture path");
