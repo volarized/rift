@@ -1,4 +1,4 @@
-//! The recent rate of file preparation, carried from one preparation publication to the next.
+//! The recent rate of the live preparation file count, sampled by the server.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -7,12 +7,16 @@ use std::time::{Duration, Instant};
 const WINDOW: Duration = Duration::from_secs(10);
 /// Most readings one window keeps; older readings leave first.
 const READINGS_MAX: usize = 32;
+/// Shortest gap between two kept readings, so frequent status requests cannot crowd the
+/// window into a moment.
+const READING_GAP_MIN: Duration = Duration::from_millis(250);
+/// How often the server samples the live count.
+pub(crate) const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Prepared-file readings of the last [`WINDOW`], oldest first.
+/// File-count readings of the last [`WINDOW`], oldest first.
 ///
-/// Each preparation publication adds one reading, so a status request reads a rate without
-/// polling twice. The rate runs from the oldest kept reading to the time of the request, so
-/// a stalled preparation reads a falling rate.
+/// The rate runs from the oldest kept reading to the time of the request, so a stalled
+/// preparation reads a falling rate. A count below the last reading starts the window over.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PreparationRate {
     readings: VecDeque<(Instant, usize)>,
@@ -21,16 +25,26 @@ pub(crate) struct PreparationRate {
 /// The rate a status request reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RateReading {
-    /// Files prepared per second over the window.
+    /// Files per second over the window, rounded down: zero for a rate below one.
     pub(crate) files_per_second: u64,
-    /// Seconds until `total` files are prepared at that rate, when the total is known.
+    /// Seconds until `total` files are counted at that rate, when the total is known.
     pub(crate) remaining_seconds: Option<u64>,
 }
 
 impl PreparationRate {
-    /// The window after `prepared` files were counted at `now`.
+    /// The window after `count` files were counted at `now`.
     #[must_use]
-    pub(crate) fn observed(mut self, now: Instant, prepared: usize) -> Self {
+    pub(crate) fn observed(mut self, now: Instant, count: usize) -> Self {
+        if self.readings.back().is_some_and(|(_, last)| count < *last) {
+            self.readings.clear();
+        }
+        if self
+            .readings
+            .back()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) < READING_GAP_MIN)
+        {
+            return self;
+        }
         while self
             .readings
             .front()
@@ -39,7 +53,7 @@ impl PreparationRate {
         {
             self.readings.pop_front();
         }
-        self.readings.push_back((now, prepared));
+        self.readings.push_back((now, count));
         self
     }
 
@@ -71,11 +85,41 @@ impl PreparationRate {
     }
 }
 
+/// The server's rate window over the live count, started over when discovery hands the
+/// count to preparation.
+#[derive(Debug, Default)]
+pub(crate) struct PreparationSampler {
+    discovering: bool,
+    rate: PreparationRate,
+}
+
+impl PreparationSampler {
+    /// Adds the live `count` read at `now` and answers the rate it gives.
+    pub(crate) fn sample(
+        &mut self,
+        now: Instant,
+        discovering: bool,
+        count: usize,
+        total: Option<usize>,
+    ) -> Option<RateReading> {
+        if self.discovering != discovering {
+            self.discovering = discovering;
+            self.rate = PreparationRate::default();
+        }
+        self.rate = std::mem::take(&mut self.rate).observed(now, count);
+        self.rate.reading(now, total)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use super::{PreparationRate, RateReading};
+    use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
+    use rift_index::{WorkspaceIndexLimits, WorkspaceIndexPreparation};
+
+    use super::{PreparationRate, PreparationSampler, RateReading};
 
     #[test]
     fn rate_and_time_left_come_from_the_recent_window() {
@@ -119,6 +163,22 @@ mod tests {
     }
 
     #[test]
+    fn a_rate_below_one_file_per_second_keeps_its_time_left() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let rate = PreparationRate::default()
+            .observed(at(0), 10)
+            .observed(at(8), 14);
+        assert_eq!(
+            rate.reading(at(8), Some(20)),
+            Some(RateReading {
+                files_per_second: 0,
+                remaining_seconds: Some(12),
+            })
+        );
+    }
+
+    #[test]
     fn no_rate_without_progress_in_the_window() {
         let start = Instant::now();
         let at = |seconds: u64| start + Duration::from_secs(seconds);
@@ -128,5 +188,55 @@ mod tests {
         let rate = rate.observed(at(3), 5);
         assert_eq!(rate.reading(at(3), Some(10)), None);
         assert_eq!(rate.reading(at(30), Some(10)), None);
+        // A count that falls starts the window over.
+        let rate = rate.observed(at(4), 2);
+        assert_eq!(rate.reading(at(4), Some(10)), None);
+    }
+
+    #[test]
+    fn the_sampled_rate_follows_a_preparation_past_its_first_checkpoint_for_longer_than_the_window()
+    {
+        const FILES: usize = 700;
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        for file in 0..FILES {
+            std::fs::write(
+                directory.path().join(format!("file-{file:04}.txt")),
+                format!("file {file}\n"),
+            )
+            .expect("fixture file");
+        }
+        let mut preparation = WorkspaceIndexPreparation::new(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation configuration");
+        let progress = preparation.progress();
+        let mut sampler = PreparationSampler::default();
+        let start = Instant::now();
+        let total = preparation
+            .discover(&SourceVisibility::default(), &|| false)
+            .expect("selected paths");
+        assert_eq!(total, FILES);
+        assert_eq!(
+            sampler.sample(start, false, progress.load(Ordering::Relaxed), Some(total)),
+            None
+        );
+        // 100 files every 3 seconds for 21 seconds: the count moves past the first
+        // publication checkpoint (512) and the rate stays present after the first window.
+        for (step, target) in (1_u64..).zip((100..=FILES).step_by(100)) {
+            preparation.advance_to(target, &|| false).expect("prepared");
+            let count = progress.load(Ordering::Relaxed);
+            assert_eq!(count, target);
+            let now = start + Duration::from_secs(3 * step);
+            let reading = sampler
+                .sample(now, false, count, Some(total))
+                .expect("a rate while the count moves");
+            assert_eq!(reading.files_per_second, 33, "at {step}");
+            let left = u64::try_from(FILES - target).expect("files");
+            assert_eq!(reading.remaining_seconds, Some((left * 3).div_ceil(100)));
+        }
+        assert_eq!(preparation.prepared(), FILES);
     }
 }

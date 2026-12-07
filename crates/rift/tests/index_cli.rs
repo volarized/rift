@@ -294,11 +294,57 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
     assert!(output.status.success(), "{output:?}");
     let table = String::from_utf8(output.stdout)?;
     assert!(
-        table.contains("preparing 3/10 files · 38 files/s · ~1m 04s · source prepared"),
+        table.contains("preparing 3/10 files, 38 files/s, ~1m 04s, source prepared"),
         "{table}"
     );
     assert_eq!(reads.load(Ordering::SeqCst), 2);
     server.abort();
+    Ok(())
+}
+
+#[test]
+fn info_reads_the_project_that_holds_the_current_folder() -> TestResult {
+    let workspace = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path().canonicalize()?;
+    let alpha = root.join("alpha");
+    std::fs::create_dir_all(root.join("sub"))?;
+    std::fs::create_dir_all(alpha.join("inner"))?;
+    git(&root, &["init", "-q"])?;
+    git(&alpha, &["init", "-q"])?;
+    std::fs::write(root.join("rift.toml"), "[mcp.extra]\nalpha = \"alpha\"\n")?;
+    indexed_project(&root, 100, 0, 5)?;
+    indexed_project(&alpha, 100, 0, 7)?;
+    let rows = |folder: &Path, arguments: &[&str]| -> Result<Vec<_>, Box<dyn std::error::Error>> {
+        let info = json(&rift(folder, home.path(), arguments)?)?;
+        Ok(info["paths"]
+            .as_array()
+            .ok_or("project rows")?
+            .iter()
+            .map(|row| {
+                (
+                    row["path"].as_str().unwrap_or_default().to_owned(),
+                    row["name"].as_str().map(str::to_owned),
+                    row["symbols"].as_u64(),
+                )
+            })
+            .collect())
+    };
+    let path = |folder: &Path| folder.to_string_lossy().into_owned();
+    let current = [
+        (path(&root), None, Some(5)),
+        (path(&alpha), Some("alpha".to_owned()), Some(7)),
+    ];
+    assert_eq!(
+        rows(&root.join("sub"), &["index", "info", "--json"])?,
+        current
+    );
+    let all = rows(&root.join("sub"), &["index", "info", "--all", "--json"])?;
+    assert_eq!(all.first(), Some(&(path(&root), None, Some(5))), "{all:?}");
+    assert_eq!(
+        rows(&alpha.join("inner"), &["index", "info", "--json"])?,
+        [(path(&alpha), None, Some(7))]
+    );
     Ok(())
 }
 

@@ -1594,6 +1594,10 @@ struct AssembledServer {
 impl AssembledServer {
     /// Starts the index supervisor over the held parts and returns the serving server.
     async fn supervised(self) -> RiftMcp {
+        tokio::spawn(sample_preparation(
+            Arc::clone(&self.server.published),
+            Arc::clone(&self.server.validation),
+        ));
         let task = tokio::spawn(run_index_supervisor(
             self.watcher,
             self.invalidations,
@@ -1603,6 +1607,35 @@ impl AssembledServer {
         *held = Some(task);
         drop(held);
         self.server
+    }
+}
+
+/// Adds the live preparation file count to the server's rate window each
+/// [`SAMPLE_INTERVAL`] while a preparation is current, so one status request reads a rate.
+/// Ends with the server's cancellation.
+async fn sample_preparation(published: Arc<RwLock<IndexState>>, validation: Arc<IndexValidation>) {
+    let mut tick = tokio::time::interval(crate::validation::SAMPLE_INTERVAL);
+    loop {
+        tokio::select! {
+            () = validation.cancellation.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        let (current, _) = read_published(&published).await.snapshot();
+        if let Some(preparation) = current.preparation.as_ref() {
+            let count = preparation
+                .progress
+                .load(std::sync::atomic::Ordering::Relaxed);
+            validation
+                .preparation_rate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sample(
+                    std::time::Instant::now(),
+                    preparation.total.is_none(),
+                    count,
+                    preparation.total,
+                );
+        }
     }
 }
 
@@ -2021,6 +2054,9 @@ impl RiftMcp {
     }
 
     /// Reads publication progress without capturing files or scheduling a rebuild.
+    ///
+    /// The file count is the preparation's live count, and the request adds it to the
+    /// server's rate window, which [`sample_preparation`] also feeds each second.
     pub(crate) async fn index_status(&self) -> rift_protocol::lock::ServerIndexStatus {
         use rift_protocol::lock::IndexPhase;
         let (current, failure) = read_published(&self.published).await.snapshot();
@@ -2043,18 +2079,24 @@ impl RiftMcp {
             _ if committing || rebuilding => Some(IndexPhase::Publishing),
             _ => None,
         };
-        let rate = preparation.and_then(|progress| {
-            progress
-                .rate
-                .reading(std::time::Instant::now(), progress.total)
+        let counted = preparation.map(|progress| {
+            (
+                progress.progress.load(std::sync::atomic::Ordering::Relaxed),
+                progress.total,
+            )
         });
+        let rate = counted.and_then(|(count, total)| {
+            self.validation
+                .preparation_rate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sample(std::time::Instant::now(), total.is_none(), count, total)
+        });
+        let wide = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
         rift_protocol::lock::ServerIndexStatus {
             indexing: committing || rebuilding || (!failed && preparation.is_some()),
-            prepared: preparation
-                .map(|progress| u64::try_from(progress.prepared).unwrap_or(u64::MAX)),
-            total: preparation
-                .and_then(|progress| progress.total)
-                .map(|total| u64::try_from(total).unwrap_or(u64::MAX)),
+            prepared: counted.map(|(count, _)| wide(count)),
+            total: counted.and_then(|(_, total)| total).map(wide),
             step: None,
             phase,
             files_per_second: rate.map(|rate| rate.files_per_second),

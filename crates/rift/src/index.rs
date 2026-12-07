@@ -255,13 +255,13 @@ pub(super) async fn run(
 /// Reads disk receipts, then takes one bounded status snapshot per live project. The
 /// snapshots run at once, so the command waits one status bound however many servers live.
 async fn info_report(all: bool) -> Result<InfoReport, RiftError> {
-    let root = Path::new(".");
     let home = std::env::home_dir();
     let info = super::update::run_blocking(move || {
+        let root = project_root(Path::new("."));
         if all {
-            index_management::served_info(root, home.as_deref())
+            index_management::served_info(&root, home.as_deref())
         } else {
-            index_management::current_info(root, home.as_deref())
+            index_management::current_info(&root, home.as_deref())
         }
     })
     .await?;
@@ -290,6 +290,15 @@ async fn info_report(all: bool) -> Result<InfoReport, RiftError> {
     }
     report.syncing = report.paths.iter().any(|path| path.syncing);
     Ok(report)
+}
+
+/// The project that holds `folder`: the folder of the configuration that applies there,
+/// which is the first ancestor holding `.git`, else the nearest `rift.toml`.
+fn project_root(folder: &Path) -> std::path::PathBuf {
+    let configuration = rift_server::configuration_file(folder);
+    configuration
+        .parent()
+        .map_or_else(|| folder.to_path_buf(), Path::to_path_buf)
 }
 
 /// How often a sync handed to the serving server reads how far it got.
@@ -876,7 +885,7 @@ impl InfoReport {
                 known(row.symbols),
                 known(row.edges),
                 if row.syncing {
-                    (row.sync_text(), Some(Role::Warning))
+                    (row.sync_text(thousands), Some(Role::Warning))
                 } else {
                     ("idle".to_owned(), None)
                 },
@@ -916,7 +925,7 @@ impl InfoReport {
             }
             if path.syncing {
                 row.push_str(" | ");
-                row.push_str(&path.sync_text());
+                row.push_str(&path.sync_text(|count| count.to_string()));
             }
             lines.push(row);
         }
@@ -937,9 +946,9 @@ impl PathReport {
     }
 
     /// The row's state. While the server reports its phase, the phase with its file
-    /// progress, the recent rate, and the time left at that rate:
-    /// `preparing 512/2,944 files · 38 files/s · ~1m 04s`.
-    fn sync_text(&self) -> String {
+    /// progress, the recent rate, and the time left at that rate, with `number` spelling
+    /// the counts: `preparing 512/2,944 files, 38 files/s, ~1m 04s`.
+    fn sync_text(&self, number: fn(u64) -> String) -> String {
         if !self.syncing {
             return "idle".to_owned();
         }
@@ -953,13 +962,15 @@ impl PathReport {
         });
         let mut parts = vec![match (sync.prepared, sync.total) {
             (Some(prepared), Some(total)) => {
-                format!("{phase} {}/{} files", thousands(prepared), thousands(total))
+                format!("{phase} {}/{} files", number(prepared), number(total))
             }
-            (Some(prepared), None) => format!("{phase} {} files", thousands(prepared)),
+            (Some(prepared), None) => format!("{phase} {} files", number(prepared)),
             (None, _) => phase.to_owned(),
         }];
-        if let Some(rate) = sync.files_per_second {
-            parts.push(format!("{} files/s", thousands(rate)));
+        match sync.files_per_second {
+            Some(0) => parts.push("<1 files/s".to_owned()),
+            Some(rate) => parts.push(format!("{} files/s", number(rate))),
+            None => {}
         }
         if let Some(seconds) = sync.remaining_seconds {
             parts.push(format!("~{}", time_left(seconds)));
@@ -974,7 +985,7 @@ impl PathReport {
                 .to_owned(),
             );
         }
-        parts.join(" · ")
+        parts.join(", ")
     }
 }
 
@@ -1445,7 +1456,7 @@ mod tests {
                 "PATH                 SIZE  SYMBOLS    EDGES  SYNC",
                 "/home/dev/project  9.8 MB   18,234   40,112  idle",
                 "|- docs            2.1 MB    1,204    2,410  idle",
-                "|- tools           2.3 MB  unknown  unknown  preparing 512/2,944 files · 38 files/s · ~1m 04s",
+                "|- tools           2.3 MB  unknown  unknown  preparing 512/2,944 files, 38 files/s, ~1m 04s",
             ]
         );
         assert_eq!(
@@ -1453,7 +1464,7 @@ mod tests {
             [
                 "/home/dev/project | 9.8 MB | 18234 symbols, 40112 edges",
                 "|- docs | 2.1 MB | 1204 symbols, 2410 edges",
-                "|- tools | 2.3 MB | totals unknown | preparing 512/2,944 files · 38 files/s · ~1m 04s",
+                "|- tools | 2.3 MB | totals unknown | preparing 512/2944 files, 38 files/s, ~1m 04s",
             ]
         );
         let document = info.json();
@@ -1463,7 +1474,9 @@ mod tests {
 
     #[test]
     fn sync_cell_reads_the_phase_progress_rate_and_time_left() {
-        let text = |sync: ServerIndexStatus| served("tools", 0, None, Some(sync)).sync_text();
+        let text = |sync: ServerIndexStatus| {
+            served("tools", 0, None, Some(sync)).sync_text(crate::style::thousands)
+        };
         let status = ServerIndexStatus {
             indexing: true,
             prepared: Some(1_204),
@@ -1483,7 +1496,7 @@ mod tests {
                 remaining_seconds: Some(64),
                 ..status
             }),
-            "preparing 512/2,944 files · 38 files/s · ~1m 04s"
+            "preparing 512/2,944 files, 38 files/s, ~1m 04s"
         );
         assert_eq!(
             text(ServerIndexStatus {
@@ -1494,7 +1507,18 @@ mod tests {
                 remaining_seconds: Some(7_499),
                 ..status
             }),
-            "preparing 10/90,000 files · 12 files/s · ~2h 04m"
+            "preparing 10/90,000 files, 12 files/s, ~2h 04m"
+        );
+        assert_eq!(
+            text(ServerIndexStatus {
+                prepared: Some(10),
+                total: Some(20),
+                phase: Some(IndexPhase::Preparing),
+                files_per_second: Some(0),
+                remaining_seconds: Some(12),
+                ..status
+            }),
+            "preparing 10/20 files, <1 files/s, ~12s"
         );
         assert_eq!(
             text(ServerIndexStatus {
@@ -1503,7 +1527,7 @@ mod tests {
                 step: Some(IndexSyncStep::SourcePrepared),
                 ..status
             }),
-            "publishing · source prepared"
+            "publishing, source prepared"
         );
         assert_eq!(
             text(ServerIndexStatus {

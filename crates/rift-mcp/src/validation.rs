@@ -4,7 +4,7 @@
 mod background;
 mod progress_rate;
 
-use progress_rate::PreparationRate;
+pub(crate) use progress_rate::{PreparationSampler, SAMPLE_INTERVAL};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -562,8 +562,9 @@ pub(crate) struct LocalIndexPreparation {
     pub(crate) other_paths: Arc<Vec<ProjectPath>>,
     pub(crate) map_source_paths: Arc<Vec<(ProjectPath, rift_protocol::read::Language)>>,
     pub(crate) map_text_paths: Arc<Vec<ProjectPath>>,
-    /// Recent prepared-file readings, carried from the publication before.
-    pub(crate) rate: PreparationRate,
+    /// The preparation's live file count: files found while discovering, then files
+    /// prepared. It moves per file between publications.
+    pub(crate) progress: Arc<AtomicUsize>,
 }
 
 impl LocalIndexPreparation {
@@ -878,6 +879,8 @@ pub(crate) struct IndexValidation {
     local_views: std::sync::OnceLock<Arc<std::sync::OnceLock<rift_server::LocalSymbolViews>>>,
     /// The watch failures recorded since the last report of their repeats.
     watch_failures: SyncMutex<WatchFailures>,
+    /// The rate window over the current preparation's live file count.
+    pub(crate) preparation_rate: SyncMutex<PreparationSampler>,
 }
 
 /// Owned shutdown handle for the workspace index supervisor.
@@ -1223,6 +1226,7 @@ impl IndexValidation {
                 engines: std::sync::OnceLock::new(),
                 local_views: std::sync::OnceLock::new(),
                 watch_failures: SyncMutex::new(WatchFailures::default()),
+                preparation_rate: SyncMutex::new(PreparationSampler::default()),
             }),
             receiver,
         )
@@ -2429,7 +2433,7 @@ pub(crate) fn empty_workspace_preparation_with_owner(
         other_paths: Arc::new(Vec::new()),
         map_source_paths: Arc::new(Vec::new()),
         map_text_paths: Arc::new(Vec::new()),
-        rate: PreparationRate::default().observed(std::time::Instant::now(), 0),
+        progress: preparation.progress(),
     };
     let published = Arc::new(PublishedWorkspace {
         engine_inventory: Arc::default(),
@@ -4510,6 +4514,7 @@ async fn publish_initial_empty(
     let source_policy_for_publish = Arc::clone(&source_policy);
     let map_source_paths_for_publish = Arc::clone(&map_source_paths);
     let map_text_paths_for_publish = Arc::clone(&map_text_paths);
+    let progress = preparation.progress();
     let lexical = context.lexical.clone();
     let cancellation = validation.cancellation.clone();
     let empty = context
@@ -4526,7 +4531,7 @@ async fn publish_initial_empty(
                     other_paths: Arc::new(Vec::new()),
                     map_source_paths: Arc::clone(&map_source_paths_for_publish),
                     map_text_paths: Arc::clone(&map_text_paths_for_publish),
-                    rate: PreparationRate::default().observed(std::time::Instant::now(), 0),
+                    progress: Arc::clone(&progress),
                 });
                 let candidate = preparation_publication(
                     &root,
@@ -4736,11 +4741,6 @@ fn prepare_initial_batch(
             preparation.advance_to(batch.target, &cancelled)
         }
     }?;
-    let rate = current
-        .preparation
-        .as_ref()
-        .map(|preparation| preparation.rate.clone())
-        .unwrap_or_default();
     drop(current);
     let (captured, mut last) =
         preparation.capture_prepared_paths(&index, &batch.previous_capture, &cancelled)?;
@@ -4766,7 +4766,7 @@ fn prepare_initial_batch(
         other_paths: Arc::new(other_paths),
         map_source_paths: batch.map_source_paths,
         map_text_paths: batch.map_text_paths,
-        rate: rate.observed(std::time::Instant::now(), preparation.prepared()),
+        progress: preparation.progress(),
     });
     let mut candidate = preparation_publication(
         &batch.root,
@@ -13614,7 +13614,7 @@ pub(crate) mod tests {
             other_paths: Arc::default(),
             map_source_paths: Arc::default(),
             map_text_paths: Arc::default(),
-            rate: crate::validation::PreparationRate::default(),
+            progress: Arc::default(),
         };
         let SearchUnavailable::Unavailable {
             reason,

@@ -13,6 +13,7 @@ use std::fs;
 use std::io::Read as _;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator, ParallelSlice};
@@ -1831,6 +1832,8 @@ pub struct WorkspaceIndexPreparation {
     source_position: usize,
     text_position: usize,
     lockfile_position: usize,
+    /// Files found while discovery runs, then files prepared; advanced per file.
+    progress: Arc<AtomicUsize>,
 }
 
 impl fmt::Debug for WorkspaceIndexPreparation {
@@ -1903,7 +1906,15 @@ impl WorkspaceIndexPreparation {
             source_position: 0,
             text_position: 0,
             lockfile_position: 0,
+            progress: Arc::default(),
         })
+    }
+
+    /// The live file count: files found while discovery runs, then files prepared. It
+    /// moves per file, between the publications that [`Self::prepared`] counts.
+    #[must_use]
+    pub fn progress(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.progress)
     }
 
     /// Uses shared content and syntax facts for matching source files.
@@ -1955,13 +1966,15 @@ impl WorkspaceIndexPreparation {
             "discovery runs once per preparation"
         );
         self.read = self.lineage.read(&self.root);
-        self.discovered = Some(discover_cancellable(
+        self.discovered = Some(discover_counted(
             &self.root,
             self.limits,
             visibility,
             &self.language,
+            &self.progress,
             cancelled,
         )?);
+        self.progress.store(self.prepared(), Ordering::Relaxed);
         Ok(self.total().expect("discovery has completed"))
     }
 
@@ -2314,6 +2327,7 @@ impl WorkspaceIndexPreparation {
             self.snapshot(previous, target == total)
         })();
         self.discovered = Some(paths);
+        self.progress.store(self.prepared(), Ordering::Relaxed);
         advanced
     }
 
@@ -2331,7 +2345,7 @@ impl WorkspaceIndexPreparation {
             &mut self.workspace_bytes,
             None,
             &self.content_cache,
-            cancelled,
+            (&self.progress, cancelled),
         );
         self.source_position += batch_completed(&completed);
         completed.map(|_| ()).map_err(|(_, error)| error)
@@ -2349,7 +2363,7 @@ impl WorkspaceIndexPreparation {
             &paths.text[self.text_position..end],
             (self.limits, &self.read),
             &mut self.workspace_bytes,
-            cancelled,
+            (&self.progress, cancelled),
         );
         self.text_position += batch_completed(&completed);
         completed.map(|_| ()).map_err(|(_, error)| error)
@@ -2367,7 +2381,7 @@ impl WorkspaceIndexPreparation {
             &paths.lockfiles[self.lockfile_position..end],
             (self.limits, &self.read),
             &mut self.workspace_bytes,
-            cancelled,
+            (&self.progress, cancelled),
         );
         self.lockfile_position += batch_completed(&completed);
         completed.map(|_| ()).map_err(|(_, error)| error)
@@ -2640,7 +2654,7 @@ impl IndexContents {
                 workspace_bytes,
                 previous,
                 content_cache,
-                cancelled,
+                (&AtomicUsize::new(0), cancelled),
             )
             .map_err(|(_, error)| error)?;
         }
@@ -2659,20 +2673,22 @@ impl IndexContents {
         workspace_bytes: &mut usize,
         previous: Option<&WorkspaceIndex>,
         content_cache: &WorkspaceContentCache,
-        cancelled: &(dyn Fn() -> bool + Sync),
+        (files_read, cancelled): (&AtomicUsize, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
         let read: Vec<Result<IndexRead<ParsedSource>, RiftError>> = sources
             .par_iter()
             .map(|(path, provider)| {
                 check_cancelled(cancelled)?;
-                ParsedSource::read(
+                let parsed = ParsedSource::read(
                     root,
                     path,
                     *provider,
                     (limits, read),
                     previous,
                     content_cache,
-                )
+                );
+                files_read.fetch_add(1, Ordering::Relaxed);
+                parsed
             })
             .collect();
         let mut completed = 0;
@@ -2719,8 +2735,14 @@ impl IndexContents {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
         for batch in texts.chunks(SOURCE_BATCH_FILES) {
-            self.hold_read_texts_progress(root, batch, limits, workspace_bytes, cancelled)
-                .map_err(|(_, error)| error)?;
+            self.hold_read_texts_progress(
+                root,
+                batch,
+                limits,
+                workspace_bytes,
+                (&AtomicUsize::new(0), cancelled),
+            )
+            .map_err(|(_, error)| error)?;
         }
         Ok(())
     }
@@ -2731,13 +2753,15 @@ impl IndexContents {
         texts: &[PathBuf],
         (limits, read): (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
-        cancelled: &(dyn Fn() -> bool + Sync),
+        (files_read, cancelled): (&AtomicUsize, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
         let read: Vec<Result<IndexRead<TextSourceFile>, RiftError>> = texts
             .par_iter()
             .map(|path| {
                 check_cancelled(cancelled)?;
-                catalog_file(root, path, limits, read)
+                let file = catalog_file(root, path, limits, read);
+                files_read.fetch_add(1, Ordering::Relaxed);
+                file
             })
             .collect();
         let mut completed = 0;
@@ -2776,9 +2800,15 @@ impl IndexContents {
         workspace_bytes: &mut usize,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
-        self.hold_read_lockfiles_progress(root, lockfiles, limits, workspace_bytes, cancelled)
-            .map(|_| ())
-            .map_err(|(_, error)| error)
+        self.hold_read_lockfiles_progress(
+            root,
+            lockfiles,
+            limits,
+            workspace_bytes,
+            (&AtomicUsize::new(0), cancelled),
+        )
+        .map(|_| ())
+        .map_err(|(_, error)| error)
     }
 
     fn hold_read_lockfiles_progress(
@@ -2787,10 +2817,11 @@ impl IndexContents {
         lockfiles: &[PathBuf],
         (limits, read): (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
-        cancelled: &(dyn Fn() -> bool + Sync),
+        (files_read, cancelled): (&AtomicUsize, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
         let mut completed = 0;
         for path in lockfiles {
+            files_read.fetch_add(1, Ordering::Relaxed);
             if let Err(error) = check_cancelled(cancelled) {
                 return Err((completed, error));
             }
@@ -6730,6 +6761,25 @@ fn discover_cancellable(
     language: &WorkspaceLanguagePolicy,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<DiscoveredPaths, RiftError> {
+    discover_counted(
+        root,
+        limits,
+        visibility,
+        language,
+        &AtomicUsize::new(0),
+        cancelled,
+    )
+}
+
+/// [`discover_cancellable`], advancing `found` per selected file the walk yields.
+fn discover_counted(
+    root: &Path,
+    limits: WorkspaceIndexLimits,
+    visibility: &SourceVisibility,
+    language: &WorkspaceLanguagePolicy,
+    found: &AtomicUsize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<DiscoveredPaths, RiftError> {
     let matcher = Arc::new(PathMatcher::build_with_force_include(
         root,
         visibility.include(),
@@ -6764,7 +6814,11 @@ fn discover_cancellable(
         {
             return Ok(None);
         }
-        language.classifies(path)
+        let class = language.classifies(path);
+        if matches!(class, Ok(Some(_))) {
+            found.fetch_add(1, Ordering::Relaxed);
+        }
+        class
     })?;
     for (path, class) in selected {
         discovered.admit_classified(limits.files_max, &path, class, language)?;
@@ -9552,6 +9606,39 @@ mod tests {
             .discover(&visibility, &|| false)
             .expect("selected paths");
         (directory, preparation, total)
+    }
+
+    #[test]
+    fn live_progress_counts_found_files_then_each_prepared_file() {
+        let (directory, mut preparation, total) = prepared_fixture();
+        let root = canonical_root(directory.path()).expect("root");
+        let language = WorkspaceLanguagePolicy::build(
+            &root,
+            &LanguageFileSelections::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("language policy");
+        let found = AtomicUsize::new(0);
+        discover_counted(
+            &root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &language,
+            &found,
+            &|| false,
+        )
+        .expect("selected paths");
+        assert_eq!(found.load(Ordering::Relaxed), total);
+        let progress = preparation.progress();
+        assert_eq!(
+            progress.load(Ordering::Relaxed),
+            0,
+            "preparation counts anew"
+        );
+        for target in [100, 300, SOURCE_BATCH_FILES + 1, total] {
+            preparation.advance_to(target, &|| false).expect("prepared");
+            assert_eq!(progress.load(Ordering::Relaxed), target);
+        }
     }
 
     fn assert_empty_and_selected(preparation: &WorkspaceIndexPreparation, total: usize) {
