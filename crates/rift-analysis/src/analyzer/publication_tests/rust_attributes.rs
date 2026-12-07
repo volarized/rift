@@ -6,11 +6,17 @@ use rift_protocol::read::EdgeKind;
 use rift_syntax::ShippedLanguage;
 
 use super::fixture;
-use crate::{ExactPackageInput, ExactPackageLimits, PackageAnalyzer, PackageSource};
+use crate::{
+    ExactPackageInput, ExactPackageLimits, PackageAnalysis, PackageAnalyzer, PackageSource,
+};
 
 const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
 
 fn analyze(files: &[(&str, &str)]) -> PackagePublication {
+    analyze_files(files).into_parts().0
+}
+
+fn analyze_files(files: &[(&str, &str)]) -> PackageAnalysis {
     let package = fixture::identity();
     let owner = package.namespace().expect("package owner");
     let language = fixture::language(ShippedLanguage::Rust);
@@ -34,10 +40,7 @@ fn analyze(files: &[(&str, &str)]) -> PackagePublication {
         .expect("bounded package input")
         .with_framework_context(&metadata, &[])
         .expect("captured Cargo manifest");
-    PackageAnalyzer::analyze(input, 1)
-        .expect("admitted Rust package")
-        .into_parts()
-        .0
+    PackageAnalyzer::analyze(input, 1).expect("admitted Rust package")
 }
 
 /// Local declarations of `function` as `(start, end, symbol)` rows.
@@ -794,5 +797,64 @@ fn package_rust_cross_file_shadowing_keeps_the_same_explicit_locals() {
         let result = analyze(&files);
         let owner = format!("{ROOT}/child#choose");
         assert_eq!(relative(&result, &owner, 0), expected, "{files:?}");
+    }
+}
+
+#[test]
+fn package_rust_shared_projections_keep_the_same_shadowed_explicit_locals() {
+    let body = "#[test]\npub fn choose(x: u8) -> u8 {\n    let z = x;\n    let mut y = z;\n    let mut y = y;\n    y\n}\n";
+    let primary = analyze(&[
+        (
+            "src/lib.rs",
+            "#[macro_use] extern crate custom;\n#[path = \"shared.rs\"]\npub mod left;\n",
+        ),
+        ("src/shared.rs", body),
+    ]);
+    let expected = relative(&primary, &format!("{ROOT}/left#choose"), 0)[0].clone();
+    let first = at(body, "y = z");
+    let second = at(body, "y = y");
+    assert_eq!(
+        expected,
+        [
+            (first, first + 1, "/y%23explicit0".to_owned()),
+            (second, second + 1, "/y%23explicit1".to_owned()),
+        ]
+    );
+    let (_, files, _, _) = analyze_files(&[
+        (
+            "src/lib.rs",
+            "#[macro_use] extern crate custom;\n#[path = \"shared.rs\"]\npub mod left;\n#[path = \"shared.rs\"]\npub mod right;\n",
+        ),
+        ("src/shared.rs", body),
+    ])
+    .into_parts();
+    let shared = files
+        .iter()
+        .find(|file| file.file().path().as_str() == "src/shared.rs")
+        .expect("shared source");
+    assert_eq!(shared.shared_rust_placements.len(), 2);
+    for placement in &shared.shared_rust_placements {
+        let owner = format!("{}#choose", placement.module().expect("module owner"));
+        let mut actual = shared
+            .file()
+            .syntax()
+            .symbols()
+            .iter()
+            .filter(|symbol| symbol.is_rust_local_binding())
+            .filter_map(|symbol| {
+                let identity = placement.logical_identity_for_symbol(symbol)?;
+                Some((
+                    symbol.item_range.start,
+                    symbol.item_range.end,
+                    identity
+                        .as_str()
+                        .strip_prefix(&owner)
+                        .expect("owned local")
+                        .to_owned(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        actual.sort();
+        assert_eq!(actual, expected, "{owner}");
     }
 }

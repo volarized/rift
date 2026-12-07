@@ -136,7 +136,7 @@ pub(super) fn prepare(
     let Some(shared_rust_modules) = routes.projections(
         input,
         (&inventory, &originals, &assigned),
-        &configurations,
+        (&configurations, &crate_preludes),
         &admitted,
     ) else {
         return super::PreparedModule::default();

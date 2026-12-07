@@ -6,7 +6,7 @@ use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::identity::SymbolNamespace;
 use rift_syntax::{ByteRange, RustModulePath, RustSymbolKind};
 
-use super::{ChildModulePath, file_anchors, module_identity, source_is_valid};
+use super::{ChildModulePath, crate_prelude, file_anchors, module_identity, source_is_valid};
 use crate::analyzer::module::SelectedFile;
 use crate::{EnclosingDefinitions, ModulePlacementInput};
 
@@ -106,7 +106,10 @@ impl Routes {
             &BTreeMap<&str, &str>,
             &BTreeMap<String, Vec<String>>,
         ),
-        configurations: &super::configuration::Configurations<'_>,
+        (configurations, crate_preludes): (
+            &super::configuration::Configurations<'_>,
+            &BTreeMap<String, rift_syntax::RustPreludeMacros>,
+        ),
         admitted: &BTreeMap<String, Option<bool>>,
     ) -> Option<BTreeMap<String, Vec<SharedRustModule>>> {
         if !self.alternatives.is_empty()
@@ -164,7 +167,7 @@ impl Routes {
                     input,
                     file.syntax,
                     &scope,
-                    (&BTreeSet::new(), rift_syntax::RustPreludeMacros::NONE),
+                    (&BTreeSet::new(), crate_prelude(crate_preludes, &scope)),
                 );
                 placed.push(SharedRustModule {
                     module: module_identity(input, &scope)?,
