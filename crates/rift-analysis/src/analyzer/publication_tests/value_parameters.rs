@@ -1,0 +1,337 @@
+//! Value parameters of ordinary functions published in their function scope.
+
+use super::*;
+use rift_protocol::read::EdgeKind;
+use rift_syntax::ShippedLanguage;
+
+const RUST: &str = concat!(
+    "pub fn choose(parameter: u16) -> u16 {\n",
+    "    let local = parameter;\n",
+    "    let nested = { let local = 7u16; local };\n",
+    "    local + nested\n",
+    "}\n",
+    "pub fn alternate(parameter: u8) -> u8 { parameter }\n",
+);
+const PYTHON: &str = concat!(
+    "def choose(parameter: int) -> int:\n",
+    "    local = parameter\n",
+    "    def nested() -> int:\n",
+    "        local = 7\n",
+    "        return local\n",
+    "    return local + nested()\n",
+    "def alternate(parameter: int) -> int:\n",
+    "    return parameter\n",
+);
+const TYPESCRIPT: &str = concat!(
+    "export function choose<Value>(parameter: Value): Value {\n",
+    "  const local = parameter;\n",
+    "  { const local = parameter; void local; }\n",
+    "  return local;\n",
+    "}\n",
+    "export function alternate(parameter: number): number { return parameter; }\n",
+);
+
+/// One read row: reading scope, read target, and the written span.
+type Read = (String, String, u64, u64);
+
+fn publication(shipped: ShippedLanguage, path: &str, source: &str) -> PackagePublication {
+    let metadata = (shipped == ShippedLanguage::TypeScript).then_some((
+        "package.json",
+        r#"{"name":"beacon","version":"1.0.0","types":"index.ts"}"#,
+    ));
+    fixture::package_result_with_metadata(shipped, vec![(path, source)], None, metadata)
+        .expect("admitted package")
+        .publication()
+        .clone()
+}
+
+/// The `occurrence`-th written identifier `spelling`, as a byte span.
+fn site(source: &str, spelling: &str, occurrence: usize) -> (u64, u64) {
+    let start = source
+        .match_indices(spelling)
+        .filter(|(offset, _)| {
+            let before = source[..*offset].chars().next_back();
+            let after = source[*offset + spelling.len()..].chars().next();
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+        })
+        .nth(occurrence)
+        .expect("written token")
+        .0;
+    let start = u64::try_from(start).expect("offset");
+    (
+        start,
+        start + u64::try_from(spelling.len()).expect("length"),
+    )
+}
+
+fn read(module: &str, from: &str, to: &str, (start, end): (u64, u64)) -> Read {
+    (
+        format!("{module}#{from}"),
+        format!("{module}#{to}"),
+        start,
+        end,
+    )
+}
+
+fn reads(publication: &PackagePublication) -> BTreeSet<Read> {
+    publication
+        .edges
+        .iter()
+        .filter(|edge| edge.kinds == [EdgeKind::Reads])
+        .map(|edge| {
+            let range = &edge.occurrence.as_ref().expect("written read").range;
+            (
+                edge.from.as_str().to_owned(),
+                edge.to.as_str().to_owned(),
+                range.start,
+                range.end,
+            )
+        })
+        .collect()
+}
+
+/// Asserts each `(symbol, span)` is one physical parameter declaration and
+/// returns the published parameter identities.
+fn parameters(
+    publication: &PackagePublication,
+    module: &str,
+    expected: &[(&str, (u64, u64))],
+) -> BTreeSet<String> {
+    for (relative, (start, end)) in expected {
+        let symbol = format!("{module}#{relative}");
+        let declarations = publication
+            .declarations
+            .iter()
+            .filter(|declaration| declaration.symbol.as_str() == symbol)
+            .map(|declaration| {
+                (
+                    declaration.range.start,
+                    declaration.range.end,
+                    declaration.source.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(declarations, [(*start, *end, "parameter")], "{symbol}");
+        assert!(
+            publication.objects.iter().any(|object| {
+                object.fqdn.as_ref().is_some_and(|id| id.as_str() == symbol)
+                    && object.kinds.contains(&SymbolKind::Parameter)
+            }),
+            "{symbol}"
+        );
+    }
+    let identities = expected
+        .iter()
+        .map(|(relative, _)| format!("{module}#{relative}"))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(identities.len(), expected.len(), "separate identities");
+    identities
+}
+
+#[test]
+fn package_rust_value_parameters_bind_their_reads_per_function() {
+    let module = "rift://symbol/cargo/beacon/~/rust/beacon";
+    let result = publication(ShippedLanguage::Rust, "src/lib.rs", RUST);
+    let choose = "choose/parameter%23parameter0";
+    let alternate = "alternate/parameter%23parameter0";
+    parameters(
+        &result,
+        module,
+        &[
+            (choose, site(RUST, "parameter", 0)),
+            (alternate, site(RUST, "parameter", 2)),
+        ],
+    );
+    let expected = BTreeSet::from([
+        read(module, "choose", choose, site(RUST, "parameter", 1)),
+        read(module, "choose", "choose/local%231", site(RUST, "local", 2)),
+        read(module, "choose", "choose/local%230", site(RUST, "local", 3)),
+        read(
+            module,
+            "choose",
+            "choose/nested%230",
+            site(RUST, "nested", 1),
+        ),
+        read(module, "alternate", alternate, site(RUST, "parameter", 3)),
+    ]);
+    assert_eq!(reads(&result), expected);
+}
+
+#[test]
+fn package_python_value_parameters_bind_their_reads_per_function() {
+    let module = "rift://symbol/pypi/beacon/~/python/pkg";
+    let result = publication(ShippedLanguage::Python, "pkg/__init__.py", PYTHON);
+    parameters(
+        &result,
+        module,
+        &[
+            ("choose/parameter", site(PYTHON, "parameter", 0)),
+            ("alternate/parameter", site(PYTHON, "parameter", 2)),
+        ],
+    );
+    let expected = BTreeSet::from([
+        read(
+            module,
+            "choose",
+            "choose/parameter",
+            site(PYTHON, "parameter", 1),
+        ),
+        read(
+            module,
+            "choose/nested",
+            "choose/nested/local",
+            site(PYTHON, "local", 2),
+        ),
+        read(module, "choose", "choose/local", site(PYTHON, "local", 3)),
+        read(
+            module,
+            "alternate",
+            "alternate/parameter",
+            site(PYTHON, "parameter", 3),
+        ),
+    ]);
+    assert_eq!(reads(&result), expected);
+}
+
+#[test]
+fn package_typescript_value_parameters_bind_their_reads_per_function() {
+    let module = "rift://symbol/npm/beacon/~/typescript/beacon";
+    let result = publication(ShippedLanguage::TypeScript, "index.ts", TYPESCRIPT);
+    parameters(
+        &result,
+        module,
+        &[
+            ("choose/parameter", site(TYPESCRIPT, "parameter", 0)),
+            ("alternate/parameter", site(TYPESCRIPT, "parameter", 3)),
+        ],
+    );
+    let all = reads(&result);
+    let expected = BTreeSet::from([
+        read(
+            module,
+            "choose",
+            "choose/parameter",
+            site(TYPESCRIPT, "parameter", 1),
+        ),
+        read(
+            module,
+            "choose",
+            "choose/parameter",
+            site(TYPESCRIPT, "parameter", 2),
+        ),
+        read(
+            module,
+            "alternate",
+            "alternate/parameter",
+            site(TYPESCRIPT, "parameter", 4),
+        ),
+    ]);
+    let mut expected = expected;
+    expected.insert(read(
+        module,
+        "choose",
+        "choose/local%231",
+        site(TYPESCRIPT, "local", 2),
+    ));
+    expected.insert(read(
+        module,
+        "choose",
+        "choose/local%230",
+        site(TYPESCRIPT, "local", 3),
+    ));
+    assert_eq!(all, expected);
+}
+
+#[test]
+fn package_ecmascript_lexical_locals_bind_innermost_reads() {
+    const SOURCE: &str = concat!(
+        "export function choose() {\n",
+        "  let local = 1;\n",
+        "  { const local = 2; void local; { let local = 3; void local; } void local; }\n",
+        "  void local;\n",
+        "  let i = 9; for (let i = 0; i < 2; i++) { void i; } void i;\n",
+        "  let e = 1; try {} catch (e) { void e; } void e;\n",
+        "  var shared = 1; { var shared = 2; void shared; } void shared;\n",
+        "}\n",
+    );
+    for (shipped, language, path, selector) in [
+        (
+            ShippedLanguage::TypeScript,
+            "typescript",
+            "index.ts",
+            "types",
+        ),
+        (
+            ShippedLanguage::TypeScriptTsx,
+            "typescript:tsx",
+            "index.tsx",
+            "types",
+        ),
+        (
+            ShippedLanguage::JavaScript,
+            "javascript",
+            "index.mjs",
+            "main",
+        ),
+    ] {
+        let metadata = format!(
+            r#"{{"name":"beacon","version":"1.0.0","type":"module","{selector}":"./{path}"}}"#
+        );
+        let result = fixture::package_result_with_metadata(
+            shipped,
+            vec![(path, SOURCE)],
+            None,
+            Some(("package.json", &metadata)),
+        )
+        .expect("admitted lexical bindings")
+        .publication()
+        .clone();
+        result.validate_facts().expect("valid lexical publication");
+        let module = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+        let expected = [
+            ("local", 2, "local%231"),
+            ("local", 4, "local%232"),
+            ("local", 5, "local%231"),
+            ("local", 6, "local%230"),
+            ("i", 2, "i%231"),
+            ("i", 3, "i%231"),
+            ("i", 4, "i%231"),
+            ("i", 5, "i%230"),
+            ("e", 2, "e%231"),
+            ("e", 3, "e%230"),
+            ("shared", 2, "shared"),
+            ("shared", 3, "shared"),
+        ]
+        .map(|(name, occurrence, target)| {
+            read(
+                &module,
+                "choose",
+                &format!("choose/{target}"),
+                site(SOURCE, name, occurrence),
+            )
+        })
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+        assert_eq!(reads(&result), expected, "{path}");
+        let local_declarations = result
+            .declarations
+            .iter()
+            .filter(|row| {
+                row.symbol
+                    .as_str()
+                    .starts_with(&format!("{module}#choose/local"))
+            })
+            .map(|row| (row.symbol.as_str().to_owned(), row.source.as_str()))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            local_declarations,
+            BTreeSet::from([
+                (format!("{module}#choose/local%230"), "local = 1"),
+                (format!("{module}#choose/local%231"), "local = 2"),
+                (format!("{module}#choose/local%232"), "local = 3"),
+            ]),
+            "{path}"
+        );
+    }
+}

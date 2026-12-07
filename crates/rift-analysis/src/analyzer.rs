@@ -160,7 +160,9 @@ impl AnalyzedFile {
     /// The grammar kind of the item syntax element of the declaration bound at `range`; absent when
     /// the syntax provider names none.
     fn item_kind(&self, range: rift_core::SourceRange, qualified_name: &str) -> Option<String> {
-        if matches!(qualified_name, "." | "..") && self.file.syntax().language().name == "rust" {
+        if rift_syntax::RustSourceModule::parse(qualified_name).is_some()
+            && self.file.syntax().language().name == "rust"
+        {
             return Some(RustGrammarSyntaxKind::SourceFile.as_str().to_owned());
         }
         let key = (range.start(), range.end());
@@ -1264,13 +1266,13 @@ fn place_namespace(
         {
             place_rust_module_source(held, module);
         }
-        if let Some(methods) = namespace.rust_macro_methods.remove(path.as_str()) {
+        if let Some(methods) = namespace.rust_macro_items.remove(path.as_str()) {
             held.item_kinds.extend(item_kinds(&methods));
             let facts = held
                 .placed_syntax
                 .take()
                 .map_or_else(|| held.file.syntax().clone(), |facts| *facts);
-            held.placed_syntax = Some(Box::new(facts.with_rust_macro_methods(methods)));
+            held.placed_syntax = Some(Box::new(facts.with_rust_macro_items(methods)));
         }
         held.shared_rust_placements = namespace
             .shared_rust_modules

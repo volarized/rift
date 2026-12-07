@@ -29,7 +29,9 @@ mod rust_guard;
 mod rust_implementations;
 mod rust_local_bindings;
 mod rust_root_imports;
+mod rust_thread_locals;
 mod stub_wheels;
+mod value_parameters;
 
 fn publication(
     files: &[(&str, &str)],

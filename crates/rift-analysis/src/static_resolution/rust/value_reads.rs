@@ -268,3 +268,14 @@ fn value_constructor(target: Target<'_>) -> bool {
             == Some(&b'(')
     })
 }
+
+impl<'source> File<'source> {
+    pub(in crate::static_resolution) fn rust_macro_statics(
+        &self,
+    ) -> impl Iterator<Item = &'source rift_syntax::SyntaxSymbol> {
+        self.document.facts.symbols().iter().filter(|symbol| {
+            RustSymbolKind::Static.matches(symbol.kind)
+                && symbol.name_range == Some(symbol.item_range)
+        })
+    }
+}

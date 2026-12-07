@@ -578,3 +578,47 @@ fn test_rust_self_cast_operand_records_receiver_read() {
         "self cast operand must record a receiver read"
     );
 }
+
+#[test]
+fn test_rust_value_paths_record_receivers_and_operands_once() {
+    let path = ProjectPath::new("src/lib.rs").expect("path");
+    let source = "fn read() { VALUE.get(); crate::VALUE.get(); VALUE + OTHER; crate::VALUE - crate::OTHER; -VALUE; -crate::VALUE; }";
+    let document = RustSyntaxProvider::default()
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text: source,
+            },
+            SyntaxLimits::default(),
+        )
+        .expect("syntax");
+    let facts = document.facts().static_facts().expect("static facts");
+    let reads = facts.rust_value_reads();
+    let expected = [
+        "VALUE",
+        "crate::VALUE",
+        "VALUE",
+        "OTHER",
+        "crate::VALUE",
+        "crate::OTHER",
+        "VALUE",
+        "crate::VALUE",
+    ];
+    let mut offset = 0;
+    let expected = expected.map(|text| {
+        let start = offset + source[offset..].find(text).expect("value path");
+        offset = start + text.len();
+        (
+            u64::try_from(start).expect("start"),
+            u64::try_from(offset).expect("end"),
+            false,
+        )
+    });
+    assert_eq!(
+        reads
+            .iter()
+            .map(|read| (read.range.start, read.range.end, read.pattern))
+            .collect::<Vec<_>>(),
+        expected
+    );
+}

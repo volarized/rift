@@ -252,7 +252,7 @@ impl SyntaxSymbol {
     #[must_use]
     pub fn is_rust_library_root(&self) -> bool {
         RustSymbolKind::Module.matches(self.kind)
-            && self.qualified_name == "."
+            && crate::RustSourceModule::LibraryRoot.matches(&self.qualified_name)
             && self.syntax_element_kind == Some(RustGrammarSyntaxKind::SourceFile.as_str())
     }
 
@@ -260,7 +260,7 @@ impl SyntaxSymbol {
     #[must_use]
     pub fn is_rust_module_source(&self) -> bool {
         RustSymbolKind::Module.matches(self.kind)
-            && self.qualified_name == ".."
+            && crate::RustSourceModule::ModuleSource.matches(&self.qualified_name)
             && self.syntax_element_kind == Some(RustGrammarSyntaxKind::SourceFile.as_str())
     }
 
@@ -978,16 +978,16 @@ impl SyntaxFacts {
     /// the complete source bytes and hold no parse error or omitted declaration.
     #[must_use]
     pub fn with_rust_library_root(mut self, name: &str, source: &str) -> Option<Self> {
-        let root = self.rust_source_module(name, source, ".")?;
+        let root = self.rust_source_module(name, source, crate::RustSourceModule::LibraryRoot)?;
         self.symbols.insert(0, root);
         Some(self)
     }
 
-    /// Adds checked authored Rust macro method names after other syntax declarations.
+    /// Adds checked authored Rust macro items after other syntax declarations.
     ///
-    /// The caller establishes the selected macro arm and the admitted inherent owner.
+    /// The caller establishes the selected macro and the admitted declaration owner.
     #[must_use]
-    pub fn with_rust_macro_methods(mut self, methods: Vec<SyntaxSymbol>) -> Self {
+    pub fn with_rust_macro_items(mut self, methods: Vec<SyntaxSymbol>) -> Self {
         self.symbols.extend(methods);
         self.symbols.sort_by_key(|symbol| symbol.item_range.start);
         self
@@ -1002,7 +1002,8 @@ impl SyntaxFacts {
         path: &ProjectPath,
         source: &str,
     ) -> Option<Arc<Self>> {
-        let symbol = self.rust_source_module(name, source, "..")?;
+        let symbol =
+            self.rust_source_module(name, source, crate::RustSourceModule::ModuleSource)?;
         let mut facts = SyntaxDocument::empty(self.language.clone(), path.clone()).into_facts();
         Arc::get_mut(&mut facts)?.symbols.push(symbol);
         Some(facts)
@@ -1012,7 +1013,7 @@ impl SyntaxFacts {
         &self,
         name: &str,
         source: &str,
-        qualified: &str,
+        qualified: crate::RustSourceModule,
     ) -> Option<SyntaxSymbol> {
         if self.language.name != "rust"
             || self.has_errors
@@ -1028,7 +1029,7 @@ impl SyntaxFacts {
         };
         Some(SyntaxSymbol {
             declaration_ordinal: 0,
-            qualified_name: qualified.to_owned(),
+            qualified_name: qualified.as_str().to_owned(),
             container: None,
             name: name.to_owned(),
             kind: RustSymbolKind::Module.as_str(),

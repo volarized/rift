@@ -35,10 +35,8 @@ pub(super) fn retain(
             continue;
         };
         for symbol in file.syntax.symbols() {
-            if matches!(
-                symbol.kind,
-                RustSymbolKind::STRUCT | RustSymbolKind::ENUM | RustSymbolKind::UNION
-            ) && let Some(identity) = anchors.get(&symbol.qualified_name)
+            if RustSymbolKind::nominal(symbol.kind)
+                && let Some(identity) = anchors.get(&symbol.qualified_name)
             {
                 nominal.insert(identity.clone());
             }
@@ -89,10 +87,11 @@ pub(super) fn retain(
                     public_methods.insert(method.qualified_name.clone());
                 }
             }
-            prepared.rust_macro_methods.insert(
-                file.path.as_str().to_owned(),
-                methods.into_iter().map(|(symbol, _)| symbol).collect(),
-            );
+            prepared
+                .rust_macro_items
+                .entry(file.path.as_str().to_owned())
+                .or_default()
+                .extend(methods.into_iter().map(|(symbol, _)| symbol));
         }
     }
 }

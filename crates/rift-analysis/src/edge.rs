@@ -269,6 +269,14 @@ impl UnitDefinitions {
         let mut by_unit: BTreeMap<SourceUnitId, Vec<(u64, u64, SymbolFqdn)>> = BTreeMap::new();
         let mut namespaces = BTreeMap::<SourceUnitId, (SymbolFqdn, usize)>::new();
         let mut declared_edge_modules = BTreeMap::<SourceUnitId, SymbolFqdn>::new();
+        let rust = rift_syntax::ShippedLanguage::Rust.language();
+        // A Rust source module shares its record with the `mod` item of its parent file,
+        // so only its own whole-file contribution is classified as the module.
+        let rust_source_module = |facts: &rift_core::PortableSymbolFacts| {
+            facts.language() == &rust
+                && rift_syntax::RustSymbolKind::Module.matches(&facts.kind().0)
+                && rift_syntax::RustSourceModule::parse(facts.qualified_name()).is_some()
+        };
         for position in positions {
             let Some((_, Some(identity))) = graph.record_state(position) else {
                 continue;
@@ -276,13 +284,13 @@ impl UnitDefinitions {
             // The module classification and parent identity belong to the entire record.
             let contributions = graph.record_member_facts(position);
             let mut declared = None;
-            for binding in contributions
+            for (binding, facts) in contributions
                 .clone()
-                .filter_map(|(binding, _)| binding)
-                .filter(|binding| units.is_none_or(|units| units.contains(binding.unit())))
+                .filter_map(|(binding, facts)| Some((binding?, facts)))
+                .filter(|(binding, _)| units.is_none_or(|units| units.contains(binding.unit())))
             {
                 let range = binding.range();
-                let is_module = declared.get_or_insert_with(|| {
+                let python_module = *declared.get_or_insert_with(|| {
                     contributions
                         .clone()
                         .filter_map(|(_, facts)| facts)
@@ -290,9 +298,10 @@ impl UnitDefinitions {
                             facts.language().name == "python" && facts.kind().0 == "module"
                         })
                 });
-                if *is_module {
+                if python_module || facts.is_some_and(rust_source_module) {
                     // The module owns occurrences outside its declarations. An exact
-                    // declaration keeps its owner when its range covers the whole unit.
+                    // declaration keeps its owner when its range covers the whole unit,
+                    // such as a Rust function written as the whole source file.
                     declared_edge_modules.insert(binding.unit().clone(), identity.clone());
                     continue;
                 }

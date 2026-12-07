@@ -155,6 +155,14 @@ impl RustSymbolKind {
         self.as_str() == text
     }
 
+    /// Whether `text` is the kind word of a nominal type, one an inherent `impl` names.
+    #[must_use]
+    pub fn nominal(text: &str) -> bool {
+        [Self::Struct, Self::Enum, Self::Union, Self::ExternType]
+            .iter()
+            .any(|kind| kind.matches(text))
+    }
+
     /// Portable kinds for this kind, before visibility adds `Public`.
     fn kinds(self) -> Vec<SymbolKind> {
         match self {
@@ -214,6 +222,43 @@ impl RustSymbolKind {
             | Self::LifetimeParameter
             | Self::ConstParameter => None,
         }
+    }
+}
+
+/// Qualified name of a whole-file Rust module declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray)]
+pub enum RustSourceModule {
+    /// The source root of a selected Cargo library.
+    LibraryRoot,
+    /// The checked source file of an out-of-line module.
+    ModuleSource,
+}
+
+impl RustSourceModule {
+    /// The qualified name this declaration carries.
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LibraryRoot => ".",
+            Self::ModuleSource => "..",
+        }
+    }
+
+    /// Parses the qualified name of a whole-file module declaration.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::VARIANTS
+            .iter()
+            .copied()
+            .find(|module| module.matches(text))
+    }
+
+    /// Compares one qualified name without classifying unrelated text.
+    #[must_use]
+    #[inline]
+    pub fn matches(self, text: &str) -> bool {
+        self.as_str() == text
     }
 }
 
@@ -322,7 +367,7 @@ grammar_kinds! {
     /// `type_item` declaration.
     TypeItem => "type_item",
     /// Opaque type under an extern block.
-    ExternTypeItem => "extern_type_item",
+    ExternTypeItem(EXTERN_TYPE_ITEM) => "extern_type_item",
     /// `visibility_modifier` marker on one declaration.
     VisibilityModifier => "visibility_modifier",
     /// `field_declaration`: one named field.

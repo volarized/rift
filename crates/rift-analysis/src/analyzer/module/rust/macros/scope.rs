@@ -104,12 +104,14 @@ impl<'a> Tokens<'a> {
             if within_module(&isolated, *range) {
                 continue;
             }
+            if let Some(bare) = thread_local_statics(&result.range(*range)?, result.depth)
+                && (children.is_none() || !bare)
+            {
+                result.pending.0.push(*range);
+                continue;
+            }
             if children.is_none() {
-                if thread_local_statics(&result.range(*range)?, result.depth).is_some() {
-                    result.pending.0.push(*range);
-                } else {
-                    result.complete = false;
-                }
+                result.complete = false;
                 continue;
             }
             result.invocation_names(*range, selected)?;
@@ -284,7 +286,7 @@ impl<'a> Tokens<'a> {
             if self.inert_item(range) || invoked.contains(&range) {
                 continue;
             }
-            if imported && standard_thread_local_import(&input) {
+            if imported.contains(&range) {
                 continue;
             }
             if name.is_some() && super::invocation_name(child.source, range) == name {
@@ -299,7 +301,7 @@ impl<'a> Tokens<'a> {
                 self.outward_item(&input, scope, library, &mut bindings)?;
             }
         }
-        if imported {
+        if !imported.is_empty() {
             // The checked import must be the only `thread_local` binding of the module.
             if !invoked.is_empty() && bindings.contains(RustMacroName::THREAD_LOCAL) {
                 return None;
@@ -307,6 +309,20 @@ impl<'a> Tokens<'a> {
             bindings.insert(RustMacroName::THREAD_LOCAL.to_owned());
         }
         (!name.is_some_and(|name| bindings.contains(name))).then_some(bindings)
+    }
+
+    pub(super) fn verified_thread_locals(
+        &mut self,
+        child: &SelectedFile<'_>,
+        scope: &Scope,
+        library: bool,
+    ) -> Option<BTreeSet<ByteRange>> {
+        self.outward_bindings(child, None, scope, library)?;
+        let (_, children) = child.syntax.scope()?.first()?;
+        Some(
+            self.standard_thread_locals(child, children.as_ref()?, scope, library)?
+                .1,
+        )
     }
 
     /// Whether the top-level items of `child` import the standard `thread_local` macro,
@@ -318,8 +334,21 @@ impl<'a> Tokens<'a> {
         children: &[ByteRange],
         scope: &Scope,
         library: bool,
-    ) -> Option<(bool, BTreeSet<ByteRange>)> {
-        let mut imported = false;
+    ) -> Option<(BTreeSet<ByteRange>, BTreeSet<ByteRange>)> {
+        let mut imported = BTreeSet::new();
+        for pair in children.windows(2) {
+            // Only an outer attribute can start a two-item import.
+            if super::text_range(child.source, pair[0]).is_none_or(|text| !text.starts_with('#')) {
+                continue;
+            }
+            let range = ByteRange {
+                start: pair[0].start,
+                end: pair[1].end,
+            };
+            if standard_thread_local_import(&self.range(range)?) {
+                imported.extend(pair);
+            }
+        }
         let mut bare = false;
         let mut invoked = BTreeSet::new();
         for &range in children {
@@ -328,7 +357,7 @@ impl<'a> Tokens<'a> {
             }
             let input = self.range(range)?;
             if standard_thread_local_import(&input) {
-                imported = true;
+                imported.insert(range);
             } else if let Some(name) = thread_local_statics(&input, self.depth) {
                 bare |= name;
                 invoked.insert(range);
@@ -349,11 +378,16 @@ impl<'a> Tokens<'a> {
             return None;
         }
         // The checked invocations were the only unknown names of the module.
-        if self.pending.0.iter().all(|range| invoked.contains(range)) {
+        if self
+            .pending
+            .0
+            .iter()
+            .all(|range| invoked.iter().any(|item| item.encloses(*range)))
+        {
             self.complete |= self.pending.1;
         }
         if bare
-            && !imported
+            && imported.is_empty()
             && !(scope.standard == super::Standard::Prelude
                 && self.implicit_prelude(RustMacroName::THREAD_LOCAL, scope, library))
         {
@@ -1365,6 +1399,29 @@ impl<'a> Tokens<'a> {
 
 /// Whether one module item only imports the standard library `thread_local` macro.
 fn standard_thread_local_import(mut input: &[&str]) -> bool {
+    if consume(&mut input, &["#", "[", RustAttribute::MACRO_USE, "]"])
+        || consume(
+            &mut input,
+            &[
+                "#",
+                "[",
+                RustAttribute::MACRO_USE,
+                "(",
+                RustMacroName::THREAD_LOCAL,
+                ")",
+                "]",
+            ],
+        )
+    {
+        return visibility(&mut input).is_some()
+            && input
+                == [
+                    RustKeyword::EXTERN,
+                    RustKeyword::CRATE,
+                    RustStdName::STD,
+                    ";",
+                ];
+    }
     visibility(&mut input).is_some()
         && consume(&mut input, &[RustKeyword::USE])
         && (consume(&mut input, &[":", ":", RustStdName::STD])

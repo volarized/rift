@@ -417,16 +417,7 @@ impl<'a> ImportedOwners<'a> {
             let Some(original) = parse(&path, &unit.source, limits) else {
                 continue;
             };
-            for symbol in original.facts().symbols() {
-                if symbol.syntax_element_kind == Some(K::MACRO_DEFINITION) {
-                    proof.shadows.push((
-                        unit.unit.as_str(),
-                        symbol.container.clone(),
-                        symbol.name.clone(),
-                        symbol.item_range.end,
-                    ));
-                }
-            }
+            proof.capture_shadows(unit, &original);
             let modules = original
                 .facts()
                 .symbols()
@@ -486,6 +477,23 @@ impl<'a> ImportedOwners<'a> {
         proof
     }
 
+    /// Records the unit's module-level macro definitions; block-scoped ones shadow nothing outside.
+    fn capture_shadows(&mut self, unit: &'a PackageSourceUnit, original: &SyntaxDocument) {
+        let elements = original.syntax_elements();
+        for symbol in original.facts().symbols() {
+            if symbol.syntax_element_kind == Some(K::MacroDefinition.as_str())
+                && module_level(elements, symbol.item_range)
+            {
+                self.shadows.push((
+                    unit.unit.as_str(),
+                    symbol.container.clone(),
+                    symbol.name.clone(),
+                    symbol.item_range.end,
+                ));
+            }
+        }
+    }
+
     fn capture_imported_shadows(&mut self) {
         let mut imported = Vec::new();
         for (module, outline) in &self.outlines {
@@ -543,25 +551,100 @@ impl<'a> ImportedOwners<'a> {
         if !defined.imported {
             return false;
         }
-        if defined.root.unit == invoking_owner.unit && defined.parent == invoking_owner.symbol {
-            return defined.end <= site.invocation.start()
-                && !self.shadows.iter().any(|(unit, container, name, end)| {
-                    *unit == invoking_owner.unit.as_str()
-                        && *container == defined.container
-                        && *name == definition.name
-                        && defined.end < *end
-                        && *end <= site.invocation.start()
-                });
+        self.allows_from(
+            definition,
+            site,
+            invoking_owner,
+            defined.root,
+            &defined.parent,
+            defined.end,
+        )
+    }
+
+    pub(super) fn allows_textual(
+        &self,
+        definition: &Definition<'_>,
+        site: &RustLspMacroSite,
+        invoking_owner: &PackageSymbol,
+    ) -> bool {
+        let Some(module) = definition
+            .identity
+            .path()
+            .parent()
+            .and_then(|path| definition.identity.with_path(&path).ok())
+        else {
+            return false;
+        };
+        if !self.owns(&module, definition.unit.unit.as_str()) {
+            return false;
         }
+        self.allows_from(
+            definition,
+            site,
+            invoking_owner,
+            definition.unit,
+            &module,
+            definition.item_end,
+        )
+    }
+
+    fn allows_from(
+        &self,
+        definition: &Definition<'_>,
+        site: &RustLspMacroSite,
+        invoking_owner: &PackageSymbol,
+        root: &PackageSourceUnit,
+        scope: &SymbolFqdn,
+        end: u64,
+    ) -> bool {
         let mut current = invoking_owner.symbol.clone();
+        // Associated items inherit the textual scope of their containing module.
+        if invoking_owner.syntax_element_kind.as_deref() == Some(K::TraitItem.as_str())
+            || invoking_owner.syntax_element_kind.as_deref() == Some(K::ImplItem.as_str())
+        {
+            let Some(parent) = current
+                .path()
+                .parent()
+                .and_then(|path| current.with_path(&path).ok())
+            else {
+                return false;
+            };
+            current = parent;
+        }
+        if !self.owns(&current, invoking_owner.unit.as_str()) {
+            return false;
+        }
+        let shared_scope = root.unit == invoking_owner.unit && *scope == current;
+        let start = if shared_scope { end } else { 0 };
+        let container = self
+            .outlines
+            .get(&current)
+            .and_then(Option::as_ref)
+            .filter(|outline| outline.inline)
+            .map(|outline| outline.scope.as_str());
+        if self
+            .shadows
+            .iter()
+            .any(|(unit, shadow_scope, name, shadow_end)| {
+                *unit == invoking_owner.unit.as_str()
+                    && shadow_scope.as_deref() == container
+                    && *name == definition.name
+                    && start < *shadow_end
+                    && *shadow_end <= site.invocation.start()
+            })
+        {
+            return false;
+        }
+        if shared_scope {
+            return end <= site.invocation.start();
+        }
         // Every step must be an admitted, unique module in the original source chain.
         for _ in 0..self.outlines.len() {
             let Some(invoking) = self.outlines.get(&current).and_then(Option::as_ref) else {
                 return false;
             };
-            let shared_scope =
-                defined.root.unit == invoking.root.unit && defined.parent == invoking.parent;
-            let start = if shared_scope { defined.end } else { 0 };
+            let shared_scope = root.unit == invoking.root.unit && *scope == invoking.parent;
+            let start = if shared_scope { end } else { 0 };
             if self.shadows.iter().any(|(unit, container, name, end)| {
                 *unit == invoking.root.unit.as_str()
                     && *container == invoking.container
@@ -572,7 +655,7 @@ impl<'a> ImportedOwners<'a> {
                 return false;
             }
             if shared_scope {
-                return defined.end <= invoking.start;
+                return end <= invoking.start;
             }
             if !self.owns(&invoking.parent, invoking.root.unit.as_str()) {
                 return false;
@@ -592,6 +675,25 @@ impl<'a> ImportedOwners<'a> {
                 .and_then(Option::as_ref)
                 .is_some_and(|outline| outline.inline && outline.root.unit.as_str() == unit)
     }
+}
+
+/// Whether a macro definition sits directly in a file or inline module body. A definition
+/// inside a block (a function body, a constant initializer) is scoped to that block.
+fn module_level(elements: &[SyntaxElement], item: ByteRange) -> bool {
+    let first = elements.partition_point(|element| element.range.start < item.start);
+    elements[first..]
+        .iter()
+        .take_while(|element| element.range.start == item.start)
+        .find(|element| K::MacroDefinition.matches(element.kind) && element.range == item)
+        .and_then(|element| elements.get(element.parent?))
+        .is_some_and(|parent| {
+            K::SourceFile.matches(parent.kind)
+                || (K::DeclarationList.matches(parent.kind)
+                    && parent
+                        .parent
+                        .and_then(|index| elements.get(index))
+                        .is_some_and(|owner| K::ModItem.matches(owner.kind)))
+        })
 }
 
 fn macro_use(

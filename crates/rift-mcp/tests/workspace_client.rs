@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use rift_index::WorkspaceIndexLimits;
 use rift_mcp::RiftMcp;
 use rift_protocol::error::{ErrorCode, RetryDirective};
+use rift_protocol::read::ReadWarning;
 use rmcp::ServiceExt as _;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ReadResourceResult, ResourceContents};
 use serde_json::{Value, json};
@@ -292,6 +293,10 @@ pub(crate) async fn query_after_population(
 }
 
 /// The settled answer and its request warnings from the server log.
+///
+/// Retries while the answer reports `index_preparing` or the request logs a warning of a
+/// store still catching up: the lexical lane, the pattern index, or the background
+/// history store fill that commit search reads.
 pub(crate) async fn populated_answer(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     tool: &'static str,
@@ -304,13 +309,16 @@ pub(crate) async fn populated_answer(
     let mut warnings = diagnostics.take()?;
     for _attempt in 0..ATTEMPTS {
         assert!(answer.get("warnings").is_none(), "{answer:#}");
-        let pending = answer["reason"] == "index_preparing"
-            || warnings.iter().any(|warning| {
-                matches!(
-                    warning["code"].as_str(),
-                    Some("lexical_ranking_unavailable" | "stale_index" | "pattern_index_preparing")
-                )
-            });
+        let mut pending = answer["reason"] == "index_preparing";
+        for warning in &warnings {
+            pending |= matches!(
+                serde_json::from_value::<ReadWarning>(warning.clone())?,
+                ReadWarning::LexicalRankingUnavailable { .. }
+                    | ReadWarning::StaleIndex { .. }
+                    | ReadWarning::PatternIndexPreparing { .. }
+                    | ReadWarning::HistoryStoreFilling { .. }
+            );
+        }
         if !pending {
             return Ok((answer, warnings));
         }
