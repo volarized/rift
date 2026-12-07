@@ -6340,6 +6340,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-javascript"
 version = "0.25.0+rift.1"
+source = "git+https://github.com/volarized/tree-sitter-javascript?rev=6f815e591d11bdccc8e446e3fdea6fe4d5fa6d36#6f815e591d11bdccc8e446e3fdea6fe4d5fa6d36"
 dependencies = [
  "cc",
  "tree-sitter-language",

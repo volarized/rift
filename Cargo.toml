@@ -2,7 +2,6 @@
 resolver = "3"
 members = ["crates/*", "xtask"]
 exclude = [
-    "vendor/tree-sitter-javascript",
     "vendor/tree-sitter-kotlin-ng",
     "vendor/tree-sitter-python",
     "vendor/tree-sitter-rust",
@@ -183,7 +182,7 @@ tree-sitter-html = "=0.23.2"
 tree-sitter-svelte-ng = "=1.0.2"
 tree-sitter-vue-next = "=0.1.0"
 tree-sitter-java = "=0.23.5"
-tree-sitter-javascript = { path = "vendor/tree-sitter-javascript", version = "=0.25.0" }
+tree-sitter-javascript = { git = "https://github.com/volarized/tree-sitter-javascript", rev = "6f815e591d11bdccc8e446e3fdea6fe4d5fa6d36" }
 tree-sitter-json = "=0.24.8"
 tree-sitter-kotlin-ng = { path = "vendor/tree-sitter-kotlin-ng", version = "=1.1.0" }
 tree-sitter-md = { version = "=0.5.4", default-features = false }
