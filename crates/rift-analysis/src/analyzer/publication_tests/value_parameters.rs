@@ -3280,3 +3280,49 @@ fn package_tsx_namespace_sibling_callbacks_internal_1660() {
     typescript_namespace_sibling_callback_locals(1, true, false);
     typescript_namespace_sibling_callback_locals(1, true, true);
 }
+
+/// Reads in the body of a callback passed at module level belong to that callback.
+fn ecmascript_module_callback_reads(variant: usize, internal: bool) {
+    const SOURCE: &str =
+        "const value = 1; [1].map(() => { void value; return value; }); export const result = 1;";
+    ecmascript_shadow_modules(
+        variant,
+        SOURCE,
+        &[("value = 1", 0, "value")],
+        &[
+            ("$callback%230", "value", 1, "value"),
+            ("$callback%230", "value", 2, "value"),
+        ],
+        &[internal],
+    );
+}
+
+#[test]
+fn package_typescript_module_callback_reads_entry_1664() {
+    ecmascript_module_callback_reads(0, false);
+}
+
+#[test]
+fn package_typescript_module_callback_reads_internal_1664() {
+    ecmascript_module_callback_reads(0, true);
+}
+
+#[test]
+fn package_tsx_module_callback_reads_entry_1664() {
+    ecmascript_module_callback_reads(1, false);
+}
+
+#[test]
+fn package_tsx_module_callback_reads_internal_1664() {
+    ecmascript_module_callback_reads(1, true);
+}
+
+#[test]
+fn package_javascript_module_callback_reads_entry_1664() {
+    ecmascript_module_callback_reads(2, false);
+}
+
+#[test]
+fn package_javascript_module_callback_reads_internal_1664() {
+    ecmascript_module_callback_reads(2, true);
+}

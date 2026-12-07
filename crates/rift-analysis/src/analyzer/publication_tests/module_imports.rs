@@ -968,6 +968,15 @@ fn typescript_local_export_references_follow_existing_package_edges() {
         .iter()
         .find(|edge| callbacks.contains(&edge.from) && edge.kinds == [EdgeKind::Calls])
         .expect("one checked callback call");
+    let callee = publication
+        .edges
+        .iter()
+        .filter(|edge| callbacks.contains(&edge.from) && edge.kinds == [EdgeKind::Reads])
+        .collect::<Vec<_>>();
+    let [callee] = callee.as_slice() else {
+        panic!("one callee read in the module-level callback");
+    };
+    assert_eq!(callee.to, call.to);
     let prior = publication
         .edges
         .iter()
@@ -975,7 +984,7 @@ fn typescript_local_export_references_follow_existing_package_edges() {
         .cloned()
         .collect::<Vec<_>>();
     assert!(prior.iter().any(|edge| edge.kinds == [EdgeKind::Aliases]));
-    assert_eq!(publication.edges.len(), prior.len() + 2);
+    assert_eq!(publication.edges.len(), prior.len() + 3);
     for extra in 0..=2 {
         let mut records = Records {
             objects: publication

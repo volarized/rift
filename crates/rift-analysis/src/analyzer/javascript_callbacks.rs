@@ -72,6 +72,48 @@ impl Records {
         kind: EdgeKind,
         modules: Option<&BTreeSet<String>>,
     ) -> Result<(), RiftError> {
+        self.retain_callback_edges(
+            owner,
+            analyzed,
+            semantics,
+            limits,
+            kind,
+            modules,
+            CallbackReads::Members,
+        )
+    }
+
+    /// Plain name reads in a module-level callback body, which no function owns. They run after
+    /// written argument properties, so those properties place their callback first.
+    pub(super) fn retain_module_callback_name_reads(
+        &mut self,
+        owner: &SymbolNamespace,
+        analyzed: &[AnalyzedFile],
+        semantics: &WorkspaceSemantics,
+        limits: ExactPackageLimits,
+    ) -> Result<(), RiftError> {
+        self.retain_callback_edges(
+            owner,
+            analyzed,
+            semantics,
+            limits,
+            EdgeKind::Reads,
+            None,
+            CallbackReads::ModuleNames,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retain_callback_edges(
+        &mut self,
+        owner: &SymbolNamespace,
+        analyzed: &[AnalyzedFile],
+        semantics: &WorkspaceSemantics,
+        limits: ExactPackageLimits,
+        kind: EdgeKind,
+        modules: Option<&BTreeSet<String>>,
+        reads: CallbackReads,
+    ) -> Result<(), RiftError> {
         if self.symbols_truncated {
             return Ok(());
         }
@@ -92,7 +134,24 @@ impl Records {
             if modules.is_some() {
                 self.retain_checked_callback_local_reads(&mut edges);
             } else {
-                retain_checked_member_reads(&mut edges);
+                match reads {
+                    CallbackReads::Members => retain_checked_member_reads(&mut edges),
+                    CallbackReads::ModuleNames => {
+                        let published = self
+                            .edges
+                            .iter()
+                            .filter_map(|edge| stored_callback_edge_key(edge, kind))
+                            .filter(|&(_, _, _, from, _)| {
+                                files.values().all(|file| file.module.as_str() != from)
+                            })
+                            .map(|(unit, start, end, _, to)| (unit, start, end, to))
+                            .collect::<BTreeSet<_>>();
+                        retain_module_name_reads(&mut edges);
+                        edges.retain(|&(unit, start, end, _, to), _| {
+                            !published.contains(&(unit, start, end, to))
+                        });
+                    }
+                }
             }
         }
         for (index, edge) in self.edges.iter().enumerate() {
@@ -401,6 +460,34 @@ fn checked_callback_edges<'call, 'file>(
             ))
         })
         .collect()
+}
+
+/// Which reads in a callback body one pass retains.
+#[derive(Clone, Copy)]
+enum CallbackReads {
+    /// Written member accesses and their qualifiers.
+    Members,
+    /// Plain names read where no function owns the site.
+    ModuleNames,
+}
+
+/// A plain name read that the module owns, outside any written member access.
+fn retain_module_name_reads(edges: &mut BTreeMap<CallbackEdgeKey<'_>, CallbackEdge<'_, '_>>) {
+    let mut qualified = BTreeSet::new();
+    let mut units = BTreeSet::new();
+    for candidate in edges.values() {
+        let unit = candidate.file.unit.as_str();
+        if units.insert(unit) {
+            for (member, receiver) in &candidate.file.member_receivers {
+                for site in [member, receiver] {
+                    qualified.insert((unit, site.start, site.end));
+                }
+            }
+        }
+    }
+    edges.retain(|&(unit, start, end, from, _), edge| {
+        from == edge.file.module.as_str() && !qualified.contains(&(unit, start, end))
+    });
 }
 
 /// A qualifier is retained only when the complete written access has a resolved Read.
