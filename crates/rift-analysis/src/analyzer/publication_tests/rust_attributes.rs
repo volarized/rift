@@ -377,6 +377,21 @@ fn package_rust_pattern_macro_calls_keep_other_functions_exact() {
 }
 
 #[test]
+fn package_rust_parameter_pattern_macro_calls_keep_other_functions_exact() {
+    let definition = "macro_rules! three { () => { 3 }; }\n";
+    for function in [
+        "pub fn m(three!(): u8) -> u8 { let a = 0; a }\n",
+        "pub fn m(v: u8) -> u8 { (|three!(): u8| 0)(v) }\n",
+    ] {
+        let source = format!("{definition}{function}{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        assert_choose(&result, &source, &format!("{ROOT}#choose"));
+        assert_eq!(locals(&result, &format!("{ROOT}#m")), [], "{source}");
+        assert_eq!(reads(&result, &format!("{ROOT}#m")), [], "{source}");
+    }
+}
+
+#[test]
 fn package_rust_pattern_macro_calls_in_methods_and_nested_functions_keep_other_functions_exact() {
     let definition = "macro_rules! three {\n    () => {\n        3\n    };\n}\n";
     for item in [
