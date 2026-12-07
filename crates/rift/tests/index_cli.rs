@@ -289,16 +289,7 @@ fn info_includes_extra_projects_worktree_indexes() -> TestResult {
     std::fs::write(extra.join("lib.rs"), "pub fn beacon() {}")?;
     git(&extra, &["add", "."])?;
     git(&extra, &["commit", "-qm", "add source"])?;
-    git(
-        &extra,
-        &[
-            "worktree",
-            "add",
-            "-qb",
-            "linked",
-            linked.to_str().ok_or("path")?,
-        ],
-    )?;
+    git(&extra, &["worktree", "add", "-qb", "linked", "../linked"])?;
     std::fs::write(root.join("rift.toml"), "[mcp.extra]\nextra = \"extra\"\n")?;
     let extra_bytes = indexed_project(&extra, 100, 200, 7)?;
     let linked_bytes = indexed_project(&linked, 200, 300, 11)?;
