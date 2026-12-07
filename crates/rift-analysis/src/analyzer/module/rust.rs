@@ -941,6 +941,9 @@ fn file_anchors(
 ) -> BTreeMap<String, SymbolFqdn> {
     // Macros from other files of the crate can replace a prelude attribute macro, which
     // then expands like any other attribute macro: locals in its scope are unproved.
+    // Stricter than the same-file rule: syntax analysis names a file's locals without
+    // its crate, so explicit `mut` locals already carry the plain local identity here
+    // and are dropped with the rest rather than renamed.
     let shadowed = shadowed_scopes(syntax, prelude);
     let supported = |symbol: &rift_syntax::SyntaxSymbol| {
         let Some(invocations) = syntax.macro_invocations() else {

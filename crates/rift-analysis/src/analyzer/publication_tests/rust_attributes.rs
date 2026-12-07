@@ -733,3 +733,13 @@ fn package_rust_macro_use_modules_with_unproved_exports_shadow_prelude_attribute
     let result = analyze(&[("src/lib.rs", other), ("src/child.rs", CHILD_TEST)]);
     assert_choose(&result, CHILD_TEST, &format!("{ROOT}/child#choose"));
 }
+
+#[test]
+fn package_rust_cross_file_shadowing_drops_explicit_locals_too() {
+    let body = "#[test]\npub fn choose(x: u8) -> u8 {\n    let mut y = x;\n    y\n}\n";
+    let root = format!("{TEST_MACRO}mod child;\n");
+    let result = analyze(&[("src/lib.rs", &root), ("src/child.rs", body)]);
+    let owner = format!("{ROOT}/child#choose");
+    assert_eq!(locals(&result, &owner), []);
+    assert_eq!(reads(&result, &owner), []);
+}
