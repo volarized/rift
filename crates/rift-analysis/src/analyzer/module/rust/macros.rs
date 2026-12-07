@@ -233,7 +233,10 @@ pub(super) fn inert_attribute(source: &str, range: ByteRange) -> bool {
                 | RustAttribute::FORBID
                 | RustAttribute::INLINE
                 | RustAttribute::MUST_USE
-                | RustAttribute::DEPRECATED,
+                | RustAttribute::DEPRECATED
+                | RustAttribute::PROC_MACRO
+                | RustAttribute::PROC_MACRO_ATTRIBUTE
+                | RustAttribute::PROC_MACRO_DERIVE,
             ..,
             "]"
         ]

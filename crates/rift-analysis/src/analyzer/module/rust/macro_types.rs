@@ -1,8 +1,8 @@
-//! Nominal types from a selected local identifier rule, with original name tokens.
+//! Items from a selected local identifier rule, with original name tokens.
 //!
 //! One path expands a same-file `macro_rules!` arm that takes one identifier or an identifier
-//! repetition and emits enums or structs. Generated names point at the written argument or the
-//! arm token; no generated body is attributed to an authored span.
+//! repetition and emits enums, structs or functions. Generated names point at the written
+//! argument or the arm token; no generated body is attributed to an authored span.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -202,9 +202,14 @@ fn declarations(
 ) -> Option<Vec<SyntaxSymbol>> {
     let mut source = String::new();
     let mut provenance = BTreeMap::new();
+    let mut previous_end = None;
     for &(original, text) in output {
         if source.len().checked_add(text.len())?.checked_add(1)? > limits.source_bytes_max() {
             return None;
+        }
+        // Preserve joint punctuation such as `->` and `::` from the template.
+        if !source.is_empty() && previous_end != Some(original.start) {
+            source.push(' ');
         }
         let start = u64::try_from(source.len()).ok()?;
         source.push_str(text);
@@ -215,7 +220,7 @@ fn declarations(
             },
             original,
         );
-        source.push(' ');
+        previous_end = Some(original.end);
     }
     if source.len() > limits.source_bytes_max() {
         return None;
@@ -229,28 +234,43 @@ fn declarations(
             limits,
         )
         .ok()?;
-    if document.has_errors()
-        || document.left_out_declaration_count() != 0
-        || document.syntax_elements().iter().any(|row| {
-            matches!(row.kind, K::ATTRIBUTE_ITEM | K::INNER_ATTRIBUTE_ITEM)
-                && !inert_attribute(&source, row.range)
-        })
-    {
+    if document.has_errors() || document.left_out_declaration_count() != 0 {
         return None;
     }
+    let visibility = visibilities(
+        file.source,
+        &source,
+        document.syntax_elements(),
+        &provenance,
+    )?;
     let mut result = Vec::new();
+    let mut function_end = 0;
     for symbol in document.symbols() {
+        // Retain the function name without attributing its synthetic signature or body.
+        if symbol.item_range.start < function_end {
+            continue;
+        }
         if !matches!(
             symbol.kind,
             RustSymbolKind::ENUM
                 | RustSymbolKind::VARIANT
                 | RustSymbolKind::STRUCT
                 | RustSymbolKind::FIELD
+                | RustSymbolKind::FUNCTION
         ) {
             return None;
         }
+        if RustSymbolKind::Function.matches(symbol.kind) {
+            function_end = symbol.item_range.end;
+        }
         let mut symbol = symbol.clone();
+        if let Some(authored) = visibility.get(&symbol.item_range) {
+            symbol.visibility = Some(authored.clone());
+        }
         if !module.is_empty() {
+            symbol
+                .kinds
+                .retain(|kind| *kind != rift_protocol::read::SymbolKind::Entrypoint);
             let module = module.join("::");
             symbol.qualified_name = format!("{module}::{}", symbol.qualified_name);
             symbol.container = Some(symbol.container.map_or_else(
@@ -270,6 +290,45 @@ fn declarations(
         result.push(symbol);
     }
     Some(result)
+}
+
+/// Checks expanded attributes and restores authored visibility in one syntax-row pass.
+fn visibilities(
+    original: &str,
+    source: &str,
+    rows: &[SyntaxElement],
+    provenance: &BTreeMap<ByteRange, ByteRange>,
+) -> Option<BTreeMap<ByteRange, String>> {
+    let mut visibility = BTreeMap::new();
+    for row in rows {
+        if matches!(row.kind, K::ATTRIBUTE_ITEM | K::INNER_ATTRIBUTE_ITEM)
+            && !inert_attribute(source, row.range)
+        {
+            return None;
+        }
+        if K::VisibilityModifier.matches(row.kind) {
+            let mut origins = provenance.range(
+                ByteRange {
+                    start: row.range.start,
+                    end: 0,
+                }..ByteRange {
+                    start: row.range.end,
+                    end: 0,
+                },
+            );
+            let (_, first) = origins.next()?;
+            let last = origins.next_back().map_or(first, |(_, original)| original);
+            let authored = text_range(
+                original,
+                ByteRange {
+                    start: first.start,
+                    end: last.end,
+                },
+            )?;
+            visibility.insert(rows.get(row.parent?)?.range, authored.to_owned());
+        }
+    }
+    Some(visibility)
 }
 
 fn invocation<'a>(
