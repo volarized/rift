@@ -564,6 +564,7 @@ fn cli_code(error: &rift_error::RiftError) -> String {
         | "rift.cli.server_stop_refused"
         | "rift.cli.server_stop_timed_out" => "server_stop_failed",
         "rift.cli.server_logs_unavailable" => "server_logs_unavailable",
+        "rift.cli.install_link_outside" => "install_link_outside",
         "rift.cli.install_mcp_path_unsupported" => "install_mcp_path_unsupported",
         "rift.cli.install_mcp_unparsable" => "install_mcp_unparsable",
         "rift.cli.install_skill_remove_failed" => "install_skill_remove_failed",

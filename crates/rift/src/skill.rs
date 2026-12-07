@@ -57,6 +57,13 @@ pub(super) fn write_atomic(path: &Path, content: &str) -> Result<(), RiftError> 
     };
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(failed)?;
+    // A replaced file keeps its permissions; the temp file starts owner-only.
+    if let Ok(metadata) = fs::metadata(path) {
+        staged
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(failed)?;
+    }
     staged.write_all(content.as_bytes()).map_err(failed)?;
     staged.as_file().sync_all().map_err(failed)?;
     staged.persist(path).map_err(|error| failed(error.error))?;

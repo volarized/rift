@@ -158,7 +158,7 @@ impl JsonShape {
         }
         Ok(match self {
             Self::McpServers => serde_json::from_str(text)?,
-            Self::ZedSettings => serde_json::from_str(&strip_jsonc(text))?,
+            Self::ZedSettings => serde_json::from_str(&strip_jsonc(text)?)?,
         })
     }
 
@@ -206,7 +206,11 @@ impl JsonShape {
 
 /// `text` without `//` and `/* */` comments and without trailing commas before
 /// `}` or `]`, outside strings: the JSON Zed reads, as strict JSON.
-fn strip_jsonc(text: &str) -> String {
+///
+/// # Errors
+///
+/// Returns [`McpShape::UnclosedComment`] when a `/*` comment never closes.
+fn strip_jsonc(text: &str) -> Result<String, McpShape> {
     let mut stripped = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut in_string = false;
@@ -236,18 +240,23 @@ fn strip_jsonc(text: &str) -> String {
             ('/', Some('*')) => {
                 chars.next();
                 let mut previous = '\0';
+                let mut closed = false;
                 for skipped in chars.by_ref() {
                     if previous == '*' && skipped == '/' {
+                        closed = true;
                         break;
                     }
                     previous = skipped;
+                }
+                if !closed {
+                    return Err(McpShape::UnclosedComment);
                 }
                 stripped.push(' ');
             }
             _ => stripped.push(character),
         }
     }
-    drop_trailing_commas(&stripped)
+    Ok(drop_trailing_commas(&stripped))
 }
 
 /// `text` without a comma whose next non-whitespace character, outside
@@ -410,6 +419,8 @@ enum McpShape {
     RootNotObject,
     /// The servers key exists and is not an object or table.
     ServersNotTable(&'static str),
+    /// A `/*` comment never closes.
+    UnclosedComment,
 }
 
 impl fmt::Display for McpShape {
@@ -419,6 +430,7 @@ impl fmt::Display for McpShape {
                 formatter.write_str("the document's top level is not a JSON object")
             }
             Self::ServersNotTable(key) => write!(formatter, "the `{key}` key is not an object"),
+            Self::UnclosedComment => formatter.write_str("a `/*` comment never closes"),
         }
     }
 }
@@ -573,11 +585,66 @@ fn distinct<T: PartialEq>(items: impl IntoIterator<Item = T>) -> Vec<T> {
     seen
 }
 
+/// The folder a target must resolve inside: the canonical current directory
+/// for `--agent` and default targets, the canonical parent of an explicit `--path`.
+fn allowed_root(explicit: Option<&Path>) -> Result<PathBuf, RiftError> {
+    let base = explicit.map_or(Path::new("."), parent_or_current);
+    resolve(base).map_err(|source| {
+        errors::cli::install_write_failed()
+            .path(base)
+            .source(source)
+            .error()
+    })
+}
+
+/// `path`'s parent, or `.` for a bare file name.
+fn parent_or_current(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// `path` with every symlink resolved: the nearest existing ancestor is
+/// canonicalized and the missing components are appended to it.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let mut base = path.to_path_buf();
+    let mut missing = Vec::new();
+    while fs::symlink_metadata(&base).is_err() {
+        let Some(name) = base.file_name() else { break };
+        missing.push(name.to_owned());
+        base = parent_or_current(&base).to_path_buf();
+    }
+    let mut resolved = fs::canonicalize(&base)?;
+    resolved.extend(missing.iter().rev());
+    Ok(resolved)
+}
+
+/// `path` resolved through its symlinks, refused unless it lies inside `allowed`:
+/// a link a repository carries cannot redirect a write to a file outside it.
+fn confined(path: &Path, allowed: &Path) -> Result<PathBuf, RiftError> {
+    let resolved = resolve(path).map_err(|source| {
+        errors::cli::install_write_failed()
+            .path(path)
+            .source(source)
+            .error()
+    })?;
+    if resolved.starts_with(allowed) {
+        Ok(resolved)
+    } else {
+        errors::cli::install_link_outside()
+            .link(path)
+            .target(resolved)
+            .fail()
+    }
+}
+
 fn install_skill(
     agents: &[Agent],
     path: Option<PathBuf>,
     change: Change,
 ) -> Result<SkillOutcome, RiftError> {
+    let allowed = allowed_root(path.as_deref())?;
     let folders = match path {
         Some(path) => vec![path],
         None if agents.is_empty() => vec![PathBuf::from(DEFAULT_SKILLS_DIR)],
@@ -586,8 +653,20 @@ fn install_skill(
             .map(|agent| PathBuf::from(agent.locations().skills))
             .collect(),
     };
-    let roots = distinct(folders.into_iter().map(|folder| folder.join(SKILL_NAME)));
-    for root in &roots {
+    let folders = distinct(folders);
+    let resolved = folders
+        .iter()
+        .map(|folder| {
+            let root = folder.join(SKILL_NAME);
+            let resolved_root = confined(&root, &allowed)?;
+            Ok(match change {
+                Change::Write => resolved_root,
+                // Removing a `rift` link removes the link, not what it points at.
+                Change::Remove => confined(folder, &allowed)?.join(SKILL_NAME),
+            })
+        })
+        .collect::<Result<Vec<_>, RiftError>>()?;
+    for root in &resolved {
         match change {
             Change::Write => write_skill(root)?,
             Change::Remove => remove_skill(root)?,
@@ -597,6 +676,10 @@ fn install_skill(
         Change::Write => SkillAction::Written,
         Change::Remove => SkillAction::Removed,
     };
+    let roots = folders
+        .into_iter()
+        .map(|folder| folder.join(SKILL_NAME))
+        .collect();
     Ok(SkillOutcome { action, roots })
 }
 
@@ -605,6 +688,7 @@ fn install_mcp(
     path: Option<PathBuf>,
     change: Change,
 ) -> Result<McpOutcome, RiftError> {
+    let allowed = allowed_root(path.as_deref())?;
     let targets = match path {
         Some(path) => {
             let format = McpFormat::of_path(&path)?;
@@ -624,28 +708,40 @@ fn install_mcp(
     };
     let plans = distinct(targets)
         .into_iter()
-        .map(|(path, format)| plan_mcp(path, format, change))
+        .map(|(path, format)| plan_mcp(path, format, change, &allowed))
         .collect::<Result<Vec<_>, _>>()?;
     let mut files = Vec::with_capacity(plans.len());
-    for (path, merged) in plans {
-        if merged.action.changes_file() {
-            write_config(&path, &merged.rendered)?;
+    for plan in plans {
+        if plan.merged.action.changes_file() {
+            write_config(&plan.target, &plan.merged.rendered)?;
         }
         files.push(McpFile {
-            path,
-            action: merged.action,
+            path: plan.path,
+            action: plan.merged.action,
         });
     }
     Ok(McpOutcome { files })
 }
 
-/// Reads `path`, treating an absent file as empty, and merges the entry in memory.
+/// A configuration file read and merged in memory, not yet written.
+struct McpPlan {
+    /// The path as named.
+    path: PathBuf,
+    /// The path with its symlinks resolved, inside the allowed folder.
+    target: PathBuf,
+    merged: Merged,
+}
+
+/// Resolves `path` inside `allowed`, reads it, treating an absent file as
+/// empty, and merges the entry in memory.
 fn plan_mcp(
     path: PathBuf,
     format: McpFormat,
     change: Change,
-) -> Result<(PathBuf, Merged), RiftError> {
-    let text = match fs::read_to_string(&path) {
+    allowed: &Path,
+) -> Result<McpPlan, RiftError> {
+    let target = confined(&path, allowed)?;
+    let text = match fs::read_to_string(&target) {
         Ok(text) => text,
         Err(source) if source.kind() == io::ErrorKind::NotFound => String::new(),
         Err(source) => {
@@ -661,30 +757,23 @@ fn plan_mcp(
             .source(source)
             .error()
     })?;
-    Ok((path, merged))
+    Ok(McpPlan {
+        path,
+        target,
+        merged,
+    })
 }
 
-/// Writes `rendered` to `path`, creating the parent directory. A `path` that is
-/// a symlink is written through to its target, so the link stays a link.
-fn write_config(path: &Path, rendered: &str) -> Result<(), RiftError> {
-    let failed = |at: &Path, source: io::Error| {
+/// Writes `rendered` to the resolved `target`, creating the parent directory.
+fn write_config(target: &Path, rendered: &str) -> Result<(), RiftError> {
+    let parent = parent_or_current(target);
+    fs::create_dir_all(parent).map_err(|source| {
         errors::cli::install_write_failed()
-            .path(at)
+            .path(parent)
             .source(source)
             .error()
-    };
-    let is_link = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink());
-    let target = if is_link {
-        fs::canonicalize(path).map_err(|source| failed(path, source))?
-    } else {
-        path.to_path_buf()
-    };
-    let parent = match target.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    fs::create_dir_all(parent).map_err(|source| failed(parent, source))?;
-    write_atomic(&target, rendered)
+    })?;
+    write_atomic(target, rendered)
 }
 
 #[cfg(test)]
@@ -771,7 +860,7 @@ mod tests {
 
     /// Zed's initial project settings template, which `zed: open project
     /// settings` writes into `.zed/settings.json`.
-    const ZED_INITIAL_LOCAL_SETTINGS: &str = "// Folder-specific settings\n//\n// For a full list of overridable settings, and general information on folder-specific settings,\n// see the documentation: https://zed.dev/docs/configuring-zed#settings-files\n{\n}\n";
+    const ZED_INITIAL_LOCAL_SETTINGS: &str = "// Folder-specific settings\n//\n// For a full list of overridable settings, and general information on folder-specific settings,\n// see the documentation: https://zed.dev/docs/configuring-zed#settings-files\n{}\n";
 
     #[test]
     fn zed_settings_read_comments_and_trailing_commas() -> TestResult {
@@ -789,12 +878,22 @@ mod tests {
     }
 
     #[test]
-    fn strip_jsonc_keeps_strings_with_comment_markers_and_escapes() {
+    fn strip_jsonc_keeps_strings_with_comment_markers_and_escapes() -> TestResult {
         assert_eq!(
-            strip_jsonc(r#"{"a": "x // y /* z */ \"q\",}", } // end"#),
+            strip_jsonc(r#"{"a": "x // y /* z */ \"q\",}", } // end"#)?,
             r#"{"a": "x // y /* z */ \"q\",}" } "#
         );
-        assert_eq!(strip_jsonc("[1, /* c */ 2 , ]"), "[1,   2  ]");
+        assert_eq!(strip_jsonc("[1, /* c */ 2 , ]")?, "[1,   2  ]");
+        Ok(())
+    }
+
+    #[test]
+    fn strip_jsonc_refuses_an_unclosed_block_comment() {
+        assert_eq!(
+            strip_jsonc("{\"a\": 1 /* open"),
+            Err(super::McpShape::UnclosedComment)
+        );
+        assert!(ZED.merge("{} /* open", Change::Write).is_err());
     }
 
     #[test]

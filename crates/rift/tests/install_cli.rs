@@ -355,3 +355,76 @@ fn install_mcp_writes_through_a_symlinked_configuration() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn install_mcp_refuses_a_link_outside_the_workspace_and_writes_nothing() -> TestResult {
+    let outside = tempfile::tempdir()?;
+    let config = outside.path().join("config.json");
+    let original = "{\"mcpServers\": {\"docs\": {\"command\": \"docs\"}}}\n";
+    fs::write(&config, original)?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir_all(root.join(".zed"))?;
+    std::os::unix::fs::symlink(&config, root.join(".zed/settings.json"))?;
+
+    let output = rift(root, &["--json", "install", "mcp", "--agent", "claude,zed"])?;
+    assert!(
+        !output.status.success(),
+        "a link outside the workspace must be refused"
+    );
+    assert!(
+        String::from_utf8(output.stderr)?.contains("install_link_outside"),
+        "the refusal names its code"
+    );
+    assert_eq!(
+        fs::read_to_string(&config)?,
+        original,
+        "the outside file is untouched"
+    );
+    assert!(!root.join(".mcp.json").exists(), "no target is written");
+
+    let skills = outside.path().join("skills");
+    fs::create_dir_all(&skills)?;
+    std::os::unix::fs::symlink(&skills, root.join(".agents"))?;
+    let output = rift(root, &["install", "skill"])?;
+    assert!(
+        !output.status.success(),
+        "a skills link outside the workspace must be refused"
+    );
+    assert_eq!(fs::read_dir(&skills)?.count(), 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn install_mcp_refuses_a_dangling_link_before_writing_any_target() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir_all(root.join(".codex"))?;
+    std::os::unix::fs::symlink("missing/config.toml", root.join(".codex/config.toml"))?;
+    let output = rift(root, &["install", "mcp", "--agent", "claude,codex"])?;
+    assert!(!output.status.success(), "a dangling link must be refused");
+    assert!(!root.join(".mcp.json").exists(), "no target is written");
+    assert!(!root.join(".codex/missing").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn install_mcp_keeps_the_permissions_of_a_rewritten_file() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let path = root.join(".mcp.json");
+    fs::write(&path, "{}")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+    require_success(&rift(root, &["install", "mcp"])?, "install mcp")?;
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o640);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    fs::write(&path, "{\"mcpServers\": {\"rift\": {}}}")?;
+    require_success(&rift(root, &["install", "mcp"])?, "install mcp update")?;
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    Ok(())
+}

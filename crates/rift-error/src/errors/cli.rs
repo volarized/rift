@@ -46,6 +46,15 @@ error_namespace! {
         },
     }
 
+    install_link_outside {
+        message = "`{link}` resolves to `{target}`, outside the folder `rift install` writes in",
+        action = "replace the link with a regular file or folder, or name the target with `--path`",
+        fields = {
+            link: required(path),
+            target: required(path),
+        },
+    }
+
     install_mcp_path_unsupported {
         message = "`rift install mcp --path` takes a `.json` or `.toml` file: {path}",
         action = "name a `.json` file for the `mcpServers` shape or a `.toml` file for the Codex `mcp_servers` shape",

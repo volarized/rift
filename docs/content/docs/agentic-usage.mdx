@@ -28,7 +28,8 @@ agent's own configuration, and `--path <file>` names the file: a `.json` file ta
 `mcpServers` shape and a `.toml` file the Codex shape. The command creates the file when it is
 missing. Otherwise it creates or replaces only the `rift` entry and keeps every other key, server,
 and their order. A file it cannot parse is refused, and no target is written. `--remove` deletes
-only the `rift` entry.
+only the `rift` entry. Both commands follow symbolic links only to targets inside the folder they run in, or
+inside the folder of an explicit `--path`, and refuse a link that resolves elsewhere.
 
 | Agent | `rift install skill` | `rift install mcp` |
 | --- | --- | --- |
