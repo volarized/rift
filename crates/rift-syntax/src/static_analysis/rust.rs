@@ -1134,7 +1134,9 @@ impl Kinds {
 
     /// Binds every name a pattern introduces in `scope`: identifiers and `{ name }`
     /// shorthand fields, never the type path of a struct or tuple struct pattern. A macro
-    /// in the pattern leaves the scope's bindings unsupported.
+    /// in the pattern stops the binding: the walk visits the invocation itself and records
+    /// it as an unsupported range and a macro call, which keep every binding the expansion
+    /// could introduce unproved.
     fn bind_pattern(
         &self,
         pattern: Node<'_>,
@@ -1158,7 +1160,6 @@ impl Kinds {
                 continue;
             }
             if kind == self.edge_macro {
-                facts.unsupported_bindings.push(scope);
                 return Ok(());
             }
             if kind == self.identifier || kind == self.shorthand_field {

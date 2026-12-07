@@ -376,6 +376,33 @@ fn package_rust_pattern_macro_calls_keep_other_functions_exact() {
     }
 }
 
+#[test]
+fn package_rust_pattern_macro_calls_in_methods_and_nested_functions_keep_other_functions_exact() {
+    let definition = "macro_rules! three {\n    () => {\n        3\n    };\n}\n";
+    for item in [
+        "pub struct S;\nimpl S {\n    pub fn m(&self, v: u8) -> u8 {\n        match v {\n            three!() => 0,\n            other => other,\n        }\n    }\n}\n",
+        "pub fn outer(v: u8) -> u8 {\n    fn m(v: u8) -> u8 {\n        let three!() = v;\n        v\n    }\n    m(v)\n}\n",
+    ] {
+        let source = format!("{definition}{item}{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        assert_choose(&result, &source, &format!("{ROOT}#choose"));
+    }
+}
+
+#[test]
+fn package_rust_top_level_and_path_qualified_pattern_macro_calls_keep_file_restrictions() {
+    let definition = "macro_rules! three {\n    () => {\n        3\n    };\n}\n";
+    for item in [
+        "pub const C: u8 = match 3 {\n    three!() => 0,\n    _ => 1,\n};\n",
+        "pub fn m(v: u8) -> u8 {\n    match v {\n        other::three!() => 0,\n        x => x,\n    }\n}\n",
+    ] {
+        let source = format!("{definition}{item}{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        assert_eq!(locals(&result, &format!("{ROOT}#choose")), [], "{source}");
+        assert_eq!(reads(&result, &format!("{ROOT}#choose")), [], "{source}");
+    }
+}
+
 const TEST: &str = "#[test]\nfn t() {\n    let a = 1;\n    a;\n}\n";
 
 #[test]
