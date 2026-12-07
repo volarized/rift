@@ -36,8 +36,9 @@ const INSTALL_COMMAND_POWERSHELL: &str = "irm https://volar.sh/rift/install.ps1 
 /// Which delivery the generated skill serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillForm {
-    /// Written below `.claude/skills` by `rift install claude`, beside a
-    /// workspace the `rift` executable already serves.
+    /// Written into an agent's skills folder by `rift install claude` or
+    /// `rift skill install`, beside a workspace the `rift` executable already
+    /// serves.
     Installed,
     /// Shipped in the repository's Claude Code plugin, where the reader may
     /// not have the `rift` executable yet.

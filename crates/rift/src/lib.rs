@@ -7,6 +7,7 @@ mod mcp;
 mod progress;
 pub mod reference;
 mod server;
+mod skill;
 mod style;
 mod update;
 use std::fmt;
@@ -86,6 +87,11 @@ enum CliCommand {
         /// Delete what the command wrote instead of writing it.
         #[arg(long)]
         remove: bool,
+    },
+    /// Write or remove the Rift skill in any agent's skills folder.
+    Skill {
+        #[command(subcommand)]
+        command: skill::SkillCommand,
     },
     /// Delete the backup binary left behind by a Windows self-update.
     ///
@@ -323,6 +329,7 @@ enum CliError {
     Server(rift_error::RiftError),
     Update(rift_error::RiftError),
     Install(rift_error::RiftError),
+    Skill(rift_error::RiftError),
 }
 
 impl CliError {
@@ -334,7 +341,8 @@ impl CliError {
             | Self::Index(error)
             | Self::Update(error)
             | Self::Server(error)
-            | Self::Install(error) => cli_code(error),
+            | Self::Install(error)
+            | Self::Skill(error) => cli_code(error),
         }
     }
 
@@ -346,7 +354,8 @@ impl CliError {
             | Self::Index(error)
             | Self::Update(error)
             | Self::Server(error)
-            | Self::Install(error) => error.slug().as_str().to_owned(),
+            | Self::Install(error)
+            | Self::Skill(error) => error.slug().as_str().to_owned(),
         }
     }
 
@@ -496,6 +505,7 @@ fn report(output: &Output, path: &str, outcome: &CliOutcome) {
         CliOutcome::Server(outcome) => output.report(path, outcome),
         CliOutcome::Update(outcome) => output.report(path, outcome),
         CliOutcome::Install(outcome) => output.report(path, outcome),
+        CliOutcome::Skill(outcome) => output.report(path, outcome),
     }
 }
 
@@ -574,7 +584,8 @@ impl fmt::Display for CliError {
             | Self::Index(error)
             | Self::Server(error)
             | Self::Update(error)
-            | Self::Install(error) => error.fmt(formatter),
+            | Self::Install(error)
+            | Self::Skill(error) => error.fmt(formatter),
         }
     }
 }
@@ -587,7 +598,8 @@ impl std::error::Error for CliError {
             | Self::Index(error)
             | Self::Server(error)
             | Self::Update(error)
-            | Self::Install(error) => Some(error),
+            | Self::Install(error)
+            | Self::Skill(error) => Some(error),
         }
     }
 }
@@ -602,6 +614,7 @@ enum CliOutcome {
     Server(server::ServerOutcome),
     Update(update::UpdateOutcome),
     Install(install::InstallOutcome),
+    Skill(skill::SkillInstallOutcome),
 }
 
 /// Applies the accepted process-wide log table before any startup record is emitted.
@@ -685,6 +698,10 @@ async fn run(
             .map(CliOutcome::Install)
             .map(Some)
             .map_err(CliError::Install),
+        Some(CliCommand::Skill { command }) => skill::run(command)
+            .map(CliOutcome::Skill)
+            .map(Some)
+            .map_err(CliError::Skill),
         #[cfg(windows)]
         Some(CliCommand::__CleanupUpdate { parent_pid }) => {
             let _ = parent_pid;
@@ -844,6 +861,7 @@ mod tests {
         "  server   🌐 Manage this workspace's HTTP MCP server\n",
         "  update   🆕 Replace current Rift binary with latest official release\n",
         "  install  🧩 Generate or remove a coding agent's Rift skill and MCP server entry\n",
+        "  skill    📜 Write or remove the Rift skill in any agent's skills folder\n",
         "  help     Print this message or the help of the given subcommand(s)\n",
         "\n",
         "Options:\n",
@@ -984,7 +1002,7 @@ mod tests {
                 .map(clap::Command::get_name)
                 .collect::<Vec<_>>(),
             [
-                "config", "mcp", "index", "server", "update", "install", "help"
+                "config", "mcp", "index", "server", "update", "install", "skill", "help"
             ]
         );
     }
@@ -1500,6 +1518,43 @@ mod tests {
         assert!(
             Cli::try_parse_from(["rift", "install"]).is_err(),
             "install without a target must fail"
+        );
+    }
+
+    #[test]
+    fn skill_install_command_parses_path_and_removal() {
+        let parsed = Cli::try_parse_from(["rift", "skill", "install", "--path", ".agents/skills"])
+            .expect("skill install --path must parse");
+        let rendered = format!("{parsed:?}");
+        let Some(CliCommand::Skill {
+            command: super::skill::SkillCommand::Install { path, remove },
+        }) = parsed.command
+        else {
+            panic!("skill install must parse into the skill subcommand: {rendered}");
+        };
+        assert_eq!(path, std::path::Path::new(".agents/skills"));
+        assert!(!remove);
+
+        let removal = Cli::try_parse_from([
+            "rift",
+            "skill",
+            "install",
+            "--path",
+            ".github/skills",
+            "--remove",
+        ])
+        .expect("skill install --path --remove must parse");
+        let Some(CliCommand::Skill {
+            command: super::skill::SkillCommand::Install { remove, .. },
+        }) = removal.command
+        else {
+            panic!("skill install --remove must parse into the skill subcommand");
+        };
+        assert!(remove);
+
+        assert!(
+            Cli::try_parse_from(["rift", "skill", "install"]).is_err(),
+            "skill install without --path must fail"
         );
     }
 }
