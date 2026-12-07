@@ -106,7 +106,12 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
                 && symbol.container.as_deref().is_none_or(|container| {
                     symbols
                         .iter()
-                        .filter(|owner| owner.qualified_name == container)
+                        // Overload signatures do not own implementation locals.
+                        .filter(|owner| {
+                            owner.qualified_name == container
+                                && owner.syntax_element_kind
+                                    != Some(EcmaScriptNodeKind::FunctionSignature.as_str())
+                        })
                         .count()
                         == 1
                 })

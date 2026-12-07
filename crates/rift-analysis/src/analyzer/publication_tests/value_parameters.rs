@@ -3121,3 +3121,41 @@ fn package_javascript_sibling_callbacks_1655() {
 fn package_javascript_ternary_callbacks_1655() {
     ecmascript_sibling_callback_locals(2, true);
 }
+
+fn typescript_overload_implementation_locals(variant: usize, internal: bool) {
+    const SOURCE: &str = "export function choose(a: number): number; export function choose(a: string): string; export function choose(a: unknown) { { let value = 1; void value; } return [a].map(() => { let value = 2; return value; }); }";
+    ecmascript_shadow_modules(
+        variant,
+        SOURCE,
+        &[
+            ("value = 1", 0, "choose/value%230"),
+            ("value = 2", 0, "choose/value%231"),
+        ],
+        &[
+            ("choose", "value", 1, "choose/value%230"),
+            ("choose", "a", 3, "choose/$overload%232/a"),
+            ("choose", "value", 3, "choose/value%231"),
+        ],
+        &[internal],
+    );
+}
+
+#[test]
+fn package_typescript_overload_implementation_locals_entry_1656() {
+    typescript_overload_implementation_locals(0, false);
+}
+
+#[test]
+fn package_typescript_overload_implementation_locals_internal_1656() {
+    typescript_overload_implementation_locals(0, true);
+}
+
+#[test]
+fn package_tsx_overload_implementation_locals_entry_1656() {
+    typescript_overload_implementation_locals(1, false);
+}
+
+#[test]
+fn package_tsx_overload_implementation_locals_internal_1656() {
+    typescript_overload_implementation_locals(1, true);
+}
