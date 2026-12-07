@@ -60,7 +60,7 @@ updates the `rift` entry in `.mcp.json` in the workspace root, so Claude Code ca
 
 For every project, pass `--path ~/.claude/skills` to `rift install skill` and register the server
 in the user scope with `claude mcp add --scope user rift -- rift mcp`. Rerun
-`rift install skill` after every Rift upgrade, as [Regeneration](#regeneration) describes.
+`rift install skill` after every Rift upgrade.
 
 ### Install as a plugin
 
@@ -117,7 +117,7 @@ codex mcp add rift -- rift mcp
 ```
 
 For the user scope, pass `--path ~/.agents/skills` to `rift install skill`. Rerun it after every
-Rift upgrade, as [Regeneration](#regeneration) describes. Codex also reads `AGENTS.md`, including
+Rift upgrade. Codex also reads `AGENTS.md`, including
 nested ones, for project instructions.
 
 </Tab>
@@ -147,7 +147,7 @@ from the YAML file's directory. An agent on the `pi` harness loads bundled skill
 rift install skill --path skills
 ```
 
-Rerun the command after every Rift upgrade, as [Regeneration](#regeneration) describes.
+Rerun the command after every Rift upgrade.
 
 </Tab>
 
@@ -180,7 +180,7 @@ plain JSON, so it does not keep the comments. For every project, open the user s
 ```
 
 Pass `--path ~/.agents/skills` to `rift install skill` for every project. Rerun it after every Rift
-upgrade, as [Regeneration](#regeneration) describes.
+upgrade.
 
 Zed also reads [project instructions](https://zed.dev/docs/ai/instructions) from the first file it finds among `.rules`, `AGENTS.md`,
 `CLAUDE.md`, and the other names its documentation lists.
@@ -219,8 +219,7 @@ Claude Code reads the same file and accepts this entry.
 For every project, add the same entry under `mcpServers` in `~/.copilot/mcp-config.json`, or in
 `$COPILOT_HOME/mcp-config.json` when `COPILOT_HOME` is set. **MCP: Add Server** writes there when
 you choose **Global** > **Copilot Global**. Pass `--path ~/.copilot/skills` to
-`rift install skill` for the same scope. Rerun the command after every Rift upgrade, as
-[Regeneration](#regeneration) describes.
+`rift install skill` for the same scope. Rerun the command after every Rift upgrade.
 
 Copilot reads project instructions from `.github/copilot-instructions.md` or `AGENTS.md`.
 
@@ -240,26 +239,3 @@ rift index info
 
 Index files themselves have a tendency to grow over time. Check the
 [index commands](/docs/cli#rift-index) to see how to manage them for advanced use cases.
-
-## What the skill teaches
-
-The generated `SKILL.md` carries a decision table pointing the agent at the tool that answers
-its situation:
-
-- [`search`](/docs/mcp#tool-search) answers when the target is unknown.
-- [`symbols`](/docs/mcp#tool-symbols) reads one exact symbol FQDN returned by search.
-- [`facets`](/docs/mcp#tool-facets) answers every declaration of a symbol with its location, source, and syntax structure.
-- `search` with SPARQL property paths follows references and calls. `:usages` selects
-  physical occurrences.
-
-Run `/rift` to prepare a workspace. The skill reads its [`rift://map`](/docs/mcp#resource-map),
-applies relevant `rift config set` recommendations from the workspace root, and reads the map
-again after an update. Use [`rift server logs`](/docs/developer/implementation#server-logs)
-when a refusal needs more detail.
-
-## Regeneration
-
-`rift install skill` reads the same tool router `rift mcp` serves, so the skill's tool names can
-never drift from what this build actually serves. Rerun `rift install skill` after every upgrade.
-It overwrites the previous skill with the current one. A client that reads the skill over the MCP
-Skills extension gets the running binary's skill and needs no rerun.
