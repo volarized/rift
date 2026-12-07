@@ -3041,16 +3041,16 @@ impl SymbolDeclarations {
     /// unknown package lacking identity, and its own package, the first path component of
     /// a local identity, is not incomplete.
     fn exact_complete(&self, identity: &SymbolFqdn) -> bool {
-        let segment = identity.language().identity_segment();
+        let (namespace, language, path) = identity.parts();
+        let segment = language.identity_segment();
         if self.incomplete_languages.contains(&segment) {
             return false;
         }
         self.incomplete_packages
             .get(&segment)
             .is_none_or(|packages| {
-                identity.namespace().is_local()
-                    && identity
-                        .path()
+                namespace.is_local()
+                    && path
                         .as_components()
                         .first()
                         .is_some_and(|package| !packages.contains(package))

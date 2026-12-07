@@ -556,15 +556,35 @@ fn a_rust_miss_inside_the_broken_package_stays_unavailable() -> TestResult {
         "rift://symbol/local/~/rust/other#missing",
     )?);
     let result = service.exact_symbol(&params, true)?;
-    assert!(
-        matches!(
-            result,
-            ExactSymbolResult::Unavailable {
-                reason: SymbolUnavailableReason::InsufficientCoverage,
-                ..
-            }
-        ),
-        "{result:?}"
+    assert_eq!(
+        result,
+        ExactSymbolResult::Unavailable {
+            fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/other#missing")?,
+            revision: None,
+            reason: SymbolUnavailableReason::InsufficientCoverage,
+            warnings: Vec::new(),
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn a_non_local_rust_miss_beside_a_broken_package_stays_unavailable() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package_beside_a_broken_package(directory.path())?;
+    let service = build(directory.path())?;
+    let params = request(SymbolFqdn::parse(
+        "rift://symbol/cargo/beacon/~/rust/beacon/config#load_confg",
+    )?);
+    let result = service.exact_symbol(&params, true)?;
+    assert_eq!(
+        result,
+        ExactSymbolResult::Unavailable {
+            fqdn: SymbolFqdn::parse("rift://symbol/cargo/beacon/~/rust/beacon/config#load_confg")?,
+            revision: None,
+            reason: SymbolUnavailableReason::InsufficientCoverage,
+            warnings: Vec::new(),
+        }
     );
     Ok(())
 }
@@ -582,15 +602,14 @@ fn a_broken_rust_file_under_no_manifest_keeps_every_rust_miss_unavailable() -> T
     )?;
     let service = build(directory.path())?;
     let result = rust_miss(&service)?;
-    assert!(
-        matches!(
-            result,
-            ExactSymbolResult::Unavailable {
-                reason: SymbolUnavailableReason::InsufficientCoverage,
-                ..
-            }
-        ),
-        "{result:?}"
+    assert_eq!(
+        result,
+        ExactSymbolResult::Unavailable {
+            fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/beacon/config#load_confg")?,
+            revision: None,
+            reason: SymbolUnavailableReason::InsufficientCoverage,
+            warnings: Vec::new(),
+        }
     );
     Ok(())
 }

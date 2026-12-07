@@ -375,6 +375,16 @@ impl SymbolFqdn {
         Ok((namespace, language, SymbolPath::parse(path)?))
     }
 
+    /// Decodes the namespace, language and logical path together.
+    ///
+    /// # Panics
+    /// Panics if the spelling violates the constructor invariant.
+    #[must_use]
+    #[track_caller]
+    pub fn parts(&self) -> (SymbolAddressNamespace, Language, SymbolPath) {
+        Self::decode(self.as_str()).expect("validated symbol FQDN")
+    }
+
     /// Returns the namespace coordinates the address names.
     ///
     /// # Panics
@@ -382,9 +392,7 @@ impl SymbolFqdn {
     #[must_use]
     #[track_caller]
     pub fn namespace(&self) -> SymbolAddressNamespace {
-        Self::decode(self.as_str())
-            .expect("validated symbol FQDN")
-            .0
+        self.parts().0
     }
 
     /// Tests whether a defining namespace has the coordinates named by this address.
@@ -400,9 +408,7 @@ impl SymbolFqdn {
     #[must_use]
     #[track_caller]
     pub fn language(&self) -> Language {
-        Self::decode(self.as_str())
-            .expect("validated symbol FQDN")
-            .1
+        self.parts().1
     }
 
     /// Returns the module and declaration hierarchy.
@@ -412,9 +418,7 @@ impl SymbolFqdn {
     #[must_use]
     #[track_caller]
     pub fn path(&self) -> SymbolPath {
-        Self::decode(self.as_str())
-            .expect("validated symbol FQDN")
-            .2
+        self.parts().2
     }
 
     /// Returns decoded components in module and declaration order.
