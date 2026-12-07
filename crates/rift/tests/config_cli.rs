@@ -103,6 +103,27 @@ fn test_config_cli_path_selects_project_and_conflicts_with_user() -> TestResult 
     assert!(!output.status.success(), "{output:?}");
     assert_eq!(fs::read_to_string(extra.join("rift.toml"))?, original);
     assert!(!home.path().join(".rift/config.toml").exists());
+    for path in ["missing workspace", "extra workspace/rift.toml"] {
+        let output = run(
+            root.path(),
+            home.path(),
+            &[
+                "config",
+                "set",
+                "--path",
+                path,
+                "telemetry.disabled",
+                "true",
+            ],
+        )?;
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("existing directory"), "{stderr}");
+        assert!(stderr.contains("--path"), "{stderr}");
+        assert_eq!(fs::read_to_string(extra.join("rift.toml"))?, original);
+    }
+    assert!(!root.path().join("missing workspace").exists());
+    assert!(!root.path().join("rift.toml").exists());
     Ok(())
 }
 

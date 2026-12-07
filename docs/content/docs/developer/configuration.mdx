@@ -796,8 +796,10 @@ visible files. Registered names must resolve to distinct directories, each diffe
 primary project root. Commands for registered projects pass their folder directly:
 
 ```sh
-rift config set 'languages.python.lsp' '{ embedded = "ty" }' --path '/path/to/extra project'
+rift config set 'languages.python.lsp' '{ embedded = '\''ty'\'' }' --path '/path/to/extra project'
 ```
+
+On Windows, the recommended commands are written for PowerShell (5.1 and later).
 
 The [map](/docs/mcp#resource-map) lists actionable recommendations in `recommendations`,
 with each entry's `language`, `root`, `command`, and, for a missing server, the `install`

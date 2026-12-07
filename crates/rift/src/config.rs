@@ -283,6 +283,15 @@ pub(super) fn run(
         unreachable!("recommendation commands return before configuration writes")
     };
     let project = path.as_ref().map(|path| root.join(path));
+    if let Some(project) = &project
+        && !project.is_dir()
+    {
+        return Err(invalid(
+            project,
+            "--path",
+            "project path must name an existing directory",
+        ));
+    }
     let root = project.as_deref().unwrap_or(root);
     let path = if *user {
         home.filter(|path| !path.as_os_str().is_empty())

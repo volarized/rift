@@ -249,7 +249,7 @@ mod tests {
         );
         assert!(output.contains("scope: local:docs"), "{output}");
         assert!(output.contains("scope: local:project-1"), "{output}");
-        assert!(output.contains("root = \"docs space\""), "{output}");
+        assert!(output.contains(r"root = '\''docs space'\''"), "{output}");
         let commands: Vec<_> = output
             .lines()
             .map(str::trim)
@@ -290,7 +290,8 @@ mod tests {
         std::fs::write(root.path().join("main.ts"), "export const main = 1;")?;
         let marker = local_executable(root.path(), "node_modules/.bin/typescript-language-server")?;
         let output = recommend(root.path())?.blocks;
-        let command = "rift config set 'languages.typescript.lsp' '{ package_manager = \"npm\" }'";
+        let command =
+            r"rift config set 'languages.typescript.lsp' '{ package_manager = '\''npm'\'' }'";
         assert_eq!(
             output,
             format!(
@@ -333,8 +334,9 @@ mod tests {
                 },
             }
         };
-        let primary = "rift config set 'languages.typescript.lsp' '{ package_manager = \"npm\" }'";
-        let profile = "rift config set 'profiles.docs' '{ root = \"docs\", languages = { \"typescript\" = { lsp = { package_manager = \"bun\" } } } }'";
+        let primary =
+            r"rift config set 'languages.typescript.lsp' '{ package_manager = '\''npm'\'' }'";
+        let profile = r"rift config set 'profiles.docs' '{ root = '\''docs'\'', languages = { '\''typescript'\'' = { lsp = { package_manager = '\''bun'\'' } } } }'";
         let output = render(
             root.path(),
             vec![
@@ -539,7 +541,7 @@ mod tests {
         use clap::Parser as _;
         let root = tempfile::tempdir()?;
         std::fs::write(root.path().join("main.py"), "answer = 1\n")?;
-        let command = "rift config set 'languages.python.lsp' '{ embedded = \"ty\" }'";
+        let command = r"rift config set 'languages.python.lsp' '{ embedded = '\''ty'\'' }'";
         let output = render(
             root.path(),
             vec![rift_server::LspRecommendation {
