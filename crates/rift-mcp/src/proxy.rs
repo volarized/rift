@@ -128,6 +128,28 @@ pub async fn serve_proxy(
     outcome
 }
 
+/// The roots a proxy started at `root` serves besides `root` itself: the primary
+/// project's profiles, each saved extra project, and each extra project's own profiles,
+/// ordered by path.
+///
+/// # Errors
+///
+/// Returns the configuration refusal the proxy would answer with at start.
+pub(crate) fn served_roots(
+    root: &Path,
+    home: Option<&Path>,
+) -> Result<Vec<std::path::PathBuf>, RiftError> {
+    let configuration = rift_server::load_configuration(root)?;
+    let registrations = extra::Registrations::accept(root, &configuration.mcp, &[], home)?
+        .with_profiles(root, &configuration)?;
+    let mut roots: Vec<_> = registrations
+        .entries()
+        .map(|(_, path)| path.to_path_buf())
+        .collect();
+    roots.sort();
+    Ok(roots)
+}
+
 /// Serves one proxy over `transport` through initialization, quit, and
 /// shutdown.
 ///

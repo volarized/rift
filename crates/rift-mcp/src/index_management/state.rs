@@ -4,7 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use rift_core::constants::{RIFT_STATE_DIRECTORY, WRITE_AHEAD_LOG_SUFFIX};
+use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_error::{RiftError, errors};
 use rift_history::Repository;
 use rift_index::DatabaseName;
@@ -17,21 +17,21 @@ const SYNC_LOG: &str = "index-sync.log";
 const COUNTS_FILE: &str = "index-counts.json";
 const COUNTS_BYTES_MAX: u64 = 512;
 
-/// Size and last indexed publication of each workspace in the repository.
+/// Size and last indexed publication of each served project folder.
 #[derive(Debug)]
 pub struct IndexInfo {
-    /// Index receipts, database sizes and sync status for each worktree.
+    /// Index receipts, state sizes and sync status for each project folder.
     pub workspaces: Vec<WorkspaceIndexInfo>,
-    /// Bytes in the shared repository index, counted once for all worktrees.
+    /// Bytes in the shared repository indexes, each counted once for all its worktrees.
     pub shared_index_bytes: u64,
 }
 
-/// The persisted index and status of one worktree.
+/// The persisted index and status of one project folder.
 #[derive(Debug)]
 pub struct WorkspaceIndexInfo {
-    /// Workspace root that holds this index.
+    /// Project folder that holds this index.
     pub root: PathBuf,
-    /// Bytes in its index, vectors and worktree history files.
+    /// Bytes of every file in its state folder: databases, their logs, and stores.
     pub bytes: u64,
     /// The last indexed publication for this workspace, when available.
     pub counts: Option<IndexCounts>,
@@ -39,60 +39,136 @@ pub struct WorkspaceIndexInfo {
     pub syncing: bool,
 }
 
-/// Reads sizes and published counts without starting the server or creating state.
+/// Most entries one walk of a state folder reads.
+const STATE_WALK_ENTRIES_MAX: usize = 1_000_000;
+
+/// The folder below a state folder holding the worktrees Rift checks out: source, not state.
+const WORKTREES_FOLDER: &str = "worktrees";
+
+/// Reads sizes and published counts of the repository at `root` and its worktrees, without
+/// starting the server or creating state.
 ///
 /// # Errors
 /// Reports unreadable workspace state or registered Git worktree storage.
 pub fn info(root: &Path) -> Result<IndexInfo, RiftError> {
+    let mut output = IndexInfo {
+        workspaces: Vec::new(),
+        shared_index_bytes: 0,
+    };
+    let mut shared = Vec::new();
+    project(root, true, &mut output, &mut shared)?;
+    Ok(output)
+}
+
+/// Reads [`info`] for every project folder a proxy started at `root` serves: the
+/// repository at `root` and its worktrees, its profiles, each extra project, and each extra
+/// project's profiles. A shared repository index several of them use is counted once.
+///
+/// # Errors
+/// Reports a configuration the proxy refuses, or unreadable workspace state.
+pub fn served_info(root: &Path, home: Option<&Path>) -> Result<IndexInfo, RiftError> {
+    let mut output = IndexInfo {
+        workspaces: Vec::new(),
+        shared_index_bytes: 0,
+    };
+    let mut shared = Vec::new();
+    project(root, true, &mut output, &mut shared)?;
+    for served in crate::proxy::served_roots(root, home)? {
+        if output
+            .workspaces
+            .iter()
+            .all(|workspace| workspace.root != served)
+        {
+            project(&served, false, &mut output, &mut shared)?;
+        }
+    }
+    Ok(output)
+}
+
+/// Appends the rows of the project at `root`, with its linked worktrees when `worktrees`,
+/// and adds its repository's shared index unless `shared` already holds it.
+fn project(
+    root: &Path,
+    worktrees: bool,
+    output: &mut IndexInfo,
+    shared: &mut Vec<PathBuf>,
+) -> Result<(), RiftError> {
     let root = root.canonicalize().map_err(|error| disk(root, error))?;
     let repository = match Repository::open(&root) {
         Ok(repository) => Some(repository),
         Err(error) if error.slug() == errors::history::unversioned::SLUG => None,
         Err(error) => return Err(error),
     };
-    let roots = repository.as_ref().map_or_else(
-        || Ok(vec![root]),
-        |repo| history::workspace_roots(repo, true),
-    )?;
-    let shared = repository.as_ref().map(|repository| {
-        DatabaseName::Index.path(&repository.common_directory().join(RIFT_STATE_DIRECTORY))
-    });
-    let shared_ready = shared
+    let roots = match repository.as_ref() {
+        Some(repo) if worktrees => history::workspace_roots(repo, true)?,
+        _ => vec![root],
+    };
+    let shared_directory = repository
+        .as_ref()
+        .map(|repository| repository.common_directory().join(RIFT_STATE_DIRECTORY));
+    let shared_ready = shared_directory
         .as_deref()
-        .map(regular_file)
+        .map(|directory| regular_file(&DatabaseName::Index.path(directory)))
         .transpose()?
         .unwrap_or(false);
-    let mut output = IndexInfo {
-        workspaces: Vec::with_capacity(roots.len()),
-        shared_index_bytes: shared
-            .as_deref()
-            .map(database_bytes)
-            .transpose()?
-            .unwrap_or_default(),
-    };
+    if let Some(directory) = shared_directory
+        && !shared.contains(&directory)
+    {
+        output.shared_index_bytes = output
+            .shared_index_bytes
+            .saturating_add(state_bytes(&directory)?);
+        shared.push(directory);
+    }
     for root in roots {
         let directory = state_directory(&root)?;
-        let index = DatabaseName::Index.path(&directory);
-        let vectors = DatabaseName::Vectors.path(&directory);
-        let local_ready = !shared_ready && regular_file(&index)?;
-        let local_bytes = if local_ready {
-            database_bytes(&index)?
-        } else {
-            0
-        };
-        let bytes = local_bytes.saturating_add(database_bytes(&vectors)?);
+        let local_ready = !shared_ready && regular_file(&DatabaseName::Index.path(&directory))?;
         output.workspaces.push(WorkspaceIndexInfo {
-            root,
-            bytes,
+            bytes: state_bytes(&directory)?,
             counts: if shared_ready || local_ready {
                 read_counts(&directory)?
             } else {
                 None
             },
             syncing: sync_running(&directory)?,
+            root,
         });
     }
-    Ok(output)
+    Ok(())
+}
+
+/// The bytes of every regular file below the state folder `directory`, past the worktrees
+/// Rift checks out there; zero when the folder does not exist.
+fn state_bytes(directory: &Path) -> Result<u64, RiftError> {
+    let mut total = 0_u64;
+    let mut pending = vec![directory.to_path_buf()];
+    let mut read = 0_usize;
+    while let Some(current) = pending.pop() {
+        let entries = match std::fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(disk(&current, error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| disk(&current, error))?;
+            read += 1;
+            if read > STATE_WALK_ENTRIES_MAX {
+                return Err(disk(
+                    directory,
+                    io::Error::other("state folder exceeds its walk bound"),
+                ));
+            }
+            let path = entry.path();
+            let data = entry.metadata().map_err(|error| disk(&path, error))?;
+            if data.is_dir() {
+                if !(current == directory && entry.file_name() == WORKTREES_FOLDER) {
+                    pending.push(path);
+                }
+            } else if data.is_file() {
+                total = total.saturating_add(data.len());
+            }
+        }
+    }
+    Ok(total)
 }
 
 pub(super) fn state_directory(root: &Path) -> Result<PathBuf, RiftError> {
@@ -121,16 +197,6 @@ fn file_bytes(path: &Path) -> Result<Option<u64>, RiftError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(disk(path, error)),
     }
-}
-
-pub(super) fn database_bytes(database: &Path) -> Result<u64, RiftError> {
-    ["", WRITE_AHEAD_LOG_SUFFIX, "-shm"]
-        .into_iter()
-        .try_fold(0_u64, |total, suffix| {
-            let mut name = database.as_os_str().to_owned();
-            name.push(suffix);
-            Ok(total.saturating_add(file_bytes(Path::new(&name))?.unwrap_or_default()))
-        })
 }
 
 fn read_counts(directory: &Path) -> Result<Option<IndexCounts>, RiftError> {

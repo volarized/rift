@@ -218,8 +218,10 @@ sync modes keep generations for the three newest first-parent commits on the def
 default. A worktree generation inherits source and search facts and records replacements and
 deletions. Git history retains up to three additional first-parent commits from each live worktree
 outside the default branch's history, or selects releases when configured to do so.
-[`rift index info`](/docs/cli#rift-index-info) shows whether a sync is running, the index size for each worktree,
-and symbol and edge counts from the last recorded index publication. Counts are unknown
+[`rift index info`](/docs/cli#rift-index-info) lists every project folder `rift mcp` serves from the
+current folder: the workspace, its worktrees, its profiles, each `[mcp.extra]` project, and that
+project's profiles. Each row shows whether a sync is running, the size of every file in the
+folder's `.rift/` state, and symbol and edge counts from the last recorded index publication. Counts are unknown
 until the server or a sync publishes them. Sync needs the workspace's write lock.
 A detached sync writes errors to `.rift/index-sync.log`.
 
