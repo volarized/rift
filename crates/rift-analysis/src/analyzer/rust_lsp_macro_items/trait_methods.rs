@@ -7,7 +7,10 @@ use rift_protocol::{
     index::PackageSymbol,
     read::{SourceKind, SymbolKind},
 };
-use rift_syntax::{ByteRange, SyntaxDocument, SyntaxLimits};
+use rift_syntax::{
+    ByteRange, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind, SyntaxDocument,
+    SyntaxLimits,
+};
 
 use super::{Candidate, ItemKind, Objects, RustLspMacroItems, bytes, parse, range, text_at};
 
@@ -15,7 +18,7 @@ pub(super) fn scopes(original: &SyntaxDocument) -> BTreeSet<ByteRange> {
     original
         .syntax_elements()
         .iter()
-        .filter(|row| row.kind == "trait_item" && !row.has_error)
+        .filter(|row| K::TraitItem.matches(row.kind) && !row.has_error)
         .map(|row| row.range)
         .collect()
 }
@@ -28,7 +31,7 @@ pub(super) fn owner<'a>(
     objects: &Objects<'_>,
 ) -> Option<&'a PackageSymbol> {
     let mut candidates = original.facts().symbols().iter().filter(|symbol| {
-        symbol.syntax_element_kind == Some("trait_item")
+        symbol.syntax_element_kind == Some(K::TRAIT_ITEM)
             && scopes.contains(&symbol.item_range)
             && symbol
                 .body_range
@@ -39,12 +42,12 @@ pub(super) fn owner<'a>(
     };
     let mut retained = existing.iter().copied().filter(|row| {
         row.origin.source_kind == SourceKind::Authored
-            && row.syntax_element_kind.as_deref() == Some("trait_item")
+            && row.syntax_element_kind.as_deref() == Some(K::TRAIT_ITEM)
             && [selected.range, selected.item_range]
                 .iter()
                 .any(|range| (row.range.start, row.range.end) == (range.start, range.end))
             && objects.get(&row.symbol).is_some_and(|object| {
-                object.kind.0 == "trait"
+                RustSymbolKind::Trait.matches(&object.kind.0)
                     && object.name == selected.name
                     && object.kinds.contains(&SymbolKind::MemberContainer)
             })
@@ -104,16 +107,16 @@ fn default_methods(
     let syntax = expansion.syntax_elements();
     let direct = syntax
         .iter()
-        .filter(|row| row.kind == "function_item" && row.parent == Some(0))
+        .filter(|row| K::FunctionItem.matches(row.kind) && row.parent == Some(0))
         .map(|row| row.range)
         .collect::<BTreeSet<_>>();
     let mut output = BTreeMap::new();
     for method in expansion.facts().symbols() {
-        if method.syntax_element_kind != Some("function_item")
+        if method.syntax_element_kind != Some(K::FUNCTION_ITEM)
             || !direct.contains(&method.item_range)
             || method.container.is_some()
             || method.body_range.is_none()
-            || method.visibility.as_deref() != Some("private")
+            || method.visibility.as_deref() != Some(RustKeyword::PRIVATE)
             || !rift_core::is_portable_name(&method.name)
         {
             continue;
@@ -122,11 +125,11 @@ fn default_methods(
             name: method.name.clone(),
             relative: vec![method.name.clone()],
             kind: ItemKind {
-                exact: "function",
+                exact: RustSymbolKind::FUNCTION,
                 kinds: &[SymbolKind::Value, SymbolKind::Callable],
                 child: false,
             },
-            visibility: is_public.then(|| "pub".to_owned()),
+            visibility: is_public.then(|| RustKeyword::PUB.to_owned()),
             variant_owner: None,
             member_owner: None,
         };

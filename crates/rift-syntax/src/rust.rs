@@ -86,6 +86,24 @@ impl RustSymbolKind {
     /// Authored symbol-kind spelling for patterns.
     pub const UNION: &'static str = Self::Union.as_str();
 
+    /// Authored symbol-kind spelling for patterns.
+    pub const FIELD: &'static str = Self::Field.as_str();
+
+    /// Authored symbol-kind spelling for patterns.
+    pub const EXTERN_TYPE: &'static str = Self::ExternType.as_str();
+
+    /// Authored symbol-kind spelling for patterns.
+    pub const CONSTANT: &'static str = Self::Constant.as_str();
+
+    /// Authored symbol-kind spelling for patterns.
+    pub const IMPL: &'static str = Self::Impl.as_str();
+
+    /// Authored symbol-kind spelling for patterns.
+    pub const VARIANT: &'static str = Self::Variant.as_str();
+
+    /// Authored symbol-kind spelling for patterns.
+    pub const PARAMETER_BINDING: &'static str = Self::ParameterBinding.as_str();
+
     /// The kind word this declaration kind carries on the wire.
     #[must_use]
     #[inline]
@@ -250,24 +268,32 @@ macro_rules! grammar_kinds {
 }
 
 grammar_kinds! {
+    /// A pattern with an authored binding name.
+    CapturedPattern(CAPTURED_PATTERN) => "captured_pattern",
+    /// A destructuring slice pattern.
+    SlicePattern(SLICE_PATTERN) => "slice_pattern",
+    /// A loop label.
+    Label(LABEL) => "label",
+    /// Tree-sitter error sentinel.
+    Error(ERROR) => "ERROR",
     /// A pattern that destructures a reference.
-    ReferencePattern => "reference_pattern",
+    ReferencePattern(REFERENCE_PATTERN) => "reference_pattern",
     /// A pattern bound by reference.
-    RefPattern => "ref_pattern",
+    RefPattern(REF_PATTERN) => "ref_pattern",
     /// A mutable binding pattern.
-    MutPattern => "mut_pattern",
+    MutPattern(MUT_PATTERN) => "mut_pattern",
     /// A loop whose condition can introduce pattern bindings.
     WhileExpression => "while_expression",
     /// A tuple destructuring pattern.
-    TuplePattern => "tuple_pattern",
+    TuplePattern(TUPLE_PATTERN) => "tuple_pattern",
     /// `let_declaration` binding.
-    LetDeclaration => "let_declaration",
+    LetDeclaration(LET_DECLARATION) => "let_declaration",
     /// `parameter` in a function's parameter list.
-    Parameter => "parameter",
+    Parameter(PARAMETER) => "parameter",
     /// Receiver parameter, including reference and lifetime forms.
-    SelfParameter => "self_parameter",
+    SelfParameter(SELF_PARAMETER) => "self_parameter",
     /// Name the author wrote in a shorthand field of a struct pattern.
-    ShorthandFieldIdentifier => "shorthand_field_identifier",
+    ShorthandFieldIdentifier(SHORTHAND_FIELD_IDENTIFIER) => "shorthand_field_identifier",
     /// Generic type parameter.
     TypeParameter => "type_parameter",
     /// Generic lifetime parameter.
@@ -275,18 +301,18 @@ grammar_kinds! {
     /// Generic const parameter.
     ConstParameter => "const_parameter",
     /// `closure_expression` value.
-    ClosureExpression => "closure_expression",
+    ClosureExpression(CLOSURE_EXPRESSION) => "closure_expression",
     /// `const_item` declaration.
-    ConstItem => "const_item",
+    ConstItem(CONST_ITEM) => "const_item",
     /// `enum_item` declaration.
-    EnumItem => "enum_item",
+    EnumItem(ENUM_ITEM) => "enum_item",
     /// `enum_variant` inside an enum's variant list.
-    EnumVariant => "enum_variant",
+    EnumVariant(ENUM_VARIANT) => "enum_variant",
     /// `function_item` declaration.
     FunctionItem(FUNCTION_ITEM) => "function_item",
     /// `function_signature_item`: a function without a body, in a trait or
     /// an `extern` block.
-    FunctionSignatureItem => "function_signature_item",
+    FunctionSignatureItem(FUNCTION_SIGNATURE_ITEM) => "function_signature_item",
     /// `impl_item` block.
     ImplItem(IMPL_ITEM) => "impl_item",
     /// `macro_definition` declaration.
@@ -296,7 +322,7 @@ grammar_kinds! {
     /// `static_item` declaration.
     StaticItem => "static_item",
     /// `struct_item` declaration.
-    StructItem => "struct_item",
+    StructItem(STRUCT_ITEM) => "struct_item",
     /// `trait_item` declaration.
     TraitItem(TRAIT_ITEM) => "trait_item",
     /// `type_item` declaration.
@@ -306,18 +332,18 @@ grammar_kinds! {
     /// `visibility_modifier` marker on one declaration.
     VisibilityModifier => "visibility_modifier",
     /// `field_declaration`: one named field.
-    FieldDeclaration => "field_declaration",
+    FieldDeclaration(FIELD_DECLARATION) => "field_declaration",
     /// `union_item` declaration.
-    UnionItem => "union_item",
+    UnionItem(UNION_ITEM) => "union_item",
     /// `associated_type`: `type Unit;` inside a trait.
     AssociatedType => "associated_type",
     /// `declaration_list`: the item list of a trait, an impl, or a module.
     DeclarationList(DECLARATION_LIST) => "declaration_list",
     /// `field_declaration_list`: the named fields of a struct, union, or
     /// variant.
-    FieldDeclarationList => "field_declaration_list",
+    FieldDeclarationList(FIELD_DECLARATION_LIST) => "field_declaration_list",
     /// `enum_variant_list`: the variants of an enum.
-    EnumVariantList => "enum_variant_list",
+    EnumVariantList(ENUM_VARIANT_LIST) => "enum_variant_list",
     /// Grammar node `arguments`.
     Arguments => "arguments",
     /// Grammar node `assignment_expression`.
@@ -331,7 +357,7 @@ grammar_kinds! {
     /// Grammar node `call_expression`.
     CallExpression => "call_expression",
     /// Grammar node `closure_parameters`.
-    ClosureParameters => "closure_parameters",
+    ClosureParameters(CLOSURE_PARAMETERS) => "closure_parameters",
     /// Grammar node `compound_assignment_expr`.
     CompoundAssignmentExpr => "compound_assignment_expr",
     /// Grammar node `const_block`.
@@ -345,13 +371,13 @@ grammar_kinds! {
     /// Grammar node `field_expression`.
     FieldExpression => "field_expression",
     /// Grammar node `field_identifier`.
-    FieldIdentifier => "field_identifier",
+    FieldIdentifier(FIELD_IDENTIFIER) => "field_identifier",
     /// Grammar node `field_initializer`.
     FieldInitializer => "field_initializer",
     /// Grammar node `field_pattern`.
-    FieldPattern => "field_pattern",
+    FieldPattern(FIELD_PATTERN) => "field_pattern",
     /// Grammar node `for_expression`.
-    ForExpression => "for_expression",
+    ForExpression(FOR_EXPRESSION) => "for_expression",
     /// Grammar node `foreign_mod_item`.
     ForeignModItem => "foreign_mod_item",
     /// Grammar node `function_type`.
@@ -367,9 +393,9 @@ grammar_kinds! {
     /// Grammar node `if_expression`.
     IfExpression => "if_expression",
     /// Grammar node `inner_attribute_item`.
-    InnerAttributeItem => "inner_attribute_item",
+    InnerAttributeItem(INNER_ATTRIBUTE_ITEM) => "inner_attribute_item",
     /// Grammar node `let_condition`.
-    LetCondition => "let_condition",
+    LetCondition(LET_CONDITION) => "let_condition",
     /// Grammar node `lifetime`.
     Lifetime => "lifetime",
     /// Grammar node `macro_invocation`.
@@ -377,11 +403,11 @@ grammar_kinds! {
     /// Grammar node `match_arm`.
     MatchArm => "match_arm",
     /// Grammar node `match_pattern`.
-    MatchPattern => "match_pattern",
+    MatchPattern(MATCH_PATTERN) => "match_pattern",
     /// Grammar node `mutable_specifier`.
-    MutableSpecifier => "mutable_specifier",
+    MutableSpecifier(MUTABLE_SPECIFIER) => "mutable_specifier",
     /// Grammar node `or_pattern`.
-    OrPattern => "or_pattern",
+    OrPattern(OR_PATTERN) => "or_pattern",
     /// Grammar node `ordered_field_declaration_list`.
     OrderedFieldDeclarationList => "ordered_field_declaration_list",
     /// Grammar node `parameters`.
@@ -399,7 +425,7 @@ grammar_kinds! {
     /// Grammar node `scoped_use_list`.
     ScopedUseList => "scoped_use_list",
     /// Grammar node `self`.
-    SelfValue => "self",
+    SelfValue(SELF_VALUE) => "self",
     /// Grammar node `shorthand_field_initializer`.
     ShorthandFieldInitializer => "shorthand_field_initializer",
     /// Grammar node `source_file`.
@@ -407,15 +433,15 @@ grammar_kinds! {
     /// Grammar node `struct_expression`.
     StructExpression => "struct_expression",
     /// Grammar node `struct_pattern`.
-    StructPattern => "struct_pattern",
+    StructPattern(STRUCT_PATTERN) => "struct_pattern",
     /// Grammar node `super`.
     Super => "super",
     /// Grammar node `tuple_struct_pattern`.
-    TupleStructPattern => "tuple_struct_pattern",
+    TupleStructPattern(TUPLE_STRUCT_PATTERN) => "tuple_struct_pattern",
     /// Grammar node `tuple_type`.
     TupleType => "tuple_type",
     /// Grammar node `type_identifier`.
-    TypeIdentifier => "type_identifier",
+    TypeIdentifier(TYPE_IDENTIFIER) => "type_identifier",
     /// Grammar node `type_parameters`.
     TypeParameters => "type_parameters",
     /// Grammar node `unit_type`.
@@ -465,7 +491,7 @@ grammar_kinds! {
     /// Grammar node `attribute`.
     Attribute => "attribute",
     /// Grammar node `token_tree`.
-    TokenTree => "token_tree",
+    TokenTree(TOKEN_TREE) => "token_tree",
     /// Grammar node `string_literal`.
     StringLiteral => "string_literal",
     /// Grammar node `raw_string_literal`.
@@ -477,9 +503,9 @@ grammar_kinds! {
     /// Grammar node `token_repetition`.
     TokenRepetition => "token_repetition",
     /// Grammar node `line_comment`.
-    LineComment => "line_comment",
+    LineComment(LINE_COMMENT) => "line_comment",
     /// Grammar node `block_comment`.
-    BlockComment => "block_comment",
+    BlockComment(BLOCK_COMMENT) => "block_comment",
     /// Grammar node `(`.
     OpenParen => "(",
     /// Grammar node `)`.
@@ -504,6 +530,9 @@ impl RustGrammarSyntaxKind {
     /// Classifies a numeric kind ID without inspecting node text.
     #[must_use]
     pub fn from_id(id: u16) -> Option<Self> {
+        if id == u16::MAX {
+            return Some(Self::Error);
+        }
         grammar_kind_ids().1.get(usize::from(id)).copied().flatten()
     }
 
@@ -544,6 +573,9 @@ fn grammar_kind_ids() -> &'static (Vec<u16>, Vec<Option<RustGrammarSyntaxKind>>)
         let ids = RustGrammarSyntaxKind::VARIANTS
             .iter()
             .map(|kind| {
+                if *kind == RustGrammarSyntaxKind::Error {
+                    return u16::MAX;
+                }
                 let id = grammar.id_for_node_kind(
                     kind.as_str(),
                     !matches!(
@@ -2384,7 +2416,8 @@ mod tests {
             assert_eq!(RustGrammarSyntaxKind::from_id(kind.id()), Some(*kind));
         }
         assert_eq!(RustGrammarSyntaxKind::parse("unknown Rust node kind"), None);
-        assert_eq!(RustGrammarSyntaxKind::from_id(u16::MAX), None);
+        let unknown_id = u16::try_from(grammar.node_kind_count()).expect("grammar fits kind IDs");
+        assert_eq!(RustGrammarSyntaxKind::from_id(unknown_id), None);
     }
 
     #[test]

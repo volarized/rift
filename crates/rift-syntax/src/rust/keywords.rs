@@ -61,7 +61,7 @@ terms! {
     PubCrate => "pub(crate)",
     PubSuper => "pub(super)",
     PubSelf => "pub(self)",
-    Private => "private",
+    Private(PRIVATE) => "private",
     Mut(MUT) => "mut",
     As(AS) => "as",
     PubIn => "pub(in ",

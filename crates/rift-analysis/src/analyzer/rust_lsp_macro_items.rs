@@ -13,8 +13,8 @@ use rift_protocol::read::{
 };
 use rift_protocol::revision::Revision;
 use rift_syntax::{
-    ByteRange, RustSyntaxProvider, SyntaxDocument, SyntaxLimits, SyntaxProvider, SyntaxSource,
-    SyntaxSymbol,
+    ByteRange, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind, RustSyntaxProvider,
+    SyntaxDocument, SyntaxLimits, SyntaxProvider, SyntaxSource, SyntaxSymbol,
 };
 
 use super::{PackageAnalyzer, bound, digest_of, file_digest, line_of, line_starts};
@@ -553,21 +553,21 @@ fn macro_sites(
 
 #[derive(Clone, Copy)]
 struct MemberScopes<'scope> {
-    kind: &'static str,
+    kind: K,
     spans: &'scope BTreeSet<ByteRange>,
 }
 
 impl<'scope> MemberScopes<'scope> {
     const fn implementations(spans: &'scope BTreeSet<ByteRange>) -> Self {
         Self {
-            kind: "impl_item",
+            kind: K::ImplItem,
             spans,
         }
     }
 
     const fn traits(spans: &'scope BTreeSet<ByteRange>) -> Self {
         Self {
-            kind: "trait_item",
+            kind: K::TraitItem,
             spans,
         }
     }
@@ -581,14 +581,14 @@ fn sites(
     let elements = document.syntax_elements();
     let mut sites = BTreeMap::new();
     for element in elements {
-        if element.kind != "identifier" {
+        if !K::Identifier.matches(element.kind) {
             continue;
         }
         let Some(parent) = element.parent.and_then(|index| elements.get(index)) else {
             continue;
         };
         let (invocation, head_start) = if qualified
-            && parent.kind == "scoped_identifier"
+            && K::ScopedIdentifier.matches(parent.kind)
             && parent.range.end == element.range.end
         {
             let Some(invocation) = parent.parent.and_then(|index| elements.get(index)) else {
@@ -598,13 +598,13 @@ fn sites(
         } else {
             (parent, element.range.start)
         };
-        if invocation.kind != "macro_invocation" || invocation.range.start != head_start {
+        if !K::MacroInvocation.matches(invocation.kind) || invocation.range.start != head_start {
             continue;
         }
         let Some(mut scope) = invocation.parent.and_then(|index| elements.get(index)) else {
             continue;
         };
-        if scope.kind == "expression_statement" {
+        if K::ExpressionStatement.matches(scope.kind) {
             let Some(parent) = scope.parent.and_then(|index| elements.get(index)) else {
                 continue;
             };
@@ -626,30 +626,30 @@ fn site_scope(
     scope: &rift_syntax::SyntaxElement,
     member_scopes: Option<MemberScopes<'_>>,
 ) -> bool {
-    if scope.kind == "source_file" {
+    if K::SourceFile.matches(scope.kind) {
         return member_scopes.is_none();
     }
-    if scope.kind != "declaration_list" {
+    if !K::DeclarationList.matches(scope.kind) {
         return false;
     }
     let Some(owner) = scope.parent.and_then(|index| elements.get(index)) else {
         return false;
     };
     let Some(scopes) = member_scopes else {
-        return owner.kind == "mod_item";
+        return K::ModItem.matches(owner.kind);
     };
-    if owner.kind != scopes.kind || !scopes.spans.contains(&owner.range) || owner.has_error {
+    if !scopes.kind.matches(owner.kind) || !scopes.spans.contains(&owner.range) || owner.has_error {
         return false;
     }
     let Some(lexical) = owner.parent.and_then(|index| elements.get(index)) else {
         return false;
     };
-    lexical.kind == "source_file"
-        || (lexical.kind == "declaration_list"
+    K::SourceFile.matches(lexical.kind)
+        || (K::DeclarationList.matches(lexical.kind)
             && lexical
                 .parent
                 .and_then(|index| elements.get(index))
-                .is_some_and(|parent| parent.kind == "mod_item"))
+                .is_some_and(|parent| K::ModItem.matches(parent.kind)))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -661,15 +661,23 @@ struct ItemKind {
 
 fn item_kind(symbol: &SyntaxSymbol) -> Option<ItemKind> {
     let (exact, kinds, child): (&str, &[SymbolKind], _) = match symbol.syntax_element_kind? {
-        "struct_item" if symbol.container.is_none() => ("struct", &[SymbolKind::Type], false),
-        "enum_item" if symbol.container.is_none() => ("enum", &[SymbolKind::Type], false),
-        "union_item" if symbol.container.is_none() => ("union_item", &[SymbolKind::Type], false),
-        "field_declaration" if symbol.container.is_some() => (
-            "field_declaration",
+        K::STRUCT_ITEM if symbol.container.is_none() => {
+            (RustSymbolKind::STRUCT, &[SymbolKind::Type], false)
+        }
+        K::ENUM_ITEM if symbol.container.is_none() => {
+            (RustSymbolKind::ENUM, &[SymbolKind::Type], false)
+        }
+        K::UNION_ITEM if symbol.container.is_none() => {
+            (RustSymbolKind::UNION, &[SymbolKind::Type], false)
+        }
+        K::FIELD_DECLARATION if symbol.container.is_some() => (
+            RustSymbolKind::FIELD,
             &[SymbolKind::Value, SymbolKind::Member],
             true,
         ),
-        "enum_variant" if symbol.container.is_some() => ("variant", &[SymbolKind::Variant], true),
+        K::ENUM_VARIANT if symbol.container.is_some() => {
+            (RustSymbolKind::VARIANT, &[SymbolKind::Variant], true)
+        }
         _ => return None,
     };
     Some(ItemKind {
@@ -844,15 +852,15 @@ fn checked_emitted_items(
         .filter_map(|row| {
             let parent = elements.get(row.parent?)?;
             let kind = match (row.kind, parent.kind) {
-                ("struct_item" | "enum_item" | "union_item", "source_file") => row.kind,
+                (K::STRUCT_ITEM | K::ENUM_ITEM | K::UNION_ITEM, K::SOURCE_FILE) => row.kind,
                 (
-                    "field_declaration" | "enum_variant",
-                    "field_declaration_list" | "enum_variant_list",
+                    K::FIELD_DECLARATION | K::ENUM_VARIANT,
+                    K::FIELD_DECLARATION_LIST | K::ENUM_VARIANT_LIST,
                 ) if parent
                     .parent
                     .and_then(|i| elements.get(i))
                     .is_some_and(|owner| {
-                        matches!(owner.kind, "struct_item" | "enum_item" | "union_item")
+                        matches!(owner.kind, K::STRUCT_ITEM | K::ENUM_ITEM | K::UNION_ITEM)
                             && owner.parent == Some(0)
                             && !invalid.contains(&owner.range)
                     }) =>
@@ -1015,8 +1023,8 @@ fn unit_definitions<'publication>(
         let Some(name) = symbol.name_range.and_then(range) else {
             continue;
         };
-        if symbol.kind != "macro"
-            || symbol.syntax_element_kind != Some("macro_definition")
+        if !RustSymbolKind::Macro.matches(symbol.kind)
+            || symbol.syntax_element_kind != Some(K::MACRO_DEFINITION)
             || !names
                 .get(&name)
                 .is_some_and(|digests| digests.contains(&digest))
@@ -1135,7 +1143,7 @@ fn collect_file<'a>(
             needs_type_witness: associated
                 && objects
                     .get(&owner.symbol)
-                    .is_some_and(|object| object.kind.0 == "impl_item"),
+                    .is_some_and(|object| RustSymbolKind::Impl.matches(&object.kind.0)),
         };
         let Some((names, confirmed)) = expansion_candidates(
             file.path,
@@ -1226,7 +1234,7 @@ fn expansion_candidates(
     } = scope;
     let (labels, existing, objects) = inventory;
     let site = &observation.site;
-    let associated = owner.syntax_element_kind.as_deref() == Some("impl_item");
+    let associated = owner.syntax_element_kind.as_deref() == Some(K::IMPL_ITEM);
     let local_scope = selected_in_scope(definition, unit, original, site, module, dependency);
     let mut confirmed = Vec::new();
     let names = match labels {
@@ -1274,7 +1282,7 @@ fn expansion_candidates(
         ExpansionLabels::TraitMethods(labels)
             if local_scope
                 && !dependency
-                && owner.syntax_element_kind.as_deref() == Some("trait_item")
+                && owner.syntax_element_kind.as_deref() == Some(K::TRAIT_ITEM)
                 && definition
                     .identity
                     .qualified_path()
@@ -1457,7 +1465,9 @@ fn collect_names<'a>(
             continue;
         };
         let only_type_witness = if let Some(object) = objects.get(&symbol) {
-            if !associated_members::nominal(name.kind.exact) || object.kind.0 != "impl_item" {
+            if !associated_members::nominal(name.kind.exact)
+                || !RustSymbolKind::Impl.matches(&object.kind.0)
+            {
                 continue;
             }
             true
@@ -1497,12 +1507,12 @@ fn local_macro_shadows(
 ) -> bool {
     let symbols = original.facts().symbols();
     symbols.iter().any(|macro_symbol| {
-        macro_symbol.syntax_element_kind == Some("macro_definition")
+        macro_symbol.syntax_element_kind == Some(K::MACRO_DEFINITION)
             && macro_symbol.name == definition.name
             && macro_symbol.item_range.end <= invocation.start()
             && macro_symbol.container.as_deref().is_none_or(|container| {
                 symbols.iter().any(|module| {
-                    module.kind == "module"
+                    RustSymbolKind::Module.matches(module.kind)
                         && module.qualified_name == container
                         && module
                             .body_range
@@ -1545,7 +1555,7 @@ fn retained_macro<'publication>(
     definition: &SyntaxSymbol,
 ) -> Option<&'publication PackageSymbol> {
     let mut matches = existing.iter().copied().filter(|declaration| {
-        declaration.syntax_element_kind.as_deref() == Some("macro_definition")
+        declaration.syntax_element_kind.as_deref() == Some(K::MACRO_DEFINITION)
             && declaration.range.start == definition.item_range.start
             && declaration.range.end == definition.item_range.end
             && declaration.origin.source_kind == SourceKind::Authored
@@ -1565,7 +1575,7 @@ fn module_owner<'a>(
         .symbols()
         .iter()
         .filter(|symbol| {
-            symbol.kind == "module"
+            RustSymbolKind::Module.matches(symbol.kind)
                 && symbol
                     .body_range
                     .is_some_and(|body| body.encloses(bytes(invocation)))
@@ -1580,11 +1590,11 @@ fn module_owner<'a>(
             return false;
         }
         if let Some(nearest) = nearest {
-            declaration.syntax_element_kind.as_deref() == Some("mod_item")
+            declaration.syntax_element_kind.as_deref() == Some(K::MOD_ITEM)
                 && declaration.range.start == nearest.item_range.start
                 && declaration.range.end == nearest.item_range.end
         } else {
-            declaration.syntax_element_kind.as_deref() == Some("source_file")
+            declaration.syntax_element_kind.as_deref() == Some(K::SOURCE_FILE)
         }
     });
     let first = matches.next()?;
@@ -1651,7 +1661,7 @@ fn records(
         if row.only_type_witness
             || !known.contains(&row.parent)
             || (row.needs_type_witness
-                && row.name.kind.exact == "function"
+                && RustSymbolKind::Function.matches(row.name.kind.exact)
                 && !type_anchors.contains(&(row.parent.clone(), row.unit.unit.clone())))
             || row.name.variant_owner.as_ref().is_some_and(|owner| {
                 !variant_anchors.contains(&(row.parent.clone(), row.unit.unit.clone(), owner.name))
@@ -1667,10 +1677,10 @@ fn records(
             report.dropped_at_limit += 1;
             continue;
         }
-        if has_fields && row.name.kind.exact == "variant" {
+        if has_fields && RustSymbolKind::Variant.matches(row.name.kind.exact) {
             variant_anchors.insert((row.symbol.clone(), row.unit.unit.clone(), row.range));
         }
-        if row.name.kind.exact == "function" {
+        if RustSymbolKind::Function.matches(row.name.kind.exact) {
             member_anchors.insert((row.symbol.clone(), row.unit.unit.clone(), row.range));
         }
         append(
@@ -1704,7 +1714,8 @@ fn ordered_records(output: Observations<'_>) -> Vec<Observed<'_>> {
     admitted.sort_by_key(|(dependency, row)| {
         (
             *dependency,
-            row.name.kind.exact == "function" || row.name.member_owner.is_some(),
+            RustSymbolKind::Function.matches(row.name.kind.exact)
+                || row.name.member_owner.is_some(),
             row.name.variant_owner.is_some(),
             row.name.member_owner.is_some(),
         )
@@ -1730,7 +1741,7 @@ fn retained_variant_anchors(
         .iter()
         .filter_map(|declaration| {
             if declaration.origin.source_kind != SourceKind::Authored
-                || declaration.syntax_element_kind.as_deref() != Some("identifier")
+                || declaration.syntax_element_kind.as_deref() != Some(K::IDENTIFIER)
                 || !variants.contains(&declaration.symbol)
             {
                 return None;
@@ -1758,10 +1769,12 @@ fn append(
             end: row.range.end(),
         },
         syntax_element_kind: Some(
-            if row.name.kind.exact == "parameter_binding" && row.name.name == "self" {
-                "self"
+            if RustSymbolKind::ParameterBinding.matches(row.name.kind.exact)
+                && RustKeyword::SelfValue.matches(&row.name.name)
+            {
+                K::SELF_VALUE
             } else {
-                "identifier"
+                K::IDENTIFIER
             }
             .to_owned(),
         ),
@@ -1771,7 +1784,7 @@ fn append(
         documentation_indices: Vec::new(),
         source: row.name.name.clone(),
         source_complete: true,
-        public: row.name.visibility.as_deref() == Some("pub"),
+        public: row.name.visibility.as_deref() == Some(RustKeyword::PUB),
         digest: Digest(String::new()),
     };
     declaration.digest = digest_of(&declaration, &publication.namespace)?;

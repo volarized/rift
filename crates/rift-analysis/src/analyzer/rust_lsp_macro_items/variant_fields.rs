@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{ProjectPath, SourceRange};
 use rift_protocol::read::SymbolKind;
-use rift_syntax::{ByteRange, SyntaxDocument, SyntaxLimits, SyntaxSymbol};
+use rift_syntax::{
+    ByteRange, RustGrammarSyntaxKind as K, RustSymbolKind, SyntaxDocument, SyntaxLimits,
+    SyntaxSymbol,
+};
 
 use super::{Candidate, ItemKind, VariantOwner, bytes, parse, range, text_at};
 
@@ -32,10 +35,10 @@ pub(super) fn extend(
     let mut variants = BTreeMap::new();
     for (&range, candidate) in candidates.iter() {
         match (candidate.kind.exact, candidate.relative.as_slice()) {
-            ("enum", [name]) => {
+            (RustSymbolKind::ENUM, [name]) => {
                 enums.insert(name.as_str(), range);
             }
-            ("variant", [owner, name]) => {
+            (RustSymbolKind::VARIANT, [owner, name]) => {
                 variants.insert((owner.as_str(), name.as_str()), range);
             }
             _ => {}
@@ -73,7 +76,7 @@ pub(super) fn extend(
                     name.to_owned(),
                 ],
                 kind: ItemKind {
-                    exact: "field_declaration",
+                    exact: RustSymbolKind::FIELD,
                     kinds: &[SymbolKind::Value, SymbolKind::Member],
                     child: true,
                 },
@@ -105,18 +108,21 @@ fn emitted_fields<'a>(
     let groups = elements
         .iter()
         .filter_map(|row| {
-            if row.kind != "field_declaration" || row.has_error || invalid.contains(&row.range) {
+            if !K::FieldDeclaration.matches(row.kind)
+                || row.has_error
+                || invalid.contains(&row.range)
+            {
                 return None;
             }
             let mut parent = row.parent;
             for kind in [
-                "field_declaration_list",
-                "enum_variant",
-                "enum_variant_list",
-                "enum_item",
+                K::FieldDeclarationList,
+                K::EnumVariant,
+                K::EnumVariantList,
+                K::EnumItem,
             ] {
                 let owner = elements.get(parent?)?;
-                if owner.kind != kind || owner.has_error || invalid.contains(&owner.range) {
+                if !kind.matches(owner.kind) || owner.has_error || invalid.contains(&owner.range) {
                     return None;
                 }
                 parent = owner.parent;
@@ -126,7 +132,7 @@ fn emitted_fields<'a>(
         .collect::<BTreeSet<_>>();
     let mut fields = EmittedFields::new();
     for field in emitted.facts().symbols() {
-        if field.syntax_element_kind != Some("field_declaration")
+        if field.syntax_element_kind != Some(K::FIELD_DECLARATION)
             || !groups.contains(&field.item_range)
         {
             continue;
@@ -172,7 +178,7 @@ fn authored_fields(
     let header = u64::try_from(HEADER.len()).unwrap_or(u64::MAX);
     let mut fields = BTreeMap::new();
     for field in document.facts().symbols() {
-        if field.syntax_element_kind != Some("field_declaration")
+        if field.syntax_element_kind != Some(K::FIELD_DECLARATION)
             || field.container.as_deref() != Some("VariantFields")
         {
             continue;

@@ -11,7 +11,10 @@ use rift_protocol::read::{
     Digest, ExactKind, ExtensionKey, ExtensionValue, Extensions, SourceKind, Symbol, SymbolKind,
     TextRange,
 };
-use rift_syntax::{ByteRange, SyntaxElement, SyntaxSource, registry::provider_for_language};
+use rift_syntax::{
+    ByteRange, RustGrammarSyntaxKind as K, RustSymbolKind, SyntaxElement, SyntaxSource,
+    registry::provider_for_language,
+};
 
 use super::{PackageAnalyzer, bound, digest_of, file_digest, line_of};
 use crate::{EnclosingDefinitions, ExactPackageLimits};
@@ -377,9 +380,14 @@ impl<'a> Supplement<'a> {
         };
         declaration.digest = digest_of(&declaration, &publication.namespace)?;
         let (kind, portable) = match (self.proof, observation.parameter) {
-            (BindingProof::ShorthandDefinition, _) => ("shorthand_binding", SymbolKind::Value),
-            (_, true) => ("parameter_binding", SymbolKind::Parameter),
-            (_, false) => ("local_binding", SymbolKind::Value),
+            (BindingProof::ShorthandDefinition, _) => {
+                (RustSymbolKind::ShorthandBinding.as_str(), SymbolKind::Value)
+            }
+            (_, true) => (
+                RustSymbolKind::ParameterBinding.as_str(),
+                SymbolKind::Parameter,
+            ),
+            (_, false) => (RustSymbolKind::LocalBinding.as_str(), SymbolKind::Value),
         };
         let mut extensions = BTreeMap::new();
         extensions.insert(
@@ -411,7 +419,7 @@ impl<'a> Supplement<'a> {
 }
 
 fn callable(kind: &str) -> bool {
-    matches!(kind, "function_item" | "function_signature_item")
+    matches!(kind, K::FUNCTION_ITEM | K::FUNCTION_SIGNATURE_ITEM)
 }
 
 fn callable_owners<'a>(
@@ -467,7 +475,7 @@ impl<'tree> BindingSyntax<'tree> {
             .enumerate()
             .filter_map(|(index, element)| {
                 (!element.has_error
-                    && matches!(element.kind, "identifier" | "shorthand_field_identifier"))
+                    && matches!(element.kind, K::IDENTIFIER | K::SHORTHAND_FIELD_IDENTIFIER))
                 .then_some((element.range, index))
             })
             .collect::<BTreeMap<_, _>>();
@@ -476,12 +484,12 @@ impl<'tree> BindingSyntax<'tree> {
             if let Some(parent) = element.parent
                 && !matches!(
                     element.kind,
-                    "mutable_specifier"
-                        | "label"
-                        | "line_comment"
-                        | "block_comment"
-                        | "attribute_item"
-                        | "inner_attribute_item"
+                    K::MUTABLE_SPECIFIER
+                        | K::LABEL
+                        | K::LINE_COMMENT
+                        | K::BLOCK_COMMENT
+                        | K::ATTRIBUTE_ITEM
+                        | K::INNER_ATTRIBUTE_ITEM
                 )
             {
                 first_child[parent].get_or_insert(index);
@@ -505,7 +513,8 @@ impl<'tree> BindingSyntax<'tree> {
             end: range.end(),
         })?;
         let kind = self.tree[index].kind;
-        if proof == BindingProof::ShorthandDefinition && kind != "shorthand_field_identifier" {
+        if proof == BindingProof::ShorthandDefinition && !K::ShorthandFieldIdentifier.matches(kind)
+        {
             return None;
         }
         let scope = syntax_callable(self.tree, &self.first_child, index, proof)?;
@@ -535,35 +544,38 @@ fn syntax_callable(
         current = tree.get(parent)?;
         if in_binding {
             match current.kind {
-                "token_tree"
-                | "macro_invocation"
-                | "attribute_item"
-                | "inner_attribute_item"
-                | "macro_definition" => return None,
-                "closure_expression" if proof == BindingProof::ShorthandDefinition => return None,
+                K::TOKEN_TREE
+                | K::MACRO_INVOCATION
+                | K::ATTRIBUTE_ITEM
+                | K::INNER_ATTRIBUTE_ITEM
+                | K::MACRO_DEFINITION => return None,
+                K::CLOSURE_EXPRESSION if proof == BindingProof::ShorthandDefinition => return None,
                 kind if callable(kind) => return Some(current.range),
                 _ => {}
             }
         } else {
             match current.kind {
-                "or_pattern" if proof == BindingProof::ShorthandDefinition => return None,
-                "tuple_pattern"
-                | "slice_pattern"
-                | "reference_pattern"
-                | "or_pattern"
-                | "tuple_struct_pattern"
-                | "struct_pattern"
-                | "field_pattern"
-                | "mut_pattern"
-                | "ref_pattern"
-                | "captured_pattern" => {}
-                "let_declaration" | "let_condition" | "parameter" | "for_expression"
-                | "match_pattern"
+                K::OR_PATTERN if proof == BindingProof::ShorthandDefinition => return None,
+                K::TUPLE_PATTERN
+                | K::SLICE_PATTERN
+                | K::REFERENCE_PATTERN
+                | K::OR_PATTERN
+                | K::TUPLE_STRUCT_PATTERN
+                | K::STRUCT_PATTERN
+                | K::FIELD_PATTERN
+                | K::MUT_PATTERN
+                | K::REF_PATTERN
+                | K::CAPTURED_PATTERN => {}
+                K::LET_DECLARATION
+                | K::LET_CONDITION
+                | K::PARAMETER
+                | K::FOR_EXPRESSION
+                | K::MATCH_PATTERN
                     if first.get(parent).copied().flatten() == Some(index) =>
                 {
                     in_binding = true;
                 }
-                "closure_parameters" => in_binding = true,
+                K::CLOSURE_PARAMETERS => in_binding = true,
                 _ => return None,
             }
         }
