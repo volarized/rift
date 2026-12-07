@@ -371,6 +371,7 @@ pub(crate) struct Span {
 pub(crate) struct StatusLine {
     glyph: Option<Glyph>,
     spans: Vec<Span>,
+    hanging_indent: usize,
 }
 
 impl StatusLine {
@@ -379,6 +380,7 @@ impl StatusLine {
         Self {
             glyph: Some(glyph),
             spans: Vec::new(),
+            hanging_indent: 0,
         }
     }
 
@@ -443,6 +445,13 @@ impl StatusLine {
         self.spans.iter().map(|span| span.text.as_str()).collect()
     }
 
+    /// Indents wrapped continuations past a line's prefix.
+    #[must_use]
+    pub(crate) fn hanging_indent(mut self, width: usize) -> Self {
+        self.hanging_indent = width;
+        self
+    }
+
     /// Wraps diagnostic lines to the terminal width, preserving roles and indentation.
     pub(crate) fn wrapped(self, width: Option<usize>) -> Vec<Self> {
         use unicode_width::UnicodeWidthChar as _;
@@ -457,54 +466,52 @@ impl StatusLine {
                     .map(move |character| (character, span.role))
             })
             .collect();
-        for logical in characters.split(|(character, _)| *character == '\n') {
-            let indent = logical
-                .iter()
-                .take_while(|(character, _)| *character == ' ')
-                .count()
-                .min(width.unwrap_or(usize::MAX).saturating_sub(1));
-            let mut rest = logical.to_vec();
-            while !rest.is_empty() {
-                let mut used = 0;
-                let end = rest.iter().position(|(character, _)| {
-                    used += character.width().unwrap_or(0);
-                    width.is_some_and(|width| used > width)
-                });
-                let end = end.map_or(rest.len(), |end| {
-                    if rest[end].0.is_whitespace() {
-                        return end;
-                    }
-                    rest[..end]
-                        .iter()
-                        .rposition(|(character, _)| character.is_whitespace())
-                        .filter(|position| *position > indent)
-                        .unwrap_or(end.max(indent + 1).min(rest.len()))
-                });
-                let mut line = Self::bare();
-                for &(character, role) in &rest[..end] {
-                    if let Some(span) = line.spans.last_mut().filter(|span| span.role == role) {
-                        span.text.push(character);
-                    } else {
-                        line = line.span(character.to_string(), role);
-                    }
+        let indent = characters
+            .iter()
+            .take_while(|(character, _)| *character == ' ')
+            .count()
+            .max(self.hanging_indent)
+            .min(width.unwrap_or(usize::MAX).saturating_sub(1));
+        let mut rest = characters;
+        while !rest.is_empty() {
+            let mut used = 0;
+            let end = rest.iter().position(|(character, _)| {
+                used += character.width().unwrap_or(0);
+                width.is_some_and(|width| used > width)
+            });
+            let end = end.map_or(rest.len(), |end| {
+                if rest[end].0.is_whitespace() {
+                    return end;
                 }
-                lines.push(line);
-                rest.drain(..end);
-                if !rest.is_empty() {
-                    let skipped = rest
-                        .iter()
-                        .take_while(|(character, _)| character.is_whitespace())
-                        .count();
-                    rest.drain(..skipped);
-                    // Continuations retain the diagnostic block's indentation.
-                    if indent > 0 && !rest.is_empty() {
-                        rest.splice(..0, std::iter::repeat_n((' ', None), indent));
-                    }
+                rest[..end]
+                    .iter()
+                    .rposition(|(character, _)| character.is_whitespace())
+                    .filter(|position| *position > indent)
+                    .unwrap_or(end.max(indent + 1).min(rest.len()))
+            });
+            let mut line = Self::bare();
+            for &(character, role) in &rest[..end] {
+                if let Some(span) = line.spans.last_mut().filter(|span| span.role == role) {
+                    span.text.push(character);
+                } else {
+                    line = line.span(character.to_string(), role);
                 }
             }
-            if logical.is_empty() {
-                lines.push(Self::bare());
+            lines.push(line);
+            rest.drain(..end);
+            if !rest.is_empty() {
+                let skipped = rest
+                    .iter()
+                    .take_while(|(character, _)| character.is_whitespace())
+                    .count();
+                rest.drain(..skipped);
+                if indent > 0 && !rest.is_empty() {
+                    rest.splice(..0, std::iter::repeat_n((' ', None), indent));
+                }
             }
+        }
+        if lines.is_empty() {
+            lines.push(Self::bare());
         }
         lines
     }

@@ -370,11 +370,14 @@ impl CliError {
         } else {
             format!("[{}] {}", Glyph::Error.name(), error.detail())
         };
-        let mut lines = vec![if color {
-            StatusLine::bare().styled(Role::Failure, headline)
-        } else {
-            StatusLine::bare().plain(headline)
-        }];
+        let mut lines = vec![
+            if color {
+                StatusLine::bare().styled(Role::Failure, headline)
+            } else {
+                StatusLine::bare().plain(headline)
+            }
+            .hanging_indent(if glyphs { 2 } else { 8 }),
+        ];
         let causes = rift_error::causes(self);
         for (index, cause) in causes.iter().enumerate() {
             let last = index + 1 == causes.len();
@@ -384,7 +387,11 @@ impl CliError {
                 (false, false) => "|->",
                 (false, true) => "`->",
             };
-            lines.push(StatusLine::bare().plain(format!("{branch} {cause}")));
+            lines.push(
+                StatusLine::bare()
+                    .plain(format!("{branch} {cause}"))
+                    .hanging_indent(4),
+            );
         }
         lines.push(StatusLine::bare());
         lines.push(StatusLine::bare().plain(format!("    code: {}", self.code())));
@@ -1405,7 +1412,7 @@ mod tests {
             configuration_shape_error("[search.vector]\ndisabled = false\n").rendered(),
             concat!(
                 "[error] workspace configuration does not match its documented shape\n",
-                "    unknown path `search.vector` in rift.toml at line 1 column 9\n\n",
+                "`-> `search.vector` at rift.toml line 1 column 9 is not a documented key\n\n",
                 "    code: configuration_invalid\n",
                 "    hint: remove `search.vector` or rename it to a documented key\n",
             )
@@ -1418,8 +1425,8 @@ mod tests {
             configuration_shape_error("[telemetry]\nmisspelled = false\n").rendered(),
             concat!(
                 "[error] workspace configuration does not match its documented shape\n",
-                "    unknown path `telemetry.misspelled` in rift.toml at line 2 column 1\n",
-                "    accepted: disabled\n\n",
+                "|-> `telemetry.misspelled` at rift.toml line 2 column 1 is not a documented key\n",
+                "`-> accepted: disabled\n\n",
                 "    code: configuration_invalid\n",
                 "    hint: remove `telemetry.misspelled` or rename it to a documented key\n",
             )
@@ -1432,7 +1439,7 @@ mod tests {
             configuration_shape_error("[search]\nresults = false\n").rendered(),
             concat!(
                 "[error] workspace configuration does not match its documented shape\n",
-                "    wrong type at `search.results`; expected integer in rift.toml at line 2 column 11\n\n",
+                "`-> `search.results` at rift.toml line 2 column 11 has the wrong type: expected integer, found boolean\n\n",
                 "    code: configuration_invalid\n",
                 "    hint: set `search.results` to an accepted value, then retry\n",
             )
@@ -1456,15 +1463,108 @@ mod tests {
             text,
             concat!(
                 "[error] workspace configuration does not match\n",
-                "its documented shape\n",
-                "    unknown path `search.vector` in rift.toml at\n",
-                "    line 1 column 9\n\n",
+                "        its documented shape\n",
+                "`-> `search.vector` at rift.toml line 1 column 9\n",
+                "    is not a documented key\n\n",
                 "    code: configuration_invalid\n",
                 "    hint: remove `search.vector` or rename it to\n",
                 "    a documented key\n",
             )
         );
         assert!(text.lines().all(|line| line.width() <= 48));
+    }
+
+    #[test]
+    fn configuration_shape_invalid_value_rendered() {
+        assert_eq!(
+            configuration_shape_error("[search]\ndefault_scope = \"everything\"\n").rendered(),
+            concat!(
+                "[error] workspace configuration does not match its documented shape\n",
+                "|-> `search.default_scope` at rift.toml line 2 column 17 has an invalid value: expected string\n",
+                "`-> accepted: all, global, local\n\n",
+                "    code: configuration_invalid\n",
+                "    hint: set `search.default_scope` to an accepted value, then retry\n",
+            )
+        );
+    }
+
+    #[test]
+    fn configuration_shape_invalid_toml_document_rendered() {
+        assert_eq!(
+            configuration_shape_error("[search\n").rendered(),
+            concat!(
+                "[error] workspace configuration does not match its documented shape\n",
+                "`-> invalid TOML document at rift.toml line 1 column 8\n\n",
+                "    code: configuration_invalid\n",
+                "    hint: correct the TOML syntax, then retry\n",
+            )
+        );
+    }
+
+    #[test]
+    fn configuration_shape_json_keeps_diagnostics_in_causes() {
+        let error = configuration_shape_error("[telemetry]\nmisspelled = false\n");
+        let document =
+            serde_json::to_value(error.document("index info")).expect("error serializes");
+        assert_eq!(
+            document["error"]["message"],
+            "workspace configuration does not match its documented shape; remove `telemetry.misspelled` or rename it to a documented key"
+        );
+        assert_eq!(
+            document["error"]["causes"],
+            serde_json::json!([
+                "`telemetry.misspelled` at rift.toml line 2 column 1 is not a documented key",
+                "accepted: disabled",
+            ])
+        );
+    }
+
+    #[test]
+    fn configuration_style_wraps_colored_headline_and_hint() {
+        let style = super::style::with_terminal_width(
+            super::OutputStyle {
+                color: true,
+                glyphs: true,
+                terminal: true,
+                ..super::OutputStyle::plain()
+            },
+            Some(48),
+        );
+        let error = configuration_shape_error("[search.vector]\ndisabled = false\n");
+        assert_eq!(
+            super::style::rendered(&error.lines(style), style),
+            concat!(
+                "\x1b[1m\x1b[31m× workspace configuration does not match its\x1b[0m\n",
+                "  \x1b[1m\x1b[31mdocumented shape\x1b[0m\n",
+                "╰─▶ `search.vector` at rift.toml line 1 column 9\n",
+                "    is not a documented key\n\n",
+                "    code: configuration_invalid\n",
+                "    \x1b[32mhint: remove `search.vector` or rename it to\x1b[0m\n",
+                "    \x1b[32ma documented key\x1b[0m\n",
+            )
+        );
+    }
+
+    #[test]
+    fn style_wraps_tree_error_causes_past_the_branch() {
+        let style = super::style::with_terminal_width(
+            super::OutputStyle {
+                glyphs: true,
+                terminal: true,
+                ..super::OutputStyle::plain()
+            },
+            Some(48),
+        );
+        assert_eq!(
+            super::style::rendered(&tree_error(true, false).lines(style), style),
+            concat!(
+                "× Failed to synchronize workspace\n",
+                "├─▶ Another process is already serving this\n",
+                "    workspace.\n",
+                "╰─▶ Could not acquire exclusive server lock.\n\n",
+                "    code: index_sync_failed\n",
+            )
+        );
     }
 
     #[test]

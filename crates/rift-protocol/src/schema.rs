@@ -323,6 +323,56 @@ pub fn named_member(steps: &[DocumentStep<'_>]) -> Option<String> {
     Some(name)
 }
 
+/// A TOML value kind used to describe a configuration schema.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum TomlValueKind {
+    /// A sequence of values.
+    Array,
+    /// A true or false value.
+    Boolean,
+    /// A TOML date or time.
+    Datetime,
+    /// A floating-point value.
+    Float,
+    /// A whole number.
+    Integer,
+    /// Either an integer or a floating-point value.
+    Number,
+    /// Text.
+    String,
+    /// A set of named values.
+    Table,
+}
+
+impl TomlValueKind {
+    fn from_schema(kind: &str) -> Option<Self> {
+        match kind {
+            "array" => Some(Self::Array),
+            "boolean" => Some(Self::Boolean),
+            "integer" => Some(Self::Integer),
+            "number" => Some(Self::Number),
+            "string" => Some(Self::String),
+            "object" => Some(Self::Table),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for TomlValueKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Array => "array",
+            Self::Boolean => "boolean",
+            Self::Datetime => "datetime",
+            Self::Float => "float",
+            Self::Integer => "integer",
+            Self::Number => "number",
+            Self::String => "string",
+            Self::Table => "table",
+        })
+    }
+}
+
 /// What a schema declares at one path: the members it accepts there, and an
 /// example of the value it takes.
 ///
@@ -334,7 +384,7 @@ pub struct ExpectedShape {
     accepted: Vec<String>,
     example: Option<Value>,
     followed: usize,
-    expected_type: Option<String>,
+    expected_type: Vec<TomlValueKind>,
 }
 
 impl ExpectedShape {
@@ -355,8 +405,8 @@ impl ExpectedShape {
 
     /// The expected TOML value type at the addressed path.
     #[must_use]
-    pub fn expected_type(&self) -> Option<&str> {
-        self.expected_type.as_deref()
+    pub fn expected_type(&self) -> &[TomlValueKind] {
+        &self.expected_type
     }
 
     /// How many steps of the requested path the schema declares. Fewer steps
@@ -402,8 +452,7 @@ pub fn expected_shape(schema: &Value, path: &[DocumentStep<'_>]) -> ExpectedShap
             Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
             _ => Vec::new(),
         })
-        .filter(|kind| *kind != keyword::NULL)
-        .map(|kind| if kind == "object" { "table" } else { kind })
+        .filter_map(TomlValueKind::from_schema)
         .collect();
     types.sort_unstable();
     types.dedup();
@@ -411,7 +460,7 @@ pub fn expected_shape(schema: &Value, path: &[DocumentStep<'_>]) -> ExpectedShap
         accepted: accepted_members(syntax_element),
         example: example.cloned(),
         followed,
-        expected_type: (!types.is_empty()).then(|| types.join(" or ")),
+        expected_type: types,
     }
 }
 
@@ -2347,9 +2396,9 @@ mod tests {
             ],
         );
         assert_eq!(shape.followed(), 3);
-        assert_eq!(shape.expected_type(), Some("boolean"));
+        assert_eq!(shape.expected_type(), &[TomlValueKind::Boolean]);
         let shape = expected_shape(&schema, &[DocumentStep::Member("search")]);
-        assert_eq!(shape.expected_type(), Some("table"));
+        assert_eq!(shape.expected_type(), &[TomlValueKind::Table]);
         let shape = expected_shape(
             &schema,
             &[
@@ -2358,7 +2407,10 @@ mod tests {
                 DocumentStep::Member("lsp"),
             ],
         );
-        assert_eq!(shape.expected_type(), Some("string or table"));
+        assert_eq!(
+            shape.expected_type(),
+            &[TomlValueKind::String, TomlValueKind::Table]
+        );
     }
 
     #[test]

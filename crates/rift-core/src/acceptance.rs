@@ -11,8 +11,8 @@
 use std::fmt::Write as _;
 
 use rift_protocol::schema::{
-    DeclaredKey, DocumentStep, declared_keys, declared_named_keys, declared_tables, document_steps,
-    expected_shape, named_member,
+    DeclaredKey, DocumentStep, TomlValueKind, declared_keys, declared_named_keys, declared_tables,
+    document_steps, expected_shape, named_member,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -29,6 +29,9 @@ pub const ENVIRONMENT_PREFIX: &str = "RIFT";
 
 /// Bytes one variable naming a configuration key may hold, at most.
 const VARIABLE_VALUE_BYTES_MAX: usize = 64 << 10;
+
+/// Accepted names shown as a short diagnostic cause, at most.
+const ACCEPTED_NAMES_MAX: usize = 8;
 
 /// The variables a configuration may be overridden from: every variable whose
 /// name starts with `RIFT_`.
@@ -383,34 +386,55 @@ fn malformed_document(
 ) -> RiftError {
     let shape = expected_shape(schema, steps);
     let key = named_member(steps);
-    let wrong_type = span
+    let found = span
         .as_ref()
         .and_then(|span| raw.get(span.clone()))
         .and_then(parsed_value)
-        .zip(shape.expected_type())
-        .is_some_and(|(value, expected)| {
-            !expected.split(" or ").any(|expected| {
-                value.type_str() == expected
-                    || (expected == "number"
-                        && matches!(value, toml::Value::Integer(_) | toml::Value::Float(_)))
-            })
+        .map(|value| match value {
+            toml::Value::String(_) => TomlValueKind::String,
+            toml::Value::Integer(_) => TomlValueKind::Integer,
+            toml::Value::Float(_) => TomlValueKind::Float,
+            toml::Value::Boolean(_) => TomlValueKind::Boolean,
+            toml::Value::Datetime(_) => TomlValueKind::Datetime,
+            toml::Value::Array(_) => TomlValueKind::Array,
+            toml::Value::Table(_) => TomlValueKind::Table,
         });
+    let wrong_type = found.filter(|found| {
+        !shape.expected_type().is_empty()
+            && !shape.expected_type().iter().any(|expected| {
+                found == expected
+                    || (*expected == TomlValueKind::Number
+                        && matches!(found, TomlValueKind::Integer | TomlValueKind::Float))
+            })
+    });
     let location = span.map(|span| position_of(raw, span.start));
     let accepted = (!shape.accepted().is_empty()).then(|| shape.accepted().join(", "));
+    let mut address = WORKSPACE_CONFIGURATION_FILE.to_owned();
+    if let Some(location) = &location {
+        let _ = write!(address, " {location}");
+    }
     let (problem, remedy) = match key.as_deref() {
         Some(key) if shape.followed() < steps.len() => (
-            format!("unknown path `{key}`"),
+            format!("`{key}` at {address} is not a documented key"),
             format!("remove `{key}` or rename it to a documented key"),
         ),
         Some(key) => {
-            let kind = if wrong_type {
-                "wrong type"
+            let mut problem = if wrong_type.is_some() {
+                format!("`{key}` at {address} has the wrong type")
             } else {
-                "invalid value"
+                format!("`{key}` at {address} has an invalid value")
             };
-            let mut problem = format!("{kind} at `{key}`");
-            if let Some(expected) = shape.expected_type() {
-                let _ = write!(problem, "; expected {expected}");
+            if !shape.expected_type().is_empty() {
+                let expected = shape
+                    .expected_type()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                let _ = write!(problem, ": expected {expected}");
+            }
+            if let Some(found) = wrong_type {
+                let _ = write!(problem, ", found {found}");
             }
             (
                 problem,
@@ -418,17 +442,22 @@ fn malformed_document(
             )
         }
         None => (
-            "invalid TOML document".to_owned(),
+            format!("invalid TOML document at {address}"),
             "correct the TOML syntax, then retry".to_owned(),
         ),
     };
-    let mut diagnostic = format!("{problem} in {WORKSPACE_CONFIGURATION_FILE}");
-    if let Some(location) = &location {
-        let _ = write!(diagnostic, " at {location}");
-    }
-    if let Some(accepted) = accepted.as_ref().filter(|_| shape.accepted().len() <= 8) {
-        let _ = write!(diagnostic, "\n    accepted: {accepted}");
-    }
+    let diagnostic = ConfigurationDiagnostic {
+        message: problem,
+        source: accepted
+            .as_ref()
+            .filter(|_| shape.accepted().len() <= ACCEPTED_NAMES_MAX)
+            .map(|accepted| {
+                Box::new(ConfigurationDiagnostic {
+                    message: format!("accepted: {accepted}"),
+                    source: None,
+                })
+            }),
+    };
     errors::core::configuration_malformed()
         .diagnostic(diagnostic)
         .remedy(remedy)
@@ -437,6 +466,25 @@ fn malformed_document(
         .maybe_key(key)
         .maybe_accepted(accepted)
         .error()
+}
+
+/// Shape details form the error's cause chain without carrying CLI layout.
+#[derive(Debug)]
+struct ConfigurationDiagnostic {
+    message: String,
+    source: Option<Box<Self>>,
+}
+
+impl std::fmt::Display for ConfigurationDiagnostic {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ConfigurationDiagnostic {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_deref().map(|source| source as _)
+    }
 }
 
 /// One refusal of a variable's value, described against its key's schema.
@@ -448,12 +496,10 @@ fn variable_malformed(variable: &str, key: &DeclaredKey, schema: &Value) -> Rift
         .collect();
     let shape = expected_shape(schema, &steps);
     let accepted = (!shape.accepted().is_empty()).then(|| shape.accepted().join(", "));
-    let example = shape.example().map(std::string::ToString::to_string);
     errors::core::configuration_variable_malformed()
         .variable(variable)
         .key(key.path().join("."))
         .maybe_accepted(accepted)
-        .maybe_example(example)
         .error()
 }
 
@@ -655,7 +701,7 @@ mod tests {
                 "{error:?}"
             );
             assert_eq!(context_value(&error, "variable").as_deref(), Some(variable));
-            assert!(context_value(&error, "example").is_some(), "{error}");
+            assert!(context_value(&error, "example").is_none(), "{error}");
         }
     }
 
