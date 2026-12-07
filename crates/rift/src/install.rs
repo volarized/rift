@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use rift_error::{RiftError, errors};
-use rift_mcp::skill::SKILL_NAME;
+use rift_mcp::skill::{SKILL_NAME, TOOLS_REFERENCE_FILE};
 use serde_json::{Value, json};
 
 use crate::skill::{remove_skill, write_atomic, write_skill};
@@ -656,14 +656,23 @@ fn install_skill(
     let folders = distinct(folders);
     let resolved = folders
         .iter()
-        .map(|folder| {
-            let root = folder.join(SKILL_NAME);
-            let resolved_root = confined(&root, &allowed)?;
-            Ok(match change {
-                Change::Write => resolved_root,
-                // Removing a `rift` link removes the link, not what it points at.
-                Change::Remove => confined(folder, &allowed)?.join(SKILL_NAME),
-            })
+        .map(|folder| match change {
+            Change::Write => {
+                let root = confined(&folder.join(SKILL_NAME), &allowed)?;
+                // Every path the writer touches resolves inside, so a link below
+                // the `rift` folder cannot carry a file out either.
+                let references = root.join("references");
+                for written in [
+                    root.join("SKILL.md"),
+                    references.join(TOOLS_REFERENCE_FILE),
+                    references,
+                ] {
+                    confined(&written, &allowed)?;
+                }
+                Ok(root)
+            }
+            // Removing a `rift` link removes the link itself, wherever it points.
+            Change::Remove => Ok(confined(folder, &allowed)?.join(SKILL_NAME)),
         })
         .collect::<Result<Vec<_>, RiftError>>()?;
     for root in &resolved {

@@ -428,3 +428,66 @@ fn install_mcp_keeps_the_permissions_of_a_rewritten_file() -> TestResult {
     assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn install_skill_refuses_a_link_below_the_rift_folder_and_writes_nothing() -> TestResult {
+    let outside = tempfile::tempdir()?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let skill = root.join(".agents/skills/rift");
+    fs::create_dir_all(&skill)?;
+    std::os::unix::fs::symlink(outside.path(), skill.join("references"))?;
+
+    let output = rift(root, &["--json", "install", "skill"])?;
+    assert!(
+        !output.status.success(),
+        "a references link outside must be refused"
+    );
+    assert!(
+        String::from_utf8(output.stderr)?.contains("install_link_outside"),
+        "the refusal names its code"
+    );
+    assert_eq!(
+        fs::read_dir(outside.path())?.count(),
+        0,
+        "the outside folder stays empty"
+    );
+    assert!(!skill.join("SKILL.md").exists(), "nothing is written");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn install_skill_remove_deletes_a_rift_link_that_points_outside_or_dangles() -> TestResult {
+    let outside = tempfile::tempdir()?;
+    fs::write(outside.path().join("SKILL.md"), "outside")?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let skills = root.join(".agents/skills");
+    fs::create_dir_all(&skills)?;
+    std::os::unix::fs::symlink(outside.path(), skills.join("rift"))?;
+    require_success(
+        &rift(root, &["install", "skill", "--remove"])?,
+        "install skill --remove through an outside link",
+    )?;
+    assert!(
+        fs::symlink_metadata(skills.join("rift")).is_err(),
+        "the link is gone"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.path().join("SKILL.md"))?,
+        "outside"
+    );
+
+    std::os::unix::fs::symlink("missing", skills.join("rift"))?;
+    require_success(
+        &rift(root, &["install", "skill", "--remove"])?,
+        "install skill --remove of a dangling link",
+    )?;
+    assert!(
+        fs::symlink_metadata(skills.join("rift")).is_err(),
+        "the dangling link is gone"
+    );
+    Ok(())
+}
