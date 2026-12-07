@@ -1,5 +1,6 @@
 //! Property selectors in written TypeScript declarations.
 
+use crate::EcmaScriptNodeKind;
 mod keyof;
 
 use std::collections::BTreeMap;
@@ -74,11 +75,14 @@ impl Kinds {
     fn resolve(grammar: &Language) -> Self {
         let named = |kind| grammar.id_for_node_kind(kind, true);
         Self {
-            indexed: named("lookup_type"),
-            owners: [named("type_identifier"), named("nested_type_identifier")],
-            literal: named("literal_type"),
-            string: named("string"),
-            fragment: named("string_fragment"),
+            indexed: named(EcmaScriptNodeKind::LookupType.as_str()),
+            owners: [
+                named(EcmaScriptNodeKind::TypeIdentifier.as_str()),
+                named(EcmaScriptNodeKind::NestedTypeIdentifier.as_str()),
+            ],
+            literal: named(EcmaScriptNodeKind::LiteralType.as_str()),
+            string: named(EcmaScriptNodeKind::String.as_str()),
+            fragment: named(EcmaScriptNodeKind::StringFragment.as_str()),
             parameters: ParameterKinds::resolve(grammar),
             keyof: keyof::Kinds::resolve(grammar),
         }
@@ -133,13 +137,16 @@ impl ParameterKinds {
                 .get()
         };
         Self {
-            declarations: [named("required_parameter"), named("optional_parameter")],
-            object_pattern: named("object_pattern"),
-            object_type: named("object_type"),
-            property_signature: named("property_signature"),
-            property_identifier: named("property_identifier"),
-            shorthand: named("shorthand_property_identifier_pattern"),
-            pair: named("pair_pattern"),
+            declarations: [
+                named(EcmaScriptNodeKind::RequiredParameter.as_str()),
+                named(EcmaScriptNodeKind::OptionalParameter.as_str()),
+            ],
+            object_pattern: named(EcmaScriptNodeKind::ObjectPattern.as_str()),
+            object_type: named(EcmaScriptNodeKind::ObjectType.as_str()),
+            property_signature: named(EcmaScriptNodeKind::PropertySignature.as_str()),
+            property_identifier: named(EcmaScriptNodeKind::PropertyIdentifier.as_str()),
+            shorthand: named(EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern.as_str()),
+            pair: named(EcmaScriptNodeKind::PairPattern.as_str()),
             pattern: field("pattern"),
             annotation: field("type"),
             name: field("name"),

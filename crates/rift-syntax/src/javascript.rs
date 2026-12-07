@@ -909,10 +909,9 @@ mod tests {
         assert_eq!(document.symbols()[0].name, "Banner");
         assert!(document.symbols()[0].kinds.contains(&SymbolKind::Public));
         assert!(
-            document
-                .syntax_elements()
-                .iter()
-                .any(|syntax_element| syntax_element.kind == "jsx_element"),
+            document.syntax_elements().iter().any(
+                |syntax_element| syntax_element.kind == EcmaScriptNodeKind::JsxElement.as_str()
+            ),
             "the parsed tree must carry the JSX element"
         );
     }

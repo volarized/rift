@@ -7,6 +7,7 @@ use super::{
     observations, prepare_anchors, selected_source_is_valid,
 };
 use crate::static_resolution::is_declaration_file;
+use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::ScopedIdentityAnchors;
 use serde::Deserialize;
 
@@ -56,8 +57,12 @@ pub(super) fn prepare(
     };
     for file in selected {
         let language = file.syntax.language();
-        let supported = matches!(language.name.as_str(), "javascript" | "typescript")
-            && matches!(language.dialect.as_deref(), None | Some("tsx"));
+        let supported = (EcmaScriptLanguage::JavaScript.matches(language.name.as_str())
+            || EcmaScriptLanguage::TypeScript.matches(language.name.as_str()))
+            && language
+                .dialect
+                .as_deref()
+                .is_none_or(|value| EcmaScriptLanguage::Tsx.matches(value));
         if !supported
             || entries.contains(&(language.name.as_str(), file.path.clone()))
             || !selected_source_is_valid(files, file)
@@ -95,8 +100,8 @@ pub(super) fn prepare(
         prepared.anchors.remove(path);
         let mut anchors = declaration_anchors(input, file, Some(&module));
         let class_members = class_member_identities(file, &anchors);
-        let commonjs =
-            language.name == "javascript" && private_imports::is_commonjs(file, metadata, &scopes);
+        let commonjs = language.name == EcmaScriptLanguage::JavaScript.as_str()
+            && private_imports::is_commonjs(file, metadata, &scopes);
         let physical = module_scoped_anchors(
             input,
             file,
@@ -229,7 +234,7 @@ fn relative_type_modules(
     let declarations = selected
         .iter()
         .filter(|file| {
-            file.syntax.language().name == "typescript"
+            file.syntax.language().name == EcmaScriptLanguage::TypeScript.as_str()
                 && is_declaration_file(file.path.as_str())
                 && selected_source_is_valid(files, file)
                 && !is_foreign(file.path.as_str(), foreign)
@@ -241,7 +246,7 @@ fn relative_type_modules(
         .values()
         .copied()
         .filter(|file| {
-            entries.contains(&("typescript", file.path.clone()))
+            entries.contains(&(EcmaScriptLanguage::TypeScript.as_str(), file.path.clone()))
                 && prepared
                     .anchors
                     .get(file.path.as_str())
@@ -260,10 +265,10 @@ fn relative_type_modules(
             let Some(next) = declarations.get(&path).copied() else {
                 continue;
             };
-            if entries.contains(&("typescript", path.clone())) {
+            if entries.contains(&(EcmaScriptLanguage::TypeScript.as_str(), path.clone())) {
                 continue;
             }
-            if exports.spells_other_file(path.as_str(), "typescript")
+            if exports.spells_other_file(path.as_str(), EcmaScriptLanguage::TypeScript.as_str())
                 && !exports.permits_relative_declaration(path.as_str(), files)
             {
                 continue;
@@ -306,7 +311,7 @@ fn declaration_targets<'a>(
 /// Whether a TypeScript file is no module: what it declares belongs to the global scope and
 /// to the ambient modules it names. A `.mts` or `.cts` source is always a module.
 fn is_script(file: &SelectedFile<'_>) -> bool {
-    file.syntax.language().name == "typescript"
+    file.syntax.language().name == EcmaScriptLanguage::TypeScript.as_str()
         && ![".mts", ".cts"]
             .iter()
             .any(|extension| file.path.as_str().ends_with(extension))

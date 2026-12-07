@@ -286,10 +286,9 @@ fn element_type(source: &str, written: ByteRange) -> Option<ByteRange> {
         });
         let at = offset + member.find(trimmed)?;
         offset += member.len() + 1;
-        if matches!(
-            EcmaScriptKeyword::parse(trimmed),
-            Some(EcmaScriptKeyword::Null | EcmaScriptKeyword::Undefined)
-        ) {
+        if EcmaScriptKeyword::Null.matches(trimmed)
+            || EcmaScriptWellKnownName::Undefined.matches(trimmed)
+        {
             continue;
         }
         let (inner, inner_at) = if let Some(inner) =
@@ -414,10 +413,9 @@ fn named_type(source: &str, written: ByteRange) -> Option<ByteRange> {
         });
         let at = offset + member.find(trimmed)?;
         offset += member.len() + 1;
-        if matches!(
-            EcmaScriptKeyword::parse(trimmed),
-            Some(EcmaScriptKeyword::Null | EcmaScriptKeyword::Undefined)
-        ) {
+        if EcmaScriptKeyword::Null.matches(trimmed)
+            || EcmaScriptWellKnownName::Undefined.matches(trimmed)
+        {
             continue;
         }
         let identifier = trimmed.chars().enumerate().all(|(index, character)| {

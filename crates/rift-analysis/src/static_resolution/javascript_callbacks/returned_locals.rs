@@ -205,15 +205,10 @@ impl SourceTree {
             && target.symbol.body_range.is_some()
             && self.within(target.symbol.item_range).all(|node| {
                 work.charge()
-                    && !matches!(
-                        EcmaScriptNodeKind::parse(node.kind),
-                        Some(
-                            EcmaScriptNodeKind::This
-                                | EcmaScriptNodeKind::Super
-                                | EcmaScriptNodeKind::CallExpression
-                                | EcmaScriptNodeKind::NewExpression
-                        )
-                    )
+                    && !EcmaScriptNodeKind::This.matches(node.kind)
+                    && !EcmaScriptNodeKind::Super.matches(node.kind)
+                    && !EcmaScriptNodeKind::CallExpression.matches(node.kind)
+                    && !EcmaScriptNodeKind::NewExpression.matches(node.kind)
                     && (node.kind != EcmaScriptNodeKind::Identifier.as_str()
                         || file.text(node.range).is_some_and(|name| {
                             !EcmaScriptWellKnownName::Arguments.matches(name)

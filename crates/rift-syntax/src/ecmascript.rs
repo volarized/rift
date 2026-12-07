@@ -121,9 +121,16 @@ use crate::provider::{SyntaxLimits, SyntaxSource};
 
 /// Binding patterns a destructuring declarator holds its names through:
 /// every name inside one is bound.
-const BINDING_PATTERN_KINDS: [&str; 3] = ["object_pattern", "array_pattern", "rest_pattern"];
+const BINDING_PATTERN_KINDS: &[EcmaScriptNodeKind] = &[
+    EcmaScriptNodeKind::ObjectPattern,
+    EcmaScriptNodeKind::ArrayPattern,
+    EcmaScriptNodeKind::RestPattern,
+];
 /// Patterns with a default, `a = b`; only their left side binds.
-const DEFAULT_PATTERN_KINDS: [&str; 2] = ["assignment_pattern", "object_assignment_pattern"];
+const DEFAULT_PATTERN_KINDS: &[EcmaScriptNodeKind] = &[
+    EcmaScriptNodeKind::AssignmentPattern,
+    EcmaScriptNodeKind::ObjectAssignmentPattern,
+];
 /// The method name a class constructor carries.
 const CONSTRUCTOR_NAME: &str = EcmaScriptWellKnownName::Constructor.as_str();
 /// The name a module exports its default export under, which an anonymous
@@ -487,10 +494,7 @@ impl EcmaScriptKinds {
             variable_declaration: node_id(Kind::VariableDeclaration),
             export_statement: node_id(Kind::ExportStatement),
             identifier: node_id(Kind::Identifier),
-            literal_property: [
-                kind_id(language, "string"),
-                kind_id(language, "string_fragment"),
-            ],
+            literal_property: [node_id(Kind::String), node_id(Kind::StringFragment)],
             comment: node_id(Kind::Comment),
             decorator: node_id(Kind::Decorator),
             accessibility_modifier: None,
@@ -506,8 +510,8 @@ impl EcmaScriptKinds {
             export_clause: node_id(Kind::ExportClause),
             export_specifier: node_id(Kind::ExportSpecifier),
             namespace_export: node_id(Kind::NamespaceExport),
-            default_token: token_id(language, "default"),
-            star_token: token_id(language, "*"),
+            default_token: token_id(language, EcmaScriptKeyword::Default.as_str()),
+            star_token: token_id(language, EcmaScriptToken::Star.as_str()),
             type_tokens: Vec::new(),
             equals_token: token_id(language, EQUALS_TOKEN),
             expression_statement: node_id(Kind::ExpressionStatement),
@@ -517,12 +521,15 @@ impl EcmaScriptKinds {
             shorthand_property_identifier: node_id(Kind::ShorthandPropertyIdentifier),
             pair: node_id(Kind::Pair),
             key: field_id(language, "key"),
-            static_token: token_id(language, "static"),
-            catch_clause: kind_id(language, "catch_clause"),
-            for_in: kind_id(language, "for_in_statement"),
+            static_token: token_id(language, EcmaScriptKeyword::Static.as_str()),
+            catch_clause: kind_id(language, EcmaScriptNodeKind::CatchClause.as_str()),
+            for_in: kind_id(language, EcmaScriptNodeKind::ForInStatement.as_str()),
             loop_kind: field_id(language, "kind"),
             parameter: field_id(language, "parameter"),
-            parenthesized: kind_id(language, "parenthesized_expression"),
+            parenthesized: kind_id(
+                language,
+                EcmaScriptNodeKind::ParenthesizedExpression.as_str(),
+            ),
             name: field_id(language, "name"),
             body: field_id(language, "body"),
             value: field_id(language, "value"),
@@ -542,10 +549,10 @@ impl EcmaScriptKinds {
             .map(|kind| kind_id(language, kind))
             .to_vec(),
             value_assertions: [
-                "type_assertion",
-                "as_expression",
-                "satisfies_expression",
-                "non_null_expression",
+                EcmaScriptNodeKind::TypeAssertion.as_str(),
+                EcmaScriptNodeKind::AsExpression.as_str(),
+                EcmaScriptNodeKind::SatisfiesExpression.as_str(),
+                EcmaScriptNodeKind::NonNullExpression.as_str(),
             ]
             .into_iter()
             .map(|kind| language.id_for_node_kind(kind, true))
@@ -568,13 +575,9 @@ impl EcmaScriptKinds {
             readonly_token: None,
             pattern: None,
             variable_declarator: node_id(Kind::VariableDeclarator),
-            binding_patterns: BINDING_PATTERN_KINDS
-                .map(|kind| kind_id(language, kind))
-                .to_vec(),
+            binding_patterns: BINDING_PATTERN_KINDS.iter().copied().map(node_id).collect(),
             pair_pattern: node_id(Kind::PairPattern),
-            default_patterns: DEFAULT_PATTERN_KINDS
-                .map(|kind| kind_id(language, kind))
-                .to_vec(),
+            default_patterns: DEFAULT_PATTERN_KINDS.iter().copied().map(node_id).collect(),
             shorthand_property_identifier_pattern: node_id(
                 Kind::ShorthandPropertyIdentifierPattern,
             ),
@@ -656,22 +659,28 @@ impl EcmaScriptKinds {
         ]
         .map(|kind| kind_id(language, kind))
         .to_vec();
-        kinds.readonly_token = Some(token_id(language, "readonly"));
+        kinds.readonly_token = Some(token_id(language, EcmaScriptNodeKind::Readonly.as_str()));
         kinds.pattern = Some(field_id(language, "pattern"));
         kinds.member_bodies = vec![
             kind_id(language, Kind::InterfaceBody.as_str()),
             kind_id(language, Kind::ClassBody.as_str()),
-            kind_id(language, "object_type"),
+            kind_id(language, EcmaScriptNodeKind::ObjectType.as_str()),
         ];
         kinds.accessibility_modifier =
             Some(kind_id(language, Kind::AccessibilityModifier.as_str()));
         kinds.ambient_declaration = Some(kind_id(language, Kind::AmbientDeclaration.as_str()));
-        kinds.global_namespace = Some(kind_id(language, "global_namespace"));
-        kinds.global_token = Some(token_id(language, "global"));
+        kinds.global_namespace = Some(kind_id(
+            language,
+            EcmaScriptNodeKind::GlobalNamespace.as_str(),
+        ));
+        kinds.global_token = Some(token_id(language, EcmaScriptWellKnownName::Global.as_str()));
         kinds.function_type = Some(kind_id(language, Kind::FunctionType.as_str()));
         kinds.type_annotation = Some(kind_id(language, Kind::TypeAnnotation.as_str()));
         kinds.declaration_type = Some(field_id(language, "type"));
-        kinds.type_tokens = vec![token_id(language, "type"), token_id(language, "typeof")];
+        kinds.type_tokens = vec![
+            token_id(language, EcmaScriptNodeKind::Type.as_str()),
+            token_id(language, EcmaScriptNodeKind::Typeof.as_str()),
+        ];
         kinds
     }
 

@@ -1,5 +1,9 @@
 //! Names one file declares in more than one scope.
 
+use rift_syntax::{
+    EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind,
+    EcmaScriptWellKnownName,
+};
 mod assigned_literals;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -168,8 +172,8 @@ pub(in crate::analyzer::module::typescript) fn class_member_identities(
                 .min_by_key(|member| member.declaration_ordinal)?;
             let owner = first.container.as_deref()?;
             let class = unique.get(owner).copied().flatten()?;
-            if class.syntax_element_kind != Some("class_declaration")
-                || class.kind != "class"
+            if class.syntax_element_kind != Some(EcmaScriptNodeKind::ClassDeclaration.as_str())
+                || class.kind != EcmaScriptSymbolKind::Class.as_str()
                 || !anchors.contains_key(owner)
                 || !members.iter().all(|member| {
                     direct_class_member(member)
@@ -203,17 +207,14 @@ pub(in crate::analyzer::module::typescript) fn class_member_identities(
 fn direct_class_member(symbol: &SyntaxSymbol) -> bool {
     symbol.name_range.is_some()
         && !symbol.name.starts_with('[')
-        && matches!(
-            symbol.syntax_element_kind,
-            Some(
-                "method_definition"
-                    | "method_signature"
-                    | "abstract_method_signature"
-                    | "field_definition"
-                    | "public_field_definition"
-                    | "property_signature"
-            )
-        )
+        && symbol.syntax_element_kind.is_some_and(|kind| {
+            EcmaScriptNodeKind::MethodDefinition.matches(kind)
+                || EcmaScriptNodeKind::MethodSignature.matches(kind)
+                || EcmaScriptNodeKind::AbstractMethodSignature.matches(kind)
+                || EcmaScriptNodeKind::FieldDefinition.matches(kind)
+                || EcmaScriptNodeKind::PublicFieldDefinition.matches(kind)
+                || EcmaScriptNodeKind::PropertySignature.matches(kind)
+        })
 }
 
 fn unique_declarations(symbols: &[SyntaxSymbol]) -> BTreeMap<&str, Option<&SyntaxSymbol>> {
@@ -231,18 +232,19 @@ fn private_local_declaration(symbol: &SyntaxSymbol) -> bool {
     symbol.container.is_none()
         && symbol.qualified_name == symbol.name
         && !symbol.kinds.contains(&SymbolKind::Public)
-        && matches!(
-            symbol.syntax_element_kind,
-            Some("function_declaration" | "variable_declarator")
-        )
+        && symbol.syntax_element_kind.is_some_and(|kind| {
+            EcmaScriptNodeKind::FunctionDeclaration.matches(kind)
+                || EcmaScriptNodeKind::VariableDeclarator.matches(kind)
+        })
 }
 
 fn private_variable_declaration(symbol: &SyntaxSymbol) -> bool {
-    symbol.kind == "variable"
-        && matches!(
-            symbol.syntax_element_kind,
-            Some("variable_declarator" | "identifier" | "shorthand_property_identifier_pattern")
-        )
+    symbol.kind == EcmaScriptSymbolKind::Variable.as_str()
+        && symbol.syntax_element_kind.is_some_and(|kind| {
+            EcmaScriptNodeKind::VariableDeclarator.matches(kind)
+                || EcmaScriptNodeKind::Identifier.matches(kind)
+                || EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern.matches(kind)
+        })
         && !symbol.kinds.contains(&SymbolKind::Public)
         && !symbol.kinds.contains(&SymbolKind::Callable)
 }
@@ -317,9 +319,14 @@ impl ModuleArgumentBindings {
         if binding.is_ecmascript_package_binding() || self.writes.contains(binding.name.as_str()) {
             return false;
         }
-        match binding.syntax_element_kind {
-            Some("class_declaration" | "variable_declarator") => true,
-            Some("function_declaration") => module_scope
+        match binding
+            .syntax_element_kind
+            .and_then(EcmaScriptNodeKind::parse)
+        {
+            Some(EcmaScriptNodeKind::ClassDeclaration | EcmaScriptNodeKind::VariableDeclarator) => {
+                true
+            }
+            Some(EcmaScriptNodeKind::FunctionDeclaration) => module_scope
                 .zip(self.functions.as_ref())
                 .is_some_and(|(scope, bindings)| bindings.permits(property, scope)),
             _ => false,
@@ -386,7 +393,8 @@ impl<'source> FileScopes<'source> {
             constructors: symbols
                 .iter()
                 .filter(|symbol| {
-                    symbol.kind == "class" || symbol.kinds.contains(&SymbolKind::Callable)
+                    symbol.kind == EcmaScriptSymbolKind::Class.as_str()
+                        || symbol.kinds.contains(&SymbolKind::Callable)
                 })
                 .map(|symbol| symbol.qualified_name.as_str())
                 .collect(),
@@ -394,7 +402,7 @@ impl<'source> FileScopes<'source> {
             held,
             namespaces: symbols
                 .iter()
-                .filter(|symbol| symbol.kind == "namespace")
+                .filter(|symbol| symbol.kind == EcmaScriptSymbolKind::Namespace.as_str())
                 .map(|symbol| (symbol.qualified_name.as_str(), symbol.item_range.end))
                 .collect(),
         }
@@ -430,7 +438,7 @@ impl<'source> FileScopes<'source> {
     ) -> ScopedIdentityAnchors {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
             !repeated.is_empty()
-                && file.syntax.language().name == "javascript"
+                && file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
         }) else {
@@ -451,15 +459,16 @@ impl<'source> FileScopes<'source> {
                 let [a, b] = group.as_slice() else {
                     return None;
                 };
-                let (binding, property) = if a.syntax_element_kind == Some("pair") {
-                    (*b, *a)
-                } else {
-                    (*a, *b)
-                };
+                let (binding, property) =
+                    if a.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str()) {
+                        (*b, *a)
+                    } else {
+                        (*a, *b)
+                    };
                 let binding_name = binding.name_range?;
                 let nested = (self.lexical(binding, file.source) != self.source)
                     .then_some(binding.item_range);
-                if property.syntax_element_kind != Some("pair")
+                if property.syntax_element_kind != Some(EcmaScriptNodeKind::Pair.as_str())
                     || !bound.permits(
                         binding,
                         property.item_range,
@@ -475,7 +484,8 @@ impl<'source> FileScopes<'source> {
                 }
                 let original = anchors.get(name)?;
                 if nested.is_none()
-                    && binding.syntax_element_kind == Some("variable_declarator")
+                    && binding.syntax_element_kind
+                        == Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
                     && (bound.local.contains(&binding_name)
                         || bound.required.contains(&binding_name))
                     && quoted_private_property(property, file.source)
@@ -534,9 +544,10 @@ impl<'source> FileScopes<'source> {
         anchors: &BTreeMap<String, SymbolFqdn>,
     ) -> ScopedIdentityAnchors {
         let language = file.syntax.language().name.as_str();
-        let typed = language == "typescript";
+        let typed = language == EcmaScriptLanguage::TypeScript.as_str();
         if repeated.is_empty()
-            || !matches!(language, "javascript" | "typescript")
+            || !(EcmaScriptLanguage::JavaScript.matches(language)
+                || EcmaScriptLanguage::TypeScript.matches(language))
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -552,7 +563,7 @@ impl<'source> FileScopes<'source> {
         }
         candidates.retain(|_, group| {
             group.iter().all(|symbol| {
-                (!typed || symbol.syntax_element_kind == Some("pair"))
+                (!typed || symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str()))
                     && ordinary_private_property(symbol, file.source)
             })
         });
@@ -651,7 +662,7 @@ impl<'source> FileScopes<'source> {
             .filter(|symbol| ordinary_private_property(symbol, file.source));
         let parents = properties
             .clone()
-            .filter(|symbol| symbol.syntax_element_kind == Some("pair"))
+            .filter(|symbol| symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str()))
             .map(|symbol| (symbol.item_range, symbol))
             .collect::<BTreeMap<_, _>>();
         let arrays = parents
@@ -841,8 +852,8 @@ impl<'source> FileScopes<'source> {
         owners: &LiteralOwners<'_>,
         captured: &BTreeSet<(ByteRange, ByteRange)>,
     ) -> Option<(ByteRange, ByteRange)> {
-        if symbol.syntax_element_kind != Some("variable_declarator")
-            || symbol.kind != "variable"
+        if symbol.syntax_element_kind != Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
+            || symbol.kind != EcmaScriptSymbolKind::Variable.as_str()
             || symbol.kinds.contains(&SymbolKind::Public)
         {
             return None;
@@ -856,7 +867,7 @@ impl<'source> FileScopes<'source> {
             .enclosing
             .resolve(symbol.item_range.start, symbol.item_range.end)
             .and_then(|(_, owner)| *owner)?;
-        (owner.syntax_element_kind == Some("function_declaration")
+        (owner.syntax_element_kind == Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
             && symbol.container.as_deref() == Some(owner.qualified_name.as_str())
             && owner.body_range?.encloses(scope)
             && scope.encloses(symbol.item_range)
@@ -874,7 +885,7 @@ impl<'source> FileScopes<'source> {
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
             !scoped.is_empty()
-                && file.syntax.language().name == "javascript"
+                && file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
         }) else {
@@ -897,7 +908,8 @@ impl<'source> FileScopes<'source> {
             .iter()
             .filter(|symbol| {
                 private_variable_declaration(symbol)
-                    && symbol.syntax_element_kind == Some("variable_declarator")
+                    && symbol.syntax_element_kind
+                        == Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
             })
             .filter_map(|symbol| {
                 let scope = self.checked_lexical_scope(file, symbol)?;
@@ -976,8 +988,9 @@ impl<'source> FileScopes<'source> {
         anchors: &BTreeMap<String, SymbolFqdn>,
     ) -> ScopedIdentityAnchors {
         let language = file.syntax.language().name.as_str();
-        let typed = language == "typescript";
-        if !matches!(language, "javascript" | "typescript")
+        let typed = language == EcmaScriptLanguage::TypeScript.as_str();
+        if !(EcmaScriptLanguage::JavaScript.matches(language)
+            || EcmaScriptLanguage::TypeScript.matches(language))
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -1035,7 +1048,8 @@ impl<'source> FileScopes<'source> {
         file: &SelectedFile<'source>,
         declaration: &SyntaxSymbol,
     ) -> bool {
-        if declaration.syntax_element_kind != Some("variable_declarator") {
+        if declaration.syntax_element_kind != Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
+        {
             return false;
         }
         self.checked_lexical_scope(file, declaration)
@@ -1046,7 +1060,7 @@ impl<'source> FileScopes<'source> {
                 // The syntax-owned scope includes the header's punctuation.
                 file.source.get(start..end)
             })
-            .and_then(|prefix| prefix.strip_prefix("for"))
+            .and_then(|prefix| prefix.strip_prefix(EcmaScriptKeyword::For.as_str()))
             .is_some_and(|header| header.trim_start().starts_with('('))
     }
 
@@ -1057,7 +1071,7 @@ impl<'source> FileScopes<'source> {
         withheld: &BTreeSet<&str>,
         anchors: &BTreeMap<String, SymbolFqdn>,
     ) -> ScopedIdentityAnchors {
-        if file.syntax.language().name != "typescript"
+        if file.syntax.language().name != EcmaScriptLanguage::TypeScript.as_str()
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -1096,7 +1110,8 @@ impl<'source> FileScopes<'source> {
             .filter_map(|(name, members)| {
                 let container = members.first()?.container.as_deref()?;
                 let owner = owners.get(container).copied().flatten()?;
-                let alias = owner.syntax_element_kind == Some("type_alias_declaration");
+                let alias = owner.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::TypeAliasDeclaration.as_str());
                 if (!alias && !owner.kinds.contains(&SymbolKind::Callable))
                     || super::super::conflicting_assignment_name(container, withheld)
                 {
@@ -1201,8 +1216,9 @@ impl<'source> FileScopes<'source> {
         let mut branches = BTreeMap::<ByteRange, Vec<usize>>::new();
         for member in members {
             let body = self.body_members.get(&member.item_range)?;
-            if member.kind != "property"
-                || member.syntax_element_kind != Some("property_signature")
+            if member.kind != EcmaScriptSymbolKind::Property.as_str()
+                || member.syntax_element_kind
+                    != Some(EcmaScriptNodeKind::PropertySignature.as_str())
                 || member.container.as_deref() != Some(owner.qualified_name.as_str())
                 || self.of(member, file) != Scope::Body(body.body, false)
                 || !bodies.contains(&body.body)
@@ -1226,7 +1242,7 @@ impl<'source> FileScopes<'source> {
         anchors: &BTreeMap<String, SymbolFqdn>,
         earlier: &ScopedIdentityAnchors,
     ) -> ScopedIdentityAnchors {
-        if file.syntax.language().name != "javascript"
+        if file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -1358,7 +1374,8 @@ impl<'source> FileScopes<'source> {
                 (true, true) => Scope::Static,
             };
         }
-        let assigned = symbol.syntax_element_kind == Some("assignment_expression");
+        let assigned =
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str());
         let Some(container) = container else {
             // An assignment without a container writes an export of the module.
             return Scope::Lexical(if assigned {
@@ -1367,10 +1384,12 @@ impl<'source> FileScopes<'source> {
                 self.lexical(symbol, file.source)
             });
         };
-        if matches!(
-            symbol.kind,
-            "method" | "property" | "field" | "enum_member" | "constructor"
-        ) {
+        if EcmaScriptSymbolKind::Method.matches(symbol.kind)
+            || EcmaScriptSymbolKind::Property.matches(symbol.kind)
+            || EcmaScriptSymbolKind::Field.matches(symbol.kind)
+            || EcmaScriptSymbolKind::EnumMember.matches(symbol.kind)
+            || EcmaScriptWellKnownName::Constructor.matches(symbol.kind)
+        {
             let own = if assigned {
                 self.constructors.contains(container) && !writes_instance(symbol, file.source)
             } else {
@@ -1437,13 +1456,10 @@ impl<'source> LiteralOwners<'source> {
         facts: &'source StaticFacts,
         anchors: &BTreeMap<String, SymbolFqdn>,
     ) -> Self {
+        use EcmaScriptNodeKind as Kind;
         let symbols = file.syntax.symbols();
         let source = file.source;
-        let receiver_scopes = facts
-            .function_scopes()
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>();
+        let receiver_scopes = BTreeSet::from_iter(facts.function_scopes().iter().copied());
         let values = facts
             .function_values()
             .iter()
@@ -1455,11 +1471,11 @@ impl<'source> LiteralOwners<'source> {
         let object_methods = literal_object_method_owners(&unique, facts, anchors);
         let mut initializers = BTreeMap::new();
         for function in functions.values() {
-            let range = match function.syntax_element_kind {
-                Some("variable_declarator") => function
+            let range = match function.syntax_element_kind.and_then(Kind::parse) {
+                Some(Kind::VariableDeclarator) => function
                     .body_range
                     .and_then(|value| values.get(&value).copied()),
-                Some("assignment_expression") => closed_callable_scope(facts, function),
+                Some(Kind::AssignmentExpression) => closed_callable_scope(facts, function),
                 _ => None,
             };
             if let Some(range) = range {
@@ -1473,7 +1489,8 @@ impl<'source> LiteralOwners<'source> {
             symbols
                 .iter()
                 .filter(|symbol| {
-                    symbol.kind == "class" || symbol.kinds.contains(&SymbolKind::Callable)
+                    symbol.kind == EcmaScriptSymbolKind::Class.as_str()
+                        || symbol.kinds.contains(&SymbolKind::Callable)
                 })
                 .map(|symbol| {
                     let function = symbol
@@ -1551,7 +1568,7 @@ impl<'source> LiteralOwners<'source> {
         else {
             return false;
         };
-        method.syntax_element_kind == Some("method_definition")
+        method.syntax_element_kind == Some(EcmaScriptNodeKind::MethodDefinition.as_str())
             && property.container.as_deref() == Some(method.qualified_name.as_str())
             && self.calls.get(&member.holder.end).is_some_and(|calls| {
                 calls.iter().any(|call| {
@@ -1665,8 +1682,8 @@ fn invoked_initializer_owners<'source>(
         .values()
         .flatten()
         .filter(|symbol| {
-            symbol.syntax_element_kind == Some("variable_declarator")
-                && symbol.kind == "variable"
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
+                && symbol.kind == EcmaScriptSymbolKind::Variable.as_str()
                 && symbol.container.is_none()
                 && anchors.contains_key(&symbol.qualified_name)
                 && !writes.contains(symbol.name.as_str())
@@ -1706,9 +1723,12 @@ fn array_literal_owners<'source>(
         .filter_map(|(&name, &declaration)| {
             let declaration = declaration?;
             let value = declaration.body_range?;
-            let initializer = match declaration.syntax_element_kind {
-                Some("variable_declarator") => true,
-                Some("assignment_expression") => {
+            let initializer = match declaration
+                .syntax_element_kind
+                .and_then(EcmaScriptNodeKind::parse)
+            {
+                Some(EcmaScriptNodeKind::VariableDeclarator) => true,
+                Some(EcmaScriptNodeKind::AssignmentExpression) => {
                     declaration.container.is_none()
                         && declaration.kinds.contains(&SymbolKind::Public)
                         && assigned_exports
@@ -1717,7 +1737,7 @@ fn array_literal_owners<'source>(
                 _ => false,
             };
             (initializer
-                && declaration.kind == "variable"
+                && declaration.kind == EcmaScriptSymbolKind::Variable.as_str()
                 && declaration.item_range.encloses(value)
                 && anchors.contains_key(name)
                 && written_array(file.source, value))
@@ -1745,7 +1765,7 @@ fn literal_callable_owners<'source>(
         .values()
         .flatten()
         .filter(|symbol| {
-            symbol.syntax_element_kind == Some("class_declaration")
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::ClassDeclaration.as_str())
                 && anchors.contains_key(&symbol.qualified_name)
         })
         .map(|symbol| (symbol.item_range, symbol.qualified_name.as_str()))
@@ -1761,16 +1781,25 @@ fn literal_callable_owners<'source>(
         .copied()
         .filter(|symbol| {
             anchors.contains_key(&symbol.qualified_name)
-                && match symbol.syntax_element_kind {
-                    Some("function_declaration") => true,
-                    Some("assignment_expression") => closed_callable_scope(facts, symbol).is_some(),
-                    Some("variable_declarator") if symbol.kind == "variable" => {
+                && match symbol
+                    .syntax_element_kind
+                    .and_then(EcmaScriptNodeKind::parse)
+                {
+                    Some(EcmaScriptNodeKind::FunctionDeclaration) => true,
+                    Some(EcmaScriptNodeKind::AssignmentExpression) => {
+                        closed_callable_scope(facts, symbol).is_some()
+                    }
+                    Some(EcmaScriptNodeKind::VariableDeclarator)
+                        if symbol.kind == EcmaScriptSymbolKind::Variable.as_str() =>
+                    {
                         symbol.kinds.contains(&SymbolKind::Callable)
                             && symbol.body_range.is_some_and(|value| {
                                 symbol.item_range.encloses(value) && values.contains_key(&value)
                             })
                     }
-                    Some("method_definition") if symbol.kind == "method" => {
+                    Some(EcmaScriptNodeKind::MethodDefinition)
+                        if symbol.kind == EcmaScriptSymbolKind::Method.as_str() =>
+                    {
                         class_methods.get(&symbol.item_range).copied()
                             == symbol.container.as_deref()
                             && symbol.container.is_some()
@@ -1786,8 +1815,8 @@ fn literal_callable_owners<'source>(
 fn closed_callable_scope(facts: &StaticFacts, symbol: &SyntaxSymbol) -> Option<ByteRange> {
     let export = facts.commonjs_export()?;
     let callable = export.anonymous_callable?;
-    (symbol.name == "default"
-        && symbol.kind == "function"
+    (symbol.name == EcmaScriptKeyword::Default.as_str()
+        && symbol.kind == EcmaScriptSymbolKind::Function.as_str()
         && symbol.item_range == export.assignment
         && callable.encloses(symbol.body_range?))
     .then_some(callable)
@@ -1815,8 +1844,8 @@ fn literal_receiver_initializers<'source>(
 }
 
 fn callable_variable(symbol: &SyntaxSymbol) -> bool {
-    symbol.syntax_element_kind == Some("variable_declarator")
-        && symbol.kind == "variable"
+    symbol.syntax_element_kind == Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
+        && symbol.kind == EcmaScriptSymbolKind::Variable.as_str()
         && symbol.kinds.contains(&SymbolKind::Callable)
 }
 
@@ -1831,10 +1860,12 @@ fn literal_object_method_owners<'source>(
         let Some(body) = declaration.body_range else {
             continue;
         };
-        if matches!(
-            declaration.syntax_element_kind,
-            Some("variable_declarator" | "assignment_expression" | "pair")
-        ) && matches!(declaration.kind, "variable" | "property")
+        if declaration.syntax_element_kind.is_some_and(|kind| {
+            EcmaScriptNodeKind::VariableDeclarator.matches(kind)
+                || EcmaScriptNodeKind::AssignmentExpression.matches(kind)
+                || EcmaScriptNodeKind::Pair.matches(kind)
+        }) && (EcmaScriptSymbolKind::Variable.matches(declaration.kind)
+            || EcmaScriptSymbolKind::Property.matches(declaration.kind))
             && declaration.item_range.encloses(body)
             && anchors.contains_key(&declaration.qualified_name)
         {
@@ -1860,8 +1891,8 @@ fn literal_object_method_owners<'source>(
         .copied()
         .filter_map(|method| {
             let owner = members.get(&method.item_range)?;
-            (method.syntax_element_kind == Some("method_definition")
-                && method.kind == "method"
+            (method.syntax_element_kind == Some(EcmaScriptNodeKind::MethodDefinition.as_str())
+                && method.kind == EcmaScriptSymbolKind::Method.as_str()
                 && !method.name.starts_with('[')
                 && method.container.as_deref() == Some(owner)
                 && anchors.contains_key(&method.qualified_name))
@@ -1890,9 +1921,14 @@ fn returned_literal_owners<'source>(
         let Some((owner, body)) = owner.zip(object) else {
             continue;
         };
-        let named = match owner.syntax_element_kind {
-            Some("function_declaration" | "variable_declarator") => true,
-            Some("method_definition") => !owner.name.starts_with('['),
+        let named = match owner
+            .syntax_element_kind
+            .and_then(EcmaScriptNodeKind::parse)
+        {
+            Some(
+                EcmaScriptNodeKind::FunctionDeclaration | EcmaScriptNodeKind::VariableDeclarator,
+            ) => true,
+            Some(EcmaScriptNodeKind::MethodDefinition) => !owner.name.starts_with('['),
             _ => false,
         };
         if !named || !owner.item_range.encloses(body) {
@@ -1919,12 +1955,12 @@ fn literal_property_identity(owner: &SymbolFqdn, name: &str) -> Option<SymbolFqd
 }
 
 fn ordinary_private_property(symbol: &SyntaxSymbol, source: &str) -> bool {
-    if symbol.kind != "property"
+    if symbol.kind != EcmaScriptSymbolKind::Property.as_str()
         || symbol.kinds.contains(&SymbolKind::Public)
-        || !matches!(
-            symbol.syntax_element_kind,
-            Some("pair" | "shorthand_property_identifier")
-        )
+        || !symbol.syntax_element_kind.is_some_and(|kind| {
+            EcmaScriptNodeKind::Pair.matches(kind)
+                || EcmaScriptNodeKind::ShorthandPropertyIdentifier.matches(kind)
+        })
     {
         return false;
     }
@@ -1937,7 +1973,9 @@ fn ordinary_private_property(symbol: &SyntaxSymbol, source: &str) -> bool {
 }
 
 fn quoted_private_property(symbol: &SyntaxSymbol, source: &str) -> bool {
-    if symbol.kind != "property" || symbol.kinds.contains(&SymbolKind::Public) {
+    if symbol.kind != EcmaScriptSymbolKind::Property.as_str()
+        || symbol.kinds.contains(&SymbolKind::Public)
+    {
         return false;
     }
     symbol.name_range.is_some_and(|range| {
@@ -1952,10 +1990,10 @@ fn quoted_private_property(symbol: &SyntaxSymbol, source: &str) -> bool {
 
 /// Whether a type literal or an interface declares the member.
 fn is_type_member(symbol: &SyntaxSymbol) -> bool {
-    matches!(
-        symbol.syntax_element_kind,
-        Some("property_signature" | "method_signature")
-    )
+    symbol.syntax_element_kind.is_some_and(|kind| {
+        EcmaScriptNodeKind::PropertySignature.matches(kind)
+            || EcmaScriptNodeKind::MethodSignature.matches(kind)
+    })
 }
 
 /// Whether an assignment writes `this.name` or `Owner.prototype.name`, rather than the
@@ -1969,5 +2007,10 @@ fn writes_instance(symbol: &SyntaxSymbol, source: &str) -> bool {
             source.get(start..end)
         })
         .and_then(|written| written.trim_end().strip_suffix('.'));
-    receiver.is_some_and(|receiver| receiver == "this" || receiver.ends_with(".prototype"))
+    receiver.is_some_and(|receiver| {
+        receiver == EcmaScriptKeyword::This.as_str()
+            || receiver
+                .strip_suffix(EcmaScriptWellKnownName::Prototype.as_str())
+                .is_some_and(|head| head.ends_with('.'))
+    })
 }

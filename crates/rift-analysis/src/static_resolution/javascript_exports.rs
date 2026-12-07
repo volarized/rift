@@ -276,9 +276,12 @@ impl<'source> Exports<'_, 'source> {
                 && binding.container.is_none()
                 && binding.source.is_none()
                 && file.text(binding.range).is_some_and(|written| {
-                    written.starts_with(EcmaScriptWellKnownName::ExportsPrefix.as_str())
+                    written
+                        .strip_prefix(EcmaScriptWellKnownName::Exports.as_str())
+                        .is_some_and(|tail| tail.starts_with('.'))
                         || written
-                            .starts_with(EcmaScriptWellKnownName::ModuleExportsPrefix.as_str())
+                            .strip_prefix(EcmaScriptWellKnownName::ModuleExports.as_str())
+                            .is_some_and(|tail| tail.starts_with('.'))
                 })
             {
                 return true;
@@ -1753,8 +1756,13 @@ impl<'source> File<'source> {
     ) -> Option<()> {
         let Some(name) = self.text(member.receiver).and_then(|receiver| {
             receiver
-                .strip_prefix(EcmaScriptWellKnownName::ModuleExportsPrefix.as_str())
-                .or_else(|| receiver.strip_prefix(EcmaScriptWellKnownName::ExportsPrefix.as_str()))
+                .strip_prefix(EcmaScriptWellKnownName::ModuleExports.as_str())
+                .and_then(|tail| tail.strip_prefix('.'))
+                .or_else(|| {
+                    receiver
+                        .strip_prefix(EcmaScriptWellKnownName::Exports.as_str())
+                        .and_then(|tail| tail.strip_prefix('.'))
+                })
                 .filter(|name| !name.contains(['.', '[', '(']))
         }) else {
             return Some(());
@@ -2061,7 +2069,9 @@ impl<'source> File<'source> {
             return true;
         };
         // Only a whole leading name is the module's own object, not `exportsApi`.
-        if written.starts_with(EcmaScriptWellKnownName::ObjectDefinePropertyCall.as_str())
+        if written
+            .strip_prefix(EcmaScriptWellKnownName::ObjectDefineProperty.as_str())
+            .is_some_and(|tail| tail.starts_with('('))
             || [
                 EcmaScriptWellKnownName::Exports.as_str(),
                 EcmaScriptWellKnownName::ModuleExports.as_str(),

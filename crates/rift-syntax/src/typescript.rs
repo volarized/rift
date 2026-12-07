@@ -863,14 +863,18 @@ mod tests {
             document
                 .syntax_elements()
                 .iter()
-                .any(|syntax_element| syntax_element.kind == "global_namespace")
+                .any(|syntax_element| syntax_element.kind
+                    == crate::EcmaScriptNodeKind::GlobalNamespace.as_str())
         );
         let globals = document
             .symbols()
             .iter()
             .filter(|symbol| {
                 symbol.container.as_deref().is_some_and(|container| {
-                    container == "global" || container.starts_with("global.")
+                    container == crate::EcmaScriptWellKnownName::Global.as_str()
+                        || container
+                            .strip_prefix(crate::EcmaScriptWellKnownName::Global.as_str())
+                            .is_some_and(|tail| tail.starts_with('.'))
                 })
             })
             .collect::<Vec<_>>();

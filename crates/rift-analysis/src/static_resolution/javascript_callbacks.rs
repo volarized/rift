@@ -1,6 +1,5 @@
 //! Types an unannotated callback parameter from the function type written for it.
 
-use rift_syntax::EcmaScriptWellKnownName;
 mod returned_locals;
 
 use rift_syntax::EcmaScriptKeyword;
@@ -602,7 +601,10 @@ impl<'source> Index<'source> {
             };
             let assigned = owner.symbol.range.encloses(written)
                 && file.text(written) == Some(name)
-                && file.text(receiver) == Some(EcmaScriptWellKnownName::ThisPrefix.as_str());
+                && file
+                    .text(receiver)
+                    .and_then(|text| text.strip_prefix(EcmaScriptKeyword::This.as_str()))
+                    == Some(".");
             if assigned
                 && found
                     .replace(element)

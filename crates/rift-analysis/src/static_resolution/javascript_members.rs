@@ -696,7 +696,8 @@ impl<'source> Index<'source> {
                 .is_some_and(|(owner, _)| same(owner));
         }
         let name = receiver
-            .strip_suffix(EcmaScriptWellKnownName::PrototypeSuffix.as_str())
+            .strip_suffix(EcmaScriptWellKnownName::Prototype.as_str())
+            .and_then(|head| head.strip_suffix('.'))
             .unwrap_or(receiver)
             .trim();
         if name.contains(['.', '[', '(', ' ']) {

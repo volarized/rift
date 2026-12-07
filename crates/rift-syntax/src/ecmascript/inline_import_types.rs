@@ -272,7 +272,7 @@ fn checked_owner(qualifier: Node<'_>, depth_max: usize) -> Option<(Node<'_>, &'s
             Some(EcmaScriptNodeKind::TypeAliasDeclaration)
                 if parent.child_by_field_name("value") == Some(inner) =>
             {
-                return Some((parent, "type_alias_declaration"));
+                return Some((parent, EcmaScriptNodeKind::TypeAliasDeclaration.as_str()));
             }
             Some(EcmaScriptNodeKind::TypeAnnotation) => {
                 let parameter = parent.parent()?;
@@ -291,7 +291,7 @@ fn checked_owner(qualifier: Node<'_>, depth_max: usize) -> Option<(Node<'_>, &'s
                 return (parameters.kind() == EcmaScriptNodeKind::FormalParameters.as_str()
                     && owner.kind() == EcmaScriptNodeKind::FunctionSignature.as_str()
                     && owner.child_by_field_name("parameters") == Some(parameters))
-                .then_some((owner, "function_signature"));
+                .then_some((owner, EcmaScriptNodeKind::FunctionSignature.as_str()));
             }
             _ => return None,
         }

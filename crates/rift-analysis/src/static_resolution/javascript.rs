@@ -390,7 +390,7 @@ fn package_mode(manifest: Option<&Manifest>) -> ModuleMode {
         Some(Some(value))
             if value
                 .as_str()
-                .is_some_and(|value| EcmaScriptKeyword::Commonjs.matches(value)) =>
+                .is_some_and(|value| EcmaScriptWellKnownName::Commonjs.matches(value)) =>
         {
             ModuleMode::CommonJs
         }
@@ -1574,9 +1574,9 @@ impl<'source> Index<'source> {
     ) -> Option<Target<'source>> {
         let name = match EcmaScriptWellKnownName::parse(receiver)? {
             EcmaScriptWellKnownName::Exports => member,
-            EcmaScriptWellKnownName::Module => {
-                member.strip_prefix(EcmaScriptWellKnownName::ExportsPrefix.as_str())?
-            }
+            EcmaScriptWellKnownName::Module => member
+                .strip_prefix(EcmaScriptWellKnownName::Exports.as_str())
+                .and_then(|tail| tail.strip_prefix('.'))?,
             _ => return None,
         };
         if !self.builtin_commonjs_name(file, receiver, position, work) {

@@ -4,6 +4,7 @@ use super::{
     export_subpath_is_valid, observations, selected_source_is_valid,
 };
 use crate::ModuleObservation;
+use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptWellKnownName};
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -31,7 +32,7 @@ pub(super) fn prepare(
     let mut queued = BTreeSet::from([implementation.path.clone()]);
     while let Some((path, module)) = pending.pop_front() {
         let Some(file) = inventory.get(&path).copied().filter(|file| {
-            file.syntax.language().name == "javascript"
+            file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
                 && !is_mjs(file.path)
                 && selected_source_is_valid(files, file)
         }) else {
@@ -88,8 +89,11 @@ pub(super) fn admits(
     observation: &ModuleObservation<'_>,
     implementation: &SelectedFile<'_>,
 ) -> bool {
-    matches!(metadata.module_type.as_deref(), None | Some("commonjs"))
-        && observation.export_conditions() == ["node", "require"]
+    metadata
+        .module_type
+        .as_deref()
+        .is_none_or(|value| EcmaScriptWellKnownName::Commonjs.matches(value))
+        && observation.export_conditions() == ["node", EcmaScriptWellKnownName::Require.as_str()]
         && !is_mjs(implementation.path)
         && entry_matches(files, metadata, observation)
 }
@@ -163,7 +167,7 @@ fn checked_names(file: &SelectedFile<'_>) -> BTreeSet<String> {
         .symbols()
         .iter()
         .filter(|symbol| {
-            symbol.syntax_element_kind == Some("assignment_expression")
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
                 && bindings.contains(&(
                     symbol.item_range,
                     symbol.name_range,

@@ -1,5 +1,6 @@
 //! Exact member selection through a lexically bound `keyof` index.
 
+use crate::EcmaScriptNodeKind;
 use std::collections::BTreeSet;
 
 use tree_sitter::{Language, Node};
@@ -72,23 +73,28 @@ impl Kinds {
                 .get()
         };
         Self {
-            type_identifier: named("type_identifier"),
-            type_parameter: named("type_parameter"),
-            index_query: named("index_type_query"),
-            conditional: named("conditional_type"),
-            nested_type_identifier: named("nested_type_identifier"),
-            predefined_type: named("predefined_type"),
-            broad_predefined_types: ["string", "unknown", "any"]
-                .map(|kind| grammar.id_for_node_kind(kind, false)),
-            interface: named("interface_declaration"),
-            interface_body: named("interface_body"),
-            type_alias: named("type_alias_declaration"),
-            object: named("object_type"),
-            property: named("property_signature"),
-            property_identifier: named("property_identifier"),
-            string: named("string"),
-            fragment: named("string_fragment"),
-            optional: grammar.id_for_node_kind("?", false),
+            type_identifier: named(EcmaScriptNodeKind::TypeIdentifier.as_str()),
+            type_parameter: named(EcmaScriptNodeKind::TypeParameter.as_str()),
+            index_query: named(EcmaScriptNodeKind::IndexTypeQuery.as_str()),
+            conditional: named(EcmaScriptNodeKind::ConditionalType.as_str()),
+            nested_type_identifier: named(EcmaScriptNodeKind::NestedTypeIdentifier.as_str()),
+            predefined_type: named(EcmaScriptNodeKind::PredefinedType.as_str()),
+            broad_predefined_types: [
+                EcmaScriptNodeKind::String.as_str(),
+                EcmaScriptNodeKind::Unknown.as_str(),
+                EcmaScriptNodeKind::Any.as_str(),
+            ]
+            .map(|kind| grammar.id_for_node_kind(kind, false)),
+            interface: named(EcmaScriptNodeKind::InterfaceDeclaration.as_str()),
+            interface_body: named(EcmaScriptNodeKind::InterfaceBody.as_str()),
+            type_alias: named(EcmaScriptNodeKind::TypeAliasDeclaration.as_str()),
+            object: named(EcmaScriptNodeKind::ObjectType.as_str()),
+            property: named(EcmaScriptNodeKind::PropertySignature.as_str()),
+            property_identifier: named(EcmaScriptNodeKind::PropertyIdentifier.as_str()),
+            string: named(EcmaScriptNodeKind::String.as_str()),
+            fragment: named(EcmaScriptNodeKind::StringFragment.as_str()),
+            optional: grammar
+                .id_for_node_kind(crate::EcmaScriptToken::QuestionMark.as_str(), false),
             type_parameters: field("type_parameters"),
             constraint: field("constraint"),
             name: field("name"),

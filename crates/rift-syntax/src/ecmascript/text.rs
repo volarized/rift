@@ -2,6 +2,41 @@
 //! extraction and resolution. Each enum is the only place its spellings are
 //! written.
 
+/// Sorts vocabulary tables during constant evaluation, before any lookup runs.
+const fn sorted_text_table<T: Copy, const N: usize>(mut table: [(&str, T); N]) -> [(&str, T); N] {
+    let mut i = 1;
+    while i < N {
+        let mut j = i;
+        while j > 0 && text_less(table[j].0, table[j - 1].0) {
+            table.swap(j, j - 1);
+            j -= 1;
+        }
+        i += 1;
+    }
+    let mut i = 1;
+    while i < N {
+        assert!(
+            text_less(table[i - 1].0, table[i].0),
+            "duplicate ECMAScript spelling"
+        );
+        i += 1;
+    }
+    table
+}
+
+const fn text_less(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let mut i = 0;
+    while i < left.len() && i < right.len() {
+        if left[i] != right[i] {
+            return left[i] < right[i];
+        }
+        i += 1;
+    }
+    left.len() < right.len()
+}
+
 macro_rules! text_enum {
     ($(#[$meta:meta])* $name:ident, $test:ident { $($variant:ident => $text:literal,)* }) => {
         $(#[$meta])*
@@ -23,10 +58,12 @@ macro_rules! text_enum {
 
             /// Recognizes only spellings represented by this vocabulary.
             pub fn parse(text: &str) -> Option<Self> {
-                match text {
-                    $($text => Some(Self::$variant),)*
-                    _ => None,
-                }
+                const TABLE: &[(&str, $name)] = &sorted_text_table([
+                    $(($text, $name::$variant),)*
+                ]);
+                TABLE.binary_search_by_key(&text, |&(spelling, _)| spelling)
+                    .ok()
+                    .map(|index| TABLE[index].1)
             }
 
             /// Whether `text` is exactly this spelling; one string compare.
@@ -52,6 +89,7 @@ macro_rules! text_enum {
 text_enum! {
     /// ECMAScript keywords and recognized language terms.
     EcmaScriptKeyword, ecmascript_keywords_round_trip {
+        For => "for",
         Export => "export",
         Never => "never",
         In => "in",
@@ -62,20 +100,20 @@ text_enum! {
         Super => "super",
         Static => "static",
         Async => "async",
-        Commonjs => "commonjs",
         Default => "default",
         Get => "get",
         True => "true",
         False => "false",
         Const => "const",
         Null => "null",
-        Undefined => "undefined",
     }
 }
 
 text_enum! {
     /// Well-known ECMAScript names and exact standard constructs recognized by resolution.
     EcmaScriptWellKnownName, ecmascript_well_known_names_round_trip {
+        Commonjs => "commonjs",
+        Undefined => "undefined",
         Module => "module",
         Exports => "exports",
         Require => "require",
@@ -86,8 +124,6 @@ text_enum! {
         Partial => "Partial",
         Readonly => "Readonly",
         Required => "Required",
-        ThisPrefix => "this.",
-        PrototypeSuffix => ".prototype",
         ModuleExports => "module.exports",
         Object => "Object",
         ObjectDefineProperty => "Object.defineProperty",
@@ -106,11 +142,8 @@ text_enum! {
         Dirname => "__dirname",
         Filename => "__filename",
         Global => "global",
-        ModuleExportsPrefix => "module.exports.",
-        ExportsPrefix => "exports.",
         ModuleExportsDefault => "module.exports.default",
         ExportsDefault => "exports.default",
-        ObjectDefinePropertyCall => "Object.defineProperty(",
         QuotedEsModule => "\"__esModule\"",
         SingleQuotedEsModule => "'__esModule'",
     }
@@ -120,6 +153,27 @@ text_enum! {
     /// Tree-sitter node kinds of the pinned JavaScript and TypeScript grammars
     /// that resolution compares by name.
     EcmaScriptNodeKind, ecmascript_node_kinds_round_trip {
+        Await => "await",
+        AwaitExpression => "await_expression",
+        CallSignature => "call_signature",
+        ConstructSignature => "construct_signature",
+        ConstructorType => "constructor_type",
+        ForStatement => "for_statement",
+        Get => "get",
+        ImportSpecifier => "import_specifier",
+        IndexTypeQuery => "index_type_query",
+        LiteralType => "literal_type",
+        LookupType => "lookup_type",
+        MetaProperty => "meta_property",
+        NamespaceImport => "namespace_import",
+        NestedTypeIdentifier => "nested_type_identifier",
+        PredefinedType => "predefined_type",
+        PrivatePropertyIdentifier => "private_property_identifier",
+        ReadonlyType => "readonly_type",
+        SwitchBody => "switch_body",
+        TypeQuery => "type_query",
+        Unknown => "unknown",
+        Any => "any",
         Dot => ".",
         Semicolon => ";",
         LogicalAnd => "&&",
@@ -191,6 +245,9 @@ text_enum! {
         Array => "array",
         ArrowFunction => "arrow_function",
         AsExpression => "as_expression",
+        TypeAssertion => "type_assertion",
+        SatisfiesExpression => "satisfies_expression",
+        NonNullExpression => "non_null_expression",
         AssignmentExpression => "assignment_expression",
         BinaryExpression => "binary_expression",
         CallExpression => "call_expression",
@@ -300,11 +357,13 @@ text_enum! {
     EcmaScriptToken, ecmascript_tokens_round_trip {
         VoidZero => "void 0",
         Zero => "0",
+        Star => "*",
         Spread => "...",
         Arrow => "=>",
         ArraySuffix => "[]",
         JsDocOpen => "/**",
         BlockCommentClose => "*/",
         Equals => "=",
+        QuestionMark => "?",
     }
 }

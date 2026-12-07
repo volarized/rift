@@ -127,6 +127,7 @@ fn direct_expression_statement(node: Node<'_>, root: Node<'_>) -> bool {
 
 /// The exported object stays with known writes and an optional compiler marker.
 fn checked_placeholder_wrapper(root: Node<'_>, source: &str, limits: SyntaxLimits) -> bool {
+    let kinds = crate::javascript::javascript_kinds();
     let mut pending = vec![(root, 0_usize)];
     let mut cursor = root.walk();
     let mut visited = 0_usize;
@@ -140,20 +141,14 @@ fn checked_placeholder_wrapper(root: Node<'_>, source: &str, limits: SyntaxLimit
         {
             return false;
         }
-        if matches!(
-            EcmaScriptNodeKind::parse(node.kind()),
-            Some(
-                EcmaScriptNodeKind::Identifier
-                    | EcmaScriptNodeKind::ShorthandPropertyIdentifier
-                    | EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern
-            )
-        ) {
+        if node.kind_id() == kinds.identifier
+            || node.kind_id() == kinds.shorthand_property_identifier
+            || node.kind_id() == kinds.shorthand_property_identifier_pattern
+        {
             let name = text(source, node);
             if name.contains('\\')
-                || matches!(
-                    EcmaScriptWellKnownName::parse(name),
-                    Some(EcmaScriptWellKnownName::Module | EcmaScriptWellKnownName::Eval)
-                )
+                || (EcmaScriptWellKnownName::Module.matches(name)
+                    || EcmaScriptWellKnownName::Eval.matches(name))
                 || (name == EcmaScriptWellKnownName::Exports.as_str()
                     && !placeholder_exports_use(node, root, source))
                 || (name == EcmaScriptWellKnownName::Object.as_str()
@@ -1000,7 +995,7 @@ fn returned(body: Node<'_>) -> Option<Node<'_>> {
 /// `void 0` or `undefined`: the export exists and holds no declaration yet.
 fn is_undefined(value: Node<'_>, source: &str) -> bool {
     let value = text(source, value);
-    EcmaScriptKeyword::Undefined.matches(value) || EcmaScriptToken::VoidZero.matches(value)
+    EcmaScriptWellKnownName::Undefined.matches(value) || EcmaScriptToken::VoidZero.matches(value)
 }
 
 #[derive(Default)]
@@ -1372,26 +1367,19 @@ fn closed_wrapper_uses(
     let mut cursor = root.walk();
     // The capture walk has already admitted the element count and depth of this tree.
     while let Some(node) = pending.pop() {
-        if matches!(
-            EcmaScriptNodeKind::parse(node.kind()),
-            Some(
-                EcmaScriptNodeKind::Identifier
-                    | EcmaScriptNodeKind::ShorthandPropertyIdentifier
-                    | EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern
-            )
-        ) && source.get(node.byte_range()).is_some_and(|name| {
-            name.contains('\\')
-                || (matches!(
-                    EcmaScriptWellKnownName::parse(name),
-                    Some(
-                        EcmaScriptWellKnownName::Module
-                            | EcmaScriptWellKnownName::Exports
-                            | EcmaScriptWellKnownName::Eval
-                    )
-                ) && Some(node) != outer_left
-                    && Some(node) != module
-                    && !(outer.is_some() && direct_exports_write(node, root, source, kinds)))
-        }) {
+        if (node.kind_id() == kinds.identifier
+            || node.kind_id() == kinds.shorthand_property_identifier
+            || node.kind_id() == kinds.shorthand_property_identifier_pattern)
+            && source.get(node.byte_range()).is_some_and(|name| {
+                name.contains('\\')
+                    || ((EcmaScriptWellKnownName::Module.matches(name)
+                        || EcmaScriptWellKnownName::Exports.matches(name)
+                        || EcmaScriptWellKnownName::Eval.matches(name))
+                        && Some(node) != outer_left
+                        && Some(node) != module
+                        && !(outer.is_some() && direct_exports_write(node, root, source, kinds)))
+            })
+        {
             return false;
         }
         extract::push_named_children(&mut pending, &mut cursor, node, |child| child);
@@ -1446,13 +1434,17 @@ fn kept_after_replacement(
         .child_by_field_name("left")
         .and_then(|left| source.get(left.byte_range()))
         .unwrap_or_default();
-    let through_module = left.starts_with(EcmaScriptWellKnownName::ModuleExportsPrefix.as_str())
+    let through_module = left
+        .strip_prefix(EcmaScriptWellKnownName::ModuleExports.as_str())
+        .is_some_and(|tail| tail.starts_with('.'))
         && left != EcmaScriptWellKnownName::ModuleExportsDefault.as_str();
     let mut scope = syntax_element;
     while let Some(parent) = scope.parent() {
         if let Some(&end) = replaced.get(&parent.id()) {
             let through_synchronized = synchronized == Some((parent.id(), end))
-                && left.starts_with(EcmaScriptWellKnownName::ExportsPrefix.as_str())
+                && left
+                    .strip_prefix(EcmaScriptWellKnownName::Exports.as_str())
+                    .is_some_and(|tail| tail.starts_with('.'))
                 && left != EcmaScriptWellKnownName::ExportsDefault.as_str();
             if end > syntax_element.start_byte() || !(through_module || through_synchronized) {
                 return false;

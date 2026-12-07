@@ -5,6 +5,8 @@ use super::{
     SelectedFile, StaticBindingKind, StaticCallee, StaticFacts, SymbolFqdn, SymbolKind,
     SyntaxSymbol, local_group_identity, ordinary_private_property, unique_declarations,
 };
+use rift_syntax::EcmaScriptKeyword;
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 
 impl<'source> FileScopes<'source> {
     /// Keeps newly checked property scopes after the previously placed literals.
@@ -61,7 +63,7 @@ impl<'source> FileScopes<'source> {
         initializers: &BTreeMap<ByteRange, &'source str>,
     ) -> Option<ByteRange> {
         if !ordinary_private_property(property, file.source)
-            || property.syntax_element_kind != Some("pair")
+            || property.syntax_element_kind != Some(EcmaScriptNodeKind::Pair.as_str())
         {
             return None;
         }
@@ -125,8 +127,8 @@ fn exact_initializer_scopes<'source>(
         .into_values()
         .flatten()
     {
-        if owner.syntax_element_kind != Some("variable_declarator")
-            || owner.kind != "variable"
+        if owner.syntax_element_kind != Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
+            || owner.kind != EcmaScriptSymbolKind::Variable.as_str()
             || !anchors.contains_key(&owner.qualified_name)
             || !owner.kinds.contains(&SymbolKind::Callable)
         {
@@ -179,10 +181,10 @@ fn named_function_scopes(file: &SelectedFile<'_>, facts: &StaticFacts) -> BTreeS
             };
             let mut words = prefix.split_ascii_whitespace();
             let opener = match words.next() {
-                Some("async") => words.next(),
+                Some(word) if EcmaScriptKeyword::Async.matches(word) => words.next(),
                 keyword => keyword,
             };
-            opener == Some("function") && words.next().is_none()
+            opener == Some(EcmaScriptNodeKind::Function.as_str()) && words.next().is_none()
         })
         .collect()
 }
