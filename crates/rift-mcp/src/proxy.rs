@@ -3553,6 +3553,12 @@ mod tests {
                     Ok(CallToolResult::structured(
                         serde_json::to_value(response).expect("typed candidate response"),
                     )
+                    .with_meta(Some(
+                        serde_json::from_value(json!({
+                            crate::server::candidates::RETRIEVAL_COVERAGE_KEY: null
+                        }))
+                        .expect("complete candidate coverage"),
+                    ))
                     .into())
                 }
                 "search_retrieval"
@@ -3583,6 +3589,12 @@ mod tests {
                         return std::future::ready(Ok(CallToolResult::structured(
                             serde_json::to_value(answer).expect("legacy retrieval result"),
                         )
+                        .with_meta(Some(
+                            serde_json::from_value(json!({
+                                crate::server::candidates::RETRIEVAL_COVERAGE_KEY: null
+                            }))
+                            .expect("complete retrieval coverage"),
+                        ))
                         .into()));
                     }
                     assert!(matches!(pattern, "beacon" | "partial"));
@@ -3594,12 +3606,14 @@ mod tests {
                     })).expect("typed latest search result");
                     let mut meta = rmcp::model::MetaObject::new();
                     meta.insert("traceparent".to_owned(), json!("selected-search"));
-                    if pattern == "partial" {
-                        meta.insert(
-                            crate::server::candidates::RETRIEVAL_COVERAGE_KEY.to_owned(),
-                            json!("read_failed"),
-                        );
-                    }
+                    meta.insert(
+                        crate::server::candidates::RETRIEVAL_COVERAGE_KEY.to_owned(),
+                        if pattern == "partial" {
+                            json!("read_failed")
+                        } else {
+                            json!(null)
+                        },
+                    );
                     Ok(CallToolResult::structured(
                         serde_json::to_value(answer).expect("search result"),
                     )
