@@ -317,7 +317,23 @@ fn visibilities(
                 },
             );
             let (_, first) = origins.next()?;
-            let last = origins.next_back().map_or(first, |(_, original)| original);
+            let mut last = first;
+            for (_, next) in origins {
+                if next.start < last.end
+                    || !text_range(
+                        original,
+                        ByteRange {
+                            start: last.end,
+                            end: next.start,
+                        },
+                    )?
+                    .chars()
+                    .all(char::is_whitespace)
+                {
+                    return None;
+                }
+                last = next;
+            }
             let authored = text_range(
                 original,
                 ByteRange {

@@ -1,7 +1,7 @@
 //! Functions emitted by the same local identifier-rule path as structs and enums.
 
 use super::*;
-use rift_protocol::read::{ExtensionKey, SymbolKind};
+use rift_protocol::read::{EdgeKind, ExtensionKey, SymbolKind};
 use rift_syntax::{RustGrammarSyntaxKind as K, RustSymbolKind};
 
 const ROOT: &str = "rift://symbol/cargo/neutral-callbacks/~/rust/neutral_callbacks";
@@ -144,34 +144,65 @@ fn assert_function(
 }
 
 const ENTRY_POINTS: &[(&str, &str)] = &[
-    ("#[proc_macro]", "input: TokenStream"),
-    (
-        "#[proc_macro_attribute]",
-        "_attr: TokenStream, input: TokenStream",
-    ),
+    ("#[proc_macro]", "_: TokenStream"),
+    ("#[proc_macro_attribute]", "_: TokenStream, _: TokenStream"),
     (
         "#[proc_macro_derive(Echo, attributes(helper))]",
-        "input: TokenStream",
+        "_: TokenStream",
     ),
 ];
 
 #[test]
-fn local_macro_proc_macro_functions_keep_authored_identity() {
+fn local_and_written_proc_macro_functions_keep_authored_identity() {
     for (attribute, parameters) in ENTRY_POINTS {
-        let item = format!("{attribute}\npub fn $name({parameters}) -> TokenStream {{ input }}");
+        let item = format!(
+            "{attribute}\npub fn $name({parameters}) -> TokenStream {{ TokenStream::new() }}"
+        );
         let source = format!(
             "{PRELUDE}macro_rules! callbacks {{ ($name:ident) => {{ {item} }}; }}\ncallbacks!(echo);\n"
         );
-        assert_function(&analyze(&source), &source, &item, "pub", "", true);
-    }
-}
-
-#[test]
-fn written_proc_macro_functions_keep_authored_identity() {
-    for (attribute, parameters) in ENTRY_POINTS {
-        let item = format!("{attribute}\npub fn echo({parameters}) -> TokenStream {{ input }}");
-        let source = format!("{PRELUDE}{item}\n");
-        assert_function(&analyze(&source), &source, &item, "pub", "", false);
+        let generated = analyze(&source);
+        let written_item = item.replace("$name", "echo");
+        let written_source = format!("{PRELUDE}{written_item}\n");
+        let written = analyze(&written_source);
+        assert_function(&generated, &source, &item, "pub", "", true);
+        assert_function(&written, &written_source, &written_item, "pub", "", false);
+        let definition = format!("{ROOT}#callbacks");
+        let objects = |publication: &PackagePublication| {
+            publication
+                .objects
+                .iter()
+                .filter(|row| row.fqdn.as_ref().is_none_or(|id| id.as_str() != definition))
+                .map(|row| {
+                    (
+                        row.fqdn.clone(),
+                        row.kind.clone(),
+                        row.kinds.clone(),
+                        row.visibility.clone(),
+                        row.container.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let edges = |publication: &PackagePublication| {
+            publication
+                .edges
+                .iter()
+                .filter(|edge| {
+                    edge.to.as_str().ends_with("#echo") && !edge.kinds.contains(&EdgeKind::Contains)
+                })
+                .map(|edge| {
+                    (
+                        edge.from.clone(),
+                        edge.to.clone(),
+                        edge.kind.clone(),
+                        edge.kinds.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(objects(&generated), objects(&written), "{source}");
+        assert_eq!(edges(&generated), edges(&written), "{source}");
     }
 }
 
@@ -210,6 +241,19 @@ fn written_functions_keep_visibility_in_inline_modules() {
             false,
         );
     }
+}
+
+#[test]
+fn local_macro_function_with_argument_in_visibility_stays_unpublished() {
+    let source = "macro_rules! callbacks { ($name:ident) => { pub(in crate::$name) fn echo() {} }; } callbacks!(api);";
+    let publication = analyze(source);
+    assert!(
+        publication
+            .objects
+            .iter()
+            .all(|row| row.kind.0 != RustSymbolKind::FUNCTION)
+    );
+    publication.validate_facts().expect("valid publication");
 }
 
 #[test]
