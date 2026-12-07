@@ -8645,10 +8645,12 @@ done
             return Err(format!("one introduction expected: {:?}", filled.edges).into());
         };
         assert_eq!(commit.author.name, "Rift Fixture");
+        // Cargo.toml contributes five declarations; rift.toml contributes the
+        // dependencies table and its resolution setting.
         assert_eq!(
             filled.edges.len(),
-            10,
-            "one introduction and nine document co-changes"
+            8,
+            "one introduction and seven document co-changes"
         );
         assert!(filled.edges.iter().skip(1).all(|edge| matches!(
             edge,

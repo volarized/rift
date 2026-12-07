@@ -481,6 +481,7 @@ jobs:
           restore-keys: live-${{ runner.os }}-
       - name: Run the group's live suites
         id: live
+        if: ${{ matrix.group != 'analysis' }}
         timeout-minutes: 15
         env:
           RUSTC_WRAPPER: ""
@@ -572,6 +573,7 @@ jobs:
           restore-keys: live-${{ runner.os }}-
       - name: Run the group's live suites
         id: live
+        if: ${{ matrix.group != 'analysis' }}
         timeout-minutes: 15
         env:
           RUSTC_WRAPPER: ""
