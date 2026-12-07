@@ -62,7 +62,7 @@ use crate::capture::recheck_denied_capture;
 use crate::capture::{
     CaptureBoundary, CaptureProof, CaptureSelection, CapturedFile, CapturedPath, DiscoveryInputs,
     HeldRecord, LastCapture, RootIdentity, SelectionInputs, StatusChangeTime, Verdict,
-    capture_io_error, capture_path, path_was_removed, root_identity,
+    capture_io_error, capture_path, path_was_removed, rewritten_path, root_identity,
 };
 use crate::change_set::{FileDigest, FileRecord, PathChange, PathChanges, WorkspaceDigests};
 use crate::chunk::text_chunks;
@@ -1834,6 +1834,9 @@ pub struct WorkspaceIndexPreparation {
     lockfile_position: usize,
     /// Live counts, read while the preparation runs.
     progress: Arc<PreparationProgress>,
+    /// Prepared files a capture found rewritten while it read them. Each keeps the bytes
+    /// this preparation read, and later captures of this preparation leave it out.
+    pending: BTreeSet<PathBuf>,
 }
 
 /// Counts of one running preparation, read without waiting for it.
@@ -1981,6 +1984,7 @@ impl WorkspaceIndexPreparation {
             text_position: 0,
             lockfile_position: 0,
             progress: Arc::default(),
+            pending: BTreeSet::new(),
         })
     }
 
@@ -2123,15 +2127,33 @@ impl WorkspaceIndexPreparation {
         );
     }
 
+    /// Project-relative paths of the prepared files a capture found rewritten while it read
+    /// them. Each is a regular file the snapshot holds with the bytes this preparation
+    /// read, so the caller owes it to the next rebuild.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when a path cannot be made project-relative.
+    pub fn pending_paths(&self) -> Result<Vec<ProjectPath>, RiftError> {
+        self.pending
+            .iter()
+            .map(|path| project_path_below(&self.root, path))
+            .collect()
+    }
+
     /// Captures the paths this preparation has finished reading against `published`,
     /// reusing the previous capture only when the retained file stat and capture boundary
     /// still match.
     ///
+    /// A file rewritten while the capture reads it is left out of the capture and named
+    /// by [`Self::pending_paths`]; the capture answers for the other files.
+    ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when a prepared path cannot be read within limits.
+    /// Returns [`RiftError`] when a prepared path cannot be read within limits, was
+    /// removed, or no longer names a regular file.
     pub fn capture_prepared_paths(
-        &self,
+        &mut self,
         published: &WorkspaceIndex,
         last: &LastCapture,
         cancelled: &(dyn Fn() -> bool + Sync),
@@ -2145,29 +2167,54 @@ impl WorkspaceIndexPreparation {
         let text_count = remaining.min(paths.text.len());
         remaining -= text_count;
         let lockfile_count = remaining.min(paths.lockfiles.len());
-        let source = paths.source[..source_count]
+        let mut source = paths.source[..source_count]
             .iter()
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        let other = paths.text[..text_count]
-            .iter()
-            .chain(&paths.lockfiles[..lockfile_count])
+            .map(|(path, _)| path)
+            .filter(|path| !self.pending.contains(*path))
             .cloned()
             .collect::<Vec<_>>();
-        capture_path_lists_with_boundary(
-            &self.root,
-            self.limits,
-            &CapturePathLists {
-                source: &source,
-                other: &other,
-                published,
-                last,
-                boundary: last.boundary_at(&self.root),
-                root_identity: root_identity(&self.root),
-                key_unheld_content: false,
-                cancelled,
-            },
-        )
+        let mut other = paths.text[..text_count]
+            .iter()
+            .chain(&paths.lockfiles[..lockfile_count])
+            .filter(|path| !self.pending.contains(*path))
+            .cloned()
+            .collect::<Vec<_>>();
+        // Each refused attempt takes one file out of the lists, so the loop ends.
+        loop {
+            let captured = capture_path_lists_with_boundary(
+                &self.root,
+                self.limits,
+                &CapturePathLists {
+                    source: &source,
+                    other: &other,
+                    published,
+                    last,
+                    boundary: last.boundary_at(&self.root),
+                    root_identity: root_identity(&self.root),
+                    key_unheld_content: false,
+                    cancelled,
+                },
+            );
+            let error = match captured {
+                Ok((mut captured, next)) => {
+                    // A held file the lists leave out compares as removed. It is pending,
+                    // so this capture does not answer for it.
+                    for path in self.pending_paths()? {
+                        captured.forget(&path);
+                    }
+                    return Ok((captured, next));
+                }
+                Err(error) => error,
+            };
+            let Some(rewritten) = rewritten_path(&error).map(Path::to_path_buf) else {
+                return Err(error);
+            };
+            source.retain(|path| *path != rewritten);
+            other.retain(|path| *path != rewritten);
+            if !self.pending.insert(rewritten) {
+                return Err(error);
+            }
+        }
     }
 
     /// Project-relative paths whose completed reads form this snapshot, split by index class.
@@ -7227,6 +7274,12 @@ impl TreeCapture {
         self.changes.get(path)
     }
 
+    /// Drops what the capture found at `path`, for a path it does not answer for.
+    fn forget(&mut self, path: &ProjectPath) {
+        self.moved.remove(path);
+        self.changes.retain(|changed, _| changed != path);
+    }
+
     fn record(&mut self, path: ProjectPath, change: PathChange, stat: Option<FileStat>) {
         self.moved.insert(path.clone(), stat);
         self.changes.record(path, change);
@@ -9754,6 +9807,139 @@ mod tests {
         assert_eq!(progress.files(), 1);
         assert_eq!(progress.symbols(), Some(1), "the batch's syntax symbols");
         assert_eq!(progress.edges(), None, "edges wait for assembly");
+    }
+
+    /// Two sources discovered by a preparation; `moving.rs` is the one the tests rewrite.
+    fn moving_file_fixture() -> (tempfile::TempDir, WorkspaceIndexPreparation, usize) {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        fs::write(directory.path().join("lib.rs"), "pub struct Beacon;\n").expect("held source");
+        fs::write(directory.path().join("moving.rs"), "pub fn moving() {}\n")
+            .expect("moving source");
+        let mut preparation = WorkspaceIndexPreparation::new(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation configuration");
+        let total = preparation
+            .discover(&SourceVisibility::default(), &|| false)
+            .expect("selected paths");
+        (directory, preparation, total)
+    }
+
+    /// Runs `work` while another thread rewrites `path` with bodies of changing length.
+    fn while_rewriting<Answer>(path: &Path, work: impl FnOnce() -> Answer) -> Answer {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut round = 0_usize;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    round += 1;
+                    let body = format!("pub fn moving{round}() {{}}\n").repeat(1 + round % 7);
+                    fs::write(path, body).expect("the moving source must land");
+                }
+            });
+            let answer = work();
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            answer
+        })
+    }
+
+    #[test]
+    fn preparation_startup_read_accepts_a_file_rewritten_under_it() {
+        for _ in 0..16 {
+            let (directory, mut preparation, total) = moving_file_fixture();
+            let moving = directory.path().join("moving.rs");
+            let index = while_rewriting(&moving, || preparation.advance_to(total, &|| false))
+                .expect("a rewritten file does not refuse the startup read");
+            assert!(
+                index
+                    .file(&ProjectPath::new("lib.rs").expect("path"))
+                    .is_some()
+            );
+            assert_eq!(preparation.prepared(), total);
+            assert!(preparation.pending_paths().expect("paths").is_empty());
+        }
+    }
+
+    #[test]
+    fn preparation_capture_leaves_a_rewritten_file_pending() {
+        let (directory, mut preparation, total) = moving_file_fixture();
+        let moving = directory.path().join("moving.rs");
+        let index = preparation
+            .advance_to(total, &|| false)
+            .expect("complete index");
+        let pending = while_rewriting(&moving, || {
+            for _ in 0..2000 {
+                let (captured, _) = preparation
+                    .capture_prepared_paths(&index, &LastCapture::default(), &|| false)
+                    .expect("a rewritten file does not refuse the capture");
+                assert!(
+                    captured
+                        .get(&ProjectPath::new("lib.rs").expect("path"))
+                        .is_none()
+                );
+                let pending = preparation.pending_paths().expect("paths");
+                if !pending.is_empty() {
+                    return pending;
+                }
+            }
+            Vec::new()
+        });
+        assert_eq!(pending, [ProjectPath::new("moving.rs").expect("path")]);
+        // The pending file is read no more: a later capture answers for the rest.
+        let (captured, _) = while_rewriting(&moving, || {
+            preparation.capture_prepared_paths(&index, &LastCapture::default(), &|| false)
+        })
+        .expect("the pending file is left out");
+        assert!(captured.is_current());
+        assert_eq!(preparation.prepared(), total);
+    }
+
+    #[test]
+    fn preparation_rebuild_accepts_a_file_rewritten_under_it() {
+        let (directory, mut preparation, total) = moving_file_fixture();
+        let moving = directory.path().join("moving.rs");
+        let index = preparation
+            .advance_to(total, &|| false)
+            .expect("complete index");
+        fs::write(&moving, "pub fn moved() {}\npub fn again() {}\n").expect("stable rewrite");
+        let (captured, _) = preparation
+            .capture_prepared_paths(&index, &LastCapture::default(), &|| false)
+            .expect("capture of a stable tree");
+        let changes = captured.into_changes();
+        assert_eq!(changes.len(), 1);
+        while_rewriting(&moving, || {
+            for _ in 0..16 {
+                let rebuilt = index
+                    .rebuilt_cancellable(&changes, &|| false)
+                    .expect("a rewritten file does not refuse the rebuild");
+                assert!(
+                    rebuilt
+                        .file(&ProjectPath::new("lib.rs").expect("path"))
+                        .is_some()
+                );
+            }
+        });
+        assert!(preparation.pending_paths().expect("paths").is_empty());
+    }
+
+    #[test]
+    fn preparation_capture_refuses_a_removed_file() {
+        let (directory, mut preparation, total) = moving_file_fixture();
+        let index = preparation
+            .advance_to(total, &|| false)
+            .expect("complete index");
+        fs::remove_file(directory.path().join("moving.rs")).expect("remove prepared file");
+        let error = preparation
+            .capture_prepared_paths(&index, &LastCapture::default(), &|| false)
+            .expect_err("a removed file refuses the capture");
+        assert_eq!(
+            error.slug(),
+            errors::index::workspace_changed_during_capture::SLUG
+        );
+        assert!(preparation.pending_paths().expect("paths").is_empty());
     }
 
     fn assert_empty_and_selected(preparation: &WorkspaceIndexPreparation, total: usize) {

@@ -621,13 +621,49 @@ impl CapturedFile {
         }
         let after_path =
             fs::symlink_metadata(path).map_err(|error| capture_io_error(path, error))?;
-        if !after_path.is_file() || FileStat::of(&after_path) != stat {
+        if !after_path.is_file() {
             return errors::index::workspace_changed_during_capture()
                 .path(path)
                 .fail();
         }
+        if FileStat::of(&after_path) != stat {
+            return errors::index::workspace_changed_during_capture()
+                .path(path)
+                .source(RewrittenWhileRead(path.to_path_buf()))
+                .fail();
+        }
         Ok((bytes, stat))
     }
+}
+
+/// Why one capture read refused: the path named a regular file before and after the read,
+/// and the file's stat moved in between. The read raises it as the source of
+/// `rift.index.workspace_changed_during_capture`. A removed path, a removed parent, and a
+/// path that names anything but a regular file refuse without it.
+#[derive(Debug)]
+pub(crate) struct RewrittenWhileRead(PathBuf);
+
+impl std::fmt::Display for RewrittenWhileRead {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} was rewritten while it was read",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for RewrittenWhileRead {}
+
+/// The file `error` names as rewritten while it was read, when that is why a capture
+/// refused.
+pub(crate) fn rewritten_path(error: &RiftError) -> Option<&Path> {
+    use std::error::Error as _;
+
+    error
+        .source()
+        .and_then(|source| source.downcast_ref::<RewrittenWhileRead>())
+        .map(|rewritten| rewritten.0.as_path())
 }
 
 /// Opens a capture path without following a symbolic link or waiting on a pipe that
@@ -774,6 +810,61 @@ mod tests {
             error.slug(),
             errors::index::workspace_changed_during_capture::SLUG
         );
+    }
+
+    #[test]
+    fn a_file_rewritten_under_the_read_is_named_as_rewritten() {
+        use super::CapturedFile;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("moving.rs");
+        fs::write(&path, "pub fn moving() {}\n").expect("source");
+
+        let error = CapturedFile::read_bytes(&path, WorkspaceIndexLimits::default(), || {
+            fs::write(&path, "pub fn moving() {}\npub fn moved() {}\n").expect("rewrite");
+        })
+        .expect_err("a rewrite under the read refuses the capture");
+
+        assert_eq!(
+            error.slug(),
+            errors::index::workspace_changed_during_capture::SLUG
+        );
+        assert_eq!(super::rewritten_path(&error), Some(path.as_path()));
+    }
+
+    #[test]
+    fn a_path_that_stops_naming_a_file_under_the_read_is_not_a_rewrite() {
+        use super::CapturedFile;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let removed = directory.path().join("removed.rs");
+        let replaced = directory.path().join("replaced.rs");
+        let orphaned = directory.path().join("gone").join("orphaned.rs");
+        fs::create_dir(directory.path().join("gone")).expect("parent");
+        for path in [&removed, &replaced, &orphaned] {
+            fs::write(path, "pub fn held() {}\n").expect("source");
+        }
+        let limits = WorkspaceIndexLimits::default();
+        let refusals = [
+            CapturedFile::read_bytes(&removed, limits, || {
+                fs::remove_file(&removed).expect("remove file");
+            }),
+            CapturedFile::read_bytes(&replaced, limits, || {
+                fs::remove_file(&replaced).expect("remove file");
+                fs::create_dir(&replaced).expect("directory at the path");
+            }),
+            CapturedFile::read_bytes(&orphaned, limits, || {
+                fs::remove_dir_all(directory.path().join("gone")).expect("remove parent");
+            }),
+        ];
+        for refusal in refusals {
+            let error = refusal.expect_err("the path no longer names the file");
+            assert_eq!(
+                error.slug(),
+                errors::index::workspace_changed_during_capture::SLUG
+            );
+            assert_eq!(super::rewritten_path(&error), None);
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

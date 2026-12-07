@@ -4714,6 +4714,12 @@ fn prepare_initial_batch(
                 .observe_paths(verified.into_changes().paths().cloned())?;
         }
     }
+    // A file rewritten under one of the captures keeps the bytes the batch read. It is
+    // observed like a file that moved again, so the batch publishes behind it.
+    let pending = preparation.pending_paths()?;
+    if !pending.is_empty() {
+        batch.validation.observe_paths(pending)?;
+    }
     let (source_paths, other_paths) = preparation.prepared_path_classes()?;
     let candidate_state = (!batch.complete).then(|| LocalIndexPreparation {
         prepared: preparation.prepared(),
@@ -9767,6 +9773,65 @@ pub(crate) mod tests {
         assert_eq!(declarations_named(&second, "first")?, 1);
         assert_eq!(declarations_named(&second, "other0")?, 1);
         assert_eq!(declarations_named(&second, "other1")?, 0);
+        Ok(())
+    }
+
+    /// A selected file is rewritten for as long as the complete batch runs. The batch
+    /// still publishes what it prepared under its own epoch, and the supervisor's next
+    /// rebuild folds in whatever the file held last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_rewritten_throughout_preparation_leaves_the_batch_published() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub struct Beacon;\n")?;
+        fs::write(root.join("moving.rs"), "pub fn moving() {}\n")?;
+        let (context, invalidations) = initial_preparation_context(root)?;
+        let validation = Arc::clone(&context.validation);
+        let state = Arc::clone(&context.published);
+        let initial = super::discover_initial_workspace(&context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        let epoch = validation.observed_epoch();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let moving = root.join("moving.rs");
+        let writer = std::thread::spawn(move || {
+            let mut round = 0_u64;
+            while !stopped.load(Ordering::SeqCst) {
+                round += 1;
+                let body =
+                    format!("pub fn moving{round}() {{}}\n").repeat(1 + (round % 7) as usize);
+                fs::write(&moving, body).expect("the moving source must land");
+            }
+        });
+        let batch = complete_initial_batch(&context, initial);
+        let cancellation = validation.cancellation.clone();
+        let prepared =
+            tokio::task::spawn_blocking(move || super::prepare_initial_batch(&cancellation, batch))
+                .await?;
+        stop.store(true, Ordering::SeqCst);
+        writer.join().map_err(|_| "the writer must end")?;
+        let outcome = prepared?.2;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let current = Arc::clone(&state.read().await.current);
+        // The batch publishes its own epoch. When the bytes it holds for the moving file
+        // are the bytes on disk at publication, it answers the observation of that file
+        // and publishes under that epoch.
+        assert!(
+            (epoch..=validation.observed_epoch()).contains(&current.epoch),
+            "the batch publishes no epoch it did not capture"
+        );
+        assert!(current.preparation.is_none(), "the batch is complete");
+        assert_eq!(declarations_named(&current, "Beacon")?, 1);
+
+        validation.observe_paths([rift_core::ProjectPath::new("moving.rs")?])?;
+        let cold = published_facts(stable_candidate(root, 0)?.as_ref())?;
+        let watcher = super::unwatched(root, &validation)?;
+        let supervisor = tokio::spawn(super::run_index_supervisor(watcher, invalidations, context));
+        let published = publication_matching(&state, &validation, &cold.digests).await;
+        validation.cancellation.cancel();
+        tokio::time::timeout(Duration::from_secs(5), supervisor).await??;
+        assert_eq!(published_facts(published?.as_ref())?, cold);
         Ok(())
     }
 
