@@ -1281,6 +1281,8 @@ fn named_children(syntax_element: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 struct ModuleExports<'text> {
     /// Names an export gives to declarations, keyed by their file or namespace body.
     names: BTreeSet<(usize, &'text str)>,
+    /// Namespace body ids whose export lists or assignments disable implicit exports.
+    closed_bodies: BTreeSet<usize>,
     /// Ids of the object literals the module exports whole; a method written
     /// in one is exported.
     objects: BTreeSet<usize>,
@@ -1326,6 +1328,12 @@ impl<'text> ModuleExports<'text> {
                 if is_body {
                     for statement in node.named_children(&mut cursor) {
                         if node != program && statement.kind_id() == kinds.export_statement {
+                            if statement
+                                .child_by_field_id(modules.declaration.get())
+                                .is_none()
+                            {
+                                exports.closed_bodies.insert(node.id());
+                            }
                             for exported in kinds.export_statement_exports(statement) {
                                 exports.add(node.id(), exported, text, kinds);
                             }
@@ -2208,13 +2216,7 @@ impl GrammarRules for EcmaScriptRules<'_> {
         else {
             return true;
         };
-        let mut cursor = body.walk();
-        !body.named_children(&mut cursor).any(|statement| {
-            statement.kind_id() == self.kinds.export_statement
-                && statement
-                    .child_by_field_id(modules.declaration.get())
-                    .is_none()
-        })
+        !self.exports.closed_bodies.contains(&body.id())
     }
 
     fn export_binding(
