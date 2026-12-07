@@ -63,8 +63,11 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         .iter()
         .filter(|symbol| {
             symbol.declaration_ordinal > 0
-                && private_local_declaration(symbol)
                 && anchors.contains_key(&symbol.qualified_name)
+                && symbols.iter().any(|declaration| {
+                    declaration.qualified_name == symbol.qualified_name
+                        && private_local_declaration(declaration)
+                })
         })
         .map(|symbol| symbol.qualified_name.as_str())
         .collect::<BTreeSet<_>>();

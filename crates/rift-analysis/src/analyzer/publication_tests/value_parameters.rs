@@ -1982,3 +1982,171 @@ fn package_javascript_binding_1621_method_internal() {
         &[true],
     );
 }
+
+#[test]
+fn package_typescript_binding_1622_before_direct_entry() {
+    ecmascript_shadow_modules(
+        0,
+        "\n{ let value = 2; void value; } export const value = 1; export const result = value;\n",
+        &[("value = 2", 0, "value%230"), ("value = 1", 0, "value")],
+        &[
+            ("", "value", 1, "value%230"),
+            ("result", "value", 3, "value"),
+        ],
+        &[false],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1622_before_direct_internal() {
+    ecmascript_shadow_modules(
+        0,
+        "\n{ let value = 2; void value; } export const value = 1; export const result = value;\n",
+        &[("value = 2", 0, "value%230"), ("value = 1", 0, "value")],
+        &[
+            ("", "value", 1, "value%230"),
+            ("result", "value", 3, "value"),
+        ],
+        &[true],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1622_before_clause_entry() {
+    ecmascript_shadow_modules(
+        0,
+        "\nexport { value }; { let value = 2; void value; } const value = 1; export const result = value;\n",
+        &[("value = 2", 0, "value%230"), ("value = 1", 0, "value")],
+        &[
+            ("", "value", 2, "value%230"),
+            ("result", "value", 4, "value"),
+        ],
+        &[false],
+    );
+}
+
+#[test]
+fn package_typescript_binding_1622_before_clause_internal() {
+    ecmascript_shadow_modules(
+        0,
+        "\nexport { value }; { let value = 2; void value; } const value = 1; export const result = value;\n",
+        &[("value = 2", 0, "value%230"), ("value = 1", 0, "value")],
+        &[
+            ("", "value", 2, "value%230"),
+            ("result", "value", 4, "value"),
+        ],
+        &[true],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1622_before_direct_entry() {
+    ecmascript_shadow_modules(
+        1,
+        "\n{ let value = 2; void value; } export const value = 1; export const result = value;\n",
+        &[("value = 2", 0, "value%230"), ("value = 1", 0, "value")],
+        &[
+            ("", "value", 1, "value%230"),
+            ("result", "value", 3, "value"),
+        ],
+        &[false],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1622_before_direct_internal() {
+    ecmascript_shadow_modules(
+        1,
+        "\n{ let value = 2; void value; } export const value = 1; export const result = value;\n",
+        &[("value = 2", 0, "value%230"), ("value = 1", 0, "value")],
+        &[
+            ("", "value", 1, "value%230"),
+            ("result", "value", 3, "value"),
+        ],
+        &[true],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1622_before_clause_entry() {
+    ecmascript_shadow_modules(
+        1,
+        "\nexport { value }; { let value = 2; void value; } const value = 1; export const result = value;\n",
+        &[("value = 2", 0, "value%230"), ("value = 1", 0, "value")],
+        &[
+            ("", "value", 2, "value%230"),
+            ("result", "value", 4, "value"),
+        ],
+        &[false],
+    );
+}
+
+#[test]
+fn package_tsx_binding_1622_before_clause_internal() {
+    ecmascript_shadow_modules(
+        1,
+        "\nexport { value }; { let value = 2; void value; } const value = 1; export const result = value;\n",
+        &[("value = 2", 0, "value%230"), ("value = 1", 0, "value")],
+        &[
+            ("", "value", 2, "value%230"),
+            ("result", "value", 4, "value"),
+        ],
+        &[true],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1622_before_direct_entry() {
+    ecmascript_shadow_modules(
+        2,
+        "\n{ let value = 2; void value; } export const value = 1; export const result = value;\n",
+        &[("value = 2", 0, "value%230"), ("value = 1", 0, "value")],
+        &[
+            ("", "value", 1, "value%230"),
+            ("result", "value", 3, "value"),
+        ],
+        &[false],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1622_before_direct_internal() {
+    ecmascript_shadow_modules(
+        2,
+        "\n{ let value = 2; void value; } export const value = 1; export const result = value;\n",
+        &[("value = 2", 0, "value%230"), ("value = 1", 0, "value")],
+        &[
+            ("", "value", 1, "value%230"),
+            ("result", "value", 3, "value"),
+        ],
+        &[true],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1622_before_clause_entry() {
+    ecmascript_shadow_modules(
+        2,
+        "\nexport { value }; { let value = 2; void value; } const value = 1; export const result = value;\n",
+        &[("value = 2", 0, "value%230"), ("value = 1", 0, "value")],
+        &[
+            ("", "value", 2, "value%230"),
+            ("result", "value", 4, "value"),
+        ],
+        &[false],
+    );
+}
+
+#[test]
+fn package_javascript_binding_1622_before_clause_internal() {
+    ecmascript_shadow_modules(
+        2,
+        "\nexport { value }; { let value = 2; void value; } const value = 1; export const result = value;\n",
+        &[("value = 2", 0, "value%230"), ("value = 1", 0, "value")],
+        &[
+            ("", "value", 2, "value%230"),
+            ("result", "value", 4, "value"),
+        ],
+        &[true],
+    );
+}
