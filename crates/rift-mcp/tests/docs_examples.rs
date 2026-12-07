@@ -165,16 +165,6 @@ ORDER BY ?callee"#,
 ORDER BY ?caller"#,
     ),
     (
-        "flows",
-        r#"SELECT ?flow ?score ?index ?symbol {
-  SERVICE :flows {
-    ?flow :query "load_config"; :max_results 2; :score ?score; :steps ?step .
-    ?step :index ?index; :value ?symbol .
-  }
-}
-ORDER BY DESC(?score) ?flow ?index"#,
-    ),
-    (
         "changes",
         r#"SELECT ?symbol ?kind ?base_path ?head_path {
   SERVICE :search {
@@ -634,7 +624,29 @@ async fn capture_local_symbol_examples(
         let example = capture_tool(client, tool, arguments, expected_error).await?;
         queries.insert(name.to_owned(), example);
     }
-    check_local_symbol_examples(&symbol, queries)
+    check_local_symbol_examples(&symbol, queries)?;
+    capture_flows_example(client, &symbol, queries).await
+}
+
+/// Captures the flow from `load_default_config` through `load_config` to `parse_config`.
+async fn capture_flows_example(
+    client: &RunningService<RoleClient, ()>,
+    symbol: &str,
+    queries: &mut Map<String, Value>,
+) -> TestResult<()> {
+    let config = symbol
+        .strip_suffix("#load_config")
+        .ok_or("load_config identity")?;
+    let from = format!("{config}#load_default_config");
+    let to = format!("{config}#parse_config");
+    let example = capture_tool(client, "flows", json!({"from": from, "to": to}), false).await?;
+    assert_eq!(
+        example["json"]["flows"],
+        json!([{"steps": [from, symbol, to]}]),
+        "{example}"
+    );
+    queries.insert("flows".to_owned(), example);
+    Ok(())
 }
 
 fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> TestResult<()> {

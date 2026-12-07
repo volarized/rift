@@ -104,10 +104,7 @@ function ShowMore({
   );
 }
 
-/**
- * Bounds for a tree whose value is not authored. Both default to no bound, the
- * rendering of the documentation examples.
- */
+/** Bounds for a tree whose value is not authored. Both default to no bound. */
 type TreeBounds = {
   /** Most entries one object or array lists before a "show more" row. */
   entryLimit?: number;
