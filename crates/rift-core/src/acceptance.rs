@@ -8,6 +8,8 @@
 //! passes the same shape checks the document alone does; the caller then
 //! checks its bounds.
 
+use std::fmt::Write as _;
+
 use rift_protocol::schema::{
     DeclaredKey, DocumentStep, declared_keys, declared_named_keys, declared_tables, document_steps,
     expected_shape, named_member,
@@ -319,8 +321,8 @@ fn insert_value(table: &mut toml::Table, path: &[String], value: toml::Value) {
 
 /// Reads the documented shape out of one document, refusing an oversized one.
 ///
-/// A refusal names the key the parser stopped inside, where in the document
-/// it stopped, what the documented shape accepts there, and a value it takes.
+/// A refusal names the complete path, its source location, and the expected
+/// TOML type or a short list of accepted keys.
 /// The parser's own account is not carried: it speaks of Rust types and serde
 /// grammar, which name nothing the operator can write.
 fn accept_document<Model: DeserializeOwned>(raw: &str, schema: &Value) -> Result<Model, RiftError> {
@@ -380,14 +382,60 @@ fn malformed_document(
     schema: &Value,
 ) -> RiftError {
     let shape = expected_shape(schema, steps);
+    let key = named_member(steps);
+    let wrong_type = span
+        .as_ref()
+        .and_then(|span| raw.get(span.clone()))
+        .and_then(parsed_value)
+        .zip(shape.expected_type())
+        .is_some_and(|(value, expected)| {
+            !expected.split(" or ").any(|expected| {
+                value.type_str() == expected
+                    || (expected == "number"
+                        && matches!(value, toml::Value::Integer(_) | toml::Value::Float(_)))
+            })
+        });
+    let location = span.map(|span| position_of(raw, span.start));
     let accepted = (!shape.accepted().is_empty()).then(|| shape.accepted().join(", "));
-    let example = shape.example().map(std::string::ToString::to_string);
+    let (problem, remedy) = match key.as_deref() {
+        Some(key) if shape.followed() < steps.len() => (
+            format!("unknown path `{key}`"),
+            format!("remove `{key}` or rename it to a documented key"),
+        ),
+        Some(key) => {
+            let kind = if wrong_type {
+                "wrong type"
+            } else {
+                "invalid value"
+            };
+            let mut problem = format!("{kind} at `{key}`");
+            if let Some(expected) = shape.expected_type() {
+                let _ = write!(problem, "; expected {expected}");
+            }
+            (
+                problem,
+                format!("set `{key}` to an accepted value, then retry"),
+            )
+        }
+        None => (
+            "invalid TOML document".to_owned(),
+            "correct the TOML syntax, then retry".to_owned(),
+        ),
+    };
+    let mut diagnostic = format!("{problem} in {WORKSPACE_CONFIGURATION_FILE}");
+    if let Some(location) = &location {
+        let _ = write!(diagnostic, " at {location}");
+    }
+    if let Some(accepted) = accepted.as_ref().filter(|_| shape.accepted().len() <= 8) {
+        let _ = write!(diagnostic, "\n    accepted: {accepted}");
+    }
     errors::core::configuration_malformed()
+        .diagnostic(diagnostic)
+        .remedy(remedy)
         .file(WORKSPACE_CONFIGURATION_FILE)
-        .maybe_location(span.map(|span| position_of(raw, span.start)))
-        .maybe_key(named_member(&steps[..shape.followed()]))
+        .maybe_location(location)
+        .maybe_key(key)
         .maybe_accepted(accepted)
-        .maybe_example(example)
         .error()
 }
 
@@ -447,9 +495,13 @@ mod tests {
 
     fn context_value(error: &RiftError, name: &str) -> Option<String> {
         error
-            .context()
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| value)
+            .fields()
+            .iter()
+            .find(|field| field.key() == name)
+            .and_then(|field| match field.value() {
+                rift_error::ErrorValue::Display(value) => Some(value.clone()),
+                _ => None,
+            })
     }
 
     #[test]
@@ -587,10 +639,7 @@ mod tests {
             context_value(&error, "accepted").as_deref(),
             Some("all, global, local")
         );
-        assert_eq!(
-            context_value(&error, "example").as_deref(),
-            Some("\"local\"")
-        );
+        assert!(context_value(&error, "example").is_none());
     }
 
     #[test]
@@ -687,6 +736,18 @@ mod tests {
             context_value(&error, "location").as_deref(),
             Some("line 2 column 1")
         );
+    }
+
+    #[test]
+    fn configuration_shape_preserves_the_complete_path() {
+        for (raw, key) in [
+            ("[search.vector]\ndisabled = false\n", "search.vector"),
+            ("[telemetry]\nmisspelled = false\n", "telemetry.misspelled"),
+            ("[search]\nresults = false\n", "search.results"),
+        ] {
+            let error = accept(Some(raw), &[]).expect_err("invalid shape");
+            assert_eq!(context_value(&error, "key").as_deref(), Some(key));
+        }
     }
 
     #[test]

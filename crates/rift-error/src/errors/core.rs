@@ -230,14 +230,15 @@ error_namespace! {
     }
 
     configuration_malformed {
-        message = "workspace configuration does not match its documented shape",
-        action = "correct the reported configuration field, then retry",
+        message = "workspace configuration does not match its documented shape\n    {diagnostic}",
+        action = "{remedy}",
         fields = {
-            accepted: optional(string),
-            example: optional(string),
-            file: required(string),
-            key: optional(string),
-            location: optional(string),
+            diagnostic: required(string),
+            remedy: required(string),
+            accepted: optional(string, hidden),
+            file: required(string, hidden),
+            key: optional(string, hidden),
+            location: optional(string, hidden),
         },
     }
 
