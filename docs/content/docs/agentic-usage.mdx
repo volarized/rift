@@ -234,7 +234,8 @@ deletions. Git history retains up to three additional first-parent commits from 
 outside the default branch's history, or selects releases when configured to do so.
 [`rift index info`](/docs/cli#rift-index-info) lists every project folder `rift mcp` serves from the
 current folder: the workspace, its worktrees, its profiles, each `[mcp.extra]` project, and that
-project's profiles. Each row shows whether a sync is running, the size of every file in the
+project's worktrees and profiles. Each row shows the server's indexing state and available file
+progress or completed sync step, the size of every file in the
 folder's `.rift/` state except the worktrees Rift checks out under `.rift/worktrees/`, and symbol
 and edge counts from the last recorded index publication. The header size adds the rows and each
 shared repository index once. Counts are unknown

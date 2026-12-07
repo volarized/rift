@@ -1981,6 +1981,34 @@ impl RiftMcp {
         }
     }
 
+    /// Reads publication progress without capturing files or scheduling a rebuild.
+    pub(crate) async fn index_status(&self) -> rift_protocol::lock::ServerIndexStatus {
+        let state = self.published.read().await;
+        let preparation = state.current.preparation.as_ref();
+        let observed = self.validation.observed_epoch();
+        let failed = state
+            .failure
+            .as_ref()
+            .is_some_and(|(epoch, _)| *epoch == observed);
+        let committing = self.lexical.as_ref().is_some_and(|lane| {
+            matches!(
+                lane.commit_report(state.current.reads.tree_revision())
+                    .state,
+                LexicalCommitState::Committing
+            )
+        });
+        rift_protocol::lock::ServerIndexStatus {
+            indexing: committing
+                || (!failed && (preparation.is_some() || state.current.epoch != observed)),
+            prepared: preparation
+                .map(|progress| u64::try_from(progress.prepared).unwrap_or(u64::MAX)),
+            total: preparation
+                .and_then(|progress| progress.total)
+                .map(|total| u64::try_from(total).unwrap_or(u64::MAX)),
+            step: None,
+        }
+    }
+
     /// Exact identity advertised by this server.
     #[must_use]
     pub(crate) fn product_identity(&self) -> &ProductIdentity {
@@ -5228,6 +5256,35 @@ done
         assert!(value.get("warnings").is_none());
         let before_discovery = call_facets(client).await?;
         assert_preparing_facets_refusal(&before_discovery)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn index_status_tracks_initial_preparation() -> TestResult {
+        let (_directory, assembled) = starting_fixture().await?;
+        let status = assembled.server.index_status().await;
+        assert!(status.indexing);
+        assert_eq!(status.prepared, Some(0));
+        assert_eq!(status.total, None);
+        let initial = crate::validation::discover_initial_workspace(&assembled.context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        let status = assembled.server.index_status().await;
+        assert!(status.indexing);
+        assert!(status.total.is_some_and(|total| total > 0));
+        crate::validation::prepare_initial_workspace_from(&assembled.context, initial).await?;
+        assert_eq!(assembled.server.index_status().await.prepared, None);
+        if let Some(lane) = assembled.server.lexical.as_ref() {
+            let landed = lane.landed();
+            let publication = current_publication(&assembled.server).await;
+            if matches!(
+                lane.commit_report(publication.reads.tree_revision()).state,
+                LexicalCommitState::Committing
+            ) {
+                tokio::time::timeout(UNWAITED_READ_MAX, landed).await?;
+            }
+        }
+        assert!(!assembled.server.index_status().await.indexing);
         Ok(())
     }
 
@@ -10624,6 +10681,19 @@ done
             "a landed commit clears the warning: {:?}",
             ranked.warnings
         );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn index_status_tracks_pending_lexical_commit() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (server, double) = server_over_gated_store(directory.path(), "").await?;
+        assert!(server.index_status().await.indexing);
+        let lane = server.lexical.as_ref().ok_or("lexical lane")?;
+        let landed = lane.landed();
+        double.release_one();
+        tokio::time::timeout(UNWAITED_READ_MAX, landed).await?;
+        assert!(!server.index_status().await.indexing);
         Ok(())
     }
 

@@ -56,13 +56,13 @@ pub fn info(root: &Path) -> Result<IndexInfo, RiftError> {
         shared_index_bytes: 0,
     };
     let mut shared = Vec::new();
-    project(root, true, &mut output, &mut shared)?;
+    project(root, &mut output, &mut shared)?;
     Ok(output)
 }
 
 /// Reads [`info`] for every project folder a proxy started at `root` serves: the
 /// repository at `root` and its worktrees, its profiles, each extra project, and each extra
-/// project's profiles. A shared repository index several of them use is counted once.
+/// project's worktrees and profiles. A shared repository index several of them use is counted once.
 ///
 /// # Errors
 /// Reports a configuration the proxy refuses, or unreadable workspace state.
@@ -72,24 +72,23 @@ pub fn served_info(root: &Path, home: Option<&Path>) -> Result<IndexInfo, RiftEr
         shared_index_bytes: 0,
     };
     let mut shared = Vec::new();
-    project(root, true, &mut output, &mut shared)?;
+    project(root, &mut output, &mut shared)?;
     for served in crate::proxy::served_roots(root, home)? {
         if output
             .workspaces
             .iter()
             .all(|workspace| workspace.root != served)
         {
-            project(&served, false, &mut output, &mut shared)?;
+            project(&served, &mut output, &mut shared)?;
         }
     }
     Ok(output)
 }
 
-/// Appends the rows of the project at `root`, with its linked worktrees when `worktrees`,
+/// Appends the rows of the project at `root` and its linked worktrees,
 /// and adds its repository's shared index unless `shared` already holds it.
 fn project(
     root: &Path,
-    worktrees: bool,
     output: &mut IndexInfo,
     shared: &mut Vec<PathBuf>,
 ) -> Result<(), RiftError> {
@@ -100,7 +99,7 @@ fn project(
         Err(error) => return Err(error),
     };
     let roots = match repository.as_ref() {
-        Some(repo) if worktrees => history::workspace_roots(repo, true)?,
+        Some(repo) => history::workspace_roots(repo, true)?,
         _ => vec![root],
     };
     let shared_directory = repository
@@ -120,6 +119,13 @@ fn project(
         shared.push(directory);
     }
     for root in roots {
+        if output
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.root == root)
+        {
+            continue;
+        }
         let directory = state_directory(&root)?;
         let local_ready = !shared_ready && regular_file(&DatabaseName::Index.path(&directory))?;
         output.workspaces.push(WorkspaceIndexInfo {
