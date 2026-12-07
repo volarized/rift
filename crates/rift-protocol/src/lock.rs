@@ -249,9 +249,8 @@ pub struct ServerLock {
     pub pid: u32,
     /// Exact identity of the serving process and MCP tools.
     pub identity: ProductIdentity,
-    /// Accepted `[server]` values held by the serving process, when recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server: Option<ServerConfiguration>,
+    /// Accepted `[server]` values held by the serving process.
+    pub server: ServerConfiguration,
     /// Canonical workspace root held by the serving process.
     /// Servers **MUST** record `root` and `namespace` together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -417,7 +416,7 @@ mod tests {
             token: "a".repeat(SERVER_TOKEN_LENGTH),
             pid: 4_242,
             identity: valid_identity(),
-            server: None,
+            server: crate::configuration::ServerConfiguration::default(),
             root: None,
             namespace: None,
         }
@@ -603,22 +602,29 @@ mod tests {
     }
 
     #[test]
-    fn lock_without_optional_server_settings_is_readable() {
+    fn lock_without_server_settings_is_refused() {
         let mut recorded = serde_json::to_value(valid_lock()).expect("lock serializes");
         recorded
             .as_object_mut()
             .expect("lock is an object")
             .remove("server");
 
-        let lock: ServerLock = serde_json::from_value(recorded).expect("lock parses");
-
-        assert_eq!(lock.server, None);
+        let schema = serde_json::to_value(schema_for!(ServerLock)).expect("lock schema");
+        assert!(
+            schema["required"]
+                .as_array()
+                .expect("required fields")
+                .contains(&json!("server"))
+        );
+        let error = serde_json::from_value::<ServerLock>(recorded)
+            .expect_err("lock without server settings must be refused");
+        assert!(error.to_string().contains("missing field `server`"));
     }
 
     #[test]
     fn lock_round_trip_preserves_accepted_server_settings() {
         let mut lock = valid_lock();
-        lock.server = Some(crate::configuration::ServerConfiguration::default());
+        lock.server.num_workers = 2;
         let text = serde_json::to_string(&lock).expect("lock serializes");
 
         let restored: ServerLock = serde_json::from_str(&text).expect("lock parses");
@@ -633,6 +639,7 @@ mod tests {
             "token": "a".repeat(SERVER_TOKEN_LENGTH),
             "pid": 4_242,
             "identity": valid_identity(),
+            "server": crate::configuration::ServerConfiguration::default(),
             "unknown": true,
         });
         assert!(serde_json::from_value::<ServerLock>(unknown).is_err());

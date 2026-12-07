@@ -1208,7 +1208,7 @@ mod tests {
             token: server.token().to_owned(),
             pid: std::process::id(),
             identity: server.identity.clone(),
-            server: None,
+            server: rift_protocol::configuration::ServerConfiguration::default(),
             root: None,
             namespace: None,
         };

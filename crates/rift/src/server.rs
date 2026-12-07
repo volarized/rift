@@ -2447,7 +2447,7 @@ mod tests {
                 version: "0.0.11".to_owned(),
                 schema_digest: "b".repeat(64),
             },
-            server: None,
+            server: rift_protocol::configuration::ServerConfiguration::default(),
             root: None,
             namespace: None,
         }

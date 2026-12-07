@@ -1420,7 +1420,7 @@ async fn connect_repository_server(
             presence: format!("{presence:?}"),
         });
     };
-    let settings_match = lock.server.as_ref() == Some(&server);
+    let settings_match = lock.server == server;
     let identity_adopted = matches!(
         ServerStanding::of(identity, &lock.identity),
         ServerStanding::Adopt
@@ -2059,7 +2059,7 @@ mod tests {
             token: "a".repeat(SERVER_TOKEN_LENGTH),
             pid: 4_242,
             identity: identity(BUILD_A, SCHEMA_DIGEST_A),
-            server: None,
+            server: rift_protocol::configuration::ServerConfiguration::default(),
             root: None,
             namespace: None,
         }
@@ -5343,7 +5343,7 @@ mod tests {
     }
 
     async fn recorded_repository_server(
-        server: Option<rift_protocol::configuration::ServerConfiguration>,
+        server: rift_protocol::configuration::ServerConfiguration,
     ) -> TestResult<RecordedRepositoryServer> {
         let directory = tempfile::tempdir()?;
         let root = std::fs::canonicalize(directory.path())?;
@@ -5375,7 +5375,11 @@ mod tests {
     #[tokio::test]
     async fn a_repository_server_recording_other_settings_misses_the_ask_terminally() -> TestResult
     {
-        let recorded = recorded_repository_server(None).await?;
+        let settings = rift_protocol::configuration::ServerConfiguration {
+            num_workers: 2,
+            ..rift_protocol::configuration::ServerConfiguration::default()
+        };
+        let recorded = recorded_repository_server(settings).await?;
 
         let asked = super::connect_repository_server(&recorded.root, &test_identity()).await;
 
@@ -5400,7 +5404,7 @@ mod tests {
     -> TestResult {
         let directory = tempfile::tempdir()?;
         let accepted = crate::validation::ConfigurationState::accept(directory.path());
-        let recorded = recorded_repository_server(Some(accepted.server_configuration())).await?;
+        let recorded = recorded_repository_server(accepted.server_configuration()).await?;
 
         let asked = super::connect_repository_server(&recorded.root, &test_identity()).await;
 

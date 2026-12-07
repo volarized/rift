@@ -271,7 +271,7 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
         },
         root: None,
         namespace: None,
-        server: None,
+        server: rift_protocol::configuration::ServerConfiguration::default(),
     })?;
     let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
     let rows = info["paths"].as_array().ok_or("project rows")?;

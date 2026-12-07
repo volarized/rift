@@ -980,7 +980,7 @@ fn served_document(
     port: u16,
     token: &str,
     identity: rift_protocol::lock::ProductIdentity,
-    server: Option<rift_protocol::configuration::ServerConfiguration>,
+    server: rift_protocol::configuration::ServerConfiguration,
 ) -> ServerLock {
     ServerLock {
         port,
@@ -1132,7 +1132,7 @@ pub async fn serve_repository_elected(
         server.port(),
         server.token(),
         server.product_identity().clone(),
-        Some(server.server_configuration().clone()),
+        server.server_configuration().clone(),
     );
     match guard.publish(&document) {
         Ok(()) => Ok(ElectedServer { server, guard }),
@@ -1250,7 +1250,7 @@ async fn elect_and_serve_with_owner(
         server.port(),
         server.token(),
         server.product_identity().clone(),
-        Some(server.server_configuration().clone()),
+        server.server_configuration().clone(),
     );
     document.root = Some(canonical_root);
     document.namespace = Some(owner);
@@ -1399,7 +1399,7 @@ mod tests {
                 version: "0.0.11".to_owned(),
                 schema_digest: "b".repeat(64),
             },
-            server: None,
+            server: rift_protocol::configuration::ServerConfiguration::default(),
             root: None,
             namespace: None,
         }
@@ -2204,7 +2204,12 @@ mod tests {
     fn served_document_records_this_process_and_release() {
         let token = "a".repeat(SERVER_TOKEN_LENGTH);
         let identity = valid_document().identity;
-        let document = served_document(SERVER_PORT_MIN, &token, identity.clone(), None);
+        let document = served_document(
+            SERVER_PORT_MIN,
+            &token,
+            identity.clone(),
+            rift_protocol::configuration::ServerConfiguration::default(),
+        );
         assert_eq!(document.pid, std::process::id());
         assert_eq!(document.identity, identity);
         assert_eq!(document.port, SERVER_PORT_MIN);

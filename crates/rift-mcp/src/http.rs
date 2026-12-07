@@ -1381,7 +1381,7 @@ mod tests {
                 version: "0.0.9".to_owned(),
                 schema_digest: "b".repeat(64),
             },
-            server: None,
+            server: rift_protocol::configuration::ServerConfiguration::default(),
             root: None,
             namespace: None,
         };
@@ -2257,7 +2257,7 @@ mod tests {
                     version: "0.0.109".to_owned(),
                     schema_digest: "0".repeat(64),
                 },
-                server: None,
+                server: rift_protocol::configuration::ServerConfiguration::default(),
                 root: None,
                 namespace: None,
             };
