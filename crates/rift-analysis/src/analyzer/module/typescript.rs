@@ -736,7 +736,7 @@ fn entry_modules(
         .then(|| metadata.exports.as_ref()?.direct_root()?.strip_prefix("./"))
         .flatten()
         .and_then(|runtime| files.runtime_declaration(runtime));
-    let Some(Exports::Subpaths(exports)) = &metadata.exports else {
+    let Some(export_map @ Exports::Subpaths(exports)) = &metadata.exports else {
         let entry =
             declaration_root.map_or_else(|| entry::resolve(files, metadata, language), Entry::File);
         return match entry {
@@ -745,7 +745,7 @@ fn entry_modules(
             Entry::Absent => (BTreeMap::new(), false),
         };
     };
-    let mut candidates = BTreeMap::<ProjectPath, Vec<EntryCandidate<'_>>>::new();
+    let mut candidates = BTreeMap::<ProjectPath, Vec<EntryCandidate>>::new();
     let mut declaration_subpaths = if language == "typescript" {
         runtime_subpath_declarations(files, exports)
     } else {
@@ -753,6 +753,17 @@ fn entry_modules(
     };
     let mut unresolved = false;
     for (key, target) in &exports.0 {
+        if key.contains('*') {
+            match pattern_candidates(files, export_map, &metadata.name, key, target, language) {
+                Some(entries) => {
+                    for (path, entry) in entries {
+                        candidates.entry(path).or_default().push(entry);
+                    }
+                }
+                None => unresolved = true,
+            }
+            continue;
+        }
         let suffix = if key == "." {
             ""
         } else if let Some(suffix) = key.strip_prefix("./") {
@@ -781,7 +792,7 @@ fn entry_modules(
             continue;
         };
         candidates.entry(path).or_default().push(EntryCandidate {
-            key,
+            key: key.clone(),
             module: format!("{}{suffix}", metadata.name),
             unconditional: target.is_unconditional(language),
         });
@@ -795,6 +806,71 @@ fn entry_modules(
         })
         .collect();
     (modules, unresolved)
+}
+
+/// Invert the selected target over captured files, then resolve each proposed name.
+fn pattern_candidates(
+    files: &PackageFiles<'_>,
+    exports: &Exports,
+    name: &str,
+    key: &str,
+    target: &ExportTarget,
+    language: &str,
+) -> Option<BTreeMap<ProjectPath, EntryCandidate>> {
+    let (prefix, suffix) = key.split_once('*').filter(|(prefix, suffix)| {
+        prefix.starts_with("./")
+            && !suffix.contains('*')
+            && export_subpath_is_valid(&key[2..].replace('*', "pattern"))
+    })?;
+    let pattern = target.target(language)?;
+    if !pattern.contains('*') {
+        return None;
+    }
+    let mut candidates = BTreeMap::new();
+    for path in files.paths() {
+        let spelled = format!("./{path}");
+        let Some(matched) = target_pattern_match(pattern, &spelled) else {
+            continue;
+        };
+        let subpath = format!("{prefix}{matched}{suffix}");
+        if !export_subpath_is_valid(&subpath[2..]) || !export_subpath_is_valid(path) {
+            continue;
+        }
+        // Inverting a target only proposes a name. Resolve that name again so an
+        // exact key, a more specific pattern or an exclusion can decide it.
+        if !exports
+            .subpath_claim(&subpath)
+            .is_some_and(|(selected, capture)| {
+                std::ptr::eq(selected, target) && capture == Some(matched)
+            })
+        {
+            continue;
+        }
+        let Ok(path) = ProjectPath::new(path) else {
+            continue;
+        };
+        candidates.insert(
+            path,
+            EntryCandidate {
+                module: format!("{name}{}", &subpath[1..]),
+                key: subpath,
+                unconditional: target.is_unconditional(language),
+            },
+        );
+    }
+    Some(candidates)
+}
+
+/// Every star in a Node target repeats the same subpath capture, including slashes.
+fn target_pattern_match<'path>(pattern: &str, path: &'path str) -> Option<&'path str> {
+    let (prefix, _) = pattern.split_once('*')?;
+    let stars = pattern.bytes().filter(|byte| *byte == b'*').count();
+    let captured_bytes = path.len().checked_sub(pattern.len() - stars)?;
+    if captured_bytes == 0 || captured_bytes % stars != 0 {
+        return None;
+    }
+    let matched = path.get(prefix.len()..prefix.len() + captured_bytes / stars)?;
+    (pattern.replace('*', matched) == path).then_some(matched)
 }
 
 /// A direct runtime subpath can seed a declaration only when no other route claims it.
@@ -832,8 +908,8 @@ fn runtime_subpath_declarations<'exports>(
 }
 
 /// One subpath whose target is a file.
-struct EntryCandidate<'metadata> {
-    key: &'metadata str,
+struct EntryCandidate {
+    key: String,
     module: String,
     unconditional: bool,
 }
@@ -841,7 +917,7 @@ struct EntryCandidate<'metadata> {
 /// The module of the selected file and whether competing unconditional aliases remain.
 /// Among unconditional routes only the authored package root can settle a shared file.
 /// Otherwise preserve the existing precedence of unconditional routes and ordered keys.
-fn file_module(mut candidates: Vec<EntryCandidate<'_>>) -> (Option<String>, bool) {
+fn file_module(mut candidates: Vec<EntryCandidate>) -> (Option<String>, bool) {
     let unconditional = candidates
         .iter()
         .filter(|candidate| candidate.unconditional)
@@ -853,12 +929,12 @@ fn file_module(mut candidates: Vec<EntryCandidate<'_>>) -> (Option<String>, bool
             .map(|candidate| candidate.module);
         return (root, true);
     }
-    candidates.sort_by_key(|candidate| {
-        (
-            !candidate.unconditional,
-            candidate.key != ".",
-            candidate.key,
-        )
+    candidates.sort_by(|left, right| {
+        (!left.unconditional, left.key != ".", &left.key).cmp(&(
+            !right.unconditional,
+            right.key != ".",
+            &right.key,
+        ))
     });
     let module = candidates
         .into_iter()
@@ -1660,7 +1736,7 @@ impl ExportTarget {
                     let Some(relative) = path.strip_prefix("./") else {
                         return SelectedTarget::RefusedAlternative;
                     };
-                    if !export_subpath_is_valid(relative)
+                    if !export_subpath_is_valid(&relative.replace('*', "pattern"))
                         || relative
                             .split('/')
                             .any(|part| part.eq_ignore_ascii_case("node_modules"))

@@ -68,6 +68,11 @@ impl<'input> PackageFiles<'input> {
         self.captured.contains(&(path.as_str(), Some(bytes)))
     }
 
+    /// Physical files available to expand an export target pattern.
+    pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.captured.iter().map(|(path, _)| *path)
+    }
+
     fn presence(&self, path: &str) -> Presence {
         if self
             .captured
