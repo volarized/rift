@@ -1,4 +1,4 @@
-//! Private TypeScript bindings in distinct physically admitted callback bodies.
+//! Private ECMAScript bindings in physically admitted callback bodies.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,7 +8,9 @@ use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::index::PackageSymbol;
 use rift_protocol::read::{Digest, EdgeKind, ExactKind, SymbolKind, TextRange};
 use rift_provider::AssembledSymbol;
-use rift_syntax::{ByteRange, StaticBindingKind, SyntaxSymbol};
+use rift_syntax::{
+    ByteRange, EcmaScriptNodeKind, EcmaScriptSymbolKind, StaticBindingKind, SyntaxSymbol,
+};
 
 use crate::ExactPackageLimits;
 use crate::analyzer::{AnalyzedFile, Records, bound, digest_of, line_of, truncation, wire_path};
@@ -23,8 +25,8 @@ struct Local<'source> {
 }
 
 impl Records {
-    /// Splits equally spelled local declarations after their physical callbacks are published.
-    pub(in crate::analyzer) fn retain_typescript_callback_bindings(
+    /// Owns placed callback locals and splits unplaced TypeScript binding groups.
+    pub(in crate::analyzer) fn retain_ecmascript_callback_bindings(
         &mut self,
         owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
@@ -32,9 +34,6 @@ impl Records {
     ) -> Result<(), RiftError> {
         if self.symbols_truncated
             || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
-            || analyzed
-                .iter()
-                .all(|file| file.file.syntax().language().name != "typescript")
         {
             return Ok(());
         }
@@ -43,6 +42,10 @@ impl Records {
             .iter()
             .filter_map(|object| object.fqdn.clone())
             .collect::<BTreeSet<_>>();
+        let files = self.ecmascript_callback_files(analyzed, EdgeKind::Calls);
+        for file in files.values() {
+            self.own_placed_callback_bindings(owner, file, limits, &mut occupied)?;
+        }
         let placed = self
             .declarations
             .iter()
@@ -56,7 +59,6 @@ impl Records {
                     });
                 by_unit
             });
-        let files = self.ecmascript_callback_files(analyzed, EdgeKind::Calls);
         for file in files.values().filter(|file| {
             file.file.file.syntax().language().name == "typescript"
                 && !crate::static_resolution::is_declaration_file(file.file.file.path().as_str())
@@ -79,6 +81,89 @@ impl Records {
                     self.publish_typescript_callback_binding(owner, file, local)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Syntax identifies the physical scope even when its calls have no resolved target.
+    fn own_placed_callback_bindings(
+        &mut self,
+        owner: &SymbolNamespace,
+        file: &CallbackFile<'_>,
+        limits: ExactPackageLimits,
+        occupied: &mut BTreeSet<SymbolFqdn>,
+    ) -> Result<(), RiftError> {
+        let syntax = file.file.file.syntax();
+        let Some(facts) = syntax.static_facts() else {
+            return Ok(());
+        };
+        let bindings = facts
+            .bindings()
+            .iter()
+            .filter(|binding| binding.kind == StaticBindingKind::Local)
+            .map(|binding| (binding.name, binding.scope))
+            .collect::<BTreeMap<_, _>>();
+        for symbol in syntax.symbols().iter().filter(|symbol| {
+            EcmaScriptSymbolKind::Variable.matches(symbol.kind)
+                && symbol.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
+                && symbol.container.is_none()
+        }) {
+            let Some(scope) = symbol.name_range.and_then(|name| bindings.get(&name)) else {
+                continue;
+            };
+            let Some(Some(callback)) = file.scopes.resolve(scope.start, scope.end).copied() else {
+                continue;
+            };
+            let mut rows = self.declarations.iter().enumerate().filter(|(_, row)| {
+                row.unit == file.unit
+                    && row.source_complete
+                    && row.range.start == symbol.item_range.start
+                    && row.range.end == symbol.item_range.end
+                    && source_text(file.file.file.source(), symbol.item_range)
+                        == Some(row.source.as_str())
+            });
+            let Some((index, row)) = rows.next() else {
+                continue;
+            };
+            if rows.next().is_some() {
+                continue;
+            }
+            let identity = row.symbol.clone();
+            if self
+                .declarations
+                .iter()
+                .filter(|row| row.symbol == identity)
+                .count()
+                != 1
+            {
+                continue;
+            }
+            let Some(callback) = self.publish_ecmascript_callback(
+                owner,
+                file,
+                callback,
+                occupied,
+                limits
+                    .declarations_max()
+                    .min(bound(self.publication.symbols)),
+                true,
+            )?
+            else {
+                continue;
+            };
+            occupied.insert(callback.clone());
+            for object in self
+                .objects
+                .iter_mut()
+                .filter(|object| object.fqdn.as_ref() == Some(&identity))
+            {
+                object.container = Some(callback.clone());
+                object.document_local = true;
+            }
+            let row = &mut self.declarations[index];
+            row.public = false;
+            row.digest = digest_of(row, owner)?;
         }
         Ok(())
     }

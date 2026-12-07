@@ -2108,3 +2108,107 @@ fn checked_compound_argument_preserves_the_property_and_bare_value_read() {
         }));
     }
 }
+
+fn entry_callback_locals_1666(extension: &str, language: &str) {
+    const SOURCE: &str = concat!(
+        "[1].forEach(() => { const marker = prepare(); void marker; });\n",
+        "[2].forEach(() => { const marker = prepare(); void marker; });\n",
+        "export {};\n",
+    );
+    let file = format!("index.{extension}");
+    let manifest = format!(
+        r#"{{"name":"beacon","version":"1.0.0","main":"{file}","types":"{file}","type":"module"}}"#
+    );
+    let result = analyze(&manifest, &[(&file, SOURCE)]);
+    let graph = result.publication();
+    graph.validate_facts().expect("valid callback locals");
+    let module = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+    let mut actual = graph
+        .objects
+        .iter()
+        .filter(|object| object.name == "marker")
+        .map(|object| {
+            let identity = object.fqdn.as_ref().expect("local identity");
+            let rows = graph
+                .declarations
+                .iter()
+                .filter(|row| row.symbol == *identity)
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 1);
+            let row = rows[0];
+            assert!(row.source_complete);
+            (
+                identity.as_str().to_owned(),
+                object.document_local,
+                object.container.as_ref().map(|id| id.as_str().to_owned()),
+                row.public,
+                row.range.start,
+                row.range.end,
+                row.source.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    actual.sort();
+    let expected = SOURCE
+        .match_indices("marker = prepare()")
+        .enumerate()
+        .map(|(ordinal, (start, written))| {
+            let start = u64::try_from(start).expect("source offset");
+            (
+                format!("{module}#marker%23{ordinal}"),
+                true,
+                Some(format!("{module}#$callback%23{ordinal}")),
+                false,
+                start,
+                start + u64::try_from(written.len()).expect("source length"),
+                written.to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+    for ordinal in 0..2 {
+        let owner = format!("{module}#$callback%23{ordinal}");
+        let written = "() => { const marker = prepare(); void marker; }";
+        let start = SOURCE
+            .match_indices(written)
+            .nth(ordinal)
+            .expect("written callback")
+            .0;
+        let start = u64::try_from(start).expect("source offset");
+        let rows = graph
+            .declarations
+            .iter()
+            .filter(|row| row.symbol.as_str() == owner)
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (
+                rows[0].range.start,
+                rows[0].range.end,
+                rows[0].source.as_str(),
+                rows[0].public
+            ),
+            (
+                start,
+                start + u64::try_from(written.len()).expect("source length"),
+                written,
+                false
+            )
+        );
+    }
+}
+
+#[test]
+fn typescript_entry_callback_locals_1666() {
+    entry_callback_locals_1666("ts", "typescript");
+}
+
+#[test]
+fn tsx_entry_callback_locals_1666() {
+    entry_callback_locals_1666("tsx", "typescript:tsx");
+}
+
+#[test]
+fn javascript_entry_callback_locals_1666() {
+    entry_callback_locals_1666("js", "javascript");
+}
