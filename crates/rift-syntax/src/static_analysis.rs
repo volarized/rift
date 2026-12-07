@@ -121,6 +121,8 @@ const _: () = assert!(
 impl RustPreludeMacros {
     /// The empty set.
     pub const NONE: Self = Self(0);
+    /// Every prelude macro name, including all standard derives.
+    pub const ALL: Self = Self(u16::MAX);
     const DERIVES: u16 = 4;
 
     /// The prelude macro behind one attribute, if any.

@@ -5,11 +5,11 @@ use rift_error::{RiftError, errors};
 use tree_sitter::Node;
 
 use super::{Kinds, Macros};
-use crate::RustStdName;
 use crate::extract::{Visited, byte_range};
 use crate::static_analysis::{
     RustPreludeMacros, StaticBindingKind, StaticFactsParts, StaticRustUse, binding, enclosing,
 };
+use crate::{RustGrammarSyntaxKind as K, RustStdName};
 
 impl Kinds {
     pub(super) fn record_extern_crate(
@@ -62,7 +62,7 @@ impl Kinds {
             .find(|child| child.kind_id() == self.visibility_modifier)
             .map(byte_range)
             .transpose()?;
-        // The first group path names the crate of every leaf below it.
+        // Resolve the first group root once, shared by every leaf below it.
         let mut pending = vec![(argument, Vec::new(), None)];
         let mut cursor = element.walk();
         while let Some((element, mut prefix, root)) = pending.pop() {
@@ -84,7 +84,8 @@ impl Kinds {
                     .named_children(&mut cursor)
                     .find(|child| child.kind_id() == self.use_list[0])
                 {
-                    pending.push((list, prefix, root.or(path)));
+                    let root = root.or_else(|| path.and_then(|path| self.import_root(path)));
+                    pending.push((list, prefix, root));
                 }
             } else {
                 let leaf = Leaf {
@@ -127,6 +128,16 @@ impl Kinds {
                 element.child_by_field_id(self.name).or(Some(element)),
             )
         };
+        if glob
+            && let Some(root) = root.or(path).and_then(|path| self.import_root(path))
+            && !matches!(
+                K::from_id(root.kind_id()),
+                Some(K::Crate | K::SelfValue | K::Super)
+            )
+            && !self.standard_root(root, source)
+        {
+            macros.shadow_all();
+        }
         if glob && path.is_none() && !prefix.is_empty() {
             facts.rust_uses.push(StaticRustUse {
                 range: byte_range(element)?,
@@ -184,32 +195,35 @@ impl Kinds {
 struct Leaf<'tree> {
     element: Node<'tree>,
     scope: Node<'tree>,
-    /// First group path above the leaf, if any.
+    /// First component of the outermost group path, if any.
     root: Option<Node<'tree>>,
     visibility: Option<crate::ByteRange>,
 }
 
 impl Kinds {
-    /// Whether the path starts at `std`, `core` or `alloc`.
-    fn standard_root(&self, mut path: Node<'_>, source: &str) -> bool {
+    /// The first component of a use path, including a leading `::`.
+    fn import_root<'tree>(&self, mut path: Node<'tree>) -> Option<Node<'tree>> {
         while path.kind_id() == self.scoped_identifier {
-            let Some(next) = path
+            path = path
                 .child_by_field_id(self.path)
-                .or_else(|| path.child_by_field_id(self.name))
-            else {
-                return false;
-            };
-            path = next;
+                .or_else(|| path.child_by_field_id(self.name))?;
         }
-        path.kind_id() == self.identifier
-            && source.get(path.byte_range()).is_some_and(|text| {
-                RustStdName::parse(text).is_some_and(|name| {
-                    matches!(
-                        name,
-                        RustStdName::Std | RustStdName::Core | RustStdName::Alloc
-                    )
+        Some(path)
+    }
+
+    /// Whether the path starts at `std`, `core` or `alloc`.
+    fn standard_root(&self, path: Node<'_>, source: &str) -> bool {
+        self.import_root(path).is_some_and(|root| {
+            root.kind_id() == self.identifier
+                && source.get(root.byte_range()).is_some_and(|text| {
+                    RustStdName::parse(text).is_some_and(|name| {
+                        matches!(
+                            name,
+                            RustStdName::Std | RustStdName::Core | RustStdName::Alloc
+                        )
+                    })
                 })
-            })
+        })
     }
 }
 

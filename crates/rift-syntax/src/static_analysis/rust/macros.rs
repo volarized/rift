@@ -19,11 +19,18 @@ pub(in crate::static_analysis) struct Macros<'source> {
 impl Macros<'_> {
     /// Records that the file brings `name` into scope.
     ///
-    /// Shadowing is file-wide and based on the written name. Known limits, tracked in
-    /// #1648, are glob imports, `#[macro_use] extern crate`, `extern crate x as std`,
-    /// and `macro_rules!` definitions from other files.
+    /// Shadowing is file-wide and based on the written name. External glob imports
+    /// and `#[macro_use] extern crate` shadow every prelude name. Standard crate and
+    /// `super`/`self`/`crate` globs do not add shadowing; named imports and definitions
+    /// in this file are tracked separately. Cross-file `macro_rules!` definitions
+    /// and `extern crate x as std` remain outside this spelling-based check.
     pub(super) fn shadow(&mut self, name: &str) {
         self.shadowed.insert(RustPreludeMacros::named(name));
+    }
+
+    /// Records an import that can replace any prelude macro.
+    pub(super) fn shadow_all(&mut self) {
+        self.shadowed = RustPreludeMacros::ALL;
     }
 
     pub(in crate::static_analysis) fn shadowed(&self) -> RustPreludeMacros {

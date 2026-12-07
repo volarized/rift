@@ -486,3 +486,78 @@ fn package_rust_standard_imports_of_prelude_names_keep_exact_locals_and_reads() 
         );
     }
 }
+
+#[test]
+fn package_rust_external_globs_shadow_prelude_attributes() {
+    for import in [
+        "use custom::*;",
+        "use ::custom::*;",
+        "use custom::{*};",
+        "use custom::{nested::{*}};",
+    ] {
+        for attribute in [
+            "test",
+            "bench",
+            "global_allocator",
+            "derive(Debug)",
+            "cfg_attr(test, derive(Clone))",
+        ] {
+            let source = format!("{import}\nmod nested {{ #[{attribute}]\n{CHOOSE} }}");
+            let result = analyze(&[("src/lib.rs", &source)]);
+            let owner = format!("{ROOT}/nested#choose");
+            assert_eq!(locals(&result, &owner), [], "{source}");
+            assert_eq!(reads(&result, &owner), [], "{source}");
+        }
+    }
+}
+
+#[test]
+fn package_rust_macro_use_extern_crates_shadow_prelude_attributes() {
+    for import in [
+        "#[macro_use] extern crate custom;",
+        "#[macro_use(test)] extern crate custom;",
+        "#[macro_use] #[allow(unused)] extern crate custom;",
+    ] {
+        for attribute in ["test", "bench", "global_allocator", "derive(Debug)"] {
+            let source = format!("{import}\n#[{attribute}]\n{CHOOSE}");
+            let result = analyze(&[("src/lib.rs", &source)]);
+            let owner = format!("{ROOT}#choose");
+            assert_eq!(locals(&result, &owner), [], "{source}");
+            assert_eq!(reads(&result, &owner), [], "{source}");
+        }
+    }
+}
+
+#[test]
+fn package_rust_standard_and_local_globs_keep_prelude_attributes_exact() {
+    for import in [
+        "use std::*;",
+        "use ::core::*;",
+        "use alloc::*;",
+        "use std::{fmt::{*}};",
+        "use super::*;",
+        "use self::*;",
+        "use crate::*;",
+        "use super::{nested::{*}};",
+        "extern crate custom;",
+    ] {
+        let source =
+            format!("mod imports {{ {import} }}\n#[derive(Debug)] struct S;\n{TEST}{CHOOSE}");
+        let result = analyze(&[("src/lib.rs", &source)]);
+        assert_choose(&result, &source, &format!("{ROOT}#choose"));
+        let owner = format!("{ROOT}#t");
+        let a = at(&source, "a = 1");
+        let read = at(&source, "    a;\n") + 4;
+        let local = format!("{owner}/a%230");
+        assert_eq!(
+            locals(&result, &owner),
+            [(a, a + 1, local.clone())],
+            "{source}"
+        );
+        assert_eq!(
+            reads(&result, &owner),
+            [(read, read + 1, local)],
+            "{source}"
+        );
+    }
+}

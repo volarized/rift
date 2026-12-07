@@ -384,7 +384,7 @@ impl Kinds {
         } else if id == self.type_parameter || id == self.where_predicate {
             self.record_bounds(visited, facts)?;
         } else if id == self.attribute || id == self.inner_attribute {
-            self.record_attribute(visited, source, facts)?;
+            self.record_attribute(visited, source, facts, macros)?;
         } else if self.conditional[..3].contains(&id) {
             let scope = if id == self.conditional[0] {
                 enclosing(visited, &self.conditional[3..])
@@ -511,6 +511,7 @@ impl Kinds {
         visited: Visited<'_, '_>,
         source: &str,
         facts: &mut StaticFactsParts,
+        macros: &mut Macros<'_>,
     ) -> Result<(), RiftError> {
         let syntax_element = visited.syntax_element();
         let name = syntax_element
@@ -555,6 +556,9 @@ impl Kinds {
             next
         };
         if let Some(item) = conditional {
+            if attribute == Some(RustAttribute::MacroUse) && item.kind_id() == self.extern_crate {
+                macros.shadow_all();
+            }
             if conditional_attribute {
                 facts.conditional_items.push(super::StaticConditionalItem {
                     range: byte_range(item)?,
