@@ -38,6 +38,7 @@ pub(super) fn prepare(
     let scopes = private_imports::package_scopes(input);
     let private =
         private_imports::reached_modules(input, files, selected, &foreign, metadata, &scopes);
+    let reached = entry_imported_modules(files, entries, selected, &foreign);
     let mut modules = held_modules(prepared);
     let relative_types = metadata
         .exports
@@ -116,13 +117,59 @@ pub(super) fn prepare(
                 std::sync::Arc::make_mut(anchors).extend(physical);
             }
             modules.insert((language.name.clone(), module), Some(path.to_owned()));
-            if metadata.exports.is_some() || script || private.contains(file.path) {
-                prepared
-                    .unreached_modules
-                    .insert(path.to_owned(), ambient.into_keys().collect());
+            let ambient_public = script || reached.contains(file.path);
+            if metadata.exports.is_some()
+                || script
+                || private.contains(file.path)
+                || (!ambient.is_empty() && !ambient_public)
+            {
+                let names = if ambient_public {
+                    ambient.into_keys().collect()
+                } else {
+                    BTreeSet::new()
+                };
+                prepared.unreached_modules.insert(path.to_owned(), names);
             }
         }
     }
+}
+
+/// Only imports and re-exports rooted in package entries load module augmentations.
+/// Script-level ambient modules do not depend on this walk.
+fn entry_imported_modules(
+    files: &PackageFiles<'_>,
+    entries: &BTreeSet<(&str, ProjectPath)>,
+    selected: &[SelectedFile<'_>],
+    foreign: &BTreeSet<String>,
+) -> BTreeSet<ProjectPath> {
+    let available = selected
+        .iter()
+        .filter(|file| {
+            file.syntax.language().name == EcmaScriptLanguage::TypeScript.as_str()
+                && selected_source_is_valid(files, file)
+                && !is_foreign(file.path.as_str(), foreign)
+        })
+        .map(|file| (file.path, file))
+        .collect::<BTreeMap<_, _>>();
+    let mut pending = entries
+        .iter()
+        .filter(|(language, _)| *language == EcmaScriptLanguage::TypeScript.as_str())
+        .map(|(_, path)| path.clone())
+        .collect::<Vec<_>>();
+    let mut reached = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        let Some(file) = available.get(&path) else {
+            continue;
+        };
+        if !reached.insert(path) {
+            continue;
+        }
+        pending.extend(module_specifiers(file).filter_map(|range| {
+            let specifier = observations::literal_module_name(file.source, range)?;
+            files.relative_type_module(file.path, &specifier)
+        }));
+    }
+    reached
 }
 
 /// Places checked file-local scopes without obscuring a separate module binding.
@@ -304,6 +351,15 @@ fn declaration_targets<'a>(
     file: &'a SelectedFile<'_>,
     files: &'a PackageFiles<'_>,
 ) -> impl Iterator<Item = ProjectPath> + 'a {
+    module_specifiers(file).filter_map(|range| {
+        let specifier = observations::literal_module_name(file.source, range)?;
+        files.relative_declaration(file.path, &specifier)
+    })
+}
+
+fn module_specifiers<'a>(
+    file: &'a SelectedFile<'_>,
+) -> impl Iterator<Item = rift_syntax::ByteRange> + 'a {
     let reexports = file
         .syntax
         .export_bindings()
@@ -321,10 +377,6 @@ fn declaration_targets<'a>(
         .chain(imports)
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .filter_map(|range| {
-            let specifier = observations::literal_module_name(file.source, range)?;
-            files.relative_declaration(file.path, &specifier)
-        })
 }
 
 /// Whether a TypeScript file is no module: what it declares belongs to the global scope and

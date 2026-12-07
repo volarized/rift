@@ -192,6 +192,16 @@ impl<'input> PackageFiles<'input> {
         from: &ProjectPath,
         specifier: &str,
     ) -> Option<ProjectPath> {
+        self.relative_type_module(from, specifier)
+            .filter(|path| is_declaration_file(path.as_str()))
+    }
+
+    /// A unique captured TypeScript source loaded by a relative import or re-export.
+    pub(super) fn relative_type_module(
+        &self,
+        from: &ProjectPath,
+        specifier: &str,
+    ) -> Option<ProjectPath> {
         if !(specifier.starts_with("./") || specifier.starts_with("../"))
             || specifier.contains(['%', '?', '#'])
             || specifier.contains("//")
@@ -215,7 +225,15 @@ impl<'input> PackageFiles<'input> {
             }
             types_candidates(&path)?
         };
-        self.unique_declaration(candidates)
+        let mut existing = candidates
+            .into_iter()
+            .filter(|path| self.presence(path) == Presence::File);
+        let first = existing.next()?;
+        existing
+            .next()
+            .is_none()
+            .then(|| ProjectPath::new(first).ok())
+            .flatten()
     }
 
     /// Resolves a captured runtime file at a written relative specifier. A `CommonJS`

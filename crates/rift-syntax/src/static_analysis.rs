@@ -612,7 +612,7 @@ pub struct StaticFactsParts {
     pub skippable: Vec<ByteRange>,
     /// Whether an ECMAScript import or export statement stands directly in the source file.
     pub javascript_module_statement: bool,
-    /// Quoted relative specifiers of TypeScript imports with a clause in the source file.
+    /// Quoted relative specifiers of TypeScript imports in the source file.
     pub typescript_module_imports: Vec<ByteRange>,
     /// The single direct default write in a file with closed `CommonJS` wrapper uses.
     pub commonjs_export: Option<StaticCommonJsExport>,
