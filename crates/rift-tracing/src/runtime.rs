@@ -95,16 +95,6 @@ pub enum StderrAudience {
 }
 
 impl StderrAudience {
-    /// The audience of this process's stderr, given whether it serves a workspace.
-    #[must_use]
-    pub const fn of_process(serves: bool) -> Self {
-        if serves {
-            Self::ServerLog
-        } else {
-            Self::Command
-        }
-    }
-
     /// The stderr filter without `RUST_LOG`: [`VERBOSE_STDERR_FILTER`] when `verbose`,
     /// otherwise this audience's own default.
     const fn default_filter(self, verbose: bool) -> &'static str {
@@ -223,13 +213,13 @@ pub const OTLP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 const OTLP_LOG_SHUTDOWN_RESERVE: Duration = Duration::from_millis(50);
 
 impl TracingRuntime {
-    /// A builder whose subscriber writes stderr unbounded for a server log, captures
-    /// nothing, and reports no stall.
-    pub const fn builder() -> TracingRuntimeBuilder {
+    /// A builder whose subscriber writes stderr unbounded for `audience`, captures nothing,
+    /// and reports no stall.
+    pub const fn builder(audience: StderrAudience) -> TracingRuntimeBuilder {
         TracingRuntimeBuilder {
             capture: None,
             stderr: StderrPolicy::Unbounded,
-            stderr_audience: StderrAudience::ServerLog,
+            stderr_audience: audience,
             stderr_limit: SERVER_STDERR_BYTES_MAX,
             stall_delay: None,
             delivery: LogDeliveryOptions {
@@ -364,13 +354,6 @@ impl TracingRuntimeBuilder {
     /// Bounds or frees the process's standard error.
     pub const fn stderr(mut self, policy: StderrPolicy) -> Self {
         self.stderr = policy;
-        self
-    }
-
-    /// Sets who reads the process's standard error, which chooses its default filter.
-    /// Without this call the audience is [`StderrAudience::ServerLog`].
-    pub const fn stderr_audience(mut self, audience: StderrAudience) -> Self {
-        self.stderr_audience = audience;
         self
     }
 
@@ -746,8 +729,6 @@ mod tests {
                 "lock waits stay off stderr"
             );
         }
-        assert_eq!(StderrAudience::of_process(true), StderrAudience::ServerLog);
-        assert_eq!(StderrAudience::of_process(false), StderrAudience::Command);
     }
 
     #[test]
@@ -756,7 +737,7 @@ mod tests {
             fn(super::TracingRuntimeBuilder, super::Duration) -> super::TracingRuntimeBuilder;
         for capture in [false, true] {
             let builder = || {
-                let builder = crate::TracingRuntime::builder();
+                let builder = crate::TracingRuntime::builder(StderrAudience::ServerLog);
                 if capture {
                     builder.capture("info")
                 } else {
@@ -820,7 +801,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_install_accepts_minimum_log_limits() -> Result<(), Box<dyn std::error::Error>> {
-        let (runtime, drain) = crate::TracingRuntime::builder()
+        let (runtime, drain) = crate::TracingRuntime::builder(StderrAudience::ServerLog)
             .queue_records(1)
             .cardinality_limit(1)
             .flush_interval(super::Duration::from_millis(1))
@@ -833,7 +814,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_install_accepts_maximum_log_limits() -> Result<(), Box<dyn std::error::Error>> {
-        let (runtime, drain) = crate::TracingRuntime::builder()
+        let (runtime, drain) = crate::TracingRuntime::builder(StderrAudience::ServerLog)
             .capture("info")
             .queue_records(65_536)
             .cardinality_limit(65_536)
@@ -848,7 +829,7 @@ mod tests {
     #[test]
     fn test_install_refuses_out_of_range_queue_records_before_installing() {
         for records in [0, 65_537, usize::MAX] {
-            let error = crate::TracingRuntime::builder()
+            let error = crate::TracingRuntime::builder(StderrAudience::ServerLog)
                 .capture("info")
                 .queue_records(records)
                 .install()

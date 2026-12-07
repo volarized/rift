@@ -154,6 +154,24 @@ impl Cli {
         )
     }
 
+    /// Who reads this command's standard error: the log of a foreground server, or the log an
+    /// MCP client keeps of `rift mcp`, whose stdout carries the protocol; every other command
+    /// prints its own progress and outcome on that terminal.
+    const fn stderr_audience(&self) -> StderrAudience {
+        match &self.command {
+            Some(
+                CliCommand::Mcp { .. }
+                | CliCommand::Server {
+                    command:
+                        server::ServerCommand::Start {
+                            foreground: true, ..
+                        },
+                },
+            ) => StderrAudience::ServerLog,
+            _ => StderrAudience::Command,
+        }
+    }
+
     /// Whether this command serves repository workspaces through one process.
     const fn serves_repository(&self) -> bool {
         matches!(
@@ -250,7 +268,7 @@ pub async fn run_process() -> ExitCode {
     let output = Output::of_process(cli.color, cli.format(), cli.verbosity());
     let serves = cli.records_logs();
     let logs = serves.then(|| rift_mcp::logs_configuration(&logs_root(&cli, Path::new("."))));
-    let mut tracing_builder = tracing_builder(serves, logs.as_ref())
+    let mut tracing_builder = tracing_builder(serves, cli.stderr_audience(), logs.as_ref())
         .stderr_color(output.stderr.color)
         .stderr_verbose(cli.verbose);
     if cli.reads_counters() {
@@ -647,11 +665,10 @@ enum CliOutcome {
 /// Applies the accepted process-wide log table before any startup record is emitted.
 fn tracing_builder(
     serves: bool,
+    audience: StderrAudience,
     logs: Option<&rift_protocol::configuration::LogsConfiguration>,
 ) -> rift_tracing::TracingRuntimeBuilder {
-    let builder = TracingRuntime::builder()
-        .stderr(StderrPolicy::of_process(serves))
-        .stderr_audience(StderrAudience::of_process(serves));
+    let builder = TracingRuntime::builder(audience).stderr(StderrPolicy::of_process(serves));
     let Some(logs) = logs else {
         return builder;
     };
@@ -756,6 +773,24 @@ mod tests {
         );
     }
 
+    /// A foreground server and `rift mcp` write a log on stderr; every other command writes
+    /// its own lines on the operator's terminal.
+    #[test]
+    fn only_a_foreground_server_and_the_mcp_proxy_write_a_server_log() {
+        use rift_tracing::StderrAudience::{Command, ServerLog};
+        for (arguments, audience) in [
+            (&["rift", "mcp"][..], ServerLog),
+            (&["rift", "server", "start", "--foreground"], ServerLog),
+            (&["rift", "server", "start"], Command),
+            (&["rift", "server", "restart"], Command),
+            (&["rift", "server", "logs"], Command),
+            (&["rift"], Command),
+        ] {
+            let cli = Cli::try_parse_from(arguments).expect("the arguments parse");
+            assert_eq!(cli.stderr_audience(), audience, "{arguments:?}");
+        }
+    }
+
     #[test]
     fn version_prints_the_package_version_alone() {
         let printed = Cli::try_parse_from(["rift", "--version"])
@@ -781,9 +816,10 @@ mod tests {
         assert_eq!(logs.flush_interval.milliseconds(), 17);
         assert_eq!(logs.retry_interval.milliseconds(), 19);
         assert_eq!(logs.cardinality_limit, 2);
-        let (runtime, drain) = super::tracing_builder(true, Some(&logs))
-            .install()
-            .expect("runtime");
+        let (runtime, drain) =
+            super::tracing_builder(true, rift_tracing::StderrAudience::ServerLog, Some(&logs))
+                .install()
+                .expect("runtime");
         let mut drain = drain.expect("capture returns a drain");
         rift_tracing::info!("filling the queue");
         rift_tracing::info!("filling the queue");

@@ -11233,9 +11233,10 @@ done
         // The runtime falls back to its default targets on a filter it cannot parse; the
         // test refuses one instead.
         rift_tracing::validate_log_filter(&capture)?;
-        let (_runtime, drain) = rift_tracing::TracingRuntime::builder()
-            .capture(&capture)
-            .install()?;
+        let (_runtime, drain) =
+            rift_tracing::TracingRuntime::builder(rift_tracing::StderrAudience::ServerLog)
+                .capture(&capture)
+                .install()?;
         let drain = drain.ok_or("a capture filter returns a drain")?;
 
         let storage = crate::storage::WorkspaceStorage::open(directory.path()).await?;
@@ -11310,9 +11311,10 @@ done
         // The runtime falls back to its default targets on a filter it cannot parse; the
         // test refuses one instead.
         rift_tracing::validate_log_filter(&capture)?;
-        let (_runtime, drain) = rift_tracing::TracingRuntime::builder()
-            .capture(&capture)
-            .install()?;
+        let (_runtime, drain) =
+            rift_tracing::TracingRuntime::builder(rift_tracing::StderrAudience::ServerLog)
+                .capture(&capture)
+                .install()?;
         let drain = drain.ok_or("a capture filter returns a drain")?;
 
         let storage = crate::storage::WorkspaceStorage::open(directory.path()).await?;

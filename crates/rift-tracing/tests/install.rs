@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use rift_tracing::TracingRuntime;
+use rift_tracing::{StderrAudience, TracingRuntime};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -13,13 +13,16 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 /// the first installation keeps receiving every record.
 #[test]
 fn a_second_install_is_refused_and_the_first_keeps_its_records() -> TestResult {
-    let (first, drain) = TracingRuntime::builder()
+    let (first, drain) = TracingRuntime::builder(StderrAudience::ServerLog)
         .capture("trace")
         .stall_delay(Duration::from_secs(1))
         .install()?;
     let mut drain = drain.ok_or("a capture filter returns a drain")?;
 
-    let Err(refused) = TracingRuntime::builder().capture("trace").install() else {
+    let Err(refused) = TracingRuntime::builder(StderrAudience::ServerLog)
+        .capture("trace")
+        .install()
+    else {
         return Err("a second install must be refused".into());
     };
     assert!(
