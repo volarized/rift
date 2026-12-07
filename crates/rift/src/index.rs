@@ -24,10 +24,9 @@ const SYNC_REVISIONS_DEFAULT: u64 = 3;
 pub(super) enum IndexCommand {
     /// Build source and documentation indexes and analyze recent Git revisions. When a
     /// server serves the workspace, the sync runs in that server and the command follows it.
-    #[command(group(clap::ArgGroup::new("mode").required(true).args(["initial", "full"])))]
     Sync {
-        /// Reuse existing rows while building the workspace baseline.
-        #[arg(long)]
+        /// Reuse existing rows while building the workspace baseline (default).
+        #[arg(long, conflicts_with = "full")]
         initial: bool,
         /// Rewrite the index and reanalyze the selected revisions.
         #[arg(long)]
@@ -161,7 +160,7 @@ pub(super) async fn run(
     let root = Path::new(".");
     match command {
         IndexCommand::Sync {
-            initial,
+            initial: _,
             full,
             max_revisions,
             background,
@@ -169,7 +168,6 @@ pub(super) async fn run(
             let mode = if full {
                 SyncMode::Full
             } else {
-                debug_assert!(initial);
                 SyncMode::Initial
             };
             if let Some(lock) = rift_mcp::read_serving(root) {
@@ -978,7 +976,19 @@ mod tests {
     }
 
     #[test]
-    fn sync_requires_one_mode_and_defaults_to_three_revisions() {
+    fn sync_defaults_to_initial_and_three_revisions() {
+        let default = Cli::try_parse_from(["rift", "index", "sync"]).expect("default sync");
+        assert!(matches!(
+            default.command,
+            Some(CliCommand::Index {
+                command: IndexCommand::Sync {
+                    initial: false,
+                    full: false,
+                    max_revisions: 3,
+                    background: false,
+                }
+            })
+        ));
         let initial =
             Cli::try_parse_from(["rift", "index", "sync", "--initial"]).expect("initial sync");
         assert!(matches!(
@@ -1013,8 +1023,8 @@ mod tests {
             })
         ));
         for flags in [
-            vec![],
             vec!["--initial", "--full"],
+            vec!["--full", "--initial"],
             vec!["--full", "--max-revisions=0"],
         ] {
             assert!(

@@ -72,7 +72,7 @@ fn a_sync_reports_the_counts_info_reads_afterwards() -> TestResult {
     git(root.path(), &["add", "."])?;
     git(root.path(), &["commit", "-qm", "add source"])?;
 
-    let piped = rift(root.path(), home.path(), &["index", "sync", "--initial"])?;
+    let piped = rift(root.path(), home.path(), &["index", "sync"])?;
     assert!(piped.status.success(), "{piped:?}");
     let stderr = String::from_utf8(piped.stderr)?;
     for stage in [
@@ -90,6 +90,11 @@ fn a_sync_reports_the_counts_info_reads_afterwards() -> TestResult {
     let stdout = String::from_utf8(piped.stdout)?;
     assert!(stdout.starts_with("✅ Indexed "), "{stdout}");
 
+    let default = json(&rift(
+        root.path(),
+        home.path(),
+        &["index", "sync", "--json"],
+    )?)?;
     let synced = json(&rift(
         root.path(),
         home.path(),
@@ -97,6 +102,7 @@ fn a_sync_reports_the_counts_info_reads_afterwards() -> TestResult {
     )?)?;
     assert_eq!(synced["command"], "index sync");
     assert_eq!(synced["outcome"], "synced");
+    assert_eq!(default, synced);
     let symbols = synced["symbols"].as_u64().unwrap_or_default();
     assert!(symbols >= 2, "{synced}");
 
@@ -109,4 +115,18 @@ fn a_sync_reports_the_counts_info_reads_afterwards() -> TestResult {
     assert_eq!(info["worktrees"][0]["symbols"], synced["symbols"], "{info}");
     assert_eq!(info["worktrees"][0]["edges"], synced["edges"], "{info}");
     Ok(())
+}
+
+#[test]
+fn installation_prompt_names_the_initial_sync_command() {
+    let page = include_str!("../../../docs/content/docs/installation.mdx");
+    let (_, configuration) = page
+        .split_once("## MCP configuration\n")
+        .expect("MCP setup");
+    let (_, fenced) = configuration.split_once("```\n").expect("setup prompt");
+    let (prompt, _) = fenced.split_once("\n```").expect("prompt end");
+    assert_eq!(
+        prompt,
+        "Use the rift CLI to install the rift skill and launch the initial index sync via:\nrift index sync --initial"
+    );
 }
