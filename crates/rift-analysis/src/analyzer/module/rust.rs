@@ -6,7 +6,7 @@ use rift_core::{FileDigest, ProjectPath};
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_protocol::read::Language;
-use rift_syntax::{ShippedLanguage, SyntaxFacts, SyntaxLimits};
+use rift_syntax::{RustKeyword, ShippedLanguage, SyntaxFacts, SyntaxLimits};
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
@@ -1508,18 +1508,22 @@ fn external_target(
 /// crate does.
 fn requested_path(namespace: &[String], target: &[String]) -> Option<Vec<String>> {
     let (head, tail) = target.split_first()?;
-    let mut path = match head.as_str() {
-        "crate" => vec![namespace.first()?.clone()],
-        "self" => namespace.to_vec(),
-        "super" if namespace.len() > 1 => namespace[..namespace.len() - 1].to_vec(),
-        "super" => return None,
-        _ => {
-            let mut path = namespace.to_vec();
-            path.push(head.clone());
-            path
-        }
+    let (mut path, mut remaining) = match RustKeyword::parse(head) {
+        Some(RustKeyword::Crate) => (vec![namespace.first()?.clone()], tail),
+        Some(RustKeyword::SelfValue) => (namespace.to_vec(), tail),
+        _ => (namespace.to_vec(), target),
     };
-    path.extend(tail.iter().cloned());
+    while let Some((head, tail)) = remaining.split_first() {
+        if RustKeyword::parse(head) != Some(RustKeyword::Super) {
+            break;
+        }
+        path.pop()?;
+        if path.is_empty() {
+            return None;
+        }
+        remaining = tail;
+    }
+    path.extend(remaining.iter().cloned());
     Some(path)
 }
 
@@ -1528,7 +1532,13 @@ fn requested_path(namespace: &[String], target: &[String]) -> Option<Vec<String>
 fn is_path_keyword(target: &[String]) -> bool {
     target
         .first()
-        .is_some_and(|head| matches!(head.as_str(), "crate" | "self" | "super"))
+        .and_then(|head| RustKeyword::parse(head))
+        .is_some_and(|keyword| {
+            matches!(
+                keyword,
+                RustKeyword::Crate | RustKeyword::SelfValue | RustKeyword::Super
+            )
+        })
 }
 
 /// One admitted declaration: its file, its syntax facts, and its identity.

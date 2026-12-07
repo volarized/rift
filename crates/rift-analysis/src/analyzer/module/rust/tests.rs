@@ -3725,6 +3725,115 @@ fn ordinary_restricted_reexports_keep_non_public_bindings() {
 }
 
 #[test]
+fn restricted_reexports_of_ancestor_visible_types_keep_alias_identity() {
+    for (declared, visibility) in [
+        ("pub(in super::super)", "pub(super)"),
+        ("pub(in self::super::super)", "pub(super)"),
+        ("pub(in super::super::super)", "pub(crate)"),
+        ("pub(in super::super)", "pub(in crate::aead)"),
+        ("pub(in super::super)", "pub(in super)"),
+        ("pub", "pub"),
+    ] {
+        let source =
+            format!("mod ffi {{ {declared} struct Counter; }} {visibility} use ffi::Counter;");
+        let sources = [
+            ("src/lib.rs", "mod aead;"),
+            ("src/aead/mod.rs", "mod aes;"),
+            ("src/aead/aes.rs", source.as_str()),
+        ];
+        let analysis = local_alias_analysis(&sources, LOCAL_ALIAS_MANIFEST);
+        let publication = analysis.publication();
+        let alias = publication
+            .declarations
+            .iter()
+            .find(|row| {
+                row.symbol
+                    .as_str()
+                    .ends_with("/serde_core/aead/aes#Counter")
+            })
+            .unwrap_or_else(|| {
+                panic!("missing alias for {declared} target and {visibility} reexport")
+            });
+        assert_eq!(alias.public, visibility == "pub");
+        assert_eq!(alias.source, format!("{visibility} use ffi::Counter;"));
+        assert!(publication.objects.iter().any(|object| {
+            object.fqdn.as_ref() == Some(&alias.symbol)
+                && object
+                    .kinds
+                    .contains(&rift_protocol::read::SymbolKind::Alias)
+        }));
+        assert!(publication.edges.iter().any(|edge| {
+            edge.from == alias.symbol
+                && edge.kind.0 == rift_protocol::read::EdgeKind::Aliases.as_ref()
+                && edge
+                    .to
+                    .as_str()
+                    .ends_with("/serde_core/aead/aes/ffi#Counter")
+        }));
+        let graph = analysis.semantics.graph();
+        assert!(
+            graph
+                .records()
+                .iter()
+                .filter(|record| {
+                    record
+                        .identity()
+                        .is_some_and(|id| id.as_str() == alias.symbol.as_str())
+                })
+                .flat_map(rift_core::SymbolRecord::contributions)
+                .filter_map(|key| graph.contribution(key))
+                .filter_map(|contribution| contribution.facts())
+                .any(|facts| facts.visibility_spelling()
+                    == Some(if visibility == "pub" {
+                        "public"
+                    } else {
+                        visibility
+                    })),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn unresolved_restricted_reexports_count_omissions() {
+    for (declared, visibility, target) in [
+        ("pub(in super::super)", "pub(crate)", "ffi::Counter"),
+        ("pub(in super)", "pub(super)", "ffi::Counter"),
+        ("pub", "pub(super)", "ffi::Missing"),
+        (
+            "pub(in super::super::super::super)",
+            "pub(super)",
+            "ffi::Counter",
+        ),
+    ] {
+        let source = format!("mod ffi {{ {declared} struct Counter; }} {visibility} use {target};");
+        let sources = [
+            ("src/lib.rs", "mod aead;"),
+            ("src/aead/mod.rs", "mod aes;"),
+            ("src/aead/aes.rs", source.as_str()),
+        ];
+        let prepared = prepared_package(&sources);
+        assert!(prepared.exports.is_empty(), "{source}");
+        assert!(prepared.unresolved_exports, "{source}");
+        let analysis = local_alias_analysis(&sources, LOCAL_ALIAS_MANIFEST);
+        assert!(
+            !analysis.publication().coverage[0].identity_complete,
+            "{source}"
+        );
+        if target == "ffi::Missing" {
+            assert_eq!(
+                analysis
+                    .semantics
+                    .static_targets_omitted()
+                    .get(&rift_protocol::read::EdgeKind::Imports),
+                Some(&1),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
 fn partial_library_extraction_keeps_original_source_and_incomplete_coverage() {
     let text = "pub mod a;\n}\n";
     let analysis = local_alias_analysis(
