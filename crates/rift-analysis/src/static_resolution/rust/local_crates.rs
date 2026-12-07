@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rift_core::ProjectPath;
-use rift_syntax::StaticCall;
+use rift_syntax::{RustAttribute, StaticCall};
 
 use super::{File, Namespaces, Target, Work};
 use crate::ModulePlacementInput;
@@ -68,9 +68,11 @@ impl LocalCrates {
                 }
             });
             if !matches!(edition, Some("2018" | "2021" | "2024"))
-                || files
-                    .get(root.as_str())
-                    .is_some_and(|file| file.document.source.contains("no_implicit_prelude"))
+                || files.get(root.as_str()).is_some_and(|file| {
+                    file.document
+                        .source
+                        .contains(RustAttribute::NoImplicitPrelude.as_str())
+                })
             {
                 continue;
             }
@@ -123,7 +125,11 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         let target = dependencies.get(head)?.as_ref()?;
-        if file.document.source.contains("no_implicit_prelude") {
+        if file
+            .document
+            .source
+            .contains(RustAttribute::NoImplicitPrelude.as_str())
+        {
             return None;
         }
         head.clone_from(target);

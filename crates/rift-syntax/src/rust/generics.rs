@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::{RustGrammarSyntaxKind as K, RustSymbolKind};
 use rift_core::ReferenceRole;
 
 use crate::{ByteRange, StaticFacts, StaticRustGenericReference, SyntaxElement, SyntaxSymbol};
@@ -69,24 +70,33 @@ fn reference_kind(
     parent: &str,
     types: &BTreeSet<ByteRange>,
 ) -> Option<(&'static str, ReferenceRole)> {
-    match element.kind {
-        "type_identifier" if types.contains(&element.range) => {
-            Some(("type_parameter", ReferenceRole::Type))
-        }
-        "identifier" if parent == "array_type" => Some(("const_parameter", ReferenceRole::Read)),
-        "lifetime"
-            if matches!(
-                parent,
-                "reference_type"
-                    | "type_arguments"
-                    | "trait_bounds"
-                    | "where_predicate"
-                    | "bounded_type"
-            ) =>
-        {
-            Some(("lifetime_parameter", ReferenceRole::Type))
-        }
-        _ => None,
+    // Runs for every recorded element: single-kind compares, no full kind parse.
+    let kind = element.kind;
+    if K::TypeIdentifier.matches(kind) {
+        types
+            .contains(&element.range)
+            .then_some((RustSymbolKind::TypeParameter.as_str(), ReferenceRole::Type))
+    } else if K::Identifier.matches(kind) {
+        K::ArrayType
+            .matches(parent)
+            .then_some((RustSymbolKind::ConstParameter.as_str(), ReferenceRole::Read))
+    } else if K::Lifetime.matches(kind) {
+        matches!(
+            K::parse(parent),
+            Some(
+                K::ReferenceType
+                    | K::TypeArguments
+                    | K::TraitBounds
+                    | K::WherePredicate
+                    | K::BoundedType
+            )
+        )
+        .then_some((
+            RustSymbolKind::LifetimeParameter.as_str(),
+            ReferenceRole::Type,
+        ))
+    } else {
+        None
     }
 }
 
@@ -103,29 +113,34 @@ fn binding(
         if let Some(range) = bindings.get(&(index, kind, name)) {
             return Some(*range);
         }
-        match item.kind {
-            "function_item"
-            | "function_signature_item"
-            | "associated_type"
-            | "type_item"
-            | "const_item" => {
+        match K::parse(item.kind) {
+            Some(
+                K::FunctionItem
+                | K::FunctionSignatureItem
+                | K::AssociatedType
+                | K::TypeItem
+                | K::ConstItem,
+            ) => {
                 let list = elements.get(item.parent?)?;
-                if list.kind != "declaration_list"
-                    || !matches!(elements.get(list.parent?)?.kind, "impl_item" | "trait_item")
+                if !K::DeclarationList.matches(list.kind)
+                    || !(K::ImplItem.matches(elements.get(list.parent?)?.kind)
+                        || K::TraitItem.matches(elements.get(list.parent?)?.kind))
                 {
                     return None;
                 }
             }
-            "impl_item"
-            | "struct_item"
-            | "enum_item"
-            | "union_item"
-            | "trait_item"
-            | "mod_item"
-            | "static_item"
-            | "for_lifetimes"
-            | "higher_ranked_trait_bound"
-            | "block" => return None,
+            Some(
+                K::ImplItem
+                | K::StructItem
+                | K::EnumItem
+                | K::UnionItem
+                | K::TraitItem
+                | K::ModItem
+                | K::StaticItem
+                | K::ForLifetimes
+                | K::HigherRankedTraitBound
+                | K::Block,
+            ) => return None,
             _ => {}
         }
         parent = item.parent;

@@ -1,5 +1,6 @@
 //! Resolve the callback type written for a member assignment's object literal.
 
+use rift_syntax::EcmaScriptNodeKind;
 use rift_syntax::{ByteRange, StaticMemberCallback, SyntaxSymbol};
 
 use super::{File, Index, Work};
@@ -72,7 +73,7 @@ fn contextual_property<'source>(
         if !body.encloses(symbol.item_range) {
             continue;
         }
-        if symbol.syntax_element_kind != Some("property_signature")
+        if symbol.syntax_element_kind != Some(EcmaScriptNodeKind::PropertySignature.as_str())
             || found.replace(symbol).is_some()
         {
             return None;

@@ -1,0 +1,369 @@
+//! Text vocabulary shared by ECMAScript (JavaScript, TypeScript, TSX) syntax
+//! extraction and resolution. Each enum is the only place its spellings are
+//! written.
+
+/// Sorts vocabulary tables during constant evaluation, before any lookup runs.
+const fn sorted_text_table<T: Copy, const N: usize>(mut table: [(&str, T); N]) -> [(&str, T); N] {
+    let mut i = 1;
+    while i < N {
+        let mut j = i;
+        while j > 0 && text_less(table[j].0, table[j - 1].0) {
+            table.swap(j, j - 1);
+            j -= 1;
+        }
+        i += 1;
+    }
+    let mut i = 1;
+    while i < N {
+        assert!(
+            text_less(table[i - 1].0, table[i].0),
+            "duplicate ECMAScript spelling"
+        );
+        i += 1;
+    }
+    table
+}
+
+const fn text_less(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let mut i = 0;
+    while i < left.len() && i < right.len() {
+        if left[i] != right[i] {
+            return left[i] < right[i];
+        }
+        i += 1;
+    }
+    left.len() < right.len()
+}
+
+macro_rules! text_enum {
+    ($(#[$meta:meta])* $name:ident, $test:ident { $($variant:ident => $text:literal,)* }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum $name {
+            $(
+                #[doc = concat!("`", $text, "`.")]
+                $variant,
+            )*
+        }
+
+        impl $name {
+            /// The spelling used in ECMAScript source or the pinned grammars.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text,)*
+                }
+            }
+
+            /// Recognizes only spellings represented by this vocabulary.
+            pub fn parse(text: &str) -> Option<Self> {
+                const TABLE: &[(&str, $name)] = &sorted_text_table([
+                    $(($text, $name::$variant),)*
+                ]);
+                TABLE.binary_search_by_key(&text, |&(spelling, _)| spelling)
+                    .ok()
+                    .map(|index| TABLE[index].1)
+            }
+
+            /// Whether `text` is exactly this spelling; one string compare.
+            #[inline]
+            pub fn matches(self, text: &str) -> bool {
+                text == self.as_str()
+            }
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn $test() {
+            $(
+                assert_eq!($name::parse($name::$variant.as_str()), Some($name::$variant));
+                assert!($name::$variant.matches($text));
+            )*
+            assert_eq!($name::parse(""), None);
+            assert_eq!($name::parse("unknown_ecmascript_text"), None);
+        }
+    };
+}
+
+text_enum! {
+    /// ECMAScript keywords and recognized language terms.
+    EcmaScriptKeyword, ecmascript_keywords_round_trip {
+        For => "for",
+        Export => "export",
+        Never => "never",
+        In => "in",
+        Out => "out",
+        Extends => "extends",
+        Import => "import",
+        This => "this",
+        Super => "super",
+        Static => "static",
+        Async => "async",
+        Default => "default",
+        Get => "get",
+        True => "true",
+        False => "false",
+        Const => "const",
+        Null => "null",
+    }
+}
+
+text_enum! {
+    /// Well-known ECMAScript names and exact standard constructs recognized by resolution.
+    EcmaScriptWellKnownName, ecmascript_well_known_names_round_trip {
+        Commonjs => "commonjs",
+        Undefined => "undefined",
+        Module => "module",
+        Exports => "exports",
+        Require => "require",
+        Constructor => "constructor",
+        FunctionType => "Function",
+        ArrayType => "Array",
+        ReadonlyArray => "ReadonlyArray",
+        Partial => "Partial",
+        Readonly => "Readonly",
+        Required => "Required",
+        ModuleExports => "module.exports",
+        Object => "Object",
+        ObjectDefineProperty => "Object.defineProperty",
+        ObjectAssign => "Object.assign",
+        Prototype => "prototype",
+        Proto => "__proto__",
+        EsModule => "__esModule",
+        Eval => "eval",
+        Arguments => "arguments",
+        ExportStar => "__exportStar",
+        Export => "__export",
+        Value => "value",
+        Name => "name",
+        Length => "length",
+        Caller => "caller",
+        Dirname => "__dirname",
+        Filename => "__filename",
+        Global => "global",
+        ModuleExportsDefault => "module.exports.default",
+        ExportsDefault => "exports.default",
+        QuotedEsModule => "\"__esModule\"",
+        SingleQuotedEsModule => "'__esModule'",
+    }
+}
+
+text_enum! {
+    /// Tree-sitter node kinds of the pinned JavaScript and TypeScript grammars
+    /// that resolution compares by name.
+    EcmaScriptNodeKind, ecmascript_node_kinds_round_trip {
+        Await => "await",
+        AwaitExpression => "await_expression",
+        CallSignature => "call_signature",
+        ConstructSignature => "construct_signature",
+        ConstructorType => "constructor_type",
+        ForStatement => "for_statement",
+        Get => "get",
+        ImportSpecifier => "import_specifier",
+        IndexTypeQuery => "index_type_query",
+        LiteralType => "literal_type",
+        LookupType => "lookup_type",
+        MetaProperty => "meta_property",
+        NamespaceImport => "namespace_import",
+        NestedTypeIdentifier => "nested_type_identifier",
+        PredefinedType => "predefined_type",
+        PrivatePropertyIdentifier => "private_property_identifier",
+        ReadonlyType => "readonly_type",
+        SwitchBody => "switch_body",
+        TypeQuery => "type_query",
+        Unknown => "unknown",
+        Any => "any",
+        Dot => ".",
+        Semicolon => ";",
+        LogicalAnd => "&&",
+        Error => "ERROR",
+        Comma => ",",
+        OpenBrace => "{",
+        CloseBrace => "}",
+        TemplateSubstitution => "${",
+        LessThan => "<",
+        Typeof => "typeof",
+        GlobalNamespace => "global_namespace",
+        Function => "function",
+        WithStatement => "with_statement",
+        This => "this",
+        Super => "super",
+        NewExpression => "new_expression",
+        InternalModule => "internal_module",
+        Default => "default",
+        ClassDeclaration => "class_declaration",
+        Module => "module",
+        PublicFieldDefinition => "public_field_definition",
+        AmbientDeclaration => "ambient_declaration",
+        LexicalDeclaration => "lexical_declaration",
+        VariableDeclaration => "variable_declaration",
+        OptionalParameter => "optional_parameter",
+        ShorthandPropertyIdentifierPattern => "shorthand_property_identifier_pattern",
+        SubscriptExpression => "subscript_expression",
+        AugmentedAssignmentExpression => "augmented_assignment_expression",
+        UpdateExpression => "update_expression",
+        GeneratorFunction => "generator_function",
+        GeneratorFunctionDeclaration => "generator_function_declaration",
+        ImportClause => "import_clause",
+        CatchClause => "catch_clause",
+        ForInStatement => "for_in_statement",
+        ParenthesizedType => "parenthesized_type",
+        Import => "import",
+        TypeAnnotation => "type_annotation",
+        IntersectionType => "intersection_type",
+        UnionType => "union_type",
+        AbstractClassDeclaration => "abstract_class_declaration",
+        InterfaceDeclaration => "interface_declaration",
+        ArrayPattern => "array_pattern",
+        AssignmentPattern => "assignment_pattern",
+        AccessibilityModifier => "accessibility_modifier",
+        OverrideModifier => "override_modifier",
+        Readonly => "readonly",
+        MethodSignature => "method_signature",
+        AbstractMethodSignature => "abstract_method_signature",
+        FieldDefinition => "field_definition",
+        TypeArguments => "type_arguments",
+        Type => "type",
+        ExtendsTypeClause => "extends_type_clause",
+        ElseClause => "else_clause",
+        ArrayType => "array_type",
+        ObjectAssignmentPattern => "object_assignment_pattern",
+        EnumAssignment => "enum_assignment",
+        EnumBody => "enum_body",
+        Class => "class",
+        EnumDeclaration => "enum_declaration",
+        FunctionType => "function_type",
+        InterfaceBody => "interface_body",
+        ExportSpecifier => "export_specifier",
+        NamespaceExport => "namespace_export",
+        Decorator => "decorator",
+        HtmlComment => "html_comment",
+        JsxElement => "jsx_element",
+        JsxSelfClosingElement => "jsx_self_closing_element",
+        Arguments => "arguments",
+        Array => "array",
+        ArrowFunction => "arrow_function",
+        AsExpression => "as_expression",
+        TypeAssertion => "type_assertion",
+        SatisfiesExpression => "satisfies_expression",
+        NonNullExpression => "non_null_expression",
+        AssignmentExpression => "assignment_expression",
+        BinaryExpression => "binary_expression",
+        CallExpression => "call_expression",
+        ClassBody => "class_body",
+        ClassStaticBlock => "class_static_block",
+        Comment => "comment",
+        ComputedPropertyName => "computed_property_name",
+        ConditionalType => "conditional_type",
+        ExportClause => "export_clause",
+        ExportStatement => "export_statement",
+        ExpressionStatement => "expression_statement",
+        FormalParameters => "formal_parameters",
+        FunctionDeclaration => "function_declaration",
+        FunctionExpression => "function_expression",
+        FunctionSignature => "function_signature",
+        GenericType => "generic_type",
+        Identifier => "identifier",
+        IfStatement => "if_statement",
+        ImportStatement => "import_statement",
+        IndexSignature => "index_signature",
+        InferType => "infer_type",
+        MappedTypeClause => "mapped_type_clause",
+        MemberExpression => "member_expression",
+        MethodDefinition => "method_definition",
+        Number => "number",
+        Object => "object",
+        ObjectPattern => "object_pattern",
+        ObjectType => "object_type",
+        Pair => "pair",
+        PairPattern => "pair_pattern",
+        ParenthesizedExpression => "parenthesized_expression",
+        Program => "program",
+        PropertyIdentifier => "property_identifier",
+        PropertySignature => "property_signature",
+        RequiredParameter => "required_parameter",
+        RestPattern => "rest_pattern",
+        ReturnStatement => "return_statement",
+        ShorthandPropertyIdentifier => "shorthand_property_identifier",
+        SpreadElement => "spread_element",
+        StatementBlock => "statement_block",
+        String => "string",
+        StringFragment => "string_fragment",
+        TernaryExpression => "ternary_expression",
+        TypeAliasDeclaration => "type_alias_declaration",
+        TypeIdentifier => "type_identifier",
+        TypeParameter => "type_parameter",
+        TypeParameters => "type_parameters",
+        UnaryExpression => "unary_expression",
+        VariableDeclarator => "variable_declarator",
+    }
+}
+
+text_enum! {
+    /// Language names of the ECMAScript family as syntax facts carry them.
+    EcmaScriptLanguage, ecmascript_languages_round_trip {
+        JavaScript => "javascript",
+        TypeScript => "typescript",
+        Tsx => "tsx",
+    }
+}
+
+text_enum! {
+    /// `JSDoc` tags interpreted by static resolution.
+    EcmaScriptDocTag, ecmascript_doc_tags_round_trip {
+        Typedef => "typedef",
+        Type => "type",
+        Param => "param",
+        Arg => "arg",
+        Argument => "argument",
+        Returns => "returns",
+        Return => "return",
+    }
+}
+
+text_enum! {
+    /// Provider kinds of synthesized ECMAScript parameters.
+    EcmaScriptSyntheticKind, ecmascript_synthetic_kinds_round_trip {
+        Parameter => "value_parameter",
+        CallbackParameter => "callback_parameter",
+        TypedArgumentCallbackParameter => "typescript_argument_callback_parameter",
+        CallbackPatternParameter => "javascript_callback_pattern_parameter",
+        OverloadParameter => "overload_parameter",
+        MethodParameter => "method_parameter",
+        SignatureParameter => "typescript_signature_parameter",
+        ScopedFunctionParameter => "javascript_scoped_function_parameter",
+        TypeParameter => "typescript_type_parameter",
+        MappedTypeParameter => "typescript_mapped_type_parameter",
+        FunctionTypeParameter => "typescript_function_type_parameter",
+        SignatureTypeParameter => "typescript_signature_type_parameter",
+        InferenceParameter => "typescript_inference_type_parameter",
+        DeclaredSignatureTypeParameter => "typescript_declared_signature_type_parameter",
+        MethodTypeParameter => "typescript_method_type_parameter",
+        CallableTypeParameter => "typescript_callable_type_parameter",
+        CallableTypeRestParameter => "typescript_callable_type_rest_parameter",
+        CallableTypePatternParameter => "typescript_callable_type_pattern_parameter",
+        IndexSignatureParameter => "typescript_index_signature_parameter",
+        WrappedParameter => "javascript_wrapped_parameter",
+        ArrowWrappedParameter => "javascript_arrow_wrapped_parameter",
+        DestructuredParameter => "javascript_destructured_parameter",
+        TypedDestructuredParameter => "typescript_destructured_parameter",
+        ShorthandParameter => "javascript_shorthand_parameter",
+    }
+}
+
+text_enum! {
+    /// Exact ECMAScript tokens and token sequences recognized in source text.
+    EcmaScriptToken, ecmascript_tokens_round_trip {
+        VoidZero => "void 0",
+        Zero => "0",
+        Star => "*",
+        Spread => "...",
+        Arrow => "=>",
+        ArraySuffix => "[]",
+        JsDocOpen => "/**",
+        BlockCommentClose => "*/",
+        Equals => "=",
+        QuestionMark => "?",
+    }
+}

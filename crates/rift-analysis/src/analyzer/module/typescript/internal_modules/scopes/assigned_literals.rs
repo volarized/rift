@@ -1,5 +1,6 @@
 //! Places literal bodies written in assignments to checked local object members.
 
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptToken};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolFqdn;
@@ -63,7 +64,7 @@ pub(super) fn array_owners<'source>(
                     end: holder.start,
                 },
             )?;
-            if operator.trim() != "=" {
+            if operator.trim() != EcmaScriptToken::Equals.as_str() {
                 return None;
             }
             let (_, owner) = callables.resolve(target.range.start, holder.end)?;
@@ -72,7 +73,7 @@ pub(super) fn array_owners<'source>(
             let receiver_name = text(source, target.receiver)?;
             let receiver_bindings = bindings.get(receiver_name)?;
             let receiver_writes = writes.get(receiver_name).map(Vec::as_slice);
-            if owner.syntax_element_kind == Some("function_declaration")
+            if owner.syntax_element_kind == Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
                 && checked_binding(owner, target.range, receiver_bindings).is_some_and(|binding| {
                     unchecked.permits(target.range, binding.scope)
                         && receiver_writes.is_none_or(|writes| {
@@ -85,7 +86,7 @@ pub(super) fn array_owners<'source>(
             let receiver = *declarations
                 .get(format!("{}.{receiver_name}", owner.qualified_name).as_str())?
                 .as_ref()?;
-            if receiver.syntax_element_kind != Some("variable_declarator")
+            if receiver.syntax_element_kind != Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
                 || !anchors.contains_key(&receiver.qualified_name)
                 || !checked_receiver(receiver, target.range, receiver_bindings, receiver_writes)
             {
@@ -167,7 +168,7 @@ pub(super) fn local_assignment_owners<'source>(
                     },
                 )?
                 .trim()
-                    != "="
+                    != EcmaScriptToken::Equals.as_str()
             {
                 return None;
             }
@@ -190,7 +191,8 @@ pub(super) fn local_assignment_owners<'source>(
             let declaration = declarations
                 .get(format!("{}.{name}", owner.qualified_name).as_str())?
                 .as_ref()?;
-            (declaration.syntax_element_kind == Some("variable_declarator")
+            (declaration.syntax_element_kind
+                == Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
                 && anchors.contains_key(&declaration.qualified_name)
                 && checked_receiver(declaration, target, bindings.get(name)?, None))
             .then_some((body, owner.qualified_name.as_str()))
@@ -259,7 +261,7 @@ fn direct_member(source: &str, member: &StaticMember) -> bool {
                 end: name.start,
             },
         )
-        .is_some_and(|separator| separator.trim() == ".")
+        .is_some_and(|separator| separator.trim() == EcmaScriptNodeKind::Dot.as_str())
 }
 
 fn checked_receiver(

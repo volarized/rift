@@ -1,5 +1,6 @@
 //! Physical local owners of literal properties written by a direct assignment.
 
+use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind, EcmaScriptToken};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::{identity::SymbolFqdn, read::SymbolKind};
@@ -17,7 +18,7 @@ pub(super) fn place(
     anchors: &BTreeMap<String, SymbolFqdn>,
     scoped: &mut ScopedIdentityAnchors,
 ) {
-    if file.syntax.language().name != "javascript"
+    if file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
         || file.syntax.has_errors()
         || file.syntax.left_out_declaration_count() != 0
     {
@@ -67,12 +68,12 @@ pub(super) fn place(
             continue;
         };
         if property.container.is_some()
-            || property.kind != "property"
+            || property.kind != EcmaScriptSymbolKind::Property.as_str()
             || property.kinds.contains(&SymbolKind::Public)
-            || !matches!(
-                property.syntax_element_kind,
-                Some("pair" | "shorthand_property_identifier")
-            )
+            || !property.syntax_element_kind.is_some_and(|kind| {
+                EcmaScriptNodeKind::Pair.matches(kind)
+                    || EcmaScriptNodeKind::ShorthandPropertyIdentifier.matches(kind)
+            })
             || property.name.starts_with('[')
             || name != property.name
             || (key != property.name
@@ -147,8 +148,8 @@ fn assigned_literal_owners(
         .symbols()
         .iter()
         .filter_map(|symbol| {
-            (symbol.syntax_element_kind == Some("variable_declarator")
-                && symbol.kind == "variable"
+            (symbol.syntax_element_kind == Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
+                && symbol.kind == EcmaScriptSymbolKind::Variable.as_str()
                 && symbol.body_range.is_none()
                 && !symbol.kinds.contains(&SymbolKind::Public))
             .then_some((symbol.name_range?, symbol))
@@ -181,7 +182,7 @@ fn written_assigned_named_function(
     writes: &BTreeSet<u64>,
 ) -> bool {
     let checked = || {
-        let body = text(source, function)?.strip_prefix("function")?;
+        let body = text(source, function)?.strip_prefix(EcmaScriptNodeKind::Function.as_str())?;
         if !body.starts_with(char::is_whitespace) {
             return None;
         }
@@ -201,8 +202,8 @@ fn written_assigned_named_function(
             && characters.all(|character| {
                 character.is_ascii_alphanumeric() || matches!(character, b'_' | b'$')
             })
-            && operator.trim() == "=")
-            .then_some(())
+            && operator.trim() == EcmaScriptToken::Equals.as_str())
+        .then_some(())
     };
     checked().is_some()
 }

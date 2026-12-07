@@ -7,7 +7,7 @@ use get_size2::{GetSize, GetSizeTracker};
 use rift_core::{LoopBudget, ProjectPath};
 use rift_protocol::read::SymbolKind;
 use rift_protocol::{retained_arc_material, retained_map_material};
-use rift_syntax::{ByteRange, StaticBindingKind};
+use rift_syntax::{ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind};
 
 use super::{Binding, File, Namespaces, Target, Work, insert, is_type_binding};
 
@@ -87,7 +87,9 @@ impl Imports {
         aliases: Vec<(&[String], Target<'source>)>,
     ) {
         for (path, target) in aliases {
-            if target.symbol.kinds.contains(&SymbolKind::Type) || target.symbol.kind == "module" {
+            if target.symbol.kinds.contains(&SymbolKind::Type)
+                || RustSymbolKind::Module.matches(target.symbol.kind)
+            {
                 insert(&mut namespaces.types, path.to_vec(), target);
             } else {
                 insert(&mut namespaces.values, path.to_vec(), target);
@@ -196,16 +198,25 @@ impl Imports {
                 // crate, as `std`, `core` and `alloc` do (the extern prelude).
                 let external = parts.first().is_some_and(|head| {
                     matches!(*head, "std" | "core" | "alloc")
-                        || (!matches!(*head, "crate" | "self" | "super") && parts.len() > 1 && {
-                            let mut local = module.clone();
-                            local.push((*head).to_owned());
-                            !namespaces.types.contains_key(&local)
-                                && !namespaces.values.contains_key(&local)
-                                && matches!(
-                                    file.binding(head, imported.range.start, is_type_binding, work),
-                                    Binding::Missing
-                                )
-                        })
+                        || (!(RustKeyword::Crate.matches(head)
+                            || RustKeyword::SelfValue.matches(head)
+                            || RustKeyword::Super.matches(head))
+                            && parts.len() > 1
+                            && {
+                                let mut local = module.clone();
+                                local.push((*head).to_owned());
+                                !namespaces.types.contains_key(&local)
+                                    && !namespaces.values.contains_key(&local)
+                                    && matches!(
+                                        file.binding(
+                                            head,
+                                            imported.range.start,
+                                            is_type_binding,
+                                            work
+                                        ),
+                                        Binding::Missing
+                                    )
+                            })
                 });
                 let target = if external {
                     parts.iter().map(|part| (*part).to_owned()).collect()
@@ -258,7 +269,7 @@ impl Imports {
                 };
                 // A declaration in a module only an inactive or unknown configuration
                 // admits is never an alias endpoint.
-                if symbol.kind == "impl_item"
+                if RustSymbolKind::Impl.matches(symbol.kind)
                     || file.conditional(symbol.item_range, work)
                     || namespaces
                         .module_at(file.document.path.as_str(), symbol.item_range.start, work)

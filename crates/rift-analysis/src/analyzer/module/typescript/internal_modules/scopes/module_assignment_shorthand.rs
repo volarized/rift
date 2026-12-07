@@ -1,5 +1,6 @@
 //! Placement of shorthand written to an earlier module variable.
 
+use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolFqdn;
@@ -25,7 +26,7 @@ impl<'source> FileScopes<'source> {
         let Some(facts) = file.syntax.static_facts().filter(|facts| {
             !facts.assigned_objects().is_empty()
                 && !withheld.is_empty()
-                && file.syntax.language().name == "javascript"
+                && file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
         }) else {
@@ -52,7 +53,8 @@ impl<'source> FileScopes<'source> {
                 let member = self.body_members.get(&property.item_range)?;
                 (is_plain_variable(local)
                     && local.body_range.is_some()
-                    && property.syntax_element_kind == Some("shorthand_property_identifier")
+                    && property.syntax_element_kind
+                        == Some(EcmaScriptNodeKind::ShorthandPropertyIdentifier.as_str())
                     && ordinary_private_property(property, file.source)
                     && local.item_range.end <= member.body.start)
                     .then_some((name, *local, *property, *assigned.get(&member.body)?))
@@ -77,7 +79,8 @@ impl<'source> FileScopes<'source> {
             else {
                 continue;
             };
-            if callable.syntax_element_kind != Some("function_declaration")
+            if callable.syntax_element_kind
+                != Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
                 || !callable
                     .body_range
                     .is_some_and(|body| body.encloses(write.block))
@@ -257,7 +260,7 @@ fn checked_at<'facts>(
 }
 
 fn is_plain_variable(symbol: &SyntaxSymbol) -> bool {
-    symbol.syntax_element_kind == Some("variable_declarator")
+    symbol.syntax_element_kind == Some(EcmaScriptNodeKind::VariableDeclarator.as_str())
         && private_variable_declaration(symbol)
 }
 

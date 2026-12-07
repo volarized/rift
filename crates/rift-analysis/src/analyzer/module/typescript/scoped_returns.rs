@@ -1,5 +1,6 @@
 //! Physical return ownership for separately placed private functions.
 
+use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::{identity::SymbolFqdn, read::SymbolKind};
@@ -19,7 +20,7 @@ pub(super) fn place(
     anchors: &BTreeMap<String, SymbolFqdn>,
     scoped: &mut ScopedIdentityAnchors,
 ) {
-    if file.syntax.language().name != "javascript"
+    if file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
         || file.syntax.has_errors()
         || file.syntax.left_out_declaration_count() != 0
     {
@@ -87,7 +88,7 @@ pub(super) fn place(
             .or_default()
             .insert(property.declaration_ordinal, id);
         if let Some(body) = property.body_range
-            && property.syntax_element_kind == Some("pair")
+            && property.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str())
             && property.item_range.encloses(body)
             && text(file.source, body)
                 .is_some_and(|value| value.starts_with('{') && value.ends_with('}'))
@@ -114,7 +115,7 @@ fn checked_returns<'source>(
         .symbols()
         .iter()
         .filter_map(|symbol| {
-            if symbol.syntax_element_kind != Some("function_declaration")
+            if symbol.syntax_element_kind != Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
                 || !symbol.kinds.contains(&SymbolKind::Callable)
                 || symbol.kinds.contains(&SymbolKind::Public)
             {
@@ -162,11 +163,11 @@ pub(super) fn checked_returned_bodies(facts: &StaticFacts) -> BTreeMap<ByteRange
 }
 
 fn authored_property(source: &str, property: &SyntaxSymbol) -> bool {
-    property.kind == "property"
-        && matches!(
-            property.syntax_element_kind,
-            Some("pair" | "shorthand_property_identifier")
-        )
+    property.kind == EcmaScriptSymbolKind::Property.as_str()
+        && property.syntax_element_kind.is_some_and(|kind| {
+            EcmaScriptNodeKind::Pair.matches(kind)
+                || EcmaScriptNodeKind::ShorthandPropertyIdentifier.matches(kind)
+        })
         && !property.name.starts_with('[')
         && property.name_range.is_some_and(|name| {
             text(source, name) == Some(property.name.as_str())

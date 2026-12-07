@@ -17,11 +17,13 @@ use crate::failure::{RiftError, invalid_query};
 use crate::provider::{SOURCE_BYTES_MAX_DEFAULT, SyntaxLimits, SyntaxProvider, SyntaxSource};
 
 mod generics;
+mod keywords;
 pub(crate) mod local_bindings;
+pub use keywords::{RustAttribute, RustKeyword};
 
 /// Rust declaration kind emitted by the Tree-sitter provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::VariantArray)]
-enum RustSymbolKind {
+pub enum RustSymbolKind {
     /// Function or method.
     Function,
     /// Structure.
@@ -56,6 +58,8 @@ enum RustSymbolKind {
     Closure,
     /// A value bound by an ordinary let statement.
     LocalBinding,
+    /// A local binding with an explicit modifier.
+    ExplicitLocalBinding,
     /// A declaration at an authored shorthand field pattern.
     ShorthandBinding,
     /// A value parameter named in a function's signature.
@@ -70,7 +74,9 @@ enum RustSymbolKind {
 
 impl RustSymbolKind {
     /// The kind word this declaration kind carries on the wire.
-    const fn word(self) -> &'static str {
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Function => "function",
             Self::Struct => "struct",
@@ -88,13 +94,30 @@ impl RustSymbolKind {
             Self::AssociatedType => "associated_type",
             Self::Impl => "impl_item",
             Self::Closure => "let_declaration",
-            Self::LocalBinding => local_bindings::KIND,
-            Self::ShorthandBinding => local_bindings::SHORTHAND_KIND,
-            Self::ParameterBinding => local_bindings::PARAMETER_KIND,
+            Self::LocalBinding => "local_binding",
+            Self::ExplicitLocalBinding => "explicit_local_binding",
+            Self::ShorthandBinding => "shorthand_binding",
+            Self::ParameterBinding => "parameter_binding",
             Self::TypeParameter => "type_parameter",
             Self::LifetimeParameter => "lifetime_parameter",
             Self::ConstParameter => "const_parameter",
         }
+    }
+
+    /// Parses a declaration kind carried on the wire.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::VARIANTS
+            .iter()
+            .copied()
+            .find(|kind| kind.matches(text))
+    }
+
+    /// Compares one declaration kind without classifying unrelated text.
+    #[must_use]
+    #[inline]
+    pub fn matches(self, text: &str) -> bool {
+        self.as_str() == text
     }
 
     /// Portable kinds for this kind, before visibility adds `Public`.
@@ -113,7 +136,11 @@ impl RustSymbolKind {
             Self::TypeAlias => vec![SymbolKind::Type, SymbolKind::Alias],
             Self::Module => vec![SymbolKind::Namespace, SymbolKind::Module],
             Self::Macro => vec![SymbolKind::Macro],
-            Self::Constant | Self::Static | Self::LocalBinding | Self::ShorthandBinding => {
+            Self::Constant
+            | Self::Static
+            | Self::LocalBinding
+            | Self::ExplicitLocalBinding
+            | Self::ShorthandBinding => {
                 vec![SymbolKind::Value]
             }
             Self::ParameterBinding | Self::ConstParameter => {
@@ -145,6 +172,7 @@ impl RustSymbolKind {
             | Self::AssociatedType
             | Self::Closure
             | Self::LocalBinding
+            | Self::ExplicitLocalBinding
             | Self::ShorthandBinding
             | Self::ParameterBinding
             | Self::TypeParameter
@@ -160,109 +188,284 @@ impl RustSymbolKind {
 /// tree-sitter-rust 0.24.2 grammar. The grammar defines many more kinds;
 /// only the ones this module reads are listed, so conversion from an
 /// arbitrary kind string is fallible.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray)]
-enum RustGrammarSyntaxKind {
+macro_rules! grammar_kinds {
+    ($($(#[$doc:meta])* $variant:ident => $text:literal),+ $(,)?) => {
+        /// Tree-sitter Rust node kinds interpreted during resolution.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray)]
+        pub enum RustGrammarSyntaxKind {
+            $($(#[$doc])* $variant),+
+        }
+
+        impl RustGrammarSyntaxKind {
+            /// Returns the pinned grammar spelling.
+            #[must_use]
+            #[inline]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+
+            /// Parses a recognized node kind.
+            #[must_use]
+            pub fn parse(text: &str) -> Option<Self> {
+                match text { $($text => Some(Self::$variant),)+ _ => None }
+            }
+
+            /// Compares one kind without classifying unrelated text.
+            #[must_use]
+            #[inline]
+            pub fn matches(self, text: &str) -> bool {
+                self.as_str() == text
+            }
+        }
+    };
+}
+
+grammar_kinds! {
     /// `let_declaration` binding.
-    LetDeclaration,
+    LetDeclaration => "let_declaration",
     /// `parameter` in a function's parameter list.
-    Parameter,
+    Parameter => "parameter",
     /// Receiver parameter, including reference and lifetime forms.
-    SelfParameter,
+    SelfParameter => "self_parameter",
     /// Name the author wrote in a shorthand field of a struct pattern.
-    ShorthandFieldIdentifier,
+    ShorthandFieldIdentifier => "shorthand_field_identifier",
     /// Generic type parameter.
-    TypeParameter,
+    TypeParameter => "type_parameter",
     /// Generic lifetime parameter.
-    LifetimeParameter,
+    LifetimeParameter => "lifetime_parameter",
     /// Generic const parameter.
-    ConstParameter,
+    ConstParameter => "const_parameter",
     /// `closure_expression` value.
-    ClosureExpression,
+    ClosureExpression => "closure_expression",
     /// `const_item` declaration.
-    ConstItem,
+    ConstItem => "const_item",
     /// `enum_item` declaration.
-    EnumItem,
+    EnumItem => "enum_item",
     /// `enum_variant` inside an enum's variant list.
-    EnumVariant,
+    EnumVariant => "enum_variant",
     /// `function_item` declaration.
-    FunctionItem,
+    FunctionItem => "function_item",
     /// `function_signature_item`: a function without a body, in a trait or
     /// an `extern` block.
-    FunctionSignatureItem,
+    FunctionSignatureItem => "function_signature_item",
     /// `impl_item` block.
-    ImplItem,
+    ImplItem => "impl_item",
     /// `macro_definition` declaration.
-    MacroDefinition,
+    MacroDefinition => "macro_definition",
     /// `mod_item` declaration.
-    ModItem,
+    ModItem => "mod_item",
     /// `static_item` declaration.
-    StaticItem,
+    StaticItem => "static_item",
     /// `struct_item` declaration.
-    StructItem,
+    StructItem => "struct_item",
     /// `trait_item` declaration.
-    TraitItem,
+    TraitItem => "trait_item",
     /// `type_item` declaration.
-    TypeItem,
+    TypeItem => "type_item",
     /// Opaque type under an extern block.
-    ExternTypeItem,
+    ExternTypeItem => "extern_type_item",
     /// `visibility_modifier` marker on one declaration.
-    VisibilityModifier,
+    VisibilityModifier => "visibility_modifier",
     /// `field_declaration`: one named field.
-    FieldDeclaration,
+    FieldDeclaration => "field_declaration",
     /// `union_item` declaration.
-    UnionItem,
+    UnionItem => "union_item",
     /// `associated_type`: `type Unit;` inside a trait.
-    AssociatedType,
+    AssociatedType => "associated_type",
     /// `declaration_list`: the item list of a trait, an impl, or a module.
-    DeclarationList,
+    DeclarationList => "declaration_list",
     /// `field_declaration_list`: the named fields of a struct, union, or
     /// variant.
-    FieldDeclarationList,
+    FieldDeclarationList => "field_declaration_list",
     /// `enum_variant_list`: the variants of an enum.
-    EnumVariantList,
+    EnumVariantList => "enum_variant_list",
+    /// Grammar node `arguments`.
+    Arguments => "arguments",
+    /// Grammar node `assignment_expression`.
+    AssignmentExpression => "assignment_expression",
+    /// Grammar node `async_block`.
+    AsyncBlock => "async_block",
+    /// Grammar node `attribute_item`.
+    AttributeItem => "attribute_item",
+    /// Grammar node `block`.
+    Block => "block",
+    /// Grammar node `call_expression`.
+    CallExpression => "call_expression",
+    /// Grammar node `closure_parameters`.
+    ClosureParameters => "closure_parameters",
+    /// Grammar node `compound_assignment_expr`.
+    CompoundAssignmentExpr => "compound_assignment_expr",
+    /// Grammar node `const_block`.
+    ConstBlock => "const_block",
+    /// Grammar node `crate`.
+    Crate => "crate",
+    /// Grammar node `expression_statement`.
+    ExpressionStatement => "expression_statement",
+    /// Grammar node `extern_crate_declaration`.
+    ExternCrateDeclaration => "extern_crate_declaration",
+    /// Grammar node `field_expression`.
+    FieldExpression => "field_expression",
+    /// Grammar node `field_identifier`.
+    FieldIdentifier => "field_identifier",
+    /// Grammar node `field_initializer`.
+    FieldInitializer => "field_initializer",
+    /// Grammar node `field_pattern`.
+    FieldPattern => "field_pattern",
+    /// Grammar node `for_expression`.
+    ForExpression => "for_expression",
+    /// Grammar node `foreign_mod_item`.
+    ForeignModItem => "foreign_mod_item",
+    /// Grammar node `function_type`.
+    FunctionType => "function_type",
+    /// Grammar node `generic_function`.
+    GenericFunction => "generic_function",
+    /// Grammar node `generic_pattern`.
+    GenericPattern => "generic_pattern",
+    /// Grammar node `generic_type`.
+    GenericType => "generic_type",
+    /// Grammar node `identifier`.
+    Identifier => "identifier",
+    /// Grammar node `if_expression`.
+    IfExpression => "if_expression",
+    /// Grammar node `inner_attribute_item`.
+    InnerAttributeItem => "inner_attribute_item",
+    /// Grammar node `let_condition`.
+    LetCondition => "let_condition",
+    /// Grammar node `lifetime`.
+    Lifetime => "lifetime",
+    /// Grammar node `macro_invocation`.
+    MacroInvocation => "macro_invocation",
+    /// Grammar node `match_arm`.
+    MatchArm => "match_arm",
+    /// Grammar node `match_pattern`.
+    MatchPattern => "match_pattern",
+    /// Grammar node `mutable_specifier`.
+    MutableSpecifier => "mutable_specifier",
+    /// Grammar node `or_pattern`.
+    OrPattern => "or_pattern",
+    /// Grammar node `ordered_field_declaration_list`.
+    OrderedFieldDeclarationList => "ordered_field_declaration_list",
+    /// Grammar node `parameters`.
+    Parameters => "parameters",
+    /// Grammar node `reference_type`.
+    ReferenceType => "reference_type",
+    /// Grammar node `removed_trait_bound`.
+    RemovedTraitBound => "removed_trait_bound",
+    /// Grammar node `return_expression`.
+    ReturnExpression => "return_expression",
+    /// Grammar node `scoped_identifier`.
+    ScopedIdentifier => "scoped_identifier",
+    /// Grammar node `scoped_type_identifier`.
+    ScopedTypeIdentifier => "scoped_type_identifier",
+    /// Grammar node `scoped_use_list`.
+    ScopedUseList => "scoped_use_list",
+    /// Grammar node `self`.
+    SelfValue => "self",
+    /// Grammar node `shorthand_field_initializer`.
+    ShorthandFieldInitializer => "shorthand_field_initializer",
+    /// Grammar node `source_file`.
+    SourceFile => "source_file",
+    /// Grammar node `struct_expression`.
+    StructExpression => "struct_expression",
+    /// Grammar node `struct_pattern`.
+    StructPattern => "struct_pattern",
+    /// Grammar node `super`.
+    Super => "super",
+    /// Grammar node `tuple_struct_pattern`.
+    TupleStructPattern => "tuple_struct_pattern",
+    /// Grammar node `tuple_type`.
+    TupleType => "tuple_type",
+    /// Grammar node `type_identifier`.
+    TypeIdentifier => "type_identifier",
+    /// Grammar node `type_parameters`.
+    TypeParameters => "type_parameters",
+    /// Grammar node `unit_type`.
+    UnitType => "unit_type",
+    /// Grammar node `use_as_clause`.
+    UseAsClause => "use_as_clause",
+    /// Grammar node `use_declaration`.
+    UseDeclaration => "use_declaration",
+    /// Grammar node `use_list`.
+    UseList => "use_list",
+    /// Grammar node `use_wildcard`.
+    UseWildcard => "use_wildcard",
+    /// Grammar node `where_predicate`.
+    WherePredicate => "where_predicate",
+    /// Grammar node `binary_expression`.
+    BinaryExpression => "binary_expression",
+    /// Grammar node `unary_expression`.
+    UnaryExpression => "unary_expression",
+    /// Grammar node `reference_expression`.
+    ReferenceExpression => "reference_expression",
+    /// Grammar node `parenthesized_expression`.
+    ParenthesizedExpression => "parenthesized_expression",
+    /// A cast using the `as` operator.
+    TypeCastExpression => "type_cast_expression",
+    /// Grammar node `tuple_expression`.
+    TupleExpression => "tuple_expression",
+    /// Grammar node `array_expression`.
+    ArrayExpression => "array_expression",
+    /// Grammar node `index_expression`.
+    IndexExpression => "index_expression",
+    /// Grammar node `try_expression`.
+    TryExpression => "try_expression",
+    /// Grammar node `await_expression`.
+    AwaitExpression => "await_expression",
+    /// An array type.
+    ArrayType => "array_type",
+    /// Grammar node `type_arguments`.
+    TypeArguments => "type_arguments",
+    /// Grammar node `trait_bounds`.
+    TraitBounds => "trait_bounds",
+    /// Grammar node `bounded_type`.
+    BoundedType => "bounded_type",
+    /// Grammar node `for_lifetimes`.
+    ForLifetimes => "for_lifetimes",
+    /// Grammar node `higher_ranked_trait_bound`.
+    HigherRankedTraitBound => "higher_ranked_trait_bound",
+    /// Grammar node `attribute`.
+    Attribute => "attribute",
+    /// Grammar node `token_tree`.
+    TokenTree => "token_tree",
+    /// Grammar node `string_literal`.
+    StringLiteral => "string_literal",
+    /// Grammar node `raw_string_literal`.
+    RawStringLiteral => "raw_string_literal",
+    /// Grammar node `string_content`.
+    StringContent => "string_content",
+    /// Grammar node `metavariable`.
+    Metavariable => "metavariable",
+    /// Grammar node `token_repetition`.
+    TokenRepetition => "token_repetition",
+    /// Grammar node `line_comment`.
+    LineComment => "line_comment",
+    /// Grammar node `block_comment`.
+    BlockComment => "block_comment",
+    /// Grammar node `(`.
+    OpenParen => "(",
+    /// Grammar node `)`.
+    CloseParen => ")",
+    /// Grammar node `:`.
+    Colon => ":",
+    /// An assignment token.
+    Equals => "=",
+    /// A statement terminator.
+    Semicolon => ";",
+    /// A separator in a tuple type.
+    Comma => ",",
 }
 
 impl RustGrammarSyntaxKind {
-    /// Returns grammar spelling from tree-sitter-rust `node-types.json`.
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::LetDeclaration => "let_declaration",
-            Self::Parameter => "parameter",
-            Self::SelfParameter => "self_parameter",
-            Self::ShorthandFieldIdentifier => "shorthand_field_identifier",
-            Self::TypeParameter => "type_parameter",
-            Self::LifetimeParameter => "lifetime_parameter",
-            Self::ConstParameter => "const_parameter",
-            Self::ClosureExpression => "closure_expression",
-            Self::ConstItem => "const_item",
-            Self::EnumItem => "enum_item",
-            Self::EnumVariant => "enum_variant",
-            Self::FunctionItem => "function_item",
-            Self::FunctionSignatureItem => "function_signature_item",
-            Self::ImplItem => "impl_item",
-            Self::MacroDefinition => "macro_definition",
-            Self::ModItem => "mod_item",
-            Self::StaticItem => "static_item",
-            Self::StructItem => "struct_item",
-            Self::TraitItem => "trait_item",
-            Self::TypeItem => "type_item",
-            Self::ExternTypeItem => "extern_type_item",
-            Self::VisibilityModifier => "visibility_modifier",
-            Self::FieldDeclaration => "field_declaration",
-            Self::UnionItem => "union_item",
-            Self::AssociatedType => "associated_type",
-            Self::DeclarationList => "declaration_list",
-            Self::FieldDeclarationList => "field_declaration_list",
-            Self::EnumVariantList => "enum_variant_list",
-        }
+    /// The pinned grammar's numeric ID for this node kind.
+    #[must_use]
+    pub fn id(self) -> u16 {
+        grammar_kind_ids().0[self as usize]
     }
 
-    /// Classifies grammar kinds the tree walk does not interpret as `None`.
-    fn from_kind(kind: &str) -> Option<Self> {
-        Self::VARIANTS
-            .iter()
-            .copied()
-            .find(|candidate| candidate.as_str() == kind)
+    /// Classifies a numeric kind ID without inspecting node text.
+    #[must_use]
+    pub fn from_id(id: u16) -> Option<Self> {
+        grammar_kind_ids().1.get(usize::from(id)).copied().flatten()
     }
 
     const fn symbol_kind(self) -> Option<RustSymbolKind> {
@@ -288,20 +491,44 @@ impl RustGrammarSyntaxKind {
             Self::FieldDeclaration => Some(RustSymbolKind::Field),
             Self::UnionItem => Some(RustSymbolKind::Union),
             Self::AssociatedType => Some(RustSymbolKind::AssociatedType),
-            Self::ClosureExpression
-            | Self::VisibilityModifier
-            | Self::DeclarationList
-            | Self::FieldDeclarationList
-            | Self::EnumVariantList => None,
+            _ => None,
         }
     }
+}
+
+fn grammar_kind_ids() -> &'static (Vec<u16>, Vec<Option<RustGrammarSyntaxKind>>) {
+    static IDS: OnceLock<(Vec<u16>, Vec<Option<RustGrammarSyntaxKind>>)> = OnceLock::new();
+    IDS.get_or_init(|| {
+        let grammar = rust_grammar();
+        let mut by_id = vec![None; grammar.node_kind_count()];
+        let ids = RustGrammarSyntaxKind::VARIANTS
+            .iter()
+            .map(|kind| {
+                let id = grammar.id_for_node_kind(
+                    kind.as_str(),
+                    !matches!(
+                        kind,
+                        RustGrammarSyntaxKind::Equals
+                            | RustGrammarSyntaxKind::Semicolon
+                            | RustGrammarSyntaxKind::Comma
+                            | RustGrammarSyntaxKind::OpenParen
+                            | RustGrammarSyntaxKind::CloseParen
+                            | RustGrammarSyntaxKind::Colon
+                    ),
+                );
+                by_id[usize::from(id)] = Some(*kind);
+                id
+            })
+            .collect();
+        (ids, by_id)
+    })
 }
 
 impl std::str::FromStr for RustGrammarSyntaxKind {
     type Err = RiftError;
 
     fn from_str(kind: &str) -> Result<Self, Self::Err> {
-        Self::from_kind(kind).ok_or_else(|| {
+        Self::parse(kind).ok_or_else(|| {
             errors::syntax::unknown_syntax_element_kind()
                 .syntax_element_kind(kind)
                 .error()
@@ -361,7 +588,7 @@ impl RustVisibility {
     /// reach this conversion and stay [`RustVisibility::Private`].
     fn from_authored(text: &str) -> Self {
         match text {
-            "pub" => Self::Public,
+            text if RustKeyword::Pub.matches(text) => Self::Public,
             restricted => Self::Restricted(restricted.into()),
         }
     }
@@ -370,8 +597,8 @@ impl RustVisibility {
     /// restricted form verbatim.
     fn authored(&self) -> String {
         match self {
-            Self::Private => "private".into(),
-            Self::Public => "pub".into(),
+            Self::Private => RustKeyword::Private.as_str().into(),
+            Self::Public => RustKeyword::Pub.as_str().into(),
             Self::Restricted(authored) => authored.clone(),
         }
     }
@@ -543,7 +770,9 @@ impl SyntaxProvider for RustSyntaxProvider {
 
     fn syntax_element_kinds(&self, kind: &str) -> Vec<SyntaxKind> {
         let mut kinds = Vec::new();
-        if kind == attachment::ATTRIBUTE_ITEM_KIND || kind == INNER_ATTRIBUTE_ITEM_KIND {
+        if RustGrammarSyntaxKind::AttributeItem.matches(kind)
+            || RustGrammarSyntaxKind::InnerAttributeItem.matches(kind)
+        {
             return vec![SyntaxKind::Annotation];
         }
         if kind.ends_with("_item") || kind.ends_with("_declaration") {
@@ -593,7 +822,7 @@ fn file_traits(root: Node<'_>, text: &str) -> BTreeMap<String, Option<RustVisibi
     let mut cursor = root.walk();
     while let Some(scope) = pending.pop() {
         for item in scope.named_children(&mut cursor) {
-            match RustGrammarSyntaxKind::from_kind(item.kind()) {
+            match RustGrammarSyntaxKind::from_id(item.kind_id()) {
                 Some(RustGrammarSyntaxKind::TraitItem) => {
                     let Some(name) = declaration_name(item, text) else {
                         continue;
@@ -623,7 +852,7 @@ fn file_traits(root: Node<'_>, text: &str) -> BTreeMap<String, Option<RustVisibi
 /// visibility of a local trait sharing its last name.
 fn implemented_trait_name<'text>(implementation: Node<'_>, text: &'text str) -> Option<&'text str> {
     let mut name = implementation.child_by_field_name(RustGrammarField::Trait.as_str())?;
-    if name.kind() == GENERIC_TYPE_KIND {
+    if name.kind_id() == RustGrammarSyntaxKind::GenericType.id() {
         name = name.child_by_field_name(RustGrammarField::Type.as_str())?;
     }
     text.get(name.byte_range())
@@ -637,7 +866,7 @@ impl RustGrammarRules {
     fn visibility_owner(&self, visited: Visited<'_, '_>, text: &str) -> VisibilityOwner {
         let kind = |visited: Option<Visited<'_, '_>>| {
             visited.and_then(|visited| {
-                RustGrammarSyntaxKind::from_kind(visited.syntax_element().kind())
+                RustGrammarSyntaxKind::from_id(visited.syntax_element().kind_id())
             })
         };
         let parent = visited.parent();
@@ -696,22 +925,22 @@ impl GrammarRules for RustGrammarRules {
             .child_by_field_name(RustGrammarField::Name.as_str())
             .or_else(|| local_bindings::receiver(syntax_element))
             .or_else(|| {
-                (syntax_element.kind() == "shorthand_field_identifier").then_some(syntax_element)
+                (syntax_element.kind_id() == RustGrammarSyntaxKind::ShorthandFieldIdentifier.id())
+                    .then_some(syntax_element)
             })
             .or_else(|| {
                 matches!(
-                    RustGrammarSyntaxKind::from_kind(syntax_element.kind()),
+                    RustGrammarSyntaxKind::from_id(syntax_element.kind_id()),
                     Some(RustGrammarSyntaxKind::LetDeclaration | RustGrammarSyntaxKind::Parameter)
                 )
                 .then(|| syntax_element.child_by_field_name(RustGrammarField::Pattern.as_str()))
                 .flatten()
             })
             .or_else(|| {
-                (RustGrammarSyntaxKind::from_kind(syntax_element.kind())
-                    == Some(RustGrammarSyntaxKind::ImplItem))
-                .then(|| syntax_element.child_by_field_name(RustGrammarField::Type.as_str()))
-                .flatten()
-                .map(implemented_type)
+                (syntax_element.kind_id() == RustGrammarSyntaxKind::ImplItem.id())
+                    .then(|| syntax_element.child_by_field_name(RustGrammarField::Type.as_str()))
+                    .flatten()
+                    .map(implemented_type)
             })
             .map(extract::byte_range)
             .transpose()
@@ -723,7 +952,7 @@ impl GrammarRules for RustGrammarRules {
         text: &str,
     ) -> Result<Option<Declaration>, RiftError> {
         let syntax_element = visited.syntax_element();
-        let Some(mut kind) = RustGrammarSyntaxKind::from_kind(syntax_element.kind())
+        let Some(mut kind) = RustGrammarSyntaxKind::from_id(syntax_element.kind_id())
             .and_then(RustGrammarSyntaxKind::symbol_kind)
         else {
             return Ok(None);
@@ -771,9 +1000,9 @@ impl GrammarRules for RustGrammarRules {
             kind: if kind == RustSymbolKind::LocalBinding
                 && local_bindings::explicit_mut(syntax_element)
             {
-                local_bindings::EXPLICIT_LOCAL_KIND
+                RustSymbolKind::ExplicitLocalBinding.as_str()
             } else {
-                kind.word()
+                kind.as_str()
             },
             kinds,
             visibility: visibility.as_ref().map(RustVisibility::authored),
@@ -784,19 +1013,22 @@ impl GrammarRules for RustGrammarRules {
     }
 
     fn rust_structural_impl(&self, syntax_element: Node<'_>) -> bool {
-        syntax_element.kind() == RustGrammarSyntaxKind::ImplItem.as_str()
+        syntax_element.kind_id() == RustGrammarSyntaxKind::ImplItem.id()
             && syntax_element
                 .child_by_field_name(RustGrammarField::Type.as_str())
                 .is_some_and(|self_type| {
                     !matches!(
-                        implemented_type(self_type).kind(),
-                        "type_identifier" | "scoped_type_identifier"
+                        RustGrammarSyntaxKind::from_id(implemented_type(self_type).kind_id()),
+                        Some(
+                            RustGrammarSyntaxKind::TypeIdentifier
+                                | RustGrammarSyntaxKind::ScopedTypeIdentifier
+                        )
                     )
                 })
     }
 
     fn container_name(&self, syntax_element: Node<'_>, text: &str) -> Option<String> {
-        match RustGrammarSyntaxKind::from_kind(syntax_element.kind())? {
+        match RustGrammarSyntaxKind::from_id(syntax_element.kind_id())? {
             RustGrammarSyntaxKind::ModItem
             | RustGrammarSyntaxKind::StructItem
             | RustGrammarSyntaxKind::EnumItem
@@ -843,7 +1075,7 @@ impl GrammarRules for RustGrammarRules {
         visited: Visited<'_, '_>,
         text: &str,
     ) -> Result<Option<crate::RustModulePath>, RiftError> {
-        if visited.syntax_element().kind() != RustGrammarSyntaxKind::ModItem.as_str() {
+        if visited.syntax_element().kind_id() != RustGrammarSyntaxKind::ModItem.id() {
             return Ok(None);
         }
         attachment::module_path(visited, text).map(Some)
@@ -885,45 +1117,36 @@ fn rust_parser() -> Result<Parser, RiftError> {
 }
 
 fn declaration_name(syntax_element: Node<'_>, text: &str) -> Option<String> {
-    if syntax_element.kind() == RustGrammarSyntaxKind::ImplItem.as_str() {
+    if syntax_element.kind_id() == RustGrammarSyntaxKind::ImplItem.id() {
         return implemented_type_name(
             syntax_element.child_by_field_name(RustGrammarField::Type.as_str())?,
             text,
         );
     }
-    if RustGrammarSyntaxKind::from_kind(syntax_element.kind())
-        == Some(RustGrammarSyntaxKind::LetDeclaration)
-    {
+    if syntax_element.kind_id() == RustGrammarSyntaxKind::LetDeclaration.id() {
         let value = syntax_element.child_by_field_name(RustGrammarField::Value.as_str())?;
-        if RustGrammarSyntaxKind::from_kind(value.kind())
-            != Some(RustGrammarSyntaxKind::ClosureExpression)
-        {
+        if value.kind_id() != RustGrammarSyntaxKind::ClosureExpression.id() {
             return None;
         }
         let name = syntax_element.child_by_field_name(RustGrammarField::Pattern.as_str())?;
         return text
             .get(name.byte_range())
-            .filter(|name| *name != "_" && name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+            .filter(|name| {
+                !RustKeyword::Placeholder.matches(name)
+                    && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+            })
             .map(str::to_owned);
     }
     let name = syntax_element
         .child_by_field_name(RustGrammarField::Name.as_str())
         .or_else(|| {
-            (RustGrammarSyntaxKind::from_kind(syntax_element.kind())
-                == Some(RustGrammarSyntaxKind::ImplItem))
-            .then(|| syntax_element.child_by_field_name(RustGrammarField::Type.as_str()))
-            .flatten()
-            .map(implemented_type)
+            (syntax_element.kind_id() == RustGrammarSyntaxKind::ImplItem.id())
+                .then(|| syntax_element.child_by_field_name(RustGrammarField::Type.as_str()))
+                .flatten()
+                .map(implemented_type)
         })?;
     text.get(name.byte_range()).map(Into::into)
 }
-
-/// Grammar spelling of a type applying generic arguments, from
-/// tree-sitter-rust 0.24.2 `node-types.json`.
-const GENERIC_TYPE_KIND: &str = "generic_type";
-/// Grammar spelling of an inner attribute (`#![..]`), from tree-sitter-rust's
-/// `node-types.json`.
-const INNER_ATTRIBUTE_ITEM_KIND: &str = "inner_attribute_item";
 
 /// The type an `impl` block implements, without the generic arguments the
 /// block applies to it: methods of `impl<T> Holder<T>` qualify through
@@ -932,16 +1155,16 @@ const INNER_ATTRIBUTE_ITEM_KIND: &str = "inner_attribute_item";
 pub(crate) fn implemented_type(mut element: Node<'_>) -> Node<'_> {
     // Each step removes one type wrapper from the admitted syntax tree.
     loop {
-        if element.kind() == GENERIC_TYPE_KIND {
+        if element.kind_id() == RustGrammarSyntaxKind::GenericType.id() {
             let Some(inner) = element.child_by_field_name(RustGrammarField::Type.as_str()) else {
                 return element;
             };
             element = inner;
-        } else if element.kind() == "tuple_type" {
+        } else if element.kind_id() == RustGrammarSyntaxKind::TupleType.id() {
             let mut cursor = element.walk();
             if element
                 .children(&mut cursor)
-                .any(|child| child.kind() == ",")
+                .any(|child| child.kind_id() == RustGrammarSyntaxKind::Comma.id())
             {
                 return element;
             }
@@ -974,13 +1197,13 @@ fn implemented_type_name(element: Node<'_>, text: &str) -> Option<String> {
         let grammar = rust_grammar();
         (
             [
-                "generic_type",
-                "reference_type",
-                "mutable_specifier",
-                "array_type",
-                "tuple_type",
+                RustGrammarSyntaxKind::GenericType,
+                RustGrammarSyntaxKind::ReferenceType,
+                RustGrammarSyntaxKind::MutableSpecifier,
+                RustGrammarSyntaxKind::ArrayType,
+                RustGrammarSyntaxKind::TupleType,
             ]
-            .map(|kind| grammar.id_for_node_kind(kind, true)),
+            .map(RustGrammarSyntaxKind::id),
             ["type", "length", "element"].map(|field| {
                 grammar
                     .field_id_for_name(field)
@@ -1071,7 +1294,7 @@ fn declaration_visibility(syntax_element: Node<'_>, text: &str) -> RustVisibilit
     let mut cursor = syntax_element.walk();
     syntax_element
         .named_children(&mut cursor)
-        .find(|child| child.kind() == RustGrammarSyntaxKind::VisibilityModifier.as_str())
+        .find(|child| child.kind_id() == RustGrammarSyntaxKind::VisibilityModifier.id())
         .and_then(|child| text.get(child.byte_range()))
         .map_or(RustVisibility::Private, RustVisibility::from_authored)
 }
@@ -1166,7 +1389,7 @@ fn is_file_scope(visited: Visited<'_, '_>) -> bool {
 /// entrypoint - so [`SymbolKind::Entrypoint`] applies. A `main` nested in
 /// a `mod`, an `impl`, a `trait`, or another `fn` never qualifies.
 fn is_entrypoint(visited: Visited<'_, '_>, kind: RustSymbolKind, name: &str) -> bool {
-    kind == RustSymbolKind::Function && name == "main" && is_file_scope(visited)
+    kind == RustSymbolKind::Function && RustKeyword::Main.matches(name) && is_file_scope(visited)
 }
 
 /// The implementation part of one declaration: its grammar `body` or `value`
@@ -1193,10 +1416,7 @@ fn body_range(
 }
 
 pub(crate) fn restored_symbol_kind(name: &str) -> Option<&'static str> {
-    <RustSymbolKind as strum::VariantArray>::VARIANTS
-        .iter()
-        .map(|kind| kind.word())
-        .find(|word| *word == name)
+    RustSymbolKind::parse(name).map(RustSymbolKind::as_str)
 }
 
 pub(crate) fn literal_function(
@@ -1217,7 +1437,7 @@ pub(crate) fn literal_function(
     };
     let declaration = extract::Declaration {
         name: name.clone(),
-        kind: RustSymbolKind::Function.word(),
+        kind: RustSymbolKind::Function.as_str(),
         kinds: declaration_kinds(RustSymbolKind::Function, &visibility),
         visibility: Some(visibility.authored()),
         body_range: Some(body_range),
@@ -2099,6 +2319,28 @@ mod tests {
             depth_error.slug(),
             rift_error::errors::syntax::too_deep::SLUG
         );
+    }
+
+    #[test]
+    fn rust_symbol_kinds_round_trip_and_reject_unknown() {
+        for kind in RustSymbolKind::VARIANTS {
+            assert_eq!(RustSymbolKind::parse(kind.as_str()), Some(*kind));
+            assert!(kind.matches(kind.as_str()));
+            assert!(!kind.matches("unknown Rust symbol kind"));
+        }
+        assert_eq!(RustSymbolKind::parse("unknown Rust symbol kind"), None);
+    }
+
+    #[test]
+    fn rust_grammar_kinds_round_trip_text_and_ids_and_reject_unknown() {
+        let grammar = rust_grammar();
+        for kind in RustGrammarSyntaxKind::VARIANTS {
+            assert_eq!(RustGrammarSyntaxKind::parse(kind.as_str()), Some(*kind));
+            assert_eq!(grammar.node_kind_for_id(kind.id()), Some(kind.as_str()));
+            assert_eq!(RustGrammarSyntaxKind::from_id(kind.id()), Some(*kind));
+        }
+        assert_eq!(RustGrammarSyntaxKind::parse("unknown Rust node kind"), None);
+        assert_eq!(RustGrammarSyntaxKind::from_id(u16::MAX), None);
     }
 
     #[test]

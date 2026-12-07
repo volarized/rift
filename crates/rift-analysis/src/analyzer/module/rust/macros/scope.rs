@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_syntax::ByteRange;
+use rift_syntax::{ByteRange, RustAttribute, RustKeyword};
 
 use super::{Scope, SelectedFile, consume, group};
 use crate::analyzer::module::rust::configuration::{Configuration, split};
@@ -159,7 +159,9 @@ impl<'a> Tokens<'a> {
                 continue;
             }
             let attribute = self.range(item.attribute)?;
-            if let ["#", "[", "cfg", "(", predicate @ .., ")", "]"] = attribute.as_slice() {
+            if let ["#", "[", RustAttribute::CFG, "(", predicate @ .., ")", "]"] =
+                attribute.as_slice()
+            {
                 self.charge(predicate.len().checked_mul(self.depth)?)?;
                 if configuration.condition(predicate) == Some(false) {
                     inactive.insert(item.range);
@@ -214,7 +216,7 @@ impl<'a> Tokens<'a> {
                     start: *start,
                     end: item.start,
                 })
-                .is_some_and(|attributes| attributes == ["#", "[", "test", "]"])
+                .is_some_and(|attributes| attributes == ["#", "[", RustAttribute::TEST, "]"])
             });
             if !test_function {
                 effects.insert(*item);
@@ -369,10 +371,10 @@ impl<'a> Tokens<'a> {
             let _ = consume(&mut input, &["!"]);
             let attribute = group(&mut input, "[", "]")?;
             let complete = match attribute {
-                ["derive", "(", names @ .., ")"] => self.derives(names, scope, true),
+                [RustAttribute::DERIVE, "(", names @ .., ")"] => self.derives(names, scope, true),
                 _ => self.attribute(attribute, scope, library, self.depth, true),
             };
-            if attribute.contains(&"macro_use") || !complete {
+            if attribute.contains(&RustAttribute::MACRO_USE) || !complete {
                 return None;
             }
         }
@@ -473,7 +475,9 @@ impl<'a> Tokens<'a> {
         let mut admitted = true;
         for item in conditions.iter().filter(|item| item.range == range) {
             let attribute = self.range(item.attribute)?;
-            let ["#", "[", "cfg", "(", predicate @ .., ")", "]"] = attribute.as_slice() else {
+            let ["#", "[", RustAttribute::CFG, "(", predicate @ .., ")", "]"] =
+                attribute.as_slice()
+            else {
                 return None;
             };
             self.charge(predicate.len().checked_mul(self.depth)?)?;
@@ -520,7 +524,13 @@ impl<'a> Tokens<'a> {
             let value = group(&mut input, "[", "]")?;
             if matches!(
                 value,
-                ["macro_export"] | ["macro_export", "(", "local_inner_macros", ")"]
+                [RustAttribute::MACRO_EXPORT]
+                    | [
+                        RustAttribute::MACRO_EXPORT,
+                        "(",
+                        RustKeyword::LOCAL_INNER_MACROS,
+                        ")"
+                    ]
             ) && !exported
             {
                 exported = true;
@@ -529,10 +539,10 @@ impl<'a> Tokens<'a> {
             }
             if value.iter().any(|token| {
                 [
-                    "no_implicit_prelude",
-                    "proc_macro",
-                    "proc_macro_derive",
-                    "proc_macro_attribute",
+                    RustAttribute::NO_IMPLICIT_PRELUDE,
+                    RustAttribute::PROC_MACRO,
+                    RustAttribute::PROC_MACRO_DERIVE,
+                    RustAttribute::PROC_MACRO_ATTRIBUTE,
                 ]
                 .contains(token)
             }) {
@@ -570,8 +580,10 @@ impl<'a> Tokens<'a> {
             return false;
         }
         match input {
-            ["cfg", "(", predicate @ .., ")"] => super::cfg(predicate, library, depth).is_some(),
-            ["cfg_attr", "(", body @ .., ")"] => {
+            [RustAttribute::CFG, "(", predicate @ .., ")"] => {
+                super::cfg(predicate, library, depth).is_some()
+            }
+            [RustAttribute::CFG_ATTR, "(", body @ .., ")"] => {
                 if body
                     .len()
                     .checked_mul(depth)
@@ -593,29 +605,36 @@ impl<'a> Tokens<'a> {
                             || matches!(
                                 attribute.first(),
                                 Some(
-                                    &("allow"
-                                        | "warn"
-                                        | "deny"
-                                        | "forbid"
-                                        | "expect"
-                                        | "doc"
-                                        | "feature")
+                                    &(RustAttribute::ALLOW
+                                        | RustAttribute::WARN
+                                        | RustAttribute::DENY
+                                        | RustAttribute::FORBID
+                                        | RustAttribute::EXPECT
+                                        | RustAttribute::DOC
+                                        | RustAttribute::FEATURE)
                                 )
                             ))
                             && self.attribute(attribute, scope, library, depth - 1, validate)
                     })
             }
-            ["derive", "(", names @ .., ")"] => {
+            [RustAttribute::DERIVE, "(", names @ .., ")"] => {
                 (!validate || library) && self.derives(names, scope, validate)
             }
             // The built-in doc attribute only takes the included text as its value.
-            ["doc", "=", "include_str", "!", "(", path, ")"] => {
+            [RustAttribute::DOC, "=", "include_str", "!", "(", path, ")"] => {
                 path.starts_with('"') && path.ends_with('"')
             }
-            ["doc", rest @ ..] => !rest.contains(&"!"),
+            [RustAttribute::DOC, rest @ ..] => !rest.contains(&"!"),
             [
-                "allow" | "warn" | "deny" | "forbid" | "expect" | "inline" | "deprecated"
-                | "must_use" | "repr",
+                RustAttribute::ALLOW
+                | RustAttribute::WARN
+                | RustAttribute::DENY
+                | RustAttribute::FORBID
+                | RustAttribute::EXPECT
+                | RustAttribute::INLINE
+                | RustAttribute::DEPRECATED
+                | RustAttribute::MUST_USE
+                | RustAttribute::REPR,
                 "(",
                 rest @ ..,
                 ")",
@@ -623,10 +642,15 @@ impl<'a> Tokens<'a> {
                 .iter()
                 .any(|token| ["!", "$", "{", "}"].contains(token)),
             [
-                "inline" | "cold" | "track_caller" | "must_use" | "non_exhaustive" | "macro_use"
-                | "no_std",
+                RustAttribute::INLINE
+                | RustAttribute::COLD
+                | RustAttribute::TRACK_CALLER
+                | RustAttribute::MUST_USE
+                | RustAttribute::NON_EXHAUSTIVE
+                | RustAttribute::MACRO_USE
+                | RustAttribute::NO_STD,
             ] => true,
-            ["feature", "(", rest @ .., ")"] => !rest
+            [RustAttribute::FEATURE, "(", rest @ .., ")"] => !rest
                 .iter()
                 .any(|token| ["!", "$", "{", "}"].contains(token)),
             _ => false,
@@ -724,8 +748,10 @@ impl<'a> Tokens<'a> {
                 return None;
             }
             let value = group(&mut input, "[", "]")?;
-            if !matches!(value.first(), Some(&"cfg" | &"doc"))
-                || !self.attribute(value, &Scope::default(), false, self.depth, false)
+            if !matches!(
+                value.first(),
+                Some(&RustAttribute::CFG | &RustAttribute::DOC)
+            ) || !self.attribute(value, &Scope::default(), false, self.depth, false)
             {
                 return None;
             }
@@ -784,8 +810,10 @@ impl<'a> Tokens<'a> {
                 return None;
             }
             let value = group(&mut input, "[", "]")?;
-            if !matches!(value.first(), Some(&"cfg" | &"doc"))
-                || !self.attribute(value, &Scope::default(), false, self.depth, false)
+            if !matches!(
+                value.first(),
+                Some(&RustAttribute::CFG | &RustAttribute::DOC)
+            ) || !self.attribute(value, &Scope::default(), false, self.depth, false)
             {
                 return None;
             }
@@ -889,8 +917,8 @@ impl<'a> Tokens<'a> {
         paths: &mut Vec<rift_core::ProjectPath>,
     ) -> bool {
         let (conditional, value) = match input {
-            ["path", "=", value] => (false, *value),
-            ["cfg_attr", "(", body @ .., ")"] => {
+            [RustAttribute::PATH, "=", value] => (false, *value),
+            [RustAttribute::CFG_ATTR, "(", body @ .., ")"] => {
                 let mut nested = 0_usize;
                 let Some(split) = body.iter().position(|token| {
                     match *token {
@@ -905,14 +933,20 @@ impl<'a> Tokens<'a> {
                 if super::cfg(&body[..split], false, self.depth).is_none() {
                     return false;
                 }
-                let ["path", "=", value] = &body[split + 1..] else {
-                    return body.get(split + 1) == Some(&"doc")
+                let [RustAttribute::PATH, "=", value] = &body[split + 1..] else {
+                    return body.get(split + 1) == Some(&RustAttribute::DOC)
                         && self.attribute(input, &Scope::default(), false, self.depth, false);
                 };
                 (true, *value)
             }
             [
-                "cfg" | "doc" | "allow" | "warn" | "deny" | "forbid" | "deprecated",
+                RustAttribute::CFG
+                | RustAttribute::DOC
+                | RustAttribute::ALLOW
+                | RustAttribute::WARN
+                | RustAttribute::DENY
+                | RustAttribute::FORBID
+                | RustAttribute::DEPRECATED,
                 ..,
             ] => {
                 return self.attribute(input, &Scope::default(), false, self.depth, false);
@@ -1009,10 +1043,9 @@ impl<'a> Tokens<'a> {
         {
             return false;
         }
-        !self
-            .rows
-            .iter()
-            .any(|(_, token)| ["no_std", "no_implicit_prelude"].contains(token))
+        !self.rows.iter().any(|(_, token)| {
+            [RustAttribute::NO_STD, RustAttribute::NO_IMPLICIT_PRELUDE].contains(token)
+        })
     }
 
     fn cfg(
@@ -1023,16 +1056,16 @@ impl<'a> Tokens<'a> {
         depth: usize,
         validate: bool,
     ) -> Option<()> {
-        if !consume(input, &["cfg", "!"]) {
+        if !consume(input, &[RustAttribute::CFG, "!"]) {
             return None;
         }
         let predicate = group(input, "(", ")")?;
         self.charge(predicate.len().checked_mul(depth)?)?;
         super::cfg(predicate, library, depth)?;
-        if self.bindings.contains("cfg") || scope.contains_key("cfg") {
+        if self.bindings.contains(RustAttribute::CFG) || scope.contains_key(RustAttribute::CFG) {
             return None;
         }
-        (!validate || self.implicit_prelude("cfg", scope, library)).then_some(())
+        (!validate || self.implicit_prelude(RustAttribute::CFG, scope, library)).then_some(())
     }
 
     fn item_tokens(
@@ -1052,7 +1085,7 @@ impl<'a> Tokens<'a> {
         while consume(&mut input, &["#"]) {
             let _ = consume(&mut input, &["!"]);
             let value = group(&mut input, "[", "]")?;
-            if value == ["macro_export"] && !exported {
+            if value == [RustAttribute::MACRO_EXPORT] && !exported {
                 exported = true;
             } else if !self.attribute(value, scope, library, depth, validate) {
                 return None;
@@ -1248,7 +1281,7 @@ impl<'a> Tokens<'a> {
                     previous = Some(")");
                     continue;
                 }
-                if input.starts_with(&["cfg", "!", "("]) {
+                if input.starts_with(&[RustAttribute::CFG, "!", "("]) {
                     if previous == Some(":") {
                         return None;
                     }
@@ -1263,7 +1296,14 @@ impl<'a> Tokens<'a> {
                 {
                     return None;
                 }
-                if ["macro_rules", "macro_export", "use", "extern", "mod"].contains(&input[0])
+                if [
+                    "macro_rules",
+                    RustAttribute::MACRO_EXPORT,
+                    "use",
+                    "extern",
+                    "mod",
+                ]
+                .contains(&input[0])
                     && input.len() != 1
                 {
                     return None;
@@ -1329,10 +1369,15 @@ pub(super) fn thread_local_statics(mut input: &[&str], depth: usize) -> Option<b
     items(body, depth, |mut declaration| {
         while consume(&mut declaration, &["#"]) {
             let supported = match group(&mut declaration, "[", "]")? {
-                ["doc", ..] => true,
-                [lint, "(", .., ")"] => {
-                    ["allow", "warn", "deny", "forbid", "expect"].contains(lint)
-                }
+                [RustAttribute::DOC, ..] => true,
+                [lint, "(", .., ")"] => [
+                    RustAttribute::ALLOW,
+                    RustAttribute::WARN,
+                    RustAttribute::DENY,
+                    RustAttribute::FORBID,
+                    RustAttribute::EXPECT,
+                ]
+                .contains(lint),
                 _ => false,
             };
             if !supported {

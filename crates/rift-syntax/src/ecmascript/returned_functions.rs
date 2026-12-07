@@ -6,7 +6,8 @@ use std::sync::Arc;
 use rift_protocol::read::{Language, SymbolKind};
 use tree_sitter::Node;
 
-use super::{EcmaScriptSymbolKind, FUNCTION_EXPRESSION_KIND, GENERATOR_FUNCTION_KIND};
+use super::EcmaScriptSymbolKind;
+use crate::EcmaScriptNodeKind;
 use crate::extract::{self, Declaration, Visited, Visits};
 use crate::{ByteRange, StaticFacts, SyntaxSymbol, failure::RiftError};
 
@@ -25,8 +26,10 @@ pub(super) fn append(
             let visited = visits.containing(*range)?;
             let function = visited.syntax_element();
             if !matches!(
-                function.kind(),
-                FUNCTION_EXPRESSION_KIND | GENERATOR_FUNCTION_KIND
+                EcmaScriptNodeKind::parse(function.kind()),
+                Some(
+                    EcmaScriptNodeKind::FunctionExpression | EcmaScriptNodeKind::GeneratorFunction
+                )
             ) || extract::byte_range(function).ok()? != *range
             {
                 return None;
@@ -102,7 +105,7 @@ fn returned_symbol(
     let kind = EcmaScriptSymbolKind::Function;
     let declaration = Declaration {
         name: written.to_owned(),
-        kind: kind.word(),
+        kind: kind.as_str(),
         kinds: kind.kinds(),
         visibility: None,
         body_range,
@@ -116,11 +119,13 @@ fn returned_symbol(
         declaration_ordinal: 0,
         container: Some(owner.qualified_name.clone()),
         kind: declaration.kind,
-        syntax_element_kind: Some(if function.kind() == GENERATOR_FUNCTION_KIND {
-            GENERATOR_FUNCTION_KIND
-        } else {
-            FUNCTION_EXPRESSION_KIND
-        }),
+        syntax_element_kind: Some(
+            if function.kind() == EcmaScriptNodeKind::GeneratorFunction.as_str() {
+                EcmaScriptNodeKind::GeneratorFunction.as_str()
+            } else {
+                EcmaScriptNodeKind::FunctionExpression.as_str()
+            },
+        ),
         kinds: declaration.kinds,
         visibility: None,
         range,
@@ -139,25 +144,29 @@ fn returned_symbol(
 fn direct_owner<'walk, 'tree>(value: Visited<'walk, 'tree>) -> Option<Visited<'walk, 'tree>> {
     let (value, parent) = through_parentheses(value)?;
     let holder = parent.syntax_element();
-    if holder.kind() == "arrow_function" && holder.child_by_field_name("body") == Some(value) {
+    if holder.kind() == EcmaScriptNodeKind::ArrowFunction.as_str()
+        && holder.child_by_field_name("body") == Some(value)
+    {
         return Some(parent);
     }
-    if holder.kind() != "return_statement" {
+    if holder.kind() != EcmaScriptNodeKind::ReturnStatement.as_str() {
         return None;
     }
     let block = parent.parent()?;
     let owner = block.parent()?;
     let callable = owner.syntax_element();
-    (block.syntax_element().kind() == "statement_block"
+    (block.syntax_element().kind() == EcmaScriptNodeKind::StatementBlock.as_str()
         && callable.child_by_field_name("body") == Some(block.syntax_element())
         && matches!(
-            callable.kind(),
-            "arrow_function"
-                | "function_declaration"
-                | "function_expression"
-                | "generator_function_declaration"
-                | "generator_function"
-                | "method_definition"
+            EcmaScriptNodeKind::parse(callable.kind()),
+            Some(
+                EcmaScriptNodeKind::ArrowFunction
+                    | EcmaScriptNodeKind::FunctionDeclaration
+                    | EcmaScriptNodeKind::FunctionExpression
+                    | EcmaScriptNodeKind::GeneratorFunctionDeclaration
+                    | EcmaScriptNodeKind::GeneratorFunction
+                    | EcmaScriptNodeKind::MethodDefinition
+            )
         ))
     .then_some(owner)
 }
@@ -167,7 +176,7 @@ fn through_parentheses<'walk, 'tree>(
 ) -> Option<(Node<'tree>, Visited<'walk, 'tree>)> {
     let mut parent = value.parent()?;
     // The shared syntax walk has admitted the depth of each parent.
-    while parent.syntax_element().kind() == "parenthesized_expression" {
+    while parent.syntax_element().kind() == EcmaScriptNodeKind::ParenthesizedExpression.as_str() {
         value = parent;
         parent = value.parent()?;
     }

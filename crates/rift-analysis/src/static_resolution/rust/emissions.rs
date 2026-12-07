@@ -7,6 +7,7 @@ use std::sync::Arc;
 use get_size2::GetSizeTracker;
 use rift_core::{LoopBudget, ProjectPath};
 use rift_protocol::read::SymbolKind;
+use rift_syntax::{RustKeyword, RustSymbolKind};
 
 use super::{
     File, FileModulePaths, Method, Namespaces, Target, Work, inherent_member, insert,
@@ -279,23 +280,30 @@ impl<'source> Namespaces<'source> {
     fn select(file: &File<'source>, target: Target<'source>, work: &mut Work) -> Option<Emission> {
         let symbol = target.symbol;
         if file.inactive(symbol.item_range, work) {
-            return (symbol.kind == "module").then_some(Emission {
-                action: Action::InactiveModule,
-                conditional: false,
-            });
+            return RustSymbolKind::Module
+                .matches(symbol.kind)
+                .then_some(Emission {
+                    action: Action::InactiveModule,
+                    conditional: false,
+                });
         }
         let conditional = file.conditional(symbol.item_range, work);
         let action = match symbol.kind {
-            "impl_item" if structural_owner(target) => Action::Structural,
-            "impl_item" if conditional => Action::Unavailable,
-            "impl_item" => return None,
-            "module" => Action::Module(file.conditional(symbol.item_range, work)),
+            text if RustSymbolKind::Impl.matches(text) && structural_owner(target) => {
+                Action::Structural
+            }
+            text if RustSymbolKind::Impl.matches(text) && conditional => Action::Unavailable,
+            text if RustSymbolKind::Impl.matches(text) => return None,
+            text if RustSymbolKind::Module.matches(text) => {
+                Action::Module(file.conditional(symbol.item_range, work))
+            }
             _ => {
-                let item = if matches!(symbol.kind, "constant" | "static")
+                let item = if (RustSymbolKind::Constant.matches(symbol.kind)
+                    || RustSymbolKind::Static.matches(symbol.kind))
                     && file.is_module_item(symbol)
                 {
                     Item::Constant
-                } else if symbol.kind == "variant" {
+                } else if RustSymbolKind::Variant.matches(symbol.kind) {
                     Item::Value
                 } else if symbol.kinds.contains(&SymbolKind::Type) && file.is_module_item(symbol) {
                     Item::Type
@@ -318,7 +326,8 @@ impl<'source> Namespaces<'source> {
                 if matches!(item, Item::Member)
                     && !conditional
                     && symbol.container.is_none()
-                    && !(symbol.kind == "macro" && symbol.visibility.as_deref() == Some("pub"))
+                    && !(RustSymbolKind::Macro.matches(symbol.kind)
+                        && symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str()))
                 {
                     return None;
                 }
@@ -374,14 +383,16 @@ impl<'source> Namespaces<'source> {
             }
             Action::Item(item) => {
                 if symbol.container.is_some() {
-                    let table = if symbol.kind == "field_declaration" {
+                    let table = if RustSymbolKind::Field.matches(symbol.kind) {
                         &mut self.fields
                     } else {
                         &mut self.members
                     };
                     insert(table, path.clone(), target);
                 }
-                if symbol.kind == "macro" && symbol.visibility.as_deref() == Some("pub") {
+                if RustSymbolKind::Macro.matches(symbol.kind)
+                    && symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str())
+                {
                     insert(
                         &mut self.exported_macros,
                         vec![path[0].clone(), symbol.name.clone()],

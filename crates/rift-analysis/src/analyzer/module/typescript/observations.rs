@@ -4,6 +4,8 @@ use super::{
     binding_name, commonjs, map_files, prepare_file, selected_source_is_valid,
 };
 use crate::ModuleObservation;
+use rift_syntax::{EcmaScriptKeyword, EcmaScriptWellKnownName};
+use rift_syntax::{EcmaScriptLanguage, EcmaScriptSymbolKind};
 
 pub(super) fn prepare(
     input: &ModulePlacementInput<'_>,
@@ -17,7 +19,9 @@ pub(super) fn prepare(
     for observation in input.modules() {
         // A build observed under `import` holds the module; the decision is made, not unknown.
         if observation.declarations().is_empty()
-            && !observation.export_conditions().contains(&"import")
+            && !observation
+                .export_conditions()
+                .contains(&EcmaScriptKeyword::Import.as_str())
             && imported.contains(observation.module())
         {
             continue;
@@ -27,7 +31,7 @@ pub(super) fn prepare(
             prepared.unresolved_exports = true;
             continue;
         };
-        if implementation.syntax.language().name != "javascript" {
+        if implementation.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str() {
             prepared.unresolved_exports = true;
             continue;
         }
@@ -48,7 +52,7 @@ pub(super) fn prepare(
                 prepared.unresolved_exports = true;
                 continue;
             };
-            if declarations.syntax.language().name != "typescript" {
+            if declarations.syntax.language().name != EcmaScriptLanguage::TypeScript.as_str() {
                 prepared.unresolved_exports = true;
                 continue;
             }
@@ -112,7 +116,9 @@ pub(super) fn observed_files<'input>(
         let module = observation.module();
         let joined = joined_files(files, metadata, selected, observation);
         let admitted = if observation.declarations().is_empty() {
-            let import = observation.export_conditions().contains(&"import");
+            let import = observation
+                .export_conditions()
+                .contains(&EcmaScriptKeyword::Import.as_str());
             if imported.contains(module) {
                 import && describes_build(metadata, observation)
             } else {
@@ -123,11 +129,11 @@ pub(super) fn observed_files<'input>(
         };
         if admitted {
             observed
-                .entry(("javascript", module))
+                .entry((EcmaScriptLanguage::JavaScript.as_str(), module))
                 .or_default()
                 .insert(observation.implementation().path());
             observed
-                .entry(("typescript", module))
+                .entry((EcmaScriptLanguage::TypeScript.as_str(), module))
                 .or_default()
                 .extend(joined);
         }
@@ -161,7 +167,9 @@ pub(super) fn import_builds<'input>(
         .filter(|observation| {
             let module = observation.module();
             observation.declarations().is_empty()
-                && observation.export_conditions().contains(&"import")
+                && observation
+                    .export_conditions()
+                    .contains(&EcmaScriptKeyword::Import.as_str())
                 && !joined.contains(module)
                 && javascript_file(files, selected, observation).is_some()
                 && entries
@@ -180,7 +188,7 @@ fn javascript_file<'selected, 'source>(
     observation: &ModuleObservation<'_>,
 ) -> Option<&'selected SelectedFile<'source>> {
     selected_file(files, selected, observation.implementation())
-        .filter(|file| file.syntax.language().name == "javascript")
+        .filter(|file| file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str())
 }
 
 /// The selected declaration files the observation joins to its module.
@@ -195,7 +203,7 @@ fn joined_files<'input>(
         .iter()
         .filter(|source| {
             selected_file(files, selected, **source).is_some_and(|file| {
-                file.syntax.language().name == "typescript"
+                file.syntax.language().name == EcmaScriptLanguage::TypeScript.as_str()
                     && package_observation(files, metadata, observation, file)
             })
         })
@@ -239,14 +247,16 @@ fn package_observation(
     declarations: &SelectedFile<'_>,
 ) -> bool {
     let conditions = observation.export_conditions();
-    if conditions.contains(&"import") && conditions.contains(&"require") {
+    if conditions.contains(&EcmaScriptKeyword::Import.as_str())
+        && conditions.contains(&EcmaScriptWellKnownName::Require.as_str())
+    {
         return false;
     }
     if conditions.iter().any(|condition| {
-        !matches!(
-            *condition,
-            "import" | "require" | "node" | "browser" | "default"
-        )
+        !(EcmaScriptKeyword::Import.matches(condition)
+            || EcmaScriptWellKnownName::Require.matches(condition)
+            || EcmaScriptKeyword::Default.matches(condition)
+            || matches!(*condition, "node" | "browser"))
     }) || metadata.types_versions.is_some()
     {
         return false;
@@ -261,9 +271,9 @@ fn package_observation(
     } else if observation.module() == metadata.name {
         let implementation = match (metadata.main(), metadata.module.as_deref()) {
             (Some(main), Some(module)) if main != module => {
-                if conditions == ["import"] {
+                if conditions == [EcmaScriptKeyword::Import.as_str()] {
                     target_path(module)
-                } else if conditions == ["require"] {
+                } else if conditions == [EcmaScriptWellKnownName::Require.as_str()] {
                     established(files.runtime(Some(main), None))
                 } else {
                     None
@@ -297,7 +307,7 @@ fn ambient_containers<'source>(file: &'source SelectedFile<'_>, module: &str) ->
         .symbols()
         .iter()
         .filter(|symbol| {
-            symbol.kind == "namespace"
+            symbol.kind == EcmaScriptSymbolKind::Namespace.as_str()
                 && symbol.container.is_none()
                 && symbol
                     .name_range

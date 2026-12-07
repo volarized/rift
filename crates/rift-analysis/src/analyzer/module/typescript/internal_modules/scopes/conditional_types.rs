@@ -1,6 +1,8 @@
 //! Separate property identities in the written constraints and results of a type alias.
 
+use rift_syntax::EcmaScriptKeyword;
 use rift_syntax::{ByteRange, SyntaxLimits, SyntaxSource, TypeScriptDialect};
+use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
 
 use super::{
     BTreeMap, BTreeSet, FileScopes, ScopedIdentityAnchors, SelectedFile, SymbolFqdn, SyntaxSymbol,
@@ -16,15 +18,17 @@ impl<'source> FileScopes<'source> {
         earlier: &ScopedIdentityAnchors,
         limits: SyntaxLimits,
     ) -> ScopedIdentityAnchors {
-        if file.syntax.language().name != "typescript"
+        if file.syntax.language().name != EcmaScriptLanguage::TypeScript.as_str()
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
             || withheld.is_empty()
-            || !file.source.contains("extends")
+            || !file.source.contains(EcmaScriptKeyword::Extends.as_str())
         {
             return BTreeMap::new();
         }
-        let dialect = if file.syntax.language().dialect.as_deref() == Some("tsx") {
+        let dialect = if file.syntax.language().dialect.as_deref()
+            == Some(EcmaScriptLanguage::Tsx.as_str())
+        {
             TypeScriptDialect::Tsx
         } else {
             TypeScriptDialect::TypeScript
@@ -47,7 +51,8 @@ impl<'source> FileScopes<'source> {
             .filter_map(|(name, members)| {
                 let container = members.first()?.container.as_deref()?;
                 let owner = owners.get(container).copied().flatten()?;
-                (owner.syntax_element_kind == Some("type_alias_declaration")
+                (owner.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::TypeAliasDeclaration.as_str())
                     && anchors.contains_key(container)
                     && !conflicting_assignment_name(container, withheld))
                 .then_some((name, owner, members))

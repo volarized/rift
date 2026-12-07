@@ -1,5 +1,6 @@
 //! Separately checked private return functions in secondary ECMAScript modules.
 
+use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolFqdn;
@@ -21,7 +22,7 @@ impl<'source> FileScopes<'source> {
         anchors: &BTreeMap<String, SymbolFqdn>,
     ) -> ScopedIdentityAnchors {
         if withheld.is_empty()
-            || file.syntax.language().name != "javascript"
+            || file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -77,7 +78,8 @@ impl<'source> FileScopes<'source> {
                 let candidates = group
                     .into_iter()
                     .map(|symbol| {
-                        if symbol.syntax_element_kind != Some("function_declaration")
+                        if symbol.syntax_element_kind
+                            != Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
                             || !symbol.kinds.contains(&SymbolKind::Callable)
                             || !private_local_declaration(symbol)
                         {

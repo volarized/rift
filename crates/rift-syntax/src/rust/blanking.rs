@@ -13,8 +13,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-/// The keyword every blanked form spells.
-const CONST_KEYWORD: &str = "const";
+use super::{RustGrammarSyntaxKind as K, RustKeyword};
 
 /// The source with each const-trait form blanked: `[const]`, `~const`,
 /// `const` before `impl`, `trait`, `unsafe impl`, `unsafe trait`, or a
@@ -23,7 +22,7 @@ pub(super) fn blank_const_trait_keywords(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
     let mut blanked: Option<String> = None;
     let mut copied = 0;
-    for (start, _) in text.match_indices(CONST_KEYWORD) {
+    for (start, _) in text.match_indices(RustKeyword::Const.as_str()) {
         let Some(range) = blanked_range(bytes, start) else {
             continue;
         };
@@ -48,7 +47,7 @@ pub(super) fn blank_empty_trait_bounds(
     root: tree_sitter::Node<'_>,
     nodes_max: usize,
 ) -> Option<String> {
-    if !root.has_error() || !text.contains("where") {
+    if !root.has_error() || !text.contains(RustKeyword::Where.as_str()) {
         return None;
     }
     let mut pending = vec![root];
@@ -59,7 +58,7 @@ pub(super) fn blank_empty_trait_bounds(
         if node.is_error()
             && node
                 .parent()
-                .is_some_and(|parent| parent.kind() == "trait_item")
+                .is_some_and(|parent| parent.kind_id() == K::TraitItem.id())
             && let Some(colon) = empty_supertrait_colon(node, text)
         {
             result
@@ -80,12 +79,14 @@ pub(super) fn blank_empty_trait_bounds(
 fn empty_supertrait_colon(node: tree_sitter::Node<'_>, text: &str) -> Option<Range<usize>> {
     let bounds = node
         .child(0)
-        .filter(|child| child.kind() == "trait_bounds")?;
-    let colon = bounds.child(0).filter(|child| child.kind() == ":")?;
+        .filter(|child| child.kind_id() == K::TraitBounds.id())?;
+    let colon = bounds
+        .child(0)
+        .filter(|child| child.kind_id() == K::Colon.id())?;
     let keyword = bounds.child(1).filter(tree_sitter::Node::is_error)?;
     (colon.start_byte() == node.start_byte()
-        && text.get(colon.byte_range()) == Some(":")
-        && text.get(keyword.byte_range()) == Some("where"))
+        && text.get(colon.byte_range()) == Some(K::Colon.as_str())
+        && text.get(keyword.byte_range()) == Some(RustKeyword::Where.as_str()))
     .then_some(colon.byte_range())
 }
 
@@ -93,7 +94,7 @@ fn empty_supertrait_colon(node: tree_sitter::Node<'_>, text: &str) -> Option<Ran
 /// no const-trait form: a `const` item, `const fn`, `const` block, or part
 /// of a longer identifier. Every returned boundary sits on an ASCII byte.
 fn blanked_range(bytes: &[u8], start: usize) -> Option<Range<usize>> {
-    let end = start + CONST_KEYWORD.len();
+    let end = start + RustKeyword::Const.as_str().len();
     let after = bytes.get(end).copied();
     if after.is_some_and(is_identifier_byte) {
         return None;
@@ -104,8 +105,9 @@ fn blanked_range(bytes: &[u8], start: usize) -> Option<Range<usize>> {
         Some(before) if is_identifier_byte(before) => return None,
         _ => {}
     }
-    (precedes_blanked_form(bytes, end) || previous_word(bytes, start) == b"impl")
-        .then_some(start..end)
+    (precedes_blanked_form(bytes, end)
+        || previous_word(bytes, start) == RustKeyword::Impl.as_str().as_bytes())
+    .then_some(start..end)
 }
 
 /// Whether the tokens after a `const` ending at `end` are `impl`, `trait`,
@@ -113,10 +115,15 @@ fn blanked_range(bytes: &[u8], start: usize) -> Option<Range<usize>> {
 fn precedes_blanked_form(bytes: &[u8], end: usize) -> bool {
     let next = skip_whitespace(bytes, end);
     match word_at(bytes, next) {
-        b"impl" | b"trait" | b"move" => true,
-        b"unsafe" => matches!(
-            word_at(bytes, skip_whitespace(bytes, next + b"unsafe".len())),
-            b"impl" | b"trait"
+        word if word == RustKeyword::Impl.as_str().as_bytes()
+            || word == RustKeyword::Trait.as_str().as_bytes()
+            || word == RustKeyword::Move.as_str().as_bytes() =>
+        {
+            true
+        }
+        word if word == RustKeyword::Unsafe.as_str().as_bytes() => matches!(
+            word_at(bytes, skip_whitespace(bytes, next + RustKeyword::Unsafe.as_str().len())),
+            word if word == RustKeyword::Impl.as_str().as_bytes() || word == RustKeyword::Trait.as_str().as_bytes()
         ),
         b"" => bytes.get(next) == Some(&b'|'),
         _ => false,

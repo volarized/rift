@@ -548,3 +548,33 @@ fn test_rust_supported_syntax_keeps_only_the_unread_macro_range() {
                   fn g() {}\n";
     assert_eq!(unsupported(source), ["try!(u)"]);
 }
+
+#[test]
+fn test_rust_self_cast_operand_records_receiver_read() {
+    let path = ProjectPath::new("src/lib.rs").expect("path");
+    let source = "enum Id { One } impl Id { fn raw(self) -> u64 { self as u64 } }";
+    let document = RustSyntaxProvider::default()
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text: source,
+            },
+            SyntaxLimits::default(),
+        )
+        .expect("syntax");
+    let start = u64::try_from(source.rfind("self").expect("cast operand")).expect("start");
+    let target = rift_syntax::ByteRange {
+        start,
+        end: start + 4,
+    };
+    let reads = document
+        .facts()
+        .static_facts()
+        .expect("static facts")
+        .references();
+    assert!(
+        reads.iter().any(|reference| reference.target == target
+            && reference.role == rift_core::ReferenceRole::Read),
+        "self cast operand must record a receiver read"
+    );
+}

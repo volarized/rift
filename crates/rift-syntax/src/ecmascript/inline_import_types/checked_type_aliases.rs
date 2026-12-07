@@ -1,9 +1,12 @@
 //! Scoped draft for correcting an already captured TypeScript alias's full item range.
 
+use crate::EcmaScriptKeyword;
+use crate::EcmaScriptSymbolKind;
 use std::collections::BTreeMap;
 
 use tree_sitter::{Node, Parser};
 
+use crate::EcmaScriptNodeKind;
 use crate::{ByteRange, SyntaxLimits, SyntaxSource, SyntaxSymbol, extract, failure::RiftError};
 
 use super::{Candidate, bounded_candidates, checked_owner, comparison_tree};
@@ -45,7 +48,7 @@ pub(in crate::ecmascript) fn recover(
         symbol.range.end = alias.item.end;
         symbol.item_range = alias.item;
         symbol.body_range = Some(alias.value);
-        symbol.syntax_element_kind = Some("type_alias_declaration");
+        symbol.syntax_element_kind = Some(EcmaScriptNodeKind::TypeAliasDeclaration.as_str());
     }
     Ok(())
 }
@@ -57,7 +60,7 @@ fn unique_aliases(symbols: &[SyntaxSymbol]) -> BTreeMap<ByteRange, usize> {
         .enumerate()
         .filter(|(_, symbol)| symbol.container.is_none())
     {
-        let alias = if symbol.kind == "type_alias" {
+        let alias = if symbol.kind == EcmaScriptSymbolKind::TypeAlias.as_str() {
             symbol.name_range.map(|range| (range, index))
         } else {
             None
@@ -85,14 +88,16 @@ fn complete_type_alias(
     depth_max: usize,
 ) -> Option<Alias> {
     let prefix = candidate.prefix.start;
-    let keyword_end = prefix.checked_add("import".len())?;
+    let keyword_end = prefix.checked_add(EcmaScriptKeyword::Import.as_str().len())?;
     let keyword = root.named_descendant_for_byte_range(prefix, keyword_end)?;
-    if keyword.kind() != "type_identifier" || keyword.byte_range() != (prefix..keyword_end) {
+    if keyword.kind() != EcmaScriptNodeKind::TypeIdentifier.as_str()
+        || keyword.byte_range() != (prefix..keyword_end)
+    {
         return None;
     }
     let original = keyword.parent()?;
     let name = original.child_by_field_name("name")?;
-    if original.kind() != "type_alias_declaration"
+    if original.kind() != EcmaScriptNodeKind::TypeAliasDeclaration.as_str()
         || original.child_by_field_name("value") != Some(keyword)
         || original.child_by_field_name("type_parameters").is_some()
         || original.end_byte() != keyword_end
@@ -105,16 +110,21 @@ fn complete_type_alias(
         compared.named_descendant_for_byte_range(candidate.qualifier, candidate.qualifier + 1)?;
     let (checked, kind) = checked_owner(qualifier, depth_max)?;
     let value = checked.child_by_field_name("value")?;
-    if qualifier.kind() != "type_identifier"
+    if qualifier.kind() != EcmaScriptNodeKind::TypeIdentifier.as_str()
         || qualifier.start_byte() != candidate.qualifier
-        || kind != "type_alias_declaration"
+        || kind != EcmaScriptNodeKind::TypeAliasDeclaration.as_str()
         || value.start_byte() != qualifier.start_byte()
-        || !(value == qualifier || matches!(value.kind(), "intersection_type" | "union_type"))
+        || !(value == qualifier
+            || matches!(
+                EcmaScriptNodeKind::parse(value.kind()),
+                Some(EcmaScriptNodeKind::IntersectionType | EcmaScriptNodeKind::UnionType)
+            ))
         || checked.child_by_field_name("name")?.byte_range() != name.byte_range()
         || checked.start_byte() != original.start_byte()
         || !top_level(checked, compared)
         || checked.has_error()
-        || text.get(value.end_byte()..checked.end_byte())?.trim() != ";"
+        || text.get(value.end_byte()..checked.end_byte())?.trim()
+            != EcmaScriptNodeKind::Semicolon.as_str()
     {
         return None;
     }
@@ -133,7 +143,7 @@ fn complete_type_alias(
 fn top_level(item: Node<'_>, root: Node<'_>) -> bool {
     item.parent().is_some_and(|parent| {
         parent == root
-            || (parent.kind() == "export_statement"
+            || (parent.kind() == EcmaScriptNodeKind::ExportStatement.as_str()
                 && parent.child_by_field_name("declaration") == Some(item)
                 && parent.parent() == Some(root))
     })
@@ -146,7 +156,7 @@ fn only_missing_separator(item: Node<'_>, offset: usize) -> bool {
         .filter(|child| child.has_error() || child.is_missing());
     errors.next().is_some_and(|missing| {
         missing.is_missing()
-            && missing.kind() == ";"
+            && EcmaScriptNodeKind::Semicolon.matches(missing.kind())
             && missing.start_byte() == offset
             && missing.end_byte() == offset
     }) && errors.next().is_none()

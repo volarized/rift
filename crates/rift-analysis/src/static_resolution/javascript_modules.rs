@@ -1,6 +1,7 @@
 //! Reads of checked ECMAScript package modules.
 
 use rift_core::ReferenceRole;
+use rift_syntax::EcmaScriptWellKnownName;
 use rift_syntax::{ByteRange, StaticBindingKind};
 
 use super::javascript::builtin_commonjs_name;
@@ -21,8 +22,14 @@ impl<'source> Index<'source> {
             }
             let range = reference.target;
             if reference.role == ReferenceRole::Read
-                && file.text(range) == Some("exports")
-                && builtin_commonjs_name(file, &self.javascript, "exports", range.start, work)
+                && file.text(range) == Some(EcmaScriptWellKnownName::Exports.as_str())
+                && builtin_commonjs_name(
+                    file,
+                    &self.javascript,
+                    EcmaScriptWellKnownName::Exports.as_str(),
+                    range.start,
+                    work,
+                )
             {
                 self.javascript_module_read(file, range, file, work, result);
             }

@@ -1,5 +1,6 @@
 //! Same-archive modules reached from an exact private package import.
 
+use rift_syntax::EcmaScriptLanguage;
 mod runtime;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,7 +79,7 @@ fn declaration_modules(
         .filter_map(|file| {
             let path = file.path.as_str();
             let (scope, manifest) = nearest_scope(path, scopes)?;
-            (file.syntax.language().name == "typescript"
+            (file.syntax.language().name == EcmaScriptLanguage::TypeScript.as_str()
                 && manifest.is_some()
                 && is_declaration_file(path)
                 && is_foreign(path, foreign)

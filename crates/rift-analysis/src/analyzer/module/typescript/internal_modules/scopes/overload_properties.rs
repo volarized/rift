@@ -5,6 +5,7 @@ use super::{
     SymbolFqdn, SyntaxSymbol, conflicting_assignment_name, local_group_identity,
 };
 use crate::analyzer::module::typescript::assignment_name_is_literal;
+use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind};
 
 impl<'source> FileScopes<'source> {
     pub(in crate::analyzer::module::typescript::internal_modules) fn withheld_overload_properties(
@@ -16,7 +17,7 @@ impl<'source> FileScopes<'source> {
     ) -> ScopedIdentityAnchors {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
             !withheld.is_empty()
-                && file.syntax.language().name == "typescript"
+                && file.syntax.language().name == EcmaScriptLanguage::TypeScript.as_str()
                 && crate::static_resolution::is_declaration_file(file.path.as_str())
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
@@ -32,7 +33,8 @@ impl<'source> FileScopes<'source> {
             if withheld.contains(name) && anchors.contains_key(name) && !earlier.contains_key(name)
             {
                 groups.entry(name).or_default().push(symbol);
-            } else if symbol.syntax_element_kind == Some("function_signature")
+            } else if symbol.syntax_element_kind
+                == Some(EcmaScriptNodeKind::FunctionSignature.as_str())
                 && symbol.container.is_none()
                 && anchors.contains_key(name)
                 && !conflicting_assignment_name(name, withheld)
@@ -97,8 +99,8 @@ impl<'source> FileScopes<'source> {
     ) -> Option<ByteRange> {
         let body = self.body_members.get(&member.item_range)?;
         let (parameter, signature) = parameters.get(&body.holder.start)?;
-        (member.kind == "property"
-            && member.syntax_element_kind == Some("property_signature")
+        (member.kind == EcmaScriptSymbolKind::Property.as_str()
+            && member.syntax_element_kind == Some(EcmaScriptNodeKind::PropertySignature.as_str())
             && !member.name.starts_with('[')
             && assignment_name_is_literal(member, file.source)
             && member.container.as_deref() == Some(signature.qualified_name.as_str())

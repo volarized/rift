@@ -1,5 +1,6 @@
 //! Literal argument members of an independently placed JavaScript function.
 
+use rift_syntax::EcmaScriptNodeKind;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::{identity::SymbolFqdn, read::SymbolKind};
@@ -28,7 +29,8 @@ impl<'source> FileScopes<'source> {
         let owners = restored
             .iter()
             .filter_map(|(&name, &symbol)| {
-                (symbol.syntax_element_kind == Some("function_declaration")
+                (symbol.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::FunctionDeclaration.as_str())
                     && anchors.contains_key(name))
                 .then_some((symbol.item_range, symbol))
             })
@@ -102,7 +104,7 @@ impl<'source> FileScopes<'source> {
                 group.insert(property.declaration_ordinal, identity.clone());
             }
             if let Some(body) = property.body_range
-                && property.syntax_element_kind == Some("pair")
+                && property.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str())
                 && property.item_range.encloses(body)
                 && source_text(file.source, body)
                     .is_some_and(|value| value.starts_with('{') && value.ends_with('}'))

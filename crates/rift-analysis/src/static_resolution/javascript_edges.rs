@@ -1,11 +1,15 @@
 //! ECMAScript containment, access, type usage, and override facts.
 
+use rift_syntax::EcmaScriptKeyword;
+use rift_syntax::EcmaScriptWellKnownName;
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{ReferenceRole, SourceLocation, SourceRange};
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_provider::NormalizedTarget;
+use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::{
     ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, StaticReference,
     SyntaxExportBinding, SyntaxExportKind, SyntaxSource, SyntaxSymbol, TypeScriptDialect,
@@ -27,7 +31,7 @@ impl<'source> Index<'source> {
         let start = result.occurrences.len();
         'files: for file in self.files.values() {
             let facts = file.document.facts;
-            if facts.language().name != "typescript"
+            if facts.language().name != EcmaScriptLanguage::TypeScript.as_str()
                 || !facts.declaration_syntax_complete()
                 || !is_declaration_file(file.document.path.as_str())
             {
@@ -65,7 +69,7 @@ impl<'source> Index<'source> {
             return None;
         }
         let mut scopes = file.named(export.container.as_deref()?).filter(|symbol| {
-            symbol.syntax_element_kind == Some("internal_module")
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::InternalModule.as_str())
                 && symbol.item_range.encloses(export.range)
                 && symbol
                     .name_range
@@ -103,7 +107,7 @@ impl<'source> Index<'source> {
     ) {
         let start = result.occurrences.len();
         'files: for file in self.files.values() {
-            if file.document.facts.language().name != "typescript" {
+            if file.document.facts.language().name != EcmaScriptLanguage::TypeScript.as_str() {
                 continue;
             }
             for reference in file
@@ -149,11 +153,11 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<StaticOccurrence> {
         let member = self.javascript_target(file, written, ReferenceRole::Type, work)?;
-        if member.symbol.kind != "enum_member" {
+        if member.symbol.kind != EcmaScriptSymbolKind::EnumMember.as_str() {
             return None;
         }
         let enumeration = self.javascript_target(file, qualifier, ReferenceRole::Type, work)?;
-        if enumeration.symbol.kind != "enum"
+        if enumeration.symbol.kind != EcmaScriptSymbolKind::Enum.as_str()
             || member.file.path != enumeration.file.path
             || member.symbol.container.as_deref()
                 != Some(enumeration.symbol.qualified_name.as_str())
@@ -179,7 +183,9 @@ impl<'source> Index<'source> {
         let start = result.occurrences.len();
         'files: for file in self.files.values() {
             let facts = file.document.facts;
-            if facts.language().name != "typescript" || !facts.declaration_syntax_complete() {
+            if facts.language().name != EcmaScriptLanguage::TypeScript.as_str()
+                || !facts.declaration_syntax_complete()
+            {
                 continue;
             }
             for export in facts.export_bindings().unwrap_or_default() {
@@ -206,7 +212,7 @@ impl<'source> Index<'source> {
         let provider = TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript);
         for file in self.files.values() {
             let facts = file.document.facts;
-            if facts.language().name != "typescript"
+            if facts.language().name != EcmaScriptLanguage::TypeScript.as_str()
                 || facts.declaration_syntax_complete()
                 || !is_declaration_file(file.document.path.as_str())
             {
@@ -301,7 +307,7 @@ impl<'source> Index<'source> {
     ) {
         let start = result.occurrences.len();
         'files: for file in self.files.values().filter(|file| {
-            file.document.facts.language().name == "typescript"
+            file.document.facts.language().name == EcmaScriptLanguage::TypeScript.as_str()
                 && file.document.facts.declaration_syntax_complete()
                 && self.javascript_has_file_module(file)
         }) {
@@ -413,8 +419,16 @@ impl<'source> Index<'source> {
             (None, None) => scopes
                 .definition(file, range.start, range.end)
                 .filter(|symbol| match symbol.syntax_element_kind {
-                    Some("field_definition" | "public_field_definition") => true,
-                    Some("variable_declarator" | "pair") => {
+                    Some(kind)
+                        if EcmaScriptNodeKind::FieldDefinition.matches(kind)
+                            || EcmaScriptNodeKind::PublicFieldDefinition.matches(kind) =>
+                    {
+                        true
+                    }
+                    Some(kind)
+                        if EcmaScriptNodeKind::VariableDeclarator.matches(kind)
+                            || EcmaScriptNodeKind::Pair.matches(kind) =>
+                    {
                         matches!(
                             file.document.placement.origin().location(),
                             Some(SourceLocation::Dependency { .. })
@@ -585,7 +599,7 @@ impl<'source> Index<'source> {
             }
             if occurrence.is_none()
                 && reference.role == ReferenceRole::Type
-                && file.document.facts.language().name == "typescript"
+                && file.document.facts.language().name == EcmaScriptLanguage::TypeScript.as_str()
                 && file.document.facts.declaration_syntax_complete()
                 && !file.members.contains_key(&reference.target)
                 && file
@@ -675,17 +689,24 @@ impl<'source> Index<'source> {
             left.symbol.syntax_element_kind,
             right.symbol.syntax_element_kind,
         ) {
-            (_, Some("internal_module")) => (left, right),
-            (Some("internal_module"), _) => (right, left),
+            (_, Some(left_kind)) if EcmaScriptNodeKind::InternalModule.matches(left_kind) => {
+                (left, right)
+            }
+            (Some(left_kind), _) if EcmaScriptNodeKind::InternalModule.matches(left_kind) => {
+                (right, left)
+            }
             _ => return None,
         };
         if !matches!(
-            typed.symbol.syntax_element_kind,
+            typed
+                .symbol
+                .syntax_element_kind
+                .and_then(EcmaScriptNodeKind::parse),
             Some(
-                "interface_declaration"
-                    | "type_alias_declaration"
-                    | "class_declaration"
-                    | "enum_declaration"
+                EcmaScriptNodeKind::InterfaceDeclaration
+                    | EcmaScriptNodeKind::TypeAliasDeclaration
+                    | EcmaScriptNodeKind::ClassDeclaration
+                    | EcmaScriptNodeKind::EnumDeclaration
             )
         ) || !typed.symbol.kinds.contains(&SymbolKind::Type)
             || typed.symbol.kinds.contains(&SymbolKind::Public)
@@ -731,8 +752,18 @@ impl<'source> Index<'source> {
             left.symbol.syntax_element_kind,
             right.symbol.syntax_element_kind,
         ) {
-            (Some("type_alias_declaration"), Some("internal_module")) => (left, right),
-            (Some("internal_module"), Some("type_alias_declaration")) => (right, left),
+            (Some(left_kind), Some(right_kind))
+                if EcmaScriptNodeKind::TypeAliasDeclaration.matches(left_kind)
+                    && EcmaScriptNodeKind::InternalModule.matches(right_kind) =>
+            {
+                (left, right)
+            }
+            (Some(left_kind), Some(right_kind))
+                if EcmaScriptNodeKind::InternalModule.matches(left_kind)
+                    && EcmaScriptNodeKind::TypeAliasDeclaration.matches(right_kind) =>
+            {
+                (right, left)
+            }
             _ => return None,
         };
         if alias.symbol.kinds.contains(&SymbolKind::Public)
@@ -755,21 +786,26 @@ impl<'source> Index<'source> {
         }
         let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
         let symbol = scopes.definition(file, range.start, range.end)?;
-        let assignment = symbol.syntax_element_kind == Some("assignment_expression");
+        let assignment =
+            symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str());
         // The write of `this.name = value` belongs to the code that runs it, also when the
         // assignment declares the member (D46); so do the reads of a value that is no
         // function and no object literal.
         let written = role == ReferenceRole::Write
             && symbol.name_range.is_some_and(|name| range.encloses(name));
-        let read =
-            role == ReferenceRole::Read && symbol.kind == "property" && symbol.body_range.is_none();
+        let read = role == ReferenceRole::Read
+            && symbol.kind == EcmaScriptSymbolKind::Property.as_str()
+            && symbol.body_range.is_none();
         if assignment
             && (written || read)
-            && matches!(symbol.kind, "method" | "property")
+            && matches!(
+                EcmaScriptSymbolKind::parse(symbol.kind),
+                Some(EcmaScriptSymbolKind::Method | EcmaScriptSymbolKind::Property)
+            )
             && symbol.container.is_some()
             && file
                 .text(symbol.range)
-                .is_some_and(|text| text.starts_with("this"))
+                .is_some_and(|text| text.starts_with(EcmaScriptKeyword::This.as_str()))
         {
             let outside = ByteRange {
                 start: symbol.range.start.checked_sub(1)?,
@@ -780,7 +816,13 @@ impl<'source> Index<'source> {
                 .or_else(|| self.javascript_module_from(file, outside, work));
         }
         // So does the write of `exports.name = value`, when the assignment declares the name.
-        if assignment && written && matches!(symbol.kind, "variable" | "class") {
+        if assignment
+            && written
+            && matches!(
+                EcmaScriptSymbolKind::parse(symbol.kind),
+                Some(EcmaScriptSymbolKind::Variable | EcmaScriptSymbolKind::Class)
+            )
+        {
             let outside = ByteRange {
                 start: symbol.range.start,
                 end: symbol.range.end.checked_add(1)?,
@@ -789,7 +831,10 @@ impl<'source> Index<'source> {
                 .javascript_call_from(file, outside, work)
                 .or_else(|| self.javascript_module_from(file, outside, work));
         }
-        let callable = matches!(symbol.kind, "function" | "method");
+        let callable = matches!(
+            EcmaScriptSymbolKind::parse(symbol.kind),
+            Some(EcmaScriptSymbolKind::Function | EcmaScriptSymbolKind::Method)
+        );
         if assignment && callable {
             self.javascript_call_from(file, range, work)
         } else {
@@ -860,7 +905,14 @@ impl<'source> Index<'source> {
                     result.record(None);
                 }
             }
-            if matches!(symbol.kind, "method" | "property" | "field") {
+            if matches!(
+                EcmaScriptSymbolKind::parse(symbol.kind),
+                Some(
+                    EcmaScriptSymbolKind::Method
+                        | EcmaScriptSymbolKind::Property
+                        | EcmaScriptSymbolKind::Field
+                )
+            ) {
                 self.javascript_overrides(file, symbol, work, result);
             }
         }
@@ -873,7 +925,8 @@ impl<'source> Index<'source> {
         child: Target<'source>,
         work: &mut Work,
     ) -> Option<SymbolFqdn> {
-        if child.symbol.syntax_element_kind != Some("property_signature") {
+        if child.symbol.syntax_element_kind != Some(EcmaScriptNodeKind::PropertySignature.as_str())
+        {
             return None;
         }
         let mut parents = file.named(child.symbol.container.as_deref()?);
@@ -885,8 +938,18 @@ impl<'source> Index<'source> {
             return None;
         }
         let (alias, namespace) = match (left.syntax_element_kind, right.syntax_element_kind) {
-            (Some("type_alias_declaration"), Some("internal_module")) => (left, right),
-            (Some("internal_module"), Some("type_alias_declaration")) => (right, left),
+            (Some(left_kind), Some(right_kind))
+                if EcmaScriptNodeKind::TypeAliasDeclaration.matches(left_kind)
+                    && EcmaScriptNodeKind::InternalModule.matches(right_kind) =>
+            {
+                (left, right)
+            }
+            (Some(left_kind), Some(right_kind))
+                if EcmaScriptNodeKind::InternalModule.matches(left_kind)
+                    && EcmaScriptNodeKind::TypeAliasDeclaration.matches(right_kind) =>
+            {
+                (right, left)
+            }
             _ => return None,
         };
         if alias.container != namespace.container
@@ -1229,15 +1292,17 @@ impl<'source> Index<'source> {
         }) else {
             return;
         };
-        if !matches!(class.symbol.kind, "class" | "interface")
-            || !class.symbol.range.encloses(symbol.range)
+        if !matches!(
+            EcmaScriptSymbolKind::parse(class.symbol.kind),
+            Some(EcmaScriptSymbolKind::Class | EcmaScriptSymbolKind::Interface)
+        ) || !class.symbol.range.encloses(symbol.range)
         {
             return;
         }
         // A constructor is invoked through `super`, never inherited and replaced. A member
         // assigned through `this` writes the inherited member; it declares no override.
-        if symbol.name == "constructor"
-            || symbol.syntax_element_kind == Some("assignment_expression")
+        if symbol.name == EcmaScriptWellKnownName::Constructor.as_str()
+            || symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
         {
             return;
         }
@@ -1296,7 +1361,7 @@ impl<'source> Index<'source> {
     ) {
         let start = result.occurrences.len();
         'files: for file in self.files.values().filter(|file| {
-            file.document.facts.language().name == "javascript"
+            EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
                 && self.javascript_has_file_module(file)
                 && file.document.facts.declaration_syntax_complete()
         }) {
@@ -1341,7 +1406,7 @@ impl<'source> Index<'source> {
     ) {
         result.commonjs_export_import_start = Some(result.occurrences.len());
         for file in self.files.values().filter(|file| {
-            file.document.facts.language().name == "javascript"
+            EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
                 && self.javascript_has_file_module(file)
                 && file.document.facts.declaration_syntax_complete()
         }) {
@@ -1379,7 +1444,7 @@ impl<'source> Index<'source> {
                 if !work.charge() {
                     return;
                 }
-                if symbol.syntax_element_kind == Some("pair")
+                if symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str())
                     && pairs.contains(&symbol.item_range)
                     && let Some(Some(call)) = symbol.body_range.and_then(|body| calls.get(&body))
                     && let Some(module) = commonjs_literal_require(file.document.source, call)
@@ -1523,7 +1588,7 @@ impl<'source> Index<'source> {
 /// Recognizes the retained full call range in the import reference carrier.
 fn commonjs_argument_call(file: &File<'_>, range: ByteRange) -> bool {
     file.text(range)
-        .and_then(|text| text.strip_prefix("require"))
+        .and_then(|text| text.strip_prefix(EcmaScriptWellKnownName::Require.as_str()))
         .is_some_and(|tail| tail.trim_ascii_start().starts_with('(') && tail.ends_with(')'))
 }
 
@@ -1567,18 +1632,21 @@ impl<'source> File<'source> {
 impl Target<'_> {
     /// A lexical variable added by the package's file module scope pass.
     pub(super) fn is_scoped_javascript_lexical_binding(self) -> bool {
-        self.symbol.kind == "variable" && self.is_physical_only_javascript_package_symbol()
+        self.symbol.kind == EcmaScriptSymbolKind::Variable.as_str()
+            && self.is_physical_only_javascript_package_symbol()
     }
 
     /// Package declarations admitted through a physical scope with no shared name anchor.
     pub(super) fn is_physical_only_javascript_package_symbol(self) -> bool {
-        self.file.facts.language().name == "javascript" && self.is_physical_only_package_symbol()
+        EcmaScriptLanguage::JavaScript.matches(&self.file.facts.language().name)
+            && self.is_physical_only_package_symbol()
     }
 
     fn is_scoped_typescript_union_property(self) -> bool {
-        self.file.facts.language().name == "typescript"
-            && self.symbol.kind == "property"
-            && self.symbol.syntax_element_kind == Some("property_signature")
+        self.file.facts.language().name == EcmaScriptLanguage::TypeScript.as_str()
+            && self.symbol.kind == EcmaScriptSymbolKind::Property.as_str()
+            && self.symbol.syntax_element_kind
+                == Some(EcmaScriptNodeKind::PropertySignature.as_str())
             && self.is_physical_only_package_symbol()
     }
 
@@ -1599,7 +1667,9 @@ pub(crate) fn commonjs_literal_require(source: &str, call: &StaticCall) -> Optio
     let text = |range: ByteRange| {
         source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
     };
-    if call.callee != StaticCallee::Direct || text(call.callee_range)? != "require" {
+    if call.callee != StaticCallee::Direct
+        || text(call.callee_range)? != EcmaScriptWellKnownName::Require.as_str()
+    {
         return None;
     }
     let start = call.callee_range.end;

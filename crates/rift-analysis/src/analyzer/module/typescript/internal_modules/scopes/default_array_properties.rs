@@ -1,5 +1,6 @@
 //! Physical property scopes in a written default-exported array.
 
+use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolFqdn;
@@ -24,7 +25,7 @@ impl<'source> FileScopes<'source> {
         scoped: &mut ScopedIdentityAnchors,
     ) {
         if withheld.is_empty()
-            || file.syntax.language().name != "javascript"
+            || file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -112,7 +113,7 @@ fn remember_holder<'source>(
     id: &SymbolFqdn,
     holders: &mut Holders<'source>,
 ) {
-    if property.syntax_element_kind != Some("pair") {
+    if property.syntax_element_kind != Some(EcmaScriptNodeKind::Pair.as_str()) {
         return;
     }
     let Ok(owner) = SymbolFqdn::parse(id.as_str()) else {
@@ -196,11 +197,11 @@ fn is_unique_key(
 fn authored_key(source: &str, property: &SyntaxSymbol) -> Option<String> {
     let name = property.name_range?;
     let key = binding_name(source, name)?;
-    (property.kind == "property"
-        && matches!(
-            property.syntax_element_kind,
-            Some("pair" | "shorthand_property_identifier")
-        )
+    (property.kind == EcmaScriptSymbolKind::Property.as_str()
+        && property.syntax_element_kind.is_some_and(|kind| {
+            EcmaScriptNodeKind::Pair.matches(kind)
+                || EcmaScriptNodeKind::ShorthandPropertyIdentifier.matches(kind)
+        })
         && (key == property.name || range_text(source, name)? == property.name)
         && !property.name.starts_with('['))
     .then_some(key)
