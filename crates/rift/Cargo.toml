@@ -72,7 +72,7 @@ regex.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "test-util"] }
-ty_vendored = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
+ty_vendored.workspace = true
 
 [[test]]
 name = "it"

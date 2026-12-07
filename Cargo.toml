@@ -201,6 +201,8 @@ ruff_db = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c2
 ruff_notebook = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
 ruff_text_size = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
 ty_python_core = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
+ty_site_packages = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
+ty_vendored = { git = "https://github.com/volarized/ruff", rev = "c8a74f41044ac819c29f2152873668b4dca775af" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
