@@ -33,7 +33,11 @@ impl Kinds {
             return Ok(());
         }
         if self.standard_root(name, source) && !self.standard_root(crate_name, source) {
-            macros.shadow_all();
+            if scope.parent().is_none() {
+                macros.shadow_crate();
+            } else {
+                macros.shadow_all();
+            }
         }
         facts.bindings.push(binding(
             name,

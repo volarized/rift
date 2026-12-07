@@ -595,3 +595,92 @@ fn package_rust_standard_and_local_globs_keep_prelude_attributes_exact() {
         );
     }
 }
+
+/// Asserts that `choose` in `src/child.rs` publishes no locals and no reads.
+fn assert_child_shadowed(files: &[(&str, &str)]) {
+    let result = analyze(files);
+    let owner = format!("{ROOT}/child#choose");
+    assert_eq!(locals(&result, &owner), [], "{files:?}");
+    assert_eq!(reads(&result, &owner), [], "{files:?}");
+}
+
+const CHILD_TEST: &str = "#[test]\npub fn choose(x: u8) -> u8 {\n    let y = x;\n    y\n}\n";
+
+#[test]
+fn package_rust_textual_macros_from_parent_files_shadow_prelude_attributes() {
+    let definition = "macro_rules! test {\n    () => {};\n}\n";
+    assert_child_shadowed(&[
+        ("src/lib.rs", "#[macro_use]\nmod defs;\nmod child;\n"),
+        ("src/defs.rs", definition),
+        ("src/child.rs", CHILD_TEST),
+    ]);
+    assert_child_shadowed(&[
+        ("src/lib.rs", &format!("{definition}mod child;\n")),
+        ("src/child.rs", CHILD_TEST),
+    ]);
+}
+
+#[test]
+fn package_rust_parent_globs_reaching_other_files_shadow_prelude_attributes() {
+    for (root, glob) in [
+        ("use test_log::test;\nmod child;\n", "use super::*;\n"),
+        ("use test_log::test;\nmod child;\n", "use crate::*;\n"),
+        (
+            "mod child;\n#[macro_export]\nmacro_rules! test {\n    () => {};\n}\n",
+            "use crate::*;\n",
+        ),
+    ] {
+        let child = format!("{glob}{CHILD_TEST}");
+        assert_child_shadowed(&[("src/lib.rs", root), ("src/child.rs", &child)]);
+    }
+}
+
+#[test]
+fn package_rust_conditional_macro_use_extern_crates_shadow_prelude_attributes() {
+    let import = "#[cfg_attr(feature = \"x\", macro_use)] extern crate custom;\n";
+    let source = format!("{import}#[test]\n{CHOOSE}");
+    let result = analyze(&[("src/lib.rs", &source)]);
+    let owner = format!("{ROOT}#choose");
+    assert_eq!(locals(&result, &owner), [], "{source}");
+    assert_eq!(reads(&result, &owner), [], "{source}");
+    assert_child_shadowed(&[
+        ("src/lib.rs", &format!("{import}mod child;\n")),
+        ("src/child.rs", CHILD_TEST),
+    ]);
+}
+
+#[test]
+fn package_rust_crate_root_extern_crates_shadow_prelude_attributes_in_other_files() {
+    assert_child_shadowed(&[
+        (
+            "src/lib.rs",
+            "#[macro_use] extern crate custom;\nmod child;\n",
+        ),
+        ("src/child.rs", CHILD_TEST),
+    ]);
+    for alias in ["std", "core", "alloc"] {
+        for import in [
+            format!("use {alias}::*;\n"),
+            format!("use {alias}::test;\n"),
+        ] {
+            let root = format!("extern crate custom as {alias};\nmod child;\n");
+            let child = format!("{import}{CHILD_TEST}");
+            assert_child_shadowed(&[("src/lib.rs", &root), ("src/child.rs", &child)]);
+        }
+    }
+}
+
+#[test]
+fn package_rust_unshadowed_test_attributes_in_child_files_keep_exact_locals() {
+    for root in [
+        "mod child;\n",
+        "use test_log::test;\nmod child;\n",
+        "#[macro_use] extern crate std;\nextern crate custom;\nmod child;\n",
+        "macro_rules! other {\n    () => {};\n}\nmod child;\n",
+        "mod child;\nmacro_rules! test {\n    () => {};\n}\n",
+        "mod outer {\n    #[macro_use] extern crate custom;\n}\nmod child;\n",
+    ] {
+        let result = analyze(&[("src/lib.rs", root), ("src/child.rs", CHILD_TEST)]);
+        assert_choose(&result, CHILD_TEST, &format!("{ROOT}/child#choose"));
+    }
+}

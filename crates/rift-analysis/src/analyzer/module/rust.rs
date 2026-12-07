@@ -93,14 +93,14 @@ pub(super) fn prepare(
             continue;
         };
         let mut admitted = std::collections::BTreeSet::new();
-        let mut exports = Vec::new();
-        let mut conditioned = Vec::new();
+        let (mut exports, mut conditioned) = (Vec::new(), Vec::new());
         let configuration = configurations.file(path.as_str());
         let mut ordinary =
             module_children(file, &directory, &inventory, input.syntax(), &configuration);
         retain_selected_module_routes(file, &configuration, &mut ordinary);
         routes.record(file, &namespace, &ordinary);
         let statics = thread_locals::collect(file, &configuration, &scope, library, input.syntax());
+        let prelude = scope.prelude_macros();
         let children = macros::children(
             file,
             &directory,
@@ -114,7 +114,7 @@ pub(super) fn prepare(
         requested.extend(reexports::qualify(&namespace, exports));
         record_module_declarations(&mut declaring, &path, ordinary, conditioned, &configuration);
         retain_file_declarations(
-            (input, file, &namespace, &admitted),
+            (input, file, &namespace, (&admitted, prelude)),
             statics,
             &configuration,
             (&mut anchors, &mut macro_items, &mut expansions),
@@ -216,7 +216,10 @@ fn retain_file_declarations(
         &ModulePlacementInput<'_>,
         &super::SelectedFile<'_>,
         &[String],
-        &std::collections::BTreeSet<rift_syntax::ByteRange>,
+        (
+            &std::collections::BTreeSet<rift_syntax::ByteRange>,
+            rift_syntax::RustPreludeMacros,
+        ),
     ),
     statics: Vec<rift_syntax::SyntaxSymbol>,
     configuration: &configuration::Configuration<'_>,
@@ -873,8 +876,20 @@ fn file_anchors(
     input: &ModulePlacementInput<'_>,
     syntax: &SyntaxFacts,
     namespace: &[String],
-    admitted: &std::collections::BTreeSet<rift_syntax::ByteRange>,
+    (admitted, prelude): (
+        &std::collections::BTreeSet<rift_syntax::ByteRange>,
+        rift_syntax::RustPreludeMacros,
+    ),
 ) -> BTreeMap<String, SymbolFqdn> {
+    // Macros from other files of the crate can replace a prelude attribute macro, which
+    // then expands like any other attribute macro: locals in its scope are unproved.
+    let shadowed = syntax
+        .static_facts()
+        .into_iter()
+        .flat_map(rift_syntax::StaticFacts::rust_macro_barriers)
+        .filter(|barrier| !barrier.expands && barrier.prelude.intersects(prelude))
+        .map(|barrier| barrier.scope)
+        .collect::<Vec<_>>();
     let supported = |symbol: &rift_syntax::SyntaxSymbol| {
         let Some(invocations) = syntax.macro_invocations() else {
             return true;
@@ -893,6 +908,15 @@ fn file_anchors(
     let mut modules = std::collections::BTreeSet::new();
     for symbol in syntax.symbols().iter().filter(|symbol| supported(symbol)) {
         if symbol.is_rust_local_binding() {
+            if !symbol.is_rust_receiver_binding()
+                && !symbol.is_rust_generic_parameter()
+                && !symbol.is_rust_explicit_local_binding()
+                && shadowed
+                    .iter()
+                    .any(|scope| scope.encloses(symbol.item_range))
+            {
+                continue;
+            }
             let Some(mut names) = symbol
                 .container
                 .as_deref()

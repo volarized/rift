@@ -724,6 +724,10 @@ pub struct StaticFactsParts {
     pub rust_macro_definitions: Vec<StaticRustMacroDefinition>,
     /// Items and scopes where expansion or module loading may introduce macros.
     pub rust_macro_barriers: Vec<StaticRustMacroBarrier>,
+    /// Prelude macros that crate-root `extern crate` items replace in every file of a
+    /// crate whose root this file is: through the `macro_use` prelude, or by giving
+    /// another crate the extern prelude name `std`, `core` or `alloc`.
+    pub rust_crate_prelude: RustPreludeMacros,
     /// Authored Rust implementations.
     pub inherent_impls: Vec<StaticInherentImpl>,
     /// Items whose admission depends on Rust configuration.
@@ -1242,6 +1246,13 @@ impl StaticFacts {
     #[must_use]
     pub fn rust_macro_barriers(&self) -> &[StaticRustMacroBarrier] {
         &self.0.rust_macro_barriers
+    }
+
+    /// Prelude macros that this file's crate-root `extern crate` items replace in
+    /// every file of the crate.
+    #[must_use]
+    pub fn rust_crate_prelude(&self) -> RustPreludeMacros {
+        self.0.rust_crate_prelude
     }
 
     /// Hoisted block-local value names and their scopes.
@@ -2183,6 +2194,7 @@ impl<'source> Capture<'source> {
             Grammar::Rust(_, _, unread, macros) => {
                 rust::Kinds::close_unread(unread, &mut self.facts.0);
                 rust::Kinds::expand_shadowed(macros.shadowed(), &mut self.facts.0);
+                self.facts.0.rust_crate_prelude = macros.crate_shadowed();
             }
             Grammar::JavaScript(_, _) => {
                 javascript::settle_class_values(self.source, &mut self.facts.0);

@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rift_syntax::{
-    ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustMacroName, RustQuery,
-    RustStdName, RustSymbolKind, SyntaxElement, SyntaxSymbol,
+    ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustMacroName,
+    RustPreludeMacros, RustQuery, RustStdName, RustSymbolKind, SyntaxElement, SyntaxSymbol,
 };
 
 use super::super::SelectedFile;
@@ -21,6 +21,9 @@ pub(super) struct Scope {
     complete: bool,
     registry_cfg_if: bool,
     standard: Standard,
+    /// Prelude macros that textual macro definitions in this scope, or the crate root's
+    /// `extern crate` items, replace. Unknown effects keep the names already known.
+    prelude: RustPreludeMacros,
 }
 
 /// What a crate root leaves to the standard library.
@@ -40,6 +43,7 @@ impl Default for Scope {
             complete: true,
             registry_cfg_if: false,
             standard: Standard::Unknown,
+            prelude: RustPreludeMacros::NONE,
         }
     }
 }
@@ -109,8 +113,24 @@ impl Scope {
         };
         Self {
             standard,
+            prelude: file.syntax.static_facts().map_or(
+                RustPreludeMacros::NONE,
+                rift_syntax::StaticFacts::rust_crate_prelude,
+            ),
             ..Self::default()
         }
+    }
+
+    /// Prelude macros that textual macro definitions in this scope, or the crate
+    /// root's `extern crate` items, replace.
+    pub(super) fn prelude_macros(&self) -> RustPreludeMacros {
+        self.prelude
+    }
+
+    /// Records a `macro_rules!` definition whose item the scope does not keep.
+    fn define_textual(&mut self, name: String) {
+        self.prelude.insert(RustPreludeMacros::named(&name));
+        self.insert(name, false);
     }
 
     fn get(&self, name: &str) -> Option<&bool> {
@@ -135,6 +155,7 @@ impl Scope {
         if symbol.name == RustMacroName::CFG_IF {
             self.registry_cfg_if = false;
         }
+        self.prelude.insert(RustPreludeMacros::named(&symbol.name));
         if symbol.kind != RustSymbolKind::MACRO
             || symbol.syntax_element_kind != Some(K::MACRO_DEFINITION)
             || original != Some(file.source)
