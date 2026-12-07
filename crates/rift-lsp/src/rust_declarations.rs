@@ -16,6 +16,7 @@ const CONSTANT: SemanticTokenModifier = SemanticTokenModifier::new("constant");
 const ASSOCIATED: SemanticTokenModifier = SemanticTokenModifier::new("associated");
 const TRAIT: SemanticTokenModifier = SemanticTokenModifier::new("trait");
 const RUST_CONST: SemanticTokenType = SemanticTokenType::new("const");
+const RUST_STATIC: SemanticTokenType = SemanticTokenType::new("static");
 const TOKENS_MAX: usize = 262_144;
 
 /// Which source-local declaration kind Rust reported.
@@ -36,13 +37,24 @@ pub struct RustDeclarationToken {
     pub kind: RustDeclarationKind,
 }
 
+/// Which declaration a macro-tagged token names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RustMacroDeclarationKind {
+    /// A function name.
+    Function,
+    /// A formal parameter.
+    Parameter,
+    /// A static item name.
+    Static,
+}
+
 /// One macro-tagged declaration token, retained separately from ordinary Rust bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RustMacroDeclarationToken {
     /// Physical UTF-8 byte range in the opened Rust unit.
     pub range: SourceRange,
-    /// Whether the server identified a function name rather than a parameter.
-    pub function: bool,
+    /// Declaration kind the server identified.
+    pub kind: RustMacroDeclarationKind,
 }
 
 /// One macro-tagged constant declaration in the original Rust unit.
@@ -84,7 +96,7 @@ impl RustDeclarationTokens {
         &self.tokens
     }
 
-    /// Macro-tagged functions and parameters in source order, pending separate syntax proof.
+    /// Macro-tagged functions, parameters and statics in source order, pending separate syntax proof.
     #[must_use]
     pub fn macro_tokens(&self) -> &[RustMacroDeclarationToken] {
         &self.macro_tokens
@@ -115,6 +127,7 @@ pub(crate) fn offered() -> SemanticTokensClientCapabilities {
             SemanticTokenType::FUNCTION,
             SemanticTokenType::METHOD,
             RUST_CONST,
+            RUST_STATIC,
         ],
         token_modifiers: vec![
             SemanticTokenModifier::DECLARATION,
@@ -246,9 +259,17 @@ impl<'legend> RustTokenLegend<'legend> {
             }
             if modifiers & self.macro_expansion != 0 {
                 if modifiers & self.attribute == 0 {
-                    let function = token_type == &SemanticTokenType::FUNCTION;
-                    if function || token_type == &SemanticTokenType::PARAMETER {
-                        macro_tokens.push(RustMacroDeclarationToken { range, function });
+                    let kind = if token_type == &SemanticTokenType::FUNCTION {
+                        Some(RustMacroDeclarationKind::Function)
+                    } else if token_type == &SemanticTokenType::PARAMETER {
+                        Some(RustMacroDeclarationKind::Parameter)
+                    } else if token_type == &RUST_STATIC {
+                        Some(RustMacroDeclarationKind::Static)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = kind {
+                        macro_tokens.push(RustMacroDeclarationToken { range, kind });
                     } else if token_type == &RUST_CONST && modifiers & self.constant != 0 {
                         macro_constants.push(RustMacroConstantToken {
                             range,

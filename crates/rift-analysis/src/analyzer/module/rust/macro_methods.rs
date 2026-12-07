@@ -12,7 +12,7 @@ use rift_syntax::{
 
 use super::super::{PreparedModule, SelectedFile};
 use super::configuration::Configurations;
-use super::macros::{consume, group, text_range};
+use super::macros::{consume, group, inert_attribute, module_shadows_macros, text_range};
 use super::{Modules, source_identifier};
 
 pub(super) fn retain(
@@ -206,11 +206,15 @@ fn collect(
             attributes.push(row.range);
             continue;
         }
+        let has_attributes = !attributes.is_empty();
         let plain = attributes
             .iter()
             .all(|range| inert_attribute(file.source, *range));
         attributes.clear();
         match row.kind {
+            K::MOD_ITEM if module_shadows_macros(rows, index, has_attributes) => {
+                definitions.clear();
+            }
             K::MACRO_DEFINITION => {
                 let Some(name) = children[index]
                     .iter()
@@ -291,30 +295,6 @@ fn method_owner(
     supported
         .then(|| SymbolFqdn::parse(owner.as_str()).ok())
         .flatten()
-}
-
-fn inert_attribute(source: &str, range: ByteRange) -> bool {
-    let Some(value) = text_range(source, range).and_then(super::macros::tokens) else {
-        return false;
-    };
-    matches!(
-        value.as_slice(),
-        [
-            "#",
-            "[",
-            RustAttribute::DOC
-                | RustAttribute::ALLOW
-                | RustAttribute::EXPECT
-                | RustAttribute::WARN
-                | RustAttribute::DENY
-                | RustAttribute::FORBID
-                | RustAttribute::INLINE
-                | RustAttribute::MUST_USE
-                | RustAttribute::DEPRECATED,
-            ..,
-            "]"
-        ]
-    )
 }
 
 fn rule<'source>(
@@ -566,6 +546,7 @@ fn retain_methods<'source>(
                     module_path: None,
                     python_overload: None,
                     rust_structural_impl: false,
+                    ecmascript_implicit_export: false,
                 },
                 identity,
             );

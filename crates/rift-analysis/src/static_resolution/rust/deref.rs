@@ -8,6 +8,7 @@ use rift_syntax::{
     StaticBindingKind, StaticCall, StaticCallee, StaticInherentImpl, SyntaxSymbol,
 };
 
+use super::receivers::ArgumentSite;
 use super::references::{ReceiverOwner, callee_parameters, source_text};
 use super::{
     CallableReturn, Namespaces, SelfKind, generic_end, is_type_binding, is_value_binding, self_kind,
@@ -214,7 +215,13 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         // The argument's own references are not known.
-        let method = self.receiver_method_of(file, None, receiver.start, (target, member), work)?;
+        let method = self.receiver_method_of(
+            file,
+            (None, ArgumentSite::Unknown),
+            receiver.start,
+            (target, member),
+            work,
+        )?;
         match self_kind(method)? {
             SelfKind::Shared => Some(method),
             SelfKind::Unique => self

@@ -84,6 +84,8 @@ pub(super) struct Kinds {
     catch: u16,
     scopes: [u16; 8],
     function_scopes: [u16; 8],
+    /// TypeScript namespace declarations, whose bodies are `var` scopes; empty in JavaScript.
+    namespaces: Vec<u16>,
     name: u16,
     value: u16,
     callee: u16,
@@ -275,6 +277,20 @@ fn edge_type_kinds(grammar: &tree_sitter::Language) -> Vec<u16> {
     .collect()
 }
 
+/// TypeScript namespace declarations, whose bodies are `var` scopes; none in JavaScript.
+fn namespace_kinds(grammar: &tree_sitter::Language) -> Vec<u16> {
+    if grammar.id_for_node_kind(EcmaScriptNodeKind::TypeIdentifier.as_str(), true) == 0 {
+        return Vec::new();
+    }
+    [
+        EcmaScriptNodeKind::InternalModule,
+        EcmaScriptNodeKind::Module,
+    ]
+    .into_iter()
+    .map(|name| kind(grammar, name.as_str()))
+    .collect()
+}
+
 fn function_declaration_kinds(grammar: &tree_sitter::Language) -> [u16; 2] {
     [
         kind(grammar, EcmaScriptNodeKind::FunctionDeclaration.as_str()),
@@ -424,6 +440,7 @@ impl Kinds {
             catch: id(Kind::CatchClause),
             scopes: scope_kinds(grammar, program),
             function_scopes: function_scope_kinds(grammar),
+            namespaces: namespace_kinds(grammar),
             name: field("name"),
             value: field("value"),
             callee: field("function"),
@@ -2217,6 +2234,30 @@ impl Kinds {
         Ok(())
     }
 
+    /// The scope a `var` binds in: the nearest function, class static block, TypeScript
+    /// namespace body, or the program.
+    fn var_scope<'walk, 'tree>(
+        &self,
+        visited: Visited<'walk, 'tree>,
+    ) -> Option<Visited<'walk, 'tree>> {
+        let mut parent = visited.parent();
+        // Capture runs after the shared syntax walk has admitted each syntax element's depth.
+        while let Some(candidate) = parent {
+            let id = candidate.syntax_element().kind_id();
+            let outer = candidate.parent();
+            if self.function_scopes.contains(&id)
+                || (id == self.scopes[1]
+                    && outer.is_some_and(|outer| {
+                        self.namespaces.contains(&outer.syntax_element().kind_id())
+                    }))
+            {
+                return Some(candidate);
+            }
+            parent = outer;
+        }
+        None
+    }
+
     fn record_variable(
         &self,
         visited: Visited<'_, '_>,
@@ -2228,12 +2269,12 @@ impl Kinds {
             return Ok(());
         };
         let is_var = parent.kind_id() == self.var;
-        let scopes = if is_var {
-            &self.function_scopes
+        let scope = if is_var {
+            self.var_scope(visited)
         } else {
-            &self.scopes
+            enclosing(visited, &self.scopes)
         };
-        let Some(scope) = enclosing(visited, scopes).map(Visited::syntax_element) else {
+        let Some(scope) = scope.map(Visited::syntax_element) else {
             return Ok(());
         };
         let Some(name) = syntax_element.child_by_field_id(self.name) else {
@@ -2733,7 +2774,7 @@ impl Kinds {
                     .child_by_field_id(self.loop_kind)
                     .is_some_and(|kind| kind.kind_id() == self.var_keyword)
                 {
-                    enclosing(visited, &self.function_scopes).map(Visited::syntax_element)
+                    self.var_scope(visited).map(Visited::syntax_element)
                 } else {
                     Some(syntax_element)
                 };

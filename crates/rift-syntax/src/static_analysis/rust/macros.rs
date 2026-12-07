@@ -14,18 +14,20 @@ pub(in crate::static_analysis) struct Macros<'source> {
     definitions: BTreeMap<&'source str, Vec<Definition>>,
     /// Prelude macros that an import or a local macro definition replaces.
     shadowed: RustPreludeMacros,
+    /// Prelude macros that crate-root `extern crate` items replace in every file.
+    crate_shadowed: RustPreludeMacros,
 }
 
 impl Macros<'_> {
     /// Records that the file brings `name` into scope.
     ///
     /// Shadowing is file-wide and based on the written name. External glob imports,
-    /// nonstandard `#[macro_use] extern crate` and body-less `#[macro_use] mod` items
-    /// shadow every prelude name. Standard crate imports and `super`/`self`/`crate`
-    /// globs are exempt. The latter are safe only for modules defined in this file,
-    /// whose named imports and definitions are tracked separately. Cross-file textual
-    /// macro scope, parent/root imports in other files and
-    /// `#[cfg_attr(..., macro_use)] extern crate` are not detected, tracked in #1651.
+    /// nonstandard `#[macro_use] extern crate`, possibly with the attribute under
+    /// `cfg_attr`, and body-less `#[macro_use] mod` items shadow every prelude name.
+    /// Standard crate imports and `super`/`self`/`crate` globs are exempt. The latter
+    /// are safe only for modules defined in this file, whose named imports and
+    /// definitions are tracked separately. Macros that reach the file from other files
+    /// of its crate are decided by the crate analysis, which reads `crate_shadowed`.
     pub(super) fn shadow(&mut self, name: &str) {
         self.shadowed.insert(RustPreludeMacros::named(name));
     }
@@ -35,8 +37,19 @@ impl Macros<'_> {
         self.shadowed = RustPreludeMacros::ALL;
     }
 
+    /// Records a crate-root `extern crate` item that can replace any prelude macro in
+    /// every file of the crate.
+    pub(super) fn shadow_crate(&mut self) {
+        self.shadow_all();
+        self.crate_shadowed = RustPreludeMacros::ALL;
+    }
+
     pub(in crate::static_analysis) fn shadowed(&self) -> RustPreludeMacros {
         self.shadowed
+    }
+
+    pub(in crate::static_analysis) fn crate_shadowed(&self) -> RustPreludeMacros {
+        self.crate_shadowed
     }
 }
 

@@ -3794,51 +3794,102 @@ fn rust_qualified_calls_read_the_written_module_and_type_tokens() {
         impl imported { fn begin() {} }\n\
         imported::begin();\n\
     }";
+    for source in [
+        source.to_owned(),
+        source.replace(
+            "impl Wrapper<u8> { pub fn make() {} }",
+            "impl Wrapper<u8> { pub fn make() {} } impl Wrapper<u16> { pub fn make() { panic!() } }",
+        ),
+    ] {
+        let source = source.as_str();
+        let result = resolution(
+            "rust",
+            &[("src/lib.rs", source)],
+            &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+            WORK_MAX,
+        );
+        let read = result
+            .occurrences
+            .iter()
+            .filter(|edge| edge.role == ReferenceRole::Read && edge.edge_kind.is_none())
+            .map(|edge| (source_of(edge, source), target(edge)))
+            .collect::<Vec<_>>();
+        let module = "rift://symbol/local/~/rust/fixture/definitions";
+        assert_eq!(
+            read,
+            [
+                ("super", module),
+                ("definitions", module),
+                ("definitions", module),
+                ("imported", module),
+                ("definitions", module),
+                (
+                    "Wrapper",
+                    "rift://symbol/local/~/rust/fixture/definitions#Wrapper"
+                ),
+            ]
+        );
+        let controls = u64::try_from(source.find("pub fn unrelated").expect("control boundary"))
+            .expect("control offset");
+        let leaf = "rift://symbol/local/~/rust/fixture/definitions#begin";
+        assert_eq!(
+            calls(&result, "src/lib.rs")
+                .filter(|call| call.binding.range().start() < controls)
+                .map(|call| (source_of(call, source), target(call)))
+                .collect::<Vec<_>>(),
+            [
+                ("super::begin()", leaf),
+                ("crate::definitions::begin()", leaf),
+                ("self::definitions::begin()", leaf),
+                ("imported::begin()", leaf),
+                (
+                    "crate::definitions::Wrapper::<u8>::make()",
+                    "rift://symbol/local/~/rust/fixture/definitions#Wrapper/make"
+                ),
+            ],
+        );
+        let make = calls(&result, "src/lib.rs")
+            .find(|call| source_of(call, source) == "crate::definitions::Wrapper::<u8>::make()")
+            .expect("turbofish call");
+        let binding = make.target_binding.as_ref().expect("selected method facet");
+        let range = binding.range();
+        assert_eq!(
+            &source[usize::try_from(range.start()).expect("start")
+                ..usize::try_from(range.end()).expect("end")],
+            "pub fn make() {}"
+        );
+        assert!(!result.ended);
+    }
+}
+
+#[test]
+fn rust_single_candidate_calls_resolve_where_no_generic_arguments_are_written() {
+    // No site here writes generic arguments, so reading them fails; one candidate still resolves.
+    let source = "pub struct Plain;\n\
+        impl Plain { pub fn get(&self) {} pub fn make() -> Plain { Plain } }\n\
+        pub struct Slot<T>(T);\n\
+        impl Slot<u8> { pub fn written(&self) {} }\n\
+        pub trait Show { fn show(&self); }\n\
+        impl Show for Plain { fn show(&self) { self.get(); } }\n\
+        pub fn read(plain: Plain) { plain.get(); Plain::make(); let slot = Slot(1u8); slot.written(); }\n";
     let result = resolution(
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
         WORK_MAX,
     );
-    let read = result
-        .occurrences
-        .iter()
-        .filter(|edge| edge.role == ReferenceRole::Read && edge.edge_kind.is_none())
-        .map(|edge| (source_of(edge, source), target(edge)))
-        .collect::<Vec<_>>();
-    let module = "rift://symbol/local/~/rust/fixture/definitions";
-    assert_eq!(
-        read,
-        [
-            ("super", module),
-            ("definitions", module),
-            ("definitions", module),
-            ("imported", module),
-            ("definitions", module),
-            (
-                "Wrapper",
-                "rift://symbol/local/~/rust/fixture/definitions#Wrapper"
-            ),
-        ]
-    );
-    let controls = u64::try_from(source.find("pub fn unrelated").expect("control boundary"))
-        .expect("control offset");
-    let leaf = "rift://symbol/local/~/rust/fixture/definitions#begin";
+    let symbol = "rift://symbol/local/~/rust/fixture";
     assert_eq!(
         calls(&result, "src/lib.rs")
-            .filter(|call| call.binding.range().start() < controls)
             .map(|call| (source_of(call, source), target(call)))
             .collect::<Vec<_>>(),
         [
-            ("super::begin()", leaf),
-            ("crate::definitions::begin()", leaf),
-            ("self::definitions::begin()", leaf),
-            ("imported::begin()", leaf),
-            (
-                "crate::definitions::Wrapper::<u8>::make()",
-                "rift://symbol/local/~/rust/fixture/definitions#Wrapper/make"
-            ),
-        ],
+            ("self.get()", format!("{symbol}#Plain/get").as_str()),
+            ("plain.get()", format!("{symbol}#Plain/get").as_str()),
+            ("Plain::make()", format!("{symbol}#Plain/make").as_str()),
+            ("Slot(1u8)", format!("{symbol}#Slot").as_str()),
+            ("slot.written()", format!("{symbol}#Slot/written").as_str()),
+        ]
     );
     assert!(!result.ended);
 }

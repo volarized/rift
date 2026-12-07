@@ -23,16 +23,21 @@ mod inline_import_types;
 mod internal_modules;
 mod mixed_shorthand;
 mod module_imports;
+mod namespace_var_scope;
 mod overload_parameters;
 mod returned_callables;
 mod rust_attributes;
 mod rust_guard;
 mod rust_implementations;
 mod rust_local_bindings;
+mod rust_macro_functions;
+mod rust_macro_structs;
+mod rust_macro_variants;
 mod rust_module_declarations;
 mod rust_root_imports;
 mod rust_thread_locals;
 mod stub_wheels;
+mod typescript_module_exports;
 mod value_parameters;
 
 fn publication(

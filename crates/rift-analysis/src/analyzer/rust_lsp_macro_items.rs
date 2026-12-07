@@ -81,13 +81,24 @@ pub struct RustLspMacroFile<'source> {
     pub expansions: &'source [RustLspMacroItems<'source>],
 }
 
+/// Which foreign declaration a macro-tagged native token names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RustLspForeignDeclarationRole {
+    /// A foreign function name.
+    Function,
+    /// A written parameter of a foreign function.
+    Parameter,
+    /// A foreign static name.
+    Static,
+}
+
 /// Macro-tagged native declaration evidence for one opened Rust unit.
 #[derive(Debug, Clone, Copy)]
 pub struct RustLspForeignDeclarationFile<'source> {
     /// Selected complete macro expansions in the same opened source bytes.
     pub macros: RustLspMacroFile<'source>,
-    /// Exact original byte range and whether the engine labeled a function rather than a parameter.
-    pub declarations: &'source [(SourceRange, bool)],
+    /// Exact original byte range and the declaration role the engine labeled there.
+    pub declarations: &'source [(SourceRange, RustLspForeignDeclarationRole)],
 }
 
 /// Macro-tagged native constant evidence for one opened Rust unit.
@@ -461,7 +472,7 @@ enum ExpansionFiles<'source> {
 #[derive(Clone, Copy)]
 enum ExpansionTokens<'source> {
     Definitions,
-    Foreign(DeclarationTokens<'source>),
+    Foreign(&'source [(SourceRange, RustLspForeignDeclarationRole)]),
     Constants(DeclarationTokens<'source>),
     TraitMethods(&'source [SourceRange]),
 }
@@ -1831,12 +1842,144 @@ mod tests {
     const SOURCE: &str = r"
 pub mod api {
     macro_rules! define_type {
-        ($name:ident) => { pub struct $name { generated: u8 } };
+        ($name:ident $(,)?) => { pub struct $name { generated: u8 } };
     }
     define_type!(Produced);
     pub fn make() -> Produced { Produced { generated: 7 } }
 }";
     const MANIFEST: &str = "[package]\nname='beacon'\nversion='1.0.0'\nedition='2024'\n";
+
+    #[test]
+    fn static_expansion_owns_a_single_identifier_macro_before_admission() {
+        let source = SOURCE.replace("($name:ident $(,)?)", "($name:ident)");
+        let path = ProjectPath::new("src/lib.rs").expect("fixture path");
+        let syntax = SyntaxLimits::DEFAULT;
+        let digest = FileDigest::of(source.as_bytes());
+        let sites = PackageAnalyzer::rust_lsp_macro_sites(&path, &source, syntax);
+        assert_eq!(sites.len(), 1);
+        let site = sites[0];
+        let names = PackageAnalyzer::rust_lsp_macro_name_sites(
+            &path,
+            &source,
+            site.invocation,
+            EXPANSION,
+            syntax,
+        );
+        assert_eq!(names.len(), 1);
+        let definition = source.find("define_type").expect("macro is written");
+        let definition_range =
+            SourceRange::new(definition as u64, (definition + "define_type".len()) as u64)
+                .expect("macro definition range");
+        let observation = RustLspMacroItems {
+            site,
+            definition: RustLspMacroDefinition {
+                path: &path,
+                digest,
+                range: definition_range,
+            },
+            expansion: EXPANSION,
+            names: &names,
+        };
+        let base = authored_macro_fixture(vec![("src/lib.rs", source.as_str())]);
+        let producer = FactProducer {
+            name: ProducerName::parse("rust-analyzer").expect("fixture producer"),
+            revision: ProducerRevision::parse("1").expect("fixture producer revision"),
+        };
+        let mut combined = base.clone();
+        let report = PackageAnalyzer::admit_rust_lsp_macro_items(
+            &mut combined,
+            &[RustLspMacroFile {
+                path: &path,
+                digest,
+                expansions: &[observation],
+            }],
+            &producer,
+            ExactPackageLimits::new(1024, 2 * 1024 * 1024),
+        )
+        .expect("typed admission");
+        assert_eq!(report.admitted, 0);
+        assert_eq!(combined, base);
+        let identities = combined
+            .objects
+            .iter()
+            .filter_map(|object| object.fqdn.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            identities.len(),
+            identities.iter().collect::<BTreeSet<_>>().len(),
+            "no duplicate objects"
+        );
+        assert_static_expansion(&combined, &source, definition_range);
+    }
+
+    /// Asserts one statically expanded struct and field, their provenance, and the field write.
+    fn assert_static_expansion(
+        combined: &PackagePublication,
+        source: &str,
+        definition_range: SourceRange,
+    ) {
+        let unit = combined
+            .units
+            .iter()
+            .find(|unit| unit.path.0 == "src/lib.rs")
+            .expect("library unit");
+        let invocation = source.find("define_type!(Produced)").expect("invocation") as u64;
+        for suffix in ["/api#Produced", "/api#Produced/generated"] {
+            let facets = combined
+                .declarations
+                .iter()
+                .filter(|row| row.symbol.as_str().ends_with(suffix))
+                .collect::<Vec<_>>();
+            assert_eq!(facets.len(), 1, "one facet for {suffix}");
+            let object = combined
+                .objects
+                .iter()
+                .find(|object| object.fqdn.as_ref() == Some(&facets[0].symbol))
+                .expect("generated object");
+            assert!(
+                !object
+                    .extensions
+                    .0
+                    .contains_key(&ExtensionKey("org.lsp.rust-macro-name".to_owned()))
+            );
+            assert_eq!(
+                object.extensions.0
+                    [&ExtensionKey(crate::analyzer::module::RUST_MACRO_EXPANSION.to_owned())]
+                    .data,
+                serde_json::json!({
+                    "invocation": [invocation, invocation + "define_type!(Produced)".len() as u64],
+                    "definition": [definition_range.start(), definition_range.end()],
+                    "definition_unit": unit.unit,
+                })
+            );
+        }
+        let written = source.find("generated: 7").expect("field use") as u64;
+        let field_edges = combined
+            .edges
+            .iter()
+            .filter(|edge| edge.to.as_str().ends_with("/api#Produced/generated"))
+            .filter(|edge| edge.kinds != [rift_protocol::read::EdgeKind::Contains])
+            .map(|edge| {
+                let range = &edge.occurrence.as_ref().expect("written use").range;
+                (
+                    edge.kinds.clone(),
+                    edge.from.as_str().to_owned(),
+                    range.start,
+                    range.end,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(field_edges.len(), 1);
+        assert_eq!(field_edges[0].0, [rift_protocol::read::EdgeKind::Writes]);
+        assert!(field_edges[0].1.ends_with("/api#make"));
+        assert_eq!(
+            (field_edges[0].2, field_edges[0].3),
+            (written, written + "generated".len() as u64)
+        );
+        combined
+            .validate_facts()
+            .expect("valid combined publication");
+    }
     const EXPANSION: &str = "pub struct Produced { generated: u8 }\nfn damaged() { let =; }";
 
     #[test]
@@ -2216,7 +2359,7 @@ use support::define;
 define!(Bare);
 support::define!(Qualified);
 pub mod shadow {
-    macro_rules! define { ($name:ident) => { pub struct $name; }; }
+    macro_rules! define { ($name:ident $(,)?) => { pub struct $name; }; }
     define!(Shadowed);
     support::define!(StillQualified);
 }
@@ -3291,7 +3434,7 @@ mod shadow {
             assert_eq!(tokens.len(), 4);
             let exact = tokens
                 .into_iter()
-                .map(|(range, (role, _))| (range, role == foreign_declarations::Role::Function))
+                .map(|(range, (role, _))| (range, role))
                 .collect::<Vec<_>>();
             let file = RustLspForeignDeclarationFile {
                 macros: RustLspMacroFile {
@@ -3306,6 +3449,156 @@ mod shadow {
                 assert_foreign_capacity(&base, file, &producer, limits);
             }
         }
+    }
+
+    const STATIC_DEFINITION: &str = "macro_rules! imports {\n    ($($items:tt)*) => { unsafe extern \"C\" { $($items)* } };\n}\n";
+    const STATIC_WRITTEN: &str = "imports! {\n    pub static mut written_foreign: u32;\n    pub static written_readonly: u32;\n    pub fn written_func(argument: u32) -> i32;\n}\n\nunsafe extern \"C\" {\n    pub static direct_word: u32;\n}\n";
+    const STATIC_EMITTED: &str = "unsafe extern \"C\" { pub static mut written_foreign:u32; pub static written_readonly:u32; pub fn written_func(argument:u32)->i32; }";
+
+    fn written_at(source: &str, name: &str) -> SourceRange {
+        let start = u64::try_from(source.find(name).expect("written token")).expect("offset");
+        SourceRange::new(start, start + u64::try_from(name.len()).expect("length"))
+            .expect("token range")
+    }
+
+    #[test]
+    fn foreign_declarations_keep_written_statics_beside_functions_and_direct_blocks() {
+        use RustLspForeignDeclarationRole::{Function, Parameter, Static};
+        let mut labels = [
+            ("written_foreign", Static),
+            ("written_readonly", Static),
+            ("written_func", Function),
+            ("argument", Parameter),
+        ]
+        .map(|(name, role)| (written_at(STATIC_WRITTEN, name), role));
+        let (admitted, graph, base) = admit_written_statics(&labels);
+        assert_eq!(admitted, 4);
+        assert!(
+            base.declarations
+                .iter()
+                .any(|row| row.symbol.as_str().ends_with("/api#direct_word"))
+        );
+        let (statik, function) = (RustSymbolKind::Static.as_str(), RustSymbolKind::FUNCTION);
+        let expected = [
+            ("written_foreign", "written_foreign", statik),
+            ("written_func", "written_func", function),
+            (
+                "written_func/argument%23parameter0",
+                "argument",
+                RustSymbolKind::PARAMETER_BINDING,
+            ),
+            ("written_readonly", "written_readonly", statik),
+        ]
+        .map(|(symbol, name, kind)| {
+            let public = kind != RustSymbolKind::PARAMETER_BINDING;
+            let start = written_at(STATIC_WRITTEN, name).start();
+            (
+                format!("/api#{symbol}"),
+                kind,
+                public.then_some("pub"),
+                name,
+                start,
+                public,
+            )
+        });
+        let added = added_foreign_rows(&graph, &base, STATIC_WRITTEN)
+            .into_iter()
+            .map(|(symbol, kind, visibility, name, start, public)| {
+                (symbol.to_owned(), kind, visibility, name, start, public)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(added, expected);
+        labels[0].1 = Function;
+        labels[1].1 = Parameter;
+        assert_eq!(admit_written_statics(&labels).0, 2);
+    }
+
+    /// Admits the issue fixture's foreign macro labels; returns the count, graph and base.
+    fn admit_written_statics(
+        labels: &[(SourceRange, RustLspForeignDeclarationRole)],
+    ) -> (usize, PackagePublication, PackagePublication) {
+        let producer = FactProducer {
+            name: ProducerName::parse("rust-analyzer").expect("producer"),
+            revision: ProducerRevision::parse("1").expect("revision"),
+        };
+        let limits = ExactPackageLimits::new(16, 2 * 1024 * 1024);
+        let base = authored_macro_fixture(vec![
+            (
+                "src/lib.rs",
+                "#[macro_use]\nmod definitions;\npub mod api;\n",
+            ),
+            ("src/definitions.rs", STATIC_DEFINITION),
+            ("src/api.rs", STATIC_WRITTEN),
+        ]);
+        let path = ProjectPath::new("src/api.rs").expect("consumer");
+        let defining = ProjectPath::new("src/definitions.rs").expect("definition");
+        let expansion = RustLspMacroItems {
+            site: PackageAnalyzer::rust_lsp_macro_sites(&path, STATIC_WRITTEN, limits.syntax())[0],
+            definition: RustLspMacroDefinition {
+                path: &defining,
+                digest: FileDigest::of(STATIC_DEFINITION.as_bytes()),
+                range: written_at(STATIC_DEFINITION, "imports"),
+            },
+            expansion: STATIC_EMITTED,
+            names: &[],
+        };
+        let mut graph = base.clone();
+        let admission = PackageAnalyzer::admit_rust_lsp_foreign_declarations(
+            &mut graph,
+            &[RustLspForeignDeclarationFile {
+                macros: RustLspMacroFile {
+                    path: &path,
+                    digest: FileDigest::of(STATIC_WRITTEN.as_bytes()),
+                    expansions: &[expansion],
+                },
+                declarations: labels,
+            }],
+            &producer,
+            limits,
+        )
+        .expect("valid foreign proof");
+        assert!(
+            base.declarations
+                .iter()
+                .all(|row| graph.declarations.contains(row))
+        );
+        assert_eq!(graph.edges, base.edges);
+        graph.validate_facts().expect("valid authored graph");
+        (admission.admitted, graph, base)
+    }
+
+    type ForeignRow<'a> = (&'a str, &'a str, Option<&'a str>, &'a str, u64, bool);
+
+    /// Symbol suffix, exact kind, visibility, written text, start and publicity of new rows.
+    fn added_foreign_rows<'a>(
+        graph: &'a PackagePublication,
+        base: &PackagePublication,
+        source: &'a str,
+    ) -> Vec<ForeignRow<'a>> {
+        let mut added = graph
+            .declarations
+            .iter()
+            .filter(|row| !base.declarations.contains(row))
+            .map(|row| {
+                let symbol = row.symbol.as_str();
+                let object = graph
+                    .objects
+                    .iter()
+                    .find(|object| object.fqdn.as_ref() == Some(&row.symbol))
+                    .expect("declared object");
+                (
+                    &symbol[symbol.find("/api#").expect("authored module")..],
+                    object.kind.0.as_str(),
+                    object.visibility.as_deref(),
+                    &source[usize::try_from(row.range.start).expect("start")
+                        ..usize::try_from(row.range.end).expect("end")],
+                    row.range.start,
+                    row.public,
+                )
+            })
+            .collect::<Vec<_>>();
+        added.sort_unstable();
+        added
     }
 
     #[test]
@@ -3964,7 +4257,7 @@ mod shadow {
             limits.syntax(),
         )
         .into_iter()
-        .map(|(range, (role, _))| (range, role == foreign_declarations::Role::Function))
+        .map(|(range, (role, _))| (range, role))
         .collect::<Vec<_>>();
         assert_eq!(exact.len(), 4);
         let file = RustLspForeignDeclarationFile {
@@ -3994,7 +4287,7 @@ mod shadow {
         let mut duplicate = file.declarations.to_vec();
         duplicate.push(file.declarations[1]);
         let mut wrong_role = file.declarations.to_vec();
-        wrong_role[0].1 = false;
+        wrong_role[0].1 = RustLspForeignDeclarationRole::Parameter;
         let mut declared = Vec::new();
         for (labels, accepted) in [
             (file.declarations, 4),

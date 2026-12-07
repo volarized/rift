@@ -45,7 +45,8 @@ use rift_protocol::read::{
     SymbolKind, SymbolOrigin, TextRange,
 };
 use rift_syntax::{
-    ByteRange, DocumentPlacement, ShippedLanguage, StaticBindingKind, SyntaxFacts, SyntaxSymbol,
+    ByteRange, DocumentPlacement, EcmaScriptNodeKind, EcmaScriptWellKnownName, ShippedLanguage,
+    StaticBindingKind, SyntaxFacts, SyntaxSymbol,
 };
 use rift_syntax::{RustGrammarSyntaxKind, RustKeyword};
 use serde::Serialize;
@@ -72,9 +73,9 @@ mod retained_tests;
 mod rust_lsp_declarations;
 mod rust_lsp_macro_items;
 pub use rust_lsp_macro_items::{
-    RustLspForeignDeclarationFile, RustLspMacroAdmission, RustLspMacroConstantFile,
-    RustLspMacroDefinition, RustLspMacroDependency, RustLspMacroFile, RustLspMacroItems,
-    RustLspMacroSite, RustLspTraitMethodFile,
+    RustLspForeignDeclarationFile, RustLspForeignDeclarationRole, RustLspMacroAdmission,
+    RustLspMacroConstantFile, RustLspMacroDefinition, RustLspMacroDependency, RustLspMacroFile,
+    RustLspMacroItems, RustLspMacroSite, RustLspTraitMethodFile,
 };
 mod rust_lsp_macro_references;
 pub use rust_lsp_macro_references::{RustLspMacroReference, RustLspMacroReferenceEdges};
@@ -325,8 +326,12 @@ fn analyzed_file(
     );
     let placement = placement_of(input.namespace(), input.origin(), file)?
         .with_identity_anchors(BTreeMap::new());
-    let public_names =
-        public_qualified_names(parsed.syntax().language(), parsed.source(), parsed.syntax());
+    let public_names = public_qualified_names(
+        parsed.syntax().language(),
+        parsed.path().as_str(),
+        parsed.source(),
+        parsed.syntax(),
+    );
     let item_kinds = item_kinds(parsed.syntax().symbols());
     Ok(AnalyzedFile {
         file: parsed,
@@ -453,6 +458,7 @@ impl PackageAnalyzer {
             namespace.unresolved_exports,
             local_declaration_limit,
         )?;
+        attach_rust_macro_expansions(&mut publication, &namespace.rust_macro_expansions);
         publication
             .edges
             .sort_by(rift_protocol::index::StoredEdge::stored_order);
@@ -464,6 +470,39 @@ impl PackageAnalyzer {
             syntax_work,
             warnings,
         })
+    }
+}
+
+/// Names the invocation and selected definition on each statically expanded Rust macro object.
+fn attach_rust_macro_expansions(
+    publication: &mut PackagePublication,
+    expansions: &BTreeMap<SymbolFqdn, module::RustMacroExpansion>,
+) {
+    if expansions.is_empty() {
+        return;
+    }
+    let units = publication
+        .units
+        .iter()
+        .map(|unit| (unit.path.0.as_str(), &unit.unit))
+        .collect::<BTreeMap<_, _>>();
+    for object in &mut publication.objects {
+        let Some(expansion) = object.fqdn.as_ref().and_then(|id| expansions.get(id)) else {
+            continue;
+        };
+        let Some(unit) = units.get(expansion.path.as_str()) else {
+            continue;
+        };
+        object.extensions.0.insert(
+            rift_protocol::read::ExtensionKey(module::RUST_MACRO_EXPANSION.to_owned()),
+            rift_protocol::read::ExtensionValue {
+                data: serde_json::json!({
+                    "invocation": [expansion.invocation.start, expansion.invocation.end],
+                    "definition": [expansion.definition.start, expansion.definition.end],
+                    "definition_unit": unit,
+                }),
+            },
+        );
     }
 }
 
@@ -3852,6 +3891,101 @@ impl<'facts> PythonExports<'facts> {
     }
 }
 
+/// What decides whether a TypeScript declaration is public.
+///
+/// An ES module, a file with an import or export statement or a `.mts` or `.cts` source,
+/// exports only what it names, as a JavaScript module does: a top-level declaration is public
+/// when an `export` wraps or names it. A script declares in the global scope, so each of its
+/// top-level declarations stays public, and so does each one of a declaration file, whose
+/// implicit exports this rule does not model. An ambient module named by a string (`declare
+/// module "m"`) and a `declare global` block stay public wherever they stand.
+///
+/// A member of a namespace or module body is public when its body is public and exports it:
+/// by an `export` on the member, or implicitly, as an ambient body with no export list or
+/// assignment exports each of its members. Any other member, of a class, an interface, or an
+/// enum, is public when its container is and no `private` or `protected` modifier hides it.
+struct TypeScriptExports<'facts> {
+    module: bool,
+    declaration_file: bool,
+    by_name: BTreeMap<&'facts str, &'facts SyntaxSymbol>,
+}
+
+impl<'facts> TypeScriptExports<'facts> {
+    fn new(path: &str, facts: &'facts SyntaxFacts) -> Self {
+        let declaration_file = crate::static_resolution::is_declaration_file(path);
+        let module = !declaration_file
+            && ([".mts", ".cts"]
+                .iter()
+                .any(|extension| path.ends_with(extension))
+                || facts
+                    .static_facts()
+                    .is_some_and(rift_syntax::StaticFacts::has_javascript_module_statement));
+        Self {
+            module,
+            declaration_file,
+            by_name: facts
+                .symbols()
+                .iter()
+                .map(|symbol| (symbol.qualified_name.as_str(), symbol))
+                .collect(),
+        }
+    }
+
+    fn is_public(&self, symbol: &SyntaxSymbol) -> bool {
+        if !PackageLanguage::TypeScript.is_public(symbol, None) {
+            return false;
+        }
+        let mut current = symbol;
+        // Each container name is a proper prefix of its declaration's name.
+        loop {
+            let Some(container) = current.container.as_deref() else {
+                return !self.module || is_exported(current) || is_string_module(current);
+            };
+            if EcmaScriptWellKnownName::Global.matches(container) {
+                return true;
+            }
+            // A synthesized container, as an overload's signature, sits inside the nearest
+            // declared one.
+            let Some(owner) = std::iter::once(container)
+                .chain(
+                    container
+                        .rmatch_indices('.')
+                        .map(|(end, _)| &container[..end]),
+                )
+                .find_map(|name| self.by_name.get(name))
+                .filter(|owner| owner.qualified_name.len() < current.qualified_name.len())
+            else {
+                return !self.module;
+            };
+            if is_module_body(owner)
+                && !self.declaration_file
+                && !is_exported(current)
+                && !current.ecmascript_implicit_export
+            {
+                return false;
+            }
+            current = owner;
+        }
+    }
+}
+
+/// Whether `symbol` is a TypeScript namespace or module declaration, whose body scopes its
+/// members.
+fn is_module_body(symbol: &SyntaxSymbol) -> bool {
+    symbol.syntax_element_kind.is_some_and(|kind| {
+        EcmaScriptNodeKind::InternalModule.matches(kind) || EcmaScriptNodeKind::Module.matches(kind)
+    })
+}
+
+/// Whether `symbol` is an ambient module a string names, as `declare module "m"`, rather than
+/// a namespace an identifier names, as `module M`.
+fn is_string_module(symbol: &SyntaxSymbol) -> bool {
+    symbol
+        .syntax_element_kind
+        .is_some_and(|kind| EcmaScriptNodeKind::Module.matches(kind))
+        && symbol.name.starts_with(['"', '\''])
+}
+
 /// Whether a JavaScript module exports `symbol`: the provider marks it `Public`, or it is a
 /// member of a declaration so marked and no ES private element. A class declares members in
 /// its body. An assignment declares a member of any declaration it writes to, as
@@ -3915,6 +4049,7 @@ fn jvm_public_scope(symbol: &SyntaxSymbol, scopes: &BTreeMap<&str, &SyntaxSymbol
 #[must_use]
 pub fn public_qualified_names(
     language: &Language,
+    path: &str,
     source: &str,
     facts: &SyntaxFacts,
 ) -> BTreeSet<String> {
@@ -3925,6 +4060,14 @@ pub fn public_qualified_names(
             .map(|symbol| symbol.qualified_name.clone())
             .collect();
     };
+    if rule == ExportRule::Language(PackageLanguage::TypeScript) {
+        let exports = TypeScriptExports::new(path, facts);
+        return symbols
+            .iter()
+            .filter(|symbol| exports.is_public(symbol))
+            .map(|symbol| symbol.qualified_name.clone())
+            .collect();
+    }
     let python = matches!(
         rule,
         ExportRule::Language(PackageLanguage::Python | PackageLanguage::Cython)
