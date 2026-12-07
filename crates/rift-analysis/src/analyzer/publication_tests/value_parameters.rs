@@ -550,3 +550,136 @@ fn package_typescript_tsx_destructured_bindings() {
 fn package_javascript_destructured_bindings() {
     ecmascript_destructured_bindings(2);
 }
+
+fn ecmascript_parameter_block_shadow(variant: usize) {
+    const SOURCE: &str = "export function choose(value) { void value; { let value = 1; void value; { let value = 2; void value; } void value; } return value; }";
+    let typed = SOURCE.replace("choose(value)", "choose(value: number)");
+    let sources = if variant < 2 {
+        vec![SOURCE, typed.as_str()]
+    } else {
+        vec![SOURCE]
+    };
+    for source in sources {
+        ecmascript_shadow_publication(
+            variant,
+            source,
+            &[
+                ("value", 0, "choose/value%230"),
+                ("value = 1", 0, "choose/value%231"),
+                ("value = 2", 0, "choose/value%232"),
+            ],
+            &[
+                ("choose", "value", 1, "choose/value%230"),
+                ("choose", "value", 3, "choose/value%231"),
+                ("choose", "value", 5, "choose/value%232"),
+                ("choose", "value", 6, "choose/value%231"),
+                ("choose", "value", 7, "choose/value%230"),
+            ],
+        );
+    }
+}
+
+fn ecmascript_shadow_publication(
+    variant: usize,
+    source: &str,
+    declarations: &[(&str, usize, &str)],
+    expected_reads: &[(&str, &str, usize, &str)],
+) {
+    let (shipped, language, path, selector) = [
+        (
+            ShippedLanguage::TypeScript,
+            "typescript",
+            "index.ts",
+            "types",
+        ),
+        (
+            ShippedLanguage::TypeScriptTsx,
+            "typescript:tsx",
+            "index.tsx",
+            "types",
+        ),
+        (
+            ShippedLanguage::JavaScript,
+            "javascript",
+            "index.mjs",
+            "main",
+        ),
+    ][variant];
+    for internal in [false, true] {
+        let entry = if internal {
+            "entry".to_owned() + &path[path.find('.').expect("extension")..]
+        } else {
+            path.to_owned()
+        };
+        let forwarding = format!("export * from './{path}';");
+        let sources = if internal {
+            vec![(entry.as_str(), forwarding.as_str()), (path, source)]
+        } else {
+            vec![(path, source)]
+        };
+        let metadata = format!(
+            r#"{{"name":"beacon","version":"1.0.0","type":"module","{selector}":"./{entry}"}}"#
+        );
+        let result = fixture::package_result_with_metadata(
+            shipped,
+            sources,
+            None,
+            Some(("package.json", &metadata)),
+        )
+        .expect("admitted shadows")
+        .publication()
+        .clone();
+        result.validate_facts().expect("valid shadow publication");
+        let suffix = if internal {
+            format!("/{path}")
+        } else {
+            String::new()
+        };
+        let module = format!("rift://symbol/npm/beacon/~/{language}/beacon{suffix}");
+        let actual = result
+            .declarations
+            .iter()
+            .filter(|row| row.source.starts_with("value"))
+            .map(|row| {
+                (
+                    row.symbol.as_str().to_owned(),
+                    row.range.start,
+                    row.range.end,
+                    row.source.as_str(),
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        let expected = declarations
+            .iter()
+            .map(|(text, occurrence, target)| {
+                let (start, end) = site(source, text, *occurrence);
+                (format!("{module}#{target}"), start, end, *text)
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(actual, expected, "{path} declarations");
+        let expected = expected_reads
+            .iter()
+            .map(|(owner, name, occurrence, target)| {
+                let mut row = read(&module, owner, target, site(source, name, *occurrence));
+                if owner.is_empty() {
+                    row.0 = module.clone();
+                }
+                row
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(reads(&result), expected, "{path} reads");
+    }
+}
+
+#[test]
+fn package_typescript_parameter_block_shadow() {
+    ecmascript_parameter_block_shadow(0);
+}
+#[test]
+fn package_typescript_tsx_parameter_block_shadow() {
+    ecmascript_parameter_block_shadow(1);
+}
+#[test]
+fn package_javascript_parameter_block_shadow() {
+    ecmascript_parameter_block_shadow(2);
+}

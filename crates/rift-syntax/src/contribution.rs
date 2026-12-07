@@ -1173,7 +1173,7 @@ impl SyntaxPublicationBuilder {
         let python_receivers = syntax.python_receiver_names();
         for symbol in syntax.symbols() {
             if symbol.is_package_binding()
-                && (placement.logical_identity(&symbol.qualified_name).is_none()
+                && (placement.logical_identity_for_symbol(symbol).is_none()
                     || !remaining.admit(symbol, syntax, &python_receivers, &methods))
             {
                 continue;

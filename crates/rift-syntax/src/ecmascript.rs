@@ -2786,7 +2786,7 @@ fn take_parameters(symbols: &mut Vec<crate::SyntaxSymbol>) -> ParameterDeclarati
     candidates
 }
 
-/// An ordinary parameter adds no competing facet of an existing lexical declaration.
+/// Retains an ordinary parameter beside declarations in distinct lexical scopes.
 fn append_parameters(
     symbols: &mut Vec<crate::SyntaxSymbol>,
     parameters: Vec<crate::SyntaxSymbol>,
@@ -2802,6 +2802,17 @@ fn append_parameters(
             .entry(symbol.qualified_name.as_str())
             .or_insert(0_usize) += 1;
     }
+    let mut parameter_counts = BTreeMap::new();
+    for parameter in &parameters {
+        *parameter_counts
+            .entry(parameter.qualified_name.as_str())
+            .or_insert(0_usize) += 1;
+    }
+    let bound = facts
+        .bindings()
+        .iter()
+        .map(|binding| (binding.name, binding.scope))
+        .collect::<BTreeMap<_, _>>();
     let signatures = symbols
         .iter()
         .filter(|symbol| {
@@ -2817,7 +2828,23 @@ fn append_parameters(
     let retained = parameters
         .iter()
         .filter(|symbol| {
-            counts.get(symbol.qualified_name.as_str()) == Some(&1)
+            parameter_counts.get(symbol.qualified_name.as_str()) == Some(&1)
+                && (counts.get(symbol.qualified_name.as_str()) == Some(&1)
+                    || symbol
+                        .name_range
+                        .and_then(|name| bound.get(&name))
+                        .is_some_and(|scope| {
+                            symbols
+                                .iter()
+                                .filter(|other| other.qualified_name == symbol.qualified_name)
+                                .all(|other| {
+                                    EcmaScriptSymbolKind::Variable.matches(other.kind)
+                                        && other
+                                            .name_range
+                                            .and_then(|name| bound.get(&name))
+                                            .is_some_and(|other_scope| other_scope != scope)
+                                })
+                        }))
                 && symbol
                     .container
                     .as_deref()

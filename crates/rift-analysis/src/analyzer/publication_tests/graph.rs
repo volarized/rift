@@ -1588,7 +1588,7 @@ fn package_typescript_parameter_keeps_defaults_blocks_and_constructor_properties
     let nested_local = typescript_parameter_site("void parameter;", "parameter");
     for (offset, target) in [
         (default_seed, "/beacon#seed"),
-        (nested_local, "/beacon#defaults/parameter"),
+        (nested_local, "/beacon#defaults/parameter%231"),
     ] {
         assert!(
             publication.edges.iter().any(|edge| {
@@ -1609,7 +1609,7 @@ fn package_typescript_parameter_keeps_defaults_blocks_and_constructor_properties
             object
                 .fqdn
                 .as_ref()
-                .is_some_and(|id| id.as_str().ends_with("/beacon#defaults/parameter"))
+                .is_some_and(|id| id.as_str().ends_with("/beacon#defaults/parameter%231"))
         })
         .expect("prior block-local binding");
     assert!(!collision.kinds.contains(&SymbolKind::Parameter));

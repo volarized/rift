@@ -246,18 +246,19 @@ fn private_local_declaration(symbol: &SyntaxSymbol) -> bool {
 
 fn nested_local_declaration(symbol: &SyntaxSymbol) -> bool {
     symbol.container.is_some()
-        && symbol.kind == EcmaScriptSymbolKind::Variable.as_str()
         && !symbol.kinds.contains(&SymbolKind::Public)
-        && symbol.syntax_element_kind.is_some_and(|kind| {
-            matches!(
-                EcmaScriptNodeKind::parse(kind),
-                Some(
-                    EcmaScriptNodeKind::VariableDeclarator
-                        | EcmaScriptNodeKind::Identifier
-                        | EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern
-                )
-            )
-        })
+        && (symbol.is_ecmascript_parameter()
+            || (EcmaScriptSymbolKind::Variable.matches(symbol.kind)
+                && symbol.syntax_element_kind.is_some_and(|kind| {
+                    matches!(
+                        EcmaScriptNodeKind::parse(kind),
+                        Some(
+                            EcmaScriptNodeKind::VariableDeclarator
+                                | EcmaScriptNodeKind::Identifier
+                                | EcmaScriptNodeKind::ShorthandPropertyIdentifierPattern
+                        )
+                    )
+                })))
 }
 
 fn private_variable_declaration(symbol: &SyntaxSymbol) -> bool {
