@@ -2,7 +2,6 @@
 resolver = "3"
 members = ["crates/*", "xtask"]
 exclude = [
-    "vendor/tree-sitter-typescript",
     "vendor/ty_ide",
     "vendor/ty_project",
     "vendor/ty_python_semantic",
@@ -186,7 +185,7 @@ tree-sitter-md = { version = "=0.5.4", default-features = false }
 tree-sitter-python = { git = "https://github.com/volarized/tree-sitter-python", rev = "e1b30d1159e155a8188e27c142053fcbe2565ecc" }
 tree-sitter-rust = { git = "https://github.com/volarized/tree-sitter-rust", rev = "f3b7e384c9733ef166bd88587073e7d490e16424" }
 tree-sitter-toml-ng = "=0.7.0"
-tree-sitter-typescript = { path = "vendor/tree-sitter-typescript", version = "=0.21.1" }
+tree-sitter-typescript = { git = "https://github.com/volarized/tree-sitter-typescript", rev = "e61e8594ae04e7ad616830fcaf48f2d2341b67f0" }
 tree-sitter-yaml = "=0.7.2"
 jsonschema = { version = "0.61.2", default-features = false }
 tempfile = "3.27.0"

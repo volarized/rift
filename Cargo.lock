@@ -6433,6 +6433,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-typescript"
 version = "0.21.1+rift.3"
+source = "git+https://github.com/volarized/tree-sitter-typescript?rev=e61e8594ae04e7ad616830fcaf48f2d2341b67f0#e61e8594ae04e7ad616830fcaf48f2d2341b67f0"
 dependencies = [
  "cc",
  "tree-sitter",

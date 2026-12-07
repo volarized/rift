@@ -26,12 +26,12 @@ const GRAMMAR_PREFIX: &str = "tree-sitter";
 /// The source the analysis depends on, relative to the repository root. A directory
 /// stands for every `.rs` file below it, because a publication's content is decided by
 /// the whole crate: which syntax element a grammar calls a declaration, which name it exports, and
-/// how a record is normalized and addressed. Vendored grammar inputs are named individually
-/// so generated C, headers, grammar metadata, and the package binding are also pinned.
+/// how a record is normalized and addressed. Grammars are not named here: the lockfile pins
+/// each one, a registry grammar by version and checksum and a forked grammar by its commit.
 ///
 /// Naming single files here was not enough. A grammar rule set in `rift-syntax` changes
 /// what a publication holds while `extract.rs` and `analyzer.rs` stay byte-identical.
-pub(super) const ANALYZED_SOURCES: [&str; 36] = [
+pub(super) const ANALYZED_SOURCES: [&str; 13] = [
     "crates/rift-core/src",
     "crates/rift-analysis/src",
     "crates/rift-dependency/src",
@@ -45,29 +45,6 @@ pub(super) const ANALYZED_SOURCES: [&str; 36] = [
     "crates/rift-ranking/src",
     "crates/rift-server/src/read.rs",
     "crates/rift-syntax/src",
-    "vendor/tree-sitter-typescript/Cargo.toml",
-    "vendor/tree-sitter-typescript/bindings/rust",
-    "vendor/tree-sitter-typescript/common/define-grammar.js",
-    "vendor/tree-sitter-typescript/common/scanner.h",
-    "vendor/tree-sitter-typescript/queries/highlights.scm",
-    "vendor/tree-sitter-typescript/queries/locals.scm",
-    "vendor/tree-sitter-typescript/queries/tags.scm",
-    "vendor/tree-sitter-typescript/tsx/grammar.js",
-    "vendor/tree-sitter-typescript/tsx/src/grammar.json",
-    "vendor/tree-sitter-typescript/tsx/src/node-types.json",
-    "vendor/tree-sitter-typescript/tsx/src/parser.c",
-    "vendor/tree-sitter-typescript/tsx/src/scanner.c",
-    "vendor/tree-sitter-typescript/tsx/src/tree_sitter/alloc.h",
-    "vendor/tree-sitter-typescript/tsx/src/tree_sitter/array.h",
-    "vendor/tree-sitter-typescript/tsx/src/tree_sitter/parser.h",
-    "vendor/tree-sitter-typescript/typescript/grammar.js",
-    "vendor/tree-sitter-typescript/typescript/src/grammar.json",
-    "vendor/tree-sitter-typescript/typescript/src/node-types.json",
-    "vendor/tree-sitter-typescript/typescript/src/parser.c",
-    "vendor/tree-sitter-typescript/typescript/src/scanner.c",
-    "vendor/tree-sitter-typescript/typescript/src/tree_sitter/alloc.h",
-    "vendor/tree-sitter-typescript/typescript/src/tree_sitter/array.h",
-    "vendor/tree-sitter-typescript/typescript/src/tree_sitter/parser.h",
 ];
 
 /// The extension every analyzed source file carries.
@@ -404,10 +381,6 @@ mod tests {
             "crates/rift-syntax/src/rust.rs",
             "crates/rift-syntax/src/rust/attachment.rs",
             "crates/rift-syntax/src/typescript.rs",
-            "vendor/tree-sitter-typescript/common/define-grammar.js",
-            "vendor/tree-sitter-typescript/common/scanner.h",
-            "vendor/tree-sitter-typescript/tsx/src/parser.c",
-            "vendor/tree-sitter-typescript/typescript/src/parser.c",
         ] {
             assert!(
                 paths.contains(&expected),
@@ -539,29 +512,23 @@ checksum = \"def\"\n";
     }
 
     #[test]
-    fn changed_vendored_grammar_inputs_change_analyzer_identity() {
+    fn test_a_forked_grammar_commit_renders_another_manifest() {
         let root = manifest_root("0.27.0");
-        let mut previous = super::render_analyzer_manifest(root.path()).expect("manifest");
-        for source in super::ANALYZED_SOURCES
-            .iter()
-            .filter(|source| source.starts_with("vendor/"))
-        {
-            let path = root.path().join(source);
-            let path = if path.is_dir() {
-                path.join("probe.rs")
-            } else {
-                path
-            };
-            let bytes: &[u8] = if path.extension().is_some_and(|extension| extension == "gz") {
-                b"\x1f\x8b"
-            } else {
-                b"changed grammar input"
-            };
-            std::fs::write(path, bytes).expect("changed vendor input");
-            let current = super::render_analyzer_manifest(root.path()).expect("manifest");
-            assert_ne!(previous, current, "{source} must invalidate syntax reuse");
-            previous = current;
-        }
+        let lockfile = root.path().join("Cargo.lock");
+        let pinned = "[[package]]\nname = \"tree-sitter-rust\"\nversion = \"0.24.2\"\n\
+                      source = \"git+https://github.com/volarized/tree-sitter-rust?rev=f3b7e384#f3b7e384\"\n";
+        let base = std::fs::read_to_string(&lockfile).expect("the lockfile is read");
+        std::fs::write(&lockfile, format!("{base}\n{pinned}")).expect("the fork is pinned");
+        let rendered = super::render_analyzer_manifest(root.path()).expect("the manifest renders");
+
+        std::fs::write(
+            &lockfile,
+            format!("{base}\n{}", pinned.replace("f3b7e384", "0badc0de")),
+        )
+        .expect("the fork commit moves");
+        let moved = super::render_analyzer_manifest(root.path()).expect("the manifest renders");
+
+        assert_ne!(rendered, moved);
     }
 
     #[test]
