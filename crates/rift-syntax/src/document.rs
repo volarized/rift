@@ -1086,7 +1086,11 @@ impl SyntaxFacts {
             && !symbol.is_rust_explicit_local_binding()
             && self.static_facts().is_some_and(|facts| {
                 !facts.rust_textual_macro_calls().is_empty()
-                    || !facts.rust_macro_barriers().is_empty()
+                    || facts.rust_uses().iter().any(|import| import.glob)
+                    || facts
+                        .rust_macro_barriers()
+                        .iter()
+                        .any(|barrier| barrier.expands)
             })
     }
 

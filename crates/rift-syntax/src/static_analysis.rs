@@ -89,6 +89,19 @@ pub struct StaticRustMacroDefinition {
     pub scope: ByteRange,
 }
 
+/// A Rust item or scope where expansion or module loading may introduce macros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StaticRustMacroBarrier {
+    /// Item or statement with unknown macro effects.
+    pub item: ByteRange,
+    /// Source region whose textual macro scope the item can change.
+    pub scope: ByteRange,
+    /// Whether expansion at the item can also write items or bindings into the scope.
+    /// A module declaration and its `macro_use` or `path` attributes change only which
+    /// macros are in textual scope.
+    pub expands: bool,
+}
+
 /// One named field in a Rust struct literal or pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticRustFieldSite {
@@ -647,7 +660,7 @@ pub struct StaticFactsParts {
     /// Rust macro declarations with their textual scopes.
     pub rust_macro_definitions: Vec<StaticRustMacroDefinition>,
     /// Items and scopes where expansion or module loading may introduce macros.
-    pub rust_macro_barriers: Vec<(ByteRange, ByteRange)>,
+    pub rust_macro_barriers: Vec<StaticRustMacroBarrier>,
     /// Authored Rust implementations.
     pub inherent_impls: Vec<StaticInherentImpl>,
     /// Items whose admission depends on Rust configuration.
@@ -1164,7 +1177,7 @@ impl StaticFacts {
 
     /// Items and scopes with potentially new macro bindings.
     #[must_use]
-    pub fn rust_macro_barriers(&self) -> &[(ByteRange, ByteRange)] {
+    pub fn rust_macro_barriers(&self) -> &[StaticRustMacroBarrier] {
         &self.0.rust_macro_barriers
     }
 
@@ -1561,10 +1574,9 @@ impl StaticFacts {
                     && definition.item.encloses(definition.name)
                     && definition.scope.encloses(definition.item)
             })
-            && self
-                .rust_macro_barriers()
-                .iter()
-                .all(|(item, scope)| valid(*item) && valid(*scope) && scope.encloses(*item))
+            && self.rust_macro_barriers().iter().all(|barrier| {
+                valid(barrier.item) && valid(barrier.scope) && barrier.scope.encloses(barrier.item)
+            })
     }
 
     /// Whether the facts that connect function values and bound names to written types

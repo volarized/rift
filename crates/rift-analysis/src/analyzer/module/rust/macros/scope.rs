@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_syntax::{
     ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustMacroName, RustStdName,
+    StaticRustMacroBarrier,
 };
 
 use super::{Scope, SelectedFile, consume, group};
@@ -145,7 +146,7 @@ impl<'a> Tokens<'a> {
         )?;
         let blocked = barriers
             .iter()
-            .map(|(item, _)| *item)
+            .map(|barrier| barrier.item)
             .collect::<BTreeSet<_>>();
         let candidates = symbols
             .iter()
@@ -211,7 +212,7 @@ impl<'a> Tokens<'a> {
             .iter()
             .map(|definition| definition.item)
             .collect::<BTreeSet<_>>();
-        for (item, scope) in barriers {
+        for StaticRustMacroBarrier { item, scope, .. } in barriers {
             if !complete_scopes.contains(scope) {
                 continue;
             }
@@ -516,7 +517,7 @@ impl<'a> Tokens<'a> {
         // Outer attributes occupy separate syntax ranges. Check the bound
         // item ranges before treating the declaration as macro-inert.
         self.charge(barriers.len().checked_add(conditions.len())?)?;
-        if barriers.iter().any(|(item, _)| *item == range) {
+        if barriers.iter().any(|barrier| barrier.item == range) {
             return None;
         }
         let mut admitted = true;

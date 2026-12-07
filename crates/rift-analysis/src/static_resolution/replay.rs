@@ -2188,6 +2188,7 @@ struct Primary {
     #[serde(with = "codec::source_digest")]
     source_digest: FileDigest,
     occurrences: Occurrences,
+    rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolFqdn>,
     external: Vec<ExternalOccurrence>,
     external_references: Option<Vec<rift_syntax::StaticReference>>,
     lexical_alias_candidates: Option<Vec<StaticCall>>,
@@ -2272,6 +2273,7 @@ impl Primary {
         Some(Self {
             source_digest,
             occurrences,
+            rust_pattern_locals: resolution.rust_pattern_locals.clone(),
             external: resolution.external.clone(),
             external_references: one_unit(&resolution.external_references, file.document.path)
                 .ok()?,
@@ -2373,6 +2375,9 @@ impl Primary {
         if include_primary {
             resolution.occurrences.append(&mut primary);
         }
+        resolution
+            .rust_pattern_locals
+            .extend(self.rust_pattern_locals.iter().cloned());
         resolution.external.extend_from_slice(&self.external);
         append_unit(
             &mut resolution.external_references,

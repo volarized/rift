@@ -83,6 +83,8 @@ pub(crate) struct StaticOccurrence {
 #[derive(Debug, Default)]
 pub(crate) struct StaticResolution {
     pub(crate) occurrences: OccurrenceRows,
+    /// Syntactic local candidates proved to be imported constant patterns.
+    pub(crate) rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolFqdn>,
     /// First internal and external occurrence from a pass that uses the capacity left by primary edges.
     pub(crate) supplemental_start: Option<(usize, usize)>,
     /// First internal occurrence added after the earlier supplemental passes.
@@ -3924,6 +3926,8 @@ impl StaticResolution {
     /// coverage for its unit.
     fn join(&mut self, file: &File<'_>, mut apart: Self, over_share: bool) {
         self.occurrences.append_unsealed(&mut apart.occurrences);
+        self.rust_pattern_locals
+            .append(&mut apart.rust_pattern_locals);
         self.deferred_literal_containment
             .append(&mut apart.deferred_literal_containment);
         self.deferred_scoped_javascript_lexical

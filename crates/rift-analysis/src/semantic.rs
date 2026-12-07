@@ -285,6 +285,8 @@ impl StaticResolution {
                     tracker,
                 )
             });
+        let (patterns, tracker) =
+            get_size2::GetSize::get_heap_size_with_tracker(&self.rust_pattern_locals, tracker);
         let (replay, tracker) = match &self.replay {
             Some(replay) => {
                 rift_protocol::retained_arc_material(replay, tracker, StaticReplay::retained_size)
@@ -295,6 +297,7 @@ impl StaticResolution {
             external
                 .saturating_add(rows)
                 .saturating_add(coverage)
+                .saturating_add(patterns)
                 .saturating_add(replay),
             tracker,
         )
@@ -705,6 +708,16 @@ impl WorkspaceSemantics {
         self.static_resolution = crate::static_resolution::deferred(sources);
         self.static_occurrence_order = Arc::default();
         self.external_occurrence_order = Vec::new();
+    }
+
+    /// Whether semantic resolution classified a syntactic local as a constant pattern.
+    pub(crate) fn rust_pattern_local(
+        &self,
+        identity: &rift_protocol::identity::SymbolFqdn,
+    ) -> bool {
+        self.static_resolution
+            .rust_pattern_locals
+            .contains(identity)
     }
 
     pub(crate) fn static_occurrences(&self) -> impl Iterator<Item = &StaticOccurrence> {

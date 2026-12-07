@@ -55,6 +55,116 @@ fn declaration_at<'publication>(
 }
 
 #[test]
+fn package_rust_non_constant_import_names_publish_exact_locals_and_reads() {
+    for (definition, name) in [
+        ("pub fn helper() {}", "helper"),
+        ("pub mod config {}", "config"),
+        ("pub struct record { pub value: u8 }", "record"),
+        ("pub struct tuple(pub u8);", "tuple"),
+        ("pub type alias = u8;", "alias"),
+        (
+            "pub enum Choice { wrapped(u8) } pub use Choice::wrapped;",
+            "wrapped",
+        ),
+    ] {
+        let source = format!(
+            "mod values {{ {definition} }} use values::{name}; pub fn choose() -> u8 {{ let {name} = 1; {name} + 1 }}"
+        );
+        let result = analyze(&source);
+        let start = position(&source, &format!("{name} = 1"));
+        let width = u64::try_from(name.len()).expect("name width");
+        let declarations = result
+            .declarations
+            .iter()
+            .filter(|row| row.symbol.as_str().contains("#choose/"))
+            .map(|row| (row.range.start, row.range.end, row.source.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(declarations, [(start, start + width, name)], "{source}");
+        let binding = declaration_at(&result, &source, &format!("{name} = 1"));
+        let read = position(&source, &format!("{name} + 1"));
+        let reads = result
+            .edges
+            .iter()
+            .filter(|row| {
+                row.kinds == [EdgeKind::Reads] && row.from.as_str() == format!("{ROOT}#choose")
+            })
+            .map(|row| {
+                let site = row.occurrence.as_ref().expect("physical read");
+                (site.range.start, site.range.end, row.to.as_str())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reads,
+            [(read, read + width, binding.symbol.as_str())],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn package_rust_imported_constant_aliases_publish_patterns_without_locals() {
+    for (definition, path, target) in [
+        ("pub const VALUE: () = ();", "VALUE", "VALUE"),
+        ("pub struct Unit;", "Unit", "Unit"),
+        ("pub enum Choice { Unit }", "Choice::Unit", "Choice/Unit"),
+    ] {
+        let source = format!(
+            "mod values {{ {definition} }} use values::{path} as imported; pub fn choose() {{ let imported = (); imported }}"
+        );
+        let result = analyze(&source);
+        let declarations = result
+            .declarations
+            .iter()
+            .filter(|row| row.symbol.as_str().contains("#choose/"))
+            .map(|row| row.symbol.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(declarations, Vec::<&str>::new(), "{source}");
+        let reads = result
+            .edges
+            .iter()
+            .filter(|row| {
+                row.kinds == [EdgeKind::Reads] && row.from.as_str() == format!("{ROOT}#choose")
+            })
+            .map(|row| {
+                let site = row.occurrence.as_ref().expect("physical read");
+                (site.range.start, site.range.end, row.to.to_string())
+            })
+            .collect::<Vec<_>>();
+        let pattern = position(&source, "imported =");
+        let read = u64::try_from(source.rfind("imported").expect("read")).expect("offset");
+        assert_eq!(
+            reads,
+            [
+                (pattern, pattern + 8, format!("{ROOT}/values#{target}")),
+                (read, read + 8, format!("{ROOT}/values#{target}"))
+            ],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn package_rust_unresolved_import_patterns_publish_no_locals_or_reads() {
+    let source = "use missing::value as imported; pub fn choose() { match 0 { imported => imported, _ => 0 }; }";
+    let result = analyze(source);
+    let declarations = result
+        .declarations
+        .iter()
+        .filter(|row| row.symbol.as_str().contains("#choose/"))
+        .map(|row| row.symbol.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(declarations, Vec::<&str>::new());
+    let reads = result
+        .edges
+        .iter()
+        .filter(|row| {
+            row.kinds == [EdgeKind::Reads] && row.from.as_str() == format!("{ROOT}#choose")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reads, Vec::<&rift_protocol::index::StoredEdge>::new());
+}
+
+#[test]
 fn package_rust_match_scrutinee_call_arguments_publish_exact_local_reads() {
     for statement in [
         "match Some(x) { _ => () }",

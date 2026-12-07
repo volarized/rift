@@ -68,8 +68,8 @@ pub(super) fn collect(
     let barriers = facts
         .rust_macro_barriers()
         .iter()
-        .filter(|(_, scope)| module_of(*scope).is_some())
-        .map(|(barrier, _)| *barrier)
+        .filter(|barrier| module_of(barrier.scope).is_some())
+        .map(|barrier| barrier.item)
         .collect::<Vec<_>>();
     let items = scopes
         .iter()

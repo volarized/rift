@@ -375,12 +375,22 @@ pub(super) fn prepare(
     if !symbols.iter().any(SyntaxSymbol::is_rust_local_binding) {
         return;
     }
-    let opaque_file = facts.rust_uses().iter().any(|import| import.glob)
-        || !facts.rust_root_macro_calls().is_empty();
+    let opaque_file = !facts.rust_root_macro_calls().is_empty();
+    // An empty set does not allocate; files without glob imports pay nothing.
+    let glob_scopes = facts
+        .rust_uses()
+        .iter()
+        .filter(|import| import.glob)
+        .map(|import| import.scope)
+        .collect::<BTreeSet<_>>();
     let established_explicit = opaque_file
+        || !glob_scopes.is_empty()
         || !facts.unsupported_bindings().is_empty()
         || !facts.rust_textual_macro_calls().is_empty()
-        || !facts.rust_macro_barriers().is_empty();
+        || facts
+            .rust_macro_barriers()
+            .iter()
+            .any(|barrier| barrier.expands);
     let scopes = (!opaque_file)
         .then(|| opaque_macro_scopes(elements, symbols, facts, has_errors))
         .flatten();
@@ -393,7 +403,10 @@ pub(super) fn prepare(
         while let Some(scope) = pending.next_if(|scope| scope.start <= symbol.item_range.start) {
             opaque_end = opaque_end.max(scope.end);
         }
-        if scopes.is_none() || symbol.item_range.end <= opaque_end {
+        if scopes.is_none()
+            || symbol.item_range.end <= opaque_end
+            || (!glob_scopes.is_empty() && glob_scope(symbol, elements, &glob_scopes))
+        {
             return symbol.is_rust_receiver_binding()
                 || symbol.is_rust_generic_parameter()
                 || symbol.is_rust_explicit_local_binding();
@@ -406,6 +419,44 @@ pub(super) fn prepare(
     if symbols.iter().any(SyntaxSymbol::is_rust_local_binding) {
         prepare_bindings(source, elements, symbols, facts, scopes.is_none());
     }
+}
+
+/// Imports are visible through lexical blocks, but never through a module boundary.
+/// Follow existing parent indices from the symbol's innermost element; each step is
+/// one set lookup, so the check stays independent of the file's import count.
+fn glob_scope(
+    symbol: &SyntaxSymbol,
+    elements: &[SyntaxElement],
+    glob_scopes: &BTreeSet<ByteRange>,
+) -> bool {
+    let Some(index) = elements
+        .partition_point(|element| element.range.start <= symbol.item_range.start)
+        .checked_sub(1)
+    else {
+        return true;
+    };
+    let mut current = elements.get(index);
+    while let Some(element) = current {
+        if !element.range.encloses(symbol.item_range) {
+            // A preceding sibling's subtree; its module boundaries do not hold the symbol.
+            current = element.parent.and_then(|parent| elements.get(parent));
+            continue;
+        }
+        if glob_scopes.contains(&element.range) {
+            return true;
+        }
+        if K::SourceFile.matches(element.kind)
+            || (K::DeclarationList.matches(element.kind)
+                && element
+                    .parent
+                    .and_then(|parent| elements.get(parent))
+                    .is_some_and(|parent| K::ModItem.matches(parent.kind)))
+        {
+            return false;
+        }
+        current = element.parent.and_then(|parent| elements.get(parent));
+    }
+    true
 }
 
 /// Finds the enclosing callable of each opaque operation. A file-level or
@@ -430,7 +481,14 @@ fn opaque_macro_scopes(
     {
         return None;
     }
-    hazards.extend(facts.rust_macro_barriers().iter().map(|(_, scope)| *scope));
+    // Module loading changes only the textual macro scope, whose calls are hazards above.
+    hazards.extend(
+        facts
+            .rust_macro_barriers()
+            .iter()
+            .filter(|barrier| barrier.expands)
+            .map(|barrier| barrier.scope),
+    );
     if hazards.is_empty() {
         return Some(Vec::new());
     }
@@ -632,26 +690,21 @@ fn opaque_names<'source>(
 ) -> BTreeSet<&'source str> {
     let mut opaque = BTreeSet::new();
     for symbol in symbols.iter().filter(|symbol| {
-        [
-            RustSymbolKind::Constant,
-            RustSymbolKind::Static,
-            RustSymbolKind::Struct,
-            RustSymbolKind::Variant,
-        ]
-        .iter()
-        .any(|kind| kind.matches(symbol.kind))
+        RustSymbolKind::Constant.matches(symbol.kind)
+            || RustSymbolKind::Static.matches(symbol.kind)
+            || (symbol.body_range.is_none()
+                && (RustSymbolKind::Struct.matches(symbol.kind)
+                    || RustSymbolKind::Variant.matches(symbol.kind)))
     }) {
         if let Some(name) = source_name(source, symbol.name_range) {
             opaque.insert(name.strip_prefix("r#").unwrap_or(name));
         }
     }
     for binding in facts.bindings() {
-        if let Some(name) = source_name(source, Some(binding.name)) {
-            if let Some(raw) = name.strip_prefix("r#") {
-                opaque.insert(raw);
-            } else if matches!(binding.kind, StaticBindingKind::RustUse { .. }) {
-                opaque.insert(name);
-            }
+        if let Some(name) = source_name(source, Some(binding.name))
+            && let Some(raw) = name.strip_prefix("r#")
+        {
+            opaque.insert(raw);
         }
     }
     opaque

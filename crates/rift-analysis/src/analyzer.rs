@@ -2985,6 +2985,12 @@ impl Records {
             .map(|unit| unit.unit.0.clone())
             .collect::<BTreeSet<_>>();
         for record in semantics.graph().records() {
+            if record
+                .identity()
+                .is_some_and(|identity| semantics.rust_pattern_local(identity))
+            {
+                continue;
+            }
             if self.objects.len() >= bound(self.publication.symbols) {
                 self.symbols_truncated = true;
                 self.warn(truncation("objects", u64::from(self.publication.symbols)));

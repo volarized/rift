@@ -1,3 +1,4 @@
+mod attributes;
 mod imports;
 mod macro_scopes;
 mod macros;
@@ -365,8 +366,9 @@ impl Kinds {
         } else if id == self.local_type_items[2]
             && syntax_element.child_by_field_id(self.body).is_none()
         {
-            // A file-backed module can carry a macro_use inner attribute.
-            self.record_macro_scope_barrier(visited, facts)?;
+            // A file-backed module can carry a macro_use inner attribute. Loading it
+            // changes only the textual macro scope.
+            self.record_macro_scope_barrier(visited, false, facts)?;
         } else if id == self.impl_item {
             self.record_impl(syntax_element, facts)?;
         } else if id == self.type_item {
@@ -514,12 +516,14 @@ impl Kinds {
         let name = syntax_element
             .named_child(0)
             .and_then(|attribute| attribute.named_child(0));
+        let tool = name.is_some_and(|name| attributes::is_tool_attribute(name, source));
         let name = name.and_then(|name| source.get(name.byte_range()));
         let conditional_attribute = name.is_some_and(|name| RustAttribute::Cfg.matches(name))
             || (name.is_some_and(|name| RustAttribute::CfgAttr.matches(name))
                 && self.contains_cfg(syntax_element, source));
+        let attribute = name.and_then(RustAttribute::parse);
         let opaque_macro_attribute = !matches!(
-            name.and_then(RustAttribute::parse),
+            attribute,
             Some(
                 RustAttribute::Allow
                     | RustAttribute::Cfg
@@ -558,7 +562,11 @@ impl Kinds {
                 });
             }
             if opaque_macro_attribute {
-                self.record_macro_attribute_barrier(visited, item, facts)?;
+                let arguments = syntax_element
+                    .named_child(0)
+                    .and_then(|attribute| attribute.child_by_field_id(self.arguments));
+                let expands = !tool && attributes::expands(attribute, arguments, source, 0);
+                self.record_macro_attribute_barrier(visited, item, expands, facts)?;
             }
         }
         Ok(())
