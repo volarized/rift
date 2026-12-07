@@ -543,25 +543,100 @@ impl<'a> ImportedOwners<'a> {
         if !defined.imported {
             return false;
         }
-        if defined.root.unit == invoking_owner.unit && defined.parent == invoking_owner.symbol {
-            return defined.end <= site.invocation.start()
-                && !self.shadows.iter().any(|(unit, container, name, end)| {
-                    *unit == invoking_owner.unit.as_str()
-                        && *container == defined.container
-                        && *name == definition.name
-                        && defined.end < *end
-                        && *end <= site.invocation.start()
-                });
+        self.allows_from(
+            definition,
+            site,
+            invoking_owner,
+            defined.root,
+            &defined.parent,
+            defined.end,
+        )
+    }
+
+    pub(super) fn allows_textual(
+        &self,
+        definition: &Definition<'_>,
+        site: &RustLspMacroSite,
+        invoking_owner: &PackageSymbol,
+    ) -> bool {
+        let Some(module) = definition
+            .identity
+            .path()
+            .parent()
+            .and_then(|path| definition.identity.with_path(&path).ok())
+        else {
+            return false;
+        };
+        if !self.owns(&module, definition.unit.unit.as_str()) {
+            return false;
         }
+        self.allows_from(
+            definition,
+            site,
+            invoking_owner,
+            definition.unit,
+            &module,
+            definition.item_end,
+        )
+    }
+
+    fn allows_from(
+        &self,
+        definition: &Definition<'_>,
+        site: &RustLspMacroSite,
+        invoking_owner: &PackageSymbol,
+        root: &PackageSourceUnit,
+        scope: &SymbolFqdn,
+        end: u64,
+    ) -> bool {
         let mut current = invoking_owner.symbol.clone();
+        // Associated items inherit the textual scope of their containing module.
+        if invoking_owner.syntax_element_kind.as_deref() == Some(K::TraitItem.as_str())
+            || invoking_owner.syntax_element_kind.as_deref() == Some(K::ImplItem.as_str())
+        {
+            let Some(parent) = current
+                .path()
+                .parent()
+                .and_then(|path| current.with_path(&path).ok())
+            else {
+                return false;
+            };
+            current = parent;
+        }
+        if !self.owns(&current, invoking_owner.unit.as_str()) {
+            return false;
+        }
+        let shared_scope = root.unit == invoking_owner.unit && *scope == current;
+        let start = if shared_scope { end } else { 0 };
+        let container = self
+            .outlines
+            .get(&current)
+            .and_then(Option::as_ref)
+            .filter(|outline| outline.inline)
+            .map(|outline| outline.scope.as_str());
+        if self
+            .shadows
+            .iter()
+            .any(|(unit, shadow_scope, name, shadow_end)| {
+                *unit == invoking_owner.unit.as_str()
+                    && shadow_scope.as_deref() == container
+                    && *name == definition.name
+                    && start < *shadow_end
+                    && *shadow_end <= site.invocation.start()
+            })
+        {
+            return false;
+        }
+        if shared_scope {
+            return end <= site.invocation.start();
+        }
         // Every step must be an admitted, unique module in the original source chain.
         for _ in 0..self.outlines.len() {
             let Some(invoking) = self.outlines.get(&current).and_then(Option::as_ref) else {
                 return false;
             };
-            let shared_scope =
-                defined.root.unit == invoking.root.unit && defined.parent == invoking.parent;
-            let start = if shared_scope { defined.end } else { 0 };
+            let shared_scope = root.unit == invoking.root.unit && *scope == invoking.parent;
+            let start = if shared_scope { end } else { 0 };
             if self.shadows.iter().any(|(unit, container, name, end)| {
                 *unit == invoking.root.unit.as_str()
                     && *container == invoking.container
@@ -572,7 +647,7 @@ impl<'a> ImportedOwners<'a> {
                 return false;
             }
             if shared_scope {
-                return defined.end <= invoking.start;
+                return end <= invoking.start;
             }
             if !self.owns(&invoking.parent, invoking.root.unit.as_str()) {
                 return false;

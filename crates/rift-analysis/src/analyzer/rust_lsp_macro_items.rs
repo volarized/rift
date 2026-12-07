@@ -398,15 +398,19 @@ impl PackageAnalyzer {
             dependencies,
             limits,
         );
-        let imports = match observed {
-            ExpansionFiles::Items(_)
-            | ExpansionFiles::Constants(_)
-            | ExpansionFiles::TraitMethods(_) => foreign_declarations::ImportedOwners::default(),
-            ExpansionFiles::Foreign(_) => foreign_declarations::ImportedOwners::capture(
+        let imports = if matches!(observed, ExpansionFiles::Foreign(_))
+            || selected.values().flatten().any(|(file, _)| {
+                file.expansions
+                    .iter()
+                    .any(|expansion| expansion.definition.path != file.path)
+            }) {
+            foreign_declarations::ImportedOwners::capture(
                 publication,
                 &declarations,
                 limits.syntax(),
-            ),
+            )
+        } else {
+            foreign_declarations::ImportedOwners::default()
         };
         for unit in &publication.units {
             let Some((file, tokens)) = selected.get(unit.path.0.as_str()).copied().flatten() else {
@@ -426,7 +430,8 @@ impl PackageAnalyzer {
                 (
                     &objects,
                     &definitions,
-                    ExpansionLabels::new(tokens, &imports, limits.syntax()),
+                    ExpansionLabels::new(tokens, limits.syntax()),
+                    &imports,
                 ),
                 limits.syntax(),
                 &mut output,
@@ -1084,11 +1089,16 @@ fn collect_file<'a>(
     file: &RustLspMacroFile<'_>,
     unit: &'a PackageSourceUnit,
     existing: &[&'a PackageSymbol],
-    inventory: (&Objects<'_>, &Definitions<'a>, ExpansionLabels<'_>),
+    inventory: (
+        &Objects<'_>,
+        &Definitions<'a>,
+        ExpansionLabels,
+        &foreign_declarations::ImportedOwners<'_>,
+    ),
     limits: SyntaxLimits,
     output: &mut Observations<'a>,
 ) {
-    let (objects, definitions, labels) = inventory;
+    let (objects, definitions, labels, imports) = inventory;
     if labels.is_empty() {
         return;
     }
@@ -1151,7 +1161,7 @@ fn collect_file<'a>(
             observation,
             &module,
             scope,
-            (&labels, existing, objects),
+            (&labels, existing, objects, imports),
             limits,
         ) else {
             continue;
@@ -1172,26 +1182,19 @@ fn collect_file<'a>(
 type ForeignLabels = BTreeMap<SourceRange, Option<foreign_declarations::Role>>;
 type ExpansionCandidates = (BTreeMap<SourceRange, Candidate>, Vec<SourceRange>);
 
-enum ExpansionLabels<'source> {
+enum ExpansionLabels {
     Definitions,
-    Foreign(
-        ForeignLabels,
-        &'source foreign_declarations::ImportedOwners<'source>,
-    ),
+    Foreign(ForeignLabels),
     Constants(constants::Labels),
     TraitMethods(BTreeMap<SourceRange, bool>),
 }
 
-impl<'source> ExpansionLabels<'source> {
-    fn new(
-        tokens: ExpansionTokens<'_>,
-        imports: &'source foreign_declarations::ImportedOwners<'source>,
-        limits: SyntaxLimits,
-    ) -> Self {
+impl ExpansionLabels {
+    fn new(tokens: ExpansionTokens<'_>, limits: SyntaxLimits) -> Self {
         match tokens {
             ExpansionTokens::Definitions => Self::Definitions,
             ExpansionTokens::Foreign(tokens) => {
-                Self::Foreign(foreign_declarations::labels(tokens, limits), imports)
+                Self::Foreign(foreign_declarations::labels(tokens, limits))
             }
             ExpansionTokens::Constants(tokens) => {
                 Self::Constants(constants::labels(tokens, limits))
@@ -1209,7 +1212,7 @@ impl<'source> ExpansionLabels<'source> {
     fn is_empty(&self) -> bool {
         match self {
             Self::Definitions => false,
-            Self::Foreign(labels, _) => labels.is_empty(),
+            Self::Foreign(labels) => labels.is_empty(),
             Self::Constants(labels) => labels.is_empty(),
             Self::TraitMethods(labels) => labels.is_empty(),
         }
@@ -1222,7 +1225,12 @@ fn expansion_candidates(
     observation: &RustLspMacroItems<'_>,
     module: &SymbolFqdn,
     scope: ObservedScope<'_, '_>,
-    inventory: (&ExpansionLabels<'_>, &[&PackageSymbol], &Objects<'_>),
+    inventory: (
+        &ExpansionLabels,
+        &[&PackageSymbol],
+        &Objects<'_>,
+        &foreign_declarations::ImportedOwners<'_>,
+    ),
     limits: SyntaxLimits,
 ) -> Option<ExpansionCandidates> {
     let ObservedScope {
@@ -1232,13 +1240,13 @@ fn expansion_candidates(
         definition,
         ..
     } = scope;
-    let (labels, existing, objects) = inventory;
+    let (labels, existing, objects, imports) = inventory;
     let site = &observation.site;
     let associated = owner.syntax_element_kind.as_deref() == Some(K::IMPL_ITEM);
-    let local_scope = selected_in_scope(definition, unit, original, site, module, dependency);
+    let local_scope = selected_in_scope(definition, original, site, owner, dependency, imports);
     let mut confirmed = Vec::new();
     let names = match labels {
-        ExpansionLabels::Foreign(labels, imports) => {
+        ExpansionLabels::Foreign(labels) => {
             if associated
                 || dependency
                 || (!local_scope
@@ -1524,11 +1532,11 @@ fn local_macro_shadows(
 
 fn selected_in_scope(
     definition: &Definition<'_>,
-    invocation_unit: &PackageSourceUnit,
     original: &SyntaxDocument,
     site: &RustLspMacroSite,
-    module: &SymbolFqdn,
+    owner: &PackageSymbol,
     dependency: bool,
+    imports: &foreign_declarations::ImportedOwners<'_>,
 ) -> bool {
     let bare = site.name.start() == site.invocation.start();
     if dependency {
@@ -1541,14 +1549,15 @@ fn selected_in_scope(
     let Some((_, declaring_module)) = qualified_path.split_last() else {
         return false;
     };
-    let invoking_module = module.qualified_path();
-    if definition.unit.unit == invocation_unit.unit {
+    let invoking_module = owner.symbol.qualified_path();
+    if definition.unit.unit == owner.unit {
         return definition.item_end <= site.invocation.start()
             && invoking_module.starts_with(declaring_module);
     }
     !declaring_module.is_empty()
         && declaring_module.len() < invoking_module.len()
         && invoking_module.starts_with(declaring_module)
+        && imports.allows_textual(definition, site, owner)
 }
 
 fn retained_macro<'publication>(
@@ -3181,6 +3190,212 @@ mod shadow {
             if authorized {
                 assert_foreign_capacity(&base, file, &producer, limits);
             }
+        }
+    }
+
+    #[test]
+    fn macro_constant_and_trait_publications_check_ancestor_order_and_shadowing() {
+        const DEFINITION: &str =
+            "macro_rules! declare_items { ($($tokens:tt)*) => { $($tokens)* }; }";
+        let before = format!("{DEFINITION} pub mod branch;");
+        let after = format!("pub mod branch; {DEFINITION}");
+        let shadow = format!("{DEFINITION} pub mod deeper;");
+        let late_shadow = format!("pub mod deeper; {DEFINITION}");
+        for trait_method in [false, true] {
+            for (root, branch, selected, authorized) in [
+                (after.as_str(), "pub mod deeper;", "src/lib.rs", false),
+                (before.as_str(), "pub mod deeper;", "src/lib.rs", true),
+                (before.as_str(), shadow.as_str(), "src/lib.rs", false),
+                (before.as_str(), shadow.as_str(), "src/branch.rs", true),
+                (before.as_str(), late_shadow.as_str(), "src/lib.rs", true),
+                (
+                    before.as_str(),
+                    late_shadow.as_str(),
+                    "src/branch.rs",
+                    false,
+                ),
+            ] {
+                ancestor_item_publication(root, branch, selected, authorized, trait_method);
+            }
+        }
+    }
+
+    fn ancestor_item_publication(
+        root: &str,
+        branch: &str,
+        selected: &str,
+        authorized: bool,
+        trait_method: bool,
+    ) {
+        let (source, emitted, name) = if trait_method {
+            (
+                "pub trait Reader { declare_items! { read } }",
+                "fn read(&self) -> u8 { 1 }",
+                "read",
+            )
+        } else {
+            (
+                "declare_items! { VALUE }",
+                "pub const VALUE: u8 = 1;",
+                "VALUE",
+            )
+        };
+        let mut graph = authored_macro_fixture(vec![
+            ("src/lib.rs", root),
+            ("src/branch.rs", branch),
+            ("src/branch/deeper.rs", source),
+        ]);
+        let path = ProjectPath::new("src/branch/deeper.rs").expect("consumer");
+        let defining = ProjectPath::new(selected).expect("definition");
+        let defining_source = if selected == "src/lib.rs" {
+            root
+        } else {
+            branch
+        };
+        let token = |text: &str, name: &str| {
+            let start = text.find(name).expect("written token") as u64;
+            SourceRange::new(start, start + name.len() as u64).expect("range")
+        };
+        let limits = ExactPackageLimits::new(16, 2 * 1024 * 1024);
+        let site = if trait_method {
+            PackageAnalyzer::rust_lsp_trait_macro_sites(&path, source, limits.syntax())[0]
+        } else {
+            PackageAnalyzer::rust_lsp_macro_sites(&path, source, limits.syntax())[0]
+        };
+        let expansions = [RustLspMacroItems {
+            site,
+            definition: RustLspMacroDefinition {
+                path: &defining,
+                digest: FileDigest::of(defining_source.as_bytes()),
+                range: token(defining_source, "declare_items"),
+            },
+            expansion: emitted,
+            names: &[],
+        }];
+        let macros = RustLspMacroFile {
+            path: &path,
+            digest: FileDigest::of(source.as_bytes()),
+            expansions: &expansions,
+        };
+        let producer = FactProducer {
+            name: ProducerName::parse("rust-analyzer").expect("producer"),
+            revision: ProducerRevision::parse("1").expect("revision"),
+        };
+        let range = token(source, name);
+        let report = if trait_method {
+            PackageAnalyzer::admit_rust_lsp_trait_methods(
+                &mut graph,
+                &[RustLspTraitMethodFile {
+                    macros,
+                    declarations: &[range],
+                }],
+                &producer,
+                limits,
+            )
+        } else {
+            PackageAnalyzer::admit_rust_lsp_macro_constants(
+                &mut graph,
+                &[RustLspMacroConstantFile {
+                    macros,
+                    declarations: &[(range, false)],
+                }],
+                &producer,
+                limits,
+            )
+        }
+        .expect("publication proof");
+        assert_eq!(
+            report.admitted,
+            usize::from(authorized),
+            "{selected}: {root} / {branch}"
+        );
+        graph.validate_facts().expect("valid publication");
+    }
+
+    #[test]
+    fn foreign_macro_publication_checks_ancestor_order_and_shadowing() {
+        let before = format!("{FOREIGN_DEFINITION} pub mod api;");
+        let after = format!("pub mod api; {FOREIGN_DEFINITION}");
+        for (root, authorized) in [(&after, false), (&before, true)] {
+            foreign_module_publication(
+                vec![("src/lib.rs", root), ("src/api.rs", FOREIGN_WRITTEN)],
+                "src/api.rs",
+                "src/lib.rs",
+                authorized,
+            );
+        }
+        let root = format!("{FOREIGN_DEFINITION} pub mod branch;");
+        let shadow = format!("{FOREIGN_DEFINITION} pub mod deeper;");
+        let late_shadow = format!("pub mod deeper; {FOREIGN_DEFINITION}");
+        for (branch, definition, authorized) in [
+            (shadow.as_str(), "src/lib.rs", false),
+            (shadow.as_str(), "src/branch.rs", true),
+            (late_shadow.as_str(), "src/lib.rs", true),
+            (late_shadow.as_str(), "src/branch.rs", false),
+            ("pub mod deeper;", "src/lib.rs", true),
+            (
+                "#[macro_use] mod definitions; pub mod deeper;",
+                "src/lib.rs",
+                false,
+            ),
+            (
+                "pub mod deeper; #[macro_use] mod definitions;",
+                "src/lib.rs",
+                true,
+            ),
+        ] {
+            foreign_module_publication(
+                vec![
+                    ("src/lib.rs", root.as_str()),
+                    ("src/branch.rs", branch),
+                    ("src/branch/definitions.rs", FOREIGN_DEFINITION),
+                    ("src/branch/deeper.rs", FOREIGN_WRITTEN),
+                ],
+                "src/branch/deeper.rs",
+                definition,
+                authorized,
+            );
+        }
+        let inline = format!("pub mod deeper {{ {FOREIGN_WRITTEN} }}");
+        let shadowed_inline = format!("{FOREIGN_DEFINITION} {inline}");
+        let duplicate_inline = format!("{inline} pub mod deeper {{}}");
+        for (branch, authorized) in [
+            (inline.as_str(), true),
+            (shadowed_inline.as_str(), false),
+            (duplicate_inline.as_str(), false),
+        ] {
+            foreign_module_publication(
+                vec![("src/lib.rs", root.as_str()), ("src/branch.rs", branch)],
+                "src/branch.rs",
+                "src/lib.rs",
+                authorized,
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_macro_publication_checks_ancestor_consumer_shadows() {
+        let root = format!("{FOREIGN_DEFINITION} pub mod api;");
+        let local = format!("{FOREIGN_DEFINITION} {FOREIGN_WRITTEN}");
+        let late_local = format!("{FOREIGN_WRITTEN} {FOREIGN_DEFINITION}");
+        let imported = format!("#[macro_use] mod definitions; {FOREIGN_WRITTEN}");
+        let late_import = format!("{FOREIGN_WRITTEN} #[macro_use] mod definitions;");
+        for (source, authorized) in [
+            (local.as_str(), false),
+            (late_local.as_str(), true),
+            (imported.as_str(), false),
+            (late_import.as_str(), true),
+        ] {
+            foreign_module_publication(
+                vec![
+                    ("src/lib.rs", root.as_str()),
+                    ("src/api.rs", source),
+                    ("src/api/definitions.rs", FOREIGN_DEFINITION),
+                ],
+                "src/api.rs",
+                "src/lib.rs",
+                authorized,
+            );
         }
     }
 
