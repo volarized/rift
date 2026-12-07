@@ -10,7 +10,7 @@ use rift_syntax::{
     StaticCallee, StaticRustUse, SyntaxSymbol,
 };
 
-use super::receivers::split_references;
+use super::receivers::{ArgumentSite, split_references};
 use super::{
     Namespace, Namespaces, RECEIVER_DEPTH_MAX, inherent_member, is_type_binding, is_value_binding,
     path_segments,
@@ -942,25 +942,6 @@ impl<'source> Namespaces<'source> {
             })
     }
 
-    fn receiver_arguments(
-        file: &File<'source>,
-        receiver: ByteRange,
-        work: &mut Work,
-    ) -> Option<ByteRange> {
-        let name = file.text(receiver)?.trim();
-        if RustKeyword::SelfValue.matches(name) {
-            return super::receivers::enclosing_arguments(file, receiver.start, work);
-        }
-        let Binding::Found(binding) = file.binding(name, receiver.start, is_value_binding, work)
-        else {
-            return None;
-        };
-        let StaticBindingKind::RustReceiver { type_path } = binding.kind else {
-            return None;
-        };
-        super::receivers::arguments_after(file, type_path, work)
-    }
-
     pub(super) fn receiver_method(
         &self,
         file: &File<'source>,
@@ -987,10 +968,7 @@ impl<'source> Namespaces<'source> {
                 return self
                     .receiver_method_of(
                         file,
-                        (
-                            Some(receiver),
-                            Self::receiver_arguments(file, receiver, work),
-                        ),
+                        (Some(receiver), ArgumentSite::Receiver(receiver)),
                         receiver.start,
                         (owner, member),
                         work,
@@ -1033,7 +1011,8 @@ impl<'source> Namespaces<'source> {
             let owner = self
                 .edge_type_target(file, bound, work)
                 .filter(|owner| RustSymbolKind::Trait.matches(owner.symbol.kind))?;
-            let Some(target) = self.inherent_method(file, position, (owner, member), None, work)
+            let Some(target) =
+                self.inherent_method(file, position, (owner, member), ArgumentSite::Unknown, work)
             else {
                 continue;
             };

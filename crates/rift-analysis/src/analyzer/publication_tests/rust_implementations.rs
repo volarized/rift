@@ -624,6 +624,7 @@ pub fn read(left: Slot<u8>, right: Slot<u16>) { left.written(); right.written();
             "{symbol}"
         );
     }
+    assert_selected_facets(publication, source);
     let (_, _, semantics, _) = analysis.into_parts();
     let written = |binding: &DeclarationBinding| {
         let range = binding.range();
@@ -666,6 +667,69 @@ pub fn read(left: Slot<u8>, right: Slot<u16>) { left.written(); right.written();
             written(edge.target_binding.as_ref().expect("physical target")),
             declaration
         );
+    }
+}
+
+/// Each published call names the facet of the implementation its receiver type selects.
+fn assert_selected_facets(publication: &PackagePublication, source: &str) {
+    for (site, member, declaration) in [
+        (
+            "left.written()",
+            "written",
+            "pub fn written(&self) -> u8 { 1 }",
+        ),
+        (
+            "right.written()",
+            "written",
+            "pub fn written(&self) -> u8 { 2 }",
+        ),
+        (
+            "left.preserved()",
+            "preserved",
+            "pub fn preserved(&self) {}",
+        ),
+    ] {
+        let identity = format!("{ROOT}#Slot/{member}");
+        let start = u64::try_from(source.find(declaration).expect("declaration"))
+            .expect("declaration offset");
+        let end = start + u64::try_from(declaration.len()).expect("declaration length");
+        let declared = publication
+            .declarations
+            .iter()
+            .find(|row| row.symbol.as_str() == identity && row.range.start == start)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {identity} at {start}; all {:?}",
+                    publication
+                        .declarations
+                        .iter()
+                        .filter(|row| row.symbol.as_str() == identity)
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(declared.source, declaration);
+        assert_eq!(declared.range.end, end);
+        let call = u64::try_from(source.find(site).expect("call site")).expect("call offset");
+        let call_end = call + u64::try_from(site.len()).expect("call length");
+        let calls = publication
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kinds == [EdgeKind::Calls]
+                    && edge.occurrence.as_ref().is_some_and(|occurrence| {
+                        occurrence.unit == declared.unit
+                            && call <= occurrence.range.start
+                            && occurrence.range.end <= call_end
+                    })
+            })
+            .collect::<Vec<_>>();
+        let [edge] = calls.as_slice() else {
+            panic!("one published call of {site}: {calls:?}")
+        };
+        assert_eq!(edge.to, declared.symbol, "{site}");
+        let target = edge.target_facet.as_ref().expect("selected facet");
+        assert_eq!(target.unit, declared.unit, "{site}");
+        assert_eq!(target.range, declared.range, "{site}");
     }
 }
 

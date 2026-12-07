@@ -12,6 +12,7 @@ use rift_syntax::{
 use super::super::external::RUST_RUNTIME_CRATES;
 use super::super::replay::Recovered;
 use super::super::{Bindings, ExternalOccurrence, Index, StaticResolution};
+use super::receivers::ArgumentSite;
 use super::{Binding, ExternCallee, File, Namespace, Namespaces, Target, Work, is_type_binding};
 use crate::EnclosingDefinitions;
 
@@ -319,7 +320,13 @@ impl<'source> Namespaces<'source> {
             .or_else(|| {
                 let (member, receiver) = path.split_last()?;
                 let receiver = self.lookup(file, position, receiver, Namespace::Type, work)?;
-                self.inherent_method(file, position, (receiver, member), None, work)
+                self.inherent_method(
+                    file,
+                    position,
+                    (receiver, member),
+                    ArgumentSite::Unknown,
+                    work,
+                )
             })
     }
 

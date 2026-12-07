@@ -3863,6 +3863,38 @@ fn rust_qualified_calls_read_the_written_module_and_type_tokens() {
 }
 
 #[test]
+fn rust_single_candidate_calls_resolve_where_no_generic_arguments_are_written() {
+    // No site here writes generic arguments, so reading them fails; one candidate still resolves.
+    let source = "pub struct Plain;\n\
+        impl Plain { pub fn get(&self) {} pub fn make() -> Plain { Plain } }\n\
+        pub struct Slot<T>(T);\n\
+        impl Slot<u8> { pub fn written(&self) {} }\n\
+        pub trait Show { fn show(&self); }\n\
+        impl Show for Plain { fn show(&self) { self.get(); } }\n\
+        pub fn read(plain: Plain) { plain.get(); Plain::make(); let slot = Slot(1u8); slot.written(); }\n";
+    let result = resolution(
+        "rust",
+        &[("src/lib.rs", source)],
+        &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
+        WORK_MAX,
+    );
+    let symbol = "rift://symbol/local/~/rust/fixture";
+    assert_eq!(
+        calls(&result, "src/lib.rs")
+            .map(|call| (source_of(call, source), target(call)))
+            .collect::<Vec<_>>(),
+        [
+            ("self.get()", format!("{symbol}#Plain/get").as_str()),
+            ("plain.get()", format!("{symbol}#Plain/get").as_str()),
+            ("Plain::make()", format!("{symbol}#Plain/make").as_str()),
+            ("Slot(1u8)", format!("{symbol}#Slot").as_str()),
+            ("slot.written()", format!("{symbol}#Slot/written").as_str()),
+        ]
+    );
+    assert!(!result.ended);
+}
+
+#[test]
 fn rust_plain_let_names_matching_non_constant_imports_bind_without_omissions() {
     let source = "pub mod values {\n\
         pub const UNIT: () = ();\n\

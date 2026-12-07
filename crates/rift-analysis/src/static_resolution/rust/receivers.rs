@@ -88,10 +88,12 @@ impl<'source> Namespaces<'source> {
     /// The one method whose implementation admits the written generic arguments.
     pub(super) fn method_for_arguments(
         &self,
-        site: (&File<'source>, ByteRange),
+        (file, position, site): (&File<'source>, u64, ArgumentSite),
         methods: &[Method<'source>],
         work: &mut Work,
     ) -> Option<Method<'source>> {
+        let written = site.arguments(file, position, work)?;
+        let site = (file, written);
         let arguments = argument_ranges(site.0, site.1)?;
         let mut selected = None;
         for method in methods {
@@ -169,13 +171,13 @@ impl<'source> Namespaces<'source> {
     pub(super) fn receiver_method_of(
         &self,
         file: &File<'source>,
-        (receiver, arguments): (Option<ByteRange>, Option<ByteRange>),
+        (receiver, site): (Option<ByteRange>, ArgumentSite),
         position: u64,
         (owner, member): (Target<'source>, &str),
         work: &mut Work,
     ) -> Option<Target<'source>> {
         if !structural_owner(owner) {
-            return self.inherent_method(file, position, (owner, member), arguments, work);
+            return self.inherent_method(file, position, (owner, member), site, work);
         }
         let bases = self.written_bases(file, owner, work)?;
         let mut candidates = Vec::new();
@@ -194,7 +196,7 @@ impl<'source> Namespaces<'source> {
             }
         }
         if self.referent(owner).is_none() && candidates.is_empty() {
-            return self.inherent_method(file, position, (owner, member), arguments, work);
+            return self.inherent_method(file, position, (owner, member), site, work);
         }
         let before = receiver.and_then(|receiver| receiver_references(file, receiver, work));
         let mut references = match before {
@@ -633,19 +635,54 @@ pub(super) fn split_references(mut written: &str) -> (Vec<Reference>, &str) {
     }
 }
 
-/// The enclosing implementation's written generic arguments.
-pub(super) fn enclosing_arguments(
-    file: &File<'_>,
-    position: u64,
-    work: &mut Work,
-) -> Option<ByteRange> {
-    let implementation = file
-        .facts
-        .inherent_impls()
-        .iter()
-        .filter(|implementation| work.charge() && implementation.range.contains(position))
-        .min_by_key(|implementation| implementation.range.end - implementation.range.start)?;
-    arguments_after(file, implementation.type_path, work)
+/// Where a call writes the generic arguments of its owner type.
+///
+/// Reading the arguments costs a binding lookup or an implementation walk, so a call carries
+/// only the place and reads it when several implementations offer the method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ArgumentSite {
+    /// A receiver value: `self`, or a binding whose written type names the owner.
+    Receiver(ByteRange),
+    /// The owner is `Self` of the innermost enclosing inherent implementation.
+    Enclosing,
+    /// A written owner path, followed by its arguments or a turbofish.
+    Owner(ByteRange),
+    /// No written arguments are known.
+    Unknown,
+}
+
+impl ArgumentSite {
+    /// The written generic arguments at this site, without the angle brackets.
+    pub(super) fn arguments(
+        self,
+        file: &File<'_>,
+        position: u64,
+        work: &mut Work,
+    ) -> Option<ByteRange> {
+        match self {
+            Self::Receiver(receiver) => {
+                let name = file.text(receiver)?.trim();
+                if RustKeyword::SelfValue.matches(name) {
+                    return Self::Enclosing.arguments(file, receiver.start, work);
+                }
+                let Binding::Found(binding) =
+                    file.binding(name, receiver.start, is_value_binding, work)
+                else {
+                    return None;
+                };
+                let StaticBindingKind::RustReceiver { type_path } = binding.kind else {
+                    return None;
+                };
+                arguments_after(file, type_path, work)
+            }
+            Self::Enclosing => {
+                let implementation = super::enclosing_inherent_impl(file, position, work)?;
+                arguments_after(file, implementation.type_path, work)
+            }
+            Self::Owner(path) => arguments_after(file, path, work),
+            Self::Unknown => None,
+        }
+    }
 }
 
 /// The argument list immediately after a written type path, including a turbofish.
