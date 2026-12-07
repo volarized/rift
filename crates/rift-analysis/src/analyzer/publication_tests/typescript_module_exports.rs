@@ -32,6 +32,26 @@ const TYPESCRIPT_SCRIPT: &str = "const plain = 8;
 function helper() { return plain; }
 namespace Global { export const member = 1; const secret = 2; }
 ";
+/// `module` with an identifier name declares a namespace, not an ambient module.
+const IDENTIFIER_MODULE: &str = "module M { var value = 1; export var shown = 2; }
+export {};
+";
+/// Ambient namespaces in a module: their members are exported implicitly, so each is as public
+/// as its namespace.
+const AMBIENT_MODULE: &str = "export declare namespace Shown { const member: number; }
+declare namespace Hidden { const inner: number; }
+export {};
+";
+/// An ambient namespace in a script is global, and so are its members.
+const AMBIENT_SCRIPT: &str = "declare namespace D { const m: number; }
+";
+/// Ambient modules named by strings: a body with no export list exports every member, one
+/// with an export list only what it exports.
+const AMBIENT_STRING_MODULES: &str =
+    "declare module \"m\" { export const x: number; const y: number; }
+declare module \"n\" { export const p: number; const q: number; export {}; }
+export {};
+";
 /// The #1678 fixture: a callback local inside a namespace body.
 const NAMESPACE_CALLBACK: &str =
     "namespace N { var value = 1; [1].map(() => { const value = 2; void value; }); }
@@ -74,7 +94,7 @@ impl Placement {
         let publication = found.publication();
         publication.validate_facts().expect("valid module facts");
         let language = match self.extension {
-            "ts" => "typescript",
+            "ts" | "mts" | "cts" => "typescript",
             "tsx" => "typescript:tsx",
             _ => "javascript",
         };
@@ -252,4 +272,132 @@ fn a_callback_local_in_a_namespace_body_stays_private() {
         ],
         &[("#N", "#N/value%230"), ("#N", "#N/value%231")],
     );
+}
+
+#[test]
+fn an_identifier_module_follows_the_namespace_rules() {
+    assert_published(
+        &Placement::all(&["ts", "tsx"]),
+        IDENTIFIER_MODULE,
+        &[
+            (
+                "#M",
+                "module M { var value = 1; export var shown = 2; }",
+                false,
+            ),
+            ("#M/value", "value = 1", false),
+            ("#M/shown", "shown = 2", false),
+        ],
+        &[("#M", "#M/value"), ("#M", "#M/shown")],
+    );
+}
+
+#[test]
+fn an_ambient_namespace_member_is_as_public_as_its_namespace() {
+    assert_published(
+        &Placement::all(&["ts", "tsx", "mts", "cts"]),
+        AMBIENT_MODULE,
+        &[
+            ("#Shown", "namespace Shown { const member: number; }", true),
+            ("#Shown/member", "member: number", true),
+            (
+                "#Hidden",
+                "namespace Hidden { const inner: number; }",
+                false,
+            ),
+            ("#Hidden/inner", "inner: number", false),
+        ],
+        &[("#Shown", "#Shown/member"), ("#Hidden", "#Hidden/inner")],
+    );
+}
+
+#[test]
+fn an_ambient_namespace_in_a_script_keeps_its_members_public() {
+    let entries = Placement::all(&["ts", "tsx"])
+        .into_iter()
+        .filter(|placement| placement.entry)
+        .collect::<Vec<_>>();
+    assert_published(
+        &entries,
+        AMBIENT_SCRIPT,
+        &[
+            ("#D", "namespace D { const m: number; }", true),
+            ("#D/m", "m: number", true),
+        ],
+        &[("#D", "#D/m")],
+    );
+}
+
+/// An ambient module is published under its own specifier, wherever the file declaring it
+/// stands. Without an export list `y` is exported implicitly; with one, `q` is not.
+#[test]
+fn an_ambient_module_with_an_export_list_exports_only_what_it_names() {
+    for placement in Placement::all(&["ts", "tsx"]) {
+        let entry = format!("index.{}", placement.extension);
+        let internal = format!("lib/n.{}", placement.extension);
+        let manifest = format!(r#"{{"name":"beacon","version":"1.0.0","exports":"./{entry}"}}"#);
+        let files = if placement.entry {
+            vec![(entry.as_str(), AMBIENT_STRING_MODULES)]
+        } else {
+            vec![
+                (entry.as_str(), "export {};\n"),
+                (internal.as_str(), AMBIENT_STRING_MODULES),
+            ]
+        };
+        let found = analyze(&manifest, &files);
+        let language = if placement.extension == "ts" {
+            "typescript"
+        } else {
+            "typescript:tsx"
+        };
+        let prefix = format!("rift://symbol/npm/beacon/~/{language}/");
+        let mut declarations = found
+            .publication()
+            .declarations
+            .iter()
+            .filter_map(|row| {
+                let identity = row.symbol.as_str().strip_prefix(&prefix)?;
+                ["m", "n"]
+                    .iter()
+                    .any(|module| {
+                        identity == *module
+                            || identity
+                                .strip_prefix(module)
+                                .is_some_and(|rest| rest.starts_with('#'))
+                    })
+                    .then(|| {
+                        (
+                            identity.to_owned(),
+                            row.public,
+                            row.range.start,
+                            row.range.end,
+                        )
+                    })
+            })
+            .collect::<Vec<_>>();
+        declarations.sort();
+        assert_eq!(
+            declarations,
+            expected(
+                AMBIENT_STRING_MODULES,
+                &[
+                    (
+                        "m",
+                        "module \"m\" { export const x: number; const y: number; }",
+                        true
+                    ),
+                    ("m#x", "x: number", true),
+                    ("m#y", "y: number", true),
+                    (
+                        "n",
+                        "module \"n\" { export const p: number; const q: number; export {}; }",
+                        true
+                    ),
+                    ("n#p", "p: number", true),
+                    ("n#q", "q: number", false),
+                ]
+            ),
+            "declarations of {placement:?}"
+        );
+    }
 }

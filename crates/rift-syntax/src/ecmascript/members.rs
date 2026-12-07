@@ -875,6 +875,7 @@ fn method(
         module_path: None,
         python_overload: None,
         rust_structural_impl: false,
+        ecmascript_implicit_export: false,
     })
 }
 

@@ -3863,18 +3863,17 @@ impl<'facts> PythonExports<'facts> {
 /// exports only what it names, as a JavaScript module does: a top-level declaration is public
 /// when an `export` wraps or names it. A script declares in the global scope, so each of its
 /// top-level declarations stays public, and so does each one of a declaration file, whose
-/// implicit exports this rule does not model. An ambient module declaration (`declare module
-/// "m"`) and a `declare global` block stay public wherever they stand.
+/// implicit exports this rule does not model. An ambient module named by a string (`declare
+/// module "m"`) and a `declare global` block stay public wherever they stand.
 ///
-/// A member of a namespace body is public when it is exported and its namespace is public; a
-/// member of an ambient namespace is exported implicitly. Any other member, of a class, an
-/// interface, or an enum, is public when its container is and no `private` or `protected`
-/// modifier hides it.
+/// A member of a namespace or module body is public when its body is public and exports it:
+/// by an `export` on the member, or implicitly, as an ambient body with no export list or
+/// assignment exports each of its members. Any other member, of a class, an interface, or an
+/// enum, is public when its container is and no `private` or `protected` modifier hides it.
 struct TypeScriptExports<'facts> {
     module: bool,
     declaration_file: bool,
     by_name: BTreeMap<&'facts str, &'facts SyntaxSymbol>,
-    ambient: Vec<ByteRange>,
 }
 
 impl<'facts> TypeScriptExports<'facts> {
@@ -3895,13 +3894,6 @@ impl<'facts> TypeScriptExports<'facts> {
                 .iter()
                 .map(|symbol| (symbol.qualified_name.as_str(), symbol))
                 .collect(),
-            ambient: facts
-                .syntax_elements()
-                .unwrap_or_default()
-                .iter()
-                .filter(|element| EcmaScriptNodeKind::AmbientDeclaration.matches(element.kind))
-                .map(|element| element.range)
-                .collect(),
         }
     }
 
@@ -3913,11 +3905,7 @@ impl<'facts> TypeScriptExports<'facts> {
         // Each container name is a proper prefix of its declaration's name.
         loop {
             let Some(container) = current.container.as_deref() else {
-                return !self.module
-                    || is_exported(current)
-                    || current
-                        .syntax_element_kind
-                        .is_some_and(|kind| EcmaScriptNodeKind::Module.matches(kind));
+                return !self.module || is_exported(current) || is_string_module(current);
             };
             if EcmaScriptWellKnownName::Global.matches(container) {
                 return true;
@@ -3935,24 +3923,33 @@ impl<'facts> TypeScriptExports<'facts> {
             else {
                 return !self.module;
             };
-            if self.is_namespace_body(owner) && !is_exported(current) {
+            if is_module_body(owner)
+                && !self.declaration_file
+                && !is_exported(current)
+                && !current.ecmascript_implicit_export
+            {
                 return false;
             }
             current = owner;
         }
     }
+}
 
-    /// Whether `owner` is a namespace body whose members are public only when exported.
-    fn is_namespace_body(&self, owner: &SyntaxSymbol) -> bool {
-        owner
-            .syntax_element_kind
-            .is_some_and(|kind| EcmaScriptNodeKind::InternalModule.matches(kind))
-            && !self.declaration_file
-            && !self
-                .ambient
-                .iter()
-                .any(|ambient| ambient.encloses(owner.item_range))
-    }
+/// Whether `symbol` is a TypeScript namespace or module declaration, whose body scopes its
+/// members.
+fn is_module_body(symbol: &SyntaxSymbol) -> bool {
+    symbol.syntax_element_kind.is_some_and(|kind| {
+        EcmaScriptNodeKind::InternalModule.matches(kind) || EcmaScriptNodeKind::Module.matches(kind)
+    })
+}
+
+/// Whether `symbol` is an ambient module a string names, as `declare module "m"`, rather than
+/// a namespace an identifier names, as `module M`.
+fn is_string_module(symbol: &SyntaxSymbol) -> bool {
+    symbol
+        .syntax_element_kind
+        .is_some_and(|kind| EcmaScriptNodeKind::Module.matches(kind))
+        && symbol.name.starts_with(['"', '\''])
 }
 
 /// Whether a JavaScript module exports `symbol`: the provider marks it `Public`, or it is a

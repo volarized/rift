@@ -329,6 +329,15 @@ enum ExportTarget {
     Module,
 }
 
+/// TypeScript namespace and module grammar ids.
+#[derive(Debug)]
+struct ModuleScopeKinds {
+    /// `internal_module` and `module`: the declarations whose bodies scope their members.
+    declarations: [u16; 2],
+    /// `declaration` field on an `export_statement` that wraps a declaration.
+    declaration: NonZeroU16,
+}
+
 /// Numeric grammar ids for every kind and field this module reads, resolved
 /// once per pinned grammar so each walk decision compares integers.
 #[derive(Debug)]
@@ -347,6 +356,8 @@ pub(crate) struct EcmaScriptKinds {
     /// accessibility.
     accessibility_modifier: Option<u16>,
     ambient_declaration: Option<u16>,
+    /// `Some` on the TypeScript grammars, which declare namespaces and modules.
+    module_scopes: Option<ModuleScopeKinds>,
     global_namespace: Option<u16>,
     global_token: Option<u16>,
     function_type: Option<u16>,
@@ -506,6 +517,7 @@ impl EcmaScriptKinds {
             decorator: node_id(Kind::Decorator),
             accessibility_modifier: None,
             ambient_declaration: None,
+            module_scopes: None,
             global_namespace: None,
             global_token: None,
             function_type: None,
@@ -679,6 +691,13 @@ impl EcmaScriptKinds {
         kinds.accessibility_modifier =
             Some(kind_id(language, Kind::AccessibilityModifier.as_str()));
         kinds.ambient_declaration = Some(kind_id(language, Kind::AmbientDeclaration.as_str()));
+        kinds.module_scopes = Some(ModuleScopeKinds {
+            declarations: [
+                kind_id(language, Kind::InternalModule.as_str()),
+                kind_id(language, Kind::Module.as_str()),
+            ],
+            declaration: field_id(language, "declaration"),
+        });
         kinds.global_namespace = Some(kind_id(
             language,
             EcmaScriptNodeKind::GlobalNamespace.as_str(),
@@ -2118,6 +2137,35 @@ impl EcmaScriptRules<'_> {
 }
 
 impl GrammarRules for EcmaScriptRules<'_> {
+    /// The nearest namespace or module body around the declaration exports it implicitly when
+    /// an ambient declaration encloses that body and the body states no export list, export
+    /// assignment, or other export without a declaration.
+    fn ecmascript_implicit_export(&self, syntax_element: Node<'_>) -> bool {
+        let (Some(ambient), Some(modules)) =
+            (self.kinds.ambient_declaration, &self.kinds.module_scopes)
+        else {
+            return false;
+        };
+        let mut ancestors = std::iter::successors(syntax_element.parent(), Node::parent);
+        let Some(scope) = ancestors.find(|node| modules.declarations.contains(&node.kind_id()))
+        else {
+            return false;
+        };
+        if !std::iter::successors(Some(scope), Node::parent).any(|node| node.kind_id() == ambient) {
+            return false;
+        }
+        let Some(body) = self.kinds.child(scope, EcmaScriptGrammarField::Body) else {
+            return true;
+        };
+        let mut cursor = body.walk();
+        !body.named_children(&mut cursor).any(|statement| {
+            statement.kind_id() == self.kinds.export_statement
+                && statement
+                    .child_by_field_id(modules.declaration.get())
+                    .is_none()
+        })
+    }
+
     fn export_binding(
         &self,
         visited: Visited<'_, '_>,

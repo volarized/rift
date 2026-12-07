@@ -55,6 +55,7 @@ struct CapturedSymbol {
     module_path: Option<RustModulePath>,
     python_overload: Option<PythonOverload>,
     rust_structural_impl: bool,
+    ecmascript_implicit_export: bool,
 }
 
 impl CapturedSymbol {
@@ -82,6 +83,7 @@ impl CapturedSymbol {
             module_path: self.module_path,
             python_overload: self.python_overload,
             rust_structural_impl: self.rust_structural_impl,
+            ecmascript_implicit_export: self.ecmascript_implicit_export,
         })
     }
 }
