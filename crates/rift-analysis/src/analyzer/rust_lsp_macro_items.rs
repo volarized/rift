@@ -1842,12 +1842,144 @@ mod tests {
     const SOURCE: &str = r"
 pub mod api {
     macro_rules! define_type {
-        ($name:ident) => { pub struct $name { generated: u8 } };
+        ($name:ident $(,)?) => { pub struct $name { generated: u8 } };
     }
     define_type!(Produced);
     pub fn make() -> Produced { Produced { generated: 7 } }
 }";
     const MANIFEST: &str = "[package]\nname='beacon'\nversion='1.0.0'\nedition='2024'\n";
+
+    #[test]
+    fn static_expansion_owns_a_single_identifier_macro_before_admission() {
+        let source = SOURCE.replace("($name:ident $(,)?)", "($name:ident)");
+        let path = ProjectPath::new("src/lib.rs").expect("fixture path");
+        let syntax = SyntaxLimits::DEFAULT;
+        let digest = FileDigest::of(source.as_bytes());
+        let sites = PackageAnalyzer::rust_lsp_macro_sites(&path, &source, syntax);
+        assert_eq!(sites.len(), 1);
+        let site = sites[0];
+        let names = PackageAnalyzer::rust_lsp_macro_name_sites(
+            &path,
+            &source,
+            site.invocation,
+            EXPANSION,
+            syntax,
+        );
+        assert_eq!(names.len(), 1);
+        let definition = source.find("define_type").expect("macro is written");
+        let definition_range =
+            SourceRange::new(definition as u64, (definition + "define_type".len()) as u64)
+                .expect("macro definition range");
+        let observation = RustLspMacroItems {
+            site,
+            definition: RustLspMacroDefinition {
+                path: &path,
+                digest,
+                range: definition_range,
+            },
+            expansion: EXPANSION,
+            names: &names,
+        };
+        let base = authored_macro_fixture(vec![("src/lib.rs", source.as_str())]);
+        let producer = FactProducer {
+            name: ProducerName::parse("rust-analyzer").expect("fixture producer"),
+            revision: ProducerRevision::parse("1").expect("fixture producer revision"),
+        };
+        let mut combined = base.clone();
+        let report = PackageAnalyzer::admit_rust_lsp_macro_items(
+            &mut combined,
+            &[RustLspMacroFile {
+                path: &path,
+                digest,
+                expansions: &[observation],
+            }],
+            &producer,
+            ExactPackageLimits::new(1024, 2 * 1024 * 1024),
+        )
+        .expect("typed admission");
+        assert_eq!(report.admitted, 0);
+        assert_eq!(combined, base);
+        let identities = combined
+            .objects
+            .iter()
+            .filter_map(|object| object.fqdn.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            identities.len(),
+            identities.iter().collect::<BTreeSet<_>>().len(),
+            "no duplicate objects"
+        );
+        assert_static_expansion(&combined, &source, definition_range);
+    }
+
+    /// Asserts one statically expanded struct and field, their provenance, and the field write.
+    fn assert_static_expansion(
+        combined: &PackagePublication,
+        source: &str,
+        definition_range: SourceRange,
+    ) {
+        let unit = combined
+            .units
+            .iter()
+            .find(|unit| unit.path.0 == "src/lib.rs")
+            .expect("library unit");
+        let invocation = source.find("define_type!(Produced)").expect("invocation") as u64;
+        for suffix in ["/api#Produced", "/api#Produced/generated"] {
+            let facets = combined
+                .declarations
+                .iter()
+                .filter(|row| row.symbol.as_str().ends_with(suffix))
+                .collect::<Vec<_>>();
+            assert_eq!(facets.len(), 1, "one facet for {suffix}");
+            let object = combined
+                .objects
+                .iter()
+                .find(|object| object.fqdn.as_ref() == Some(&facets[0].symbol))
+                .expect("generated object");
+            assert!(
+                !object
+                    .extensions
+                    .0
+                    .contains_key(&ExtensionKey("org.lsp.rust-macro-name".to_owned()))
+            );
+            assert_eq!(
+                object.extensions.0
+                    [&ExtensionKey(crate::analyzer::module::RUST_MACRO_EXPANSION.to_owned())]
+                    .data,
+                serde_json::json!({
+                    "invocation": [invocation, invocation + "define_type!(Produced)".len() as u64],
+                    "definition": [definition_range.start(), definition_range.end()],
+                    "definition_unit": unit.unit,
+                })
+            );
+        }
+        let written = source.find("generated: 7").expect("field use") as u64;
+        let field_edges = combined
+            .edges
+            .iter()
+            .filter(|edge| edge.to.as_str().ends_with("/api#Produced/generated"))
+            .filter(|edge| edge.kinds != [rift_protocol::read::EdgeKind::Contains])
+            .map(|edge| {
+                let range = &edge.occurrence.as_ref().expect("written use").range;
+                (
+                    edge.kinds.clone(),
+                    edge.from.as_str().to_owned(),
+                    range.start,
+                    range.end,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(field_edges.len(), 1);
+        assert_eq!(field_edges[0].0, [rift_protocol::read::EdgeKind::Writes]);
+        assert!(field_edges[0].1.ends_with("/api#make"));
+        assert_eq!(
+            (field_edges[0].2, field_edges[0].3),
+            (written, written + "generated".len() as u64)
+        );
+        combined
+            .validate_facts()
+            .expect("valid combined publication");
+    }
     const EXPANSION: &str = "pub struct Produced { generated: u8 }\nfn damaged() { let =; }";
 
     #[test]
@@ -2227,7 +2359,7 @@ use support::define;
 define!(Bare);
 support::define!(Qualified);
 pub mod shadow {
-    macro_rules! define { ($name:ident) => { pub struct $name; }; }
+    macro_rules! define { ($name:ident $(,)?) => { pub struct $name; }; }
     define!(Shadowed);
     support::define!(StillQualified);
 }

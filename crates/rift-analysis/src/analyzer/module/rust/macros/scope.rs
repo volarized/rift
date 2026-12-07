@@ -1166,7 +1166,7 @@ impl<'a> Tokens<'a> {
             if !input.is_empty() {
                 return None;
             }
-            scope.insert(name, false);
+            scope.define_textual(name);
             return Some(());
         }
         let module = input;

@@ -51,6 +51,20 @@ pub(crate) struct ExportBinding {
     pub(crate) qualified_name: String,
 }
 
+/// Extension naming the invocation and definition of a statically expanded Rust macro item.
+pub(crate) const RUST_MACRO_EXPANSION: &str = "org.rift.rust-macro-expansion";
+
+/// Where a statically expanded Rust macro declaration came from, in one source file.
+#[derive(Clone, Debug)]
+pub(crate) struct RustMacroExpansion {
+    /// Source path holding both the invocation and the definition.
+    pub(crate) path: String,
+    /// The written invocation.
+    pub(crate) invocation: rift_syntax::ByteRange,
+    /// The name of the selected `macro_rules!` definition.
+    pub(crate) definition: rift_syntax::ByteRange,
+}
+
 /// Established declaration anchors and explicit export bindings from one selected inventory.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PreparedModule {
@@ -64,6 +78,8 @@ pub(crate) struct PreparedModule {
     pub(crate) rust_module_sources: BTreeSet<String>,
     /// Written declarations selected by a verified Rust macro.
     pub(crate) rust_macro_items: BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
+    /// Invocation and selected definition of each declaration a local Rust macro generated.
+    pub(crate) rust_macro_expansions: BTreeMap<SymbolFqdn, RustMacroExpansion>,
     /// Separate logical Rust owners of the same checked physical source.
     pub(crate) shared_rust_modules: BTreeMap<String, Vec<rust::SharedRustModule>>,
     pub(crate) public_names: BTreeMap<String, BTreeSet<String>>,
@@ -267,6 +283,7 @@ fn finish_context(
     prepared.rust_modules = rust.rust_modules;
     prepared.rust_module_sources = rust.rust_module_sources;
     prepared.rust_macro_items = rust.rust_macro_items;
+    prepared.rust_macro_expansions = rust.rust_macro_expansions;
     prepared.public_names.extend(rust.public_names);
     prepared.shared_rust_modules = rust.shared_rust_modules;
     prepared.exports.extend(rust.exports);
