@@ -942,6 +942,25 @@ impl<'source> Namespaces<'source> {
             })
     }
 
+    fn receiver_arguments(
+        file: &File<'source>,
+        receiver: ByteRange,
+        work: &mut Work,
+    ) -> Option<ByteRange> {
+        let name = file.text(receiver)?.trim();
+        if RustKeyword::SelfValue.matches(name) {
+            return super::receivers::enclosing_arguments(file, receiver.start, work);
+        }
+        let Binding::Found(binding) = file.binding(name, receiver.start, is_value_binding, work)
+        else {
+            return None;
+        };
+        let StaticBindingKind::RustReceiver { type_path } = binding.kind else {
+            return None;
+        };
+        super::receivers::arguments_after(file, type_path, work)
+    }
+
     pub(super) fn receiver_method(
         &self,
         file: &File<'source>,
@@ -966,7 +985,16 @@ impl<'source> Namespaces<'source> {
         let type_path = match self.receiver_owner_at_depth(file, receiver, work, depth)? {
             ReceiverOwner::Target(owner) => {
                 return self
-                    .receiver_method_of(file, Some(receiver), receiver.start, (owner, member), work)
+                    .receiver_method_of(
+                        file,
+                        (
+                            Some(receiver),
+                            Self::receiver_arguments(file, receiver, work),
+                        ),
+                        receiver.start,
+                        (owner, member),
+                        work,
+                    )
                     .or_else(|| {
                         self.returned_deref_member(file, receiver, owner, member, work, depth)
                     });
@@ -1005,7 +1033,8 @@ impl<'source> Namespaces<'source> {
             let owner = self
                 .edge_type_target(file, bound, work)
                 .filter(|owner| RustSymbolKind::Trait.matches(owner.symbol.kind))?;
-            let Some(target) = self.inherent_method(file, position, owner, member, work) else {
+            let Some(target) = self.inherent_method(file, position, (owner, member), None, work)
+            else {
                 continue;
             };
             if selected.is_some_and(|previous| previous.symbol != target.symbol) {

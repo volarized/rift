@@ -1150,7 +1150,13 @@ impl<'source> Namespaces<'source> {
             if self.standard_associated(file, owner, member, work)? {
                 return None;
             }
-            return self.inherent_method(file, position, owner, member, work);
+            return self.inherent_method(
+                file,
+                position,
+                (owner, member),
+                receivers::enclosing_arguments(file, position, work),
+                work,
+            );
         }
         if let [parameter, member] = parts.as_slice()
             && let Binding::Found(binding) =
@@ -1171,7 +1177,25 @@ impl<'source> Namespaces<'source> {
         }
         let (member, receiver) = path.split_last()?;
         if let Some(owner) = self.lookup(file, position, receiver, Namespace::Type, work) {
-            return self.inherent_method(file, position, owner, member, work);
+            let written = file.text(call.callee_range)?;
+            let owner_name = parts.get(parts.len().checked_sub(2)?)?;
+            let offset = written.as_bytes().subslice_range(owner_name.as_bytes())?;
+            let owner_range = ByteRange {
+                start: call
+                    .callee_range
+                    .start
+                    .checked_add(u64::try_from(offset.start).ok()?)?,
+                end: call
+                    .callee_range
+                    .start
+                    .checked_add(u64::try_from(offset.end).ok()?)?,
+            };
+            let arguments = if RustKeyword::SelfType.matches(owner_name) {
+                receivers::enclosing_arguments(file, position, work)
+            } else {
+                receivers::arguments_after(file, owner_range, work)
+            };
+            return self.inherent_method(file, position, (owner, member), arguments, work);
         }
         self.trait_path_call(file, call, &parts, work)
     }
@@ -1253,8 +1277,8 @@ impl<'source> Namespaces<'source> {
         &self,
         file: &File<'source>,
         position: u64,
-        owner: Target<'source>,
-        member: &str,
+        (owner, member): (Target<'source>, &str),
+        arguments: Option<ByteRange>,
         work: &mut Work,
     ) -> Option<Target<'source>> {
         if RustSymbolKind::Trait.matches(owner.symbol.kind) {
@@ -1306,6 +1330,10 @@ impl<'source> Namespaces<'source> {
         let target = match (inherent.as_slice(), implemented.as_slice()) {
             ([method], _) | ([], [method]) => method.target,
             ([], methods) => receivers::enclosing_method(file, position, methods)?.target,
+            (methods, _) if methods.len() > 1 => {
+                self.method_for_arguments((file, arguments?), methods, work)?
+                    .target
+            }
             _ => return None,
         };
         (target.symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str())

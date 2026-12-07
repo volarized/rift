@@ -1,6 +1,7 @@
 //! Publication of Rust implementations written outside their type's module (#775).
 
 use super::*;
+use rift_provider::NormalizedTarget;
 
 const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
 const LIB: &str = "use std::fmt;\npub struct Version { pub major: u64 }\npub trait Parse { fn parse(text: &str) -> Self; }\npub fn leaf() {}\nmod display;\nmod parse;\nmod jobs;\n";
@@ -572,4 +573,235 @@ fn a_foreign_type_defines_its_cross_module_implementation_identity() {
             document.identity == type_id && document.unit.0.ends_with("/task.rs")
         })
     );
+}
+
+#[test]
+fn calls_on_disjoint_implementations_name_their_own_method_facet() {
+    use rift_core::{DeclarationBinding, ReferenceRole};
+    let source = "pub struct Slot<T>(T);
+impl Slot<u8> { pub fn written(&self) -> u8 { 1 } pub fn preserved(&self) {} }
+impl Slot<u16> { pub fn written(&self) -> u8 { 2 } }
+pub fn read(left: Slot<u8>, right: Slot<u16>) { left.written(); right.written(); left.preserved(); }";
+    let analysis = fixture::package_result_with_metadata(
+        ShippedLanguage::Rust,
+        vec![("src/lib.rs", source)],
+        None,
+        Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+    )
+    .expect("Rust package");
+    let publication = analysis.publication();
+    for identity in publication
+        .objects
+        .iter()
+        .filter_map(|object| object.fqdn.as_ref())
+        .map(SymbolFqdn::as_str)
+        .chain(
+            publication
+                .declarations
+                .iter()
+                .map(|declaration| declaration.symbol.as_str()),
+        )
+        .chain(
+            publication
+                .edges
+                .iter()
+                .flat_map(|edge| [edge.from.as_str(), edge.to.as_str()]),
+        )
+    {
+        assert!(
+            !identity.contains('<') && !identity.contains("%3C"),
+            "{identity}"
+        );
+    }
+    for (symbol, count) in [("Slot/written", 2), ("Slot", 3), ("Slot/preserved", 1)] {
+        assert_eq!(
+            publication
+                .declarations
+                .iter()
+                .filter(|declaration| declaration.symbol.as_str() == format!("{ROOT}#{symbol}"))
+                .count(),
+            count,
+            "{symbol}"
+        );
+    }
+    let (_, _, semantics, _) = analysis.into_parts();
+    let written = |binding: &DeclarationBinding| {
+        let range = binding.range();
+        &source[offset_in(range.start())..offset_in(range.end())]
+    };
+    for (site, member, declaration) in [
+        (
+            "left.written",
+            "written",
+            "pub fn written(&self) -> u8 { 1 }",
+        ),
+        (
+            "right.written",
+            "written",
+            "pub fn written(&self) -> u8 { 2 }",
+        ),
+        ("left.preserved", "preserved", "pub fn preserved(&self) {}"),
+    ] {
+        let found = semantics
+            .static_occurrences()
+            .filter(|edge| {
+                edge.role == ReferenceRole::Call
+                    && &source[offset_in(edge.callee_range.start)..offset_in(edge.callee_range.end)]
+                        == site
+            })
+            .collect::<Vec<_>>();
+        let [edge] = found.as_slice() else {
+            panic!(
+                "expected one call of {site}, got {found:?}; all {:?}",
+                semantics
+                    .static_occurrences()
+                    .map(|edge| (edge.role, written(&edge.binding), &edge.target))
+                    .collect::<Vec<_>>()
+            );
+        };
+        assert!(
+            matches!(&edge.target, NormalizedTarget::Symbol(id) if id.as_str() == format!("{ROOT}#Slot/{member}"))
+        );
+        assert_eq!(
+            written(edge.target_binding.as_ref().expect("physical target")),
+            declaration
+        );
+    }
+}
+
+#[test]
+fn disjoint_implementation_calls_with_unknown_or_overlapping_arguments_stay_unresolved() {
+    use rift_core::ReferenceRole;
+    for (implementations, body, site) in [
+        (
+            "impl Slot<u8> { pub fn written(&self) {} } impl Slot<u16> { pub fn written(&self) {} }",
+            "pub fn read(left: Slot<u8>) { Slot::written(&left); }",
+            "Slot::written",
+        ),
+        (
+            "impl Slot<u8> { pub fn written(&self) {} } impl Slot<u16> { pub fn written(&self) {} }",
+            "fn make() -> Slot<u8> { loop {} } pub fn read() { let x = make(); x.written(); }",
+            "x.written",
+        ),
+        (
+            "impl Slot<u8> { pub fn written(&self) {} } impl Slot<u16> { pub fn written(&self) {} }",
+            "pub fn read<T>(s: Slot<T>) { s.written(); }",
+            "s.written",
+        ),
+        (
+            "impl Slot<u8> { pub fn written(&self) {} } impl Slot<u16> { pub fn written(&self) {} }",
+            "pub fn read(s: Slot<_>) { s.written(); }",
+            "s.written",
+        ),
+        (
+            "impl<T> Slot<T> { pub fn written(&self) {} } impl Slot<u8> { pub fn written(&self) {} }",
+            "pub fn read(s: Slot<u8>) { s.written(); }",
+            "s.written",
+        ),
+    ] {
+        let source = format!("pub struct Slot<T>(T); {implementations} {body}");
+        let analysis = fixture::package_result_with_metadata(
+            ShippedLanguage::Rust,
+            vec![("src/lib.rs", &source)],
+            None,
+            Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+        )
+        .expect("Rust package");
+        let (_, _, semantics, _) = analysis.into_parts();
+        assert!(
+            !semantics.static_occurrences().any(|edge| {
+                edge.role == ReferenceRole::Call
+                    && &source[offset_in(edge.callee_range.start)..offset_in(edge.callee_range.end)]
+                        == site
+            }),
+            "{source}: {site} must stay unresolved"
+        );
+    }
+}
+
+#[test]
+fn disjoint_implementation_facets_use_lifetimes_declarations_and_spaced_arguments() {
+    use rift_core::ReferenceRole;
+    for (source, site, declaration) in [
+        (
+            "pub struct R<'a, T>(&'a T); impl<'a> R<'a, u8> { pub fn get(&self) -> u8 { 1 } } impl<'a> R<'a, u16> { pub fn get(&self) -> u8 { 2 } } pub fn read(r: R<'_, u8>) { r.get(); }",
+            "r.get",
+            "pub fn get(&self) -> u8 { 1 }",
+        ),
+        (
+            "pub mod slot { pub struct Slot<T>(T); pub struct Inner; impl Slot<Inner> { pub fn get(&self) -> u8 { 1 } } impl Slot<u16> { pub fn get(&self) -> u8 { 2 } } } use slot::{Slot, Inner}; pub fn read(x: Slot<Inner>) { x.get(); }",
+            "x.get",
+            "pub fn get(&self) -> u8 { 1 }",
+        ),
+        (
+            "pub mod slot { pub struct Slot<T>(T); pub struct Inner; } impl slot::Slot<slot::Inner> { pub fn get(&self) -> u8 { 1 } } impl slot::Slot<u16> { pub fn get(&self) -> u8 { 2 } } use slot::{Slot, Inner}; pub fn read(x: Slot<Inner>) { x.get(); }",
+            "x.get",
+            "pub fn get(&self) -> u8 { 1 }",
+        ),
+        (
+            "pub struct W<T>(T); impl W<u8> { pub fn get(&self) -> u8 { 1 } } impl W<u16> { pub fn get(&self) -> u8 { 2 } } pub fn read(x: W <u8>) { x.get(); }",
+            "x.get",
+            "pub fn get(&self) -> u8 { 1 }",
+        ),
+        (
+            "pub struct W<T>(T); impl W<u8> { pub fn get(&self) -> u8 { 1 } pub fn read(&self) { self.get(); Self::get(self); } } impl W<u16> { pub fn get(&self) -> u8 { 2 } }",
+            "self.get",
+            "pub fn get(&self) -> u8 { 1 }",
+        ),
+        (
+            "pub struct W<T>(T); impl W<u8> { pub fn get(&self) -> u8 { 1 } pub fn read(&self) { self.get(); Self::get(self); } } impl W<u16> { pub fn get(&self) -> u8 { 2 } }",
+            "Self::get",
+            "pub fn get(&self) -> u8 { 1 }",
+        ),
+        (
+            "pub struct W<T>(T); impl W<u8> { pub fn get() -> u8 { 1 } } impl W<u16> { pub fn get() -> u8 { 2 } } pub fn read() { <W<u8>>::get(); }",
+            "<W<u8>>::get",
+            "pub fn get() -> u8 { 1 }",
+        ),
+        (
+            "pub struct Pair<A, B>(A, B); impl<T> Pair<u8, T> { pub fn get(&self) -> u8 { 1 } } impl<T> Pair<u16, T> { pub fn get(&self) -> u8 { 2 } } pub fn read(x: Pair<u8, u32>) { x.get(); }",
+            "x.get",
+            "pub fn get(&self) -> u8 { 1 }",
+        ),
+        (
+            "pub struct W<T>(T); impl W<Vec<u8>> { pub fn get(&self) -> u8 { 1 } } impl W<Vec<u16>> { pub fn get(&self) -> u8 { 2 } } pub fn read(x: W<Vec<u8>>) { x.get(); }",
+            "x.get",
+            "pub fn get(&self) -> u8 { 1 }",
+        ),
+    ] {
+        let analysis = fixture::package_result_with_metadata(
+            ShippedLanguage::Rust,
+            vec![("src/lib.rs", source)],
+            None,
+            Some(("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n")),
+        )
+        .expect("Rust package");
+        let (_, _, semantics, _) = analysis.into_parts();
+        let written = |binding: &rift_core::DeclarationBinding| {
+            let range = binding.range();
+            &source[offset_in(range.start())..offset_in(range.end())]
+        };
+        let found = semantics
+            .static_occurrences()
+            .filter(|edge| {
+                edge.role == ReferenceRole::Call
+                    && &source[offset_in(edge.callee_range.start)..offset_in(edge.callee_range.end)]
+                        == site
+            })
+            .collect::<Vec<_>>();
+        let [edge] = found.as_slice() else {
+            panic!(
+                "{source}: expected one call of {site}, got {found:?}; all {:?}",
+                semantics
+                    .static_occurrences()
+                    .map(|edge| (edge.role, written(&edge.binding), &edge.target))
+                    .collect::<Vec<_>>()
+            );
+        };
+        assert_eq!(
+            written(edge.target_binding.as_ref().expect("physical target")),
+            declaration,
+            "{source}"
+        );
+    }
 }

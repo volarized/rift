@@ -319,7 +319,7 @@ impl<'source> Namespaces<'source> {
             .or_else(|| {
                 let (member, receiver) = path.split_last()?;
                 let receiver = self.lookup(file, position, receiver, Namespace::Type, work)?;
-                self.inherent_method(file, position, receiver, member, work)
+                self.inherent_method(file, position, (receiver, member), None, work)
             })
     }
 

@@ -85,6 +85,81 @@ struct Candidate<'source> {
 }
 
 impl<'source> Namespaces<'source> {
+    /// The one method whose implementation admits the written generic arguments.
+    pub(super) fn method_for_arguments(
+        &self,
+        site: (&File<'source>, ByteRange),
+        methods: &[Method<'source>],
+        work: &mut Work,
+    ) -> Option<Method<'source>> {
+        let arguments = argument_ranges(site.0, site.1)?;
+        let mut selected = None;
+        for method in methods {
+            if !work.charge() {
+                return None;
+            }
+            let declared = self.source_files.get(method.target.file.path.as_str())?;
+            let header = arguments_after(declared, method.implementation.type_path, work)?;
+            let parameters = argument_ranges(declared, header)?;
+            if arguments.len() != parameters.len() {
+                continue;
+            }
+            let mut admits = true;
+            for (&argument, &parameter) in arguments.iter().zip(&parameters) {
+                if !self.same_argument((site.0, argument), (declared, parameter), work)? {
+                    admits = false;
+                    break;
+                }
+            }
+            if admits && selected.replace(*method).is_some() {
+                return None;
+            }
+        }
+        selected
+    }
+
+    fn same_argument(
+        &self,
+        site: (&File<'source>, ByteRange),
+        declared: (&File<'source>, ByteRange),
+        work: &mut Work,
+    ) -> Option<bool> {
+        let arguments = argument_tokens(site.0, site.1, work)?;
+        // Unknown arguments cannot select even a blanket implementation.
+        for &argument in &arguments {
+            let text = site.0.text(argument)?;
+            if RustKeyword::Placeholder.matches(text) || type_parameter(site.0, argument, work) {
+                return None;
+            }
+        }
+        if type_parameter(declared.0, declared.1, work) {
+            return Some(true);
+        }
+        let parameters = argument_tokens(declared.0, declared.1, work)?;
+        if arguments.len() != parameters.len() {
+            return Some(false);
+        }
+        for (&argument, &parameter) in arguments.iter().zip(&parameters) {
+            if !work.charge() {
+                return None;
+            }
+            let left = self.edge_type_target(site.0, argument, work);
+            let right = self.edge_type_target(declared.0, parameter, work);
+            let equal = match (left, right) {
+                (Some(left), Some(right)) => {
+                    left.file.path == right.file.path
+                        && left.symbol.item_range == right.symbol.item_range
+                }
+                (None, None) => site.0.text(argument)? == declared.0.text(parameter)?,
+                _ => false,
+            };
+            if !equal {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// The package method `member` names on a receiver of `owner`.
     ///
     /// `receiver` is the written receiver when it is a value of `owner`, or a reference to
@@ -94,13 +169,13 @@ impl<'source> Namespaces<'source> {
     pub(super) fn receiver_method_of(
         &self,
         file: &File<'source>,
-        receiver: Option<ByteRange>,
+        (receiver, arguments): (Option<ByteRange>, Option<ByteRange>),
         position: u64,
         (owner, member): (Target<'source>, &str),
         work: &mut Work,
     ) -> Option<Target<'source>> {
         if !structural_owner(owner) {
-            return self.inherent_method(file, position, owner, member, work);
+            return self.inherent_method(file, position, (owner, member), arguments, work);
         }
         let bases = self.written_bases(file, owner, work)?;
         let mut candidates = Vec::new();
@@ -119,7 +194,7 @@ impl<'source> Namespaces<'source> {
             }
         }
         if self.referent(owner).is_none() && candidates.is_empty() {
-            return self.inherent_method(file, position, owner, member, work);
+            return self.inherent_method(file, position, (owner, member), arguments, work);
         }
         let before = receiver.and_then(|receiver| receiver_references(file, receiver, work));
         let mut references = match before {
@@ -556,6 +631,106 @@ pub(super) fn split_references(mut written: &str) -> (Vec<Reference>, &str) {
         });
         written = unique.unwrap_or(rest);
     }
+}
+
+/// The enclosing implementation's written generic arguments.
+pub(super) fn enclosing_arguments(
+    file: &File<'_>,
+    position: u64,
+    work: &mut Work,
+) -> Option<ByteRange> {
+    let implementation = file
+        .facts
+        .inherent_impls()
+        .iter()
+        .filter(|implementation| work.charge() && implementation.range.contains(position))
+        .min_by_key(|implementation| implementation.range.end - implementation.range.start)?;
+    arguments_after(file, implementation.type_path, work)
+}
+
+/// The argument list immediately after a written type path, including a turbofish.
+pub(super) fn arguments_after(
+    file: &File<'_>,
+    path: ByteRange,
+    work: &mut Work,
+) -> Option<ByteRange> {
+    let written = file.text(path)?;
+    let start = if let Some(open) = written.find('<') {
+        path.start.checked_add(u64::try_from(open).ok()?)?
+    } else {
+        let after = file
+            .document
+            .source
+            .get(usize::try_from(path.end).ok()?..)?;
+        let trimmed = after.trim_start();
+        let trimmed = trimmed.strip_prefix("::").unwrap_or(trimmed).trim_start();
+        path.end
+            .checked_add(u64::try_from(after.len() - trimmed.len()).ok()?)?
+    };
+    let text = file.document.source.get(usize::try_from(start).ok()?..)?;
+    if !text.starts_with('<') {
+        return None;
+    }
+    let end = super::generic_end(text, work)?;
+    Some(ByteRange {
+        start: start.checked_add(1)?,
+        end: start.checked_add(u64::try_from(end).ok()?)?,
+    })
+}
+
+fn argument_ranges(file: &File<'_>, range: ByteRange) -> Option<Vec<ByteRange>> {
+    let text = file.text(range)?;
+    split_top_level(text)?
+        .into_iter()
+        .map(str::trim)
+        .filter(|argument| !argument.starts_with('\''))
+        .map(|argument| {
+            let offset = text.as_bytes().subslice_range(argument.as_bytes())?;
+            Some(ByteRange {
+                start: range.start.checked_add(u64::try_from(offset.start).ok()?)?,
+                end: range.start.checked_add(u64::try_from(offset.end).ok()?)?,
+            })
+        })
+        .collect()
+}
+
+fn type_parameter(file: &File<'_>, range: ByteRange, work: &mut Work) -> bool {
+    matches!(file.binding(file.text(range).unwrap_or_default(), range.start, is_type_binding, work),
+        Binding::Found(binding) if binding.kind == StaticBindingKind::RustTypeParameter)
+}
+
+/// Paths and punctuation in an argument retain their authored byte ranges.
+fn argument_tokens(file: &File<'_>, range: ByteRange, work: &mut Work) -> Option<Vec<ByteRange>> {
+    let text = file.text(range)?;
+    let mut tokens = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, character)) = chars.next() {
+        if !work.charge() {
+            return None;
+        }
+        if character.is_whitespace() {
+            continue;
+        }
+        let mut end = start + character.len_utf8();
+        if character.is_alphanumeric() || character == '_' || character == '\'' {
+            while let Some(&(offset, next)) = chars.peek() {
+                if !(next.is_alphanumeric() || next == '_' || next == ':') {
+                    break;
+                }
+                chars.next();
+                end = offset + next.len_utf8();
+            }
+        }
+        // Lifetime arguments have no bearing on the implementing type.
+        if character == '\'' {
+            continue;
+        }
+        tokens.push(ByteRange {
+            start: range.start.checked_add(u64::try_from(start).ok()?)?,
+            end: range.start.checked_add(u64::try_from(end).ok()?)?,
+        });
+    }
+    Some(tokens)
 }
 
 #[cfg(test)]
