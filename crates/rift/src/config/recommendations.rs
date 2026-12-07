@@ -644,11 +644,40 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_extra_recommendation_names_folder_without_shell_chaining()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let external = tempfile::tempdir()?;
+        let extra = external.path().join("extra workspace");
+        std::fs::create_dir(&extra)?;
+        std::fs::write(extra.join("pyproject.toml"), "")?;
+        std::fs::write(extra.join("main.py"), "answer = 1\n")?;
+        let extra = std::fs::canonicalize(extra)?;
+        let saved = toml_edit::Value::from(extra.to_string_lossy().as_ref());
+        std::fs::write(
+            root.path().join("rift.toml"),
+            format!("[mcp.extra]\nextra = {saved}\n"),
+        )?;
+        let output = recommend(root.path())?.blocks;
+        let command = output
+            .lines()
+            .map(str::trim)
+            .find(|line| line.contains("rift config set"))
+            .ok_or("extra recommendation missing")?;
+        assert!(!command.contains("&&"), "{command}");
+        assert!(!command.contains("cd "), "{command}");
+        assert!(
+            command.contains(extra.to_string_lossy().as_ref()),
+            "{command}"
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_same_name_extra_and_profile_recommendations_keep_owners_and_write_roots()
     -> Result<(), Box<dyn std::error::Error>> {
-        use clap::Parser as _;
         let root = tempfile::tempdir()?;
         let external = tempfile::tempdir()?;
         let extra = external.path().join("extra ' workspace");
@@ -669,30 +698,12 @@ mod tests {
         let command = output
             .lines()
             .map(str::trim)
-            .find(|line| line.starts_with("cd "))
+            .find(|line| line.starts_with("rift config set") && line.contains("--path"))
             .ok_or("extra recommendation missing")?;
         assert!(!command.contains("profiles."), "{command}");
-        let parsed = std::process::Command::new("sh")
-            .args([
-                "-c",
-                &format!("rift() {{ pwd; printf '%s\\0' \"$@\"; }}; {command}"),
-            ])
-            .current_dir(root.path())
-            .output()?;
-        assert!(parsed.status.success(), "{parsed:?}");
-        let parsed = String::from_utf8(parsed.stdout)?;
-        let (directory, arguments) = parsed.split_once('\n').ok_or("missing extra cwd")?;
-        assert_eq!(
-            std::fs::canonicalize(directory)?,
-            std::fs::canonicalize(&extra)?
-        );
-        let cli = crate::Cli::try_parse_from(
-            std::iter::once("rift").chain(arguments.split('\0').filter(|value| !value.is_empty())),
-        )?;
-        let Some(crate::CliCommand::Config { command }) = cli.command else {
-            panic!("extra command must parse as config set");
-        };
-        super::super::run(&command, std::path::Path::new(directory), None)?;
+        assert!(!command.contains("&&"), "{command}");
+        assert!(!command.contains("cd "), "{command}");
+        apply_recommendation(root.path(), command)?;
         assert_eq!(std::fs::read_to_string(primary_path)?, original);
         assert!(!profile.join("rift.toml").exists());
         assert!(

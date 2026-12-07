@@ -31,6 +31,9 @@ pub(super) enum ConfigCommand {
         /// Write ~/.rift/config.toml; its telemetry properties apply to every project.
         #[arg(long)]
         user: bool,
+        /// Write the configuration in this project folder instead of the current directory.
+        #[arg(long, value_name = "DIR", conflicts_with = "user")]
+        path: Option<PathBuf>,
     },
     /// Print the commands that install and select a language server for each detected language.
     Recommend,
@@ -274,10 +277,13 @@ pub(super) fn run(
         property,
         value,
         user,
+        path,
     } = command
     else {
         unreachable!("recommendation commands return before configuration writes")
     };
+    let project = path.as_ref().map(|path| root.join(path));
+    let root = project.as_deref().unwrap_or(root);
     let path = if *user {
         home.filter(|path| !path.as_os_str().is_empty())
             .ok_or_else(|| {
@@ -442,6 +448,7 @@ mod tests {
             property: "telemetry.disabled".to_owned(),
             value: "true".to_owned(),
             user,
+            path: None,
         }
     }
 

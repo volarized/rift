@@ -61,6 +61,52 @@ fn test_config_cli_project_and_global_preserve_content_without_reporting() -> Te
 }
 
 #[test]
+fn test_config_cli_path_selects_project_and_conflicts_with_user() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let extra = root.path().join("extra workspace");
+    fs::create_dir(&extra)?;
+    for path in [
+        "extra workspace",
+        extra.to_str().ok_or("extra path is not UTF-8")?,
+    ] {
+        let output = run(
+            root.path(),
+            home.path(),
+            &[
+                "config",
+                "set",
+                "--path",
+                path,
+                "telemetry.disabled",
+                "true",
+            ],
+        )?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(rift_server::load_configuration(&extra)?.telemetry.disabled);
+        assert!(!root.path().join("rift.toml").exists());
+    }
+    let original = fs::read_to_string(extra.join("rift.toml"))?;
+    let output = run(
+        root.path(),
+        home.path(),
+        &[
+            "config",
+            "set",
+            "--path",
+            "extra workspace",
+            "--user",
+            "telemetry.disabled",
+            "false",
+        ],
+    )?;
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(extra.join("rift.toml"))?, original);
+    assert!(!home.path().join(".rift/config.toml").exists());
+    Ok(())
+}
+
+#[test]
 fn test_config_cli_refuses_invalid_value_document_and_unknown_key() -> TestResult {
     let root = tempfile::tempdir()?;
     let home = tempfile::tempdir()?;

@@ -745,7 +745,7 @@ fn append_pending(
                 };
                 let mut command = command(&item.language, target, &selected.lsp());
                 if let Some(directory) = directory {
-                    command = format!("cd {} && {command}", quote(&directory.to_string_lossy()));
+                    command = format!("{command} --path {}", quote(&directory.to_string_lossy()));
                 }
                 selected.status(command, scope)
             }
@@ -863,7 +863,7 @@ struct Pending {
 enum Outcome {
     /// A status that carries no command.
     Decided(LspRecommendationStatus),
-    /// A selection; `directory` is the registered project a `cd` enters first.
+    /// A selection; `directory` is the registered project the command writes to.
     Selected {
         selected: Selection,
         scope: SearchScope,
