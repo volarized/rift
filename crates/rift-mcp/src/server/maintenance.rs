@@ -291,6 +291,11 @@ async fn write_publication(
     let seed_cache = content_cache.clone();
     let seed_reads = Arc::clone(&published.reads);
     let seed_visibility = visibility.clone();
+    let lane_bounds = crate::validation::LexicalLaneBounds::of(index.lexical_limits());
+    let seed_bounds = rift_index::repository_generation::RepositoryLexicalBounds {
+        unit_bytes_max: lane_bounds.unit_bytes_max,
+        units_max: lane_bounds.units_max,
+    };
     blocking
         .run_with_cancellation(
             "seed repository generations",
@@ -299,7 +304,7 @@ async fn write_publication(
                 seed_reads.seed_repository_generations(
                     &seed_visibility,
                     commits_max,
-                    &derivation,
+                    (&derivation, seed_bounds),
                     &seed_cache,
                     &|| token.is_cancelled(),
                 )

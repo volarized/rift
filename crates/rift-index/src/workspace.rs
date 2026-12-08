@@ -4383,9 +4383,12 @@ impl WorkspaceIndex {
         let default = if let Some(default) = default {
             match view.commit(&default.commit_id())? {
                 Some(cached) => Some(cached),
-                None => {
-                    self.seed_repository_generations(visibility, commits_max, &view, cancelled)?
-                }
+                None => self.seed_repository_generations(
+                    visibility,
+                    commits_max,
+                    (&view, projections.0),
+                    cancelled,
+                )?,
             }
         } else {
             None
@@ -4692,25 +4695,111 @@ impl WorkspaceIndex {
         paths: impl Iterator<Item = &'a ProjectPath>,
         unit_bytes_max: usize,
     ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
-        let mut documents = self.index_documents_for(paths);
-        documents.retain(|document| {
-            let observed = document.content().len();
-            if observed <= unit_bytes_max {
-                return true;
-            }
-            rift_tracing::warn!(
-                component = "index",
-                operation = "index.build",
-                path = document.project_path().map_or("", ProjectPath::as_str),
-                observed,
-                maximum = unit_bytes_max,
-                "lexical unit left out of the search index: its content exceeds the unit byte bound"
-            );
-            false
-        });
-        crate::lexical::repository_lexical_projections(&documents)
+        bounded_lexical_projections(self.index_documents_for(paths), unit_bytes_max)
     }
 
+    /// Lexical rows for files of one retained commit, from committed source. Each file is
+    /// parsed by the provider that claims its path into the same static facts a checkout
+    /// holds, then documented by the builder the served tree uses. Framework templates and
+    /// notebook cells are not derived for committed source.
+    ///
+    /// # Errors
+    /// Returns a path, syntax or encoding error.
+    pub(crate) fn committed_lexical_rows(
+        &self,
+        files: &[CommittedFile<'_>],
+        unit_bytes_max: usize,
+    ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
+        const PATHS_PER_BATCH: usize = 16;
+        let batches = files
+            .par_chunks(PATHS_PER_BATCH)
+            .map(|files| {
+                let mut units = Vec::new();
+                let mut left_out = LeftOut::default();
+                for file in files {
+                    let (text, facts) = self.committed_static_facts(file)?;
+                    self.push_file_documents(
+                        facts.as_ref(),
+                        text.as_ref(),
+                        &mut units,
+                        &mut left_out,
+                    );
+                }
+                bounded_lexical_projections(units, unit_bytes_max)
+            })
+            .collect::<Vec<_>>();
+        let mut projections = BTreeMap::new();
+        for batch in batches {
+            projections.extend(batch?);
+        }
+        Ok(projections)
+    }
+
+    /// The static facts of one committed file, parsed the way a checkout read parses it.
+    /// Returns the text a search reads, when the file holds text, and the parsed file,
+    /// when a provider claims it and its syntax bounds admit it.
+    ///
+    /// # Errors
+    /// Returns a path or syntax error that does not leave the file out.
+    pub(crate) fn committed_static_facts(
+        &self,
+        file: &CommittedFile<'_>,
+    ) -> Result<(Option<TextSourceFile>, Option<IndexedFile>), RiftError> {
+        let absolute = self.root.join(file.path.as_str());
+        let text = TextSourceFile::from_identity(
+            file.path.clone(),
+            file.source.to_owned(),
+            file.identity,
+            file.executable,
+            None,
+        );
+        let Some(ClassifiedPath::Source(provider)) = self.language.classifies(&absolute)? else {
+            return Ok((Some(text), None));
+        };
+        Ok(
+            match syntax_read(&text, &absolute, provider, self.limits.syntax())? {
+                IndexRead::Included(parsed) => (Some(text), Some(parsed)),
+                IndexRead::Skipped(warning) if warning.holds_text() => (Some(text), None),
+                IndexRead::Skipped(_) => (None, None),
+            },
+        )
+    }
+}
+
+/// One file of a retained commit: its path, committed text, the blob that names it, and
+/// its executable bit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CommittedFile<'a> {
+    pub(crate) path: &'a ProjectPath,
+    pub(crate) source: &'a str,
+    pub(crate) identity: FileIdentity,
+    pub(crate) executable: bool,
+}
+
+/// Leaves out each document wider than `unit_bytes_max`, then encodes the rest per path.
+fn bounded_lexical_projections(
+    mut documents: Vec<IndexDocument>,
+    unit_bytes_max: usize,
+) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
+    documents.retain(|document| {
+        let observed = document.content().len();
+        if observed <= unit_bytes_max {
+            return true;
+        }
+        rift_tracing::warn!(
+            component = "index",
+            operation = "index.build",
+            path = document.project_path().map_or("", ProjectPath::as_str),
+            observed,
+            maximum = unit_bytes_max,
+            "lexical unit left out of the search index: its content exceeds the unit byte bound"
+        );
+        false
+    });
+    crate::lexical::repository_lexical_projections(&documents)
+}
+
+impl WorkspaceIndex {
     /// Selects the stored generation whose full source inventory matches this capture.
     /// The comparison also covers text-only paths and executable metadata.
     ///
@@ -4902,6 +4991,28 @@ impl WorkspaceIndex {
         Ok(ranking.into_input(bound))
     }
 
+    /// Appends one file's documents: one per declaration of its static facts, then its
+    /// text documents. The served tree and committed source share this builder.
+    fn push_file_documents(
+        &self,
+        file: Option<&IndexedFile>,
+        text: Option<&TextSourceFile>,
+        units: &mut Vec<IndexDocument>,
+        left_out: &mut LeftOut,
+    ) {
+        if let Some(file) = file {
+            for symbol in file.syntax().symbols() {
+                units.extend(symbol_document(file, symbol, left_out));
+            }
+        }
+        if let Some(file) = text
+            && !is_notebook_path(file.path())
+            && !self.text_inclusion.skips(file.content().len())
+        {
+            push_text_documents(units, file, self.text_chunk_bytes_max(), left_out);
+        }
+    }
+
     /// Derives index documents for the named paths alone, in the same shapes
     /// [`Self::index_documents`] derives for the whole index.
     ///
@@ -4916,17 +5027,12 @@ impl WorkspaceIndex {
         let mut units = Vec::new();
         let mut left_out = LeftOut::default();
         for path in &paths {
-            if let Some(file) = self.files.get(path) {
-                for symbol in file.syntax().symbols() {
-                    units.extend(symbol_document(file, symbol, &mut left_out));
-                }
-            }
-            if let Some(file) = self.text_files.get(path)
-                && !is_notebook_path(file.path())
-                && !self.text_inclusion.skips(file.content().len())
-            {
-                push_text_documents(&mut units, file, self.text_chunk_bytes_max(), &mut left_out);
-            }
+            self.push_file_documents(
+                self.files.get(path).map(AsRef::as_ref),
+                self.text_files.get(path).map(AsRef::as_ref),
+                &mut units,
+                &mut left_out,
+            );
         }
         units.extend(crate::documentation::cell_documents_for(
             &self.notebooks,

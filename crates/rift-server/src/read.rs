@@ -1138,13 +1138,20 @@ impl ReadService {
         &self,
         visibility: &SourceVisibility,
         commits_max: usize,
-        policy: &str,
+        (policy, bounds): (
+            &str,
+            rift_index::repository_generation::RepositoryLexicalBounds,
+        ),
         cache: &WorkspaceContentCache,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), RiftError> {
         if let Some(view) = cache.repository_view(self.index.namespace(), policy)? {
-            self.index
-                .seed_repository_generations(visibility, commits_max, &view, cancelled)?;
+            self.index.seed_repository_generations(
+                visibility,
+                commits_max,
+                (&view, bounds),
+                cancelled,
+            )?;
         }
         Ok(())
     }

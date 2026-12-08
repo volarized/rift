@@ -242,6 +242,21 @@ impl RepositoryView {
         parent: Option<i64>,
         changes: &[GenerationChange<'_>],
     ) -> Result<GenerationHead, RiftError> {
+        self.publish_commit_with(oid, parent, changes, |_, _| Ok(()))
+    }
+
+    /// Writes derived rows through `apply` in the transaction that adds this commit.
+    /// A commit the scope already holds does not invoke `apply`.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::publish_commit`] and any error `apply` returns.
+    pub fn publish_commit_with(
+        &self,
+        oid: &str,
+        parent: Option<i64>,
+        changes: &[GenerationChange<'_>],
+        apply: impl FnOnce(&Transaction<'_>, i64) -> rusqlite::Result<()>,
+    ) -> Result<GenerationHead, RiftError> {
         if let Some(head) = self.commit(oid)? {
             return Ok(head);
         }
@@ -258,6 +273,7 @@ impl RepositoryView {
                 "INSERT INTO repo_commits(scope,oid,generation) VALUES(?1,?2,?3)",
                 params![self.scope, oid, new.id],
             )?;
+            apply(tx, new.id)?;
             Ok(new)
         })
     }
