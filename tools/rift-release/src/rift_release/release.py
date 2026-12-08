@@ -9,7 +9,10 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tarfile
+import tempfile
+import tomllib
 import zipfile
 from pathlib import Path
 from typing import Final
@@ -32,6 +35,43 @@ ZIP_DATE: Final = (1980, 1, 1, 0, 0, 0)
 UPDATE_ARCHIVE_BYTES_MAX: Final = 128 * 1024 * 1024
 UPDATE_BINARY_BYTES_MAX: Final = 128 * 1024 * 1024
 UPDATE_DOCUMENT_BYTES_MAX: Final = 4 * 1024 * 1024
+# Third-party notices follow Rift's own license inside the archive's LICENSE.md member, so the
+# updater's three-member archive layout stays unchanged.
+NOTICES_HEADING: Final = "# Third-party notices"
+NOTICES_TEMPLATE: Final = Path(__file__).with_name("notices.hbs")
+# The package whose binary the archives ship; notices cover its dependency graph.
+RELEASE_MANIFEST: Final = Path("crates/rift/Cargo.toml")
+# Git sources whose crates carry no license file of their own: (path from the repository
+# root, SPDX license, sha256 of the file at the pinned revision). cargo-about only warns on a
+# checksum mismatch and falls back to the canonical license text, so `verify_clarifications`
+# checks every file against the locked checkout before cargo-about runs.
+GIT_LICENSE_FILES: Final = {
+    "https://github.com/volarized/ruff": (
+        "MIT",
+        (
+            (
+                "LICENSE",
+                "MIT",
+                "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18",
+            ),
+        ),
+    ),
+    "https://github.com/oxigraph/oxigraph": (
+        "MIT OR Apache-2.0",
+        (
+            (
+                "LICENSE-MIT",
+                "MIT",
+                "1f4f6736adc52ebfda18bb84947e0ef492bd86a408c0e83872efb75ed5e02838",
+            ),
+            (
+                "LICENSE-APACHE",
+                "Apache-2.0",
+                "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+            ),
+        ),
+    ),
+}
 
 
 def release_version(tag: str) -> str:
@@ -42,10 +82,10 @@ def release_version(tag: str) -> str:
     return tag.removeprefix("v")
 
 
-def cargo_packages(repository: Path) -> list[dict[str, object]]:
-    """Load workspace packages through Cargo metadata."""
+def cargo_metadata(repository: Path, *arguments: str) -> dict[str, object]:
+    """Run Cargo metadata against the locked workspace."""
     process = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+        ["cargo", "metadata", "--format-version", "1", "--locked", *arguments],
         cwd=repository,
         capture_output=True,
         check=False,
@@ -53,8 +93,12 @@ def cargo_packages(repository: Path) -> list[dict[str, object]]:
     )
     if process.returncode != 0:
         raise RuntimeError(process.stderr.strip() or "cargo metadata failed")
-    metadata = json.loads(process.stdout)
-    packages = metadata.get("packages")
+    return json.loads(process.stdout)
+
+
+def cargo_packages(repository: Path) -> list[dict[str, object]]:
+    """Load workspace packages through Cargo metadata."""
+    packages = cargo_metadata(repository, "--no-deps").get("packages")
     if not isinstance(packages, list) or not packages:
         raise RuntimeError("Cargo workspace contains no packages")
     return packages
@@ -80,6 +124,176 @@ def validate_workspace_version(repository: Path, tag: str) -> None:
     missing = [path.name for path in required if not path.is_file()]
     if missing:
         raise ValueError(f"release inputs missing: {', '.join(missing)}")
+
+
+def allowed_licenses(repository: Path) -> list[str]:
+    """Return the license allow list that cargo-deny enforces."""
+    with (repository / "deny.toml").open("rb") as stream:
+        allow = tomllib.load(stream).get("licenses", {}).get("allow")
+    if not isinstance(allow, list) or not allow:
+        raise ValueError("deny.toml has no [licenses] allow list")
+    return [str(license) for license in allow]
+
+
+def toml_string(value: str) -> str:
+    """Quote one TOML basic string."""
+    return json.dumps(value)
+
+
+# cargo-about's warning when a clarification file does not match its checksum.
+CLARIFICATION_FAILURE: Final = "failed to validate all files specified in clarification"
+
+
+def git_repository(source: object) -> str | None:
+    """Return the repository URL of a Cargo git source, without query, fragment or `.git`."""
+    text = str(source or "")
+    if not text.startswith("git+"):
+        return None
+    url = text.removeprefix("git+").split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    return url.removesuffix(".git")
+
+
+def clarified_packages(
+    packages: list[dict[str, object]],
+) -> dict[str, list[dict[str, object]]]:
+    """Group locked packages by clarified git repository; refuse a stale repository."""
+    grouped: dict[str, list[dict[str, object]]] = {url: [] for url in GIT_LICENSE_FILES}
+    for package in packages:
+        repository = git_repository(package.get("source"))
+        if repository in grouped:
+            grouped[repository].append(package)
+    missing = sorted(url for url, found in grouped.items() if not found)
+    if missing:
+        raise ValueError(f"no locked package comes from {', '.join(missing)}")
+    return grouped
+
+
+def checkout_root(repository: Path, manifest: Path) -> Path:
+    """Return the workspace root of a git checkout, the root cargo-about reads."""
+    process = subprocess.run(
+        [
+            "cargo",
+            "locate-project",
+            "--workspace",
+            "--message-format",
+            "plain",
+            "--manifest-path",
+            str(manifest),
+        ],
+        cwd=repository,
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    if process.returncode != 0:
+        raise RuntimeError(process.stderr.strip() or "cargo locate-project failed")
+    return Path(process.stdout.strip()).parent
+
+
+def verify_clarifications(repository: Path, packages: list[dict[str, object]]) -> None:
+    """Require each clarified license file to match its checksum in the locked checkout."""
+    for url, found in clarified_packages(packages).items():
+        roots = {
+            checkout_root(repository, Path(str(package["manifest_path"])))
+            for package in found
+        }
+        for root in sorted(roots):
+            for path, _license, checksum in GIT_LICENSE_FILES[url][1]:
+                file = root / path
+                if not file.is_file():
+                    raise ValueError(f"clarified license file missing: {file}")
+                digest = hashlib.sha256(file.read_bytes()).hexdigest()
+                if digest != checksum:
+                    raise ValueError(
+                        f"clarified license file {file} has sha256 {digest}, "
+                        f"expected {checksum}"
+                    )
+
+
+def notices_config(allowed: list[str], packages: list[dict[str, object]]) -> str:
+    """Render the cargo-about configuration for the release dependency graph."""
+    lines = [
+        "accepted = [" + ", ".join(toml_string(name) for name in allowed) + "]",
+        "ignore-build-dependencies = true",
+        "ignore-dev-dependencies = true",
+        "private = { ignore = true }",
+    ]
+    for url, found in clarified_packages(packages).items():
+        expression, files = GIT_LICENSE_FILES[url]
+        for name in sorted({str(package["name"]) for package in found}):
+            lines += [
+                "",
+                f"[{toml_string(name)}.clarify]",
+                f"license = {toml_string(expression)}",
+            ]
+            for path, license, checksum in files:
+                lines += [
+                    f"[[{toml_string(name)}.clarify.git]]",
+                    f"path = {toml_string(path)}",
+                    f"license = {toml_string(license)}",
+                    f"checksum = {toml_string(checksum)}",
+                ]
+    return "\n".join(lines) + "\n"
+
+
+def generate_notices(repository: Path, output: Path) -> Path:
+    """Generate the third-party notices for the release binary with cargo-about."""
+    allowed = allowed_licenses(repository)
+    packages = cargo_metadata(repository).get("packages")
+    if not isinstance(packages, list) or not packages:
+        raise RuntimeError("Cargo metadata lists no packages")
+    verify_clarifications(repository, packages)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as directory:
+        config = Path(directory) / "about.toml"
+        config.write_text(notices_config(allowed, packages), encoding="utf-8")
+        process = subprocess.run(
+            [
+                "cargo",
+                "about",
+                "generate",
+                "--locked",
+                "--fail",
+                "--config",
+                str(config),
+                "--manifest-path",
+                str(repository / RELEASE_MANIFEST),
+                "--output-file",
+                str(output),
+                str(NOTICES_TEMPLATE),
+            ],
+            cwd=repository,
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+    sys.stderr.write(process.stderr)
+    if process.returncode != 0:
+        raise RuntimeError(process.stderr.strip() or "cargo about generate failed")
+    if CLARIFICATION_FAILURE in process.stderr:
+        raise RuntimeError(f"cargo about: {CLARIFICATION_FAILURE}")
+    validate_notices(output)
+    return output
+
+
+def validate_notices(path: Path) -> bytes:
+    """Read generated notices, which must be nonempty, bounded and start with the heading."""
+    data = read_member(path, UPDATE_DOCUMENT_BYTES_MAX)
+    if not data.startswith(NOTICES_HEADING.encode()):
+        raise ValueError(f"notices {path} must start with {NOTICES_HEADING!r}")
+    return data
+
+
+def license_document(repository: Path, notices: Path) -> bytes:
+    """Join Rift's license and the third-party notices into one archive member."""
+    license = read_member(repository / "LICENSE.md", UPDATE_DOCUMENT_BYTES_MAX)
+    data = license.rstrip(b"\n") + b"\n\n" + validate_notices(notices)
+    if len(data) > UPDATE_DOCUMENT_BYTES_MAX:
+        raise ValueError(
+            f"LICENSE.md with notices is {len(data)} bytes, "
+            f"exceeds {UPDATE_DOCUMENT_BYTES_MAX}"
+        )
+    return data
 
 
 def archive_name(tag: str, target: str) -> str:
@@ -144,6 +358,7 @@ def package_release(
     tag: str,
     target: str,
     binary: Path,
+    notices: Path,
     output: Path,
 ) -> Path:
     """Create deterministic Rift release archive."""
@@ -167,7 +382,7 @@ def package_release(
         ),
         (
             f"{root}/LICENSE.md",
-            read_member(repository / "LICENSE.md", UPDATE_DOCUMENT_BYTES_MAX),
+            license_document(repository, notices),
             0o644,
         ),
     )

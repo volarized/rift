@@ -66,7 +66,11 @@ def package_fixture(root: Path, target: str, binary_name: str, data: bytes) -> P
     binary.write_bytes(data)
     binary.chmod(0o755)
     artifacts = root / "artifacts"
-    archive = release.package_release(repository, VERSION, target, binary, artifacts)
+    notices = repository / "notices.md"
+    notices.write_text("# Third-party notices\n", encoding="utf-8")
+    archive = release.package_release(
+        repository, VERSION, target, binary, notices, artifacts
+    )
     write_manifest(artifacts, archive)
     return archive
 

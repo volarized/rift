@@ -332,9 +332,9 @@ mod tests {
         .collect()
     }
 
-    /// The vendored ty cuts the cycle of these aliases only when the type of a function that
-    /// returns one is asked before the type of an alias itself
-    /// (`vendor/ty_python_semantic/ORIGIN.md`), so a type definition depends on the first
+    /// The pinned ty cuts the cycle of these aliases only when the type of a function that
+    /// returns one is asked before the type of an alias itself (a patch on the
+    /// `volarized/ruff` fork), so a type definition depends on the first
     /// type request. This states today's answers: after the alias's own type, a value of the
     /// alias has no type target; after the function's, it has the three classes of the cut
     /// union. A value the cut leaves as ty's `Divergent` marker names no type in either order.

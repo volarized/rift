@@ -1,0 +1,47 @@
+# Generates the third-party notices that every release archive appends to LICENSE.md.
+name: notices
+
+# One notices file covers every target: cargo-about walks the whole locked graph of the
+# `rift` package. `rift-release` and `release-cache` call this workflow and their build jobs
+# download the `third-party-notices` artifact; a pull request that changes the lock, the
+# license allow list or the release tool runs it too, so a broken template or clarification
+# fails before a tag.
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - Cargo.lock
+      - deny.toml
+      - tools/rift-release/**
+      - .github/workflows/notices.yml
+
+permissions:
+  contents: read
+
+jobs:
+  notices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: tools/rift-release/uv.lock
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-about@0.9.3
+      - run: rustup toolchain install 1.98 --profile minimal
+      - name: Generate third-party notices
+        run: >-
+          uv run --locked --project tools/rift-release rift-release notices
+          --output notices/THIRD_PARTY_NOTICES.md
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: third-party-notices
+          path: notices/THIRD_PARTY_NOTICES.md
+          if-no-files-found: error
+          retention-days: 7

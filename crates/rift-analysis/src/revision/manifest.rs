@@ -26,12 +26,12 @@ const GRAMMAR_PREFIX: &str = "tree-sitter";
 /// The source the analysis depends on, relative to the repository root. A directory
 /// stands for every `.rs` file below it, because a publication's content is decided by
 /// the whole crate: which syntax element a grammar calls a declaration, which name it exports, and
-/// how a record is normalized and addressed. Vendored grammar inputs are named individually
-/// so generated C, headers, grammar metadata, and the package binding are also pinned.
+/// how a record is normalized and addressed. Grammars are not named here: the lockfile pins
+/// each one, a registry grammar by version and checksum and a forked grammar by its commit.
 ///
 /// Naming single files here was not enough. A grammar rule set in `rift-syntax` changes
 /// what a publication holds while `extract.rs` and `analyzer.rs` stay byte-identical.
-pub(super) const ANALYZED_SOURCES: [&str; 102] = [
+pub(super) const ANALYZED_SOURCES: [&str; 13] = [
     "crates/rift-core/src",
     "crates/rift-analysis/src",
     "crates/rift-dependency/src",
@@ -45,95 +45,6 @@ pub(super) const ANALYZED_SOURCES: [&str; 102] = [
     "crates/rift-ranking/src",
     "crates/rift-server/src/read.rs",
     "crates/rift-syntax/src",
-    "vendor/tree-sitter-angular/Cargo.toml",
-    "vendor/tree-sitter-angular/bindings/rust",
-    "vendor/tree-sitter-angular/grammar.js",
-    "vendor/tree-sitter-angular/src/grammar.json",
-    "vendor/tree-sitter-angular/src/node-types.json",
-    "vendor/tree-sitter-angular/src/parser.c",
-    "vendor/tree-sitter-angular/src/scanner.c",
-    "vendor/tree-sitter-angular/src/html.scanner.c",
-    "vendor/tree-sitter-angular/src/tag.h",
-    "vendor/tree-sitter-angular/src/html.tag.h",
-    "vendor/tree-sitter-angular/src/tree_sitter/alloc.h",
-    "vendor/tree-sitter-angular/src/tree_sitter/array.h",
-    "vendor/tree-sitter-angular/src/tree_sitter/parser.h",
-    "vendor/tree-sitter-angular/src/tree_sitter/html.parser.h",
-    "vendor/tree-sitter-javascript/Cargo.toml",
-    "vendor/tree-sitter-javascript/bindings/rust",
-    "vendor/tree-sitter-javascript/grammar.js",
-    "vendor/tree-sitter-javascript/queries/highlights-jsx.scm",
-    "vendor/tree-sitter-javascript/queries/highlights-params.scm",
-    "vendor/tree-sitter-javascript/queries/highlights.scm",
-    "vendor/tree-sitter-javascript/queries/injections.scm",
-    "vendor/tree-sitter-javascript/queries/locals.scm",
-    "vendor/tree-sitter-javascript/queries/tags.scm",
-    "vendor/tree-sitter-javascript/src/grammar.json",
-    "vendor/tree-sitter-javascript/src/node-types.json",
-    "vendor/tree-sitter-javascript/src/parser.c",
-    "vendor/tree-sitter-javascript/src/scanner.c",
-    "vendor/tree-sitter-javascript/src/tree_sitter/alloc.h",
-    "vendor/tree-sitter-javascript/src/tree_sitter/array.h",
-    "vendor/tree-sitter-javascript/src/tree_sitter/parser.h",
-    "vendor/tree-sitter-javascript/tree-sitter.json",
-    "vendor/tree-sitter-kotlin-ng/Cargo.toml",
-    "vendor/tree-sitter-kotlin-ng/bindings/rust",
-    "vendor/tree-sitter-kotlin-ng/grammar.js",
-    "vendor/tree-sitter-kotlin-ng/src/node-types.json",
-    "vendor/tree-sitter-kotlin-ng/src/parser.c.gz",
-    "vendor/tree-sitter-kotlin-ng/src/scanner.c",
-    "vendor/tree-sitter-kotlin-ng/src/tree_sitter/parser.h",
-    "vendor/tree-sitter-kotlin-ng/tree-sitter.json",
-    "vendor/tree-sitter-python/Cargo.toml",
-    "vendor/tree-sitter-python/bindings/rust",
-    "vendor/tree-sitter-python/grammar.js",
-    "vendor/tree-sitter-python/queries/highlights.scm",
-    "vendor/tree-sitter-python/queries/tags.scm",
-    "vendor/tree-sitter-python/src/grammar.json",
-    "vendor/tree-sitter-python/src/node-types.json",
-    "vendor/tree-sitter-python/src/parser.c",
-    "vendor/tree-sitter-python/src/scanner.c",
-    "vendor/tree-sitter-python/src/tree_sitter/alloc.h",
-    "vendor/tree-sitter-python/src/tree_sitter/array.h",
-    "vendor/tree-sitter-python/src/tree_sitter/parser.h",
-    "vendor/tree-sitter-python/tree-sitter.json",
-    "vendor/tree-sitter-rust/Cargo.toml",
-    "vendor/tree-sitter-rust/bindings/rust",
-    "vendor/tree-sitter-rust/grammar.js",
-    "vendor/tree-sitter-rust/queries/highlights.scm",
-    "vendor/tree-sitter-rust/queries/injections.scm",
-    "vendor/tree-sitter-rust/queries/tags.scm",
-    "vendor/tree-sitter-rust/src/grammar.json",
-    "vendor/tree-sitter-rust/src/node-types.json",
-    "vendor/tree-sitter-rust/src/parser.c",
-    "vendor/tree-sitter-rust/src/scanner.c",
-    "vendor/tree-sitter-rust/src/tree_sitter/alloc.h",
-    "vendor/tree-sitter-rust/src/tree_sitter/array.h",
-    "vendor/tree-sitter-rust/src/tree_sitter/parser.h",
-    "vendor/tree-sitter-rust/tree-sitter.json",
-    "vendor/tree-sitter-typescript/Cargo.toml",
-    "vendor/tree-sitter-typescript/bindings/rust",
-    "vendor/tree-sitter-typescript/common/define-grammar.js",
-    "vendor/tree-sitter-typescript/common/scanner.h",
-    "vendor/tree-sitter-typescript/queries/highlights.scm",
-    "vendor/tree-sitter-typescript/queries/locals.scm",
-    "vendor/tree-sitter-typescript/queries/tags.scm",
-    "vendor/tree-sitter-typescript/tsx/grammar.js",
-    "vendor/tree-sitter-typescript/tsx/src/grammar.json",
-    "vendor/tree-sitter-typescript/tsx/src/node-types.json",
-    "vendor/tree-sitter-typescript/tsx/src/parser.c",
-    "vendor/tree-sitter-typescript/tsx/src/scanner.c",
-    "vendor/tree-sitter-typescript/tsx/src/tree_sitter/alloc.h",
-    "vendor/tree-sitter-typescript/tsx/src/tree_sitter/array.h",
-    "vendor/tree-sitter-typescript/tsx/src/tree_sitter/parser.h",
-    "vendor/tree-sitter-typescript/typescript/grammar.js",
-    "vendor/tree-sitter-typescript/typescript/src/grammar.json",
-    "vendor/tree-sitter-typescript/typescript/src/node-types.json",
-    "vendor/tree-sitter-typescript/typescript/src/parser.c",
-    "vendor/tree-sitter-typescript/typescript/src/scanner.c",
-    "vendor/tree-sitter-typescript/typescript/src/tree_sitter/alloc.h",
-    "vendor/tree-sitter-typescript/typescript/src/tree_sitter/array.h",
-    "vendor/tree-sitter-typescript/typescript/src/tree_sitter/parser.h",
 ];
 
 /// The extension every analyzed source file carries.
@@ -470,28 +381,6 @@ mod tests {
             "crates/rift-syntax/src/rust.rs",
             "crates/rift-syntax/src/rust/attachment.rs",
             "crates/rift-syntax/src/typescript.rs",
-            "vendor/tree-sitter-angular/src/parser.c",
-            "vendor/tree-sitter-angular/src/scanner.c",
-            "vendor/tree-sitter-angular/src/node-types.json",
-            "vendor/tree-sitter-angular/bindings/rust/lib.rs",
-            "vendor/tree-sitter-javascript/bindings/rust/lib.rs",
-            "vendor/tree-sitter-javascript/grammar.js",
-            "vendor/tree-sitter-javascript/src/parser.c",
-            "vendor/tree-sitter-javascript/src/node-types.json",
-            "vendor/tree-sitter-kotlin-ng/src/parser.c.gz",
-            "vendor/tree-sitter-kotlin-ng/src/scanner.c",
-            "vendor/tree-sitter-python/bindings/rust/lib.rs",
-            "vendor/tree-sitter-python/grammar.js",
-            "vendor/tree-sitter-python/src/parser.c",
-            "vendor/tree-sitter-python/src/node-types.json",
-            "vendor/tree-sitter-rust/bindings/rust/lib.rs",
-            "vendor/tree-sitter-rust/grammar.js",
-            "vendor/tree-sitter-rust/src/parser.c",
-            "vendor/tree-sitter-rust/src/node-types.json",
-            "vendor/tree-sitter-typescript/common/define-grammar.js",
-            "vendor/tree-sitter-typescript/common/scanner.h",
-            "vendor/tree-sitter-typescript/tsx/src/parser.c",
-            "vendor/tree-sitter-typescript/typescript/src/parser.c",
         ] {
             assert!(
                 paths.contains(&expected),
@@ -623,29 +512,23 @@ checksum = \"def\"\n";
     }
 
     #[test]
-    fn changed_vendored_grammar_inputs_change_analyzer_identity() {
+    fn test_a_forked_grammar_commit_renders_another_manifest() {
         let root = manifest_root("0.27.0");
-        let mut previous = super::render_analyzer_manifest(root.path()).expect("manifest");
-        for source in super::ANALYZED_SOURCES
-            .iter()
-            .filter(|source| source.starts_with("vendor/"))
-        {
-            let path = root.path().join(source);
-            let path = if path.is_dir() {
-                path.join("probe.rs")
-            } else {
-                path
-            };
-            let bytes: &[u8] = if path.extension().is_some_and(|extension| extension == "gz") {
-                b"\x1f\x8b"
-            } else {
-                b"changed grammar input"
-            };
-            std::fs::write(path, bytes).expect("changed vendor input");
-            let current = super::render_analyzer_manifest(root.path()).expect("manifest");
-            assert_ne!(previous, current, "{source} must invalidate syntax reuse");
-            previous = current;
-        }
+        let lockfile = root.path().join("Cargo.lock");
+        let pinned = "[[package]]\nname = \"tree-sitter-rust\"\nversion = \"0.24.2\"\n\
+                      source = \"git+https://github.com/volarized/tree-sitter-rust?rev=f3b7e384#f3b7e384\"\n";
+        let base = std::fs::read_to_string(&lockfile).expect("the lockfile is read");
+        std::fs::write(&lockfile, format!("{base}\n{pinned}")).expect("the fork is pinned");
+        let rendered = super::render_analyzer_manifest(root.path()).expect("the manifest renders");
+
+        std::fs::write(
+            &lockfile,
+            format!("{base}\n{}", pinned.replace("f3b7e384", "0badc0de")),
+        )
+        .expect("the fork commit moves");
+        let moved = super::render_analyzer_manifest(root.path()).expect("the manifest renders");
+
+        assert_ne!(rendered, moved);
     }
 
     #[test]

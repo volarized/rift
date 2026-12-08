@@ -49,9 +49,26 @@ def validate_tag(
     invoke(lambda: release.validate_workspace_version(repository, tag))
 
 
+@app.command("notices")
+def notices(
+    output: Annotated[Path, typer.Option(dir_okay=False)],
+    repository: Repository = DEFAULT_REPOSITORY,
+) -> None:
+    """Generate third-party notices for the release binary with cargo-about."""
+    typer.echo(invoke(lambda: release.generate_notices(repository, output)))
+
+
 @app.command("package")
 def package(
     binary: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
+    notices: Annotated[
+        Path,
+        typer.Option(
+            exists=True,
+            dir_okay=False,
+            help="Third-party notices appended to LICENSE.md in the archive.",
+        ),
+    ],
     output: Annotated[Path, typer.Option(file_okay=False)],
     tag: Tag,
     target: Target,
@@ -61,7 +78,7 @@ def package(
 
     def create_archive() -> Path:
         release.validate_workspace_version(repository, tag)
-        return release.package_release(repository, tag, target, binary, output)
+        return release.package_release(repository, tag, target, binary, notices, output)
 
     typer.echo(invoke(create_archive))
 
