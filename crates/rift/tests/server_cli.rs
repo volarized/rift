@@ -909,6 +909,46 @@ fn a_proxy_variable_leaves_the_loopback_requests_direct() -> TestResult {
     Ok(())
 }
 
+/// Without `RUST_LOG`, a command's terminal shows its own lines plus warnings and errors: the
+/// `info` record of the server it spawns stays off it. The detached server, whose stderr is its
+/// log, keeps its `info` startup line.
+#[test]
+fn a_detached_start_keeps_info_records_off_its_terminal_and_in_the_server_log() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+
+    let started = rift_command()?
+        .args(["server", "start"])
+        .env_remove("RUST_LOG")
+        .env("NO_COLOR", "1")
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()?;
+    require_success(&started, "start without RUST_LOG")?;
+    assert!(
+        stdout_of(&started).contains("rift server listening on 127.0.0.1:"),
+        "{:?}",
+        stdout_of(&started)
+    );
+    let terminal = String::from_utf8_lossy(&started.stderr);
+    assert!(
+        !terminal.contains("detached server spawned") && !terminal.contains(" INFO "),
+        "the command's terminal carries no info record: {terminal:?}"
+    );
+    let server_log = fs::read_to_string(stderr_file_path(root))?;
+    assert!(
+        server_log.contains("MCP server ready"),
+        "the detached server's stderr keeps its info startup line: {server_log:?}"
+    );
+
+    let stopped = rift(root, &["server", "stop"])?;
+    require_success(&stopped, "stop")?;
+    failure_window.passed();
+    Ok(())
+}
+
 #[test]
 fn start_serves_stop_shuts_down_and_both_repeat_idempotently() -> TestResult {
     let directory = workspace()?;
@@ -971,7 +1011,7 @@ fn start_serves_stop_shuts_down_and_both_repeat_idempotently() -> TestResult {
     let stopped_again = rift(root, &["server", "stop"])?;
     require_success(&stopped_again, "repeated stop")?;
     assert!(
-        stdout_of(&stopped_again).contains("no rift server is running for this workspace"),
+        stdout_of(&stopped_again).contains(&not_running_line(root)),
         "{:?}",
         stdout_of(&stopped_again)
     );
@@ -2756,7 +2796,7 @@ fn stop_without_a_server_reports_and_discards_stale_state() -> TestResult {
     let idle = rift(root, &["server", "stop"])?;
     require_success(&idle, "stop without any lock state")?;
     assert!(
-        stdout_of(&idle).contains("no rift server is running for this workspace"),
+        stdout_of(&idle).contains(&not_running_line(root)),
         "{:?}",
         stdout_of(&idle)
     );
@@ -2766,7 +2806,7 @@ fn stop_without_a_server_reports_and_discards_stale_state() -> TestResult {
     let stale = rift(root, &["server", "stop"])?;
     require_success(&stale, "stop over a stale document")?;
     assert!(
-        stdout_of(&stale).contains("no rift server is running for this workspace"),
+        stdout_of(&stale).contains(&not_running_line(root)),
         "{:?}",
         stdout_of(&stale)
     );
@@ -2971,7 +3011,7 @@ fn status_reports_absent_stale_and_serving_states() -> TestResult {
     let absent = rift(root, &["server", "status"])?;
     require_success(&absent, "status without any lock state")?;
     assert!(
-        stdout_of(&absent).contains("no rift server is running for this workspace"),
+        stdout_of(&absent).contains(&not_running_line(root)),
         "{:?}",
         stdout_of(&absent)
     );
@@ -3077,4 +3117,13 @@ fn a_misspelled_variable_refuses_every_request_naming_it() -> TestResult {
     require_success(&rift(root, &["server", "stop"])?, "stop")?;
     failure_window.passed();
     Ok(())
+}
+
+/// The line a status or stop prints when no server runs in the workspace folder `root`.
+fn not_running_line(root: &Path) -> String {
+    let folder = root.file_name().expect("a workspace folder has a name");
+    format!(
+        "Rift server is not currently running in {}.",
+        folder.to_string_lossy()
+    )
 }

@@ -1,12 +1,14 @@
 //! Runtime shutdown sends stop records through the log provider.
 
-use rift_tracing::TracingRuntime;
+use rift_tracing::{StderrAudience, TracingRuntime};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[tokio::test]
 async fn shutdown_sends_records_before_closing_export() -> TestResult {
-    let (runtime, drain) = TracingRuntime::builder().capture("trace").install()?;
+    let (runtime, drain) = TracingRuntime::builder(StderrAudience::ServerLog)
+        .capture("trace")
+        .install()?;
     rift_tracing::info!(target: "rift", "recorded before runtime shutdown");
     let shutdown = runtime.shutdown().await;
     let mut drain = drain.ok_or("a capture filter returns a drain")?;

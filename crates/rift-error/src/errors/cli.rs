@@ -46,16 +46,42 @@ error_namespace! {
         },
     }
 
-    install_home_unresolved {
-        message = "the operator's home directory could not be resolved",
-        action = "set HOME (or USERPROFILE on Windows) and retry `rift install claude --user`",
+    install_link_outside {
+        message = "`{link}` resolves to `{target}`, outside the folder `rift install` writes in",
+        action = "replace the link with a regular file or folder, or name the target with `--path`",
         fields = {
-            checked: required(string),
+            link: required(path),
+            target: required(path),
         },
     }
 
-    install_remove_failed {
-        message = "the generated Rift skill could not be removed: {path}",
+    install_mcp_agent_folder_missing {
+        message = "`rift install mcp --agent omnigent` writes into an Omnigent agent folder, and this folder has no `{config}`",
+        action = "run the command from the Omnigent agent folder, the one with `config.yaml`, or name its server file with `--path <agent>/tools/mcp/rift.yaml`",
+        fields = {
+            config: required(path),
+        },
+    }
+
+    install_mcp_path_unsupported {
+        message = "`rift install mcp --path` takes a `.json`, `.toml`, or `.yaml` file: {path}",
+        action = "name a `.json` file for the `mcpServers` shape, a `.toml` file for the Codex `mcp_servers` shape, or a `.yaml` file for an Omnigent server file",
+        fields = {
+            path: required(path),
+        },
+    }
+
+    install_mcp_unparsable {
+        message = "the MCP configuration could not be read as a document `rift install mcp` can merge into: {path}",
+        action = "fix or remove the file, then run `rift install mcp` again",
+        fields = {
+            path: required(path),
+            source: required(source),
+        },
+    }
+
+    install_skill_remove_failed {
+        message = "the Rift skill could not be removed: {path}",
         action = "ensure the target directory is writable, then run the same command again",
         fields = {
             path: required(path),
@@ -63,16 +89,7 @@ error_namespace! {
         },
     }
 
-    install_settings_unparsable {
-        message = "the install target could not be read as a JSON document it can merge into: {path}",
-        action = "fix or remove the file, then run the same `rift install` command again",
-        fields = {
-            path: required(path),
-            source: required(source),
-        },
-    }
-
-    install_template_missing_tool {
+    install_skill_template_missing_tool {
         message = "the generated Rift skill names a tool the served MCP surface does not have: {tool}",
         action = "rebuild rift so the binary and its served tool surface match, then run the same command again",
         fields = {
@@ -81,7 +98,7 @@ error_namespace! {
     }
 
     install_write_failed {
-        message = "the install target could not be written: {path}",
+        message = "a file `rift install` writes could not be written: {path}",
         action = "ensure the target directory is writable, then run the same command again",
         fields = {
             path: required(path),
