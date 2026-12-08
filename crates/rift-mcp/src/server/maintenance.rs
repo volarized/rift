@@ -117,7 +117,7 @@ pub(crate) async fn sync_workspace(
         ));
     }
     count_published(&published, &counted);
-    progress(IndexProgress::SourcePrepared);
+    progress(IndexCounts::capture(&published.reads).prepared());
     let index = assembled.server.search_index_handle();
     // The pages count lands before the step reaches `progress`, which draws the finished
     // docs line from it.
@@ -175,7 +175,7 @@ impl RiftMcp {
                 .map_err(|error| unavailable("prepare index sync", error))??;
         let cancellation = self.validation.cancellation.clone();
         let published = self.prepared("sync index").await?;
-        progress(IndexProgress::SourcePrepared);
+        progress(IndexCounts::capture(&published.reads).prepared());
         let lane = &self.lexical;
         let index = self.search_index_handle();
         let history = async {

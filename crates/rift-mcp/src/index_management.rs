@@ -130,8 +130,15 @@ impl SyncMode {
 /// Completion of a stage of the workspace publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexProgress {
-    /// Source analysis and the map are ready.
-    SourcePrepared,
+    /// Source analysis and the map are ready, holding `symbols` symbols and `edges` edges.
+    /// The counts travel with the step so a sync followed from another process shows them
+    /// while the rows are written.
+    SourcePrepared {
+        /// The symbols the prepared publication holds.
+        symbols: u64,
+        /// The edges the prepared publication holds.
+        edges: u64,
+    },
     /// The source and documentation rows are committed, holding `pages` documentation
     /// pages. The count travels with the step so a status line drawn when it arrives
     /// names it.
@@ -156,6 +163,14 @@ pub struct IndexCounts {
 }
 
 impl IndexCounts {
+    /// The step that reports these counts as prepared.
+    pub(crate) const fn prepared(&self) -> IndexProgress {
+        IndexProgress::SourcePrepared {
+            symbols: self.symbols,
+            edges: self.edges,
+        }
+    }
+
     pub(crate) fn capture(reads: &rift_server::ReadService) -> Self {
         Self {
             revision: reads.tree_revision().to_owned(),

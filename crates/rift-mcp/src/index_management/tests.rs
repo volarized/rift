@@ -65,7 +65,10 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
     assert_eq!(
         *progress.lock().expect("progress"),
         [
-            IndexProgress::SourcePrepared,
+            IndexProgress::SourcePrepared {
+                symbols: first.counts.symbols,
+                edges: first.counts.edges,
+            },
             IndexProgress::DocumentationWritten { pages: first.pages },
             IndexProgress::SourceIndexed,
         ]

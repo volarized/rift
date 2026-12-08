@@ -110,19 +110,7 @@ async fn run(
         IndexSyncMode::Initial => SyncMode::Initial,
         IndexSyncMode::Full => SyncMode::Full,
     };
-    let record = |progress: IndexProgress| {
-        let mut held = locked(&status);
-        let step = match progress {
-            IndexProgress::SourcePrepared => IndexSyncStep::SourcePrepared,
-            IndexProgress::DocumentationWritten { pages } => {
-                // A client draws the finished docs line as soon as it reads the step.
-                held.pages = pages;
-                IndexSyncStep::DocumentationWritten
-            }
-            IndexProgress::SourceIndexed => IndexSyncStep::SourceIndexed,
-        };
-        held.reached.push(step);
-    };
+    let record = |progress: IndexProgress| record_step(&mut locked(&status), progress);
     let result = server
         .sync_served(mode, request.max_revisions, &record)
         .await;
@@ -150,6 +138,25 @@ async fn run(
             });
         }
     }
+}
+
+/// Records `progress` in the running sync's `status`, with the counts it carries, so a
+/// client that reads the status while the rows are written shows them.
+fn record_step(status: &mut IndexSyncStatus, progress: IndexProgress) {
+    let step = match progress {
+        IndexProgress::SourcePrepared { symbols, edges } => {
+            status.symbols = symbols;
+            status.edges = edges;
+            IndexSyncStep::SourcePrepared
+        }
+        IndexProgress::DocumentationWritten { pages } => {
+            // A client draws the finished docs line as soon as it reads the step.
+            status.pages = pages;
+            IndexSyncStep::DocumentationWritten
+        }
+        IndexProgress::SourceIndexed => IndexSyncStep::SourceIndexed,
+    };
+    status.reached.push(step);
 }
 
 /// `POST /api/index/sync`: starts a sync unless one runs, and answers `202 Accepted` with
@@ -209,4 +216,44 @@ pub async fn read_index_sync(
     id: u64,
 ) -> Result<IndexSyncStatus, JobRequestFailure> {
     read_job(lock, INDEX_SYNC_PATH, id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use rift_protocol::lock::{IndexJobState, IndexSyncMode, IndexSyncStatus, IndexSyncStep};
+
+    use super::record_step;
+    use crate::index_management::IndexProgress;
+
+    #[test]
+    fn a_running_sync_reports_the_prepared_counts_before_it_ends() {
+        let mut status = IndexSyncStatus {
+            id: 1,
+            mode: IndexSyncMode::Full,
+            state: IndexJobState::Running,
+            reached: Vec::new(),
+            symbols: 0,
+            edges: 0,
+            pages: 0,
+            revisions: 0,
+            failure: None,
+            warnings: Vec::new(),
+        };
+        record_step(
+            &mut status,
+            IndexProgress::SourcePrepared {
+                symbols: 9_412,
+                edges: 21_880,
+            },
+        );
+        assert_eq!(status.state, IndexJobState::Running);
+        assert_eq!(status.reached, [IndexSyncStep::SourcePrepared]);
+        assert_eq!((status.symbols, status.edges), (9_412, 21_880));
+        record_step(
+            &mut status,
+            IndexProgress::DocumentationWritten { pages: 3 },
+        );
+        assert_eq!(status.pages, 3);
+        assert_eq!((status.symbols, status.edges), (9_412, 21_880));
+    }
 }

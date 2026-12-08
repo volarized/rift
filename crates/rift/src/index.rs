@@ -1270,7 +1270,10 @@ impl SyncProgress {
         });
         for step in status.reached.iter().skip(*reported) {
             self.report(match step {
-                IndexSyncStep::SourcePrepared => IndexProgress::SourcePrepared,
+                IndexSyncStep::SourcePrepared => IndexProgress::SourcePrepared {
+                    symbols: status.symbols,
+                    edges: status.edges,
+                },
                 IndexSyncStep::DocumentationWritten => IndexProgress::DocumentationWritten {
                     pages: status.pages,
                 },
@@ -1344,7 +1347,7 @@ impl SyncProgress {
 
     fn report(&self, stage: IndexProgress) {
         match stage {
-            IndexProgress::SourcePrepared => {
+            IndexProgress::SourcePrepared { .. } => {
                 self.advance(Stage::Source, StageState::Running);
                 self.advance(Stage::Docs, StageState::Running);
             }
@@ -2042,7 +2045,10 @@ mod tests {
         let sync = super::SyncProgress::new(output, None);
         let (_, bars) = sync.drawn.as_ref().expect("drawn");
         let bars = bars.clone();
-        sync.report(super::IndexProgress::SourcePrepared);
+        sync.report(super::IndexProgress::SourcePrepared {
+            symbols: 0,
+            edges: 0,
+        });
         sync.report(super::IndexProgress::SourceIndexed);
         drop(sync);
         assert!(
