@@ -43,7 +43,8 @@ use rift_protocol::source::SourceConfiguration;
 use rift_ranking::IndexDocument;
 use rift_search::SearchIndex;
 use rift_server::{
-    CONFIGURATION_FILE_BYTES_MAX, LspProcessKey, ReadService, ReadServiceBuild, load_configuration,
+    CONFIGURATION_FILE_BYTES_MAX, DependencyContextState, LspProcessKey, ReadService,
+    ReadServiceBuild, load_configuration,
 };
 use rmcp::ErrorData;
 use sha2::{Digest as _, Sha256};
@@ -389,6 +390,14 @@ impl PublishedWorkspace {
             map,
             epoch,
         }
+    }
+
+    /// This publication over the same index with `context` as its known dependency
+    /// context: the same epoch, files, configuration and map, and no row built again.
+    fn with_dependency_context(&self, context: Arc<DependencyContext>) -> Self {
+        let mut twin = self.under(self.configuration.clone(), self.epoch);
+        twin.reads = Arc::new(self.reads.with_dependency_context(context));
+        twin
     }
 
     /// Replaces request-named paths in the visible set the index holds no record for.
@@ -922,7 +931,8 @@ pub(crate) struct IndexSupervisorContext {
     /// workspace always has one; a one-shot sync clears it, as it commits the lexical
     /// rows itself.
     pub(crate) lexical: Option<LexicalLane>,
-    /// Reads the dependency context of the complete selected set during preparation.
+    /// Reads the dependency context of the complete selected set, after the complete
+    /// publication; see [`publish_dependency_context_after`].
     pub(crate) context_reader: DependencyContextReader,
 }
 
@@ -943,19 +953,6 @@ pub(crate) type DependencyContextReader = Arc<
 /// probes of the workspace itself.
 pub(crate) fn workspace_context_reader() -> DependencyContextReader {
     Arc::new(ReadService::dependency_context_for_policy)
-}
-
-/// The workspace one preparation publication reads its dependency context from.
-#[derive(Clone, Copy)]
-struct ContextSource<'a> {
-    root: &'a Path,
-    reader: &'a DependencyContextReader,
-}
-
-impl<'a> ContextSource<'a> {
-    const fn new(root: &'a Path, reader: &'a DependencyContextReader) -> Self {
-        Self { root, reader }
-    }
 }
 
 /// The last acceptance of the workspace's `rift.toml`, kept with the file
@@ -4588,7 +4585,6 @@ async fn publish_initial_empty(
     let map_text_paths_for_publish = Arc::clone(&map_text_paths);
     let progress = preparation.progress();
     let lexical = context.lexical.clone();
-    let context_reader = Arc::clone(&context.context_reader);
     let cancellation = validation.cancellation.clone();
     let empty = context
         .blocking
@@ -4607,7 +4603,7 @@ async fn publish_initial_empty(
                     progress: Arc::clone(&progress),
                 });
                 let candidate = preparation_publication(
-                    ContextSource::new(&root, &context_reader),
+                    &root,
                     empty_index,
                     source_policy_for_publish,
                     &configuration,
@@ -4725,10 +4721,18 @@ async fn prepare_initial_workspace_steps(
         );
     }
     let current = Arc::clone(&read_published(&context.published).await.current);
-    if current.preparation.is_none()
-        && let Some(population) = &context.population
-    {
-        population.request(current);
+    if current.preparation.is_none() {
+        if current.reads.dependency_context_state() == DependencyContextState::Pending {
+            // Detached: the task ends with its read, which the supervisor's cancellation
+            // or a rebuild that reads the context itself stops.
+            drop(publish_dependency_context_after(
+                context,
+                Arc::clone(&current),
+            ));
+        }
+        if let Some(population) = &context.population {
+            population.request(current);
+        }
     }
     Ok(())
 }
@@ -4763,7 +4767,6 @@ async fn prepare_initial_workspace_batch(
         map_source_paths,
         map_text_paths,
         lexical,
-        context_reader: Arc::clone(&context.context_reader),
     };
     let (preparation, last, outcome) = context
         .blocking
@@ -4790,7 +4793,6 @@ struct InitialWorkspaceBatch {
     map_source_paths: Arc<Vec<(ProjectPath, rift_protocol::read::Language)>>,
     map_text_paths: Arc<Vec<ProjectPath>>,
     lexical: Option<LexicalLane>,
-    context_reader: DependencyContextReader,
 }
 
 fn prepare_initial_batch(
@@ -4852,7 +4854,7 @@ fn prepare_initial_batch(
         progress: preparation.progress(),
     });
     let mut candidate = preparation_publication(
-        ContextSource::new(&batch.root, &batch.context_reader),
+        &batch.root,
         index,
         Arc::clone(&batch.source_policy),
         &batch.configuration,
@@ -4999,12 +5001,15 @@ fn complete_preparation_matches(
 /// Builds the publication of one preparation batch: the dependency context and every
 /// visible digest for the complete batch, the prepared counts alone for a partial one.
 ///
-/// `cancelled` is read before the build starts, before and during each dependency version
-/// probe, and before the visible digests are read. A cancelled build answers
-/// `rift.server.read_cancelled` and builds nothing, so no context read under the
-/// cancellation is published.
+/// No batch reads the dependency context: a version probe that hangs must not keep
+/// prepared files from being served. Every batch publishes with the empty context, and the
+/// complete one marks it [`DependencyContextState::Pending`];
+/// [`publish_dependency_context_after`] reads the context after that publication.
+///
+/// `cancelled` is read before the build starts and before the visible digests are read. A
+/// cancelled build answers `rift.server.read_cancelled` and builds nothing.
 fn preparation_publication(
-    source: ContextSource<'_>,
+    root: &Path,
     index: rift_index::WorkspaceIndex,
     source_policy: Arc<WorkspaceSourcePolicy>,
     configuration: &ConfigurationState,
@@ -5015,22 +5020,18 @@ fn preparation_publication(
     if cancelled() {
         return errors::server::read_cancelled().fail();
     }
-    let context = match &preparation {
-        Some(_) => DependencyContext::default(),
-        None => (source.reader)(
-            source.root,
-            &source_policy,
-            &configuration.dependencies_configuration(),
-            cancelled,
-        )?,
-    };
     let reads = ReadService::from_prepared_index(
         index,
         Some(Arc::clone(&source_policy)),
-        Arc::new(context),
+        Arc::new(DependencyContext::default()),
         configuration.history_configuration(),
         configuration.dependencies_configuration(),
     );
+    let reads = if preparation.is_some() {
+        reads
+    } else {
+        reads.awaiting_dependency_context()
+    };
     let visible_files = if preparation.is_some() {
         VisibleWorkspaceFiles {
             digests: Arc::new(WorkspaceDigests::default()),
@@ -5040,7 +5041,7 @@ fn preparation_publication(
         if cancelled() {
             return errors::server::read_cancelled().fail();
         }
-        complete_visible_digests(source.root, &reads, &source_policy)?
+        complete_visible_digests(root, &reads, &source_policy)?
     };
     Ok(PublishedWorkspace {
         engine_inventory: Arc::default(),
@@ -5054,6 +5055,102 @@ fn preparation_publication(
         visible_refused: visible_files.refused,
         map: Arc::default(),
         epoch,
+    })
+}
+
+/// Reads the dependency context the complete publication `pending` awaits and publishes it
+/// as a second publication over the same index.
+///
+/// The read runs on the runtime's blocking pool and holds no [`BlockingExecutor`] permit:
+/// that executor's permits bound requests and rebuilds together, so a version probe that
+/// hangs there would keep one of them from every rebuild. Here it holds one pool thread
+/// and nothing a rebuild waits for.
+///
+/// The read stops when the supervisor is cancelled or when the current publication no
+/// longer awaits a context, which a rebuild that read its own context brings about. Under
+/// the publication lane and the state lock, the context goes to whatever publication is
+/// current if that one still awaits it: a rebuild that kept the pending context changed
+/// no file the context is read from. The publication takes the epoch of the one it
+/// replaces. It observes no file, so it answers exactly what that publication answered,
+/// leaves the lane's pending work as it is, and is not compared with it through
+/// [`answered_candidate`]. No lexical write is handed over, since no row changed.
+///
+/// A read that fails publishes nothing and asks for a whole capture, which reads the
+/// context itself and records the failure as any rebuild does.
+fn publish_dependency_context_after(
+    context: &IndexSupervisorContext,
+    pending: Arc<PublishedWorkspace>,
+) -> JoinHandle<()> {
+    let root = context.root.clone();
+    let published = Arc::clone(&context.published);
+    let validation = Arc::clone(&context.validation);
+    let reader = Arc::clone(&context.context_reader);
+    tokio::task::spawn_blocking(move || {
+        let Some(source_policy) = pending.source_policy.as_deref() else {
+            return;
+        };
+        let awaited = || {
+            published
+                .blocking_read()
+                .current
+                .reads
+                .dependency_context_state()
+                == DependencyContextState::Pending
+        };
+        let cancelled = || validation.cancellation.is_cancelled() || !awaited();
+        let read = reader(
+            &root,
+            source_policy,
+            &pending.configuration.dependencies_configuration(),
+            &cancelled,
+        );
+        let dependency_context = match read {
+            Ok(dependency_context) => Arc::new(dependency_context),
+            Err(error) => {
+                if !cancelled() {
+                    rift_tracing::warn!(
+                        component = "index",
+                        operation = "index.build",
+                        error.slug = error.slug().as_str(),
+                        error = %error,
+                        "dependency context read after the complete publication failed"
+                    );
+                    drop(validation.observe_whole_workspace());
+                }
+                return;
+            }
+        };
+        let lane = validation.locked_pending();
+        let mut state = write_published(&published);
+        if validation.cancellation.is_cancelled()
+            || state.current.reads.dependency_context_state() != DependencyContextState::Pending
+        {
+            return;
+        }
+        let previous = Arc::clone(&state.current);
+        let answer = Arc::new(previous.with_dependency_context(dependency_context));
+        if !state.publish(Arc::clone(&answer), answer.epoch) {
+            return;
+        }
+        validation.replace_publication_locked(&answer);
+        if let Some(engines) = validation.engines.get() {
+            engines.owe_publication(
+                &previous,
+                &answer,
+                &ChangeSet::Incremental(PathChanges::default()),
+            );
+        }
+        let epoch = answer.epoch;
+        drop(state);
+        drop(lane);
+        validation.changed.notify_waiters();
+        rift_tracing::info!(
+            component = "index",
+            operation = "index.publish",
+            trigger = REBUILD_TRIGGER_STARTUP,
+            epoch,
+            "dependency context published"
+        );
     })
 }
 
@@ -10865,17 +10962,17 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The complete batch's publication reads its cancellation at four points under a
-    /// static `[dependencies]` table: before it starts, as the dependency read starts,
-    /// after the version probes, and before the visible digests. A cancellation seen at
-    /// any of them answers `rift.server.read_cancelled` and builds no publication, so no
-    /// dependency context read under it is published.
+    /// The complete batch's publication reads its cancellation at two points: before it
+    /// starts and before the visible digests. It reads no dependency context, so the two
+    /// checks that guarded that read are gone with it; the read that follows the
+    /// publication observes its own cancellation. A cancellation seen at either check
+    /// answers `rift.server.read_cancelled` and builds no publication.
     #[tokio::test]
     async fn complete_publication_answers_cancelled_at_each_of_its_checks() -> TestResult {
         use std::sync::atomic::AtomicUsize;
 
         /// The checks one uncancelled build reads.
-        const CHECKS: usize = 4;
+        const CHECKS: usize = 2;
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
@@ -10892,7 +10989,7 @@ pub(crate) mod tests {
             let reads = AtomicUsize::new(0);
             let cancelled = || reads.fetch_add(1, Ordering::Relaxed) >= cancelled_from;
             let built = super::preparation_publication(
-                super::ContextSource::new(root, &context.context_reader),
+                root,
                 index,
                 Arc::clone(&initial.source_policy),
                 &initial.configuration,
@@ -10919,6 +11016,67 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A dependency context read that does not return keeps no prepared file from being
+    /// served: the complete publication stands with a pending context, and the context
+    /// arrives as a second publication over the same index.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepared_files_publish_before_the_dependency_context_is_read() -> TestResult {
+        use rift_server::DependencyContextState;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        let (mut context, _invalidations) = initial_preparation_context(root)?;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let reader = super::workspace_context_reader();
+        context.context_reader = Arc::new(move |root, policy, dependencies, cancelled| {
+            // Returns when the test releases it or drops the sender.
+            let _released = held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+            reader(root, policy, dependencies, cancelled)
+        });
+        let initial = super::discover_initial_workspace(&context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        let prepared = tokio::time::timeout(
+            Duration::from_secs(20),
+            super::prepare_initial_workspace_from(&context, initial),
+        )
+        .await;
+        let complete = Arc::clone(&context.published.read().await.current);
+        let searchable = declarations_named(&complete, "beacon");
+        let state = complete.reads.dependency_context_state();
+        drop(release);
+        prepared.map_err(|_| "preparation waited for the dependency context read")??;
+        assert!(complete.preparation.is_none());
+        assert_eq!(searchable?, 1, "the files are served during the read");
+        assert_eq!(state, DependencyContextState::Pending);
+
+        let known = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let current = Arc::clone(&context.published.read().await.current);
+                if current.reads.dependency_context_state() == DependencyContextState::Known {
+                    return current;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert!(
+            std::ptr::eq(
+                known.reads.workspace_index(),
+                complete.reads.workspace_index()
+            ),
+            "the second publication shares the index, no row is built again"
+        );
+        assert_eq!(known.epoch, complete.epoch);
+        assert_eq!(declarations_named(&known, "beacon")?, 1);
+        Ok(())
+    }
+
     fn complete_initial_batch(
         context: &super::IndexSupervisorContext,
         initial: super::InitialWorkspacePreparation,
@@ -10937,7 +11095,6 @@ pub(crate) mod tests {
             map_source_paths: initial.map_source_paths,
             map_text_paths: initial.map_text_paths,
             lexical: None,
-            context_reader: Arc::clone(&context.context_reader),
         }
     }
 
