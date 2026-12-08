@@ -23,7 +23,6 @@ const CHART = `
   flowchart BT
     subgraph surface["MCP entrypoints"]
       local_mcp["Local server<br/>Project reads"]
-      global_mcp["Global server<br/>Direct MCP"]
     end
 
     subgraph local["Local index"]
@@ -39,18 +38,6 @@ const CHART = `
       local_ranking["Ranking<br/>Weighted reciprocal rank fusion"]
     end
 
-    subgraph global["Global index"]
-      global_source["OSS package versions"]
-      global_text["Text"]
-      global_syntax["Syntax"]
-      global_static["Static analysis<br/>Resolved calls"]
-      global_semantics["Semantics<br/>Language engines"]
-      global_documentation["Documentation"]
-      global_context["Revision + origin"]
-      global_search["Identifier + BM25"]
-      global_ranking["Ranking"]
-    end
-
     local_source --> local_text --> local_syntax --> local_static
     local_syntax --> local_semantics
     local_syntax --> local_documentation
@@ -61,19 +48,6 @@ const CHART = `
     local_semantics --> local_mcp
     local_search --> local_ranking
     local_ranking -->|local| local_mcp
-
-    global_source --> global_text --> global_syntax --> global_static
-    global_syntax --> global_semantics
-    global_syntax --> global_documentation
-    global_source --> global_context
-    global_text --> global_search
-    global_static --> global_search
-    global_semantics --> global_search
-    global_documentation --> global_search
-    global_context --> global_search
-    global_search --> global_ranking
-    global_ranking --> global_mcp
-    global_ranking -. "API with project package context (global or all)" .-> local_mcp
 `;
 
 const LAYERED_LOGOS = new Set(["css", "html", "javascript", "svelte", "typescript", "vue"]);
@@ -93,26 +67,16 @@ function Logo({ name, size = 24 }: { name: string; size?: number }) {
 
 const ICONS: Record<string, ReactNode> = {
   local_mcp: <Logo name="mcp" />,
-  global_mcp: <Logo name="mcp" />,
   local_source: <HardDrivesIcon size={24} />,
-  global_source: <GlobeHemisphereWestIcon size={24} />,
   local_text: <TextTIcon size={24} />,
-  global_text: <TextTIcon size={24} />,
   local_syntax: <BracketsCurlyIcon size={24} />,
-  global_syntax: <BracketsCurlyIcon size={24} />,
   local_static: <GraphIcon size={24} />,
-  global_static: <GraphIcon size={24} />,
   local_semantics: <GraphIcon size={24} />,
-  global_semantics: <GraphIcon size={24} />,
   local_documentation: <FileTextIcon size={24} />,
-  global_documentation: <FileTextIcon size={24} />,
   local_context: <ClockCounterClockwiseIcon size={24} />,
-  global_context: <ClockCounterClockwiseIcon size={24} />,
   local_fts: <TextTIcon size={24} />,
   local_search: <MagnifyingGlassIcon size={24} />,
-  global_search: <MagnifyingGlassIcon size={24} />,
   local_ranking: <RankingIcon size={24} />,
-  global_ranking: <RankingIcon size={24} />,
 };
 
 export function CodebaseIntelligence() {
@@ -123,18 +87,11 @@ export function CodebaseIntelligence() {
       </div>
       <FlatDiagram
         chart={CHART}
-        alt="Static analysis connects calls to declarations using syntax. Language servers and in-process engines supply semantic facts, including jdtls for Java and kotlin-lsp for Kotlin when configured. The global index holds facts for collected package versions. Local search combines identifier and BM25 rankings through weighted reciprocal rank fusion."
+        alt="Static analysis connects calls to declarations using syntax. Language servers and in-process engines supply semantic facts, including jdtls for Java and kotlin-lsp for Kotlin when configured. Local search combines identifier and BM25 rankings through weighted reciprocal rank fusion."
         variant="soft"
         icons={ICONS}
         nodeBadges={{
-          global_static: "Planned",
           local_documentation: "Planned",
-          global_documentation: "Planned",
-          global_search: "Planned",
-        }}
-        connectorRoutes={{
-          "global_ranking->global_mcp": { from: "top", to: "bottom" },
-          "global_ranking->local_mcp": { from: "left", to: "right" },
         }}
         metrics={{
           label: 15,
