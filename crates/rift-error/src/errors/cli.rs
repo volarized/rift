@@ -96,12 +96,13 @@ error_namespace! {
         },
     }
 
-    index_sync_incomplete {
-        message = "{failed} of {total} index syncs failed: {detail}",
-        action = "fix the cause reported for each failed index and run the sync again",
+    index_operation_incomplete {
+        message = "the index {operation} failed for {failed} of {total} indexes: {detail}",
+        action = "fix the cause reported for each failed index and run the command again",
         fields = {
-            failed: required(string),
-            total: required(string),
+            operation: required(string),
+            failed: required(unsigned),
+            total: required(unsigned),
             detail: required(string),
         },
     }

@@ -6,8 +6,17 @@ use std::path::{Path, PathBuf};
 use rift_error::{ErrorContext, RiftError, errors};
 use rift_protocol::configuration::ProjectsConfiguration;
 use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolNamespace};
+
+use crate::index_management::IndexScope;
 #[cfg(test)]
 mod tests;
+
+/// One backend name's root and what it serves, recorded together when it is registered.
+#[derive(Debug)]
+pub(super) struct Registered {
+    pub(super) root: PathBuf,
+    pub(super) scope: IndexScope,
+}
 
 /// A registered project's profile as its backend name, project, profile name, and root.
 type ProjectProfile = (String, Option<String>, String, PathBuf);
@@ -19,13 +28,11 @@ type ProjectProfile = (String, Option<String>, String, PathBuf);
 /// stays registered without profiles, and the refusal answers its profile scopes.
 #[derive(Debug, Default)]
 pub(super) struct Registrations {
-    roots: BTreeMap<String, PathBuf>,
+    roots: BTreeMap<String, Registered>,
     /// Each registered project's folder as its registration writes it.
     written: BTreeMap<String, String>,
     primary: Option<PathBuf>,
     refused: BTreeMap<String, RiftError>,
-    /// What each backend name serves, recorded when it is registered.
-    scopes: BTreeMap<String, crate::index_management::IndexScope>,
 }
 
 impl Registrations {
@@ -42,7 +49,6 @@ impl Registrations {
         let mut roots = BTreeMap::new();
         let mut written = BTreeMap::new();
         let mut names = BTreeMap::new();
-        let mut scopes = BTreeMap::new();
         for (name, path) in merged.0 {
             let saved_path = saved.get(&name);
             let resolved = resolve_path(root, &name, &path, home)?;
@@ -66,18 +72,14 @@ impl Registrations {
                     .detail("registrations name the same canonical root")
                     .error());
             }
-            scopes.insert(
-                name.clone(),
-                crate::index_management::IndexScope::Project(name.clone()),
-            );
-            roots.insert(name, path);
+            let scope = IndexScope::Project(name.clone());
+            roots.insert(name, Registered { root: path, scope });
         }
         Ok(Self {
             roots,
             written,
             primary: Some(primary),
             refused: BTreeMap::new(),
-            scopes,
         })
     }
 
@@ -101,6 +103,7 @@ impl Registrations {
         let project_paths: Vec<&PathBuf> = self
             .roots
             .values()
+            .map(|registered| &registered.root)
             .chain(project_profiles.iter().map(|(_, _, _, path)| path))
             .collect();
         if let Some(name) = overlapping_profile(&primary_profiles, &project_paths) {
@@ -124,7 +127,13 @@ impl Registrations {
     /// project whose configuration is refused contributes none and keeps its refusal.
     fn project_profiles(&mut self, root: &Path) -> Result<Vec<ProjectProfile>, RiftError> {
         let mut profiles = Vec::new();
-        for (project, project_root) in &self.roots {
+        for (
+            project,
+            Registered {
+                root: project_root, ..
+            },
+        ) in &self.roots
+        {
             let origin = rift_server::ProjectOrigin {
                 workspace: root,
                 written: self.written.get(project).map_or("", String::as_str),
@@ -157,19 +166,16 @@ impl Registrations {
     ) -> Result<(), RiftError> {
         let detail = if self.primary.as_ref() == Some(&path) {
             "profile names the primary project root"
-        } else if self.roots.values().any(|other| other == &path) {
+        } else if self.roots.values().any(|other| other.root == path) {
             "profile and registered project name the same canonical root"
-        } else if let std::collections::btree_map::Entry::Vacant(entry) =
-            self.roots.entry(key.clone())
-        {
-            entry.insert(path);
-            self.scopes.insert(
-                key,
-                crate::index_management::IndexScope::Profile {
+        } else if let std::collections::btree_map::Entry::Vacant(entry) = self.roots.entry(key) {
+            entry.insert(Registered {
+                root: path,
+                scope: IndexScope::Profile {
                     project,
                     profile: name,
                 },
-            );
+            });
             return Ok(());
         } else {
             "profile scope names an already registered project"
@@ -186,7 +192,9 @@ impl Registrations {
     }
 
     pub(super) fn root(&self, name: &str) -> Option<&Path> {
-        self.roots.get(name).map(PathBuf::as_path)
+        self.roots
+            .get(name)
+            .map(|registered| registered.root.as_path())
     }
 
     /// How this workspace names the registered project `name`'s files; `None` for a profile.
@@ -194,7 +202,7 @@ impl Registrations {
         Some(ProjectNaming {
             workspace: self.primary.clone()?,
             written: self.written.get(name)?.clone(),
-            root: self.roots.get(name)?.clone(),
+            root: self.roots.get(name)?.root.clone(),
         })
     }
 
@@ -203,18 +211,16 @@ impl Registrations {
     }
 
     /// Each registered project and profile as what it serves and its root, by backend name.
-    pub(super) fn scoped_entries(
-        &self,
-    ) -> impl Iterator<Item = (&crate::index_management::IndexScope, &Path)> {
+    pub(super) fn scoped_entries(&self) -> impl Iterator<Item = (&IndexScope, &Path)> {
         self.roots
-            .iter()
-            .filter_map(|(name, root)| self.scopes.get(name).map(|scope| (scope, root.as_path())))
+            .values()
+            .map(|registered| (&registered.scope, registered.root.as_path()))
     }
 
     pub(super) fn entries(&self) -> impl Iterator<Item = (&str, &Path)> {
         self.roots
             .iter()
-            .map(|(name, root)| (name.as_str(), root.as_path()))
+            .map(|(name, registered)| (name.as_str(), registered.root.as_path()))
     }
 
     /// The refusal for a scope that selects no available backend.

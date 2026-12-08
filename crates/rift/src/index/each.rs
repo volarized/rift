@@ -1,0 +1,153 @@
+//! One index operation repeated over the current project and every index it serves.
+
+use std::path::{Path, PathBuf};
+
+use rift_error::{RiftError, errors};
+use rift_mcp::index_management::{self, IndexScope};
+
+use crate::style::{Format, Glyph, Output, StatusLine, Stream, Verbosity, log_prefix};
+
+/// The index operation `--all` repeats over each served index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IndexOperation {
+    Sync,
+}
+
+impl IndexOperation {
+    /// The operation as its error and its lines name it.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Sync => "sync",
+        }
+    }
+
+    /// The command path its outcome document carries.
+    pub(super) const fn command(self) -> &'static str {
+        match self {
+            Self::Sync => "index sync",
+        }
+    }
+}
+
+/// One index's entry of an `--all` outcome: which index, and what the operation answered.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub(super) struct IndexEntry<T> {
+    /// The registered project the index belongs to; absent for the current project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    /// The profile the index serves; absent for a project's own index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    path: PathBuf,
+    #[serde(flatten)]
+    pub(super) result: EntryResult<T>,
+    /// The served address: `local`, `local:dev`, `local@oss`, `local@oss:dev`.
+    #[serde(skip)]
+    pub(super) label: String,
+}
+
+/// What the operation on one index answered.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub(super) enum EntryResult<T> {
+    Done(T),
+    Failed(Failed),
+}
+
+/// An index whose operation failed, with the error it reported.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "outcome", rename = "failed")]
+pub(super) struct Failed {
+    pub(super) error: String,
+}
+
+/// Runs `act` on the current project and then on each index it serves, one at a time so
+/// one operation holds memory at a time. A failed index leaves the others to run. Each
+/// index is announced on stderr before `act` runs, where the stage lines print.
+pub(super) async fn for_each_index<T>(
+    output: &Output,
+    mut act: impl AsyncFnMut(&Path) -> Result<T, RiftError>,
+) -> Result<Vec<IndexEntry<T>>, RiftError> {
+    let home = std::env::home_dir();
+    let indexes = super::super::update::run_blocking(move || {
+        index_management::served_indexes(&super::project_root(Path::new(".")), home.as_deref())
+    })
+    .await?;
+    let shows =
+        output.stderr.format == Format::Human && output.stderr.verbosity != Verbosity::Quiet;
+    let mut entries = Vec::with_capacity(indexes.len());
+    for (scope, path) in indexes {
+        let label = scope.to_string();
+        if shows {
+            let line = StatusLine::new(Glyph::Data)
+                .text("index ")
+                .value(label.clone());
+            let prefix = if output.stderr.redraw {
+                String::new()
+            } else {
+                log_prefix()
+            };
+            output.write_text(
+                Stream::Stderr,
+                &format!("{prefix}{}\n", line.render(output.stderr)),
+            );
+        }
+        let root = if scope == IndexScope::Current {
+            Path::new(".")
+        } else {
+            path.as_path()
+        };
+        let result = match act(root).await {
+            Ok(done) => EntryResult::Done(done),
+            Err(error) => EntryResult::Failed(Failed {
+                error: error.to_string(),
+            }),
+        };
+        entries.push(IndexEntry {
+            project: scope.project().map(str::to_owned),
+            profile: scope.profile().map(str::to_owned),
+            path,
+            result,
+            label,
+        });
+    }
+    Ok(entries)
+}
+
+/// The indexes whose operation failed.
+pub(super) fn failed<T>(entries: &[IndexEntry<T>]) -> usize {
+    entries
+        .iter()
+        .filter(|entry| matches!(entry.result, EntryResult::Failed(_)))
+        .count()
+}
+
+/// The error naming each index whose `operation` failed, when any did.
+pub(super) fn incomplete<T>(
+    operation: IndexOperation,
+    entries: &[IndexEntry<T>],
+) -> Option<RiftError> {
+    let failed: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.result {
+            EntryResult::Failed(Failed { error }) => Some(format!("{}: {error}", entry.label)),
+            EntryResult::Done(_) => None,
+        })
+        .collect();
+    (!failed.is_empty()).then(|| {
+        errors::cli::index_operation_incomplete()
+            .operation(operation.name())
+            .failed(u64::try_from(failed.len()).unwrap_or(u64::MAX))
+            .total(u64::try_from(entries.len()).unwrap_or(u64::MAX))
+            .detail(failed.join("; "))
+            .error()
+    })
+}
+
+/// The line of a failed index.
+pub(super) fn failed_line(label: &str, error: &str) -> StatusLine {
+    StatusLine::new(Glyph::Error)
+        .value(label.to_owned())
+        .text(": ")
+        .text(error.to_owned())
+}

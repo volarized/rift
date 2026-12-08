@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
+use rift_protocol::identity::SymbolNamespace;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use state::write_counts;
@@ -57,21 +58,37 @@ impl IndexScope {
     }
 }
 
-impl std::fmt::Display for IndexScope {
-    /// `local` for the current project, `oss` for a registered project, `oss :dev` or
-    /// `:dev` for a profile.
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl IndexScope {
+    /// The served namespace of this index, the one its symbols' FQDNs carry.
+    #[must_use]
+    pub fn namespace(&self) -> SymbolNamespace {
         match self {
-            Self::Current => formatter.write_str("local"),
-            Self::Project(project) => formatter.write_str(project),
-            Self::Profile {
-                project: Some(project),
-                profile,
-            } => write!(formatter, "{project} :{profile}"),
+            Self::Current => SymbolNamespace::Local,
+            Self::Project(name) => SymbolNamespace::NamedLocal { name: name.clone() },
             Self::Profile {
                 project: None,
                 profile,
-            } => write!(formatter, ":{profile}"),
+            } => SymbolNamespace::ProfileLocal {
+                name: profile.clone(),
+            },
+            Self::Profile {
+                project: Some(project),
+                profile,
+            } => SymbolNamespace::NamedProfileLocal {
+                project: project.clone(),
+                name: profile.clone(),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for IndexScope {
+    /// The served address: `local`, `local:dev`, `local@oss`, `local@oss:dev`.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.namespace().local_scope() {
+            Ok(scope) => formatter.write_str(&scope),
+            // Registration accepted every name; a refused one still names itself.
+            Err(_) => write!(formatter, "{self:?}"),
         }
     }
 }
@@ -224,11 +241,17 @@ pub async fn sync(
     })
 }
 
-/// Starts a detached one-shot sync and returns its process ID.
+/// Starts a detached one-shot sync and returns its process ID; with `all`, the sync covers
+/// every index the project at `root` serves, one after another.
 ///
 /// # Errors
 /// Reports invalid revision limits, a held workspace election, or a failed launch.
-pub fn spawn_sync(root: &Path, mode: SyncMode, max_revisions: u64) -> Result<u32, RiftError> {
+pub fn spawn_sync(
+    root: &Path,
+    mode: SyncMode,
+    max_revisions: u64,
+    all: bool,
+) -> Result<u32, RiftError> {
     accept_revisions(max_revisions)?;
     let directory = state::state_directory(root)?;
     if let Err(error) = crate::validation::ConfigurationState::accept(root).accepted {
@@ -240,10 +263,11 @@ pub fn spawn_sync(root: &Path, mode: SyncMode, max_revisions: u64) -> Result<u32
             "another process holds the workspace index",
         ));
     }
-    if crate::election_claim_blocked(&directory) {
+    // With `all`, the detached sync hands each served index to its server itself.
+    if !all && crate::election_claim_blocked(&directory) {
         return errors::mcp::election_already_serving().fail();
     }
-    state::spawn(root, &directory, mode.argument(), max_revisions)
+    state::spawn(root, &directory, mode.argument(), max_revisions, all)
 }
 
 /// Claims the workspace's sync lock for a sync this process runs, so `rift index info`

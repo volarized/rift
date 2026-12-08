@@ -419,17 +419,18 @@ fn installation_prompt_names_the_initial_sync_command() {
     );
 }
 
-/// A root registering `alpha` and `beta`, where `beta` declares a `dev` profile; each
-/// folder holds one Rust file.
+/// A root declaring a `dev` profile and registering `alpha` and `beta`, where `beta`
+/// declares its own `dev` profile; each folder holds one Rust file.
 fn registered_root() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
     let workspace = tempfile::tempdir()?;
     let root = workspace.path();
     std::fs::write(
         root.join("rift.toml"),
-        "[projects]\nalpha = \"alpha\"\nbeta = \"beta\"\n",
+        "[projects]\nalpha = \"alpha\"\nbeta = \"beta\"\n\n[profiles.dev]\nroot = 'dev'\n",
     )?;
     for (folder, function) in [
         ("", "root"),
+        ("dev", "root_dev"),
         ("alpha", "alpha"),
         ("beta", "beta"),
         ("beta/dev", "dev"),
@@ -493,6 +494,7 @@ fn sync_all_covers_every_registered_project_and_profile_and_sums_them() -> TestR
         synced_scopes(&all),
         [
             (None, None, "synced"),
+            (None, Some("dev"), "synced"),
             (Some("alpha"), None, "synced"),
             (Some("beta"), None, "synced"),
             (Some("beta"), Some("dev"), "synced"),
@@ -508,27 +510,29 @@ fn sync_all_covers_every_registered_project_and_profile_and_sums_them() -> TestR
             .sum();
         assert_eq!(all[total].as_u64(), Some(summed), "{total}: {all}");
     }
-    assert!(all["symbols"].as_u64().unwrap_or_default() >= 8, "{all}");
+    assert!(all["symbols"].as_u64().unwrap_or_default() >= 10, "{all}");
     assert_eq!(all["failed"], 0, "{all}");
 
     let piped = rift(root, home.path(), &["index", "sync", "--all"])?;
     assert!(piped.status.success(), "{piped:?}");
     let stderr = String::from_utf8(piped.stderr)?;
     for block in [
-        "index local",
-        "index alpha",
-        "index beta\n",
-        "index beta :dev",
+        "index local\n",
+        "index local:dev\n",
+        "index local@alpha\n",
+        "index local@beta\n",
+        "index local@beta:dev\n",
     ] {
         assert!(stderr.contains(block), "{block}: {stderr}");
     }
     let stdout = String::from_utf8(piped.stdout)?;
-    assert!(stdout.contains("beta :dev: "), "{stdout}");
+    assert!(stdout.contains("local:dev: "), "{stdout}");
+    assert!(stdout.contains("local@beta:dev: "), "{stdout}");
     assert!(
         stdout
             .lines()
             .last()
-            .is_some_and(|line| line.starts_with("✅ Indexed ") && line.contains(" in 4 indexes.")),
+            .is_some_and(|line| line.starts_with("✅ Indexed ") && line.contains(" in 5 indexes.")),
         "{stdout}"
     );
     let quiet = rift(root, home.path(), &["index", "sync", "--all", "--quiet"])?;
@@ -545,12 +549,13 @@ fn sync_all_keeps_syncing_past_a_failed_index_and_names_it() -> TestResult {
     std::fs::write(root.join("alpha").join(".rift"), "not a folder")?;
 
     let output = rift(root, home.path(), &["index", "sync", "--all", "--json"])?;
-    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     let document: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(
         synced_scopes(&document),
         [
             (None, None, "synced"),
+            (None, Some("dev"), "synced"),
             (Some("alpha"), None, "failed"),
             (Some("beta"), None, "synced"),
             (Some("beta"), Some("dev"), "synced"),
@@ -559,7 +564,7 @@ fn sync_all_keeps_syncing_past_a_failed_index_and_names_it() -> TestResult {
     );
     assert_eq!(document["failed"], 1, "{document}");
     let stderr = String::from_utf8(output.stderr)?;
-    assert!(stderr.contains("index_sync_incomplete"), "{stderr}");
-    assert!(stderr.contains("alpha: "), "{stderr}");
+    assert!(stderr.contains("index_operation_incomplete"), "{stderr}");
+    assert!(stderr.contains("1 of 5 indexes: local@alpha: "), "{stderr}");
     Ok(())
 }
