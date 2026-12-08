@@ -59,45 +59,25 @@ impl Report for ConfigOutcome {
                     .text("configuration written: ")
                     .value(path.display().to_string()),
             ],
-            Self::Recommendations(recommendations) => {
-                if style.terminal || style.color {
-                    recommendation_lines(recommendations, style)
-                } else {
-                    recommendations
-                        .blocks
-                        .lines()
-                        .map(|line| StatusLine::bare().plain(line))
-                        .collect()
-                }
-            }
+            Self::Recommendations(recommendations) => recommendation_lines(recommendations, style),
         }
+    }
+
+    fn quiet_lines(&self, style: OutputStyle) -> Vec<StatusLine> {
+        self.lines(style)
     }
 
     fn json(&self) -> serde_json::Value {
         let document = match self {
             Self::Written(path) => ConfigDocument::Written { path: path.clone() },
-            Self::Recommendations(recommendations) => {
-                let mut seen = BTreeSet::new();
-                ConfigDocument::Recommendations {
-                    root: recommendations.root.clone(),
-                    recommendations: recommendations
-                        .items
-                        .iter()
-                        .map(|item| {
-                            let mut document = RecommendationDocument::of(item);
-                            for command in [&mut document.install, &mut document.command] {
-                                if command
-                                    .as_ref()
-                                    .is_some_and(|text| !seen.insert(text.clone()))
-                                {
-                                    *command = None;
-                                }
-                            }
-                            document
-                        })
-                        .collect(),
-                }
-            }
+            Self::Recommendations(recommendations) => ConfigDocument::Recommendations {
+                root: recommendations.root.clone(),
+                recommendations: recommendations
+                    .items
+                    .iter()
+                    .map(RecommendationDocument::of)
+                    .collect(),
+            },
         };
         serde_json::to_value(document).unwrap_or_default()
     }
@@ -205,7 +185,7 @@ fn recommendation_state(status: &LspRecommendationStatus) -> (RecommendationStat
     }
 }
 
-/// The summary table and grouped commands a terminal reads.
+/// One grouped layout for terminals, pipes, and quiet output.
 fn recommendation_lines(
     recommendations: &recommendations::Recommendations,
     style: OutputStyle,
@@ -228,6 +208,14 @@ fn recommendation_lines(
             .value(root),
         StatusLine::bare(),
     ];
+    if style.verbosity == Verbosity::Quiet {
+        let grouped = grouped_recommendation_lines(&recommendations.items, style);
+        if grouped.is_empty() {
+            lines.truncate(1);
+            return lines;
+        }
+        return grouped;
+    }
     let mut table = Table::new(&[
         ("LANGUAGE", false),
         ("ROOT", false),
@@ -255,39 +243,7 @@ fn recommendation_lines(
     }
     lines.extend(table.lines());
     lines.push(StatusLine::bare());
-    if style.verbosity != Verbosity::Quiet {
-        lines.extend(grouped_recommendation_lines(&recommendations.items, style));
-        return lines;
-    }
-    for recommendation in &recommendations.items {
-        let language = format!("{}: ", recommendation.language);
-        match &recommendation.status {
-            status @ (LspRecommendationStatus::Available { .. }
-            | LspRecommendationStatus::Embedded { .. }
-            | LspRecommendationStatus::Missing { .. }) => {
-                for step in status.steps() {
-                    lines.push(
-                        StatusLine::new(Glyph::Hint)
-                            .text(language.clone())
-                            .command(step),
-                    );
-                }
-            }
-            LspRecommendationStatus::Unavailable { program } => {
-                lines.push(StatusLine::new(Glyph::Warn).text(format!(
-                    "{language}executable unavailable: {program}; install it for this project and \
-                     rerun rift config recommend"
-                )));
-            }
-            LspRecommendationStatus::Overlapping => {
-                lines.push(StatusLine::new(Glyph::Warn).text(format!(
-                    "{language}profile roots overlap; use separate project folders before \
-                     applying a recommendation"
-                )));
-            }
-            LspRecommendationStatus::Configured => {}
-        }
-    }
+    lines.extend(grouped_recommendation_lines(&recommendations.items, style));
     lines
 }
 
@@ -353,16 +309,27 @@ fn grouped_recommendation_lines(
     let mut seen = BTreeSet::new();
     for (language, mut members) in groups {
         members.sort_by(|left, right| left.root.cmp(&right.root));
-        let heading_index = lines.len();
         lines.push(StatusLine::bare().value(format!("{language}:")));
+        lines.extend(recommendation_server_lines(&members));
+        let previous_groups = seen.clone();
+        let mut installs_above = BTreeSet::new();
         // Install every root's server before selecting any engine in this language.
         for member in &members {
-            if let LspRecommendationStatus::Missing { install, .. } = &member.status
-                && seen.insert(install.as_str())
-            {
-                lines.push(StatusLine::bare().plain("    ").command(install));
+            if let LspRecommendationStatus::Missing { install, .. } = &member.status {
+                if seen.insert(install.as_str()) {
+                    lines.push(StatusLine::bare().plain("    ").command(install));
+                } else if previous_groups.contains(install.as_str()) {
+                    installs_above.insert(member.root.as_str());
+                }
             }
         }
+        if !installs_above.is_empty() {
+            lines.push(StatusLine::bare().plain(format!(
+                "    install command listed above (roots: {})",
+                installs_above.into_iter().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        let mut listed_above = BTreeSet::new();
         for member in &members {
             let command = match &member.status {
                 LspRecommendationStatus::Missing { command, .. }
@@ -370,41 +337,87 @@ fn grouped_recommendation_lines(
                 | LspRecommendationStatus::Embedded { command, .. } => Some(command),
                 _ => None,
             };
-            if let Some(command) = command
-                && seen.insert(command.as_str())
-            {
-                lines.push(StatusLine::bare().plain("    ").command(command));
+            if let Some(command) = command {
+                if seen.insert(command.as_str()) {
+                    lines.push(StatusLine::bare().plain("    ").command(command));
+                } else if previous_groups.contains(command.as_str()) {
+                    listed_above.insert(member.root.as_str());
+                }
             }
         }
-        let mut seen_warnings = BTreeSet::new();
-        for member in members {
-            let message = match &member.status {
-                LspRecommendationStatus::Unavailable { program } => format!(
-                    "executable unavailable: {program}; install it for this project and \
-                     rerun rift config recommend"
-                ),
-                LspRecommendationStatus::Overlapping => "profile roots overlap; use separate \
-                    project folders before applying a recommendation"
-                    .to_owned(),
-                _ => continue,
-            };
-            if !seen_warnings.insert(message.clone()) {
-                continue;
+        if !listed_above.is_empty() {
+            lines.push(StatusLine::bare().plain(format!(
+                "    command listed above (roots: {})",
+                listed_above.into_iter().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        lines.extend(recommendation_warning_lines(&members, style));
+    }
+    lines
+}
+
+/// Keep a server visible even when another language owns its shared command.
+fn recommendation_server_lines(members: &[&LspRecommendation]) -> Vec<StatusLine> {
+    let mut lines = Vec::new();
+    let mut servers: Vec<(String, Vec<&str>)> = Vec::new();
+    for member in members {
+        let (_, server) = recommendation_state(&member.status);
+        if server.is_empty() {
+            continue;
+        }
+        if let Some((_, roots)) = servers.iter_mut().find(|(name, _)| *name == server) {
+            if !roots.contains(&member.root.as_str()) {
+                roots.push(&member.root);
             }
-            let glyph = if style.glyphs {
-                Glyph::Warn.emoji().to_string()
-            } else {
-                format!("[{}]", Glyph::Warn.name())
-            };
-            lines.push(
-                StatusLine::bare()
-                    .plain(format!("    {glyph} "))
-                    .styled(Role::Warning, message),
-            );
+        } else {
+            servers.push((server, vec![&member.root]));
         }
-        if lines.len() == heading_index + 1 {
-            lines.truncate(heading_index);
+    }
+    for (server, roots) in servers {
+        lines.push(StatusLine::bare().plain(format!(
+            "    server: {server} (roots: {})",
+            roots.join(", ")
+        )));
+    }
+    lines
+}
+
+/// One warning per message, retaining every root affected by it.
+fn recommendation_warning_lines(
+    members: &[&LspRecommendation],
+    style: OutputStyle,
+) -> Vec<StatusLine> {
+    let mut lines = Vec::new();
+    let mut warnings: Vec<(String, Vec<&str>)> = Vec::new();
+    for member in members {
+        let message = match &member.status {
+            LspRecommendationStatus::Unavailable { program } => format!(
+                "executable unavailable: {program}; install it for this project and \
+                 rerun rift config recommend"
+            ),
+            LspRecommendationStatus::Overlapping => "profile roots overlap; use separate \
+                project folders before applying a recommendation"
+                .to_owned(),
+            _ => continue,
+        };
+        if let Some((_, roots)) = warnings.iter_mut().find(|(text, _)| *text == message) {
+            if !roots.contains(&member.root.as_str()) {
+                roots.push(&member.root);
+            }
+        } else {
+            warnings.push((message, vec![&member.root]));
         }
+    }
+    for (message, roots) in warnings {
+        let glyph = if style.glyphs {
+            Glyph::Warn.emoji().to_string()
+        } else {
+            format!("[{}]", Glyph::Warn.name())
+        };
+        lines.push(StatusLine::bare().plain(format!("    {glyph} ")).styled(
+            Role::Warning,
+            format!("{message} (roots: {})", roots.join(", ")),
+        ));
     }
     lines
 }

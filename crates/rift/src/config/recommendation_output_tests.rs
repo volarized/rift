@@ -53,7 +53,6 @@ fn fixture() -> recommendations::Recommendations {
     recommendations::Recommendations {
         root: PathBuf::from("/work/project"),
         items,
-        blocks: "pipe output retained".to_owned(),
     }
 }
 
@@ -66,7 +65,6 @@ fn grouped_recommendations_snapshot() {
     assert_eq!(output, include_str!("recommendation_output.snapshot"));
     assert_eq!(output.matches("npm install").count(), 2);
     assert_eq!(output.matches("typescript:\n").count(), 1);
-    assert!(!output.contains("typescript:tsx:\n"));
 }
 
 #[test]
@@ -84,40 +82,59 @@ fn identical_warnings_across_roots_are_printed_once() {
             glyphs,
             ..OutputStyle::plain()
         };
-        let output = rendered(&recommendation_lines(&recommendations, style), style);
-        assert_eq!(output.matches("executable unavailable: jdtls;").count(), 1);
-        assert_eq!(output.matches("java:\n").count(), 1);
+        let output = rendered(
+            &grouped_recommendation_lines(&recommendations.items, style),
+            style,
+        );
+        let expected = include_str!("recommendation_output.snapshot")
+            .split_once("💡 Config recommendations:")
+            .expect("grouped output")
+            .1;
+        let expected = format!("💡 Config recommendations:{expected}")
+            .replace("server: jdtls (roots: app)", "server: jdtls (roots: app, zeta)")
+            .replace("rerun rift config recommend (roots: app)", "rerun rift config recommend (roots: app, zeta)")
+            .replace("    🚨 profile roots overlap; use separate project folders before applying a recommendation (roots: zeta)\n", "");
+        let expected = if glyphs {
+            expected
+        } else {
+            expected.replace("💡", "[hint]").replace("🚨", "[warn]")
+        };
+        assert_eq!(output, expected);
     }
 }
 
 #[test]
-fn recommendation_json_deduplicates_commands_without_losing_roots() {
+fn recommendation_json_preserves_each_records_commands() {
     let recommendations = fixture();
     let expected: Vec<_> = recommendations
         .items
         .iter()
-        .map(|item| (&item.language, &item.root))
+        .map(RecommendationDocument::of)
+        .map(|document| serde_json::to_value(document).expect("recommendation document"))
         .collect();
     let output = ConfigOutcome::Recommendations(fixture()).json();
+    assert_eq!(output["recommendations"], serde_json::json!(expected));
     let documents = output["recommendations"]
         .as_array()
         .expect("recommendations array");
-    assert_eq!(documents.len(), expected.len());
-    let mut commands = BTreeSet::new();
-    let mut installs = 0;
-    for (document, (language, root)) in documents.iter().zip(expected) {
-        assert_eq!(document["language"], *language);
-        assert_eq!(document["root"], *root);
-        for key in ["install", "command"] {
-            if let Some(command) = document[key].as_str() {
-                assert!(commands.insert(command));
-                installs += usize::from(key == "install");
+    for (document, item) in documents.iter().zip(recommendations.items) {
+        let steps = item.status.steps();
+        match steps.as_slice() {
+            [install, command] => {
+                assert_eq!(document["install"], *install);
+                assert_eq!(document["command"], *command);
             }
+            [command] => {
+                assert_eq!(document["install"], serde_json::Value::Null);
+                assert_eq!(document["command"], *command);
+            }
+            [] => {
+                assert_eq!(document["install"], serde_json::Value::Null);
+                assert_eq!(document["command"], serde_json::Value::Null);
+            }
+            _ => panic!("unexpected recommendation steps"),
         }
     }
-    assert_eq!(installs, 2);
-    assert!(documents[2]["install"].is_null());
-    assert!(documents[2]["command"].is_string());
 }
 
 #[test]
@@ -132,15 +149,18 @@ fn duplicate_configuration_commands_are_printed_once() {
         OutputStyle::plain(),
     );
     assert_eq!(output.matches(&command).count(), 1);
-    assert!(!output.contains("ruby:\n"));
+    assert_eq!(
+        output,
+        include_str!("recommendation_duplicate_output.snapshot")
+    );
     let json = ConfigOutcome::Recommendations(recommendations).json();
     let last = json["recommendations"]
         .as_array()
         .expect("array")
         .last()
         .expect("last item");
-    assert!(last["install"].is_null());
-    assert!(last["command"].is_null());
+    assert_eq!(last["install"], repeated.status.steps()[0]);
+    assert_eq!(last["command"], command);
 }
 
 #[test]
@@ -172,18 +192,16 @@ fn recommendation_origin_is_bounded_by_display_width() {
 }
 
 #[test]
-fn recommendation_modes_keep_pipe_quiet_and_color_policy() {
+fn recommendation_modes_share_grouping_and_color_policy() {
     let outcome = ConfigOutcome::Recommendations(fixture());
-    assert_eq!(
-        rendered(&outcome.lines(OutputStyle::plain()), OutputStyle::plain()),
-        "pipe output retained\n"
-    );
+    let plain = OutputStyle::plain();
+    let expected = include_str!("recommendation_output.snapshot");
+    assert_eq!(rendered(&outcome.lines(plain), plain), expected);
     let terminal = OutputStyle {
         terminal: true,
-        ..OutputStyle::plain()
+        ..plain
     };
-    let normal = rendered(&outcome.lines(terminal), terminal);
-    assert!(!normal.contains('\u{1b}'));
+    assert_eq!(rendered(&outcome.lines(terminal), terminal), expected);
     let color = OutputStyle {
         color: true,
         ..terminal
@@ -193,24 +211,26 @@ fn recommendation_modes_keep_pipe_quiet_and_color_policy() {
         glyphs: false,
         ..terminal
     };
-    let tagged = rendered(&outcome.lines(tags), tags);
-    assert!(tagged.contains("[hint] Config recommendations:\n"));
-    assert!(tagged.contains("    [warn] executable unavailable:"));
-    assert!(!tagged.contains('🚨'));
-    let quiet = OutputStyle {
-        verbosity: Verbosity::Quiet,
-        ..terminal
-    };
-    let lines = outcome.lines(quiet);
-    let last = lines
-        .iter()
-        .rev()
-        .find(|line| line.glyph().is_some_and(|glyph| glyph != Glyph::Hint))
-        .expect("quiet outcome");
     assert_eq!(
-        last.render(quiet),
-        "🚨 java: executable unavailable: jdtls; install it for this project and rerun rift config recommend"
+        rendered(&outcome.lines(tags), tags),
+        expected
+            .replace("🔍", "[info]")
+            .replace("💡", "[hint]")
+            .replace("🚨", "[warn]")
     );
+    let grouped = expected
+        .split_once("💡 Config recommendations:")
+        .expect("grouped output")
+        .1;
+    let quiet_expected = format!("💡 Config recommendations:{grouped}");
+    for terminal in [true, false] {
+        let quiet = OutputStyle {
+            terminal,
+            verbosity: Verbosity::Quiet,
+            ..plain
+        };
+        assert_eq!(rendered(&outcome.quiet_lines(quiet), quiet), quiet_expected);
+    }
 }
 
 #[test]
@@ -219,5 +239,21 @@ fn configured_recommendations_have_no_hint_heading() {
     for item in &mut recommendations.items {
         item.status = LspRecommendationStatus::Configured;
     }
-    assert!(grouped_recommendation_lines(&recommendations.items, OutputStyle::plain()).is_empty());
+    let style = OutputStyle::plain();
+    assert_eq!(
+        rendered(
+            &grouped_recommendation_lines(&recommendations.items, style),
+            style
+        ),
+        ""
+    );
+    let quiet = OutputStyle {
+        verbosity: Verbosity::Quiet,
+        ..style
+    };
+    let outcome = ConfigOutcome::Recommendations(recommendations);
+    assert_eq!(
+        rendered(&outcome.quiet_lines(quiet), quiet),
+        "🔍 10 language servers recommended for /work/project\n"
+    );
 }

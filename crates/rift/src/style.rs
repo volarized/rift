@@ -76,7 +76,6 @@ pub(crate) struct OutputStyle {
 
 impl OutputStyle {
     /// A style with no color, emoji glyphs, and no redraws, as a pipe reads it.
-    #[cfg(test)]
     pub(crate) const fn plain() -> Self {
         Self {
             color: false,
@@ -616,9 +615,13 @@ impl StatusLine {
 
 /// A completed command's outcome, as status lines and as the `--json` document.
 pub(crate) trait Report {
-    /// The outcome's stdout lines as `style` shows them. `--quiet` prints the last one led
-    /// by a glyph other than the hint glyph.
+    /// The outcome's stdout lines as `style` shows them.
     fn lines(&self, style: OutputStyle) -> Vec<StatusLine>;
+
+    /// The outcome under `--quiet`; most commands keep only their final status.
+    fn quiet_lines(&self, style: OutputStyle) -> Vec<StatusLine> {
+        quiet(self.lines(style))
+    }
 
     /// Lines `--verbose` adds after the outcome: facts the outcome carries that its lines
     /// leave out.
@@ -670,7 +673,7 @@ impl Output {
     }
 
     /// Writes a completed command's outcome on stdout: one JSON document whose first
-    /// member is `command`, or the outcome's lines, only the last one under `--quiet`.
+    /// member is `command`, or the outcome's normal, quiet, or verbose lines.
     pub(crate) fn report(&self, command: &str, outcome: &dyn Report) {
         match self.stdout.format {
             Format::Json => {
@@ -683,12 +686,15 @@ impl Output {
                 self.write_text(Stream::Stdout, &format!("{document}\n"));
             }
             Format::Human => {
-                let mut lines = outcome.lines(self.stdout);
-                match self.stdout.verbosity {
-                    Verbosity::Quiet => lines = quiet(lines),
-                    Verbosity::Verbose => lines.extend(outcome.details()),
-                    Verbosity::Normal => {}
-                }
+                let lines = match self.stdout.verbosity {
+                    Verbosity::Quiet => outcome.quiet_lines(self.stdout),
+                    Verbosity::Verbose => {
+                        let mut lines = outcome.lines(self.stdout);
+                        lines.extend(outcome.details());
+                        lines
+                    }
+                    Verbosity::Normal => outcome.lines(self.stdout),
+                };
                 self.write(Stream::Stdout, &lines);
             }
         }
