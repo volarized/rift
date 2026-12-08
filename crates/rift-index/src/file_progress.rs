@@ -48,8 +48,9 @@ struct StepCount {
 /// in files of the total, never less than an earlier reading, so the count only grows
 /// and ends at the total once [`Self::finish`] runs.
 ///
-/// Every access is `Relaxed`: the values are read for display, and no other memory is
-/// published through them.
+/// The counts are `Relaxed`: they are read for display, and no other memory is published
+/// through them. A step's start is stored with `Release` after its total and loaded with
+/// `Acquire`, so a reader never sees a started step without the total it started with.
 #[derive(Debug, Default)]
 pub struct FileProgress {
     files: AtomicU64,
@@ -74,7 +75,13 @@ impl FileProgress {
     pub fn grow(&self, step: WriteStep, files: usize) {
         let count = &self.steps[step.index()];
         count.total.fetch_add(wide(files), Ordering::Relaxed);
-        count.started.store(true, Ordering::Relaxed);
+        // Release after the add, so a reader that sees the step started sees its total.
+        count.started.store(true, Ordering::Release);
+    }
+
+    /// Starts `step` over no file: the step had nothing to write, so it holds its share.
+    pub fn skip(&self, step: WriteStep) {
+        self.grow(step, 0);
     }
 
     /// Adds `files` to the files `step` finished.
@@ -101,7 +108,7 @@ impl FileProgress {
             .steps
             .iter()
             .map(|count| {
-                if !count.started.load(Ordering::Relaxed) {
+                if !count.started.load(Ordering::Acquire) {
                     return 0;
                 }
                 let total = u128::from(count.total.load(Ordering::Relaxed));

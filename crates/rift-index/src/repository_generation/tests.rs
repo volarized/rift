@@ -1369,6 +1369,25 @@ fn a_publication_counts_each_written_path_before_its_transaction_commits() -> Te
         Some((1, 4)),
         "each written path counts inside the transaction"
     );
+    let again = std::sync::Arc::new(crate::FileProgress::over(4));
+    let second = view(tmp.path(), "p")?
+        .head()?
+        .ok_or("the second publication is the head")?;
+    view(tmp.path(), "p")?
+        .with_files(std::sync::Arc::clone(&again), crate::WriteStep::Rows)
+        .publish_with(
+            Some(second.id),
+            Some(first.id),
+            "second",
+            None,
+            &changes,
+            |_, _| Ok(()),
+        )?;
+    assert_eq!(
+        again.read(),
+        (1, 4),
+        "a publication already current writes no row and finishes its step"
+    );
     Ok(())
 }
 

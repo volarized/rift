@@ -51,10 +51,12 @@ impl WorkspaceIndex {
         (files_written, cancelled): (&crate::FileProgress, &dyn Fn() -> bool),
     ) -> Result<(), RiftError> {
         if !cache.has_repository() {
+            files_written.skip(crate::WriteStep::Syntax);
             return Ok(());
         }
         let repository = Repository::open(self.root())?;
         let Some(head) = repository.default_branch_head()? else {
+            files_written.skip(crate::WriteStep::Syntax);
             return Ok(());
         };
         let bounds = self.limits();
@@ -575,10 +577,12 @@ mod tests {
         let cache = crate::WorkspaceContentCache::default().for_workspace(root)?;
         let files = crate::FileProgress::over(4);
         index.seed_repository_syntax(&visibility, 2, &cache, (&files, &|| false))?;
-        files.grow(crate::WriteStep::Generations, 0);
-        files.grow(crate::WriteStep::Artifacts, 0);
-        files.grow(crate::WriteStep::Rows, 0);
-        assert_eq!(files.read(), (4, 4), "every selected file is written");
+        // The seed is one of four write steps, so finishing it moves a quarter of each file.
+        assert_eq!(
+            files.read(),
+            (1, 4),
+            "the seed writes every file it selects"
+        );
         let provider =
             rift_syntax::registry::provider_for_extension("rs").ok_or("Rust provider")?;
         for (source, saved) in [(oldest, false), (previous, true), (latest, true)] {

@@ -14,13 +14,17 @@ struct File<'a> {
 
 struct Delta<'a> {
     paths: BTreeMap<&'a str, File<'a>>,
+    /// Paths that carry a file, so the write writes rows for them.
+    payloads: usize,
     files: Option<(&'a crate::FileProgress, crate::WriteStep)>,
 }
 
 impl<'a> Delta<'a> {
     fn new(view: &'a RepositoryView, changes: &[GenerationChange<'a>]) -> Result<Self, RiftError> {
         let mut paths = BTreeMap::new();
+        let mut payloads = 0;
         for change in changes {
+            payloads += usize::from(change.file.is_some());
             let file = File {
                 source: change.file.map(|file| file.source_digest),
                 payload: change.file,
@@ -33,14 +37,20 @@ impl<'a> Delta<'a> {
                 ));
             }
         }
-        let files = view.files();
-        if let Some((files, step)) = files {
-            files.grow(
-                step,
-                paths.values().filter(|file| file.payload.is_some()).count(),
-            );
+        Ok(Self {
+            paths,
+            payloads,
+            files: view.files(),
+        })
+    }
+
+    /// Starts this delta's step once its transaction ended. A transaction that wrote the
+    /// delta already counted its paths; one that found the publication current wrote none,
+    /// so the step holds no file to write.
+    fn settled(&self) {
+        if let Some((files, step)) = self.files {
+            files.grow(step, 0);
         }
-        Ok(Self { paths, files })
     }
 
     /// Writes this delta's rows and answers the change in lexical units it makes against
@@ -51,6 +61,11 @@ impl<'a> Delta<'a> {
         generation: i64,
         base: Option<i64>,
     ) -> rusqlite::Result<i64> {
+        // The step covers these paths once the transaction writes them, so a publication
+        // that returns early covers none.
+        if let Some((files, step)) = self.files {
+            files.grow(step, self.payloads);
+        }
         rift_tracing::traced!(
             component = "index",
             operation = "index.repository_payload_write",
@@ -174,7 +189,7 @@ impl RepositoryView {
         apply: impl FnOnce(&Transaction<'_>, i64) -> rusqlite::Result<()>,
     ) -> Result<PublishResult, RiftError> {
         let delta = Delta::new(self, changes)?;
-        self.transaction("publish checkout generation", |tx| {
+        let published = self.transaction("publish checkout generation", |tx| {
             let current = self.current(tx)?;
             if let Some(head) = &current {
                 // A revision names one publication, so a head with the same revision, parent
@@ -215,7 +230,9 @@ impl RepositoryView {
                 params![self.scope, self.registration, generation.id],
             )?;
             Ok(PublishResult::Published(generation))
-        })
+        });
+        delta.settled();
+        published
     }
 
     /// The head a publication with no change over it renames instead of adding a row:
@@ -260,7 +277,7 @@ impl RepositoryView {
             return Ok(head);
         }
         let delta = Delta::new(self, changes)?;
-        self.transaction("publish commit generation", |tx| {
+        let published = self.transaction("publish commit generation", |tx| {
             if let Some(head) = self.committed(tx, oid)? {
                 return Ok(head);
             }
@@ -273,7 +290,9 @@ impl RepositoryView {
                 params![self.scope, oid, new.id],
             )?;
             Ok(new)
-        })
+        });
+        delta.settled();
+        published
     }
 
     /// Releases commits outside the retained set for this project and policy. Checkouts

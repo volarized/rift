@@ -3504,6 +3504,10 @@ impl LexicalCommit {
             write: self.write.merged_with(newer.write),
             published: newer.published,
             answers,
+            // One sync runs per workspace at a time: it holds the sync lock
+            // (`index_management::claim_sync`) until it ends, so at most one held write
+            // carries a count. A write merged into it is written by the same transaction
+            // that sync waits for.
             files: newer.files.or(self.files),
         };
         (merged, self.published)
@@ -3839,9 +3843,20 @@ impl LexicalLane {
 
     fn hand(&self, commit: LexicalCommit) -> bool {
         let LexicalCommit {
-            write, published, ..
+            write,
+            published,
+            files,
+            ..
         } = &commit;
+        // A write the lane drops writes nothing: its artifact and row steps hold no file.
+        let nothing_written = || {
+            if let Some(files) = files {
+                files.skip(rift_index::WriteStep::Artifacts);
+                files.skip(rift_index::WriteStep::Rows);
+            }
+        };
         if published.preparation.is_some() {
+            nothing_written();
             return true;
         }
         let tree_revision = published.reads.tree_revision().to_owned();
@@ -3857,6 +3872,8 @@ impl LexicalLane {
             return false;
         }
         if write.is_empty() && backlog.whole_owed.is_none() {
+            drop(backlog);
+            nothing_written();
             return true;
         }
         let released = backlog.hand(commit);
@@ -4215,6 +4232,8 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                 return Ok(());
             }
         }
+        // A store without repository generations derives no static replay facts per file.
+        files.skip(rift_index::WriteStep::Artifacts);
         let change = self
             .derived(write, published, &derivation)
             .await

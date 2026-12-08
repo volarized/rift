@@ -6406,8 +6406,8 @@ fn positive_bound(bound: usize) -> Result<(), RiftError> {
 /// Counts a checkout write that found its generation already published: its artifact and
 /// row steps hold no file to write.
 fn written_already(files: &crate::FileProgress) {
-    files.grow(crate::WriteStep::Artifacts, 0);
-    files.grow(crate::WriteStep::Rows, 0);
+    files.skip(crate::WriteStep::Artifacts);
+    files.skip(crate::WriteStep::Rows);
 }
 
 fn canonical_root(root: &Path) -> Result<PathBuf, RiftError> {
