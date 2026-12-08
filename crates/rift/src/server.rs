@@ -347,10 +347,16 @@ pub(super) enum ServerOutcome {
     Starting { pid: Option<u32> },
     /// The serving server was stopped.
     Stopped,
-    /// A status found no server serving the workspace.
-    NotRunning,
-    /// A stop found no server serving the workspace.
-    NothingToStop,
+    /// A status found no server serving the workspace in `folder`.
+    NotRunning {
+        #[serde(skip)]
+        folder: String,
+    },
+    /// A stop found no server serving the workspace in `folder`.
+    NothingToStop {
+        #[serde(skip)]
+        folder: String,
+    },
     /// A probe found the workspace's server serving at the contained
     /// address, built at the contained version.
     Serving {
@@ -366,6 +372,28 @@ pub(super) enum ServerOutcome {
         stopped: Box<ServerOutcome>,
         started: Box<ServerOutcome>,
     },
+}
+
+/// The line that says no server runs in the workspace folder named `folder`.
+fn not_running_line(folder: &str) -> StatusLine {
+    StatusLine::new(Glyph::Idle)
+        .text("Rift server is not currently running in ")
+        .value(folder)
+        .text(".")
+}
+
+/// The final component of the workspace folder `root`, or `root` itself when it has none.
+fn folder_name(root: &Path) -> String {
+    std::path::absolute(root)
+        .ok()
+        .and_then(|path| {
+            path.components()
+                .next_back()
+                .map(|name| name.as_os_str().to_owned())
+        })
+        .unwrap_or_else(|| root.as_os_str().to_owned())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The loopback address a listening line names.
@@ -413,17 +441,14 @@ impl Report for ServerOutcome {
                     .text(STARTING_TEXT),
             ],
             Self::Stopped => vec![StatusLine::new(Glyph::Stop).text("rift server stopped")],
-            Self::NotRunning => vec![
-                StatusLine::new(Glyph::Idle).text("no rift server is running for this workspace"),
+            Self::NotRunning { folder } => vec![
+                not_running_line(folder),
                 StatusLine::new(Glyph::Hint)
+                    .text("You can start it with ")
                     .command("rift server start")
-                    .text(" starts one; ")
-                    .command("rift mcp")
-                    .text(" starts one on its first request."),
+                    .text("."),
             ],
-            Self::NothingToStop => vec![
-                StatusLine::new(Glyph::Idle).text("no rift server is running for this workspace"),
-            ],
+            Self::NothingToStop { folder } => vec![not_running_line(folder)],
             Self::Serving { port, pid, version } => vec![
                 StatusLine::new(Glyph::Ok)
                     .text("rift server listening on ")
@@ -557,7 +582,9 @@ fn status(root: &Path) -> ServerOutcome {
         ServerPresence::Stale(reason) => ServerOutcome::Stale {
             reason: StaleCause::from(&reason),
         },
-        ServerPresence::Absent => ServerOutcome::NotRunning,
+        ServerPresence::Absent => ServerOutcome::NotRunning {
+            folder: folder_name(root),
+        },
     }
 }
 
@@ -570,7 +597,9 @@ fn repository_state_directory(root: &Path) -> Option<std::path::PathBuf> {
 
 fn repository_status(root: &Path) -> ServerOutcome {
     let Some(state_directory) = repository_state_directory(root) else {
-        return ServerOutcome::NotRunning;
+        return ServerOutcome::NotRunning {
+            folder: folder_name(root),
+        };
     };
     match rift_mcp::probe_state_directory(&state_directory) {
         ServerPresence::Serving(lock) => ServerOutcome::Serving {
@@ -582,13 +611,17 @@ fn repository_status(root: &Path) -> ServerOutcome {
         ServerPresence::Stale(reason) => ServerOutcome::Stale {
             reason: StaleCause::from(&reason),
         },
-        ServerPresence::Absent => ServerOutcome::NotRunning,
+        ServerPresence::Absent => ServerOutcome::NotRunning {
+            folder: folder_name(root),
+        },
     }
 }
 
 async fn stop_repository(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftError> {
     let Some(state_directory) = repository_state_directory(root) else {
-        return Ok(ServerOutcome::NothingToStop);
+        return Ok(ServerOutcome::NothingToStop {
+            folder: folder_name(root),
+        });
     };
     let lock = match rift_mcp::probe_state_directory(&state_directory) {
         ServerPresence::Serving(lock) => *lock,
@@ -615,7 +648,9 @@ async fn stop_repository(root: &Path, attempt_count: u32) -> Result<ServerOutcom
             return Ok(ServerOutcome::Stopped);
         }
         ServerPresence::Stale(_) | ServerPresence::Absent => {
-            return Ok(ServerOutcome::NothingToStop);
+            return Ok(ServerOutcome::NothingToStop {
+                folder: folder_name(root),
+            });
         }
     };
     let mut process = ProcessExit::open(lock.pid);
@@ -1636,9 +1671,15 @@ async fn stop(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftErro
         }
         ServerPresence::Stale(_) => {
             discard_stale_document(root);
-            return Ok(ServerOutcome::NothingToStop);
+            return Ok(ServerOutcome::NothingToStop {
+                folder: folder_name(root),
+            });
         }
-        ServerPresence::Absent => return Ok(ServerOutcome::NothingToStop),
+        ServerPresence::Absent => {
+            return Ok(ServerOutcome::NothingToStop {
+                folder: folder_name(root),
+            });
+        }
     };
     let mut process = ProcessExit::open(lock.pid);
     let stopped = match request_stop(&lock).await {
@@ -2748,8 +2789,12 @@ mod tests {
             ServerOutcome::Starting { pid: Some(2) },
             ServerOutcome::Starting { pid: None },
             ServerOutcome::Stopped,
-            ServerOutcome::NotRunning,
-            ServerOutcome::NothingToStop,
+            ServerOutcome::NotRunning {
+                folder: "app".to_owned(),
+            },
+            ServerOutcome::NothingToStop {
+                folder: "app".to_owned(),
+            },
             ServerOutcome::Serving {
                 port: 1,
                 pid: 2,
@@ -2784,7 +2829,10 @@ mod tests {
             })
         );
         assert_eq!(
-            ServerOutcome::NothingToStop.json(),
+            ServerOutcome::NothingToStop {
+                folder: "app".to_owned()
+            }
+            .json(),
             serde_json::json!({ "outcome": "nothing_to_stop" })
         );
         assert_eq!(
@@ -2875,13 +2923,17 @@ mod tests {
         );
         assert_eq!(printed(&ServerOutcome::Stopped), "🛑 rift server stopped");
         assert_eq!(
-            printed(&ServerOutcome::NotRunning),
-            "💤 no rift server is running for this workspace\n\
-             💡 rift server start starts one; rift mcp starts one on its first request."
+            printed(&ServerOutcome::NotRunning {
+                folder: "app".to_owned()
+            }),
+            "💤 Rift server is not currently running in app.\n\
+             💡 You can start it with rift server start."
         );
         assert_eq!(
-            printed(&ServerOutcome::NothingToStop),
-            "💤 no rift server is running for this workspace"
+            printed(&ServerOutcome::NothingToStop {
+                folder: "app".to_owned()
+            }),
+            "💤 Rift server is not currently running in app."
         );
         assert_eq!(
             printed(&ServerOutcome::Restarted {
@@ -3011,7 +3063,16 @@ mod tests {
     #[test]
     fn status_reports_an_empty_workspace_as_not_running() {
         let directory = tempfile::tempdir().expect("workspace fixture must build");
-        assert_eq!(status(directory.path()), ServerOutcome::NotRunning);
+        let folder = directory
+            .path()
+            .file_name()
+            .expect("a temporary folder has a name")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            status(directory.path()),
+            ServerOutcome::NotRunning { folder }
+        );
     }
 
     #[test]

@@ -367,10 +367,9 @@ impl Listing {
         lines.push(StatusLine::bare());
         lines.push(
             StatusLine::new(Glyph::Hint)
+                .text("To stop a specific server, use ")
                 .command("rift server stop")
-                .text(" in a workspace stops its server; ")
-                .command("rift server status")
-                .text(" shows one."),
+                .text(" in the workspace folder."),
         );
         lines
     }

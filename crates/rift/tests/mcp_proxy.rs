@@ -1806,6 +1806,29 @@ async fn a_spawned_server_that_cannot_bind_its_port_refuses_with_redacted_stderr
     Ok(())
 }
 
+/// An MCP client starts `rift mcp` without `RUST_LOG`, and the proxy's stderr is the log that
+/// client keeps: its lifecycle `info` lines stay there by default.
+#[tokio::test]
+async fn proxy_stderr_keeps_lifecycle_lines_without_rust_log() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = FailureWindow::begin(root);
+
+    let (client, stderr) = harness::relayed_proxy_client_without_rust_log(root).await?;
+    assert_beacon(&beacon_lookup(&client).await?);
+    client.cancel().await?;
+
+    let stderr = stderr.text().await?;
+    assert!(
+        stderr.contains("MCP proxy ready"),
+        "{}",
+        harness::bounded_tail(&stderr)
+    );
+    failure_window.passed();
+    Ok(())
+}
+
 #[tokio::test]
 async fn proxy_stderr_carries_lifecycle_lines_and_never_the_token() -> TestResult {
     let directory = workspace()?;

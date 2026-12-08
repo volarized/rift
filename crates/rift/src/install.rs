@@ -1,632 +1,1150 @@
-//! `rift install claude` writes and removes the Claude Code skill and the
-//! `rift` server entry in the project's `.mcp.json`.
+//! `rift install skill` and `rift install mcp` write the Rift skill and the
+//! `rift` MCP server entry where each coding agent reads them.
 //!
-//! The skill is written by [`crate::skill::write_skill`], the writer
-//! `rift skill install` uses too. [`merge_mcp_entry`] merges the server entry
-//! in memory; the filesystem shell writes files atomically.
+//! [`Agent`] carries every agent's project locations as data: its skills folder
+//! and its MCP configuration file with that file's [`McpFormat`]. The merge of
+//! the `rift` entry is pure and planned for every target before any file is
+//! written, so a refused document leaves no partial install.
 
 use std::error::Error as StdError;
-use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use clap::Subcommand;
 use rift_error::{RiftError, errors};
-use rift_mcp::skill::SKILL_NAME;
+use rift_mcp::skill::{SKILL_NAME, TOOLS_REFERENCE_FILE};
+use serde_json::{Value, json};
 
 use crate::skill::{remove_skill, write_atomic, write_skill};
 use crate::style::{Glyph, OutputStyle, Report, StatusLine};
-use serde_json::{Value, json};
 
-/// Which agent's skill `rift install` generates. A single variant today;
-/// the filesystem shell below is already keyed on it, so a second target is
-/// an added match arm, not a rewrite.
-/// Variants carry no
-/// documentation of their own: clap renders a value's doc comment as
-/// per-value help, which turns the whole command's help into its long form.
+#[derive(Debug, Subcommand)]
+pub(super) enum InstallCommand {
+    /// Write the Rift skill into each agent's skills folder, `.agents/skills` by default.
+    Skill {
+        /// Agents whose skills folder receives the skill, comma-separated.
+        #[arg(long, value_enum, value_delimiter = ',', conflicts_with = "path")]
+        agent: Vec<Agent>,
+        /// A skills folder; the skill lands in its `rift` folder.
+        #[arg(long, value_name = "DIR")]
+        path: Option<PathBuf>,
+        /// Delete the `rift` folder below each skills folder instead of writing it.
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Create or update the `rift` MCP server entry in each agent's configuration, `.mcp.json` by default.
+    Mcp {
+        /// Agents whose MCP configuration receives the entry, comma-separated.
+        #[arg(long, value_enum, value_delimiter = ',', conflicts_with = "path")]
+        agent: Vec<Agent>,
+        /// A `.json` (`mcpServers`), `.toml` (`mcp_servers`), or `.yaml` (Omnigent server) file.
+        #[arg(long, value_name = "FILE")]
+        path: Option<PathBuf>,
+        /// Delete the `rift` entry instead of writing it.
+        #[arg(long)]
+        remove: bool,
+    },
+}
+
+/// A coding agent `rift install` writes for. Variants carry no documentation
+/// of their own: clap renders a value's doc comment as per-value help, which
+/// turns the whole command's help into its long form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub(super) enum InstallTarget {
+pub(super) enum Agent {
     Claude,
+    Codex,
+    Zed,
+    Copilot,
+    Omnigent,
 }
 
-/// Where the generated skill lands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum InstallScope {
-    /// Below the current workspace's `.claude/skills`.
-    Project,
-    /// Below the operator's home directory's `.claude/skills`.
-    User,
+/// Where an agent reads the skill and its MCP servers in a project.
+struct AgentLocations {
+    /// The skills folder; the skill lands in its `rift` folder.
+    skills: &'static str,
+    /// The MCP configuration file.
+    mcp: &'static str,
+    /// The shape of `mcp`.
+    format: McpFormat,
 }
 
-impl fmt::Display for InstallScope {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Project => "project",
-            Self::User => "user",
+impl Agent {
+    const fn locations(self) -> AgentLocations {
+        match self {
+            Self::Claude => AgentLocations {
+                skills: ".claude/skills",
+                mcp: DEFAULT_MCP_FILE,
+                format: McpFormat::Json(JsonShape::McpServers),
+            },
+            Self::Codex => AgentLocations {
+                skills: DEFAULT_SKILLS_DIR,
+                mcp: ".codex/config.toml",
+                format: McpFormat::CodexToml,
+            },
+            Self::Zed => AgentLocations {
+                skills: DEFAULT_SKILLS_DIR,
+                mcp: ".zed/settings.json",
+                format: McpFormat::Json(JsonShape::ZedSettings),
+            },
+            Self::Copilot => AgentLocations {
+                skills: ".github/skills",
+                mcp: DEFAULT_MCP_FILE,
+                format: McpFormat::Json(JsonShape::McpServers),
+            },
+            Self::Omnigent => AgentLocations {
+                skills: DEFAULT_SKILLS_DIR,
+                mcp: OMNIGENT_SERVER_FILE,
+                format: McpFormat::OmnigentYaml,
+            },
+        }
+    }
+}
+
+/// Omnigent's server file for the `rift` entry, below its agent folder.
+const OMNIGENT_SERVER_FILE: &str = "tools/mcp/rift.yaml";
+/// The file that makes a folder an Omnigent agent folder.
+const OMNIGENT_AGENT_CONFIG: &str = "config.yaml";
+
+/// The skills folder `rift install skill` writes without `--agent` or `--path`.
+const DEFAULT_SKILLS_DIR: &str = ".agents/skills";
+/// The MCP configuration `rift install mcp` writes without `--agent` or `--path`.
+const DEFAULT_MCP_FILE: &str = ".mcp.json";
+/// Key of the installed server entry in every configuration shape.
+const MCP_SERVER: &str = "rift";
+/// The command the `rift` entry launches, in every shape.
+const ENTRY_COMMAND: &str = "rift";
+/// The arguments the `rift` entry passes, in every shape.
+const ENTRY_ARGS: [&str; 1] = ["mcp"];
+
+type MergeError = Box<dyn StdError + Send + Sync>;
+
+/// Whether a command writes or removes what it manages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Write,
+    Remove,
+}
+
+impl Change {
+    const fn of(remove: bool) -> Self {
+        if remove { Self::Remove } else { Self::Write }
+    }
+}
+
+/// The JSON configurations: the key that holds the servers, the `rift` entry's
+/// extra members, and whether the file may carry comments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JsonShape {
+    /// Servers under `mcpServers`: `.mcp.json` for Claude Code and Copilot.
+    McpServers,
+    /// Servers under `context_servers`: Zed's settings, which accept comments
+    /// and trailing commas.
+    ZedSettings,
+}
+
+impl JsonShape {
+    const fn container(self) -> &'static str {
+        match self {
+            Self::McpServers => "mcpServers",
+            Self::ZedSettings => "context_servers",
+        }
+    }
+
+    /// The `rift` entry in this shape.
+    fn entry(self) -> Value {
+        match self {
+            Self::McpServers => {
+                json!({"type": "stdio", "command": ENTRY_COMMAND, "args": ENTRY_ARGS})
+            }
+            Self::ZedSettings => json!({"command": ENTRY_COMMAND, "args": ENTRY_ARGS, "env": {}}),
+        }
+    }
+
+    /// Parses `text`, reading Zed's comments and trailing commas.
+    fn parse(self, text: &str) -> Result<Value, MergeError> {
+        if text.trim().is_empty() {
+            return Ok(json!({}));
+        }
+        Ok(match self {
+            Self::McpServers => serde_json::from_str(text)?,
+            Self::ZedSettings => serde_json::from_str(&strip_jsonc(text)?)?,
         })
     }
-}
 
-/// What a completed skill write or removal produces.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub(super) enum SkillOutcome {
-    /// The skill was generated and written.
-    Written { scope: InstallScope, root: PathBuf },
-    /// The generated skill directory was removed.
-    Removed { scope: InstallScope, root: PathBuf },
-}
-
-impl SkillOutcome {
-    fn line(&self) -> StatusLine {
-        match self {
-            Self::Written { scope, root } => StatusLine::new(Glyph::Write)
-                .text(format!(
-                    "wrote the rift Claude Code skill ({scope} scope) to "
-                ))
-                .value(root.display().to_string()),
-            Self::Removed { scope, root } => StatusLine::new(Glyph::Clean)
-                .text(format!(
-                    "removed the rift Claude Code skill ({scope} scope) from "
-                ))
-                .value(root.display().to_string()),
-        }
+    fn merge(self, text: &str, change: Change) -> Result<Merged, MergeError> {
+        let mut config = self.parse(text)?;
+        let Value::Object(root) = &mut config else {
+            return Err(Box::new(McpShape::RootNotObject));
+        };
+        let container = self.container();
+        let action = match change {
+            Change::Remove => match root.get_mut(container) {
+                None => McpAction::Absent,
+                Some(Value::Object(servers)) => {
+                    if servers.remove(MCP_SERVER).is_none() {
+                        McpAction::Absent
+                    } else {
+                        if servers.is_empty() {
+                            root.remove(container);
+                        }
+                        McpAction::Removed
+                    }
+                }
+                Some(_) => return Err(Box::new(McpShape::ServersNotTable(container))),
+            },
+            Change::Write => {
+                let Value::Object(servers) = root.entry(container).or_insert_with(|| json!({}))
+                else {
+                    return Err(Box::new(McpShape::ServersNotTable(container)));
+                };
+                let entry = self.entry();
+                let action = match servers.get(MCP_SERVER) {
+                    None => McpAction::Created,
+                    Some(existing) if *existing == entry => McpAction::Unchanged,
+                    Some(_) => McpAction::Updated,
+                };
+                servers.insert(MCP_SERVER.to_owned(), entry);
+                action
+            }
+        };
+        let mut rendered = format!("{config:#}");
+        rendered.push('\n');
+        Ok(Merged { rendered, action })
     }
 }
 
-/// What a completed `.mcp.json` server entry merge or strip did.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub(super) enum McpOutcome {
-    /// `rift install claude` ran: the `rift` server entry is present;
-    /// `changed` says whether this run added it.
-    Merged { path: PathBuf, changed: bool },
-    /// `rift install claude --remove` ran: the entry is absent; `changed`
-    /// says whether this run removed it.
-    Stripped { path: PathBuf, changed: bool },
+/// `text` without `//` and `/* */` comments and without trailing commas before
+/// `}` or `]`, outside strings: the JSON Zed reads, as strict JSON.
+///
+/// # Errors
+///
+/// Returns [`McpShape::UnclosedComment`] when a `/*` comment never closes.
+fn strip_jsonc(text: &str) -> Result<String, McpShape> {
+    let mut stripped = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(character) = chars.next() {
+        if in_string {
+            stripped.push(character);
+            match character {
+                '\\' => stripped.extend(chars.next()),
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (character, chars.peek()) {
+            ('"', _) => {
+                in_string = true;
+                stripped.push(character);
+            }
+            ('/', Some('/')) => {
+                for skipped in chars.by_ref() {
+                    if skipped == '\n' {
+                        stripped.push('\n');
+                        break;
+                    }
+                }
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut previous = '\0';
+                let mut closed = false;
+                for skipped in chars.by_ref() {
+                    if previous == '*' && skipped == '/' {
+                        closed = true;
+                        break;
+                    }
+                    previous = skipped;
+                }
+                if !closed {
+                    return Err(McpShape::UnclosedComment);
+                }
+                stripped.push(' ');
+            }
+            _ => stripped.push(character),
+        }
+    }
+    Ok(drop_trailing_commas(&stripped))
 }
 
-impl McpOutcome {
-    fn line(&self) -> StatusLine {
-        match self {
-            Self::Merged {
-                path,
-                changed: true,
-            } => StatusLine::new(Glyph::Write)
-                .text("wrote the rift MCP server entry to ")
-                .value(path.display().to_string()),
-            Self::Merged {
-                path,
-                changed: false,
-            } => StatusLine::new(Glyph::Idle)
-                .text("the rift MCP server entry is already in ")
-                .value(path.display().to_string()),
-            Self::Stripped {
-                path,
-                changed: true,
-            } => StatusLine::new(Glyph::Clean)
-                .text("removed the rift MCP server entry from ")
-                .value(path.display().to_string()),
-            Self::Stripped {
-                path,
-                changed: false,
-            } => StatusLine::new(Glyph::Idle)
-                .text("no rift MCP server entry to remove from ")
-                .value(path.display().to_string()),
+/// `text` without a comma whose next non-whitespace character, outside
+/// strings, closes an object or array.
+fn drop_trailing_commas(text: &str) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    let mut kept = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut index = 0;
+    while let Some(&character) = characters.get(index) {
+        index += 1;
+        if in_string {
+            kept.push(character);
+            match character {
+                '\\' => kept.extend(characters.get(index).copied().inspect(|_| index += 1)),
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
         }
+        if character == ',' {
+            let next = characters[index..]
+                .iter()
+                .find(|next| !next.is_whitespace());
+            if matches!(next, Some('}' | ']')) {
+                continue;
+            }
+        }
+        if character == '"' {
+            in_string = true;
+        }
+        kept.push(character);
+    }
+    kept
+}
+
+/// The shape of an MCP configuration file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpFormat {
+    /// A JSON configuration.
+    Json(JsonShape),
+    /// TOML with servers under `[mcp_servers]`: Codex's `config.toml`.
+    CodexToml,
+    /// One YAML file per server, `tools/mcp/<name>.yaml` in an Omnigent agent
+    /// folder: the whole file is the `rift` entry, and removing it deletes the file.
+    OmnigentYaml,
+}
+
+impl McpFormat {
+    /// The format `--path` names by its extension.
+    fn of_path(path: &Path) -> Result<Self, RiftError> {
+        match path.extension().and_then(|extension| extension.to_str()) {
+            Some("json") => Ok(Self::Json(JsonShape::McpServers)),
+            Some("toml") => Ok(Self::CodexToml),
+            Some("yaml") => Ok(Self::OmnigentYaml),
+            _ => errors::cli::install_mcp_path_unsupported()
+                .path(path)
+                .fail(),
+        }
+    }
+
+    /// Creates, updates, or strips the `rift` entry in `text`, keeping every
+    /// other key, server, and their order.
+    fn merge(self, text: &str, change: Change) -> Result<Merged, MergeError> {
+        match self {
+            Self::Json(shape) => shape.merge(text, change),
+            Self::CodexToml => merge_toml(text, change),
+            Self::OmnigentYaml => merge_omnigent(text, change),
+        }
+    }
+
+    /// Whether the file holds the `rift` entry alone, so removing the entry
+    /// deletes the file.
+    const fn is_entry_file(self) -> bool {
+        matches!(self, Self::OmnigentYaml)
     }
 }
 
-/// The skill outcome and the project's `.mcp.json` server entry outcome.
-/// The user scope has no `.mcp.json` and prints no entry line.
+/// The `rift` entry as an Omnigent `tools/mcp/rift.yaml` server file.
+const OMNIGENT_ENTRY: &str = "name: rift\ntransport: stdio\ncommand: rift\nargs:\n  - mcp\n";
+
+/// Writes or deletes Omnigent's `rift` server file. The file is the entry, so
+/// a stale `rift` entry is replaced whole; a file that does not name the `rift`
+/// server is refused.
+fn merge_omnigent(text: &str, change: Change) -> Result<Merged, MergeError> {
+    if !text.is_empty() && omnigent_server_name(text) != Some(MCP_SERVER) {
+        return Err(McpShape::NotRiftServer.into());
+    }
+    let action = match change {
+        Change::Write if text == OMNIGENT_ENTRY => McpAction::Unchanged,
+        Change::Write if text.is_empty() => McpAction::Created,
+        Change::Write => McpAction::Updated,
+        Change::Remove if text.is_empty() => McpAction::Absent,
+        Change::Remove => McpAction::Removed,
+    };
+    let rendered = match change {
+        Change::Write => OMNIGENT_ENTRY.to_owned(),
+        Change::Remove => String::new(),
+    };
+    Ok(Merged { rendered, action })
+}
+
+/// The top-level `name` of an Omnigent server file in block style, with its
+/// quotes and trailing comment stripped. `None` unless exactly one unindented
+/// `name:` key exists, so a flow mapping or another document shape is refused.
+fn omnigent_server_name(text: &str) -> Option<&str> {
+    let mut names = text.lines().filter_map(|line| line.strip_prefix("name:"));
+    let value = names.next()?;
+    // Omnigent keeps the last of repeated keys; a second `name:` is refused
+    // rather than read differently.
+    if names.next().is_some() || !value.is_empty() && !value.starts_with([' ', '\t']) {
+        return None;
+    }
+    let value = value.split(" #").next().unwrap_or(value).trim();
+    let unquoted = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|value| value.strip_suffix('\''))
+        });
+    Some(unquoted.unwrap_or(value))
+}
+
+/// The merged text of a configuration file and what the merge did.
+#[derive(Debug)]
+struct Merged {
+    rendered: String,
+    action: McpAction,
+}
+
+/// Key of the servers table in Codex's `config.toml`.
+const CODEX_CONTAINER: &str = "mcp_servers";
+
+/// The `rift` entry as a Codex TOML table.
+fn toml_entry() -> toml_edit::Table {
+    let mut entry = toml_edit::Table::new();
+    entry.insert("command", toml_edit::value(ENTRY_COMMAND));
+    entry.insert(
+        "args",
+        toml_edit::value(toml_edit::Array::from_iter(ENTRY_ARGS)),
+    );
+    entry
+}
+
+/// Whether a TOML `rift` entry carries exactly the entry's command and arguments.
+fn toml_entry_is_current(entry: &toml_edit::Item) -> bool {
+    entry.as_table_like().is_some_and(|entry| {
+        entry.len() == 2
+            && entry.get("command").and_then(toml_edit::Item::as_str) == Some(ENTRY_COMMAND)
+            && entry
+                .get("args")
+                .and_then(toml_edit::Item::as_array)
+                .is_some_and(|args| {
+                    args.iter()
+                        .map(toml_edit::Value::as_str)
+                        .eq(ENTRY_ARGS.map(Some))
+                })
+    })
+}
+
+/// Creates, updates, or strips `[mcp_servers.rift]` in a Codex `config.toml`,
+/// keeping the document's other tables, comments, and formatting.
+fn merge_toml(text: &str, change: Change) -> Result<Merged, MergeError> {
+    let mut document: toml_edit::DocumentMut = text.parse()?;
+    let action = match change {
+        Change::Remove => match document.get_mut(CODEX_CONTAINER) {
+            None => McpAction::Absent,
+            Some(item) => {
+                let servers = item
+                    .as_table_like_mut()
+                    .ok_or(McpShape::ServersNotTable(CODEX_CONTAINER))?;
+                if servers.remove(MCP_SERVER).is_none() {
+                    McpAction::Absent
+                } else {
+                    if servers.is_empty() {
+                        document.remove(CODEX_CONTAINER);
+                    }
+                    McpAction::Removed
+                }
+            }
+        },
+        Change::Write => {
+            let servers = document
+                .entry(CODEX_CONTAINER)
+                .or_insert_with(|| {
+                    let mut table = toml_edit::Table::new();
+                    table.set_implicit(true);
+                    toml_edit::Item::Table(table)
+                })
+                .as_table_like_mut()
+                .ok_or(McpShape::ServersNotTable(CODEX_CONTAINER))?;
+            match servers.get(MCP_SERVER) {
+                Some(existing) if toml_entry_is_current(existing) => McpAction::Unchanged,
+                existing => {
+                    let action = if existing.is_some() {
+                        McpAction::Updated
+                    } else {
+                        McpAction::Created
+                    };
+                    servers.insert(MCP_SERVER, toml_edit::Item::Table(toml_entry()));
+                    action
+                }
+            }
+        }
+    };
+    Ok(Merged {
+        rendered: document.to_string(),
+        action,
+    })
+}
+
+/// Why an existing configuration could not carry the server entry.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct InstallOutcome {
-    skill: SkillOutcome,
-    mcp: Option<McpOutcome>,
+enum McpShape {
+    /// The JSON document's top level is not an object.
+    RootNotObject,
+    /// The servers key exists and is not an object or table.
+    ServersNotTable(&'static str),
+    /// A `/*` comment never closes.
+    UnclosedComment,
+    /// An Omnigent server file without exactly one top-level `name: rift`.
+    NotRiftServer,
+}
+
+impl fmt::Display for McpShape {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RootNotObject => {
+                formatter.write_str("the document's top level is not a JSON object")
+            }
+            Self::ServersNotTable(key) => write!(formatter, "the `{key}` key is not an object"),
+            Self::UnclosedComment => formatter.write_str("a `/*` comment never closes"),
+            Self::NotRiftServer => {
+                formatter.write_str("the file does not carry exactly one top-level `name: rift`")
+            }
+        }
+    }
+}
+
+impl StdError for McpShape {}
+
+/// What `rift install skill` did to its skills folders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SkillAction {
+    /// The skill was generated and written.
+    Written,
+    /// The `rift` folder was removed.
+    Removed,
+}
+
+/// `rift install skill --json`: each `rift` skill folder written or removed.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct SkillOutcome {
+    action: SkillAction,
+    /// Each `rift` folder, as [`shown`] renders it.
+    roots: Vec<String>,
+}
+
+/// What `rift install mcp` did to one configuration file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum McpAction {
+    /// The file carried no `rift` entry; the entry was added.
+    Created,
+    /// A different `rift` entry was replaced.
+    Updated,
+    /// The `rift` entry was already current.
+    Unchanged,
+    /// The `rift` entry was removed.
+    Removed,
+    /// The file carried no `rift` entry to remove.
+    Absent,
+}
+
+impl McpAction {
+    /// Whether the file's text changes.
+    const fn changes_file(self) -> bool {
+        matches!(self, Self::Created | Self::Updated | Self::Removed)
+    }
+}
+
+/// One configuration file `rift install mcp` handled.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct McpFile {
+    /// The configuration file as named, as [`shown`] renders it.
+    path: String,
+    action: McpAction,
+}
+
+/// `rift install mcp --json`: each configuration file and what happened to its `rift` entry.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct McpOutcome {
+    files: Vec<McpFile>,
+}
+
+/// What a completed `rift install` command produces.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum InstallOutcome {
+    Skill(SkillOutcome),
+    Mcp(McpOutcome),
 }
 
 impl Report for InstallOutcome {
     fn lines(&self, _style: OutputStyle) -> Vec<StatusLine> {
-        let mut lines = vec![self.skill.line()];
-        lines.extend(self.mcp.as_ref().map(McpOutcome::line));
-        if let SkillOutcome::Written {
-            scope: InstallScope::Project,
-            ..
-        } = self.skill
-        {
-            lines.push(
-                StatusLine::new(Glyph::Ok)
-                    .text("Claude Code reads the rift skill in this workspace."),
-            );
+        match self {
+            Self::Skill(outcome) => {
+                let (glyph, text) = match outcome.action {
+                    SkillAction::Written => (Glyph::Write, "wrote the rift skill to "),
+                    SkillAction::Removed => (Glyph::Clean, "removed the rift skill from "),
+                };
+                outcome
+                    .roots
+                    .iter()
+                    .map(|root| StatusLine::new(glyph).text(text).value(root.clone()))
+                    .collect()
+            }
+            Self::Mcp(outcome) => outcome
+                .files
+                .iter()
+                .map(|file| {
+                    let (glyph, text) = match file.action {
+                        McpAction::Created => (Glyph::Write, "wrote the rift MCP server entry to "),
+                        McpAction::Updated => {
+                            (Glyph::Write, "updated the rift MCP server entry in ")
+                        }
+                        McpAction::Unchanged => {
+                            (Glyph::Idle, "the rift MCP server entry is current in ")
+                        }
+                        McpAction::Removed => {
+                            (Glyph::Clean, "removed the rift MCP server entry from ")
+                        }
+                        McpAction::Absent => {
+                            (Glyph::Idle, "no rift MCP server entry to remove from ")
+                        }
+                    };
+                    StatusLine::new(glyph).text(text).value(file.path.clone())
+                })
+                .collect(),
         }
-        lines
     }
 
-    fn json(&self) -> serde_json::Value {
-        serde_json::to_value(InstallDocument {
-            skill: self.skill.clone(),
-            mcp: self.mcp.clone(),
-        })
+    fn json(&self) -> Value {
+        match self {
+            Self::Skill(outcome) => serde_json::to_value(outcome),
+            Self::Mcp(outcome) => serde_json::to_value(outcome),
+        }
         .unwrap_or_default()
     }
 }
 
-/// `rift install --json`: the skill outcome and, for the project scope,
-/// the `.mcp.json` server entry outcome under `mcp`.
-#[derive(serde::Serialize, schemars::JsonSchema)]
-pub(crate) struct InstallDocument {
-    #[serde(flatten)]
-    skill: SkillOutcome,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mcp: Option<McpOutcome>,
-}
-
-/// Runs one `rift install` command against the current directory's workspace.
+/// Runs one `rift install` command against the current directory.
 ///
 /// # Errors
 ///
-/// Returns [`RiftError`] when `--user` cannot resolve a home directory,
-/// the served tool surface no longer carries a tool the decision table
-/// names, `.mcp.json` cannot be read as a JSON object, or the generated
-/// skill or server entry could not be written or removed.
-pub(super) fn run(
-    target: InstallTarget,
-    user: bool,
-    remove: bool,
-) -> Result<InstallOutcome, RiftError> {
-    let InstallTarget::Claude = target;
-    let scope = if user {
-        InstallScope::User
-    } else {
-        InstallScope::Project
-    };
-    let scope_root = resolve_scope_root(scope)?;
-    let mcp_plan = match scope {
-        InstallScope::Project => Some(plan_mcp_entry(scope_root.join(MCP_FILE), remove)?),
-        InstallScope::User => None,
-    };
-    let mcp = mcp_plan
-        .map(|plan| apply_mcp_entry(plan, remove))
-        .transpose()?;
-    let skill_root = scope_root.join(".claude").join("skills").join(SKILL_NAME);
-    let skill = if remove {
-        remove_skill(&skill_root)?;
-        SkillOutcome::Removed {
-            scope,
-            root: skill_root,
-        }
-    } else {
-        write_skill(&skill_root)?;
-        SkillOutcome::Written {
-            scope,
-            root: skill_root,
-        }
-    };
-    Ok(InstallOutcome { skill, mcp })
-}
-
-/// The scope's root directory, before `.claude/skills/rift` is appended.
-///
-/// The project scope resolves to `.` the same way `rift server` and
-/// `rift mcp` resolve the workspace root: unvalidated, since the write
-/// below creates whatever is missing.
-fn resolve_scope_root(scope: InstallScope) -> Result<PathBuf, RiftError> {
-    match scope {
-        InstallScope::Project => Ok(Path::new(".").to_path_buf()),
-        InstallScope::User => match home_directory(&|name| std::env::var_os(name)) {
-            Some(path) => Ok(path),
-            None => errors::cli::install_home_unresolved()
-                .checked("HOME, USERPROFILE")
-                .fail(),
-        },
+/// Returns [`RiftError`] when the served tool surface no longer carries a tool
+/// the skill names, `--path` names an unsupported configuration file, an
+/// existing configuration cannot be merged into, or a file could not be
+/// written or removed.
+pub(super) fn run(command: InstallCommand) -> Result<InstallOutcome, RiftError> {
+    match command {
+        InstallCommand::Skill {
+            agent,
+            path,
+            remove,
+        } => install_skill(&agent, path, Change::of(remove)).map(InstallOutcome::Skill),
+        InstallCommand::Mcp {
+            agent,
+            path,
+            remove,
+        } => install_mcp(&agent, path, Change::of(remove)).map(InstallOutcome::Mcp),
     }
 }
 
-/// The operator's home directory: `HOME` first, `USERPROFILE` (Windows)
-/// second. An empty value counts as unset. The lookup is injected so a test
-/// exercises the fallback without mutating the process environment.
-fn home_directory(lookup: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let set = |name: &str| lookup(name).filter(|value| !value.is_empty());
-    set("HOME")
-        .or_else(|| set("USERPROFILE"))
-        .map(PathBuf::from)
+/// `path` with its components joined by `/` on every OS, so a folder literal
+/// joined with [`Path::join`] prints one separator on Windows too.
+fn shown(path: &Path) -> String {
+    let mut rendered = String::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => rendered.push_str(&prefix.as_os_str().to_string_lossy()),
+            Component::RootDir => rendered.push('/'),
+            Component::CurDir | Component::ParentDir | Component::Normal(_) => {
+                if !rendered.is_empty() && !rendered.ends_with('/') {
+                    rendered.push('/');
+                }
+                rendered.push_str(&component.as_os_str().to_string_lossy());
+            }
+        }
+    }
+    rendered
 }
 
-/// Why an existing `.mcp.json` document could not carry the server entry.
-#[derive(Debug, PartialEq, Eq)]
-enum SettingsShape {
-    /// The document's top level is not a JSON object.
-    RootNotObject,
-    /// `mcpServers` exists and is not a JSON object.
-    McpServersNotObject,
+/// Each distinct item of `items`, in first-seen order.
+fn distinct<T: PartialEq>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+    let mut seen = Vec::new();
+    for item in items {
+        if !seen.contains(&item) {
+            seen.push(item);
+        }
+    }
+    seen
 }
 
-impl fmt::Display for SettingsShape {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::RootNotObject => "the document's top level is not a JSON object",
-            Self::McpServersNotObject => "the `mcpServers` key is not a JSON object",
-        })
+/// The folder a target must resolve inside: the canonical current directory
+/// for `--agent` and default targets, the canonical parent of an explicit `--path`.
+fn allowed_root(explicit: Option<&Path>) -> Result<PathBuf, RiftError> {
+    let base = explicit.map_or(Path::new("."), parent_or_current);
+    resolve(base).map_err(|source| {
+        errors::cli::install_write_failed()
+            .path(base)
+            .source(source)
+            .error()
+    })
+}
+
+/// `path`'s parent, or `.` for a bare file name.
+fn parent_or_current(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     }
 }
 
-impl StdError for SettingsShape {}
+/// `path` with every symlink resolved: the nearest existing ancestor is
+/// canonicalized and the missing components are appended to it.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let mut base = path.to_path_buf();
+    let mut missing = Vec::new();
+    while fs::symlink_metadata(&base).is_err() {
+        let Some(name) = base.file_name() else { break };
+        missing.push(name.to_owned());
+        base = parent_or_current(&base).to_path_buf();
+    }
+    let mut resolved = fs::canonicalize(&base)?;
+    resolved.extend(missing.iter().rev());
+    Ok(resolved)
+}
 
-/// Reads a JSON configuration file, treating an absent file as an empty
-/// document to merge into.
-fn read_settings(path: &Path) -> Result<Value, RiftError> {
-    match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str::<Value>(&text).map_err(|source| {
-            errors::cli::install_settings_unparsable()
-                .path(path)
-                .source(source)
-                .error()
-        }),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(json!({})),
-        Err(source) => errors::cli::install_settings_unparsable()
+/// `path` resolved through its symlinks, refused unless it lies inside `allowed`:
+/// a link a repository carries cannot redirect a write to a file outside it.
+fn confined(path: &Path, allowed: &Path) -> Result<PathBuf, RiftError> {
+    let resolved = resolve(path).map_err(|source| {
+        errors::cli::install_write_failed()
             .path(path)
             .source(source)
-            .fail(),
+            .error()
+    })?;
+    if resolved.starts_with(allowed) {
+        Ok(resolved)
+    } else {
+        errors::cli::install_link_outside()
+            .link(path)
+            .target(resolved)
+            .fail()
     }
 }
 
-/// A JSON file read and merged in memory, not yet written: every target is
-/// planned before any is written, so a refused document leaves no partial install.
-struct JsonPlan {
-    path: PathBuf,
-    merged: Value,
-    changed: bool,
-}
-
-impl JsonPlan {
-    /// Writes the merged document, only when the merge changed something - so a
-    /// rerun that changes nothing leaves the file byte-identical, and `--remove`
-    /// on a document that never carried the entry creates no file.
-    fn write(&self) -> Result<(), RiftError> {
-        if self.changed {
-            write_json(&self.path, &self.merged)?;
+fn install_skill(
+    agents: &[Agent],
+    path: Option<PathBuf>,
+    change: Change,
+) -> Result<SkillOutcome, RiftError> {
+    let allowed = allowed_root(path.as_deref())?;
+    let folders = match path {
+        Some(path) => vec![path],
+        None if agents.is_empty() => vec![PathBuf::from(DEFAULT_SKILLS_DIR)],
+        None => agents
+            .iter()
+            .map(|agent| PathBuf::from(agent.locations().skills))
+            .collect(),
+    };
+    let folders = distinct(folders);
+    let resolved = folders
+        .iter()
+        .map(|folder| match change {
+            Change::Write => {
+                let root = confined(&folder.join(SKILL_NAME), &allowed)?;
+                // Every path the writer touches resolves inside, so a link below
+                // the `rift` folder cannot carry a file out either.
+                let references = root.join("references");
+                for written in [
+                    root.join("SKILL.md"),
+                    references.join(TOOLS_REFERENCE_FILE),
+                    references,
+                ] {
+                    confined(&written, &allowed)?;
+                }
+                Ok(root)
+            }
+            // Removing a `rift` link removes the link itself, wherever it points.
+            Change::Remove => Ok(confined(folder, &allowed)?.join(SKILL_NAME)),
+        })
+        .collect::<Result<Vec<_>, RiftError>>()?;
+    for root in &resolved {
+        match change {
+            Change::Write => write_skill(root)?,
+            Change::Remove => remove_skill(root)?,
         }
-        Ok(())
     }
+    let action = match change {
+        Change::Write => SkillAction::Written,
+        Change::Remove => SkillAction::Removed,
+    };
+    let roots = folders
+        .into_iter()
+        .map(|folder| shown(&folder.join(SKILL_NAME)))
+        .collect();
+    Ok(SkillOutcome { action, roots })
 }
 
-/// Writes `document` pretty-printed to `path`, creating the parent directory.
-fn write_json(path: &Path, document: &Value) -> Result<(), RiftError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+fn install_mcp(
+    agents: &[Agent],
+    path: Option<PathBuf>,
+    change: Change,
+) -> Result<McpOutcome, RiftError> {
+    let allowed = allowed_root(path.as_deref())?;
+    let targets = match path {
+        Some(path) => {
+            let format = McpFormat::of_path(&path)?;
+            vec![(path, format)]
+        }
+        None if agents.is_empty() => vec![(
+            PathBuf::from(DEFAULT_MCP_FILE),
+            McpFormat::Json(JsonShape::McpServers),
+        )],
+        None => agents
+            .iter()
+            .map(|agent| {
+                let locations = agent.locations();
+                (PathBuf::from(locations.mcp), locations.format)
+            })
+            .collect(),
+    };
+    // Omnigent reads `tools/mcp` only in an agent folder; elsewhere the file
+    // would be written and never read.
+    let agent_config = Path::new(OMNIGENT_AGENT_CONFIG);
+    if change == Change::Write && agents.contains(&Agent::Omnigent) && !agent_config.is_file() {
+        return errors::cli::install_mcp_agent_folder_missing()
+            .config(agent_config)
+            .fail();
+    }
+    let plans = distinct(targets)
+        .into_iter()
+        .map(|(path, format)| plan_mcp(path, format, change, &allowed))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut files = Vec::with_capacity(plans.len());
+    for plan in plans {
+        match plan.merged.action {
+            // The path as named: removing a linked server file removes the link.
+            McpAction::Removed if plan.format.is_entry_file() => remove_config(&plan.path)?,
+            action if action.changes_file() => write_config(&plan.target, &plan.merged.rendered)?,
+            _ => {}
+        }
+        files.push(McpFile {
+            path: shown(&plan.path),
+            action: plan.merged.action,
+        });
+    }
+    Ok(McpOutcome { files })
+}
+
+/// A configuration file read and merged in memory, not yet written.
+struct McpPlan {
+    /// The path as named.
+    path: PathBuf,
+    /// The path with its symlinks resolved, inside the allowed folder.
+    target: PathBuf,
+    format: McpFormat,
+    merged: Merged,
+}
+
+/// Resolves `path` inside `allowed`, reads it, treating an absent file as
+/// empty, and merges the entry in memory.
+fn plan_mcp(
+    path: PathBuf,
+    format: McpFormat,
+    change: Change,
+    allowed: &Path,
+) -> Result<McpPlan, RiftError> {
+    let target = confined(&path, allowed)?;
+    let text = match fs::read_to_string(&target) {
+        Ok(text) => text,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(source) => {
+            return errors::cli::install_mcp_unparsable()
+                .path(path)
+                .source(source)
+                .fail();
+        }
+    };
+    let merged = format.merge(&text, change).map_err(|source| {
+        errors::cli::install_mcp_unparsable()
+            .path(path.clone())
+            .source(source)
+            .error()
+    })?;
+    Ok(McpPlan {
+        path,
+        target,
+        format,
+        merged,
+    })
+}
+
+/// Writes `rendered` to the resolved `target`, creating the parent directory.
+fn write_config(target: &Path, rendered: &str) -> Result<(), RiftError> {
+    let parent = parent_or_current(target);
     fs::create_dir_all(parent).map_err(|source| {
         errors::cli::install_write_failed()
             .path(parent)
             .source(source)
             .error()
     })?;
-    let mut rendered = format!("{document:#}");
-    rendered.push('\n');
-    write_atomic(path, &rendered)
+    write_atomic(target, rendered)
 }
 
-/// File below the project root that carries the Claude Code project's MCP servers.
-const MCP_FILE: &str = ".mcp.json";
-/// Key of the installed server entry under `mcpServers`.
-const MCP_SERVER: &str = "rift";
-
-/// The server entry the Claude Code plugin's own `.mcp.json` spells.
-fn mcp_entry() -> Value {
-    json!({"command": "rift", "args": ["mcp"]})
-}
-
-/// Merges (or strips) the `rift` server entry into the `.mcp.json`
-/// document `config`, keeping every other server and key untouched.
-///
-/// Pure and deterministic: an entry already present, whatever its arguments,
-/// is left as the operator wrote it and answers `changed: false`. Stripping
-/// drops `mcpServers` once empty.
-///
-/// # Errors
-///
-/// Returns [`SettingsShape`] when `config` or its `mcpServers` member is not
-/// a JSON object.
-fn merge_mcp_entry(mut config: Value, remove: bool) -> Result<(Value, bool), SettingsShape> {
-    let Value::Object(root) = &mut config else {
-        return Err(SettingsShape::RootNotObject);
-    };
-    let changed = if remove {
-        match root.get_mut("mcpServers") {
-            None => false,
-            Some(Value::Object(servers)) => {
-                let changed = servers.remove(MCP_SERVER).is_some();
-                if changed && servers.is_empty() {
-                    root.remove("mcpServers");
-                }
-                changed
-            }
-            Some(_) => return Err(SettingsShape::McpServersNotObject),
-        }
-    } else {
-        let Value::Object(servers) = root.entry("mcpServers").or_insert_with(|| json!({})) else {
-            return Err(SettingsShape::McpServersNotObject);
-        };
-        if servers.contains_key(MCP_SERVER) {
-            false
-        } else {
-            servers.insert(MCP_SERVER.to_owned(), mcp_entry());
-            true
-        }
-    };
-    Ok((config, changed))
-}
-
-/// Reads the project's `.mcp.json` and merges or strips the `rift` server entry in memory.
-fn plan_mcp_entry(path: PathBuf, remove: bool) -> Result<JsonPlan, RiftError> {
-    let existing = read_settings(&path)?;
-    let (merged, changed) = merge_mcp_entry(existing, remove).map_err(|source| {
-        errors::cli::install_settings_unparsable()
-            .path(path.clone())
+/// Deletes `path` as named, a file or link that holds the `rift` entry alone.
+fn remove_config(path: &Path) -> Result<(), RiftError> {
+    fs::remove_file(path).map_err(|source| {
+        errors::cli::install_write_failed()
+            .path(path)
             .source(source)
             .error()
-    })?;
-    Ok(JsonPlan {
-        path,
-        merged,
-        changed,
-    })
-}
-
-/// Writes a planned `.mcp.json` merge or strip.
-fn apply_mcp_entry(plan: JsonPlan, remove: bool) -> Result<McpOutcome, RiftError> {
-    plan.write()?;
-    let JsonPlan { path, changed, .. } = plan;
-    Ok(if remove {
-        McpOutcome::Stripped { path, changed }
-    } else {
-        McpOutcome::Merged { path, changed }
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::ffi::OsString;
-    use std::fs;
-    use std::path::PathBuf;
+    use std::path::Path;
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::{
-        InstallScope, SettingsShape, SkillOutcome, errors, home_directory, merge_mcp_entry,
+        Change, JsonShape, McpAction, McpFormat, OMNIGENT_ENTRY, merge_toml, shown, strip_jsonc,
     };
 
-    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-    #[test]
-    fn home_directory_prefers_home_then_userprofile_and_treats_empty_as_unset() {
-        let both: HashMap<&str, OsString> = HashMap::from([
-            ("HOME", OsString::from("/people/ada")),
-            ("USERPROFILE", OsString::from("C:\\Users\\ada")),
-        ]);
-        assert_eq!(
-            home_directory(&|name| both.get(name).cloned()),
-            Some(PathBuf::from("/people/ada"))
-        );
+    const MCP_SERVERS: McpFormat = McpFormat::Json(JsonShape::McpServers);
+    const ZED: McpFormat = McpFormat::Json(JsonShape::ZedSettings);
 
-        let profile_only: HashMap<&str, OsString> =
-            HashMap::from([("USERPROFILE", OsString::from("C:\\Users\\ada"))]);
-        assert_eq!(
-            home_directory(&|name| profile_only.get(name).cloned()),
-            Some(PathBuf::from("C:\\Users\\ada"))
-        );
-
-        let empty_home: HashMap<&str, OsString> = HashMap::from([
-            ("HOME", OsString::new()),
-            ("USERPROFILE", OsString::from("C:\\Users\\ada")),
-        ]);
-        assert_eq!(
-            home_directory(&|name| empty_home.get(name).cloned()),
-            Some(PathBuf::from("C:\\Users\\ada"))
-        );
-
-        assert_eq!(home_directory(&|_| None), None);
+    fn json_merge(format: McpFormat, text: &str, change: Change) -> TestResult<(Value, McpAction)> {
+        let merged = format.merge(text, change)?;
+        Ok((serde_json::from_str(&merged.rendered)?, merged.action))
     }
 
     #[test]
-    fn install_outcomes_print_their_glyph_lines_and_json() {
-        use crate::style::{OutputStyle, Report as _};
-
-        let written = super::InstallOutcome {
-            skill: SkillOutcome::Written {
-                scope: InstallScope::Project,
-                root: "./.claude/skills/rift".into(),
-            },
-            mcp: Some(super::McpOutcome::Merged {
-                path: "./.mcp.json".into(),
-                changed: true,
-            }),
-        };
-        let printed: Vec<String> = written
-            .lines(OutputStyle::plain())
-            .iter()
-            .map(|line| line.render(OutputStyle::plain()))
-            .collect();
-        assert_eq!(
-            printed,
-            [
-                "✨ wrote the rift Claude Code skill (project scope) to ./.claude/skills/rift",
-                "✨ wrote the rift MCP server entry to ./.mcp.json",
-                "✅ Claude Code reads the rift skill in this workspace.",
-            ]
-        );
-        assert_eq!(
-            written.json(),
-            serde_json::json!({
-                "outcome": "written",
-                "scope": "project",
-                "root": "./.claude/skills/rift",
-                "mcp": {
-                    "outcome": "merged",
-                    "path": "./.mcp.json",
-                    "changed": true,
-                },
-            })
-        );
-        let removed = super::InstallOutcome {
-            skill: SkillOutcome::Removed {
-                scope: InstallScope::User,
-                root: "/home/dev/.claude/skills/rift".into(),
-            },
-            mcp: None,
-        };
-        let printed: Vec<String> = removed
-            .lines(OutputStyle::plain())
-            .iter()
-            .map(|line| line.render(OutputStyle::plain()))
-            .collect();
-        assert_eq!(
-            printed,
-            [
-                "🧹 removed the rift Claude Code skill (user scope) from /home/dev/.claude/skills/rift",
-            ]
-        );
-    }
-
-    #[test]
-    fn install_faults_project_their_registry_identity_context_and_source() {
-        use std::error::Error as _;
-        use std::io;
-        use std::path::Path;
-
-        let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "denied");
-        let write = errors::cli::install_write_failed()
-            .path(Path::new("skill/SKILL.md"))
-            .source(denied())
-            .error();
-        assert_eq!(write.slug(), errors::cli::install_write_failed::SLUG);
-        assert!(write.to_string().contains("skill/SKILL.md"), "{write}");
-        assert!(write.source().is_some(), "{write}");
-
-        let remove = errors::cli::install_remove_failed()
-            .path(Path::new("skill"))
-            .source(denied())
-            .error();
-        assert_eq!(remove.slug(), errors::cli::install_remove_failed::SLUG);
-        assert!(remove.to_string().contains("skill"), "{remove}");
-        assert!(remove.source().is_some(), "{remove}");
-
-        let home = errors::cli::install_home_unresolved()
-            .checked("HOME, USERPROFILE")
-            .error();
-        assert_eq!(home.slug(), errors::cli::install_home_unresolved::SLUG);
-        assert!(home.to_string().contains("USERPROFILE"), "{home}");
-        assert!(std::error::Error::source(&home).is_none(), "{home}");
-
-        let template = errors::cli::install_template_missing_tool()
-            .tool("search")
-            .error();
-        assert_eq!(
-            template.slug(),
-            errors::cli::install_template_missing_tool::SLUG
-        );
-        assert!(template.to_string().contains("search"), "{template}");
-        assert!(std::error::Error::source(&template).is_none(), "{template}");
-
-        let settings = errors::cli::install_settings_unparsable()
-            .path(Path::new("x/.mcp.json"))
-            .source(io::Error::new(io::ErrorKind::InvalidData, "bad json"))
-            .error();
-        assert_eq!(
-            settings.slug(),
-            errors::cli::install_settings_unparsable::SLUG
-        );
-        assert!(settings.to_string().contains(".mcp.json"), "{settings}");
-        assert!(settings.source().is_some(), "{settings}");
-    }
-
-    #[test]
-    fn settings_shape_display_renders_exact_operator_facing_text() {
-        assert_eq!(
-            SettingsShape::RootNotObject.to_string(),
-            "the document's top level is not a JSON object"
-        );
-    }
-
-    #[test]
-    fn read_settings_refuses_an_io_failure_that_is_not_a_missing_file() -> TestResult {
-        use std::error::Error as _;
-
-        let directory = tempfile::tempdir()?;
-        // A directory where a file is expected: `read_to_string` fails with an
-        // error other than `NotFound`.
-        let settings_path = directory.path().join(".mcp.json");
-        fs::create_dir(&settings_path)?;
-
-        let error = super::read_settings(&settings_path)
-            .expect_err("reading a directory as .mcp.json must refuse");
-        assert_eq!(error.slug(), errors::cli::install_settings_unparsable::SLUG);
-        assert!(error.source().is_some(), "{error}");
-        Ok(())
-    }
-
-    #[test]
-    fn mcp_entry_merge_creates_the_document_and_is_idempotent() -> TestResult {
-        let (created, changed) = merge_mcp_entry(json!({}), false)?;
-        assert!(changed);
+    fn json_merge_creates_updates_and_keeps_other_keys_in_order() -> TestResult {
+        let (created, action) = json_merge(MCP_SERVERS, "", Change::Write)?;
+        assert_eq!(action, McpAction::Created);
         assert_eq!(
             created,
-            json!({"mcpServers": {"rift": {"command": "rift", "args": ["mcp"]}}})
+            json!({"mcpServers": {"rift": {"type": "stdio", "command": "rift", "args": ["mcp"]}}})
         );
-        let (again, changed) = merge_mcp_entry(created.clone(), false)?;
-        assert!(!changed);
-        assert_eq!(again, created);
+
+        let existing = r#"{"z": 1, "mcpServers": {"docs": {"command": "docs"}, "rift": {"command": "old"}}, "a": 2}"#;
+        let merged = MCP_SERVERS.merge(existing, Change::Write)?;
+        assert_eq!(
+            merged.action,
+            McpAction::Updated,
+            "a stale rift entry is replaced"
+        );
+        let keys: Vec<String> =
+            serde_json::from_str::<serde_json::Map<String, Value>>(&merged.rendered)?
+                .keys()
+                .cloned()
+                .collect();
+        assert_eq!(keys, ["z", "mcpServers", "a"]);
+        let rerun = MCP_SERVERS.merge(&merged.rendered, Change::Write)?;
+        assert_eq!(rerun.action, McpAction::Unchanged);
+        assert_eq!(rerun.rendered, merged.rendered);
+
+        let (zed, _) = json_merge(ZED, r#"{"theme": "One"}"#, Change::Write)?;
+        assert_eq!(
+            zed,
+            json!({"theme": "One", "context_servers": {"rift": {"command": "rift", "args": ["mcp"], "env": {}}}})
+        );
         Ok(())
     }
 
     #[test]
-    fn mcp_entry_merge_keeps_other_servers_and_an_existing_rift_entry() -> TestResult {
-        let existing = json!({
-            "other": 1,
-            "mcpServers": {"docs": {"command": "docs"}},
-        });
-        let (merged, changed) = merge_mcp_entry(existing, false)?;
-        assert!(changed);
-        assert_eq!(merged["other"], json!(1));
-        assert_eq!(merged["mcpServers"]["docs"], json!({"command": "docs"}));
-
-        let custom =
-            json!({"mcpServers": {"rift": {"command": "rift", "args": ["mcp", "--output=all"]}}});
-        let (kept, changed) = merge_mcp_entry(custom.clone(), false)?;
-        assert!(!changed);
-        assert_eq!(kept, custom);
+    fn json_merge_strips_only_the_rift_entry() -> TestResult {
+        let existing =
+            r#"{"mcpServers": {"docs": {"command": "docs"}, "rift": {"command": "rift"}}}"#;
+        let (stripped, action) = json_merge(MCP_SERVERS, existing, Change::Remove)?;
+        assert_eq!(action, McpAction::Removed);
+        assert_eq!(
+            stripped,
+            json!({"mcpServers": {"docs": {"command": "docs"}}})
+        );
+        let (_, action) = json_merge(MCP_SERVERS, "{}", Change::Remove)?;
+        assert_eq!(action, McpAction::Absent);
         Ok(())
     }
 
     #[test]
-    fn mcp_entry_strip_removes_only_the_rift_entry() -> TestResult {
-        let existing = json!({"mcpServers": {"rift": {"command": "rift"}, "docs": {}}});
-        let (stripped, changed) = merge_mcp_entry(existing, true)?;
-        assert!(changed);
-        assert_eq!(stripped, json!({"mcpServers": {"docs": {}}}));
-        let (emptied, changed) = merge_mcp_entry(json!({"mcpServers": {"rift": {}}}), true)?;
-        assert!(changed);
-        assert_eq!(emptied, json!({}));
-        let (absent, changed) = merge_mcp_entry(json!({}), true)?;
-        assert!(!changed);
-        assert_eq!(absent, json!({}));
+    fn json_merge_refuses_unexpected_shapes() {
+        assert!(MCP_SERVERS.merge("[]", Change::Write).is_err());
+        assert!(
+            MCP_SERVERS
+                .merge(r#"{"mcpServers": []}"#, Change::Write)
+                .is_err()
+        );
+        assert!(MCP_SERVERS.merge("{not json", Change::Write).is_err());
+        assert!(
+            MCP_SERVERS.merge("// comment\n{}", Change::Write).is_err(),
+            ".mcp.json stays strict JSON"
+        );
+    }
+
+    /// Zed's initial project settings template, which `zed: open project
+    /// settings` writes into `.zed/settings.json`.
+    const ZED_INITIAL_LOCAL_SETTINGS: &str = "// Folder-specific settings\n//\n// For a full list of overridable settings, and general information on folder-specific settings,\n// see the documentation: https://zed.dev/docs/configuring-zed#settings-files\n{}\n";
+
+    #[test]
+    fn zed_settings_read_comments_and_trailing_commas() -> TestResult {
+        let (template, action) = json_merge(ZED, ZED_INITIAL_LOCAL_SETTINGS, Change::Write)?;
+        assert_eq!(action, McpAction::Created);
+        assert_eq!(
+            template,
+            json!({"context_servers": {"rift": {"command": "rift", "args": ["mcp"], "env": {}}}})
+        );
+        let commented = "{\n  /* theme */ \"theme\": \"One // Dark\", // trailing\n  \"tab_size\": 2,\n  \"list\": [1, 2,],\n}\n";
+        let (merged, _) = json_merge(ZED, commented, Change::Write)?;
+        assert_eq!(merged["theme"], "One // Dark");
+        assert_eq!(merged["list"], json!([1, 2]));
         Ok(())
     }
 
     #[test]
-    fn mcp_entry_merge_refuses_unexpected_shapes() {
-        assert!(matches!(
-            merge_mcp_entry(json!([]), false),
-            Err(SettingsShape::RootNotObject)
-        ));
-        assert!(matches!(
-            merge_mcp_entry(json!({"mcpServers": []}), false),
-            Err(SettingsShape::McpServersNotObject)
-        ));
-        assert!(matches!(
-            merge_mcp_entry(json!({"mcpServers": []}), true),
-            Err(SettingsShape::McpServersNotObject)
-        ));
+    fn strip_jsonc_keeps_strings_with_comment_markers_and_escapes() -> TestResult {
+        assert_eq!(
+            strip_jsonc(r#"{"a": "x // y /* z */ \"q\",}", } // end"#)?,
+            r#"{"a": "x // y /* z */ \"q\",}" } "#
+        );
+        assert_eq!(strip_jsonc("[1, /* c */ 2 , ]")?, "[1,   2  ]");
+        Ok(())
+    }
+
+    #[test]
+    fn strip_jsonc_refuses_an_unclosed_block_comment() {
+        assert_eq!(
+            strip_jsonc("{\"a\": 1 /* open"),
+            Err(super::McpShape::UnclosedComment)
+        );
+        assert!(ZED.merge("{} /* open", Change::Write).is_err());
+    }
+
+    #[test]
+    fn toml_merge_keeps_comments_and_other_tables() -> TestResult {
+        let existing = "# comment\nmodel = \"o3\"\n\n[mcp_servers.docs]\ncommand = \"docs\"\n";
+        let merged = merge_toml(existing, Change::Write)?;
+        assert_eq!(merged.action, McpAction::Created);
+        assert!(merged.rendered.starts_with(existing), "{}", merged.rendered);
+        assert!(
+            merged
+                .rendered
+                .ends_with("[mcp_servers.rift]\ncommand = \"rift\"\nargs = [\"mcp\"]\n"),
+            "{}",
+            merged.rendered
+        );
+        let rerun = merge_toml(&merged.rendered, Change::Write)?;
+        assert_eq!(rerun.action, McpAction::Unchanged);
+        assert_eq!(rerun.rendered, merged.rendered);
+        let stripped = merge_toml(&merged.rendered, Change::Remove)?;
+        assert_eq!(stripped.action, McpAction::Removed);
+        assert!(!stripped.rendered.contains("rift"), "{}", stripped.rendered);
+        assert!(
+            stripped.rendered.contains("[mcp_servers.docs]"),
+            "{}",
+            stripped.rendered
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn toml_merge_creates_the_table_and_replaces_a_stale_entry() -> TestResult {
+        let created = merge_toml("", Change::Write)?;
+        assert_eq!(created.action, McpAction::Created);
+        assert_eq!(
+            created.rendered,
+            "[mcp_servers.rift]\ncommand = \"rift\"\nargs = [\"mcp\"]\n"
+        );
+        let updated = merge_toml("[mcp_servers.rift]\ncommand = \"old\"\n", Change::Write)?;
+        assert_eq!(updated.action, McpAction::Updated);
+        assert_eq!(updated.rendered, created.rendered);
+        assert!(merge_toml("mcp_servers = 1\n", Change::Write).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shown_joins_components_with_one_separator() {
+        let joined = Path::new(".claude/skills").join("rift");
+        assert_eq!(shown(&joined), ".claude/skills/rift");
+        assert_eq!(shown(Path::new(".mcp.json")), ".mcp.json");
+        assert_eq!(
+            shown(&Path::new("../conf").join("servers.json")),
+            "../conf/servers.json"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            shown(&Path::new("/home/u").join(".claude")),
+            "/home/u/.claude"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            shown(&Path::new(r"C:\Users\u").join(".claude")),
+            "C:/Users/u/.claude"
+        );
+    }
+
+    #[test]
+    fn omnigent_merge_owns_the_whole_server_file() -> TestResult {
+        let format = McpFormat::OmnigentYaml;
+        let created = format.merge("", Change::Write)?;
+        assert_eq!(created.action, McpAction::Created);
+        assert_eq!(created.rendered, OMNIGENT_ENTRY);
+        assert_eq!(
+            format.merge(OMNIGENT_ENTRY, Change::Write)?.action,
+            McpAction::Unchanged
+        );
+        let stale = format.merge("name: rift\ntransport: http\n", Change::Write)?;
+        assert_eq!(stale.action, McpAction::Updated);
+        assert_eq!(stale.rendered, OMNIGENT_ENTRY);
+        assert_eq!(
+            format.merge(OMNIGENT_ENTRY, Change::Remove)?.action,
+            McpAction::Removed
+        );
+        assert_eq!(format.merge("", Change::Remove)?.action, McpAction::Absent);
+        assert_eq!(
+            format
+                .merge("# rift\nname: 'rift' # ours\n", Change::Write)?
+                .action,
+            McpAction::Updated
+        );
+        for foreign in [
+            "name: github\ntransport: http\n",
+            "name:rift\n",
+            "  name: rift\n",
+            "{name: rift}\n",
+            "# Read me\n",
+            "name: rift\nname: github\n",
+            "name: github\nname: rift\n",
+        ] {
+            for change in [Change::Write, Change::Remove] {
+                let refused = format.merge(foreign, change).err();
+                assert_eq!(
+                    refused.map(|error| error.to_string()),
+                    Some("the file does not carry exactly one top-level `name: rift`".to_owned()),
+                    "{foreign:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn path_extension_picks_the_format() {
+        assert_eq!(
+            McpFormat::of_path(Path::new("a/mcp.json")).ok(),
+            Some(MCP_SERVERS)
+        );
+        assert_eq!(
+            McpFormat::of_path(Path::new("config.toml")).ok(),
+            Some(McpFormat::CodexToml)
+        );
+        assert_eq!(
+            McpFormat::of_path(Path::new("tools/mcp/rift.yaml")).ok(),
+            Some(McpFormat::OmnigentYaml)
+        );
+        let refused = McpFormat::of_path(Path::new("mcp.ini")).err();
+        assert_eq!(
+            refused.map(|error| error.slug()),
+            Some(rift_error::errors::cli::install_mcp_path_unsupported::SLUG)
+        );
     }
 }

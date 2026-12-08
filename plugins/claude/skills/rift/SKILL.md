@@ -59,4 +59,4 @@ The plugin starts its MCP server by running `rift mcp`, so the `rift` executable
 
 The installer downloads the latest verified release for your platform and installs it for the current user. Reconnect with `/mcp` after installing.
 
-A workspace that already carries a `rift` entry in its own `.mcp.json` (written by `rift install claude`) runs a second proxy beside the plugin's; both reach the same workspace server. Keep one: remove the project entry or uninstall the plugin.
+A workspace that also carries a `rift` entry in its own `.mcp.json` (written by `rift install mcp`) runs a second proxy beside the plugin's; both reach the same workspace server. Keep one: remove the project entry or uninstall the plugin.

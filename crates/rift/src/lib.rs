@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use clap::{ArgMatches, Command, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use rift_mcp::McpErrorExt as _;
-use rift_tracing::{StderrPolicy, TracingRuntime};
+use rift_tracing::{StderrAudience, StderrPolicy, TracingRuntime};
 use style::{ColorChoice, Format, Glyph, Output, OutputStyle, Role, StatusLine, Stream, Verbosity};
 
 /// The checkout this binary was built from, as `build.rs` recorded it. Every server and
@@ -77,21 +77,10 @@ enum CliCommand {
     },
     /// Replace current Rift binary with latest official release.
     Update,
-    /// Generate or remove a coding agent's Rift skill and MCP server entry.
+    /// Write the Rift skill or MCP server entry where coding agents read them.
     Install {
-        /// Which agent's skill to generate.
-        target: install::InstallTarget,
-        /// Install under the operator's home directory instead of this workspace.
-        #[arg(long)]
-        user: bool,
-        /// Delete what the command wrote instead of writing it.
-        #[arg(long)]
-        remove: bool,
-    },
-    /// Write or remove the Rift skill in any agent's skills folder.
-    Skill {
         #[command(subcommand)]
-        command: skill::SkillCommand,
+        command: install::InstallCommand,
     },
     /// Delete the backup binary left behind by a Windows self-update.
     ///
@@ -152,6 +141,24 @@ impl Cli {
                 }
             })
         )
+    }
+
+    /// Who reads this command's standard error: the log of a foreground server, or the log an
+    /// MCP client keeps of `rift mcp`, whose stdout carries the protocol; every other command
+    /// prints its own progress and outcome on that terminal.
+    const fn stderr_audience(&self) -> StderrAudience {
+        match &self.command {
+            Some(
+                CliCommand::Mcp { .. }
+                | CliCommand::Server {
+                    command:
+                        server::ServerCommand::Start {
+                            foreground: true, ..
+                        },
+                },
+            ) => StderrAudience::ServerLog,
+            _ => StderrAudience::Command,
+        }
     }
 
     /// Whether this command serves repository workspaces through one process.
@@ -250,7 +257,7 @@ pub async fn run_process() -> ExitCode {
     let output = Output::of_process(cli.color, cli.format(), cli.verbosity());
     let serves = cli.records_logs();
     let logs = serves.then(|| rift_mcp::logs_configuration(&logs_root(&cli, Path::new("."))));
-    let mut tracing_builder = tracing_builder(serves, logs.as_ref())
+    let mut tracing_builder = tracing_builder(serves, cli.stderr_audience(), logs.as_ref())
         .stderr_color(output.stderr.color)
         .stderr_verbose(cli.verbose);
     if cli.reads_counters() {
@@ -329,7 +336,6 @@ enum CliError {
     Server(rift_error::RiftError),
     Update(rift_error::RiftError),
     Install(rift_error::RiftError),
-    Skill(rift_error::RiftError),
 }
 
 impl CliError {
@@ -341,8 +347,7 @@ impl CliError {
             | Self::Index(error)
             | Self::Update(error)
             | Self::Server(error)
-            | Self::Install(error)
-            | Self::Skill(error) => cli_code(error),
+            | Self::Install(error) => cli_code(error),
         }
     }
 
@@ -354,8 +359,7 @@ impl CliError {
             | Self::Index(error)
             | Self::Update(error)
             | Self::Server(error)
-            | Self::Install(error)
-            | Self::Skill(error) => error.slug().as_str().to_owned(),
+            | Self::Install(error) => error.slug().as_str().to_owned(),
         }
     }
 
@@ -421,8 +425,7 @@ impl CliError {
             | Self::Index(error)
             | Self::Server(error)
             | Self::Update(error)
-            | Self::Install(error)
-            | Self::Skill(error) => error,
+            | Self::Install(error) => error,
         }
     }
 
@@ -531,7 +534,6 @@ fn report(output: &Output, path: &str, outcome: &CliOutcome) {
         CliOutcome::Server(outcome) => output.report(path, outcome),
         CliOutcome::Update(outcome) => output.report(path, outcome),
         CliOutcome::Install(outcome) => output.report(path, outcome),
-        CliOutcome::Skill(outcome) => output.report(path, outcome),
     }
 }
 
@@ -562,11 +564,13 @@ fn cli_code(error: &rift_error::RiftError) -> String {
         | "rift.cli.server_stop_refused"
         | "rift.cli.server_stop_timed_out" => "server_stop_failed",
         "rift.cli.server_logs_unavailable" => "server_logs_unavailable",
-        "rift.cli.install_home_unresolved" => "install_home_unresolved",
-        "rift.cli.install_template_missing_tool" => "install_template_missing_tool",
+        "rift.cli.install_link_outside" => "install_link_outside",
+        "rift.cli.install_mcp_agent_folder_missing" => "install_mcp_agent_folder_missing",
+        "rift.cli.install_mcp_path_unsupported" => "install_mcp_path_unsupported",
+        "rift.cli.install_mcp_unparsable" => "install_mcp_unparsable",
+        "rift.cli.install_skill_remove_failed" => "install_skill_remove_failed",
+        "rift.cli.install_skill_template_missing_tool" => "install_skill_template_missing_tool",
         "rift.cli.install_write_failed" => "install_write_failed",
-        "rift.cli.install_remove_failed" => "install_remove_failed",
-        "rift.cli.install_settings_unparsable" => "install_settings_unparsable",
         "rift.cli.update_binary_invalid" => "update_binary_invalid",
         "rift.cli.update_staging_failed" => "update_staging_failed",
         "rift.cli.update_version_invalid"
@@ -611,8 +615,7 @@ impl fmt::Display for CliError {
             | Self::Index(error)
             | Self::Server(error)
             | Self::Update(error)
-            | Self::Install(error)
-            | Self::Skill(error) => error.fmt(formatter),
+            | Self::Install(error) => error.fmt(formatter),
         }
     }
 }
@@ -625,8 +628,7 @@ impl std::error::Error for CliError {
             | Self::Index(error)
             | Self::Server(error)
             | Self::Update(error)
-            | Self::Install(error)
-            | Self::Skill(error) => Some(error),
+            | Self::Install(error) => Some(error),
         }
     }
 }
@@ -641,15 +643,15 @@ enum CliOutcome {
     Server(server::ServerOutcome),
     Update(update::UpdateOutcome),
     Install(install::InstallOutcome),
-    Skill(skill::SkillInstallOutcome),
 }
 
 /// Applies the accepted process-wide log table before any startup record is emitted.
 fn tracing_builder(
     serves: bool,
+    audience: StderrAudience,
     logs: Option<&rift_protocol::configuration::LogsConfiguration>,
 ) -> rift_tracing::TracingRuntimeBuilder {
-    let builder = TracingRuntime::builder().stderr(StderrPolicy::of_process(serves));
+    let builder = TracingRuntime::builder(audience).stderr(StderrPolicy::of_process(serves));
     let Some(logs) = logs else {
         return builder;
     };
@@ -717,18 +719,10 @@ async fn run(
             .map(CliOutcome::Update)
             .map(Some)
             .map_err(CliError::Update),
-        Some(CliCommand::Install {
-            target,
-            user,
-            remove,
-        }) => install::run(target, user, remove)
+        Some(CliCommand::Install { command }) => install::run(command)
             .map(CliOutcome::Install)
             .map(Some)
             .map_err(CliError::Install),
-        Some(CliCommand::Skill { command }) => skill::run(command)
-            .map(CliOutcome::Skill)
-            .map(Some)
-            .map_err(CliError::Skill),
         #[cfg(windows)]
         Some(CliCommand::__CleanupUpdate { parent_pid }) => {
             let _ = parent_pid;
@@ -752,6 +746,24 @@ mod tests {
             error.rendered(),
             "[error] another process already serves this workspace\n\n    code: election_already_serving\n    hint: connect to the serving process or stop it before starting another\n"
         );
+    }
+
+    /// A foreground server and `rift mcp` write a log on stderr; every other command writes
+    /// its own lines on the operator's terminal.
+    #[test]
+    fn only_a_foreground_server_and_the_mcp_proxy_write_a_server_log() {
+        use rift_tracing::StderrAudience::{Command, ServerLog};
+        for (arguments, audience) in [
+            (&["rift", "mcp"][..], ServerLog),
+            (&["rift", "server", "start", "--foreground"], ServerLog),
+            (&["rift", "server", "start"], Command),
+            (&["rift", "server", "restart"], Command),
+            (&["rift", "server", "logs"], Command),
+            (&["rift"], Command),
+        ] {
+            let cli = Cli::try_parse_from(arguments).expect("the arguments parse");
+            assert_eq!(cli.stderr_audience(), audience, "{arguments:?}");
+        }
     }
 
     #[test]
@@ -779,9 +791,10 @@ mod tests {
         assert_eq!(logs.flush_interval.milliseconds(), 17);
         assert_eq!(logs.retry_interval.milliseconds(), 19);
         assert_eq!(logs.cardinality_limit, 2);
-        let (runtime, drain) = super::tracing_builder(true, Some(&logs))
-            .install()
-            .expect("runtime");
+        let (runtime, drain) =
+            super::tracing_builder(true, rift_tracing::StderrAudience::ServerLog, Some(&logs))
+                .install()
+                .expect("runtime");
         let mut drain = drain.expect("capture returns a drain");
         rift_tracing::info!("filling the queue");
         rift_tracing::info!("filling the queue");
@@ -896,8 +909,7 @@ mod tests {
         "  index    📚 Build and inspect the local workspace index\n",
         "  server   🌐 Manage this workspace's HTTP MCP server\n",
         "  update   🆕 Replace current Rift binary with latest official release\n",
-        "  install  🧩 Generate or remove a coding agent's Rift skill and MCP server entry\n",
-        "  skill    📜 Write or remove the Rift skill in any agent's skills folder\n",
+        "  install  🧩 Write the Rift skill or MCP server entry where coding agents read them\n",
         "  help     Print this message or the help of the given subcommand(s)\n",
         "\n",
         "Options:\n",
@@ -988,19 +1000,6 @@ mod tests {
     }
 
     #[test]
-    fn install_cli_error_preserves_message_source_and_code() {
-        let install = rift_error::errors::cli::install_home_unresolved()
-            .checked("HOME, USERPROFILE")
-            .error();
-        let code = install.slug();
-        assert_eq!(code, rift_error::errors::cli::install_home_unresolved::SLUG);
-        let error = CliError::Install(install);
-        assert_eq!(error.code(), "install_home_unresolved");
-        assert!(error.to_string().contains("USERPROFILE"), "{error}");
-        assert!(error.source().is_some());
-    }
-
-    #[test]
     fn cli_error_code_matches_wrapped_legacy_errors() {
         let update = super::update::error_for_test();
         let update_code = cli_code(&update);
@@ -1038,7 +1037,7 @@ mod tests {
                 .map(clap::Command::get_name)
                 .collect::<Vec<_>>(),
             [
-                "config", "mcp", "index", "server", "update", "install", "skill", "help"
+                "config", "mcp", "index", "server", "update", "install", "help"
             ]
         );
     }
@@ -1768,75 +1767,61 @@ mod tests {
     }
 
     #[test]
-    fn install_command_parses_target_scope_and_removal() {
-        let parsed =
-            Cli::try_parse_from(["rift", "install", "claude"]).expect("install claude must parse");
+    fn install_subcommands_parse_agent_lists_paths_and_removal() {
+        use super::install::{Agent, InstallCommand};
+
+        let parsed = Cli::try_parse_from(["rift", "install", "skill", "--agent", "claude,codex"])
+            .expect("install skill --agent list must parse");
         let rendered = format!("{parsed:?}");
         let Some(CliCommand::Install {
-            target,
-            user,
-            remove,
+            command:
+                InstallCommand::Skill {
+                    agent,
+                    path,
+                    remove,
+                },
         }) = parsed.command
         else {
-            panic!("install must parse into the install subcommand: {rendered}");
+            panic!("install skill must parse into the skill subcommand: {rendered}");
         };
-        assert!(matches!(target, super::install::InstallTarget::Claude));
-        assert!(!user);
+        assert_eq!(agent, [Agent::Claude, Agent::Codex]);
+        assert_eq!(path, None);
         assert!(!remove);
 
-        let scoped = Cli::try_parse_from(["rift", "install", "claude", "--user", "--remove"])
-            .expect("install claude --user --remove must parse");
-        let scoped_rendered = format!("{scoped:?}");
-        let Some(CliCommand::Install { user, remove, .. }) = scoped.command else {
-            panic!("install must parse into the install subcommand: {scoped_rendered}");
-        };
-        assert!(user);
-        assert!(remove);
-
-        assert!(
-            Cli::try_parse_from(["rift", "install", "codex"]).is_err(),
-            "codex is not a served install target yet"
-        );
-        assert!(
-            Cli::try_parse_from(["rift", "install"]).is_err(),
-            "install without a target must fail"
-        );
-    }
-
-    #[test]
-    fn skill_install_command_parses_path_and_removal() {
-        let parsed = Cli::try_parse_from(["rift", "skill", "install", "--path", ".agents/skills"])
-            .expect("skill install --path must parse");
+        let parsed =
+            Cli::try_parse_from(["rift", "install", "mcp", "--path", "a.toml", "--remove"])
+                .expect("install mcp --path --remove must parse");
         let rendered = format!("{parsed:?}");
-        let Some(CliCommand::Skill {
-            command: super::skill::SkillCommand::Install { path, remove },
+        let Some(CliCommand::Install {
+            command:
+                InstallCommand::Mcp {
+                    agent,
+                    path,
+                    remove,
+                },
         }) = parsed.command
         else {
-            panic!("skill install must parse into the skill subcommand: {rendered}");
+            panic!("install mcp must parse into the mcp subcommand: {rendered}");
         };
-        assert_eq!(path, std::path::Path::new(".agents/skills"));
-        assert!(!remove);
-
-        let removal = Cli::try_parse_from([
-            "rift",
-            "skill",
-            "install",
-            "--path",
-            ".github/skills",
-            "--remove",
-        ])
-        .expect("skill install --path --remove must parse");
-        let Some(CliCommand::Skill {
-            command: super::skill::SkillCommand::Install { remove, .. },
-        }) = removal.command
-        else {
-            panic!("skill install --remove must parse into the skill subcommand");
-        };
+        assert!(agent.is_empty());
+        assert_eq!(path.as_deref(), Some(std::path::Path::new("a.toml")));
         assert!(remove);
 
-        assert!(
-            Cli::try_parse_from(["rift", "skill", "install"]).is_err(),
-            "skill install without --path must fail"
-        );
+        for arguments in [
+            &[
+                "rift", "install", "skill", "--agent", "zed", "--path", "skills",
+            ][..],
+            &[
+                "rift", "install", "mcp", "--agent", "copilot", "--path", "a.json",
+            ][..],
+            &["rift", "install", "mcp", "--agent", "cursor"][..],
+            &["rift", "install"][..],
+            &["rift", "install", "claude"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(arguments).is_err(),
+                "{arguments:?} must be refused"
+            );
+        }
     }
 }

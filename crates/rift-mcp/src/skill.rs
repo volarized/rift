@@ -1,11 +1,11 @@
-//! Generates the Claude Code skill from the served tool surface.
+//! Generates the Rift skill from the served tool surface.
 //!
 //! [`generate`] is the sans-I/O core: the served tool listing in, a
 //! [`GeneratedSkill`] out, deterministic and checked against the listing so
 //! the skill can never name a tool the server does not serve. One decision
 //! table renders two forms: [`SkillForm::Installed`] for `rift install
-//! claude`, which writes below `.claude/skills` where the `rift` executable
-//! already runs, and [`SkillForm::Plugin`] for the repository's Claude Code
+//! skill`, which writes below an agent's skills folder where the `rift`
+//! executable already runs, and [`SkillForm::Plugin`] for the repository's Claude Code
 //! plugin, whose reader may not have the executable yet and gets the
 //! install instructions. [`plugin_manifest`] renders the plugin's own
 //! manifest carrying this build's version.
@@ -16,7 +16,7 @@ use std::fmt::{self, Write as _};
 use rmcp::model::Tool;
 use serde_json::{Value, json};
 
-/// Skill directory name below `.claude/skills`, and the plugin's name.
+/// Skill directory name below an agent's skills folder, and the plugin's name.
 pub const SKILL_NAME: &str = "rift";
 /// Sidecar file carrying every served tool's parameters.
 pub const TOOLS_REFERENCE_FILE: &str = "tools.md";
@@ -36,9 +36,8 @@ const INSTALL_COMMAND_POWERSHELL: &str = "irm https://volar.sh/rift/install.ps1 
 /// Which delivery the generated skill serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillForm {
-    /// Written into an agent's skills folder by `rift install claude` or
-    /// `rift skill install`, beside a workspace the `rift` executable already
-    /// serves.
+    /// Written into an agent's skills folder by `rift install skill`, beside
+    /// a workspace the `rift` executable already serves.
     Installed,
     /// Shipped in the repository's Claude Code plugin, where the reader may
     /// not have the `rift` executable yet.
@@ -286,8 +285,8 @@ fn missing_executable_markdown() -> String {
          it for the current user. Reconnect with `/mcp` after installing.\n\n",
     );
     rendered.push_str(
-        "A workspace that already carries a `rift` entry in its own `.mcp.json` (written by \
-         `rift install claude`) runs a second proxy beside the plugin's; both reach the same \
+        "A workspace that also carries a `rift` entry in its own `.mcp.json` (written by \
+         `rift install mcp`) runs a second proxy beside the plugin's; both reach the same \
          workspace server. Keep one: remove the project entry or uninstall the plugin.\n",
     );
     rendered
@@ -626,10 +625,8 @@ mod tests {
         let tools = crate::schema::tool_listing();
         let installed = tools_markdown(&tools, SkillForm::Installed);
         assert!(installed.contains("rerun the command that installed this skill"));
-        assert!(!installed.contains("rift install claude"));
         let plugin = tools_markdown(&tools, SkillForm::Plugin);
         assert!(!plugin.contains("rerun the command"));
-        assert!(!plugin.contains("rift install claude"));
     }
 
     #[test]

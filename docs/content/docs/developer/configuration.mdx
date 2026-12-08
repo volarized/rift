@@ -511,7 +511,9 @@ property of the configuration schema. A string property takes the value as writt
 value is read as TOML, such as `true`, `3`, `['src/**']`, or `{ package_manager = 'cargo' }`, and
 must match the property's type. A table property is replaced whole. Unknown paths, wrong types,
 malformed documents, and symbolic-link targets are refused, and the file stays unchanged. The
-command also applies [LSP selections](#lsp-recommendations).
+command also applies [LSP selections](#lsp-recommendations). Use `--path <DIR>` to update another
+project folder's `rift.toml`. Relative paths are resolved from the current directory. `--path`
+and `--user` cannot be combined.
 
 For every project, write the setting to `~/.rift/config.toml`:
 
@@ -758,7 +760,7 @@ install command comes first, then the `rift config set` command that selects the
 
 ```sh
 rustup component add rust-analyzer
-rift config set 'languages.rust.lsp' '{ package_manager = "cargo" }'
+rift config set 'languages.rust.lsp' '{ package_manager = '\''cargo'\'' }'
 ```
 
 Rift recommends `rustup component add rust-analyzer` for Rust, with `--toolchain` when the
@@ -791,7 +793,13 @@ that the Kotlin Language Server imports through `mvn`.
 
 The recommendation command reads each directly registered project's own configuration and
 visible files. Registered names must resolve to distinct directories, each different from the
-primary project root.
+primary project root. Commands for registered projects pass their folder directly:
+
+```sh
+rift config set 'languages.python.lsp' '{ embedded = '\''ty'\'' }' --path '/path/to/registered project'
+```
+
+On Windows, the recommended commands are written for PowerShell (5.1 and later).
 
 The [map](/docs/mcp#resource-map) lists actionable recommendations in `recommendations`,
 with each entry's `language`, `root`, `command`, and, for a missing server, the `install`

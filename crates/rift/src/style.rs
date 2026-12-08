@@ -290,14 +290,13 @@ impl Glyph {
 
 /// The glyph leading each top-level command's description in `--help`, a vocabulary of its
 /// own: one glyph per command, each one code point two columns wide.
-pub(crate) const HELP_GLYPHS: [(&str, char); 7] = [
+pub(crate) const HELP_GLYPHS: [(&str, char); 6] = [
     ("config", '🔧'),
     ("mcp", '🔌'),
     ("index", '📚'),
     ("server", '🌐'),
     ("update", '🆕'),
     ("install", '🧩'),
-    ("skill", '📜'),
 ];
 
 /// The styles of `--help`: section headings bold, literals in the command role, and
@@ -1049,7 +1048,7 @@ mod tests {
     #[test]
     fn quiet_keeps_the_last_outcome_line_and_never_the_hint() {
         let lines = vec![
-            StatusLine::new(Glyph::Idle).text("no rift server is running for this workspace"),
+            StatusLine::new(Glyph::Idle).text("Rift server is not currently running in app."),
             StatusLine::new(Glyph::Hint).command("rift server start"),
             StatusLine::bare(),
         ];
