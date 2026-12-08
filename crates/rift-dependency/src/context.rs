@@ -249,9 +249,20 @@ impl DependencyContext {
     }
 
     /// Whether a change to `path` makes this context stale.
+    ///
+    /// An [unavailable](Self::unavailable) context read no input, so it depends on every
+    /// path a read takes as one: each manifest and lockfile a resolver claims, and each
+    /// standard library pin.
     #[must_use]
     pub fn depends_on(&self, path: &ProjectPath) -> bool {
-        self.inputs.contains(path)
+        self.inputs.contains(path) || (self.is_unavailable() && crate::is_context_input(path))
+    }
+
+    /// Whether this context stands for a read that failed.
+    fn is_unavailable(&self) -> bool {
+        self.degradations
+            .iter()
+            .any(|degradation| degradation.resolver == Degraded::Context)
     }
 
     /// Whether the context listed a project environment when it was read, which only a
@@ -795,6 +806,10 @@ mod tests {
 
         fn manifest_file_name(&self) -> &'static str {
             "probe.toml"
+        }
+
+        fn lockfile_file_name(&self) -> &'static str {
+            "probe.lock"
         }
 
         fn context(

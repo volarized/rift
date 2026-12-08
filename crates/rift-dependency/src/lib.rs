@@ -38,7 +38,7 @@ pub use resolver::{
     DependencyResolver, FileObservation, LOCKFILE_BYTES_MAX, MANIFESTS_MAX, PACKAGES_MAX,
     ResolverName, StaticInputs, TOOLCHAIN_OUTPUT_BYTES_MAX, ToolchainCommand,
 };
-pub use resolvers::{is_claimed_manifest, resolvers};
+pub use resolvers::{is_claimed_manifest, is_context_input, resolvers};
 pub use stdlib::{
     STANDARD_LIBRARY_MANAGER, StandardLibrary, StandardLibraryAnswer, StandardLibraryRequest,
     python_environment_runtime, rust_toolchain_channel, standard_library_answer,

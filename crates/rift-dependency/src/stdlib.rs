@@ -63,6 +63,17 @@ const NODE_PIN_FILES: [&str; 5] = [
     ".tool-versions",
     "mise.toml",
 ];
+/// Whether `path` is a pin some standard library version read takes at the workspace
+/// root, read or not.
+pub(crate) fn is_pin_file(path: &ProjectPath) -> bool {
+    let pyvenv_file = format!("{PROJECT_ENVIRONMENT_DIRECTORY}/{PROJECT_ENVIRONMENT_MARKER}");
+    RUST_TOOLCHAIN_FILES
+        .iter()
+        .chain(NODE_PIN_FILES.iter())
+        .chain([PYTHON_VERSION_FILE, PYPROJECT_FILE, pyvenv_file.as_str()].iter())
+        .any(|file| path.0 == *file)
+}
+
 /// The tool names `.tool-versions` and `mise.toml` spell Node.js with.
 const NODE_TOOL_NAMES: [&str; 2] = ["nodejs", "node"];
 

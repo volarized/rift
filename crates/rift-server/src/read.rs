@@ -3598,6 +3598,61 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A context whose read failed knows none of its inputs, so an edit to any file a
+    /// read takes as input reads it again: a lockfile and a toolchain pin as much as a
+    /// manifest. A source edit keeps it.
+    #[test]
+    fn a_rebuild_reads_an_unavailable_context_again_after_a_lockfile_edit() -> TestResult {
+        let (directory, service) = beacon_fixture()?;
+        let unavailable = service.with_dependency_context(Arc::new(
+            rift_dependency::DependencyContext::unavailable("the read failed".to_owned()),
+        ));
+        let digests = |paths: &[(&str, &[u8])]| {
+            rift_index::WorkspaceDigests::new(paths.iter().map(|(path, bytes)| {
+                (
+                    rift_core::ProjectPath::new(*path).expect("fixture path"),
+                    rift_index::FileDigest::of(bytes),
+                )
+            }))
+        };
+        let source_before: &[u8] = b"pub fn beacon() {}\n";
+        let source_after: &[u8] = b"pub fn beacon() {}\npub fn signal() {}\n";
+        fs::write(directory.path().join("src/lib.rs"), source_after)?;
+        let source_edit = unavailable.rebuilt(&rift_index::PathChanges::between(
+            &digests(&[("src/lib.rs", source_before)]),
+            &digests(&[("src/lib.rs", source_after)]),
+        ))?;
+        assert!(
+            Arc::ptr_eq(&source_edit.context, &unavailable.context),
+            "a source edit keeps the unavailable context"
+        );
+
+        for (input, before, after) in [
+            ("Cargo.lock", &b"version = 3\n"[..], &b"version = 4\n"[..]),
+            ("uv.lock", &b"version = 1\n"[..], &b"version = 2\n"[..]),
+            (
+                "rust-toolchain.toml",
+                &b"[toolchain]\nchannel = \"1.90\"\n"[..],
+                &b"[toolchain]\nchannel = \"1.91\"\n"[..],
+            ),
+        ] {
+            fs::write(directory.path().join(input), after)?;
+            let rebuilt = unavailable.rebuilt(&rift_index::PathChanges::between(
+                &digests(&[(input, before)]),
+                &digests(&[(input, after)]),
+            ))?;
+            assert!(
+                !Arc::ptr_eq(&rebuilt.context, &unavailable.context),
+                "an edit to {input} reads the unavailable context again"
+            );
+            assert_eq!(
+                rebuilt.dependency_context_state(),
+                DependencyContextState::Known
+            );
+        }
+        Ok(())
+    }
+
     /// A snapshot given a new dependency context serves the index it had, and the
     /// pending state ends with the context that replaces the awaited one.
     #[test]

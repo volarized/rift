@@ -513,7 +513,9 @@ use the context does not wait.
 A context read that fails does not leave the workspace pending. The same index is published
 with an empty context that holds one degradation naming the failed read, so reads stop waiting
 and a read that reaches packages carries a `package_context_degraded` warning whose `resolver`
-is `context`. The next change to a context input reads the context again.
+is `context`. That context knows none of its inputs, so the next change to any file a read
+takes as input reads it again: a manifest or lockfile a resolver claims, or a standard library
+pin at the workspace root such as `rust-toolchain.toml` or `.python-version`.
 
 `search` and `symbols` use the declarations already prepared. The server logs
 [`local_index_preparing`](/docs/mcp#reads) until the selected local scope is
