@@ -645,11 +645,18 @@ fn python_module_with_inventory(
             }
             *first = module;
         }
-        if root.origin() == PackageImportRootOrigin::Packages
-            && !parts.split_last().is_some_and(|(_, directory)| {
+        if matches!(
+            root.origin(),
+            PackageImportRootOrigin::Packages | PackageImportRootOrigin::Setuptools
+        ) && !parts.split_last().is_some_and(|(module, directory)| {
+            if directory.is_empty() {
+                root.setuptools_py_modules()
+                    .iter()
+                    .any(|name| name == module)
+            } else {
                 python_root_contains_directory(root, &directory.join("."))
-            })
-        {
+            }
+        }) {
             continue;
         }
         if parts
@@ -688,8 +695,9 @@ fn python_root_contains_module(root: &PackageImportRoot, spelling: &str) -> bool
             spelling == module
                 || match root.origin() {
                     PackageImportRootOrigin::PyModules => false,
-                    PackageImportRootOrigin::Packages => {
+                    PackageImportRootOrigin::Packages | PackageImportRootOrigin::Setuptools => {
                         member.is_some_and(|member| !member.contains('.'))
+                            && root.setuptools_packages().contains(module)
                     }
                     PackageImportRootOrigin::Wheel
                     | PackageImportRootOrigin::Flit
@@ -702,8 +710,14 @@ fn python_root_contains_module(root: &PackageImportRoot, spelling: &str) -> bool
 /// A directory whose Python sources the root places: a literal package list places only the
 /// directories it names.
 fn python_root_contains_directory(root: &PackageImportRoot, spelling: &str) -> bool {
-    if root.origin() == PackageImportRootOrigin::Packages {
-        return root.modules().iter().any(|module| module == spelling);
+    if matches!(
+        root.origin(),
+        PackageImportRootOrigin::Packages | PackageImportRootOrigin::Setuptools
+    ) {
+        return root
+            .setuptools_packages()
+            .iter()
+            .any(|module| module == spelling);
     }
     python_root_contains_module(root, spelling)
 }

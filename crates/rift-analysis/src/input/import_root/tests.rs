@@ -185,3 +185,32 @@ fn aggregate_bytes_are_checked_before_retaining_roots() {
         .is_err()
     );
 }
+
+#[test]
+fn setuptools_lists_share_one_bounded_root() {
+    let modules = (0..PACKAGE_IMPORT_ENTRIES_MAX - 1)
+        .map(|index| format!("module_{index}"))
+        .collect::<Vec<_>>();
+    let exact = PackageImportRoot::setuptools(None, modules.clone(), vec!["sample".to_owned()])
+        .expect("combined entry bound");
+    assert!(validate_roots(std::slice::from_ref(&exact)).is_ok());
+    assert_eq!(exact.modules().len(), PACKAGE_IMPORT_ENTRIES_MAX);
+    assert!(
+        PackageImportRoot::setuptools(None, modules, vec!["sample".to_owned(), "other".to_owned()])
+            .is_err()
+    );
+    assert!(
+        PackageImportRoot::setuptools(
+            None,
+            vec!["x".repeat(PACKAGE_IMPORT_BYTES_MAX)],
+            vec!["sample".to_owned()]
+        )
+        .is_err()
+    );
+    let overlap =
+        PackageImportRoot::setuptools(None, vec!["sample".to_owned()], vec!["sample".to_owned()])
+            .expect("independent lists can share a name");
+    assert_eq!(overlap.setuptools_py_modules(), ["sample"]);
+    assert_eq!(overlap.setuptools_packages(), ["sample"]);
+    assert!(validate_roots(&[overlap]).is_ok());
+}
