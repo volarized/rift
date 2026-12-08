@@ -250,20 +250,32 @@ fn raw_zip_duplicates_validate_members_before_index_collapse() -> TestResult {
     let data = usize::try_from(entry.data_start().ok_or("missing data offset")?)?;
     drop(entry);
     for (offset, replacement, error) in [
-        (central + 16, vec![0, 0, 0, 0], ArchiveError::InvalidArchive),
+        (
+            central + 16,
+            vec![0, 0, 0, 0],
+            ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData),
+        ),
         (
             central + 24,
             5_u32.to_le_bytes().to_vec(),
-            ArchiveError::InvalidArchive,
+            ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData),
         ),
-        (central + 10, vec![99, 0], ArchiveError::InvalidArchive),
+        (
+            central + 10,
+            vec![99, 0],
+            ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata),
+        ),
         (central + 8, vec![1, 0], ArchiveError::UnsupportedEntry),
         (
             central + 38,
             (0o020_644_u32 << 16).to_le_bytes().to_vec(),
             ArchiveError::UnsupportedEntry,
         ),
-        (data, vec![255], ArchiveError::InvalidArchive),
+        (
+            data,
+            vec![255],
+            ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData),
+        ),
     ] {
         let mut bytes = original.clone();
         bytes[offset..offset + replacement.len()].copy_from_slice(&replacement);
@@ -290,7 +302,11 @@ fn zip_stored_member_declared_size_must_match_payload() -> TestResult {
         assert_eq!(
             read_zip_fixture(&bytes, ArchiveLimits::default())
                 .expect_err("stored ZIP payload length differs from declared size"),
-            ArchiveError::InvalidArchive
+            ArchiveError::InvalidArchive(if declared_size > 4 {
+                InvalidArchiveReason::MemberSize
+            } else {
+                InvalidArchiveReason::MemberData
+            })
         );
     }
     Ok(())
@@ -307,7 +323,7 @@ fn repeated_zip_footer_member_counts_must_agree() -> TestResult {
     bytes[footer + 10..footer + 12].copy_from_slice(&3_u16.to_le_bytes());
     assert_eq!(
         read_zip_fixture(&bytes, ArchiveLimits::default()).expect_err("unequal ZIP member counts"),
-        ArchiveError::InvalidArchive
+        ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata)
     );
     Ok(())
 }
@@ -330,7 +346,7 @@ fn undeclared_repeated_zip_members_are_counted_and_refused() -> TestResult {
     );
     assert_eq!(
         read_zip_fixture(&bytes, ArchiveLimits::default()).expect_err("undeclared ZIP member"),
-        ArchiveError::InvalidArchive
+        ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata)
     );
     Ok(())
 }
@@ -349,7 +365,7 @@ fn raw_zip_unsupported_compression_precedes_skipped_links() -> TestResult {
         assert_eq!(
             read_zip_fixture(&bytes, ArchiveLimits::default())
                 .expect_err("unsupported ZIP compression"),
-            ArchiveError::InvalidArchive
+            ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata)
         );
     }
     Ok(())
@@ -749,7 +765,7 @@ fn archive_error_messages_name_no_path_but_a_bounded_or_unsafe_member() {
         ArchiveError::InvalidLimits,
         ArchiveError::CompressedLimit,
         ArchiveError::DigestMismatch,
-        ArchiveError::InvalidArchive,
+        ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData),
         ArchiveBound::ExpandedBytes.exceeded(2, 1, None),
         ArchiveBound::Members.exceeded(2, 1, None),
         ArchiveError::WorkLimit,
@@ -826,7 +842,7 @@ fn digest_is_verified_before_container_decode() {
     );
     assert_eq!(
         read(b"not a container", ArchiveLimits::default()).expect_err("archive must be refused"),
-        ArchiveError::InvalidArchive
+        ArchiveError::InvalidArchive(InvalidArchiveReason::GzipHeader)
     );
 }
 
@@ -973,7 +989,7 @@ fn a_gnu_long_link_target_requires_exactly_one_link_member() -> TestResult {
         assert_eq!(
             read(&tar_bytes(members)?, ArchiveLimits::default())
                 .expect_err("unmatched or repeated link target extension"),
-            ArchiveError::InvalidArchive
+            ArchiveError::InvalidArchive(InvalidArchiveReason::TarExtension)
         );
     }
     Ok(())
@@ -1201,7 +1217,7 @@ fn decompressed_bytes_ratio_and_truncated_payloads_are_refused() -> TestResult {
     assert_eq!(
         read(&bytes[..bytes.len() - 4], ArchiveLimits::default())
             .expect_err("archive must be refused"),
-        ArchiveError::InvalidArchive
+        ArchiveError::InvalidArchive(InvalidArchiveReason::GzipBody)
     );
     Ok(())
 }
@@ -1379,7 +1395,7 @@ fn zip_paths_modes_crc_and_declared_member_count_are_checked() -> TestResult {
     bytes[data_start] ^= 1;
     assert_eq!(
         read_zip_fixture(&bytes, ArchiveLimits::default()).expect_err("CRC mismatch"),
-        ArchiveError::InvalidArchive
+        ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData)
     );
     bytes[data_start] ^= 1;
     // Set Unix origin and symlink mode in the central-directory metadata.
@@ -1811,7 +1827,7 @@ fn zstd_frames_within_the_member_bound_decode_in_both_zip_readers() -> TestResul
     for bytes in zstd_frame_zips(&zstd_frame(2, b"text")?, b"txet")? {
         assert_eq!(
             read_zip_fixture(&bytes, limits).expect_err("Zstandard member CRC-32 mismatch"),
-            ArchiveError::InvalidArchive
+            ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData)
         );
     }
     Ok(())
@@ -1868,7 +1884,10 @@ fn a_refused_zstd_window_reports_the_bytes_its_frame_asks_for() -> TestResult {
                     .read_to_end(&mut Vec::new())
                     .expect_err("window over 1 KiB");
                 assert_eq!(
-                    member.refusal(ArchiveError::InvalidArchive, "release/a"),
+                    member.refusal(
+                        ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData),
+                        "release/a"
+                    ),
                     ArchiveBound::WindowBytes.exceeded(
                         expected,
                         1024,
@@ -2240,7 +2259,13 @@ fn omitted_zip_files_with_false_sizes_or_bytes_are_refused() -> TestResult {
             }
             assert_eq!(
                 read_format(&bytes, format, skipping(&bytes)?).expect_err(&name),
-                ArchiveError::InvalidArchive,
+                ArchiveError::InvalidArchive(
+                    if (size > 5000 || name == "zip Zstd") && !name.starts_with("repeated") {
+                        InvalidArchiveReason::MemberSize
+                    } else {
+                        InvalidArchiveReason::MemberData
+                    }
+                ),
                 "{name}: declared size {size}"
             );
         }
@@ -2250,7 +2275,7 @@ fn omitted_zip_files_with_false_sizes_or_bytes_are_refused() -> TestResult {
         }
         assert_eq!(
             read_format(&bytes, format, skipping(&bytes)?).expect_err(&name),
-            ArchiveError::InvalidArchive,
+            ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData),
             "{name}: CRC-32"
         );
     }
@@ -2271,19 +2296,19 @@ fn omitted_tar_files_with_false_sizes_or_streams_are_refused() -> TestResult {
         let short = gzip(&tar[..length])?;
         assert_eq!(
             read(&short, skipping(&short)?).expect_err("file shorter than its header"),
-            ArchiveError::InvalidArchive
+            ArchiveError::InvalidArchive(InvalidArchiveReason::TarMemberIncomplete)
         );
     }
     assert_eq!(
         read(&bytes[..bytes.len() - 4], skipping(&bytes)?).expect_err("truncated gzip"),
-        ArchiveError::InvalidArchive
+        ArchiveError::InvalidArchive(InvalidArchiveReason::GzipBody)
     );
     let mut corrupt = bytes.clone();
     let trailer = corrupt.len() - 8;
     corrupt[trailer] ^= 1;
     assert_eq!(
         read(&corrupt, skipping(&corrupt)?).expect_err("gzip CRC-32"),
-        ArchiveError::InvalidArchive
+        ArchiveError::InvalidArchive(InvalidArchiveReason::GzipChecksum)
     );
 
     for (records, accepted) in [
@@ -2308,7 +2333,7 @@ fn omitted_tar_files_with_false_sizes_or_streams_are_refused() -> TestResult {
         } else {
             assert_eq!(
                 result.expect_err("PAX size differs from its header"),
-                ArchiveError::InvalidArchive,
+                ArchiveError::InvalidArchive(InvalidArchiveReason::TarExtension),
                 "{records:?}"
             );
         }
@@ -2511,11 +2536,14 @@ fn tar_refuses_a_bad_header_checksum_or_incomplete_member() -> TestResult {
     let mut member = raw_member("release/readme.txt", b'0', b"hello\n")?;
     let truncated = member[..513].to_vec();
     member[0] = b'R';
-    for input in [member, truncated] {
+    for (input, reason) in [
+        (member, InvalidArchiveReason::TarHeaderChecksum),
+        (truncated, InvalidArchiveReason::TarMemberIncomplete),
+    ] {
         let bytes = gzip(&input)?;
         assert_eq!(
             read(&bytes, ArchiveLimits::default()).expect_err("invalid tar data"),
-            ArchiveError::InvalidArchive
+            ArchiveError::InvalidArchive(reason)
         );
     }
     Ok(())
@@ -2566,7 +2594,7 @@ fn malformed_pax_record_lengths_are_refused() -> TestResult {
         )?;
         assert_eq!(
             read(&archive, ArchiveLimits::default()).expect_err("malformed PAX record"),
-            ArchiveError::InvalidArchive
+            ArchiveError::InvalidArchive(InvalidArchiveReason::TarExtension)
         );
     }
     Ok(())
@@ -2694,7 +2722,7 @@ fn pax_global_headers_that_change_members_are_refused() -> TestResult {
     let bytes = gzip(&[global_header("malformed\n")?, source.clone()].concat())?;
     assert_eq!(
         read(&bytes, ArchiveLimits::default()).expect_err("malformed global record"),
-        ArchiveError::InvalidArchive
+        ArchiveError::InvalidArchive(InvalidArchiveReason::TarExtension)
     );
     // The tar library would give the local records to the global header.
     let comment = global_header(&pax_record("comment", "x"))?;
@@ -2721,6 +2749,65 @@ fn pax_global_headers_that_change_members_are_refused() -> TestResult {
     assert_eq!(
         read(&bytes, ArchiveLimits::default()).expect_err("another root after a global header"),
         ArchiveError::RootMismatch
+    );
+    Ok(())
+}
+
+// Issue #1736: container refusals retain the check that failed.
+#[test]
+fn archive_refusals_name_the_failed_check() -> TestResult {
+    let tar = uncompressed_tar_bytes(&[("release/a.py", SOURCE, tar::EntryType::Regular)])?;
+    let plain = gzip(&tar)?;
+    let mut crc = plain.clone();
+    let trailer = crc.len() - 8;
+    crc[trailer] ^= 1;
+    let mut body = plain.clone();
+    // The first DEFLATE block uses the reserved block type 3.
+    body[10] = (body[10] & !7) | 7;
+    let mut bad_tar = tar.clone();
+    bad_tar[0] ^= 1;
+    let mut bad_field = tar.clone();
+    bad_field[124..136].fill(b'x');
+    let mut header = tar::Header::new_old();
+    header.as_mut_bytes().copy_from_slice(&bad_field[..512]);
+    header.set_cksum();
+    bad_field[..512].copy_from_slice(header.as_bytes());
+    for (bytes, reason, label) in [
+        (
+            [plain.as_slice(), b"suffix"].concat(),
+            InvalidArchiveReason::GzipTrailingData,
+            "gzip trailing data",
+        ),
+        (crc, InvalidArchiveReason::GzipChecksum, "gzip checksum"),
+        (body, InvalidArchiveReason::GzipBody, "gzip body"),
+        (vec![0; 20], InvalidArchiveReason::GzipHeader, "gzip header"),
+        (
+            gzip(&bad_tar)?,
+            InvalidArchiveReason::TarHeaderChecksum,
+            "tar header checksum",
+        ),
+        (
+            gzip(&tar[..100])?,
+            InvalidArchiveReason::TarHeaderIncomplete,
+            "tar header incomplete",
+        ),
+        (
+            gzip(&bad_field)?,
+            InvalidArchiveReason::TarHeaderField,
+            "tar header field",
+        ),
+    ] {
+        let error = read(&bytes, ArchiveLimits::default()).expect_err(label);
+        assert_eq!(error, ArchiveError::InvalidArchive(reason));
+        assert_eq!(
+            error.to_string(),
+            format!("archive data is invalid: {label}")
+        );
+    }
+    let padded = [plain.as_slice(), &[0; 512]].concat();
+    assert_eq!(
+        read(&padded, ArchiveLimits::default())?.files()[&fixture_path("a.py")],
+        SOURCE
     );
     Ok(())
 }
@@ -2798,7 +2885,13 @@ fn trailing_gzip_data_other_than_nul_padding_is_refused() -> TestResult {
         for limits in both_modes(ArchiveLimits::default()) {
             assert_eq!(
                 read(&bytes, limits).expect_err(name),
-                ArchiveError::InvalidArchive,
+                ArchiveError::InvalidArchive(match name {
+                    "padding alone" => InvalidArchiveReason::GzipHeader,
+                    "cut length" => InvalidArchiveReason::GzipBody,
+                    "cut checksum, padded" | "wrong length, padded" =>
+                        InvalidArchiveReason::GzipChecksum,
+                    _ => InvalidArchiveReason::GzipTrailingData,
+                }),
                 "{name}"
             );
         }
@@ -3159,7 +3252,7 @@ fn members_outside_unicode_nfc_consume_every_bound() -> TestResult {
     for limits in both_modes(ArchiveLimits::default()) {
         assert_eq!(
             read(&short, limits).expect_err("file shorter than its header"),
-            ArchiveError::InvalidArchive
+            ArchiveError::InvalidArchive(InvalidArchiveReason::TarMemberIncomplete)
         );
     }
     let mut bytes = zip_bytes(&name, b"text")?;
@@ -3170,7 +3263,7 @@ fn members_outside_unicode_nfc_consume_every_bound() -> TestResult {
     bytes[usize::try_from(start)?] ^= 1;
     assert_eq!(
         read_zip_fixture(&bytes, ArchiveLimits::default()).expect_err("CRC-32"),
-        ArchiveError::InvalidArchive
+        ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData)
     );
     Ok(())
 }
@@ -3305,7 +3398,7 @@ fn a_pax_size_that_differs_from_its_header_is_refused_in_both_modes() -> TestRes
         for limits in both_modes(ArchiveLimits::default()) {
             assert_eq!(
                 read(&bytes, limits).expect_err("PAX size differs from its header"),
-                ArchiveError::InvalidArchive,
+                ArchiveError::InvalidArchive(InvalidArchiveReason::TarExtension),
                 "{size}"
             );
         }
@@ -3349,11 +3442,11 @@ fn a_second_extended_header_of_one_member_is_refused_by_the_header_check() -> Te
             assert_eq!(
                 read_tar_entries(tar.as_slice(), &mut output)
                     .expect_err("a second extended header"),
-                ArchiveError::InvalidArchive
+                ArchiveError::InvalidArchive(InvalidArchiveReason::TarExtension)
             );
             assert_eq!(
                 read(&gzip(&tar)?, limits).expect_err("a second extended header"),
-                ArchiveError::InvalidArchive
+                ArchiveError::InvalidArchive(InvalidArchiveReason::TarExtension)
             );
         }
     }
@@ -3418,7 +3511,10 @@ fn a_header_refusal_is_reported_before_an_earlier_member_refusal() -> TestResult
         (vec![&unsafe_member, &outside], unsafe_path.clone()),
         (vec![&outside, &unsafe_member], ArchiveError::RootMismatch),
         (vec![&unsafe_member, &pending], unsafe_path),
-        (vec![&pending], ArchiveError::InvalidArchive),
+        (
+            vec![&pending],
+            ArchiveError::InvalidArchive(InvalidArchiveReason::TarExtension),
+        ),
     ];
     for (members, expected) in cases {
         let tar = members.into_iter().map(Vec::as_slice).collect::<Vec<_>>();
