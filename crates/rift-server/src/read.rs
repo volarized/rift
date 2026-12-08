@@ -1400,6 +1400,13 @@ impl ReadService {
         self.index.documentation_snapshot()
     }
 
+    /// Whether this captured tree's documentation holds the pages alone or the blocks
+    /// declarations attach.
+    #[must_use]
+    pub fn documentation_phase(&self) -> rift_index::DocumentationPhase {
+        self.index.documentation_phase()
+    }
+
     /// Returns each baseline text file split into more than one lexical
     /// chunk, paired with its chunk count, so a caller can warn about the
     /// split instead of it passing silently.
