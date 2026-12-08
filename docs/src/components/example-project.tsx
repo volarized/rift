@@ -6,7 +6,24 @@ import { FileIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import examples from "./workspace-examples.generated.json";
 
-const exampleProjectFiles = examples.files;
+export type ExampleFile = {
+  path: string;
+  language: string;
+  code: string;
+  excerpt?: boolean;
+};
+
+type ExampleProjectProps = {
+  files?: ExampleFile[];
+  defaultPath?: string;
+  badge?: string;
+  label?: string;
+};
+
+type FolderNode = {
+  files: string[];
+  folders: Map<string, FolderNode>;
+};
 
 function FileButton({ path }: { path: string }) {
   return (
@@ -20,9 +37,47 @@ function FileButton({ path }: { path: string }) {
   );
 }
 
-export async function ExampleProject() {
+/** Groups file paths into folders, keeping each folder's files before its subfolders. */
+function layout(paths: string[]): FolderNode {
+  const root: FolderNode = { files: [], folders: new Map() };
+  for (const path of paths) {
+    let node = root;
+    for (const segment of path.split("/").slice(0, -1)) {
+      let child = node.folders.get(segment);
+      if (!child) {
+        child = { files: [], folders: new Map() };
+        node.folders.set(segment, child);
+      }
+      node = child;
+    }
+    node.files.push(path);
+  }
+  return root;
+}
+
+function FolderEntries({ node }: { node: FolderNode }) {
+  return (
+    <>
+      {node.files.map((path) => (
+        <FileButton key={path} path={path} />
+      ))}
+      {[...node.folders].map(([name, child]) => (
+        <Folder key={name} name={name} defaultOpen>
+          <FolderEntries node={child} />
+        </Folder>
+      ))}
+    </>
+  );
+}
+
+export async function ExampleProject({
+  files = examples.files,
+  defaultPath = "src/config.rs",
+  badge = "Rust",
+  label = "Example project",
+}: ExampleProjectProps) {
   const previews = await Promise.all(
-    exampleProjectFiles.map(async (file) => ({
+    files.map(async (file) => ({
       path: file.path,
       content: await ServerCodeBlock({
         code: file.code,
@@ -42,36 +97,25 @@ export async function ExampleProject() {
 
   return (
     <Tabs
-      defaultValue="src/config.rs"
+      defaultValue={defaultPath}
       orientation="vertical"
       className="not-prose @container my-6 rounded-none bg-fd-card"
-      aria-label="Example project"
+      aria-label={label}
     >
       <div className="grid @min-[40rem]:grid-cols-[11rem_minmax(0,1fr)]">
         <div className="min-w-0 border-b @min-[40rem]:border-r @min-[40rem]:border-b-0">
           <div className="flex h-10 items-center justify-between border-b px-3 text-sm">
             <span>Files</span>
             <Badge variant="outline" className="text-muted-foreground">
-              Rust
+              {badge}
             </Badge>
           </div>
           <Files className="rounded-none border-0 bg-transparent p-2 font-mono">
             <TabsList
-              aria-label="Example project files"
+              aria-label={`${label} files`}
               className="flex-col items-stretch gap-0 overflow-visible p-0"
             >
-              {exampleProjectFiles
-                .filter((file) => !file.path.startsWith("src/"))
-                .map((file) => (
-                  <FileButton key={file.path} path={file.path} />
-                ))}
-              <Folder name="src" defaultOpen>
-                {exampleProjectFiles
-                  .filter((file) => file.path.startsWith("src/"))
-                  .map((file) => (
-                    <FileButton key={file.path} path={file.path} />
-                  ))}
-              </Folder>
+              <FolderEntries node={layout(files.map((file) => file.path))} />
             </TabsList>
           </Files>
         </div>

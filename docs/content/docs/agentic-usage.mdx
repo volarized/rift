@@ -2,6 +2,9 @@
 title: Usage
 ---
 
+import { ExampleProject } from "@/components/example-project";
+import { layoutExampleFiles } from "@/components/layout-example";
+
 To start using Rift, install it on the local machine (see [Installation](/docs/installation)).
 Afterwards, configure it for your agent as described below.
 
@@ -117,3 +120,119 @@ rift configure mcp --path <FILE>
    ```text
    show me the authentication flow using rift via mcp
    ```
+
+## Projects and profiles [#projects-and-profiles]
+
+A repository often holds more than one project: a TypeScript frontend, a Python backend, and a
+documentation folder, each with its own package manager. Rift serves each such folder as a
+profile, so the agent can read one part or all of them through the same MCP connection.
+
+Let's assume we're working with the following repository:
+
+<ExampleProject
+  files={layoutExampleFiles}
+  defaultPath="backend/app/main.py"
+  badge="TypeScript, Python"
+  label="Repository with three projects"
+/>
+
+Run `rift config recommend` at the repository root. It finds the bun project in `frontend/` and
+the uv project in `backend/`, and prints a profile for each:
+
+```text
+python in backend
+  origin: backend/app/main.py
+  embedded engine: ty
+  rift config set 'profiles.backend' '{ root = '\''backend'\'', languages = { '\''python'\'' = { lsp = { embedded = '\''ty'\'' } } } }'
+  scope: local:backend
+  primary source excludes this project folder
+typescript:tsx in frontend
+  origin: frontend/src/App.tsx
+  executable missing: typescript-language-server
+  bun add --ignore-scripts --cwd 'frontend' --dev typescript-language-server typescript
+  rift config set 'profiles.frontend' '{ root = '\''frontend'\'', languages = { '\''typescript:tsx'\'' = { lsp = { package_manager = '\''bun'\'' } } } }'
+  scope: local:frontend
+  primary source excludes this project folder
+```
+
+Each `rift config set` command writes one profile into the root `rift.toml`, and `scope` is the
+name the agent uses to read it. The `docs/` folder has no package manifest, so add its profile
+yourself:
+
+```sh
+rift config set profiles.docs "{ root = 'docs' }"
+```
+
+Written out as tables, the root `rift.toml` then holds three profiles:
+
+```toml
+[profiles.frontend]
+root = "frontend"
+
+[profiles.frontend.languages."typescript:tsx".lsp]
+package_manager = "bun"
+
+[profiles.backend]
+root = "backend"
+
+[profiles.backend.languages.python.lsp]
+embedded = "ty"
+
+[profiles.docs]
+root = "docs"
+```
+
+- `root` is the profile's folder, relative to the repository root.
+- `languages` selects the language servers for that folder, with the same keys as the top-level
+  `[languages]` table. Its `include` and `exclude` patterns start at the profile's folder.
+
+Reconnect the MCP client after adding a profile. The agent then passes the profile's scope to
+read one part of the repository. This search looks for `health` in the backend only:
+
+```sparql
+SELECT ?symbol ?name {
+  SERVICE :search {
+    ?hit :query "health"; :target "symbol"; :scope "local:backend";
+         :symbol ?symbol .
+    ?symbol :name ?name
+  }
+}
+```
+
+It answers with `rift://symbol/local:backend/~/python/app/main#health`. The same connection
+accepts these scopes:
+
+| Scope | Reads |
+| --- | --- |
+| `local` | The repository root, without the profile folders |
+| `local:frontend` | `frontend/` |
+| `local:backend` | `backend/` |
+| `local:docs` | `docs/` |
+| `all` | Every scope above and global facts |
+
+When the frontend and the backend live in separate repositories next to each other, register the
+other repository under `[projects]` in the `rift.toml` of the one you start Rift in:
+
+```toml
+[projects]
+backend = "../backend"
+```
+
+The agent reads it as `local@backend`, and a profile that the backend's own `rift.toml` defines,
+such as `docs`, as `local@backend:docs`. To build the index of every registered project and its
+profiles along with the current one, run:
+
+```sh
+rift index sync --all
+```
+
+Which one to use depends on where the folders live:
+
+- Profiles - folders of one repository, such as a monorepo with a package manager per folder.
+  One `rift.toml` at the repository root holds every profile.
+- `[projects]` - separate repositories, each with its own `rift.toml`. A profile stays inside
+  one Git repository, so a second repository needs a registration.
+
+The rules for profile folders, registrations, and the scopes they serve are in
+[LSP profiles](/docs/developer/configuration#lsp-profiles) and
+[Projects](/docs/developer/configuration#projects).
