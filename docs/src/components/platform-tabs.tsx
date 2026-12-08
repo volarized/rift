@@ -1,8 +1,9 @@
 "use client";
 
-import { Tabs, TabsList, TabsTrigger } from "fumadocs-ui/components/tabs";
+import { Tabs, TabsList } from "fumadocs-ui/components/tabs";
 import { AppWindow, type LucideIcon, Sparkles, SquareTerminal } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
+import { TabTrigger } from "@/components/tab-trigger";
 
 /** Tabs in order, each matched by name to a `<Tab value="...">` child in MDX. */
 const PLATFORMS: { name: string; icon: LucideIcon }[] = [
@@ -32,10 +33,10 @@ export function PlatformTabs({ children }: { children: ReactNode }) {
     <Tabs key={index} defaultValue={tabValue(PLATFORMS[index].name)}>
       <TabsList>
         {PLATFORMS.map(({ name, icon: Icon }) => (
-          <TabsTrigger key={name} value={tabValue(name)}>
+          <TabTrigger key={name} value={tabValue(name)}>
             <Icon aria-hidden="true" />
             {name}
-          </TabsTrigger>
+          </TabTrigger>
         ))}
       </TabsList>
       {children}

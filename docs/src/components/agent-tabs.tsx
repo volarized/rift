@@ -1,6 +1,7 @@
-import { Tabs, TabsList, TabsTrigger } from "fumadocs-ui/components/tabs";
+import { Tabs, TabsList } from "fumadocs-ui/components/tabs";
 import { Blocks, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
+import { TabTrigger } from "@/components/tab-trigger";
 
 /**
  * Agents in tab order. A preset agent names its logo under `public/icons/svgl/`; a tab
@@ -31,7 +32,7 @@ export function AgentTabs({ children }: { children: ReactNode }) {
     <Tabs defaultValue={tabValue(AGENTS[0].name)}>
       <TabsList>
         {AGENTS.map((agent) => (
-          <TabsTrigger key={agent.name} value={tabValue(agent.name)}>
+          <TabTrigger key={agent.name} value={tabValue(agent.name)}>
             {"icon" in agent ? (
               <agent.icon aria-hidden="true" />
             ) : (
@@ -47,7 +48,7 @@ export function AgentTabs({ children }: { children: ReactNode }) {
               </svg>
             )}
             {agent.name}
-          </TabsTrigger>
+          </TabTrigger>
         ))}
       </TabsList>
       {children}
