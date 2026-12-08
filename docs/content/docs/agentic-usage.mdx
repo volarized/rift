@@ -223,14 +223,14 @@ such as `docs`, as `local@backend:docs`. To build the index of every registered 
 profiles along with the current one, run:
 
 ```sh
-rift index sync --all
+rift index sync --projects
 ```
 
 Which one to use depends on where the folders live:
 
-- Profiles - folders of one repository, such as a monorepo with a package manager per folder.
+- Profiles: folders of one repository, such as a monorepo with a package manager per folder.
   One `rift.toml` at the repository root holds every profile.
-- `[projects]` - separate repositories, each with its own `rift.toml`. A profile stays inside
+- `[projects]`: separate repositories, each with its own `rift.toml`. A profile stays inside
   one Git repository, so a second repository needs a registration.
 
 The rules for profile folders, registrations, and the scopes they serve are in
