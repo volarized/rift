@@ -927,7 +927,15 @@ fn names_source(module: &str) -> bool {
     (module.starts_with("./") || module.starts_with("../"))
         && std::path::Path::new(module)
             .extension()
-            .is_none_or(|extension| matches!(extension.to_str(), Some("js" | "cjs" | "mjs")))
+            .is_none_or(|extension| {
+                [
+                    EcmaScriptExtension::Js,
+                    EcmaScriptExtension::Cjs,
+                    EcmaScriptExtension::Mjs,
+                ]
+                .iter()
+                .any(|known| extension == &known.as_str()[1..])
+            })
 }
 
 /// Resolves a checked package import alias under its own manifest. A declaration
@@ -983,9 +991,13 @@ pub(super) fn workspace_import_file<'index, 'source>(
 
 /// Whether the file declares types alone.
 pub(crate) fn is_declaration_file(path: &str) -> bool {
-    [".d.ts", ".d.mts", ".d.cts"]
-        .iter()
-        .any(|extension| path.ends_with(extension))
+    [
+        EcmaScriptExtension::Dts,
+        EcmaScriptExtension::Dmts,
+        EcmaScriptExtension::Dcts,
+    ]
+    .iter()
+    .any(|extension| path.ends_with(extension.as_str()))
 }
 
 /// The file a declaration specifier names. Prefer the exact TypeScript source, the source
@@ -1034,8 +1046,11 @@ pub(super) fn declared_file<'index, 'source>(
     first_declared(files, &stems, SOURCES, DECLARATIONS)
 }
 
+/// TypeScript `tryAddingExtensions`, TypeScript flag, for a JS/TS or extensionless spelling.
 const SOURCES: &[EcmaScriptExtension] = &[EcmaScriptExtension::Ts, EcmaScriptExtension::Tsx];
+/// TypeScript `tryAddingExtensions`, TypeScript flag, for a JSX/TSX spelling.
 const JSX_SOURCES: &[EcmaScriptExtension] = &[EcmaScriptExtension::Tsx, EcmaScriptExtension::Ts];
+/// TypeScript `tryAddingExtensions`, Declaration flag, for a JS/TS/JSX/TSX spelling.
 const DECLARATIONS: &[EcmaScriptExtension] = &[EcmaScriptExtension::Dts];
 
 /// How a module path was written. TypeScript substitutes a written TypeScript extension only
@@ -1053,7 +1068,8 @@ type Substitution = (
     &'static [EcmaScriptExtension],
 );
 
-/// Declaration suffixes precede the source suffixes they end with.
+/// TypeScript `tryAddingExtensions` substitutions; declaration suffixes precede the source
+/// suffixes they end with so matching retains the whole extension.
 const TYPESCRIPT_SUBSTITUTIONS: &[Substitution] = &[
     (EcmaScriptExtension::Dts, SOURCES, DECLARATIONS),
     (EcmaScriptExtension::Ts, SOURCES, DECLARATIONS),
@@ -1080,6 +1096,7 @@ const TYPESCRIPT_SUBSTITUTIONS: &[Substitution] = &[
     ),
 ];
 
+/// TypeScript `tryAddingExtensions`, TypeScript and Declaration flags, for runtime spellings.
 const RUNTIME_SUBSTITUTIONS: &[Substitution] = &[
     (EcmaScriptExtension::Js, SOURCES, DECLARATIONS),
     (EcmaScriptExtension::Jsx, JSX_SOURCES, DECLARATIONS),
@@ -1186,7 +1203,9 @@ pub(super) fn module_file_with_runtime_observations<'index, 'source>(
         };
         return found.or_else(|| {
             declarations
-                .then(|| files.get(format!("{path}index.d.ts").as_str()))
+                .then(|| {
+                    files.get(format!("{path}index{}", EcmaScriptExtension::Dts.as_str()).as_str())
+                })
                 .flatten()
         });
     }
@@ -1196,12 +1215,14 @@ pub(super) fn module_file_with_runtime_observations<'index, 'source>(
     {
         return Some(file);
     }
-    let stem = path.strip_suffix(".js").unwrap_or(path);
-    if let Some(stem) = path.strip_suffix(".mjs") {
-        return files.get(format!("{stem}.mts").as_str());
+    let stem = path
+        .strip_suffix(EcmaScriptExtension::Js.as_str())
+        .unwrap_or(path);
+    if let Some(stem) = path.strip_suffix(EcmaScriptExtension::Mjs.as_str()) {
+        return files.get(format!("{stem}{}", EcmaScriptExtension::Mts.as_str()).as_str());
     }
-    if let Some(stem) = path.strip_suffix(".cjs") {
-        return files.get(format!("{stem}.cts").as_str());
+    if let Some(stem) = path.strip_suffix(EcmaScriptExtension::Cjs.as_str()) {
+        return files.get(format!("{stem}{}", EcmaScriptExtension::Cts.as_str()).as_str());
     }
     let direct = one_file(files, stem, MODULES);
     let candidate = match direct {
@@ -1219,16 +1240,25 @@ pub(super) fn module_file_with_runtime_observations<'index, 'source>(
     if found.is_some() || !declarations || std::path::Path::new(path).extension().is_some() {
         return found;
     }
-    let direct = files.get(format!("{path}.d.ts").as_str());
-    let index = files.get(format!("{path}/index.d.ts").as_str());
+    let direct = files.get(format!("{path}{}", EcmaScriptExtension::Dts.as_str()).as_str());
+    let index = files.get(format!("{path}/index{}", EcmaScriptExtension::Dts.as_str()).as_str());
     match (direct, index) {
         (Some(file), None) | (None, Some(file)) => Some(file),
         _ => None,
     }
 }
 
-const MODULES: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs"];
-const INDEXES: &[&str] = &[".ts", ".tsx", ".js"];
+/// TypeScript `tryAddingExtensions` with TypeScript | JavaScript flags and no extension.
+const MODULES: &[EcmaScriptExtension] = &[
+    EcmaScriptExtension::Ts,
+    EcmaScriptExtension::Tsx,
+    EcmaScriptExtension::Js,
+    EcmaScriptExtension::Jsx,
+];
+/// TypeScript `loadModuleFromFile` uses the same extensionless order for an index.
+const INDEXES: &[EcmaScriptExtension] = MODULES;
+/// Node `Module._findPath` / `tryExtensions`: the source before JSON and native candidates.
+const COMMONJS_SOURCES: &[EcmaScriptExtension] = &[EcmaScriptExtension::Js];
 
 /// What the files of the analysis hold for a path.
 enum Candidate<'index, 'source> {
@@ -1242,11 +1272,11 @@ enum Candidate<'index, 'source> {
 fn one_file<'index, 'source>(
     files: &'index dyn ExportFiles<'source>,
     stem: &str,
-    extensions: &[&str],
+    extensions: &[EcmaScriptExtension],
 ) -> Candidate<'index, 'source> {
     let mut found = Candidate::Missing;
     for extension in extensions {
-        if let Some(file) = files.get(format!("{stem}{extension}").as_str()) {
+        if let Some(file) = files.get(format!("{stem}{}", extension.as_str()).as_str()) {
             if matches!(found, Candidate::File(_)) {
                 return Candidate::Open;
             }
@@ -1311,14 +1341,19 @@ fn folder_file<'index, 'source>(
     }
     let extension = std::path::Path::new(&path)
         .extension()
-        .and_then(std::ffi::OsStr::to_str);
+        .and_then(std::ffi::OsStr::to_str)
+        .and_then(|extension| {
+            EcmaScriptExtension::parse(&path[path.len() - extension.len() - 1..])
+        });
     match extension {
         // A data or native file is no source of the analysis, and Node loads it when it exists.
-        Some("json" | "node" | "wasm") => return Candidate::Open,
+        Some(EcmaScriptExtension::Json | EcmaScriptExtension::Node | EcmaScriptExtension::Wasm) => {
+            return Candidate::Open;
+        }
         // Node reads no TypeScript source for a file the package does not ship.
-        Some("js" | "cjs" | "mjs") => {}
+        Some(EcmaScriptExtension::Js | EcmaScriptExtension::Cjs | EcmaScriptExtension::Mjs) => {}
         _ => {
-            if let found @ Candidate::File(_) = one_file(files, &path, &[".js"]) {
+            if let found @ Candidate::File(_) = one_file(files, &path, COMMONJS_SOURCES) {
                 return found;
             }
         }
@@ -1326,7 +1361,12 @@ fn folder_file<'index, 'source>(
     match index(&path) {
         // Node tries a data or native file of this name before the folder's index, and the
         // selected files of a package name none.
-        Candidate::Missing if !matches!(extension, Some("js" | "cjs" | "mjs")) => {
+        Candidate::Missing
+            if !matches!(
+                extension,
+                Some(EcmaScriptExtension::Js | EcmaScriptExtension::Cjs | EcmaScriptExtension::Mjs)
+            ) =>
+        {
             observed().map_or(Candidate::Open, Candidate::File)
         }
         Candidate::Missing => index(directory),

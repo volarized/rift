@@ -1310,6 +1310,37 @@ fn test_typescript_computed_assignments_keep_unrelated_facts() {
 }
 
 #[test]
+fn ecmascript_extensionless_implementation_candidates_follow_typescript() {
+    for (specifier, target, resolved) in [
+        ("./leaf", "leaf.ts", true),
+        ("./leaf", "leaf.tsx", true),
+        ("./leaf", "leaf.js", true),
+        ("./leaf", "leaf.jsx", true),
+        ("./leaf/", "leaf/index.jsx", true),
+        ("./leaf", "leaf.mts", false),
+        ("./leaf", "leaf.cts", false),
+        ("./leaf", "leaf.mjs", false),
+        ("./leaf", "leaf.cjs", false),
+        ("./leaf.mjs", "leaf.mts", true),
+        ("./leaf.cjs", "leaf.cts", true),
+    ] {
+        let source =
+            format!("import {{ leaf }} from '{specifier}'; export function root() {{ leaf(); }}");
+        let result = resolution(
+            "typescript",
+            &[("main.ts", &source), (target, "export function leaf() {}")],
+            &[],
+            WORK_MAX,
+        );
+        assert_eq!(
+            calls(&result, "main.ts").count(),
+            usize::from(resolved),
+            "{specifier} -> {target}"
+        );
+    }
+}
+
+#[test]
 fn test_typescript_super_constructor_and_parenthesized_values_resolve() {
     let source = "import { jobs } from './index.js'; class Base {} export class Derived extends Base { constructor() { super(); } } const run = (() => 1); export function root() { run(); jobs /* name */ . leaf(); }";
     let result = resolution(

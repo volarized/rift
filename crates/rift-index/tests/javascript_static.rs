@@ -346,10 +346,15 @@ fn test_commonjs_prototype_methods_store_distinct_constructor_members() {
 
 #[test]
 fn test_commonjs_module_require_imports_store_known_file_targets() {
-    for (path, other) in [("main.js", "other.js"), ("main.cts", "other.cts")] {
+    // TypeScript's `tryAddingExtensions` substitutes .cts for a written .cjs;
+    // an extensionless specifier does not probe .cts.
+    for (path, specifier, other) in [
+        ("main.js", "./other", "other.js"),
+        ("main.cts", "./other.cjs", "other.cts"),
+    ] {
         for declaration in ["var", "let", "const"] {
             let source = format!(
-                "{declaration} other = require('./other'); function use() {{ return other; }} module.exports = other;"
+                "{declaration} other = require('{specifier}'); function use() {{ return other; }} module.exports = other;"
             );
             let (_directory, index) = workspace_with_manifest(
                 &[

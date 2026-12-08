@@ -69,6 +69,7 @@ text_enum! {
         Cjs => ".cjs",
         Json => ".json",
         Node => ".node",
+        Wasm => ".wasm",
     }
 }
 

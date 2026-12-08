@@ -1,5 +1,6 @@
 //! ECMAScript containment, access, type usage, and override facts.
 
+use rift_syntax::EcmaScriptExtension;
 use rift_syntax::EcmaScriptKeyword;
 use rift_syntax::EcmaScriptWellKnownName;
 use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
@@ -753,7 +754,7 @@ impl<'source> Index<'source> {
         if reference.role != ReferenceRole::Type
             || !matches!(
                 file.document.path.as_str().rsplit_once('.'),
-                Some((_, "ts"))
+                Some((_, extension)) if extension == &EcmaScriptExtension::Ts.as_str()[1..]
             )
             || file.members.contains_key(&reference.target)
         {
@@ -1159,7 +1160,11 @@ impl<'source> Index<'source> {
         if export.kind != SyntaxExportKind::All
             || !export.type_only
             || export.container.is_some()
-            || !file.document.path.as_str().ends_with(".d.ts")
+            || !file
+                .document
+                .path
+                .as_str()
+                .ends_with(EcmaScriptExtension::Dts.as_str())
         {
             return self.javascript_namespace_import(file, export.range, module, work);
         }
@@ -1210,7 +1215,12 @@ impl<'source> Index<'source> {
         let written = match self.edge_javascript_module(&path) {
             Some(written) if written.document.path == terminal.file.path => return None,
             Some(written) => written,
-            None if file.document.path.as_str().ends_with(".d.ts") => {
+            None if file
+                .document
+                .path
+                .as_str()
+                .ends_with(EcmaScriptExtension::Dts.as_str()) =>
+            {
                 super::javascript_exports::module_file(&self.files, &self.javascript, &path, true)?
             }
             None => return None,

@@ -1,5 +1,6 @@
 //! Physical declarations of complete package ECMAScript modules.
 
+use rift_syntax::EcmaScriptExtension;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{SourceKind, SourceUnitId as CoreSourceUnitId};
@@ -815,7 +816,7 @@ fn commonjs_expression_entries<'file>(
         let path = file.file.path().as_str();
         let proven = syntax.language().name == "javascript"
             && !path.contains('/')
-            && matches!(path.rsplit_once('.'), Some((_, "js")))
+            && path.ends_with(EcmaScriptExtension::Js.as_str())
             && syntax.declaration_syntax_complete()
             && complete.contains(file.placement.unit().to_string().as_str())
             && module.matches_namespace(owner)
@@ -870,7 +871,7 @@ fn checked_relative_require_sources<'file, 'edge>(
         let source_complete =
             existing.is_some_and(|surface| surface.as_deref() == Some(physical.as_str()));
         let complete_source = syntax.language().name == "javascript"
-            && matches!(path.rsplit_once('.'), Some((_, "js")))
+            && path.ends_with(EcmaScriptExtension::Js.as_str())
             && syntax.declaration_syntax_complete()
             && (existing.is_none() || source_complete)
             && complete.contains(physical.as_str())
@@ -978,8 +979,18 @@ fn file_module_candidates<'file>(
             continue;
         };
         let explicit = matches!(
-            (language, path.rsplit_once('.')),
-            ("javascript", Some((_, "mjs" | "cjs"))) | ("typescript", Some((_, "mts" | "cts")))
+            (
+                language,
+                path.rfind('.')
+                    .and_then(|dot| EcmaScriptExtension::parse(&path[dot..]))
+            ),
+            (
+                "javascript",
+                Some(EcmaScriptExtension::Mjs | EcmaScriptExtension::Cjs)
+            ) | (
+                "typescript",
+                Some(EcmaScriptExtension::Mts | EcmaScriptExtension::Cts)
+            )
         );
         let previous = explicit || javascript_module_source(owner, file);
         let written = matches!(language, "javascript" | "typescript")

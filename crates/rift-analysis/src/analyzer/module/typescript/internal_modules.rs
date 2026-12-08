@@ -7,6 +7,7 @@ use super::{
     observations, prepare_anchors, selected_source_is_valid,
 };
 use crate::static_resolution::is_declaration_file;
+use rift_syntax::EcmaScriptExtension;
 use rift_syntax::ScopedIdentityAnchors;
 use rift_syntax::{EcmaScriptDirective, EcmaScriptLanguage};
 use serde::Deserialize;
@@ -551,9 +552,9 @@ fn module_specifiers<'a>(
 /// to the ambient modules it names. A `.mts` or `.cts` source is always a module.
 pub(super) fn is_script(file: &SelectedFile<'_>) -> bool {
     file.syntax.language().name == EcmaScriptLanguage::TypeScript.as_str()
-        && ![".mts", ".cts"]
+        && ![EcmaScriptExtension::Mts, EcmaScriptExtension::Cts]
             .iter()
-            .any(|extension| file.path.as_str().ends_with(extension))
+            .any(|extension| file.path.as_str().ends_with(extension.as_str()))
         && !file
             .syntax
             .static_facts()

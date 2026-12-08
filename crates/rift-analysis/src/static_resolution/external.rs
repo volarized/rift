@@ -6,6 +6,7 @@
 //! standard-library names. A declaration identity requires a module boundary established by
 //! the import form, the runtime declaration inventory, or an admitted dependency publication.
 
+use rift_syntax::EcmaScriptExtension;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId};
@@ -54,7 +55,12 @@ const NPM_ALIAS_PREFIX: &str = "npm:";
 const NODE_SCHEME: &str = "node:";
 const NPM_INSTALL_DIRECTORY: &str = "node_modules";
 /// Suffixes of a package entry written in TypeScript.
-const TYPESCRIPT_SUFFIXES: [&str; 4] = [".ts", ".tsx", ".mts", ".cts"];
+const TYPESCRIPT_SUFFIXES: [EcmaScriptExtension; 4] = [
+    EcmaScriptExtension::Ts,
+    EcmaScriptExtension::Tsx,
+    EcmaScriptExtension::Mts,
+    EcmaScriptExtension::Cts,
+];
 
 /// One source occurrence whose target is owned by a dependency or a standard library.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -556,7 +562,7 @@ fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> Option<&
             serde_json::Value::String(path)
                 if TYPESCRIPT_SUFFIXES
                     .iter()
-                    .any(|suffix| path.ends_with(suffix)) =>
+                    .any(|suffix| path.ends_with(suffix.as_str())) =>
             {
                 return Some("typescript");
             }

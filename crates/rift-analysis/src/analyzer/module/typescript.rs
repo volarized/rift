@@ -1,5 +1,6 @@
 //! TypeScript and JavaScript module identities from captured package metadata.
 
+use rift_syntax::EcmaScriptExtension;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -759,10 +760,17 @@ pub(crate) fn checked_javascript_module_paths<'input>(
     let mut paths = JavaScriptModulePaths::default();
     for source in input.files() {
         let path = source.path().as_str();
-        let Some((_, extension @ ("js" | "mjs" | "cjs"))) = path.rsplit_once('.') else {
+        let Some(
+            extension @ (EcmaScriptExtension::Js
+            | EcmaScriptExtension::Mjs
+            | EcmaScriptExtension::Cjs),
+        ) = path
+            .rfind('.')
+            .and_then(|dot| EcmaScriptExtension::parse(&path[dot..]))
+        else {
             continue;
         };
-        if extension == "js" && is_module_scope(path, root, &scopes) {
+        if extension == EcmaScriptExtension::Js && is_module_scope(path, root, &scopes) {
             paths.scopes.insert(path);
         } else if commands.contains(path)
             || exports

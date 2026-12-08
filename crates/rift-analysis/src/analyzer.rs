@@ -9,6 +9,7 @@
 //! whole renders as RFC 8785 canonical JSON, so two runs over the same bytes under the
 //! same analyzer revision compare byte for byte.
 
+use rift_syntax::EcmaScriptExtension;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::Path;
@@ -2402,9 +2403,14 @@ struct Records {
 fn javascript_module_source(owner: &SymbolNamespace, held: &AnalyzedFile) -> bool {
     matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
         && held.file.syntax().static_facts().is_some_and(|facts| {
-            let suffix = held.file.path().as_str().rsplit_once('.');
-            matches!(suffix, Some((_, "mjs" | "cjs")))
-                || facts.has_javascript_module_statement()
+            let path = held.file.path().as_str();
+            let suffix = path
+                .rfind('.')
+                .and_then(|dot| EcmaScriptExtension::parse(&path[dot..]));
+            matches!(
+                suffix,
+                Some(EcmaScriptExtension::Mjs | EcmaScriptExtension::Cjs)
+            ) || facts.has_javascript_module_statement()
                 || facts.commonjs_export().is_some()
         })
 }
@@ -2869,8 +2875,18 @@ impl Records {
             let language = syntax.language();
             let path = held.file.path().as_str();
             let module_extension = matches!(
-                (language.name.as_str(), path.rsplit_once('.')),
-                ("javascript", Some((_, "mjs" | "cjs"))) | ("typescript", Some((_, "mts" | "cts")))
+                (
+                    language.name.as_str(),
+                    path.rfind('.')
+                        .and_then(|dot| EcmaScriptExtension::parse(&path[dot..]))
+                ),
+                (
+                    "javascript",
+                    Some(EcmaScriptExtension::Mjs | EcmaScriptExtension::Cjs)
+                ) | (
+                    "typescript",
+                    Some(EcmaScriptExtension::Mts | EcmaScriptExtension::Cts)
+                )
             );
             let proven = matches!(language.name.as_str(), "javascript" | "typescript")
                 && (module_extension || javascript_module_source(owner, held))
@@ -3939,9 +3955,9 @@ struct TypeScriptExports<'facts> {
 
 impl<'facts> TypeScriptExports<'facts> {
     fn new(path: &str, facts: &'facts SyntaxFacts) -> Self {
-        let module = [".mts", ".cts"]
+        let module = [EcmaScriptExtension::Mts, EcmaScriptExtension::Cts]
             .iter()
-            .any(|extension| path.ends_with(extension))
+            .any(|extension| path.ends_with(extension.as_str()))
             || facts
                 .static_facts()
                 .is_some_and(rift_syntax::StaticFacts::has_javascript_module_statement);

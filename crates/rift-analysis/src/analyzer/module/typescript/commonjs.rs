@@ -1,10 +1,13 @@
+use super::entry::RUNTIME_EXTENSIONS;
 use super::{
     BTreeMap, BTreeSet, Entry, ModulePlacementInput, PackageFiles, PackageMetadata, PreparedModule,
     ProjectPath, SelectedFile, SyntaxExportKind, declaration_anchors_with_public, export_container,
     export_subpath_is_valid, observations, selected_source_is_valid,
 };
 use crate::ModuleObservation;
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptWellKnownName};
+use rift_syntax::{
+    EcmaScriptExtension, EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptWellKnownName,
+};
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -195,15 +198,50 @@ pub(crate) fn relative_target(
     if exists(&exact) {
         return Some(exact);
     }
-    if Path::new(relative).extension().is_some() {
-        return None;
-    }
-    let javascript = ProjectPath::new(format!("{target}.js")).ok()?;
-    exists(&javascript).then_some(javascript)
+    // Node `Module._findPath` / `tryExtensions` appends even to a written extension.
+    RUNTIME_EXTENSIONS.into_iter().find_map(|extension| {
+        let candidate = ProjectPath::new(format!("{target}{}", extension.as_str())).ok()?;
+        exists(&candidate).then_some(candidate)
+    })
 }
 
 fn is_mjs(path: &ProjectPath) -> bool {
     let path = Path::new(path.as_str());
-    path.extension().is_some_and(|extension| extension == "mjs")
-        || path.file_name().is_some_and(|name| name == ".mjs")
+    path.extension()
+        .is_some_and(|extension| extension == &EcmaScriptExtension::Mjs.as_str()[1..])
+        || path
+            .file_name()
+            .is_some_and(|name| name == EcmaScriptExtension::Mjs.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relative_target;
+    use rift_core::ProjectPath;
+
+    #[test]
+    fn relative_require_uses_node_extensions_in_registration_order() {
+        let from = ProjectPath::new("lib/main.cjs").expect("source path");
+        for (relative, existing, expected) in [
+            ("./child", vec!["lib/child", "lib/child.js"], "lib/child"),
+            (
+                "./child",
+                vec!["lib/child.js", "lib/child.json", "lib/child.node"],
+                "lib/child.js",
+            ),
+            (
+                "./child",
+                vec!["lib/child.json", "lib/child.node"],
+                "lib/child.json",
+            ),
+            ("./child", vec!["lib/child.node"], "lib/child.node"),
+            ("./child.ext", vec!["lib/child.ext.js"], "lib/child.ext.js"),
+        ] {
+            let found = relative_target(&from, relative, |path| existing.contains(&path.as_str()));
+            assert_eq!(found.as_ref().map(ProjectPath::as_str), Some(expected));
+        }
+        assert!(
+            relative_target(&from, "./child", |path| path.as_str() == "lib/child.mjs").is_none()
+        );
+    }
 }

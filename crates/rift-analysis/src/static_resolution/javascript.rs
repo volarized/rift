@@ -11,7 +11,7 @@ use rift_provider::NormalizedTarget;
 use rift_syntax::{
     ByteRange, HeritageEdge, StaticBinding, StaticBindingKind, StaticCall, StaticCallee,
 };
-use rift_syntax::{EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind};
+use rift_syntax::{EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind};
 
 use super::javascript_scopes::Scopes;
 use super::javascript_workspaces::WorkspacePackages;
@@ -187,7 +187,11 @@ impl<'source> PackageModes<'source> {
                             .observed_folder_entry(candidates.paths)
                             .filter(|path| {
                                 folder.observes_explicit_main
-                                    || path.as_str() == format!("{directory}/index.js")
+                                    || path.as_str()
+                                        == format!(
+                                            "{directory}/index{}",
+                                            EcmaScriptExtension::Js.as_str()
+                                        )
                             });
                     if folder.observed_entry.is_some() {
                         folder.earlier_file = files.file_before_folder(directory);
@@ -304,10 +308,19 @@ impl<'source> PackageModes<'source> {
     }
 
     pub(super) fn mode(&self, path: &str, work: &mut Work) -> ModuleMode {
-        match path.rsplit_once('.').map(|(_, extension)| extension) {
-            Some("mjs" | "ts" | "tsx" | "mts" | "cts") => return ModuleMode::Esm,
-            Some("cjs") => return ModuleMode::CommonJs,
-            Some("js") => {}
+        match path
+            .rfind('.')
+            .and_then(|dot| EcmaScriptExtension::parse(&path[dot..]))
+        {
+            Some(
+                EcmaScriptExtension::Mjs
+                | EcmaScriptExtension::Ts
+                | EcmaScriptExtension::Tsx
+                | EcmaScriptExtension::Mts
+                | EcmaScriptExtension::Cts,
+            ) => return ModuleMode::Esm,
+            Some(EcmaScriptExtension::Cjs) => return ModuleMode::CommonJs,
+            Some(EcmaScriptExtension::Js) => {}
             _ => return ModuleMode::Unknown,
         }
         let mut directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
@@ -339,16 +352,23 @@ pub(super) fn javascript_source(path: &str) -> bool {
     std::path::Path::new(path)
         .extension()
         .is_some_and(|extension| {
-            ["js", "cjs", "mjs", "jsx"]
-                .iter()
-                .any(|known| extension.eq_ignore_ascii_case(known))
+            [
+                EcmaScriptExtension::Js,
+                EcmaScriptExtension::Cjs,
+                EcmaScriptExtension::Mjs,
+                EcmaScriptExtension::Jsx,
+            ]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(&known.as_str()[1..]))
         })
 }
 
 pub(super) fn typescript_commonjs(path: &str) -> bool {
     std::path::Path::new(path)
         .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("cts"))
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case(&EcmaScriptExtension::Cts.as_str()[1..])
+        })
 }
 
 /// Whether `new` can construct the target: in JavaScript every function written with the
