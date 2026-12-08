@@ -691,7 +691,10 @@ fn python_root_contains_module(root: &PackageImportRoot, spelling: &str) -> bool
                     PackageImportRootOrigin::Packages => {
                         member.is_some_and(|member| !member.contains('.'))
                     }
-                    _ => member.is_some(),
+                    PackageImportRootOrigin::Wheel
+                    | PackageImportRootOrigin::Flit
+                    | PackageImportRootOrigin::Pdm
+                    | PackageImportRootOrigin::Runtime => member.is_some(),
                 }
         })
 }
