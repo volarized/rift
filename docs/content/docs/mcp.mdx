@@ -78,13 +78,6 @@ Project `:source` or `:score` when needed. Use outer `ORDER BY`, `LIMIT`, and `O
 to order and select the rows. The service's `:max_results` and `:page` select a producer page
 before SPARQL evaluates filters, joins, and aggregates.
 
-### Hybrid search [#search-hybrid]
-
-The same service combines identifier matching and full-text matching. Existing [search
-configuration](/docs/developer/configuration#search) controls
-weights and indexed text. A query requiring unavailable or incomplete
-ranking facts returns typed unavailability.
-
 ### Regex search [#search-pattern]
 
 Use `:pattern` in the service to select every regex match:

@@ -1,13 +1,14 @@
 import { Tabs, TabsList, TabsTrigger } from "fumadocs-ui/components/tabs";
 import type { ReactNode } from "react";
 
-/** Agents in tab order, each with its logo under `public/icons/svgl/`. */
-const AGENTS = [
+/** Agents in tab order, each with its logo under `public/icons/svgl/` when the docs carry one. */
+const AGENTS: { name: string; logo?: string }[] = [
   { name: "Claude Code", logo: "claude-code" },
   { name: "Codex", logo: "codex" },
   { name: "Omnigent", logo: "omnigent" },
   { name: "Zed", logo: "zed" },
   { name: "VS Code", logo: "vscode" },
+  { name: "OpenCode" },
 ];
 
 /** Multicolour marks whose shapes need their own light and dark fills to stay readable. */
@@ -26,14 +27,16 @@ export function AgentTabs({ children }: { children: ReactNode }) {
       <TabsList>
         {AGENTS.map(({ name, logo }) => (
           <TabsTrigger key={name} value={tabValue(name)}>
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <image
-                href={`${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/icons/svgl/${logo}.svg`}
-                width="24"
-                height="24"
-                className={LAYERED_LOGOS.has(logo) ? "grayscale" : "brightness-0 dark:invert"}
-              />
-            </svg>
+            {logo && (
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <image
+                  href={`${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/icons/svgl/${logo}.svg`}
+                  width="24"
+                  height="24"
+                  className={LAYERED_LOGOS.has(logo) ? "grayscale" : "brightness-0 dark:invert"}
+                />
+              </svg>
+            )}
             {name}
           </TabsTrigger>
         ))}
