@@ -118,46 +118,29 @@ pub(super) fn prepare(
                 std::sync::Arc::make_mut(anchors).extend(physical);
             }
             modules.insert((language.name.clone(), module), Some(path.to_owned()));
-            if metadata.exports.is_some()
-                || script
-                || private.contains(file.path)
-                || (!ambient.is_empty() && !ambient_public)
-            {
-                let names = retained_names(
-                    file,
-                    &ambient,
-                    ambient_public,
-                    metadata.exports.is_none() && !script && !private.contains(file.path),
-                );
+            if metadata.exports.is_some() || script || private.contains(file.path) {
+                let names = if ambient_public {
+                    ambient.keys().cloned().collect()
+                } else {
+                    BTreeSet::new()
+                };
                 prepared.unreached_modules.insert(path.to_owned(), names);
+            } else if !ambient.is_empty() && !ambient_public {
+                prepared
+                    .withdrawn_ambient_roots
+                    .insert(path.to_owned(), ambient_roots(file));
             }
         }
     }
 }
 
-/// Keep deep-importable names independent of an unreached augmentation in the same file.
-fn retained_names(
-    file: &SelectedFile<'_>,
-    ambient: &BTreeMap<String, SymbolFqdn>,
-    ambient_public: bool,
-    deep_importable: bool,
-) -> BTreeSet<String> {
-    let mut names = if ambient_public {
-        ambient.keys().cloned().collect()
-    } else {
-        BTreeSet::new()
-    };
-    if deep_importable {
-        names.extend(
-            file.syntax
-                .symbols()
-                .iter()
-                .map(|symbol| &symbol.qualified_name)
-                .filter(|name| !ambient.contains_key(*name))
-                .cloned(),
-        );
-    }
-    names
+fn ambient_roots(file: &SelectedFile<'_>) -> BTreeSet<String> {
+    file.syntax
+        .symbols()
+        .iter()
+        .filter(|symbol| super::declared_module_name(symbol, file.source).is_some())
+        .map(|symbol| symbol.qualified_name.clone())
+        .collect()
 }
 
 /// Only imports and re-exports rooted in package entries load module augmentations.

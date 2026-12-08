@@ -720,9 +720,15 @@ fn a_declaration_file_named_namespace_alias_publishes_its_members() {
 
 #[test]
 fn an_unreached_typescript_augmentation_has_no_public_declarations() {
-    for manifest in [
-        r#"{"name":"beacon","version":"1.0.0","exports":{".":{"types":"./index.d.ts"}}}"#,
-        r#"{"name":"beacon","version":"1.0.0","types":"index.d.ts"}"#,
+    for (manifest, module_public) in [
+        (
+            r#"{"name":"beacon","version":"1.0.0","exports":{".":{"types":"./index.d.ts"}}}"#,
+            false,
+        ),
+        (
+            r#"{"name":"beacon","version":"1.0.0","types":"index.d.ts"}"#,
+            true,
+        ),
     ] {
         let found = analyze(
             manifest,
@@ -738,10 +744,13 @@ fn an_unreached_typescript_augmentation_has_no_public_declarations() {
             .publication()
             .validate_facts()
             .expect("valid augmentation facts");
-        let declarations = &found.publication().declarations;
-        assert!(
-            declarations.iter().all(|row| !row.public),
-            "{declarations:?}"
+        assert_eq!(
+            public(
+                &found,
+                &["beacon/tests/augmentation.test.ts"],
+                "tests/augmentation.test.ts",
+            ),
+            Some(module_public),
         );
         for name in [&["beacon"][..], &["beacon", "X"], &["beacon", "X", "m"]] {
             assert_eq!(
@@ -884,20 +893,41 @@ fn an_unreached_augmentation_keeps_the_files_own_exports_public() {
             ("index.d.ts", "export {};\n"),
             (
                 "lib/x.d.ts",
-                "export interface Foo {}\ndeclare module \"beacon/sub\" { interface X {} }\n",
+                concat!(
+                    "export interface Foo {}\n",
+                    "export { Foo as Bar };\n",
+                    "export { Y as Z } from './y';\n",
+                    "declare module \"beacon/sub\" { interface X { m(): string } type A = X; }\n",
+                ),
             ),
+            ("lib/y.d.ts", "export interface Y {}\n"),
         ],
     );
     found
         .publication()
         .validate_facts()
         .expect("valid mixed module facts");
+    let names = [
+        vec!["beacon/lib/x.d.ts"],
+        vec!["beacon/lib/x.d.ts", "Foo"],
+        vec!["beacon/lib/x.d.ts", "Bar"],
+        vec!["beacon/lib/x.d.ts", "Z"],
+        vec!["beacon/sub"],
+        vec!["beacon/sub", "X"],
+        vec!["beacon/sub", "X", "m"],
+        vec!["beacon/sub", "A"],
+    ];
     assert_eq!(
-        public(&found, &["beacon/lib/x.d.ts", "Foo"], "lib/x.d.ts"),
-        Some(true)
-    );
-    assert_eq!(
-        public(&found, &["beacon/sub", "X"], "lib/x.d.ts"),
-        Some(false)
+        names.map(|name| public(&found, &name, "lib/x.d.ts")),
+        [
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+        ],
     );
 }

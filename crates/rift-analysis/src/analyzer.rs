@@ -112,6 +112,8 @@ pub struct AnalyzedFile {
     placement: DocumentPlacement,
     shared_rust_placements: Vec<DocumentPlacement>,
     public_names: BTreeSet<String>,
+    /// Unloaded ambient roots whose names and members remain private in a reached file.
+    withdrawn_ambient_roots: BTreeSet<String>,
     /// Whether a consumer can import the file's own module.
     reached: bool,
     item_kinds: BTreeMap<(u64, u64), &'static str>,
@@ -192,6 +194,17 @@ impl AnalyzedFile {
                         .any(|(end, _)| exposed.contains(&name[..end]))
             })
         });
+    }
+
+    fn is_withdrawn_ambient_name(&self, name: &str) -> bool {
+        self.withdrawn_ambient_roots.contains(name)
+            || name
+                .match_indices('.')
+                .any(|(end, _)| self.withdrawn_ambient_roots.contains(&name[..end]))
+    }
+
+    fn can_publish_alias(&self, name: &str) -> bool {
+        self.reached && !self.is_withdrawn_ambient_name(name)
     }
 
     /// Whether the package exports the declaration spelled by `qualified_name`.
@@ -340,6 +353,7 @@ fn analyzed_file(
         placement,
         shared_rust_placements: Vec::new(),
         public_names,
+        withdrawn_ambient_roots: BTreeSet::new(),
         reached: true,
         item_kinds,
         role: ModuleRole::Unpaired,
@@ -1292,6 +1306,13 @@ fn place_namespace(
         if namespace.unreached_modules.contains_key(path.as_str()) {
             held.retain_exposed(exposed.get(path.as_str()));
         }
+        held.withdrawn_ambient_roots = namespace
+            .withdrawn_ambient_roots
+            .remove(path.as_str())
+            .unwrap_or_default();
+        let mut public_names = std::mem::take(&mut held.public_names);
+        public_names.retain(|name| !held.is_withdrawn_ambient_name(name));
+        held.public_names = public_names;
         let mut assigned = namespace.anchors.remove(held.file.path().as_str());
         if let Some((path, root)) = namespace.rust_package_root.as_ref()
             && path == held.file.path().as_str()
@@ -3282,7 +3303,7 @@ impl Records {
         let unit = wire_unit(binding.unit());
         let path = wire_path(held.file.path());
         let public = held.is_public(facts.qualified_name())
-            || (held.reached
+            || (held.can_publish_alias(facts.qualified_name())
                 && facts
                     .symbol_kinds()
                     .contains(&rift_protocol::read::SymbolKind::Alias)
