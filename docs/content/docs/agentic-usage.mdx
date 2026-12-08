@@ -86,4 +86,19 @@ rift configure mcp --agent opencode
 
 </Tab>
 
+<Tab value="Other">
+
+For an agent without a preset, point `--path` at its own locations:
+
+```sh
+rift configure skill --path <DIR>
+rift configure mcp --path <FILE>
+```
+
+- `<DIR>` is a skills folder; the skill lands in its `rift` folder.
+- `<FILE>` is a `.json` file (`mcpServers`), `opencode.json` (`mcp.servers`), a `.toml` file (`mcp_servers`), or a `.yaml` Omnigent server file.
+- `--path` replaces `--agent`; the two conflict. Without either, the commands write `.agents/skills` and `.mcp.json`.
+
+</Tab>
+
 </AgentTabs>
