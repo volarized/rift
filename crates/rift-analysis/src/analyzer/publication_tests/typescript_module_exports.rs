@@ -37,7 +37,7 @@ fn typescript_function_locals_are_private_in_a_types_entry() {
 #[test]
 fn typescript_public_names_exclude_function_implementations() {
     let declarations = "function shown() { const local = { a: 1 }; function nested() {} class Inner { method() {} } }\n\
-        const arrow = () => { const captured = { b: 2 }; };\n\
+        const arrow = () => { const captured = { b: 2 }; const inner = () => { const nested = 1; }; interface Local { value: number } };\n\
         class Client { run() { const result = { c: 3 }; } }\n\
         namespace Space { export function api() { const value = { d: 4 }; } }\n\
         [1].map(() => { const callbackLocal = { e: 5 }; });\n";
@@ -110,6 +110,85 @@ fn typescript_export_selectors_publish_only_the_selected_function() {
                 ),
                 BTreeSet::from(["shown".to_owned()]),
                 "{entry}: {export}"
+            );
+        }
+    }
+}
+
+#[test]
+fn typescript_import_only_modules_keep_all_declarations_private() {
+    assert_published(
+        &Placement::all(&["ts", "tsx"]),
+        "import './other';\nconst hidden = 1;\nfunction helper() {}\n",
+        &[
+            ("#hidden", "hidden = 1", false),
+            ("#helper", "function helper() {}", false),
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn typescript_mts_and_cts_are_modules_without_import_or_export_statements() {
+    assert_published(
+        &Placement::all(&["mts", "cts"]),
+        "const hidden = 1;\nfunction helper() {}\n",
+        &[
+            ("#hidden", "hidden = 1", false),
+            ("#helper", "function helper() {}", false),
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn typescript_renamed_exports_publish_the_original_declaration() {
+    let source = "const hidden = 1;\nconst unused = 2;\nexport { hidden as shown };\n";
+    for placement in Placement::all(&["ts", "tsx", "mts", "cts"]) {
+        let (declarations, _) = placement.publish(source, &BTreeSet::from(["hidden".to_owned()]));
+        assert_eq!(
+            declarations,
+            expected(
+                source,
+                &[
+                    ("#hidden", "hidden = 1", placement.entry),
+                    ("#unused", "unused = 2", false),
+                    ("#shown", "export { hidden as shown };", placement.entry),
+                ],
+            ),
+            "{placement:?}"
+        );
+    }
+}
+
+#[test]
+fn typescript_anonymous_defaults_and_ambient_functions_keep_locals_private() {
+    for (source, expected) in [
+        (
+            "const hidden = 1;\nexport default function () {}\n",
+            BTreeSet::from(["default".to_owned()]),
+        ),
+        (
+            "declare module \"m\" { function api() { const local = { value: 1 }; function nested() {} } interface Shape { value: number } }\n",
+            ["\"m\"", "\"m\".api", "\"m\".Shape", "\"m\".Shape.value"]
+                .map(str::to_owned)
+                .into(),
+        ),
+    ] {
+        for extension in ["ts", "tsx", "mts", "cts"] {
+            let entry = format!("index.{extension}");
+            let manifest = format!(r#"{{"name":"beacon","version":"1.0.0","types":"{entry}"}}"#);
+            let found = analyze(&manifest, &[(entry.as_str(), source)]);
+            let file = found.files()[0].file();
+            assert_eq!(
+                crate::analyzer::public_qualified_names(
+                    file.syntax().language(),
+                    &entry,
+                    source,
+                    file.syntax(),
+                ),
+                expected,
+                "{entry}: {source}"
             );
         }
     }
