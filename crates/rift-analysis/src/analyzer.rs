@@ -46,7 +46,7 @@ use rift_protocol::read::{
 };
 use rift_syntax::{
     ByteRange, DocumentPlacement, EcmaScriptNodeKind, EcmaScriptWellKnownName, ShippedLanguage,
-    StaticBindingKind, SyntaxFacts, SyntaxSymbol,
+    StaticBinding, StaticBindingKind, SyntaxFacts, SyntaxSymbol,
 };
 use rift_syntax::{RustGrammarSyntaxKind, RustKeyword};
 use serde::Serialize;
@@ -3878,12 +3878,13 @@ impl<'facts> PythonExports<'facts> {
         facts: &'facts SyntaxFacts,
     ) -> BTreeSet<&'facts str> {
         let classes = python_classes(facts);
+        let imports = python_module_imports(source, facts);
         let mut bases = BTreeMap::<&str, Vec<&SyntaxSymbol>>::new();
         for (class, name) in python_class_bases(source, facts) {
             if !is_python_identifier(name) {
                 continue;
             }
-            if let Some(base) = python_scoped_class(&classes, class, name) {
+            if let Some(base) = python_scoped_class(&classes, &imports, class, name) {
                 bases
                     .entry(class.qualified_name.as_str())
                     .or_default()
@@ -4014,17 +4015,81 @@ pub(crate) fn python_classes(facts: &SyntaxFacts) -> BTreeMap<(Option<&str>, &st
         .collect()
 }
 
-/// The class a bare base name of `class` names in its module: the scope that evaluates the
-/// class header, the one holding the subclass, then the module.
+/// The class of this module a bare base name of `class` names: the scope that evaluates the
+/// class header, the one holding the subclass, then the module namespace, when its latest
+/// binding of the name is a class.
 fn python_scoped_class<'facts>(
     classes: &BTreeMap<(Option<&str>, &str), &'facts SyntaxSymbol>,
+    imports: &BTreeMap<&str, &'facts StaticBinding>,
     class: &SyntaxSymbol,
     name: &str,
 ) -> Option<&'facts SyntaxSymbol> {
-    classes
-        .get(&(class.container.as_deref(), name))
-        .or_else(|| classes.get(&(None, name)))
-        .copied()
+    if let Some(scope) = class.container.as_deref()
+        && let Some(local) = classes.get(&(Some(scope), name))
+    {
+        return Some(local);
+    }
+    match python_module_binding(classes, imports, name)? {
+        PythonModuleBinding::Class(class) => Some(class),
+        PythonModuleBinding::Import => None,
+    }
+}
+
+/// The module-level import bindings of a Python module, by the name each binds. A later
+/// import of a name replaces an earlier one, as the later statement rebinds it.
+pub(crate) fn python_module_imports<'facts>(
+    source: &'facts str,
+    facts: &'facts SyntaxFacts,
+) -> BTreeMap<&'facts str, &'facts StaticBinding> {
+    facts
+        .static_facts()
+        .into_iter()
+        .flat_map(rift_syntax::StaticFacts::bindings)
+        .filter(|binding| {
+            matches!(
+                binding.kind,
+                StaticBindingKind::PythonImport { .. } | StaticBindingKind::PythonModule { .. }
+            )
+        })
+        // Only the module namespace holds the names a class header at module level reads.
+        .filter(|binding| {
+            binding.scope.start == 0
+                && usize::try_from(binding.scope.end)
+                    .is_ok_and(|end| end >= source.trim_end().len())
+        })
+        .filter_map(|binding| {
+            let start = usize::try_from(binding.name.start).ok()?;
+            let end = usize::try_from(binding.name.end).ok()?;
+            Some((source.get(start..end)?, binding))
+        })
+        .collect()
+}
+
+/// What the module namespace of a Python module binds a name to.
+pub(crate) enum PythonModuleBinding<'facts> {
+    Class(&'facts SyntaxSymbol),
+    Import,
+}
+
+/// The latest binding of `name` in the module namespace, by source position: the module
+/// namespace holds the binding that ran last, and pyright takes the last declaration, so
+/// of a class definition and an import of the same name the later one answers.
+pub(crate) fn python_module_binding<'facts>(
+    classes: &BTreeMap<(Option<&str>, &str), &'facts SyntaxSymbol>,
+    imports: &BTreeMap<&str, &'facts StaticBinding>,
+    name: &str,
+) -> Option<PythonModuleBinding<'facts>> {
+    let class = classes.get(&(None, name)).copied();
+    match (class, imports.get(name).copied()) {
+        // A Python binding is available from the start of its scope, so the bound name's
+        // own position orders the statements.
+        (Some(class), Some(import)) if import.name.start > class.item_range.start => {
+            Some(PythonModuleBinding::Import)
+        }
+        (Some(class), _) => Some(PythonModuleBinding::Class(class)),
+        (None, Some(_)) => Some(PythonModuleBinding::Import),
+        (None, None) => None,
+    }
 }
 
 /// Each class of a Python module with each base its header lists, as written. A subscripted

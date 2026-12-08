@@ -12,11 +12,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::index::python_identifier_is_valid;
-use rift_syntax::{StaticBindingKind, SyntaxFacts, SyntaxSymbol};
+use rift_syntax::{StaticBinding, StaticBindingKind, SyntaxFacts, SyntaxSymbol};
 
 use super::super::{PreparedModule, SelectedFile};
 use super::exports::{is_package_file, python_import_target};
-use crate::analyzer::{PythonExports, is_python_identifier, python_class_bases, python_classes};
+use crate::analyzer::{
+    PythonExports, PythonModuleBinding, is_python_identifier, python_class_bases, python_classes,
+    python_module_binding, python_module_imports,
+};
 
 /// What a module-level name binds after its import is followed.
 enum Bound<'source> {
@@ -37,9 +40,10 @@ struct Module<'source> {
     source: &'source str,
     facts: &'source SyntaxFacts,
     classes: BTreeMap<(Option<&'source str>, &'source str), &'source SyntaxSymbol>,
-    /// Each module-level import with the position where it binds its name; a later import
-    /// of a name replaces an earlier one.
-    imports: BTreeMap<&'source str, (u64, Import)>,
+    /// The latest module-level import of each name.
+    bindings: BTreeMap<&'source str, &'source StaticBinding>,
+    /// What each of those imports binds, when its module resolves.
+    imports: BTreeMap<&'source str, Import>,
 }
 
 impl<'source> Module<'source> {
@@ -49,22 +53,9 @@ impl<'source> Module<'source> {
         let spelled = |range: rift_syntax::ByteRange| {
             source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
         };
+        let bindings = python_module_imports(source, file.syntax);
         let mut imports = BTreeMap::new();
-        for binding in file
-            .syntax
-            .static_facts()
-            .into_iter()
-            .flat_map(rift_syntax::StaticFacts::bindings)
-            // Only the module namespace holds the names a class header at module level reads.
-            .filter(|binding| {
-                binding.scope.start == 0
-                    && usize::try_from(binding.scope.end)
-                        .is_ok_and(|end| end >= source.trim_end().len())
-            })
-        {
-            let Some(name) = spelled(binding.name) else {
-                continue;
-            };
+        for (&name, binding) in &bindings {
             let import = match binding.kind {
                 StaticBindingKind::PythonImport {
                     module: written,
@@ -91,13 +82,14 @@ impl<'source> Module<'source> {
                 }
                 _ => continue,
             };
-            imports.insert(name, (binding.available_from, import));
+            imports.insert(name, import);
         }
         Self {
             path: file.path.as_str(),
             source,
             facts: file.syntax,
             classes: python_classes(file.syntax),
+            bindings,
             imports,
         }
     }
@@ -130,18 +122,15 @@ impl<'source> Package<'source> {
             let Some(defining) = self.modules.get(module) else {
                 return submodule();
             };
-            let class = defining.classes.get(&(None, name.as_str()));
-            let import = defining.imports.get(name.as_str());
-            match (class, import) {
-                (Some(class), Some((bound, _))) if class.item_range.start > *bound => {
+            match python_module_binding(&defining.classes, &defining.bindings, name) {
+                Some(PythonModuleBinding::Class(class)) => {
                     return Some(Bound::Class(defining.path, class));
                 }
-                (Some(class), None) => return Some(Bound::Class(defining.path, class)),
-                (_, Some((_, Import::Module(path)))) => return Some(Bound::Module(path.clone())),
-                (_, Some((_, Import::Name(path, export)))) => {
-                    target = (path.clone(), export.clone());
-                }
-                (None, None) => return submodule(),
+                Some(PythonModuleBinding::Import) => match defining.imports.get(name.as_str())? {
+                    Import::Module(path) => return Some(Bound::Module(path.clone())),
+                    Import::Name(path, export) => target = (path.clone(), export.clone()),
+                },
+                None => return submodule(),
             }
         }
         None

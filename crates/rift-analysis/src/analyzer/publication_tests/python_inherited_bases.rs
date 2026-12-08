@@ -152,3 +152,31 @@ fn a_class_after_an_import_of_the_same_name_binds_the_base() {
         .expect("the public module");
     assert!(held.is_public("_Base.local"));
 }
+
+#[test]
+fn a_later_import_rebinding_a_local_class_name_binds_the_imported_base() {
+    let analysis = package(
+        "class _Base:\n    def local(self): pass\n\nfrom ._impl import _Base\n\n\
+         class Client(_Base):\n    def close(self): pass\n",
+    );
+    assert_impl_members(&analysis, &PUBLISHED);
+    let held = analysis
+        .files()
+        .iter()
+        .find(|held| held.file().path().as_str() == "pkg/client.py")
+        .expect("the public module");
+    for (name, owner, public) in [
+        ("_Base.local", "_Base", false),
+        ("Client.close", "Client", true),
+    ] {
+        let member = held
+            .file()
+            .syntax()
+            .symbols()
+            .iter()
+            .find(|symbol| symbol.qualified_name == name)
+            .expect(name);
+        assert_eq!(member.container.as_deref(), Some(owner), "{name}");
+        assert_eq!(held.is_public(name), public, "{name}");
+    }
+}
