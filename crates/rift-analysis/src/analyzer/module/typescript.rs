@@ -8,8 +8,9 @@ use rift_core::ProjectPath;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, EcmaScriptLanguage, EcmaScriptPackageCondition, LogicalDeclaration,
-    ScopedIdentityAnchors, SyntaxExportBinding, SyntaxExportKind, SyntaxFacts, SyntaxSymbol,
+    ByteRange, EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptPackageCondition,
+    LogicalDeclaration, ScopedIdentityAnchors, SyntaxExportBinding, SyntaxExportKind, SyntaxFacts,
+    SyntaxSymbol,
 };
 use serde::{Deserialize, Deserializer, de};
 
@@ -2250,18 +2251,19 @@ fn defining_name(symbol: &SyntaxSymbol) -> String {
     }
 }
 
+/// The name of a top-level ambient module, `declare module "m"`, read from the string
+/// literal its declaration names. As TypeScript's `isAmbientModule` does, the kind of the
+/// `name` node decides, whatever comment precedes the declaration.
 fn declared_module_name(symbol: &SyntaxSymbol, source: &str) -> Option<String> {
-    if symbol.kind != "namespace" || symbol.container.is_some() {
+    if symbol.kind != "namespace"
+        || symbol.container.is_some()
+        || !symbol
+            .syntax_element_kind
+            .is_some_and(|kind| EcmaScriptNodeKind::Module.matches(kind))
+    {
         return None;
     }
-    let range = symbol.name_range?;
-    let start = usize::try_from(symbol.range.start).ok()?;
-    let end = usize::try_from(range.start).ok()?;
-    let prefix = source.get(start..end)?;
-    if !prefix.split_whitespace().eq(["declare", "module"]) {
-        return None;
-    }
-    observations::literal_module_name(source, range)
+    observations::literal_module_name(source, symbol.name_range?)
 }
 
 /// The container the syntax provider gives an export assignment that shares its name with

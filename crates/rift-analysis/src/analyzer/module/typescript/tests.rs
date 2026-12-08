@@ -2593,3 +2593,32 @@ fn module_holders(prepared: &super::PreparedModule) -> Vec<String> {
         .map(|(path, _)| path.clone())
         .collect()
 }
+
+/// The identities of what a package's `amb.d.ts` declares, by qualified name.
+fn ambient_identities(source: &str) -> BTreeMap<String, String> {
+    one(TYPES, "amb.d.ts", source)
+        .into_iter()
+        .map(|(name, identity)| (name, identity.as_str().to_owned()))
+        .collect()
+}
+
+#[test]
+fn documented_ambient_module_keeps_its_identity() {
+    for quote in ['"', '\''] {
+        let module = format!("{quote}amb:one{quote}");
+        let plain = format!("declare module {module} {{ interface A {{ x: 1 }} export {{ A }} }}");
+        let expected = ambient_identities(&plain);
+        assert_eq!(
+            expected.get(&format!("{module}.A.x")).map(String::as_str),
+            Some("rift://symbol/npm/prettier/~/typescript/amb:one#A/x"),
+            "{expected:?}"
+        );
+        for comment in ["/** doc */\n", "/* block */\n", "// line\n"] {
+            assert_eq!(
+                ambient_identities(&format!("{comment}{plain}")),
+                expected,
+                "{comment}{plain}"
+            );
+        }
+    }
+}
