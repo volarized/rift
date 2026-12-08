@@ -146,8 +146,8 @@ impl Location {
 pub struct RepositoryView {
     store: Arc<RepositoryContent>,
     units_max: Option<u32>,
-    /// Counts each path a publication writes rows for, when set.
-    files: Option<Arc<crate::FileProgress>>,
+    /// Counts each path a publication writes rows for under one step, when set.
+    files: Option<(Arc<crate::FileProgress>, crate::WriteStep)>,
     common: Arc<Path>,
     scope: [u8; 32],
     registration: [u8; 16],
@@ -199,18 +199,19 @@ impl RepositoryView {
         }
     }
 
-    /// This view with each path a publication writes rows for added to `files`.
+    /// This view with each path a publication writes rows for counted in `files` under
+    /// `step`.
     #[must_use]
-    pub fn with_files(&self, files: Arc<crate::FileProgress>) -> Self {
+    pub fn with_files(&self, files: Arc<crate::FileProgress>, step: crate::WriteStep) -> Self {
         Self {
-            files: Some(files),
+            files: Some((files, step)),
             ..self.clone()
         }
     }
 
-    /// The count each path a publication writes rows for is added to, when set.
-    pub(crate) fn files(&self) -> Option<&crate::FileProgress> {
-        self.files.as_deref()
+    /// The count each path a publication writes rows for is added to, and its step.
+    pub(crate) fn files(&self) -> Option<(&crate::FileProgress, crate::WriteStep)> {
+        self.files.as_ref().map(|(files, step)| (&**files, *step))
     }
 
     /// Serializes default-branch window selection and retention across this scope's worktrees.

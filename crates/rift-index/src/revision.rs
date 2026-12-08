@@ -64,7 +64,7 @@ impl WorkspaceIndex {
         let selection_max = bounds.revision_tree_entries_max();
         let baseline = repository.tree_files(&head, &includes, selection_max)?;
         let seed = |files: &[TreeFile]| -> Result<(), RiftError> {
-            files_written.grow(files.len());
+            files_written.grow(crate::WriteStep::Syntax, files.len());
             let mut workspace_bytes = 0;
             let mut previous_files = 0;
             for files in files.chunks(SEED_BATCH_FILES) {
@@ -91,7 +91,7 @@ impl WorkspaceIndex {
                 }
                 // A batch's facts are written by one flush, so its files count together.
                 cache.flush_repository()?;
-                files_written.advance(files.len());
+                files_written.advance(crate::WriteStep::Syntax, files.len());
                 previous_files += batch.held_count();
             }
             Ok(())
@@ -573,14 +573,12 @@ mod tests {
             &rift_core::TextFileInclusion::default(),
         )?;
         let cache = crate::WorkspaceContentCache::default().for_workspace(root)?;
-        let files = crate::FileProgress::default();
+        let files = crate::FileProgress::over(4);
         index.seed_repository_syntax(&visibility, 2, &cache, (&files, &|| false))?;
-        assert!(files.total() > 0);
-        assert_eq!(
-            files.done(),
-            files.total(),
-            "every selected file is written"
-        );
+        files.grow(crate::WriteStep::Generations, 0);
+        files.grow(crate::WriteStep::Artifacts, 0);
+        files.grow(crate::WriteStep::Rows, 0);
+        assert_eq!(files.read(), (4, 4), "every selected file is written");
         let provider =
             rift_syntax::registry::provider_for_extension("rs").ok_or("Rust provider")?;
         for (source, saved) in [(oldest, false), (previous, true), (latest, true)] {

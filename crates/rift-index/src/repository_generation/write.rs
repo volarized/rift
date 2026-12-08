@@ -14,7 +14,7 @@ struct File<'a> {
 
 struct Delta<'a> {
     paths: BTreeMap<&'a str, File<'a>>,
-    files: Option<&'a crate::FileProgress>,
+    files: Option<(&'a crate::FileProgress, crate::WriteStep)>,
 }
 
 impl<'a> Delta<'a> {
@@ -33,10 +33,14 @@ impl<'a> Delta<'a> {
                 ));
             }
         }
-        Ok(Self {
-            paths,
-            files: view.files(),
-        })
+        let files = view.files();
+        if let Some((files, step)) = files {
+            files.grow(
+                step,
+                paths.values().filter(|file| file.payload.is_some()).count(),
+            );
+        }
+        Ok(Self { paths, files })
     }
 
     /// Writes this delta's rows and answers the change in lexical units it makes against
@@ -105,10 +109,10 @@ impl<'a> Delta<'a> {
             }
             // The whole generation commits as one transaction, so a path counts once its
             // rows are written into it: counting at the commit would move once per sync.
-            if let Some(files) = self.files
+            if let Some((files, step)) = self.files
                 && file.payload.is_some()
             {
-                files.advance(1);
+                files.advance(step, 1);
             }
         }
         Ok(documents)

@@ -62,8 +62,20 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
     assert!(first.counts.symbols >= 2);
     assert!(first.counts.edges >= 1);
     assert!(first.pages >= 1, "the README is a documentation page");
+    let (steps, files): (Vec<_>, Vec<_>) = progress
+        .lock()
+        .expect("progress")
+        .iter()
+        .copied()
+        .partition(|event| !matches!(event, IndexProgress::Files { .. }));
+    // The readings are timed; the one the write reports as it ends names every file.
+    let Some(IndexProgress::Files { done, total }) = files.last() else {
+        panic!("the write reports its files as it ends: {files:?}");
+    };
+    assert!(*total > 0);
+    assert_eq!(done, total);
     assert_eq!(
-        *progress.lock().expect("progress"),
+        steps,
         [
             IndexProgress::SourcePrepared {
                 symbols: first.counts.symbols,

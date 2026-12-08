@@ -2,12 +2,11 @@
 
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rift_error::RiftError;
-use rift_index::WorkspaceIndexLimits;
+use rift_index::{FileProgress, WorkspaceIndexLimits};
 use rift_protocol::identity::SymbolNamespace;
 
 use tokio::sync::RwLock;
@@ -87,22 +86,20 @@ async fn counting_files<T>(
 
 /// Reports, every [`COUNT_INTERVAL`], the files the source step finished of the files it
 /// covers: the preparation's prepared and selected files from the publication in `state`
-/// until `writing` is set, then the files `lane` wrote of the files its writes cover. Both
-/// are atomic counters the running work advances, so a reading takes no lock beyond the
-/// publication read.
+/// until the sync sets `writing`, then the files its write finished of the file rows it
+/// writes. Both are atomic counters the running work advances, so a reading takes no lock
+/// beyond the publication read.
 async fn report_files(
     state: &RwLock<IndexState>,
-    lane: &LexicalLane,
-    writing: &AtomicBool,
+    writing: &OnceLock<Arc<FileProgress>>,
     progress: &(impl Fn(IndexProgress) + Sync),
 ) -> Infallible {
     let wide = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
     let mut ticks = tokio::time::interval(COUNT_INTERVAL);
     loop {
         ticks.tick().await;
-        let files = if writing.load(Ordering::Relaxed) {
-            let total = lane.files().total();
-            Some((lane.files().done().min(total), total))
+        let files = if let Some(files) = writing.get() {
+            Some(files.read())
         } else {
             let (current, _) = state.read().await.snapshot();
             current.preparation.as_ref().and_then(|preparation| {
@@ -151,7 +148,7 @@ pub(crate) async fn sync_workspace(
     let lane = assembled.server.lexical.clone();
     assembled.context.lexical = None;
     let state = Arc::clone(&assembled.server.published);
-    let writing = AtomicBool::new(false);
+    let writing = OnceLock::new();
     let work = async {
         let counted = Arc::new(std::sync::Mutex::new(Counted::default()));
         let watch = watch_published(&state, &counted);
@@ -165,7 +162,7 @@ pub(crate) async fn sync_workspace(
             ));
         }
         count_published(&published, &counted);
-        start_writing(&lane, &writing);
+        let files = start_writing(&published, &writing);
         progress(IndexCounts::capture(&published.reads).prepared());
         let index = assembled.server.search_index_handle();
         // The pages count lands before the step reaches `progress`, which draws the finished
@@ -182,7 +179,7 @@ pub(crate) async fn sync_workspace(
                 &assembled.context.blocking,
                 assembled.context.validation.cancellation.clone(),
             ),
-            (&lane, &index),
+            (&lane, &index, &files),
             (mode, max_revisions),
             None,
             &report,
@@ -194,18 +191,19 @@ pub(crate) async fn sync_workspace(
             sync_warnings(&published.reads),
         ))
     };
-    counting_files(
-        Box::pin(work),
-        report_files(&state, &lane, &writing, progress),
-    )
-    .await
+    counting_files(Box::pin(work), report_files(&state, &writing, progress)).await
 }
 
-/// Starts the lane's file count over and turns the reported files to the write, before
-/// the sync reports its publication prepared.
-fn start_writing(lane: &LexicalLane, writing: &AtomicBool) {
-    lane.files().reset();
-    writing.store(true, Ordering::Relaxed);
+/// The count of the sync's write over the file rows `published` holds, set in `writing`
+/// before the sync reports its publication prepared.
+fn start_writing(
+    published: &PublishedWorkspace,
+    writing: &OnceLock<Arc<FileProgress>>,
+) -> Arc<FileProgress> {
+    Arc::clone(
+        writing
+            .get_or_init(|| Arc::new(FileProgress::over(published.reads.repository_file_count()))),
+    )
 }
 
 impl RiftMcp {
@@ -237,10 +235,10 @@ impl RiftMcp {
                 .map_err(|error| unavailable("prepare index sync", error))??;
         let cancellation = self.validation.cancellation.clone();
         let lane = &self.lexical;
-        let writing = AtomicBool::new(false);
+        let writing = OnceLock::new();
         let work = async {
             let published = self.prepared("sync index").await?;
-            start_writing(lane, &writing);
+            let files = start_writing(&published, &writing);
             progress(IndexCounts::capture(&published.reads).prepared());
             let index = self.search_index_handle();
             let history = async {
@@ -257,7 +255,7 @@ impl RiftMcp {
                 write_publication(
                     &published,
                     (&self.blocking, cancellation),
-                    (lane, &index),
+                    (lane, &index, &files),
                     (mode, max_revisions),
                     Some(&*self.published),
                     progress,
@@ -274,7 +272,7 @@ impl RiftMcp {
         };
         counting_files(
             Box::pin(work),
-            report_files(&self.published, lane, &writing, progress),
+            report_files(&self.published, &writing, progress),
         )
         .await
     }
@@ -347,7 +345,11 @@ impl RiftMcp {
 async fn write_publication(
     published: &Arc<PublishedWorkspace>,
     (blocking, cancellation): (&BlockingExecutor, CancellationToken),
-    (lane, index): (&LexicalLane, &Arc<rift_search::SearchIndex>),
+    (lane, index, files): (
+        &LexicalLane,
+        &Arc<rift_search::SearchIndex>,
+        &Arc<FileProgress>,
+    ),
     (mode, max_revisions): (SyncMode, u64),
     current: Option<&RwLock<IndexState>>,
     progress: &(impl Fn(IndexProgress) + Sync),
@@ -362,6 +364,7 @@ async fn write_publication(
     let seed_cache = content_cache.clone();
     let seed_reads = Arc::clone(&published.reads);
     let seed_visibility = visibility.clone();
+    let seed_files = Arc::clone(files);
     blocking
         .run_with_cancellation(
             "seed repository generations",
@@ -372,7 +375,7 @@ async fn write_publication(
                     commits_max,
                     &derivation,
                     &seed_cache,
-                    &|| token.is_cancelled(),
+                    (&seed_files, &|| token.is_cancelled()),
                 )
             },
         )
@@ -382,8 +385,10 @@ async fn write_publication(
         SyncMode::Full => LexicalWrite::Refresh,
     };
     let published = match current {
-        Some(state) => hand_current(state, lane, write, &cancellation).await?,
-        None if lane.request(write, Arc::clone(published)) => Arc::clone(published),
+        Some(state) => hand_current(state, lane, (write, files), &cancellation).await?,
+        None if lane.request_counted(write, Arc::clone(published), Arc::clone(files)) => {
+            Arc::clone(published)
+        }
         None => return Err(stopped()),
     };
     let revision = published.reads.tree_revision().to_owned();
@@ -404,7 +409,7 @@ async fn write_publication(
     progress(IndexProgress::DocumentationWritten { pages });
     finish_trigrams(index).await?;
     let reads = Arc::clone(&published.reads);
-    let files = Arc::clone(lane.files());
+    let syntax_files = Arc::clone(files);
     blocking
         .run_with_cancellation(
             "write repository syntax facts",
@@ -415,11 +420,14 @@ async fn write_publication(
                     &visibility,
                     commits_max,
                     &content_cache,
-                    (&files, &|| token.is_cancelled()),
+                    (&syntax_files, &|| token.is_cancelled()),
                 )
             },
         )
         .await?;
+    files.finish();
+    let (done, total) = files.read();
+    progress(IndexProgress::Files { done, total });
     progress(IndexProgress::SourceIndexed);
     Ok((pages, published))
 }
@@ -430,7 +438,7 @@ async fn write_publication(
 pub(super) async fn hand_current(
     state: &RwLock<IndexState>,
     lane: &LexicalLane,
-    write: LexicalWrite,
+    (write, files): (LexicalWrite, &Arc<FileProgress>),
     cancellation: &CancellationToken,
 ) -> Result<Arc<PublishedWorkspace>, RiftError> {
     let deadline = tokio::time::Instant::now() + SYNC_WRITE_TIMEOUT;
@@ -439,7 +447,7 @@ pub(super) async fn hand_current(
             let held = state.read().await;
             let (current, _) = held.snapshot();
             if current.preparation.is_none() {
-                let handed = lane.request(write, Arc::clone(&current));
+                let handed = lane.request_counted(write, Arc::clone(&current), Arc::clone(files));
                 drop(held);
                 return if handed { Ok(current) } else { Err(stopped()) };
             }

@@ -1057,6 +1057,13 @@ impl ReadService {
         self.index.prepare_reads();
     }
 
+    /// The file rows a checkout generation of this publication holds: the files a sync
+    /// writes or refreshes.
+    #[must_use]
+    pub fn repository_file_count(&self) -> usize {
+        self.index.repository_file_count()
+    }
+
     /// Saves source facts for the default branch's latest commits, counting the files it
     /// writes in `files`.
     ///
@@ -1132,7 +1139,8 @@ impl ReadService {
         self.index.repository_generation(policy)
     }
 
-    /// Imports the retained default-branch window into the shared repository index.
+    /// Imports the retained default-branch window into the shared repository index,
+    /// counting the file rows it writes in `files`.
     ///
     /// # Errors
     /// Returns an error when Git or SQLite cannot complete the import.
@@ -1142,12 +1150,14 @@ impl ReadService {
         commits_max: usize,
         policy: &str,
         cache: &WorkspaceContentCache,
-        cancelled: &dyn Fn() -> bool,
+        (files, cancelled): (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<(), RiftError> {
         if let Some(view) = cache.repository_view(self.index.namespace(), policy)? {
+            let view = view.with_files(Arc::clone(files), rift_index::WriteStep::Generations);
             self.index
                 .seed_repository_generations(visibility, commits_max, &view, cancelled)?;
         }
+        files.grow(rift_index::WriteStep::Generations, 0);
         Ok(())
     }
 

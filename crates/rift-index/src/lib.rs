@@ -35,7 +35,7 @@ pub use database::{
     DatabaseName, DatabasePool, DatabaseReadings, HeldConnection, WorkspaceDatabase,
 };
 pub use edge::{EDGES_MAX, Edge, EdgeStore};
-pub use file_progress::FileProgress;
+pub use file_progress::{FileProgress, WriteStep};
 pub use language::{EffectiveLanguage, WorkspaceLanguagePolicy};
 pub use lexical::{
     LexicalChange, LexicalIndexLimits, LexicalMatch, LexicalRanking, LexicalSearchIndex,

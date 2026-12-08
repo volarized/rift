@@ -1338,10 +1338,12 @@ fn a_publication_counts_each_written_path_before_its_transaction_commits() -> Te
         ProjectPath::new("b.rs")?,
         ProjectPath::new("gone.rs")?,
     );
-    let files = std::sync::Arc::new(crate::FileProgress::default());
-    let counting = view(tmp.path(), "p")?.with_files(std::sync::Arc::clone(&files));
-    let first = published(counting.publish(None, None, "first", None, &[put(&gone, "x")])?);
-    assert_eq!(files.done(), 1);
+    let first =
+        published(view(tmp.path(), "p")?.publish(None, None, "first", None, &[put(&gone, "x")])?);
+    // Four files under four steps: the row step alone moves one file once it finishes.
+    let files = std::sync::Arc::new(crate::FileProgress::over(4));
+    let counting =
+        view(tmp.path(), "p")?.with_files(std::sync::Arc::clone(&files), crate::WriteStep::Rows);
     let changes = [
         put(&a, "a"),
         put(&b, "b"),
@@ -1358,22 +1360,20 @@ fn a_publication_counts_each_written_path_before_its_transaction_commits() -> Te
         None,
         &changes,
         |_, _| {
-            inside = Some(files.done());
+            inside = Some(files.read());
             Ok(())
         },
     )?);
-    // A removed path writes no rows, so it counts no file.
     assert_eq!(
         inside,
-        Some(3),
+        Some((1, 4)),
         "each written path counts inside the transaction"
     );
-    assert_eq!(files.done(), 3);
     Ok(())
 }
 
 #[test]
-fn a_workspace_publication_writes_every_file_it_covers() -> TestResult {
+fn a_workspace_publication_finishes_its_artifact_and_row_steps() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     init(root);
@@ -1387,7 +1387,7 @@ fn a_workspace_publication_writes_every_file_it_covers() -> TestResult {
         &visibility,
         &TextFileInclusion::default(),
     )?;
-    let files = std::sync::Arc::new(crate::FileProgress::default());
+    let files = std::sync::Arc::new(crate::FileProgress::over(index.repository_file_count()));
     index.publish_repository_generation_on(
         "p",
         (
@@ -1402,7 +1402,9 @@ fn a_workspace_publication_writes_every_file_it_covers() -> TestResult {
         (&visibility, 1),
         (&files, &|| false),
     )?;
-    assert!(files.total() >= 2, "{}", files.total());
-    assert_eq!(files.done(), files.total());
+    // Two of the four steps ran over every file: half of each file is written.
+    let (done, total) = files.read();
+    assert!(total >= 2, "{total}");
+    assert_eq!(done, total / 2);
     Ok(())
 }

@@ -3478,6 +3478,8 @@ struct LexicalCommit {
     /// Every tree revision this write answers for once it lands, oldest first: its own,
     /// and those of the writes merged into it, at most [`LEXICAL_HELD_REVISIONS_MAX`].
     answers: VecDeque<String>,
+    /// The count a sync that handed this write reads its files from.
+    files: Option<Arc<rift_index::FileProgress>>,
 }
 
 impl LexicalCommit {
@@ -3487,6 +3489,7 @@ impl LexicalCommit {
             write,
             published,
             answers,
+            files: None,
         }
     }
 
@@ -3501,6 +3504,7 @@ impl LexicalCommit {
             write: self.write.merged_with(newer.write),
             published: newer.published,
             answers,
+            files: newer.files.or(self.files),
         };
         (merged, self.published)
     }
@@ -3709,8 +3713,6 @@ struct LexicalQueue {
     backlog: SyncMutex<LexicalBacklog>,
     /// Written once before assembly hands the lane a publication.
     counts_target: OnceLock<IndexCountsTarget>,
-    /// The files the lane's writes covered and wrote, read by a sync while it writes.
-    files: Arc<rift_index::FileProgress>,
     /// Wakes the task when a write lands.
     handed: Notify,
     /// Wakes every waiter when a commit lands: a write ended, success or failure, or a
@@ -3796,12 +3798,6 @@ impl LexicalLane {
         Self { queue }
     }
 
-    /// The files the lane's writes covered and wrote: each write adds the files it writes
-    /// rows for, and each file once its rows are written.
-    pub(crate) fn files(&self) -> &Arc<rift_index::FileProgress> {
-        &self.queue.files
-    }
-
     /// Records each committed publication's totals in this workspace's state directory.
     pub(crate) fn record_counts_in(
         &self,
@@ -3825,6 +3821,26 @@ impl LexicalLane {
     /// Answers `false` when the lane has ended and drops the write; every other case,
     /// including a write that owes nothing, answers `true`.
     pub(crate) fn request(&self, write: LexicalWrite, published: Arc<PublishedWorkspace>) -> bool {
+        self.hand(LexicalCommit::new(write, published))
+    }
+
+    /// Hands `write` as [`Self::request`] does, counting the files it writes in `files`,
+    /// which a sync reads while it waits for this write.
+    pub(crate) fn request_counted(
+        &self,
+        write: LexicalWrite,
+        published: Arc<PublishedWorkspace>,
+        files: Arc<rift_index::FileProgress>,
+    ) -> bool {
+        let mut commit = LexicalCommit::new(write, published);
+        commit.files = Some(files);
+        self.hand(commit)
+    }
+
+    fn hand(&self, commit: LexicalCommit) -> bool {
+        let LexicalCommit {
+            write, published, ..
+        } = &commit;
         if published.preparation.is_some() {
             return true;
         }
@@ -3843,7 +3859,7 @@ impl LexicalLane {
         if write.is_empty() && backlog.whole_owed.is_none() {
             return true;
         }
-        let released = backlog.hand(LexicalCommit::new(write, published));
+        let released = backlog.hand(commit);
         drop(backlog);
         rift_tracing::info!(
             component = "search",
@@ -4134,8 +4150,12 @@ impl<Store: LexicalStore> LexicalTask<Store> {
         repository_base: Option<WorkspaceRevision>,
     ) -> Result<(), RiftError> {
         let LexicalCommit {
-            write, published, ..
+            write,
+            published,
+            files,
+            ..
         } = commit;
+        let files = files.unwrap_or_default();
         let tree_revision = published.reads.tree_revision().to_owned();
         let derivation = derivation_revision(&self.analyzer_revision, &published.configuration);
         let documentation = published.reads.documentation_snapshot();
@@ -4164,7 +4184,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                 Some((base, paths))
             });
             let visibility = published.configuration.source_visibility();
-            let files = Arc::clone(&self.queue.files);
+            let counted = Arc::clone(&files);
             let revisions_max = usize::try_from(
                 published
                     .configuration
@@ -4184,7 +4204,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                             refresh,
                             changed.as_ref().map(|(base, paths)| (base, paths)),
                             (&visibility, revisions_max),
-                            (&files, &|| token.is_cancelled()),
+                            (&counted, &|| token.is_cancelled()),
                         )
                     },
                 )
@@ -4217,8 +4237,13 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             .await
             .inspect_err(|error| record_commit_failure(&tree_revision, form, error))?;
         record_units_left_out(&left_out, self.bounds.unit_bytes_max);
-        self.commit_parts(parts, &documentation, (&tree_revision, &derivation), form)
-            .await
+        self.commit_parts(
+            parts,
+            &documentation,
+            (&tree_revision, &derivation),
+            (form, &files),
+        )
+        .await
     }
 
     /// Commits `parts` in order, each as one transaction; the last stamps the publication
@@ -4228,15 +4253,16 @@ impl<Store: LexicalStore> LexicalTask<Store> {
         parts: Vec<LexicalChange>,
         documentation: &Arc<rift_index::DocumentationCollection>,
         (tree_revision, derivation): (&str, &str),
-        form: &'static str,
+        (form, files): (&'static str, &rift_index::FileProgress),
     ) -> Result<(), RiftError> {
         // A source selection or resolved reference can change metadata without changing
         // lexical documents, so the last part stamps and writes metadata even when empty.
         let count = parts.len();
         let last = count.saturating_sub(1);
-        self.queue
-            .files
-            .grow(parts.iter().map(|part| part.recorded().len()).sum());
+        files.grow(
+            rift_index::WriteStep::Rows,
+            parts.iter().map(|part| part.recorded().len()).sum(),
+        );
         for (index, part) in parts.into_iter().enumerate() {
             self.queue.locked().running_part = Some((index.saturating_add(1), count));
             // A part commits as one transaction, so its files count together once it does.
@@ -4250,7 +4276,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             let documentation = closing.then(|| Arc::clone(documentation));
             self.part(part, stamp, documentation, tree_revision, form)
                 .await?;
-            self.queue.files.advance(written);
+            files.advance(rift_index::WriteStep::Rows, written);
         }
         Ok(())
     }
