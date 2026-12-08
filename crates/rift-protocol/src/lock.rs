@@ -198,6 +198,55 @@ pub struct IndexSyncStatus {
     pub revisions: u64,
     /// Why the sync failed, present exactly when `state` is `failed`.
     pub failure: Option<IndexJobFailure>,
+    /// The files the published index left out, held unparsed, or split into chunks, one
+    /// entry per kind that names a file; empty until the sync succeeded.
+    pub warnings: Vec<SyncWarning>,
+}
+
+/// What an index sync warns about a file it read.
+#[derive(
+    Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncWarningKind {
+    /// The file answers no read: it breached a bound, is not UTF-8, or holds a NUL byte.
+    LeftOut,
+    /// The file is held as text its syntax provider did not parse.
+    HeldUnparsed,
+    /// The file exceeds `search.text.max_chunk` and was indexed in chunks.
+    Chunked,
+}
+
+/// What an operator does about a visible file indexed in chunks.
+pub const CHUNKED_FILE_HINT: &str =
+    "exclude it in [source], or increase search.text.max_chunk, to avoid this";
+
+impl SyncWarningKind {
+    /// What an operator does about a file of this kind; the log record of a chunked file
+    /// carries the same advice.
+    #[must_use]
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::LeftOut => {
+                "exclude the files in [source], or raise the bound that left them out, to index \
+                 them"
+            }
+            Self::HeldUnparsed => {
+                "the files answer text search alone; raise [providers.syntax] max_file to parse them"
+            }
+            Self::Chunked => CHUNKED_FILE_HINT,
+        }
+    }
+}
+
+/// The files one index sync warns about under one kind.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncWarning {
+    /// What the sync warns about these files.
+    pub kind: SyncWarningKind,
+    /// Project-relative paths of the files, in path order.
+    pub paths: Vec<String>,
 }
 
 /// One step of an index compaction, in the order the compaction passes them.

@@ -846,12 +846,14 @@ async fn served_sync(
             .fail();
     }
     let pages = progress.finish();
+    drop(progress);
+    warn(output, &ended.warnings);
     Ok(SyncOutcome::Synced {
         symbols: ended.symbols,
         edges: ended.edges,
         pages,
         revisions: ended.revisions,
-        warnings: Vec::new(),
+        warnings: ended.warnings,
         elapsed: started.elapsed(),
     })
 }

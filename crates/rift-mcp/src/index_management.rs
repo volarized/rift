@@ -165,46 +165,7 @@ impl IndexCounts {
     }
 }
 
-/// What one sync warns about a file it read.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum SyncWarningKind {
-    /// The file answers no read: it breached a bound, is not UTF-8, or holds a NUL byte.
-    LeftOut,
-    /// The file is held as text its syntax provider did not parse.
-    HeldUnparsed,
-    /// The file exceeds `search.text.max_chunk` and was indexed in chunks.
-    Chunked,
-}
-
-impl SyncWarningKind {
-    /// What an operator does about a file of this kind; the log record of a chunked file
-    /// carries the same advice.
-    #[must_use]
-    pub const fn hint(self) -> &'static str {
-        match self {
-            Self::LeftOut => {
-                "exclude the files in [source], or raise the bound that left them out, to index \
-                 them"
-            }
-            Self::HeldUnparsed => {
-                "the files answer text search alone; raise [providers.syntax] max_file to parse them"
-            }
-            Self::Chunked => crate::validation::CHUNKED_FILE_HINT,
-        }
-    }
-}
-
-/// The files one sync warns about under one kind, in project-path order.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
-pub struct SyncWarning {
-    /// What the sync warns about these files.
-    pub kind: SyncWarningKind,
-    /// Project-relative paths of the files.
-    pub paths: Vec<String>,
-}
+pub use rift_protocol::lock::{SyncWarning, SyncWarningKind};
 
 /// The warnings a publication holds about the files it read, one entry per kind that
 /// names at least one file.

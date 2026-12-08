@@ -3156,10 +3156,6 @@ fn shared_workspace_candidate(
     })
 }
 
-/// What an operator does about a visible file indexed in chunks.
-pub(crate) const CHUNKED_FILE_HINT: &str =
-    "exclude it in [source], or increase search.text.max_chunk, to avoid this";
-
 /// Reports the visible files `published` indexed in chunks, so an operator can exclude or
 /// raise the bound for them.
 ///
@@ -3171,7 +3167,8 @@ pub(crate) fn populate_search(published: &PublishedWorkspace) {
             operation = "search.populate",
             path = %path.as_str(),
             chunks,
-            "a visible file exceeds search.text.max_chunk and was indexed in chunks; {CHUNKED_FILE_HINT}"
+            "a visible file exceeds search.text.max_chunk and was indexed in chunks; {}",
+            rift_protocol::lock::CHUNKED_FILE_HINT
         );
     }
 }

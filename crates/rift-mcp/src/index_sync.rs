@@ -50,7 +50,7 @@ impl ServedSyncs {
     /// request: the new one, or the running one when it refreshes at least the rows asked
     /// for. A full sync asked for while an initial one runs is refused with the running
     /// sync's status.
-    fn start(&self, request: IndexSyncRequest) -> Result<IndexSyncStatus, IndexSyncStatus> {
+    fn start(&self, request: IndexSyncRequest) -> Result<IndexSyncStatus, Box<IndexSyncStatus>> {
         let started = self.jobs.start(|id| IndexSyncStatus {
             id,
             mode: request.mode,
@@ -61,6 +61,7 @@ impl ServedSyncs {
             pages: 0,
             revisions: 0,
             failure: None,
+            warnings: Vec::new(),
         });
         match started {
             Ok(status) => {
@@ -77,7 +78,7 @@ impl ServedSyncs {
                 if request.mode == IndexSyncMode::Full
                     && running.mode == IndexSyncMode::Initial =>
             {
-                Err(running)
+                Err(Box::new(running))
             }
             Err(running) => Ok(running),
         }
@@ -133,6 +134,7 @@ async fn run(
             held.edges = synced.counts.edges;
             held.pages = synced.pages;
             held.revisions = u64::try_from(synced.revisions_written).unwrap_or(u64::MAX);
+            held.warnings = synced.warnings;
         }
         Err(error) => {
             rift_tracing::warn!(

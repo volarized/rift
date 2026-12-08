@@ -2380,6 +2380,68 @@ fn an_index_compact_beside_a_server_runs_in_that_server() -> TestResult {
     Ok(())
 }
 
+/// A sync handed to a serving server prints the warnings that server collected after its
+/// stage lines, one group per kind, with no raw log record, and `--json` carries them.
+#[test]
+fn a_served_index_sync_prints_the_servers_warnings_below_its_stage_lines() -> TestResult {
+    let directory = workspace_with_tables(
+        &format!("{PROBES_DISABLED}\n[search.text]\nmax_chunk = \"1kb\"\n\n"),
+        &format!("port = {}\n", assigned_port()?),
+    )?;
+    let root = directory.path();
+    for number in 0..7 {
+        fs::write(root.join(format!("blob{number}.rs")), b"x\0\0\n")?;
+    }
+    fs::write(root.join("GUIDE.md"), "Lights the beacon.\n".repeat(300))?;
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    let started = rift(root, &["server", "start"])?;
+    require_success(&started, "the server's start")?;
+
+    let synced = rift(root, &["index", "sync"])?;
+    let stderr = String::from_utf8_lossy(&synced.stderr);
+    assert!(
+        synced.status.success(),
+        "{}",
+        harness::bounded_tail(&stderr)
+    );
+    assert!(
+        !stderr.contains("WARN"),
+        "{}",
+        harness::bounded_tail(&stderr)
+    );
+    let lines: Vec<&str> = stderr.lines().collect();
+    let history = lines
+        .iter()
+        .position(|line| line.contains("history analyzed"))
+        .ok_or("the history stage line prints")?;
+    let left_out = lines
+        .iter()
+        .position(|line| line.contains("7 files left out of the index"))
+        .ok_or("the left-out group prints")?;
+    let chunked = lines
+        .iter()
+        .position(|line| line.contains("1 file past search.text.max_chunk"))
+        .ok_or("the chunked group prints")?;
+    assert!(history < left_out && left_out < chunked, "{stderr}");
+    assert!(
+        lines[left_out + 1..chunked]
+            .iter()
+            .any(|line| line.contains("and 2 more"))
+    );
+
+    let followed = rift(root, &["index", "sync", "--json"])?;
+    require_success(&followed, "the served sync with --json")?;
+    let document: serde_json::Value = serde_json::from_str(&stdout_of(&followed))?;
+    assert_eq!(document["warnings"][0]["kind"], "left_out", "{document}");
+    assert_eq!(
+        document["warnings"][1]["paths"][0], "GUIDE.md",
+        "{document}"
+    );
+    failure_window.passed();
+    Ok(())
+}
+
 /// A refused election names its outcome and the holder's process once `server.json`
 /// publishes it: a foreground start beside a published server leaves with
 /// `server_already_serving`, and its refusal names the holder's pid and address.
