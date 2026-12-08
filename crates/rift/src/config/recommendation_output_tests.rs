@@ -17,7 +17,7 @@ fn fixture() -> recommendations::Recommendations {
             "python",
         ] {
             let command = format!(
-                "rift config set 'languages.{language}.lsp' '{{ package_manager = '\\''npm'\\'' }}' --path '/work/project/{root}'"
+                "rift config set languages.{language}.lsp.package_manager npm --path={root}"
             );
             let status = match language {
                 "java" if root == "app" => LspRecommendationStatus::Unavailable {
@@ -26,9 +26,9 @@ fn fixture() -> recommendations::Recommendations {
                 "java" => LspRecommendationStatus::Overlapping,
                 "python" => LspRecommendationStatus::Embedded {
                     engine: EmbeddedEngine::Ty,
-                    command: format!(
-                        "rift config set 'languages.python.lsp' '{{ embedded = '\\''ty'\\'' }}' --path '/work/project/{root}'"
-                    ),
+                    commands: vec![format!(
+                        "rift config set languages.python.lsp.embedded ty --path={root}"
+                    )],
                     scope: if root == "app" {
                         SearchScope::ProfileLocal {
                             name: "docs".to_owned(),
@@ -42,9 +42,9 @@ fn fixture() -> recommendations::Recommendations {
                 _ => LspRecommendationStatus::Missing {
                     program: "typescript-language-server".to_owned(),
                     install: format!(
-                        "npm install --ignore-scripts --prefix '{root}' --save-dev typescript-language-server typescript"
+                        "npm install --ignore-scripts --prefix {root} --save-dev typescript-language-server typescript"
                     ),
-                    command,
+                    commands: vec![command],
                     scope: if root == "app" {
                         SearchScope::ProfileLocal {
                             name: "docs".to_owned(),
@@ -181,22 +181,15 @@ fn recommendation_json_preserves_each_records_commands() {
         .as_array()
         .expect("recommendations array");
     for (document, item) in documents.iter().zip(recommendations.items) {
-        let steps = item.status.steps();
-        match steps.as_slice() {
-            [install, command] => {
-                assert_eq!(document["install"], *install);
-                assert_eq!(document["command"], *command);
-            }
-            [command] => {
-                assert_eq!(document["install"], serde_json::Value::Null);
-                assert_eq!(document["command"], *command);
-            }
-            [] => {
-                assert_eq!(document["install"], serde_json::Value::Null);
-                assert_eq!(document["command"], serde_json::Value::Null);
-            }
-            _ => panic!("unexpected recommendation steps"),
-        }
+        let install = match &item.status {
+            LspRecommendationStatus::Missing { install, .. } => serde_json::json!(install),
+            _ => serde_json::Value::Null,
+        };
+        assert_eq!(document["install"], install);
+        assert_eq!(
+            document["commands"],
+            serde_json::json!(item.status.commands())
+        );
     }
 }
 
@@ -223,7 +216,7 @@ fn duplicate_configuration_commands_are_printed_once() {
         .last()
         .expect("last item");
     assert_eq!(last["install"], repeated.status.steps()[0]);
-    assert_eq!(last["command"], command);
+    assert_eq!(last["commands"], serde_json::json!([command]));
 }
 
 #[test]

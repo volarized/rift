@@ -754,13 +754,20 @@ rift config recommend
 
 [`rift config recommend`](/docs/cli#rift-config-recommend) identifies Cargo, Bun, npm, and uv
 projects from their manifests and lockfiles. It prints the commands to run, ready to copy, one
-`rift config set <property> <value>` command per language or profile, with a table value where
-the property takes a table. When the server is missing and Rift knows its install command, that
-install command comes first, then the `rift config set` command that selects the server:
+`rift config set <property> <value>` command per property. Rift quotes a word only when the shell
+needs it. When the server is missing and Rift knows its install command, that install command
+comes first, then the `rift config set` command that selects the server:
 
 ```sh
 rustup component add rust-analyzer
-rift config set 'languages.rust.lsp' '{ package_manager = '\''cargo'\'' }'
+rift config set languages.rust.lsp.package_manager cargo
+```
+
+A new profile gets its `root` first, since Rift refuses a profile without a root:
+
+```sh
+rift config set profiles.docs.root docs
+rift config set profiles.docs.languages.typescript:tsx.lsp.package_manager bun
 ```
 
 Rift recommends `rustup component add rust-analyzer` for Rust, with `--toolchain` when the
@@ -777,7 +784,7 @@ Bun and npm select the installed native TypeScript language server, then
 `typescript-language-server` from `node_modules/.bin` before `PATH`. uv selects `ty`, then
 `pyright-langserver`, from the project's `.venv` before `PATH`. Without either executable,
 Python selects the [embedded engine](#language-engines) the build carries, with
-`{ embedded = 'ty' }`. For Java, Kotlin, or a project that declares another package manager, a
+`lsp.embedded` set to `ty`. For Java, Kotlin, or a project that declares another package manager, a
 missing executable leaves the recommendation unavailable, with no command.
 
 For Java and Kotlin, Rift recognizes Maven by `pom.xml` and Gradle by `settings.gradle`,
@@ -793,17 +800,19 @@ that the Kotlin Language Server imports through `mvn`.
 
 The recommendation command reads each directly registered project's own configuration and
 visible files. Registered names must resolve to distinct directories, each different from the
-primary project root. Commands for registered projects pass their folder directly:
+primary project root. Commands for registered projects pass their folder in `--path`, relative to
+the folder `rift config recommend` ran in when the project sits below it, else absolute:
 
 ```sh
-rift config set 'languages.python.lsp' '{ embedded = '\''ty'\'' }' --path '/path/to/registered project'
+rift config set languages.python.lsp.embedded ty --path=apps/web
+rift config set languages.python.lsp.embedded ty '--path=/path/to/registered project'
 ```
 
 On Windows, the recommended commands are written for PowerShell (5.1 and later).
 
 The [map](/docs/mcp#resource-map) lists actionable recommendations in `recommendations`,
-with each entry's `language`, `root`, `command`, and, for a missing server, the `install`
-command for the user to confirm before `command`. The map and `rift config recommend` print the
+with each entry's `language`, `root`, `commands`, and, for a missing server, the `install`
+command for the user to confirm before `commands`. The map and `rift config recommend` print the
 same commands. Once the matching configuration is accepted, the next map publication leaves that
 recommendation out.
 

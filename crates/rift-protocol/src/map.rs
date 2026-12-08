@@ -41,6 +41,9 @@ pub const MAP_RECOMMENDATIONS_MAX: usize = 100;
 pub const MAP_RECOMMENDATION_ROOT_CHARS_MAX: usize = 1_000;
 /// Characters in one recommendation's exact apply command, at most.
 pub const MAP_RECOMMENDATION_COMMAND_CHARS_MAX: usize = 8_192;
+/// Apply commands in one recommendation, at most: a new profile's root, then the language's
+/// `lsp` property.
+pub const MAP_RECOMMENDATION_COMMANDS_MAX: usize = 2;
 
 /// Workspace orientation snapshot served by `rift://map`. Carries per-language totals, the
 /// directory tree indexed files sit under, the most-referenced symbols, entry points,
@@ -205,14 +208,18 @@ pub struct MapRecommendation {
     pub root: String,
     /// Exact command that installs a missing server, quoted for this server's operating system.
     /// A step for the user to confirm before it runs, never run unasked; it skips package
-    /// scripts but still fetches packages into the project. Precedes `command`. Absent when the
-    /// server is installed or embedded.
+    /// scripts but still fetches packages into the project. Precedes `commands`. Absent when
+    /// the server is installed or embedded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 8_192))]
     pub install: Option<String>,
-    /// Exact `rift config set` command, quoted for this server's operating system.
-    #[schemars(length(min = 1, max = 8_192))]
-    pub command: String,
+    /// Exact `rift config set` commands, one per property, run in order and quoted for this
+    /// server's operating system. A new profile's `root` comes first.
+    #[schemars(
+        length(min = 1, max = MAP_RECOMMENDATION_COMMANDS_MAX),
+        inner(length(min = 1, max = 8_192))
+    )]
+    pub commands: Vec<String>,
 }
 
 /// Resolved references reaching from one listed module into another.
@@ -330,18 +337,21 @@ mod tests {
     #[test]
     fn map_recommendations_round_trip_exact_apply_commands() {
         let mut snapshot = map();
-        let command = "rift config set 'profiles.docs' '{ root = \"docs\", languages = { typescript = { lsp = { command = [\"typescript-language-server\", \"--stdio\"] } } } }'";
+        let commands = vec![
+            "rift config set profiles.docs.root docs".to_owned(),
+            "rift config set profiles.docs.languages.typescript.lsp.command \"['typescript-language-server', '--stdio']\"".to_owned(),
+        ];
         snapshot.recommendations.push(MapRecommendation {
             language: Language::from_identity_segment("typescript").expect("language identity"),
             root: "docs".to_owned(),
             install: None,
-            command: command.to_owned(),
+            commands: commands.clone(),
         });
         let mut value = serde_json::to_value(&snapshot).expect("map serializes");
         assert_eq!(
             value["recommendations"][0],
             json!({
-                "language":"typescript", "root":"docs", "command":command,
+                "language":"typescript", "root":"docs", "commands":commands,
             })
         );
         assert_eq!(
@@ -465,7 +475,11 @@ mod tests {
             json!(MAP_RECOMMENDATION_ROOT_CHARS_MAX)
         );
         assert_eq!(
-            recommendation["command"]["maxLength"],
+            recommendation["commands"]["maxItems"],
+            json!(MAP_RECOMMENDATION_COMMANDS_MAX)
+        );
+        assert_eq!(
+            recommendation["commands"]["items"]["maxLength"],
             json!(MAP_RECOMMENDATION_COMMAND_CHARS_MAX)
         );
 

@@ -157,7 +157,11 @@ fn recommendation_pipe_color_and_quiet_share_one_command_layout() -> TestResult 
         .map(str::trim)
         .filter(|line| line.starts_with("rift config set "))
         .collect();
-    assert_eq!(commands.len(), 1, "{plain}");
+    assert_eq!(commands.len(), 3, "{plain}");
+    assert_eq!(
+        commands[0], "rift config set profiles.docs.root docs",
+        "{plain}"
+    );
     assert!(
         plain.contains("command listed above (roots: docs)"),
         "{plain}"

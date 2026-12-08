@@ -221,13 +221,16 @@ mod tests {
             output.contains("server: .venv/bin/pyright-langserver (roots: .)"),
             "{output}"
         );
-        assert!(output.contains(r"root = '\''docs space'\''"), "{output}");
+        assert!(
+            output.contains("rift config set profiles.project-1.root 'docs space'"),
+            "{output}"
+        );
         let commands: Vec<_> = output
             .lines()
             .map(str::trim)
             .filter(|line| line.starts_with("rift config set "))
             .collect();
-        assert_eq!(commands.len(), 4, "{output}");
+        assert_eq!(commands.len(), 6, "{output}");
         for command in commands {
             apply_recommendation(root.path(), command)?;
         }
@@ -259,8 +262,8 @@ mod tests {
         Ok(())
     }
 
-    /// An installed server prints the one `rift config set` command that selects it, and
-    /// `rift config set` accepts that command.
+    /// An installed server prints the one `rift config set` command, for its one property, that
+    /// selects it, and `rift config set` accepts that command.
     #[cfg(unix)]
     #[test]
     fn test_installed_server_prints_its_config_set_command()
@@ -270,8 +273,7 @@ mod tests {
         std::fs::write(root.path().join("main.ts"), "export const main = 1;")?;
         let marker = local_executable(root.path(), "node_modules/.bin/typescript-language-server")?;
         let output = recommend(root.path())?.text()?;
-        let command =
-            r"rift config set 'languages.typescript.lsp' '{ package_manager = '\''npm'\'' }'";
+        let command = "rift config set languages.typescript.lsp.package_manager npm";
         assert_eq!(
             output
                 .split_once("💡 Config recommendations:\n")
@@ -296,36 +298,38 @@ mod tests {
         Ok(())
     }
 
-    /// A missing server prints its install command, then the `rift config set` command that
-    /// selects it; `rift config set` accepts every printed command.
+    /// A missing server prints its install command, then one `rift config set` per property
+    /// that selects it, a new profile's root first; `rift config set` accepts every printed
+    /// command.
     #[cfg(unix)]
     #[test]
     fn test_missing_server_prints_install_then_config_set_command()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         std::fs::create_dir(root.path().join("docs"))?;
-        let missing = |language: &str, root: &str, origin: &str, install: &str, command: &str| {
-            LspRecommendation {
-                language: language.to_owned(),
-                root: root.to_owned(),
-                origin: origin.to_owned(),
-                status: LspRecommendationStatus::Missing {
-                    program: "typescript-language-server".to_owned(),
-                    install: install.to_owned(),
-                    command: command.to_owned(),
-                    scope: if root == "." {
-                        SearchScope::Local
-                    } else {
-                        SearchScope::ProfileLocal {
-                            name: root.to_owned(),
-                        }
+        let missing =
+            |language: &str, root: &str, origin: &str, install: &str, commands: &[&str]| {
+                LspRecommendation {
+                    language: language.to_owned(),
+                    root: root.to_owned(),
+                    origin: origin.to_owned(),
+                    status: LspRecommendationStatus::Missing {
+                        program: "typescript-language-server".to_owned(),
+                        install: install.to_owned(),
+                        commands: commands.iter().map(|&command| command.to_owned()).collect(),
+                        scope: if root == "." {
+                            SearchScope::Local
+                        } else {
+                            SearchScope::ProfileLocal {
+                                name: root.to_owned(),
+                            }
+                        },
                     },
-                },
-            }
-        };
-        let primary =
-            r"rift config set 'languages.typescript.lsp' '{ package_manager = '\''npm'\'' }'";
-        let profile = r"rift config set 'profiles.docs' '{ root = '\''docs'\'', languages = { '\''typescript'\'' = { lsp = { package_manager = '\''bun'\'' } } } }'";
+                }
+            };
+        let primary = "rift config set languages.typescript.lsp.package_manager npm";
+        let root_command = "rift config set profiles.docs.root docs";
+        let profile = "rift config set profiles.docs.languages.typescript.lsp.package_manager bun";
         let output = render_items(
             root.path(),
             vec![
@@ -334,14 +338,14 @@ mod tests {
                     ".",
                     "main.ts",
                     "npm install --ignore-scripts --save-dev typescript-language-server typescript",
-                    primary,
+                    &[primary],
                 ),
                 missing(
                     "typescript",
                     "docs",
                     "docs/page.ts",
-                    "bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript",
-                    profile,
+                    "bun add --ignore-scripts --cwd docs --dev typescript-language-server typescript",
+                    &[root_command, profile],
                 ),
             ],
         )?;
@@ -351,7 +355,7 @@ mod tests {
                 .expect("commands")
                 .1,
             format!(
-                "typescript:\n    server: typescript-language-server (roots: ., docs)\n    npm install --ignore-scripts --save-dev typescript-language-server typescript\n    bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript\n    {primary}\n    {profile}\n    scope: local:docs (primary source excludes this project folder; roots: docs)\n"
+                "typescript:\n    server: typescript-language-server (roots: ., docs)\n    npm install --ignore-scripts --save-dev typescript-language-server typescript\n    bun add --ignore-scripts --cwd docs --dev typescript-language-server typescript\n    {primary}\n    {root_command}\n    {profile}\n    scope: local:docs (primary source excludes this project folder; roots: docs)\n"
             )
         );
         for command in output
@@ -501,8 +505,8 @@ mod tests {
         Ok(())
     }
 
-    /// A new profile shared by two languages prints its command once, and applying it
-    /// keeps both languages.
+    /// A new profile shared by two languages prints its root command once, and applying the
+    /// commands keeps both languages.
     #[cfg(unix)]
     #[test]
     fn test_new_profile_with_two_languages_applies_both() -> Result<(), Box<dyn std::error::Error>>
@@ -519,9 +523,17 @@ mod tests {
         let commands: Vec<_> = output
             .lines()
             .map(str::trim)
-            .filter(|line| line.starts_with("rift config set 'profiles."))
+            .filter(|line| line.starts_with("rift config set profiles."))
             .collect();
-        assert_eq!(commands.len(), 1, "{output}");
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command.starts_with("rift config set profiles.docs.root "))
+                .count(),
+            1,
+            "{output}"
+        );
+        assert_eq!(commands.len(), 3, "{output}");
         assert!(
             output.contains("command listed above (roots: docs)"),
             "{output}"
@@ -543,7 +555,7 @@ mod tests {
     }
 
     /// The embedded engine recommendation prints the engine, not an executable to install,
-    /// and its command writes `embedded` through `rift config set`. Regression for
+    /// and its command writes `lsp.embedded` through `rift config set`. Regression for
     /// "executable unavailable: ty; install it" beside the engine this build embeds.
     #[test]
     fn test_embedded_engine_recommendation_applies_without_an_executable()
@@ -551,7 +563,7 @@ mod tests {
         use clap::Parser as _;
         let root = tempfile::tempdir()?;
         std::fs::write(root.path().join("main.py"), "answer = 1\n")?;
-        let command = r"rift config set 'languages.python.lsp' '{ embedded = '\''ty'\'' }'";
+        let command = "rift config set languages.python.lsp.embedded ty";
         let output = render_items(
             root.path(),
             vec![rift_server::LspRecommendation {
@@ -560,7 +572,7 @@ mod tests {
                 origin: "main.py".to_owned(),
                 status: LspRecommendationStatus::Embedded {
                     engine: EmbeddedEngine::Ty,
-                    command: command.to_owned(),
+                    commands: vec![command.to_owned()],
                     scope: SearchScope::Local,
                 },
             }],
@@ -573,13 +585,7 @@ mod tests {
             format!("python:\n    server: ty (roots: .)\n    {command}\n")
         );
         assert!(!output.contains("unavailable"), "{output}");
-        let cli = crate::Cli::try_parse_from([
-            "rift",
-            "config",
-            "set",
-            "languages.python.lsp",
-            "{ embedded = \"ty\" }",
-        ])?;
+        let cli = crate::Cli::try_parse_from(command.split(' '))?;
         let Some(crate::CliCommand::Config { command }) = cli.command else {
             panic!("config set command expected");
         };

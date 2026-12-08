@@ -106,11 +106,11 @@ pub(crate) enum RecommendationState {
     Overlapping,
     /// No installed supported executable was found, and Rift knows no install command.
     Unavailable,
-    /// No installed executable; the command that installs it and the command that selects it.
+    /// No installed executable; the command that installs it and the commands that select it.
     Missing,
-    /// An installed executable, and the command that selects it.
+    /// An installed executable, and the commands that select it.
     Available,
-    /// An engine this build serves in process, and the command that selects it.
+    /// An engine this build serves in process, and the commands that select it.
     Embedded,
 }
 
@@ -123,19 +123,19 @@ pub(crate) struct RecommendationDocument {
     state: RecommendationState,
     /// The executable or embedded engine; empty for `configured` and `overlapping`.
     server: String,
-    /// The command that installs a missing server, run before `command`.
+    /// The command that installs a missing server, run before `commands`.
     install: Option<String>,
-    /// The `rift config set` command that applies the recommendation.
-    command: Option<String>,
+    /// The `rift config set` commands, one per property, that apply the recommendation, in
+    /// order. Empty when nothing is to change.
+    commands: Vec<String>,
 }
 
 impl RecommendationDocument {
     fn of(recommendation: &LspRecommendation) -> Self {
         let (state, server) = recommendation_state(&recommendation.status);
-        let (install, command) = match recommendation.status.steps().as_slice() {
-            [command] => (None, Some((*command).to_owned())),
-            [install, command] => (Some((*install).to_owned()), Some((*command).to_owned())),
-            _ => (None, None),
+        let install = match &recommendation.status {
+            LspRecommendationStatus::Missing { install, .. } => Some(install.clone()),
+            _ => None,
         };
         Self {
             language: recommendation.language.clone(),
@@ -144,7 +144,7 @@ impl RecommendationDocument {
             state,
             server,
             install,
-            command,
+            commands: recommendation.status.commands().to_vec(),
         }
     }
 }
@@ -331,13 +331,7 @@ fn grouped_recommendation_lines(
         }
         let mut listed_above = BTreeSet::new();
         for member in &members {
-            let command = match &member.status {
-                LspRecommendationStatus::Missing { command, .. }
-                | LspRecommendationStatus::Available { command, .. }
-                | LspRecommendationStatus::Embedded { command, .. } => Some(command),
-                _ => None,
-            };
-            if let Some(command) = command {
+            for command in member.status.commands() {
                 if seen.insert(command.as_str()) {
                     lines.push(StatusLine::bare().plain("    ").command(command));
                 } else if previous_groups.contains(command.as_str()) {
@@ -477,7 +471,9 @@ pub(super) fn run(
     else {
         unreachable!("recommendation commands return before configuration writes")
     };
-    let project = folder.as_ref().map(|folder| root.join(folder));
+    let project = folder
+        .as_ref()
+        .map(|folder| root.join(folder).components().collect::<PathBuf>());
     if let Some(project) = &project
         && !project.is_dir()
     {
@@ -773,6 +769,27 @@ mod tests {
         assert_eq!(
             refused_location(&error).as_deref(),
             Some("sub/rift.toml:1:9")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_path_names_the_written_file_without_current_folder_parts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir_all(root.path().join("a/b"))?;
+        let command = ConfigCommand::Set {
+            property: "telemetry.disabled".to_owned(),
+            value: "true".to_owned(),
+            user: false,
+            path: Some(PathBuf::from("./a/./b")),
+        };
+        let ConfigOutcome::Written(path) = run(&command, root.path(), None)? else {
+            panic!("set must return the written path");
+        };
+        assert_eq!(
+            path.display().to_string(),
+            root.path().join("a/b/rift.toml").display().to_string()
         );
         Ok(())
     }
