@@ -28,8 +28,8 @@ pub use document::{
     IndexDocument, NAME_BYTES_MAX, SIGNATURE_BYTES_MAX, SearchableField,
 };
 pub use fusion::{
-    FileRowAnswer, FusedCandidate, RANK_CONSTANT, RankedCandidates, RankedIdentity, RankingInput,
-    RankingInputKind, RankingInputSet, RankingWeights, fuse,
+    FileRowAnswer, FusedCandidate, Presence, RANK_CONSTANT, RankedCandidates, RankedIdentity,
+    RankingInput, RankingInputKind, RankingInputSet, RankingWeights, fuse,
 };
 pub use identifier::{
     IDENTIFIER_CANDIDATES_MAX, IdentifierCandidate, IdentifierMatch, IdentifierMatchClass,

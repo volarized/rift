@@ -1044,7 +1044,7 @@ fn search_request(
 
 /// The shares a merge fuses the project's own order and the global index's candidates
 /// under: equal parts for the two.
-const MERGE_WEIGHTS: RankingWeights = RankingWeights::fixed(0.5, 0.5);
+const MERGE_WEIGHTS: RankingWeights = RankingWeights::fixed(0.5, 0.5, 0.0);
 
 /// The declarations the global API named at one walk's package callee positions.
 #[derive(Debug, Default)]

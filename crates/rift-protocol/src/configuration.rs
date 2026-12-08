@@ -1795,18 +1795,23 @@ fn default_search_busy_timeout() -> Duration {
     Duration::from_millis(SEARCH_BUSY_TIMEOUT_MS_DEFAULT)
 }
 
-/// Whether the two ranking weights form a usable set: each finite and
+/// Whether the ranking weights form a usable set: each finite and
 /// between 0 and 1, and at least one strictly positive. They need not sum to
 /// 1, because the executor normalizes the weights of the inputs that
 /// answered; a set of zeros leaves nothing to normalize and is refused.
-fn search_weights_violation(identifier: f64, lexical: f64) -> Option<ConfigurationViolation> {
+fn search_weights_violation(
+    identifier: f64,
+    lexical: f64,
+    history: f64,
+) -> Option<ConfigurationViolation> {
     let within_unit = |weight: f64| weight.is_finite() && (0.0..=1.0).contains(&weight);
-    let bounded = within_unit(identifier) && within_unit(lexical);
-    let positive = identifier > 0.0 || lexical > 0.0;
+    let bounded = within_unit(identifier) && within_unit(lexical) && within_unit(history);
+    let positive = identifier > 0.0 || lexical > 0.0 || history > 0.0;
     let valid = bounded && positive;
     (!valid).then_some(ConfigurationViolation::SearchWeightsInvalid {
         identifier,
         lexical,
+        history,
     })
 }
 
@@ -1968,6 +1973,10 @@ pub struct RankingConfiguration {
     #[schemars(range(min = 0.0, max = 1.0))]
     #[serde(default = "default_lexical_weight")]
     pub lexical_weight: f64,
+    /// The history ranking's share, 0.0 to 1.0. Set to 0.0 to exclude history matches.
+    #[schemars(range(min = 0.0, max = 1.0))]
+    #[serde(default = "default_history_weight")]
+    pub history_weight: f64,
 }
 
 impl Default for RankingConfiguration {
@@ -1975,6 +1984,7 @@ impl Default for RankingConfiguration {
         Self {
             identifier_weight: IDENTIFIER_WEIGHT_DEFAULT,
             lexical_weight: LEXICAL_WEIGHT_DEFAULT,
+            history_weight: HISTORY_WEIGHT_DEFAULT,
         }
     }
 }
@@ -1982,7 +1992,11 @@ impl Default for RankingConfiguration {
 impl RankingConfiguration {
     /// Whether the configured weights form a usable set.
     fn violation(&self) -> Option<ConfigurationViolation> {
-        search_weights_violation(self.identifier_weight, self.lexical_weight)
+        search_weights_violation(
+            self.identifier_weight,
+            self.lexical_weight,
+            self.history_weight,
+        )
     }
 }
 
@@ -1992,6 +2006,8 @@ impl RankingConfiguration {
 pub const IDENTIFIER_WEIGHT_DEFAULT: f64 = 0.35;
 /// `search.ranking.lexical_weight` when the key is absent.
 pub const LEXICAL_WEIGHT_DEFAULT: f64 = 0.35;
+/// `search.ranking.history_weight` when the key is absent.
+pub const HISTORY_WEIGHT_DEFAULT: f64 = 0.35;
 /// `search.lexical.units_max` accepted, at least.
 pub const LEXICAL_UNITS_MAX_MIN: u64 = 1_000;
 /// `search.lexical.units_max` accepted, at most.
@@ -2024,6 +2040,10 @@ pub const LEXICAL_MMAP_BYTES_DEFAULT: u64 = 1 << 30;
 
 fn default_identifier_weight() -> f64 {
     IDENTIFIER_WEIGHT_DEFAULT
+}
+
+fn default_history_weight() -> f64 {
+    HISTORY_WEIGHT_DEFAULT
 }
 
 fn default_lexical_weight() -> f64 {
@@ -2500,6 +2520,8 @@ pub enum ConfigurationViolation {
         identifier: f64,
         /// The configured lexical weight.
         lexical: f64,
+        /// The configured history weight.
+        history: f64,
     },
     /// `search.default_scope` selects one project or profile: it must be `local`,
     /// `global`, or `all`.
@@ -2698,7 +2720,9 @@ impl ConfigurationViolation {
             Self::SearchWeightsInvalid {
                 identifier,
                 lexical,
+                history,
             } => vec![
+                ("history_weight", history.to_string()),
                 ("identifier_weight", identifier.to_string()),
                 ("lexical_weight", lexical.to_string()),
             ],
@@ -3352,7 +3376,7 @@ mod tests {
         let cases = [
             (
                 "RankingConfiguration",
-                vec!["identifier_weight", "lexical_weight"],
+                vec!["history_weight", "identifier_weight", "lexical_weight"],
             ),
             (
                 "SearchConfiguration",
@@ -4388,11 +4412,13 @@ mod tests {
         let ranking = &mut configuration.search.ranking;
         ranking.identifier_weight = 0.0;
         ranking.lexical_weight = 0.0;
+        ranking.history_weight = 0.0;
         assert_eq!(
             configuration.validate(),
             Err(ConfigurationViolation::SearchWeightsInvalid {
                 identifier: 0.0,
                 lexical: 0.0,
+                history: 0.0,
             })
         );
         let ranking = &mut configuration.search.ranking;
@@ -4409,6 +4435,29 @@ mod tests {
             configuration.validate(),
             Err(ConfigurationViolation::SearchWeightsInvalid { .. })
         ));
+    }
+
+    #[test]
+    fn history_weight_defaults_and_validation() {
+        let mut configuration = WorkspaceConfiguration::default();
+        assert!(is_weight(
+            configuration.search.ranking.history_weight,
+            HISTORY_WEIGHT_DEFAULT
+        ));
+        assert!(configuration.search.ranking.history_weight > 0.0);
+        configuration.search.ranking.identifier_weight = 0.0;
+        configuration.search.ranking.lexical_weight = 0.0;
+        assert_eq!(configuration.validate(), Ok(()));
+        for weight in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            configuration.search.ranking.history_weight = weight;
+            assert!(matches!(
+                configuration.validate(),
+                Err(ConfigurationViolation::SearchWeightsInvalid { .. })
+            ));
+        }
+        configuration.search.ranking.identifier_weight = 0.5;
+        configuration.search.ranking.history_weight = 0.0;
+        assert_eq!(configuration.validate(), Ok(()));
     }
 
     /// Whether a configured weight is the expected share. Weights round-trip
@@ -5098,7 +5147,7 @@ mod tests {
     fn test_search_table_parses_text_chunk_from_full_configuration() {
         let configuration: WorkspaceConfiguration = serde_json::from_value(json!({
             "search": {
-                "ranking": { "lexical_weight": 0.8 },
+                "ranking": { "lexical_weight": 0.8, "history_weight": 0.2 },
                 "text": { "max_chunk": "2mb" }
             }
         }))
@@ -5108,6 +5157,7 @@ mod tests {
             ByteSize::from_bytes(2 << 20)
         );
         assert!(is_weight(configuration.search.ranking.lexical_weight, 0.8));
+        assert!(is_weight(configuration.search.ranking.history_weight, 0.2));
         assert_eq!(configuration.validate(), Ok(()));
     }
 
@@ -5160,6 +5210,16 @@ mod tests {
             (
                 "lexical weight max",
                 &ranking["lexical_weight"]["maximum"],
+                json!(1.0),
+            ),
+            (
+                "history weight min",
+                &ranking["history_weight"]["minimum"],
+                json!(0.0),
+            ),
+            (
+                "history weight max",
+                &ranking["history_weight"]["maximum"],
                 json!(1.0),
             ),
             (
@@ -5729,6 +5789,7 @@ mod tests {
             ConfigurationViolation::SearchWeightsInvalid {
                 identifier: 0.0,
                 lexical: 0.0,
+                history: 0.0,
             },
             ConfigurationViolation::HistoryCpuShareInvalid { share: 0.0 },
             ConfigurationViolation::HistoryReleasesMissing,
