@@ -627,3 +627,92 @@ fn sync_all_keeps_syncing_past_a_failed_index_and_names_it() -> TestResult {
     assert!(stderr.contains("1 of 5 indexes: local@alpha: "), "{stderr}");
     Ok(())
 }
+
+#[test]
+fn compact_prints_its_start_line_first_then_each_step() -> TestResult {
+    let workspace = registered_root()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path();
+    let synced = rift(root, home.path(), &["index", "sync"])?;
+    assert!(synced.status.success(), "{synced:?}");
+
+    let compacted = rift(root, home.path(), &["index", "compact"])?;
+    assert!(compacted.status.success(), "{compacted:?}");
+    let stderr = String::from_utf8(compacted.stderr)?;
+    let lines: Vec<_> = stderr.lines().collect();
+    assert!(
+        lines.first().is_some_and(
+            |line| line.starts_with("[rift][") && line.contains("🧹 Compacting the index")
+        ),
+        "the start line comes first: {stderr}"
+    );
+    let steps: Vec<_> = lines
+        .iter()
+        .skip(1)
+        .filter_map(|line| line.split_once("🧹 ").map(|(_, step)| step))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "1 of 4 compacting the repository index",
+            "2 of 4 optimizing the documentation search table",
+            "3 of 4 optimizing the source text table",
+            "4 of 4 folding the write-ahead log into the index",
+        ],
+        "{stderr}"
+    );
+    let quiet = rift(root, home.path(), &["index", "compact", "--quiet"])?;
+    assert!(quiet.stderr.is_empty(), "{quiet:?}");
+    Ok(())
+}
+
+#[test]
+fn compact_all_covers_every_served_index_and_keeps_going_past_a_failure() -> TestResult {
+    let workspace = registered_root()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path();
+    let synced = rift(root, home.path(), &["index", "sync", "--all"])?;
+    assert!(synced.status.success(), "{synced:?}");
+
+    let own = json(&rift(root, home.path(), &["index", "compact", "--json"])?)?;
+    assert_eq!(own["outcome"], "compacted", "{own}");
+
+    let all = json(&rift(
+        root,
+        home.path(),
+        &["index", "compact", "--all", "--json"],
+    )?)?;
+    assert_eq!(all["command"], "index compact");
+    assert_eq!(all["outcome"], "compacted_all", "{all}");
+    let compacted = [
+        (None, None, "compacted"),
+        (None, Some("dev"), "compacted"),
+        (Some("alpha"), None, "compacted"),
+        (Some("beta"), None, "compacted"),
+        (Some("beta"), Some("dev"), "compacted"),
+    ];
+    assert_eq!(synced_scopes(&all), compacted, "{all}");
+    let before: u64 = all["indexes"]
+        .as_array()
+        .ok_or("indexes")?
+        .iter()
+        .map(|index| index["bytes_before"].as_u64().unwrap_or_default())
+        .sum();
+    assert_eq!(all["bytes_before"].as_u64(), Some(before), "{all}");
+
+    std::fs::remove_dir_all(root.join("alpha").join(".rift"))?;
+    std::fs::write(root.join("alpha").join(".rift"), "not a folder")?;
+    let output = rift(root, home.path(), &["index", "compact", "--all", "--json"])?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let mut expected = compacted;
+    expected[2].2 = "failed";
+    assert_eq!(synced_scopes(&document), expected, "{document}");
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("index_operation_incomplete"), "{stderr}");
+    assert!(
+        stderr.contains("compaction failed for 1 of 5 indexes: local@alpha: "),
+        "{stderr}"
+    );
+    Ok(())
+}

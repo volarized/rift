@@ -200,6 +200,69 @@ pub struct IndexSyncStatus {
     pub failure: Option<IndexSyncFailure>,
 }
 
+/// One step of an index compaction, in the order the compaction passes them.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexCompactStep {
+    /// The shared repository index of a Git repository.
+    Repository,
+    /// The documentation and symbol text search table.
+    Documents,
+    /// The source text trigram table.
+    SourceText,
+    /// The write-ahead log, folded into the index file.
+    Checkpoint,
+}
+
+impl IndexCompactStep {
+    /// Every step, in the order a compaction passes them.
+    pub const ALL: [Self; 4] = [
+        Self::Repository,
+        Self::Documents,
+        Self::SourceText,
+        Self::Checkpoint,
+    ];
+
+    /// The step's position among [`Self::ALL`], counted from 1.
+    #[must_use]
+    pub const fn number(self) -> u64 {
+        match self {
+            Self::Repository => 1,
+            Self::Documents => 2,
+            Self::SourceText => 3,
+            Self::Checkpoint => 4,
+        }
+    }
+
+    /// What the step does, as a progress line reads it.
+    #[must_use]
+    pub const fn action(self) -> &'static str {
+        match self {
+            Self::Repository => "compacting the repository index",
+            Self::Documents => "optimizing the documentation search table",
+            Self::SourceText => "optimizing the source text table",
+            Self::Checkpoint => "folding the write-ahead log into the index",
+        }
+    }
+}
+
+/// How far one of the server's index compactions has got: what `POST /api/index/compact`
+/// and `GET /api/index/compact/{id}` answer.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexCompactStatus {
+    /// The compaction's id, counted from 1 within one server process.
+    pub id: u64,
+    /// Where the compaction stands.
+    pub state: IndexSyncState,
+    /// The step that runs, or the last one passed once the compaction ended.
+    pub step: Option<IndexCompactStep>,
+    /// Whether the compaction compacted the shared repository index, once it succeeded.
+    pub repository: bool,
+    /// Why the compaction failed, present exactly when `state` is `failed`.
+    pub failure: Option<IndexSyncFailure>,
+}
+
 /// Characters a minted bearer token spells: 32 random bytes as unpadded
 /// base64url.
 pub const SERVER_TOKEN_LENGTH: usize = 43;

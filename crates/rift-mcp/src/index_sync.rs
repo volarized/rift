@@ -245,7 +245,7 @@ impl std::fmt::Display for SyncRequestFailure {
     }
 }
 
-fn client() -> Result<reqwest::Client, SyncRequestFailure> {
+pub(crate) fn client() -> Result<reqwest::Client, SyncRequestFailure> {
     // The server listens on the loopback; a proxy variable must not route the request away.
     reqwest::Client::builder()
         .no_proxy()
@@ -254,11 +254,10 @@ fn client() -> Result<reqwest::Client, SyncRequestFailure> {
         .map_err(SyncRequestFailure::Failed)
 }
 
-async fn status_of(mut response: reqwest::Response) -> Result<IndexSyncStatus, SyncRequestFailure> {
-    let answered = response.status();
-    if !answered.is_success() && answered != reqwest::StatusCode::CONFLICT {
-        return Err(SyncRequestFailure::Refused(answered));
-    }
+/// The body of a status answer, refused past [`SYNC_STATUS_BYTES_MAX`] bytes.
+pub(crate) async fn read_bounded(
+    mut response: reqwest::Response,
+) -> Result<Vec<u8>, SyncRequestFailure> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(SyncRequestFailure::Failed)? {
         if chunk.len() > SYNC_STATUS_BYTES_MAX - body.len() {
@@ -268,6 +267,15 @@ async fn status_of(mut response: reqwest::Response) -> Result<IndexSyncStatus, S
         }
         body.extend_from_slice(&chunk);
     }
+    Ok(body)
+}
+
+async fn status_of(response: reqwest::Response) -> Result<IndexSyncStatus, SyncRequestFailure> {
+    let answered = response.status();
+    if !answered.is_success() && answered != reqwest::StatusCode::CONFLICT {
+        return Err(SyncRequestFailure::Refused(answered));
+    }
+    let body = read_bounded(response).await?;
     let status: IndexSyncStatus = serde_json::from_slice(&body)
         .map_err(|error| SyncRequestFailure::Unreadable(error.to_string()))?;
     if answered == reqwest::StatusCode::CONFLICT {

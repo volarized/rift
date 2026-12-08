@@ -169,25 +169,7 @@ impl RiftMcp {
                 .await
                 .map_err(|error| unavailable("prepare index sync", error))??;
         let cancellation = self.validation.cancellation.clone();
-        let published = tokio::time::timeout(SYNC_WRITE_TIMEOUT, async {
-            loop {
-                let (published, _) = self.published.read().await.snapshot();
-                if published.preparation.is_none() {
-                    return Ok(published);
-                }
-                tokio::select! {
-                    () = cancellation.cancelled() => return Err(stopped()),
-                    () = tokio::time::sleep(PREPARATION_POLL_INTERVAL) => {}
-                }
-            }
-        })
-        .await
-        .map_err(|_| {
-            unavailable(
-                "sync index",
-                "the workspace preparation did not finish in one hour",
-            )
-        })??;
+        let published = self.prepared("sync index").await?;
         progress(IndexProgress::SourcePrepared);
         let lane = &self.lexical;
         let index = self.search_index_handle();
@@ -218,6 +200,61 @@ impl RiftMcp {
             revisions_written: revisions?,
             pages,
         })
+    }
+
+    /// The publication once the server's workspace preparation finished, waiting at most
+    /// one hour; `operation` names the waiting command in the refusal.
+    async fn prepared(
+        &self,
+        operation: &'static str,
+    ) -> Result<Arc<PublishedWorkspace>, RiftError> {
+        let cancellation = self.validation.cancellation.clone();
+        tokio::time::timeout(SYNC_WRITE_TIMEOUT, async {
+            loop {
+                let (published, _) = self.published.read().await.snapshot();
+                if published.preparation.is_none() {
+                    return Ok(published);
+                }
+                tokio::select! {
+                    () = cancellation.cancelled() => return Err(stopped()),
+                    () = tokio::time::sleep(PREPARATION_POLL_INTERVAL) => {}
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            unavailable(
+                operation,
+                "the workspace preparation did not finish in one hour",
+            )
+        })?
+    }
+
+    /// Compacts the shared repository index and this server's workspace index between
+    /// rebuilds: after the preparation finished, holding the current publication so no
+    /// rebuild publishes under it, with the index's writes serialized through its one
+    /// writer. Readers keep answering from the publication. Answers whether the shared
+    /// repository index was compacted.
+    ///
+    /// # Errors
+    ///
+    /// Reports a server with no index open, a stopped server, or a failed merge or
+    /// checkpoint.
+    pub(crate) async fn compact_served(
+        &self,
+        progress: &(dyn Fn(rift_protocol::lock::IndexCompactStep) + Sync),
+    ) -> Result<bool, RiftError> {
+        self.prepared("compact index").await?;
+        let _held = self.published.read().await;
+        progress(rift_protocol::lock::IndexCompactStep::Repository);
+        let root = self.root.clone();
+        let repository = tokio::task::spawn_blocking(move || {
+            rift_index::WorkspaceContentCache::compact_repository(&root)
+        })
+        .await
+        .map_err(|error| unavailable("compact index", error))??;
+        self.search_index_handle().compact(progress).await?;
+        Ok(repository)
     }
 }
 

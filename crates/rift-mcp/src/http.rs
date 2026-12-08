@@ -52,6 +52,10 @@ pub(crate) const STATUS_PATH: &str = api_path!("/status");
 pub(crate) const INDEX_SYNC_PATH: &str = api_path!("/index/sync");
 /// Path an authorized `GET` reads one index sync's status through, by its id.
 const INDEX_SYNC_STATUS_PATH: &str = api_path!("/index/sync/{id}");
+/// Path an authorized `POST` hands an index compaction to the server through.
+pub(crate) const INDEX_COMPACT_PATH: &str = api_path!("/index/compact");
+/// Path an authorized `GET` reads one index compaction's status through, by its id.
+const INDEX_COMPACT_STATUS_PATH: &str = api_path!("/index/compact/{id}");
 /// Room for task, memory, and index progress fields at their largest decimal u64 values.
 const STATUS_RESPONSE_BYTES_MAX: usize = 512;
 /// Header selecting one workspace behind a repository server.
@@ -814,6 +818,8 @@ fn authenticated_router(
     idle: &Arc<IdleTracker>,
 ) -> Router {
     let syncs = crate::index_sync::ServedSyncs::new(server.clone(), Arc::clone(idle));
+    let compactions =
+        crate::index_compact::ServedCompactions::new(server.clone(), Arc::clone(idle));
     let status_server = server.clone();
     let status_syncs = syncs.clone();
     let mcp_service = StreamableHttpService::new(
@@ -834,6 +840,16 @@ fn authenticated_router(
         .route(INDEX_SYNC_PATH, post(crate::index_sync::start_sync))
         .route(INDEX_SYNC_STATUS_PATH, get(crate::index_sync::sync_status))
         .with_state(syncs);
+    let compactions = Router::new()
+        .route(
+            INDEX_COMPACT_PATH,
+            post(crate::index_compact::start_compact),
+        )
+        .route(
+            INDEX_COMPACT_STATUS_PATH,
+            get(crate::index_compact::compact_status),
+        )
+        .with_state(compactions);
     Router::new()
         .nest_service(MCP_PATH, mcp_service)
         .route(STOP_PATH, post(stop_server))
@@ -863,6 +879,7 @@ fn authenticated_router(
         )
         .with_state(stop.clone())
         .merge(syncs)
+        .merge(compactions)
         .layer(middleware::from_fn_with_state(gate, authorize_request))
         .layer(middleware::from_fn(guard_loopback_boundary))
         .layer(middleware::from_fn(problem_details))

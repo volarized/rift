@@ -10,6 +10,7 @@ use std::time::Duration;
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_protocol::identity::SymbolNamespace;
+use rift_protocol::lock::IndexCompactStep;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use state::write_counts;
@@ -313,8 +314,12 @@ pub fn prune(root: &Path, revisions: u64) -> Result<Pruned, RiftError> {
 ///
 /// # Errors
 /// Reports a missing index, a held workspace election, or a database failure.
-pub async fn compact(root: &Path) -> Result<bool, RiftError> {
+pub async fn compact(
+    root: &Path,
+    progress: &(dyn Fn(IndexCompactStep) + Sync),
+) -> Result<bool, RiftError> {
     let root = root.to_path_buf();
+    progress(IndexCompactStep::Repository);
     let (path, guard, pool) = tokio::task::spawn_blocking(move || {
         let directory = state::state_directory(&root)?;
         let guard = Arc::new(crate::claim(&root)?);
@@ -345,7 +350,7 @@ pub async fn compact(root: &Path) -> Result<bool, RiftError> {
         Some(guard),
     )
     .await?;
-    let compacted = database.compact_index().await;
+    let compacted = database.compact_index(progress).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let closed = database.shutdown(deadline).await;
     compacted.and(closed).map(|()| false)

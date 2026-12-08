@@ -10,8 +10,8 @@ use rift_error::{RiftError, errors};
 use rift_mcp::index_management::{self, IndexInfo, IndexProgress, SyncMode};
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_protocol::lock::{
-    IndexPhase, IndexSyncMode, IndexSyncRequest, IndexSyncState, IndexSyncStatus, IndexSyncStep,
-    ServerLock,
+    IndexCompactStep, IndexPhase, IndexSyncMode, IndexSyncRequest, IndexSyncState, IndexSyncStatus,
+    IndexSyncStep, ServerLock,
 };
 use rift_tracing::Readings;
 
@@ -68,8 +68,12 @@ pub(super) enum IndexCommand {
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX))]
         revisions: u64,
     },
-    /// Compact the workspace and repository indexes.
-    Compact,
+    /// Compact the workspace and repository indexes. When a server serves the workspace, the
+    /// compaction runs in that server between rebuilds and the command follows it.
+    Compact {
+        #[command(flatten)]
+        selection: IndexSelection,
+    },
     /// Show the index size, totals, and sync status of the current project and the projects
     /// it serves.
     Info {
@@ -120,6 +124,91 @@ pub(super) enum IndexOutcome {
     Info(InfoReport),
     /// A sync of the current project and every index it serves, one entry per index.
     SyncedAll(SyncReport),
+    /// A compaction of the current project and every index it serves, one entry per index.
+    CompactedAll(CompactReport),
+}
+
+/// What compacting one index did to its size.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "outcome", rename = "compacted")]
+pub(super) struct CompactOutcome {
+    /// Whether the shared repository index of a Git repository was compacted.
+    repository: bool,
+    bytes_before: u64,
+    bytes_after: u64,
+}
+
+/// `rift index compact --all`: each index's own outcome and the summed sizes of those that
+/// compacted.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub(super) struct CompactReport {
+    indexes: Vec<IndexEntry<CompactOutcome>>,
+    bytes_before: u64,
+    bytes_after: u64,
+    /// Indexes whose compaction failed.
+    failed: usize,
+}
+
+impl CompactReport {
+    fn read(indexes: Vec<IndexEntry<CompactOutcome>>) -> Self {
+        let (bytes_before, bytes_after) =
+            indexes
+                .iter()
+                .fold((0_u64, 0_u64), |(before, after), index| {
+                    match &index.result {
+                        EntryResult::Done(done) => (
+                            before.saturating_add(done.bytes_before),
+                            after.saturating_add(done.bytes_after),
+                        ),
+                        EntryResult::Failed(_) => (before, after),
+                    }
+                });
+        Self {
+            failed: each::failed(&indexes),
+            indexes,
+            bytes_before,
+            bytes_after,
+        }
+    }
+
+    fn lines(&self) -> Vec<StatusLine> {
+        let mut lines: Vec<_> = self
+            .indexes
+            .iter()
+            .map(|index| match &index.result {
+                EntryResult::Done(done) => StatusLine::new(Glyph::Clean)
+                    .value(index.label.clone())
+                    .text(": ")
+                    .value(size(done.bytes_before))
+                    .text(" to ")
+                    .value(size(done.bytes_after))
+                    .text("."),
+                EntryResult::Failed(failed) => each::failed_line(&index.label, &failed.error),
+            })
+            .collect();
+        let total = self.indexes.len();
+        let line = StatusLine::new(if self.failed == 0 {
+            Glyph::Clean
+        } else {
+            Glyph::Warn
+        })
+        .text("Compacted ")
+        .value(counted(
+            u64::try_from(total - self.failed).unwrap_or(u64::MAX),
+            "index",
+            "indexes",
+        ))
+        .text(".");
+        let line = reclaimed(line, self.bytes_before, self.bytes_after);
+        lines.push(if self.failed == 0 {
+            line
+        } else {
+            line.text(" ")
+                .value(format!("{} of {total}", self.failed))
+                .text(" failed.")
+        });
+        lines
+    }
 }
 
 /// `rift index sync --all`: each index's own outcome and the totals of those that synced.
@@ -370,15 +459,27 @@ pub(super) async fn run(
                     free_bytes: pruned.free_bytes,
                 })
         }
-        IndexCommand::Compact => {
-            let bytes_before = super::update::run_blocking(move || index_size(root)).await?;
-            let repository = index_management::compact(root).await?;
-            let bytes_after = super::update::run_blocking(move || index_size(root)).await?;
-            Ok(IndexOutcome::Compacted {
-                repository,
-                bytes_before,
-                bytes_after,
+        IndexCommand::Compact { selection } => {
+            if !selection.all {
+                return compact_index(root, output).await.map(|compacted| {
+                    IndexOutcome::Compacted {
+                        repository: compacted.repository,
+                        bytes_before: compacted.bytes_before,
+                        bytes_after: compacted.bytes_after,
+                    }
+                });
+            }
+            let entries = each::for_each_index(output, async |root: &Path| {
+                compact_index(root, output).await
             })
+            .await?;
+            let failure = each::incomplete(IndexOperation::Compact, &entries);
+            let outcome = IndexOutcome::CompactedAll(CompactReport::read(entries));
+            if let Some(failure) = failure {
+                output.report(IndexOperation::Compact.command(), &outcome);
+                return Err(failure);
+            }
+            Ok(outcome)
         }
         IndexCommand::Info { all } => info_report(all).await.map(IndexOutcome::Info),
     }
@@ -477,6 +578,149 @@ async fn launch_all(mode: SyncMode, max_revisions: u64) -> Result<IndexOutcome, 
     })
     .await
     .map(|pid| IndexOutcome::Launched { pid, served: false })
+}
+
+/// Compacts the index at `root`: in the server that serves it, between its rebuilds, else
+/// in this process. Prints the start line at once and each step under it.
+async fn compact_index(root: &Path, output: &Output) -> Result<CompactOutcome, RiftError> {
+    let progress = CompactProgress::start(*output);
+    let measured = root.to_path_buf();
+    let bytes_before = super::update::run_blocking(move || index_size(&measured)).await?;
+    let repository = match rift_mcp::read_serving(root) {
+        Some(lock) => served_compact(&lock, &progress).await,
+        None => index_management::compact(root, &|step| progress.step(step)).await,
+    };
+    progress.finish();
+    let repository = repository?;
+    let measured = root.to_path_buf();
+    let bytes_after = super::update::run_blocking(move || index_size(&measured)).await?;
+    Ok(CompactOutcome {
+        repository,
+        bytes_before,
+        bytes_after,
+    })
+}
+
+/// Hands the compaction to the server `lock` records and follows it until it ends,
+/// showing each step the server passes.
+async fn served_compact(lock: &ServerLock, progress: &CompactProgress) -> Result<bool, RiftError> {
+    let failed = |detail: String| {
+        errors::cli::index_compact_failed()
+            .detail(format!(
+                "server 127.0.0.1:{} (pid {}): {detail}",
+                lock.port, lock.pid
+            ))
+            .error()
+    };
+    let mut status = rift_mcp::request_index_compact(lock)
+        .await
+        .map_err(|failure| failed(failure.to_string()))?;
+    loop {
+        if let Some(step) = status.step {
+            progress.step(step);
+        }
+        if status.state != IndexSyncState::Running {
+            break;
+        }
+        tokio::time::sleep(SERVED_POLL_INTERVAL).await;
+        status = rift_mcp::read_index_compact(lock, status.id)
+            .await
+            .map_err(|failure| {
+                failed(format!(
+                    "the server stopped answering before the compaction ended: {failure}"
+                ))
+            })?;
+    }
+    match status.failure {
+        Some(failure) => Err(errors::cli::index_compact_failed()
+            .server_slug(failure.slug)
+            .detail(failure.message)
+            .error()),
+        None => Ok(status.repository),
+    }
+}
+
+/// The start line of a compaction and its step under it: a bar reading `N of 4` and the
+/// step's action, redrawn in place on a terminal, or one timestamped line per step where
+/// it cannot redraw. Nothing under `--quiet` or `--json`.
+struct CompactProgress {
+    output: Output,
+    bar: Option<ProgressBar>,
+    shown: Mutex<Option<IndexCompactStep>>,
+}
+
+impl CompactProgress {
+    /// Prints the start line at once.
+    fn start(output: Output) -> Self {
+        let shows =
+            output.stderr.format == Format::Human && output.stderr.verbosity != Verbosity::Quiet;
+        if shows {
+            let line = StatusLine::new(Glyph::Clean).text("Compacting the index");
+            let prefix = if output.stderr.redraw {
+                String::new()
+            } else {
+                log_prefix()
+            };
+            output.write_text(
+                Stream::Stderr,
+                &format!("{prefix}{}\n", line.render(output.stderr)),
+            );
+        }
+        let bar = (shows && output.stderr.redraw).then(|| {
+            let total = u64::try_from(IndexCompactStep::ALL.len()).unwrap_or(u64::MAX);
+            let bar = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr())
+                .with_style(
+                    ProgressStyle::with_template("   {bar:20} {pos} of {len} {wide_msg}")
+                        .unwrap_or_else(|_| ProgressStyle::default_bar()),
+                )
+                .with_message("waiting for the index...");
+            bar.enable_steady_tick(SPINNER_TICK);
+            bar
+        });
+        Self {
+            output,
+            bar,
+            shown: Mutex::new(None),
+        }
+    }
+
+    /// Shows `step` once it differs from the step shown.
+    fn step(&self, step: IndexCompactStep) {
+        {
+            let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+            if *shown == Some(step) {
+                return;
+            }
+            *shown = Some(step);
+        }
+        let total = IndexCompactStep::ALL.len();
+        match &self.bar {
+            Some(bar) => {
+                bar.set_position(step.number());
+                bar.set_message(step.action());
+            }
+            None if self.output.stderr.format == Format::Human
+                && self.output.stderr.verbosity != Verbosity::Quiet =>
+            {
+                let line = StatusLine::new(Glyph::Clean)
+                    .value(format!("{} of {total}", step.number()))
+                    .text(" ")
+                    .text(step.action());
+                self.output.write_text(
+                    Stream::Stderr,
+                    &format!("{}{}\n", log_prefix(), line.render(self.output.stderr)),
+                );
+            }
+            None => {}
+        }
+    }
+
+    /// Clears the bar; the outcome lines follow.
+    fn finish(&self) {
+        if let Some(bar) = &self.bar {
+            bar.finish_and_clear();
+        }
+    }
 }
 
 /// Reads disk receipts, then takes one bounded status snapshot per live project. The
@@ -1013,6 +1257,7 @@ impl Report for IndexOutcome {
             }
             Self::Info(info) => info_lines(info, style),
             Self::SyncedAll(report) => report.lines(),
+            Self::CompactedAll(report) => report.lines(),
         }
     }
 
@@ -1044,6 +1289,10 @@ impl Report for IndexOutcome {
                 detail("bytes after ", *bytes_after),
             ],
             Self::SyncedAll(report) => vec![detail("documentation pages", report.pages)],
+            Self::CompactedAll(report) => vec![
+                detail("bytes before", report.bytes_before),
+                detail("bytes after ", report.bytes_after),
+            ],
             Self::Launched { .. } | Self::Info(_) => Vec::new(),
         }
     }
@@ -1378,7 +1627,9 @@ mod tests {
         assert!(matches!(
             parsed.command,
             Some(CliCommand::Index {
-                command: IndexCommand::Compact
+                command: IndexCommand::Compact {
+                    selection: IndexSelection { all: false }
+                }
             })
         ));
     }

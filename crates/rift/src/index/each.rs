@@ -11,6 +11,7 @@ use crate::style::{Format, Glyph, Output, StatusLine, Stream, Verbosity, log_pre
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IndexOperation {
     Sync,
+    Compact,
 }
 
 impl IndexOperation {
@@ -18,6 +19,7 @@ impl IndexOperation {
     const fn name(self) -> &'static str {
         match self {
             Self::Sync => "sync",
+            Self::Compact => "compaction",
         }
     }
 
@@ -25,6 +27,7 @@ impl IndexOperation {
     pub(super) const fn command(self) -> &'static str {
         match self {
             Self::Sync => "index sync",
+            Self::Compact => "index compact",
         }
     }
 }

@@ -2335,6 +2335,51 @@ fn an_index_sync_beside_a_server_runs_in_that_server() -> TestResult {
     Ok(())
 }
 
+/// `rift index compact` beside a serving server hands the compaction to that server: the
+/// command succeeds where it used to refuse the held election, prints its start line and
+/// the server's steps, reads keep answering while it runs, and the same server serves on.
+#[test]
+fn an_index_compact_beside_a_server_runs_in_that_server() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    let started = rift(root, &["server", "start"])?;
+    require_success(&started, "the server's start")?;
+    let (_, pid) = listening_facts(&stdout_of(&started))?;
+    let synced = rift(root, &["index", "sync"])?;
+    require_success(&synced, "the served sync before the compaction")?;
+
+    let compacting = std::thread::scope(|scope| {
+        let compact =
+            scope.spawn(|| rift(root, &["index", "compact"]).map_err(|error| error.to_string()));
+        let read = rift(root, &["index", "info", "--json"]);
+        (compact.join(), read)
+    });
+    let (compacted, read) = compacting;
+    let compacted = compacted.map_err(|_| "the compaction thread panicked")??;
+    require_success(&read?, "a read while the server compacts")?;
+    let stderr = String::from_utf8_lossy(&compacted.stderr);
+    assert!(
+        compacted.status.success(),
+        "the serving server runs the compaction: {}",
+        harness::bounded_tail(&stderr)
+    );
+    assert!(
+        stderr.contains("Compacting the index") && stderr.contains("4 of 4"),
+        "the command prints its start line and the server's steps: {}",
+        harness::bounded_tail(&stderr)
+    );
+    let json = rift(root, &["index", "compact", "--json"])?;
+    require_success(&json, "the second served compaction")?;
+    let document: serde_json::Value = serde_json::from_str(&stdout_of(&json))?;
+    assert_eq!(document["outcome"], "compacted", "{document}");
+    let serving = serving_document(root).ok_or("the server keeps serving")?;
+    assert_eq!(serving.pid, pid);
+    failure_window.passed();
+    Ok(())
+}
+
 /// A refused election names its outcome and the holder's process once `server.json`
 /// publishes it: a foreground start beside a published server leaves with
 /// `server_already_serving`, and its refusal names the holder's pid and address.

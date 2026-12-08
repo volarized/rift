@@ -8,6 +8,7 @@ mod global;
 mod history;
 mod http;
 mod identity;
+mod index_compact;
 pub mod index_management;
 mod index_sync;
 pub mod logs;
@@ -41,6 +42,7 @@ pub use http::{
     request_status, request_stop, serve_http, stop_stage,
 };
 pub use identity::{BuildCheckout, product_identity_of};
+pub use index_compact::{read_index_compact, request_index_compact};
 pub use index_sync::{SyncRequestFailure, read_index_sync, request_index_sync};
 pub use logs::logs_configuration;
 pub use output::OutputPolicy;

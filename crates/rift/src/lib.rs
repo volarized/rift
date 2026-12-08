@@ -556,6 +556,7 @@ fn cli_code(error: &rift_error::RiftError) -> String {
         "rift.mcp.election_already_serving" => "election_already_serving",
         "rift.cli.index_sync_failed" => "index_sync_failed",
         "rift.cli.index_operation_incomplete" => "index_operation_incomplete",
+        "rift.cli.index_compact_failed" => "index_compact_failed",
         "rift.cli.index_sync_served" => "index_sync_served",
         "rift.cli.server_already_serving" => "server_already_serving",
         "rift.cli.server_spawn_failed" | "rift.cli.server_start_exited" => "server_start_failed",
