@@ -147,7 +147,7 @@ export const traceShaders = {
     // always continue lines that arrive on the shell.
     float intakeWeight(float distance, float approachLength) {
       float joined = smoothstep(0.26, 0.8, distance / approachLength);
-      return mix(animation.y, 1.0, joined * smoothstep(0.0, 0.08, animation.y));
+      return mix(animation.y, 1.0, joined * smoothstep(0.0, 0.3, animation.y));
     }
 
     vec3 readPoint(vec2 texel) {
@@ -207,8 +207,12 @@ export const traceShaders = {
         }
         if (tailDistance >= approachLength) {
           // Past the intake a trace stays on the road and fades out with the scroll.
-          edgeFade *= (1.0 - animation.y) *
-            smoothstep(approachLength, approachLength + 2.0, tailDistance);
+          // It is gone before the sphere shows, so no line passes the sphere by.
+          edgeFade *= (1.0 - smoothstep(0.08, 0.6, animation.y)) * mix(
+            1.0,
+            smoothstep(approachLength, approachLength + 2.0, tailDistance),
+            smoothstep(0.0, 0.3, animation.y)
+          );
           point = streamPoint(samplePhase);
           next = streamPoint(samplePhase + tangentStep);
         } else {
@@ -298,7 +302,8 @@ export const strandShaders = {
       float lengthOnShell = readPath(approachSamples).w;
       float seed = traceAppearance.y;
       float trail = min(lengthOnShell, mix(0.54, 2.15, seed * seed));
-      float formed = smoothstep(0.08, 0.98, animation.y);
+      // The strokes start once the feed is in view above the sphere.
+      float formed = smoothstep(0.56, 0.98, animation.y);
       float head = min(distance, lengthOnShell);
       float tail = max(0.0, distance - trail * formed);
       if (head <= tail) {
