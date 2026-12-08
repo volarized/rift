@@ -1,29 +1,36 @@
 //! An index compaction handed to the server that serves the workspace: the route that
 //! starts one and reads how far it got, and the client calls a command makes.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Response};
 use rift_protocol::lock::{
-    IndexCompactStatus, IndexCompactStep, IndexSyncFailure, IndexSyncState, ServerLock,
+    IndexCompactStatus, IndexCompactStep, IndexJobFailure, IndexJobState, ServerLock,
 };
 
 use crate::RiftMcp;
 use crate::http::{INDEX_COMPACT_PATH, IdleTracker};
-use crate::index_sync::{SyncRequestFailure, client, read_bounded};
+use crate::index_sync::SyncRequestFailure;
+use crate::served_jobs::{JobSlots, JobStatus, json, locked, read_job, start_job};
 
-/// The latest index compaction one server ran, shared by its route handlers.
+impl JobStatus for IndexCompactStatus {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn running(&self) -> bool {
+        self.state == IndexJobState::Running
+    }
+}
+
+/// The recent index compactions one server ran, shared by its route handlers.
 #[derive(Clone)]
 pub(crate) struct ServedCompactions {
     server: RiftMcp,
     idle: Arc<IdleTracker>,
-    latest: Arc<Mutex<Option<Arc<Mutex<IndexCompactStatus>>>>>,
-}
-
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    jobs: JobSlots<IndexCompactStatus>,
 }
 
 impl ServedCompactions {
@@ -31,43 +38,28 @@ impl ServedCompactions {
         Self {
             server,
             idle,
-            latest: Arc::new(Mutex::new(None)),
+            jobs: JobSlots::new(),
         }
     }
 
     /// Starts a compaction unless one runs, and answers the status of the compaction that
     /// serves the request: the new one or the running one.
     fn start(&self) -> IndexCompactStatus {
-        let mut latest = locked(&self.latest);
-        let id = match latest.as_ref() {
-            Some(status) => {
-                let status = locked(status).clone();
-                if status.state == IndexSyncState::Running {
-                    return status;
-                }
-                status.id.saturating_add(1)
-            }
-            None => 1,
-        };
-        let status = Arc::new(Mutex::new(IndexCompactStatus {
+        let started = self.jobs.start(|id| IndexCompactStatus {
             id,
-            state: IndexSyncState::Running,
+            state: IndexJobState::Running,
             step: None,
             repository: false,
             failure: None,
-        }));
-        *latest = Some(Arc::clone(&status));
-        drop(latest);
-        let started = locked(&status).clone();
-        tokio::spawn(run(self.server.clone(), Arc::clone(&self.idle), status));
-        started
-    }
-
-    fn status(&self, id: u64) -> Option<IndexCompactStatus> {
-        locked(&self.latest)
-            .as_ref()
-            .map(|status| locked(status).clone())
-            .filter(|status| status.id == id)
+        });
+        match started {
+            Ok(status) => {
+                let first = locked(&status).clone();
+                tokio::spawn(run(self.server.clone(), Arc::clone(&self.idle), status));
+                first
+            }
+            Err(running) => running,
+        }
     }
 }
 
@@ -80,7 +72,7 @@ async fn run(server: RiftMcp, idle: Arc<IdleTracker>, status: Arc<Mutex<IndexCom
     let mut held = locked(&status);
     match result {
         Ok(repository) => {
-            held.state = IndexSyncState::Succeeded;
+            held.state = IndexJobState::Succeeded;
             held.repository = repository;
         }
         Err(error) => {
@@ -90,8 +82,8 @@ async fn run(server: RiftMcp, idle: Arc<IdleTracker>, status: Arc<Mutex<IndexCom
                 %error,
                 "the served index compaction failed"
             );
-            held.state = IndexSyncState::Failed;
-            held.failure = Some(IndexSyncFailure {
+            held.state = IndexJobState::Failed;
+            held.failure = Some(IndexJobFailure {
                 slug: error.slug().as_str().to_owned(),
                 message: error.to_string(),
             });
@@ -105,37 +97,16 @@ pub(crate) async fn start_compact(State(compactions): State<ServedCompactions>) 
     json(StatusCode::ACCEPTED, &compactions.start())
 }
 
-/// `GET /api/index/compact/{id}`: the status of compaction `id`, `404 Not Found` once a
-/// later one replaced it.
+/// `GET /api/index/compact/{id}`: the status of compaction `id`, `404 Not Found` once the
+/// server no longer retains it.
 pub(crate) async fn compact_status(
     State(compactions): State<ServedCompactions>,
     Path(id): Path<u64>,
 ) -> Response {
-    match compactions.status(id) {
+    match compactions.jobs.status(id) {
         Some(status) => json(StatusCode::OK, &status),
         None => StatusCode::NOT_FOUND.into_response(),
     }
-}
-
-fn json(status: StatusCode, document: &IndexCompactStatus) -> Response {
-    (
-        status,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        )],
-        serde_json::to_string(document).unwrap_or_default(),
-    )
-        .into_response()
-}
-
-async fn status_of(response: reqwest::Response) -> Result<IndexCompactStatus, SyncRequestFailure> {
-    let answered = response.status();
-    if !answered.is_success() {
-        return Err(SyncRequestFailure::Refused(answered));
-    }
-    let body = read_bounded(response).await?;
-    serde_json::from_slice(&body).map_err(|error| SyncRequestFailure::Unreadable(error.to_string()))
 }
 
 /// Hands an index compaction to the server `lock` records, through its authorized `POST
@@ -148,16 +119,9 @@ async fn status_of(response: reqwest::Response) -> Result<IndexCompactStatus, Sy
 pub async fn request_index_compact(
     lock: &ServerLock,
 ) -> Result<IndexCompactStatus, SyncRequestFailure> {
-    let response = client()?
-        .post(format!(
-            "http://127.0.0.1:{}{INDEX_COMPACT_PATH}",
-            lock.port
-        ))
-        .bearer_auth(&lock.token)
-        .send()
+    start_job(lock, INDEX_COMPACT_PATH, Vec::new())
         .await
-        .map_err(SyncRequestFailure::Failed)?;
-    status_of(response).await
+        .map(|(_, status)| status)
 }
 
 /// Reads the status of index compaction `id` of the server `lock` records.
@@ -170,14 +134,5 @@ pub async fn read_index_compact(
     lock: &ServerLock,
     id: u64,
 ) -> Result<IndexCompactStatus, SyncRequestFailure> {
-    let response = client()?
-        .get(format!(
-            "http://127.0.0.1:{}{INDEX_COMPACT_PATH}/{id}",
-            lock.port
-        ))
-        .bearer_auth(&lock.token)
-        .send()
-        .await
-        .map_err(SyncRequestFailure::Failed)?;
-    status_of(response).await
+    read_job(lock, INDEX_COMPACT_PATH, id).await
 }

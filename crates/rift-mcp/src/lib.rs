@@ -20,6 +20,7 @@ pub mod repository;
 mod repository_http;
 mod resource;
 pub mod schema;
+mod served_jobs;
 mod server;
 pub mod skill;
 mod skills;

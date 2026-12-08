@@ -12099,6 +12099,66 @@ done
         Ok(())
     }
 
+    /// A compaction the server runs holds the index's writer, not the publication: while it
+    /// is mid-way, a rebuild takes the publication's write lock at once and a search answers
+    /// from the publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_served_compaction_leaves_the_publication_to_rebuilds_and_reads() -> TestResult {
+        use rift_protocol::lock::IndexCompactStep;
+
+        let directory = tempfile::tempdir()?;
+        fs::create_dir_all(directory.path().join("src"))?;
+        fs::write(directory.path().join("src/lib.rs"), "pub fn beacon() {}\n")?;
+        super::hermetic_workspace(directory.path(), "")?;
+        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await?;
+        let server = RiftMcp::build_settled_with_storage(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            storage,
+            crate::identity::BuildCheckout::Unversioned,
+        )
+        .await?;
+
+        let (reached, reached_here) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let compacting = server.clone();
+        let compaction = tokio::spawn(async move {
+            // Holds the compaction inside its write, after the first merge started.
+            let hold = move |step: IndexCompactStep| {
+                if step == IndexCompactStep::Documents {
+                    // The test fails on its own bounds when either end is gone.
+                    reached.send(()).ok();
+                    released
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .recv_timeout(Duration::from_secs(30))
+                        .ok();
+                }
+            };
+            compacting.compact_served(&hold).await
+        });
+        tokio::task::spawn_blocking(move || reached_here.recv_timeout(Duration::from_secs(30)))
+            .await??;
+
+        let published = Arc::clone(&server.published);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || drop(published.blocking_write())),
+        )
+        .await
+        .map_err(|_| "a rebuild waits for the publication behind the compaction")??;
+        let answer = tokio::time::timeout(Duration::from_secs(5), run_search(&server, "beacon"))
+            .await
+            .map_err(|_| "a search waits behind the compaction")??;
+        let answer = serde_json::to_value(answer)?;
+        assert!(hit_paths(&answer).contains(&"src/lib.rs"), "{answer:#}");
+
+        release.send(())?;
+        compaction.await??;
+        Ok(())
+    }
+
     /// Stops the index supervisor and waits until every blocking operation has returned its
     /// worker permit. Cancelling the supervisor leaves a scan already on the pool running to
     /// its end, so only the returned permits say that no scan can still write a record.

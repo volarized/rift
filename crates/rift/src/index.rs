@@ -10,7 +10,7 @@ use rift_error::{RiftError, errors};
 use rift_mcp::index_management::{self, IndexInfo, IndexProgress, SyncMode};
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_protocol::lock::{
-    IndexCompactStep, IndexPhase, IndexSyncMode, IndexSyncRequest, IndexSyncState, IndexSyncStatus,
+    IndexCompactStep, IndexJobState, IndexPhase, IndexSyncMode, IndexSyncRequest, IndexSyncStatus,
     IndexSyncStep, ServerLock,
 };
 use rift_tracing::Readings;
@@ -619,7 +619,7 @@ async fn served_compact(lock: &ServerLock, progress: &CompactProgress) -> Result
         if let Some(step) = status.step {
             progress.step(step);
         }
-        if status.state != IndexSyncState::Running {
+        if status.state != IndexJobState::Running {
             break;
         }
         tokio::time::sleep(SERVED_POLL_INTERVAL).await;
@@ -696,7 +696,7 @@ impl CompactProgress {
         let total = IndexCompactStep::ALL.len();
         match &self.bar {
             Some(bar) => {
-                bar.set_position(step.number());
+                bar.set_position(u64::try_from(step.number()).unwrap_or(u64::MAX));
                 bar.set_message(step.action());
             }
             None if self.output.stderr.format == Format::Human
@@ -805,7 +805,7 @@ async fn served_sync(
     let mut reported = 0;
     let ended = loop {
         progress.observe(&status, &mut reported);
-        if status.state != IndexSyncState::Running {
+        if status.state != IndexJobState::Running {
             break status;
         }
         tokio::time::sleep(SERVED_POLL_INTERVAL).await;

@@ -116,6 +116,13 @@ and `GET /api/index/sync/{id}` reads the steps that sync passed and how it ended
 beside a running sync follows that sync, except a full one beside an initial one, which the
 server refuses until the running sync ends. The server's history lane keeps the Git
 revisions, so a sync in the server analyzes none itself.
+`/api/index/compact` serves `rift index compact` the same way: a `POST` starts a compaction,
+or answers the running one, and `GET /api/index/compact/{id}` reads the step it reached and
+how it ended. The server compacts once its preparation finished. The compaction holds no
+publication lock: its merges and its checkpoint go through the index's one writer, so a
+rebuild that ends meanwhile publishes at once and reads keep answering, while that
+rebuild's lexical commit waits for the compaction. Sync and compaction share one job runner
+that keeps the recent jobs of each kind and their statuses.
 
 <VersionBadge version="v0.0.62" />
 

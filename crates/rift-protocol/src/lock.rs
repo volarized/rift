@@ -140,15 +140,15 @@ pub struct IndexSyncRequest {
     pub max_revisions: u64,
 }
 
-/// Where a server's index sync stands.
+/// Where a server's index job, a sync or a compaction, stands.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum IndexSyncState {
-    /// The sync runs.
+pub enum IndexJobState {
+    /// The job runs.
     Running,
-    /// The sync published the workspace index.
+    /// The job ended as asked.
     Succeeded,
-    /// The sync stopped with `failure`.
+    /// The job stopped with its `failure`.
     Failed,
 }
 
@@ -164,10 +164,10 @@ pub enum IndexSyncStep {
     SourceIndexed,
 }
 
-/// Why a server's index sync failed, as the error registry names it.
+/// Why a server's index job failed, as the error registry names it.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct IndexSyncFailure {
+pub struct IndexJobFailure {
     /// The registry slug.
     pub slug: String,
     /// The registry message with its evidence.
@@ -185,7 +185,7 @@ pub struct IndexSyncStatus {
     /// Which rows the sync refreshes.
     pub mode: IndexSyncMode,
     /// Where the sync stands.
-    pub state: IndexSyncState,
+    pub state: IndexJobState,
     /// The steps the sync has passed, in order.
     pub reached: Vec<IndexSyncStep>,
     /// Symbols in the published index, once the sync succeeded.
@@ -197,7 +197,7 @@ pub struct IndexSyncStatus {
     /// Git revisions the server's history holds, once the sync succeeded.
     pub revisions: u64,
     /// Why the sync failed, present exactly when `state` is `failed`.
-    pub failure: Option<IndexSyncFailure>,
+    pub failure: Option<IndexJobFailure>,
 }
 
 /// One step of an index compaction, in the order the compaction passes them.
@@ -225,13 +225,11 @@ impl IndexCompactStep {
 
     /// The step's position among [`Self::ALL`], counted from 1.
     #[must_use]
-    pub const fn number(self) -> u64 {
-        match self {
-            Self::Repository => 1,
-            Self::Documents => 2,
-            Self::SourceText => 3,
-            Self::Checkpoint => 4,
-        }
+    pub fn number(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|step| *step == self)
+            .map_or(Self::ALL.len(), |index| index + 1)
     }
 
     /// What the step does, as a progress line reads it.
@@ -254,13 +252,13 @@ pub struct IndexCompactStatus {
     /// The compaction's id, counted from 1 within one server process.
     pub id: u64,
     /// Where the compaction stands.
-    pub state: IndexSyncState,
+    pub state: IndexJobState,
     /// The step that runs, or the last one passed once the compaction ended.
     pub step: Option<IndexCompactStep>,
     /// Whether the compaction compacted the shared repository index, once it succeeded.
     pub repository: bool,
     /// Why the compaction failed, present exactly when `state` is `failed`.
-    pub failure: Option<IndexSyncFailure>,
+    pub failure: Option<IndexJobFailure>,
 }
 
 /// Characters a minted bearer token spells: 32 random bytes as unpadded

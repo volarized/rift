@@ -235,6 +235,10 @@ impl std::fmt::Display for DatabaseName {
 /// Preparing a new file takes a few milliseconds, so a process that meets the lock
 /// takes it at most one span after the holder releases it.
 const OPEN_LOCK_POLL: Duration = Duration::from_millis(10);
+/// Most attempts a compaction's checkpoint makes while a reader keeps the log busy.
+const COMPACT_CHECKPOINT_ATTEMPTS: u32 = 50;
+/// The wait between a compaction's checkpoint attempts.
+const COMPACT_CHECKPOINT_RETRY: Duration = Duration::from_millis(100);
 
 /// Connection count, wait bounds, memory map size, and write-ahead log size limit for one
 /// database file.
@@ -615,13 +619,23 @@ impl WorkspaceDatabase {
             .await
             .map_err(|source| self.failed(source))?;
         progress(IndexCompactStep::Checkpoint);
-        let checkpoint = toasty::sql::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .column_types([Type::I64, Type::I64, Type::I64])
-            .exec(&mut access.connection)
-            .await
-            .map_err(|source| self.failed(source))?;
-        let checkpoint =
-            WalCheckpoint::from_row(&checkpoint).map_err(|source| self.failed(source))?;
+        // A reader that holds an older snapshot keeps the log from truncating; reads are
+        // short, so the checkpoint retries a bounded number of times before it refuses.
+        let mut attempts = 0;
+        let checkpoint = loop {
+            let checkpoint = toasty::sql::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .column_types([Type::I64, Type::I64, Type::I64])
+                .exec(&mut access.connection)
+                .await
+                .map_err(|source| self.failed(source))?;
+            let checkpoint =
+                WalCheckpoint::from_row(&checkpoint).map_err(|source| self.failed(source))?;
+            attempts += 1;
+            if !checkpoint.busy || attempts >= COMPACT_CHECKPOINT_ATTEMPTS {
+                break checkpoint;
+            }
+            tokio::time::sleep(COMPACT_CHECKPOINT_RETRY).await;
+        };
         if checkpoint.busy {
             return self
                 .failed(std::io::Error::new(

@@ -230,11 +230,12 @@ impl RiftMcp {
         })?
     }
 
-    /// Compacts the shared repository index and this server's workspace index between
-    /// rebuilds: after the preparation finished, holding the current publication so no
-    /// rebuild publishes under it, with the index's writes serialized through its one
-    /// writer. Readers keep answering from the publication. Answers whether the shared
-    /// repository index was compacted.
+    /// Compacts the shared repository index and this server's workspace index once the
+    /// preparation finished. The compaction holds no publication lock: its merges and its
+    /// checkpoint run in one write through the index's one writer, so a rebuild that ends
+    /// meanwhile publishes at once, and its lexical commit, which takes the same writer,
+    /// waits until the compaction ends. Reads answer from the publication throughout.
+    /// Answers whether the shared repository index was compacted.
     ///
     /// # Errors
     ///
@@ -245,7 +246,6 @@ impl RiftMcp {
         progress: &(dyn Fn(rift_protocol::lock::IndexCompactStep) + Sync),
     ) -> Result<bool, RiftError> {
         self.prepared("compact index").await?;
-        let _held = self.published.read().await;
         progress(rift_protocol::lock::IndexCompactStep::Repository);
         let root = self.root.clone();
         let repository = tokio::task::spawn_blocking(move || {
