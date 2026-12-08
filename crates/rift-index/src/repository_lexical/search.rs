@@ -217,13 +217,15 @@ impl HistoryMatch {
         &self.declaration
     }
 
-    /// The row as the newest retained commit generation that holds its identity stores it.
+    /// The newest row of the identity that matches the query, as its commit generation
+    /// stores it.
     #[must_use]
     pub const fn lexical(&self) -> &LexicalMatch {
         &self.lexical
     }
 
-    /// The Git commit id of the newest retained commit whose tree still held the row.
+    /// The Git commit id of the newest retained commit whose tree still held the
+    /// declaration, whether or not its version there matches the query.
     #[must_use]
     pub fn commit(&self) -> &str {
         &self.commit
@@ -233,19 +235,20 @@ impl HistoryMatch {
 // The scope of the served generation.
 const SCOPE: &str = "(SELECT scope FROM repo_generations WHERE id=?1)";
 
-// The first retained commit after `position` that replaces or removes the path. The row's
-// last revision is the newest retained commit before it.
-const REPLACED_AT: &str = "SELECT min(n.position) FROM repo_paths q
-    JOIN repo_commits n ON n.generation=q.generation
-    WHERE q.path=?2 AND n.position>?3 AND n.scope=(SELECT scope FROM repo_generations WHERE id=?1)";
-
 static HISTORY_QUERY: OnceLock<String> = OnceLock::new();
 
 /// The history query. Matching rows are scored by the history index alone, and the newest
 /// row of each identity stands for it. The served check then runs once per identity: the
 /// served file of each matched path is found through the path index, so no tree is
 /// scanned, and a query that matches no history row reads nothing else. The best `?4`
-/// rows are returned.
+/// rows are kept.
+///
+/// For each kept row the query then walks the retained commits that wrote its path, from
+/// the row's own commit on. The newest of them whose version holds the identity is the
+/// last version of the declaration, whether or not that version matches the query. The
+/// first later commit that wrote the path replaced or removed it, and its position is the
+/// last column. That walk reads only the kept rows' paths, through the path and commit
+/// generation indexes.
 fn history_query() -> String {
     let weights = crate::lexical::rank_weights();
     let mut sql = format!(
@@ -284,12 +287,30 @@ fn history_query() -> String {
                 JOIN repo_paths p ON p.path=n.path
                 JOIN ancestors a ON a.id=p.generation
             ) WHERE nearest=1 AND lexical IS NOT NULL
+        ), kept AS MATERIALIZED (
+            SELECT n.* FROM newest n WHERE NOT EXISTS(
+                SELECT 1 FROM served s
+                JOIN repo_lexical_documents c ON c.projection=s.lexical AND c.identity=n.identity
+                WHERE s.path=n.path)
+            ORDER BY n.rank,n.identity LIMIT ?4
+        ), written AS MATERIALIZED (
+            SELECT k.identity,w.position,EXISTS(
+                SELECT 1 FROM repo_history_versions v
+                JOIN repo_history_documents d ON d.version=v.id
+                WHERE v.generation=p.generation AND v.path=p.path AND d.identity=k.identity
+            ) AS holds
+            FROM kept k
+            JOIN repo_paths p ON p.path=k.path
+            JOIN repo_commits w ON w.generation=p.generation
+            WHERE w.scope={SCOPE} AND w.position>k.position
         )
-        SELECT n.* FROM newest n WHERE NOT EXISTS(
-            SELECT 1 FROM served s
-            JOIN repo_lexical_documents c ON c.projection=s.lexical AND c.identity=n.identity
-            WHERE s.path=n.path)
-        ORDER BY n.rank,n.identity LIMIT ?4"
+        SELECT k.*,(
+            SELECT min(r.position) FROM written r WHERE r.identity=k.identity
+            AND r.position>coalesce((
+                SELECT max(h.position) FROM written h WHERE h.identity=k.identity AND h.holds
+            ),k.position)
+        ) AS replaced
+        FROM kept k ORDER BY k.rank,k.identity"
     );
     sql
 }
@@ -298,10 +319,12 @@ impl RepositoryRead {
     /// Ranks symbol rows that retained commit generations hold and this snapshot does not
     /// serve, best first, at most `limit` of them.
     ///
-    /// Rows group by identity, and the row of the newest generation that published it
-    /// stands for the group. An identity this snapshot serves is left out. Each answer
-    /// names the newest retained commit whose tree still held that row. The grouping and
-    /// the limit run in the store, so a search reads at most `limit` rows out of it.
+    /// Matching rows group by identity, and the row of the newest generation that
+    /// published one stands for the group. An identity this snapshot serves is left out.
+    /// Each answer names the newest retained commit whose tree still held the
+    /// declaration, whether or not that version matches the query. The grouping, the limit
+    /// and the last revision run in the store, so a search reads at most `limit` rows out
+    /// of it.
     ///
     /// # Errors
     /// Returns an error for an unreadable index or invalid full-text expression.
@@ -334,6 +357,7 @@ impl RepositoryRead {
                             }
                         }
                         let column = 7 + SearchableField::ALL.len();
+                        let replaced = row.as_ref().column_count() - 1;
                         Ok((
                             Hit {
                                 record: metadata(row)?,
@@ -341,7 +365,7 @@ impl RepositoryRead {
                                 fields,
                                 members: 0,
                             },
-                            row.get::<_, i64>(column)?,
+                            row.get::<_, Option<i64>>(replaced)?,
                             row.get::<_, i64>(column + 1)?,
                             stored_declaration(row, column + 2)?,
                         ))
@@ -358,15 +382,10 @@ impl RepositoryRead {
                 ))?
                 .query_map([self.generation()], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
-            let mut replaced_at = db.prepare_cached(REPLACED_AT)?;
             kept.into_iter()
-                .map(|(hit, position, generation, declaration)| {
-                    let next: Option<i64> = replaced_at.query_row(
-                        params![self.generation(), hit.record.path, position],
-                        |row| row.get(0),
-                    )?;
-                    let before =
-                        retained.partition_point(|(held, _)| next.is_none_or(|next| *held < next));
+                .map(|(hit, replaced, generation, declaration)| {
+                    let before = retained
+                        .partition_point(|(held, _)| replaced.is_none_or(|next| *held < next));
                     let commit = before
                         .checked_sub(1)
                         .and_then(|last| retained.get(last))

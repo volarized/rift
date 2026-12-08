@@ -687,6 +687,76 @@ mod tests {
     }
 
     #[test]
+    fn a_match_on_older_wording_names_the_last_revision_that_held_the_declaration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_ranking::{ParsedQuery, QueryPhase};
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root);
+        let write = |text: &str| -> std::io::Result<()> {
+            std::fs::write(root.join("lib.rs"), text)?;
+            settle(root, &["lib.rs"])
+        };
+        write("/// Polishes the obsidian lantern.\npub fn lantern_glow() {}\npub fn kept() {}\n")?;
+        std::fs::write(root.join("other.rs"), "pub fn other() {}\n")?;
+        settle(root, &["other.rs"])?;
+        commit_all(root, "first");
+        write("/// Brightens the copper beacon.\npub fn lantern_glow() {}\npub fn kept() {}\n")?;
+        commit_all(root, "reword");
+        std::fs::write(
+            root.join("other.rs"),
+            "pub fn other() {}\npub fn more() {}\n",
+        )?;
+        settle(root, &["other.rs"])?;
+        commit_all(root, "unrelated");
+        let held = Repository::open(root)?.resolve("HEAD")?.commit_id();
+        write("pub fn kept() {}\n")?;
+        commit_all(root, "remove");
+        let visibility = SourceVisibility::default();
+        let index = WorkspaceIndex::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &visibility,
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        let bounds = crate::repository_generation::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+            units_max: 100_000,
+        };
+        assert!(index.publish_repository_generation(
+            "policy",
+            bounds,
+            false,
+            None,
+            (&visibility, 4),
+            &|| false
+        )?);
+        let view = WorkspaceContentCache::default()
+            .for_workspace(root)?
+            .repository_view(&SymbolNamespace::Local, "policy")?
+            .expect("versioned root");
+        index.fill_commit_history(&view, (65_536, None), &|| false)?;
+        let read = view
+            .pin_revision(&index.tree_revision())?
+            .expect("served generation");
+        // Only the first version matches. The reworded version still held the function
+        // until the commit that removed it, so the last revision is the commit before.
+        let hits = read.search_history(
+            &ParsedQuery::parse("obsidian")?,
+            QueryPhase::Broad,
+            None,
+            10,
+        )?;
+        let glow = hits
+            .iter()
+            .find(|hit| hit.declaration().name() == "lantern_glow")
+            .expect("the older wording answers");
+        assert_eq!(glow.commit(), held);
+        Ok(())
+    }
+
+    #[test]
     fn a_waiting_commit_seed_selects_the_new_default_after_its_peer_releases()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::cell::Cell;
