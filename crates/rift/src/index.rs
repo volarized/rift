@@ -1384,7 +1384,10 @@ impl Report for IndexOutcome {
         if let Self::Info(info) = self
             && let Some(paths) = document["paths"].as_array_mut()
         {
-            for (path, total) in paths.iter_mut().zip(info.row_totals()) {
+            for ((path, row), total) in paths.iter_mut().zip(&info.paths).zip(info.row_totals()) {
+                let (symbols, edges) = row.counts();
+                path["symbols"] = symbols.into();
+                path["edges"] = edges.into();
                 path["total_bytes"] = total.bytes.into();
                 path["total_symbols"] = total.symbols.into();
                 path["total_edges"] = total.edges.into();
@@ -1441,7 +1444,7 @@ impl InfoReport {
 
     fn row_totals(&self) -> Vec<RowTotals> {
         let parents = self.parents();
-        let mut totals: Vec<_> = self
+        let own: Vec<_> = self
             .paths
             .iter()
             .map(|row| {
@@ -1453,13 +1456,8 @@ impl InfoReport {
                 }
             })
             .collect();
-        for (index, row) in self.paths.iter().enumerate() {
-            let (symbols, edges) = row.counts();
-            let own = RowTotals {
-                bytes: row.bytes,
-                symbols,
-                edges,
-            };
+        let mut totals = own.clone();
+        for (index, own) in own.into_iter().enumerate() {
             let mut parent = parents[index];
             while let Some(index) = parent {
                 totals[index].add(own);
@@ -2303,6 +2301,15 @@ mod tests {
                 "|- tools | 2.3 MB | 120 symbols, edges unknown | preparing 512/2944 files, 38 files/s, ~1m 04s",
             ]
         );
+        let document = info.json();
+        assert_eq!(document["paths"][0]["symbols"], 48_210);
+        assert_eq!(document["paths"][0]["edges"], 9_312);
+        assert_eq!(document["paths"][0]["total_symbols"], 49_534);
+        assert_eq!(document["paths"][0]["total_edges"], serde_json::Value::Null);
+        assert_eq!(document["paths"][2]["symbols"], 120);
+        assert_eq!(document["paths"][2]["edges"], serde_json::Value::Null);
+        assert_eq!(document["paths"][2]["total_symbols"], 120);
+        assert_eq!(document["paths"][2]["total_edges"], serde_json::Value::Null);
     }
 
     #[test]

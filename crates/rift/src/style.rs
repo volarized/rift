@@ -1034,17 +1034,21 @@ pub(crate) fn size(bytes: u64) -> String {
 
 /// A table size rounded from bytes to exactly one decimal digit in decimal units.
 pub(crate) fn table_size(bytes: u64) -> String {
+    let round = |divisor| {
+        let tenths = bytes / (divisor / 10);
+        tenths + u64::from(bytes % (divisor / 10) >= divisor / 20)
+    };
     let mut divisor = 1_000_000_u64;
     let mut unit = "MB";
+    let mut rounded = round(divisor);
     for next in ["GB", "TB", "PB", "EB"] {
-        if bytes / divisor < 1000 {
+        if rounded < 10_000 {
             break;
         }
         divisor *= 1000;
         unit = next;
+        rounded = round(divisor);
     }
-    let tenths = bytes / (divisor / 10);
-    let rounded = tenths + u64::from(bytes % (divisor / 10) >= divisor / 20);
     format!("{}.{} {unit}", rounded / 10, rounded % 10)
 }
 
@@ -1663,6 +1667,8 @@ mod tests {
         assert!(plain.iter().all(|line| !line.ends_with(' ')));
         assert_eq!(super::table_size(0), "0.0 MB");
         assert_eq!(super::table_size(123_456), "0.1 MB");
+        assert_eq!(super::table_size(999_960_000), "1.0 GB");
+        assert_eq!(super::table_size(999_999_999_999), "1.0 TB");
         assert_eq!(super::table_size(1_960_000_000), "2.0 GB");
         assert_eq!(super::table_size(1_949_999_999), "1.9 GB");
         assert_eq!(super::table_size(1_950_000_000), "2.0 GB");

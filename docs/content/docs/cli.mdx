@@ -48,6 +48,7 @@ total is unknown if any member of that subtree has an unknown value for that col
 shows unknown values as an em dash. Table sizes use decimal units rounded to one decimal.
 JSON keeps each path's own `bytes`, `symbols`, and `edges` and adds `total_bytes`, `total_symbols`,
 and `total_edges` for its subtree. Unknown JSON counts are `null`.
+While a sync runs, table and JSON counts use the live counts collected so far.
 
 The command reads the status of each row's running server once, all rows at the same time. While a
 server indexes, the row shows the phase, its file progress, the server's recent rate, and the time

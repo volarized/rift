@@ -390,7 +390,7 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
     let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
     let rows = info["paths"].as_array().ok_or("project rows")?;
     assert_eq!(rows.len(), 3, "{info}");
-    for (row, (symbols, edges)) in rows.iter().zip([(5, 10), (7, 14), (11, 22)]) {
+    for (row, (symbols, edges)) in rows.iter().zip([(5, 10), (7, 14), (48_210, 9_312)]) {
         assert_eq!(row["symbols"], symbols, "{info}");
         assert_eq!(row["edges"], edges, "{info}");
     }
