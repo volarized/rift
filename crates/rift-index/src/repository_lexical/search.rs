@@ -146,14 +146,70 @@ impl RepositoryRead {
     }
 }
 
+/// The declaration a symbol row names, as the row stored it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryDeclaration {
+    language: rift_core::Language,
+    exact_kind: rift_core::ExactKind,
+    name: String,
+    qualified_name: String,
+    range: std::ops::Range<u64>,
+}
+
+impl HistoryDeclaration {
+    /// The language the declaration is written in.
+    #[must_use]
+    pub const fn language(&self) -> &rift_core::Language {
+        &self.language
+    }
+
+    /// The kind the language names the declaration with.
+    #[must_use]
+    pub const fn exact_kind(&self) -> &rift_core::ExactKind {
+        &self.exact_kind
+    }
+
+    /// The declaration's own name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The declaration's qualified name.
+    #[must_use]
+    pub fn qualified_name(&self) -> &str {
+        &self.qualified_name
+    }
+
+    /// The declaration's byte range in its file.
+    #[must_use]
+    pub const fn range(&self) -> &std::ops::Range<u64> {
+        &self.range
+    }
+}
+
 /// One lexical row that a retained commit generation holds and the served generation does not.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryMatch {
     lexical: LexicalMatch,
     commit: String,
+    generation: i64,
+    declaration: Option<HistoryDeclaration>,
 }
 
 impl HistoryMatch {
+    /// The newest retained commit generation whose tree still held the row.
+    #[must_use]
+    pub const fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    /// The declaration a symbol row names, or `None` for a file row.
+    #[must_use]
+    pub const fn declaration(&self) -> Option<&HistoryDeclaration> {
+        self.declaration.as_ref()
+    }
+
     /// The row as the newest retained commit generation that holds its identity stores it.
     #[must_use]
     pub const fn lexical(&self) -> &LexicalMatch {
@@ -190,7 +246,7 @@ const LAST_REVISION: &str = "WITH retained AS MATERIALIZED (
     JOIN repo_generations g ON g.id=c.generation
     WHERE c.scope=(SELECT scope FROM repo_generations WHERE id=?1)
 )
-SELECT r.git_commit FROM retained r WHERE r.position>=?3
+SELECT r.git_commit,r.id FROM retained r WHERE r.position>=?3
     AND NOT EXISTS(SELECT 1 FROM repo_paths q JOIN retained n ON n.id=q.generation
         WHERE q.path=?2 AND n.position>?3 AND n.position<=r.position)
     ORDER BY r.position DESC LIMIT 1";
@@ -225,7 +281,7 @@ impl RepositoryRead {
             let _ = write!(sql, ",bm25(repo_lexical_fts,{isolated})");
         }
         sql.push_str(
-            ",held.position
+            ",held.position,d.language,d.exact_kind,d.name,d.qualified_name,d.start,d.end
             FROM repo_lexical_fts
             CROSS JOIN repo_lexical_documents d
             CROSS JOIN held
@@ -257,20 +313,21 @@ impl RepositoryRead {
                             members: 0,
                         },
                         row.get::<_, i64>(column)?,
+                        stored_declaration(row, column + 1)?,
                     ))
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()
         })?;
-        let mut newest = HashMap::<String, (Hit, i64)>::new();
-        for (hit, position) in rows {
+        let mut newest = HashMap::<String, (Hit, i64, Option<HistoryDeclaration>)>::new();
+        for (hit, position, declaration) in rows {
             match newest.entry(hit.record.identity.clone()) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert((hit, position));
+                    entry.insert((hit, position, declaration));
                 }
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     if position > entry.get().1 {
-                        entry.insert((hit, position));
+                        entry.insert((hit, position, declaration));
                     }
                 }
             }
@@ -285,24 +342,54 @@ impl RepositoryRead {
         let commits = self.read("read last history revisions", |db| {
             let mut stmt = db.prepare_cached(LAST_REVISION)?;
             kept.iter()
-                .map(|(hit, position)| {
+                .map(|(hit, position, _)| {
                     stmt.query_row(
                         params![self.generation(), hit.record.path, position],
-                        |row| row.get::<_, String>(0),
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
                     )
                 })
                 .collect::<rusqlite::Result<Vec<_>>>()
         })?;
         kept.into_iter()
             .zip(commits)
-            .map(|((hit, _), commit)| {
+            .map(|((hit, _, declaration), (commit, generation))| {
                 Ok(HistoryMatch {
                     lexical: repository_lexical_match(&hit.record, hit.rank, hit.fields)?,
                     commit,
+                    generation,
+                    declaration,
                 })
             })
             .collect()
     }
+}
+
+/// The declaration facts a symbol row stores from column `first` on, or `None` for a row
+/// that stores none.
+fn stored_declaration(
+    row: &rusqlite::Row<'_>,
+    first: usize,
+) -> rusqlite::Result<Option<HistoryDeclaration>> {
+    let Some(language) = row.get::<_, Option<String>>(first)? else {
+        return Ok(None);
+    };
+    let language = serde_json::from_str(&language).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            first,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })?;
+    let offset = |column: usize| {
+        u64::try_from(row.get::<_, i64>(column)?).map_err(|_| rusqlite::Error::InvalidQuery)
+    };
+    Ok(Some(HistoryDeclaration {
+        language,
+        exact_kind: rift_core::ExactKind(row.get(first + 1)?),
+        name: row.get(first + 2)?,
+        qualified_name: row.get(first + 3)?,
+        range: offset(first + 4)?..offset(first + 5)?,
+    }))
 }
 
 fn count_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<u64> {

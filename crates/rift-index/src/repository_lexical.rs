@@ -3,7 +3,7 @@
 mod pattern;
 mod search;
 
-pub use search::HistoryMatch;
+pub use search::{HistoryDeclaration, HistoryMatch};
 
 use crate::lexical::RepositoryLexicalRecord;
 use rusqlite::{CachedStatement, Connection, Transaction, params};

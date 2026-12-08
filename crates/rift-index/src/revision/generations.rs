@@ -414,12 +414,26 @@ mod tests {
         let hits = read.search_history(&query, QueryPhase::Broad, None, 10)?;
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|hit| hit.commit() == base));
-        assert!(hits.iter().any(|hit| {
-            hit.lexical()
-                .identity()
-                .as_str()
-                .contains("vanished_beacon")
-        }));
+        let beacon = hits
+            .iter()
+            .find(|hit| {
+                hit.lexical()
+                    .identity()
+                    .as_str()
+                    .contains("vanished_beacon")
+            })
+            .expect("the removed declaration answers");
+        let declaration = beacon
+            .declaration()
+            .expect("a symbol row keeps its declaration");
+        assert_eq!(declaration.name(), "vanished_beacon");
+        assert_eq!(declaration.exact_kind().0, "function");
+        assert_eq!(declaration.language().identity_segment(), "rust");
+        assert_eq!(declaration.range(), &(0..27));
+        let kept = view
+            .file(beacon.generation(), beacon.lexical().path())?
+            .expect("the kept commit holds the file");
+        assert!(kept.source.starts_with("pub fn vanished_beacon() {}"));
         assert_eq!(
             index.fill_commit_history(&view, (65_536, None), &|| false)?,
             HistoryFill::default()

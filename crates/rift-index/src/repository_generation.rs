@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use sha2::{Digest as _, Sha256};
 
 use crate::repository_content::{RepositoryContent, storage_error};
-pub use crate::repository_lexical::HistoryMatch;
+pub use crate::repository_lexical::{HistoryDeclaration, HistoryMatch};
 pub use pinned::RepositoryRead;
 pub(crate) use schema::{compact, initialize, release_unreferenced, retire};
 
