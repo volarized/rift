@@ -154,6 +154,66 @@ impl OutputStyle {
     }
 }
 
+/// Terminal programs, as `TERM_PROGRAM` names them, known to open OSC 8 hyperlinks.
+const HYPERLINK_TERM_PROGRAMS: [&str; 6] = [
+    "iTerm.app",
+    "WezTerm",
+    "vscode",
+    "ghostty",
+    "Hyper",
+    "terminology",
+];
+
+/// Terminal types, as `TERM` names them, known to open OSC 8 hyperlinks.
+const HYPERLINK_TERMS: [&str; 3] = ["xterm-kitty", "alacritty", "alacritty-direct"];
+
+/// First VTE version that opens OSC 8 hyperlinks, as `VTE_VERSION` spells it.
+const HYPERLINK_VTE_VERSION_MIN: u32 = 5000;
+
+impl OutputStyle {
+    /// Whether a link renders as an OSC 8 hyperlink rather than its URL in parentheses.
+    ///
+    /// Hyperlinks need color, because a stream without color strips every escape and would
+    /// drop the URL with it. `FORCE_HYPERLINK` set to anything but `0` turns them on, and
+    /// set to `0` turns them off. Otherwise they need a watched terminal that is known to
+    /// open them: Windows Terminal, a VTE 0.50 or later, Konsole, `DomTerm`, or one named by
+    /// `TERM_PROGRAM` or `TERM`. Inside tmux or screen (`TMUX`, `STY`, or a `TERM` starting
+    /// with `screen` or `tmux`) they stay off, since those drop the link by default even when
+    /// the outer terminal's variables carry over. Any other terminal shows the URL.
+    pub(crate) fn hyperlinks(self, lookup: impl Fn(&str) -> Option<OsString>) -> bool {
+        if !self.color {
+            return false;
+        }
+        if let Some(forced) = lookup("FORCE_HYPERLINK") {
+            return forced != "0";
+        }
+        let multiplexed = lookup("TMUX").is_some()
+            || lookup("STY").is_some()
+            || lookup("TERM").is_some_and(|term| {
+                let term = term.to_string_lossy();
+                term.starts_with("screen") || term.starts_with("tmux")
+            });
+        if multiplexed {
+            return false;
+        }
+        let named = |name: &str, known: &[&str]| {
+            lookup(name).is_some_and(|value| known.iter().any(|known| value == *known))
+        };
+        self.terminal
+            && (lookup("WT_SESSION").is_some()
+                || lookup("KONSOLE_VERSION").is_some()
+                || lookup("DOMTERM").is_some()
+                || lookup("VTE_VERSION").is_some_and(|version| {
+                    version
+                        .to_str()
+                        .and_then(|version| version.parse::<u32>().ok())
+                        .is_some_and(|version| version >= HYPERLINK_VTE_VERSION_MIN)
+                })
+                || named("TERM_PROGRAM", &HYPERLINK_TERM_PROGRAMS)
+                || named("TERM", &HYPERLINK_TERMS))
+    }
+}
+
 /// Uses finished, unpadded lines when the terminal width cannot be measured.
 pub(crate) fn with_terminal_width(mut output: OutputStyle, width: Option<u16>) -> OutputStyle {
     output.width = width.filter(|width| *width > 0).map(usize::from);
@@ -411,6 +471,19 @@ impl StatusLine {
     #[must_use]
     pub(crate) fn styled(self, role: Role, text: impl Into<String>) -> Self {
         self.span(text, Some(role))
+    }
+
+    /// Appends `text` linking to `url` in the role the glyph gives its text: an OSC 8
+    /// hyperlink when `hyperlink` holds, otherwise `text` followed by the URL in parentheses,
+    /// so the link survives where the terminal cannot open it.
+    #[must_use]
+    pub(crate) fn link(self, text: &str, url: &str, hyperlink: bool) -> Self {
+        let linked = if hyperlink {
+            format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
+        } else {
+            format!("{text} ({url})")
+        };
+        self.text(linked)
     }
 
     /// Appends text with no role.
@@ -850,6 +923,109 @@ mod tests {
             platform,
             environment(pairs),
         )
+    }
+
+    #[test]
+    fn hyperlinks_need_color_and_a_known_terminal() {
+        // (choice, terminal, environment, hyperlinks)
+        type Case<'pair> = (ColorChoice, bool, Vec<(&'pair str, &'pair str)>, bool);
+        let iterm = ("TERM_PROGRAM", "iTerm.app");
+        let cases: Vec<Case<'_>> = vec![
+            (ColorChoice::Auto, true, vec![iterm], true),
+            (
+                ColorChoice::Auto,
+                true,
+                vec![("TERM_PROGRAM", "Apple_Terminal")],
+                false,
+            ),
+            (ColorChoice::Auto, true, vec![], false),
+            (ColorChoice::Auto, true, vec![("WT_SESSION", "1")], true),
+            (ColorChoice::Auto, true, vec![("TERM", "xterm-kitty")], true),
+            (ColorChoice::Auto, true, vec![("VTE_VERSION", "6003")], true),
+            (
+                ColorChoice::Auto,
+                true,
+                vec![("VTE_VERSION", "4802")],
+                false,
+            ),
+            (
+                ColorChoice::Auto,
+                true,
+                vec![iterm, ("NO_COLOR", "1")],
+                false,
+            ),
+            (ColorChoice::Never, true, vec![iterm], false),
+            (ColorChoice::Auto, true, vec![iterm, ("CI", "true")], false),
+            (ColorChoice::Always, false, vec![iterm], false),
+            (
+                ColorChoice::Always,
+                false,
+                vec![("FORCE_HYPERLINK", "1")],
+                true,
+            ),
+            (
+                ColorChoice::Auto,
+                true,
+                vec![iterm, ("FORCE_HYPERLINK", "0")],
+                false,
+            ),
+            (
+                ColorChoice::Never,
+                true,
+                vec![("FORCE_HYPERLINK", "1")],
+                false,
+            ),
+            (
+                ColorChoice::Auto,
+                true,
+                vec![iterm, ("TMUX", "/tmp/tmux-1/default,1,0")],
+                false,
+            ),
+            (
+                ColorChoice::Auto,
+                true,
+                vec![("WT_SESSION", "1"), ("STY", "1.pts-0")],
+                false,
+            ),
+            (
+                ColorChoice::Auto,
+                true,
+                vec![iterm, ("TERM", "screen-256color")],
+                false,
+            ),
+            (
+                ColorChoice::Auto,
+                true,
+                vec![iterm, ("TERM", "tmux-256color")],
+                false,
+            ),
+            (
+                ColorChoice::Auto,
+                true,
+                vec![iterm, ("TMUX", "1"), ("FORCE_HYPERLINK", "1")],
+                true,
+            ),
+        ];
+        for (choice, terminal, pairs, expected) in cases {
+            let style = decide(choice, terminal, &pairs);
+            assert_eq!(
+                style.hyperlinks(environment(&pairs)),
+                expected,
+                "{choice:?} terminal={terminal} {pairs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_keeps_its_url_without_hyperlinks() {
+        let line = StatusLine::new(Glyph::Hint).link("here", "https://example.com/a", false);
+        assert_eq!(line.words(), "here (https://example.com/a)");
+        let line = StatusLine::new(Glyph::Hint).link("here", "https://example.com/a", true);
+        assert_eq!(
+            line.words(),
+            "\x1b]8;;https://example.com/a\x1b\\here\x1b]8;;\x1b\\"
+        );
+        assert_eq!(line.spans()[0].role, Some(Role::Muted));
     }
 
     #[test]

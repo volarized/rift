@@ -532,7 +532,7 @@ fn report(output: &Output, path: &str, outcome: &CliOutcome) {
         CliOutcome::Config(outcome) => output.report(path, outcome),
         CliOutcome::Index(outcome) => output.report(path, outcome),
         CliOutcome::Server(outcome) => output.report(path, outcome),
-        CliOutcome::Update(outcome) => output.report(path, outcome),
+        CliOutcome::Update(run) => run.report(output, path),
         CliOutcome::Install(outcome) => output.report(path, outcome),
     }
 }
@@ -641,7 +641,7 @@ enum CliOutcome {
     Config(config::ConfigOutcome),
     Index(index::IndexOutcome),
     Server(server::ServerOutcome),
-    Update(update::UpdateOutcome),
+    Update(update::UpdateRun),
     Install(install::InstallOutcome),
 }
 
