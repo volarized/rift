@@ -526,6 +526,7 @@ async fn sync_index(
     ))
     .await;
     ticker.abort();
+    let _ = ticker.await;
     let result = result.map_err(|error| served_refusal(root, error))?;
     let revisions = u64::try_from(result.revisions_written).unwrap_or(u64::MAX);
     let pages = progress.finish();
@@ -813,6 +814,7 @@ async fn served_sync(
             Ok(status) => status,
             Err(failure) => {
                 ticker.abort();
+                let _ = ticker.await;
                 return errors::cli::index_sync_failed()
                     .detail(format!(
                         "the server stopped answering before the sync ended: {failure}"
@@ -822,6 +824,7 @@ async fn served_sync(
         };
     };
     ticker.abort();
+    let _ = ticker.await;
     if let Some(failure) = ended.failure {
         return errors::cli::index_sync_failed()
             .server_slug(failure.slug)
