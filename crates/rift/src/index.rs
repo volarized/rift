@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rift_error::{RiftError, errors};
 use rift_mcp::index_management::{
     self, IndexInfo, IndexProgress, SyncMode, SyncWarning, SyncWarningKind,
@@ -817,10 +817,11 @@ async fn prune_index(
 
 /// The start line of a long index command and its step under it: a bar reading `N of X`
 /// and the step's action, redrawn in place on a terminal, or one timestamped line per step
-/// where it cannot redraw. Nothing under `--quiet` or `--json`.
+/// where it cannot redraw. Nothing under `--quiet` or `--json`. While it shows, stderr
+/// records route around it as around a sync's stage lines.
 struct StepProgress {
     output: Output,
-    bar: Option<ProgressBar>,
+    drawn: Option<(MultiProgress, ProgressBar)>,
     shown: Mutex<Option<(usize, usize)>>,
 }
 
@@ -841,21 +842,38 @@ impl StepProgress {
                 &format!("{prefix}{}\n", line.render(output.stderr)),
             );
         }
-        let bar = (shows && output.stderr.redraw).then(|| {
-            let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr())
-                .with_style(
-                    ProgressStyle::with_template("   {bar:20} {pos} of {len} {wide_msg}")
-                        .unwrap_or_else(|_| ProgressStyle::default_bar()),
-                )
-                .with_message("waiting for the index...");
+        let drawn = (shows && output.stderr.redraw).then(|| {
+            let terminal = MultiProgress::with_draw_target(status_target());
+            let bar = terminal.add(
+                ProgressBar::no_length()
+                    .with_style(
+                        ProgressStyle::with_template("   {bar:20} {pos} of {len} {wide_msg}")
+                            .unwrap_or_else(|_| ProgressStyle::default_bar()),
+                    )
+                    .with_message("waiting for the index..."),
+            );
             bar.enable_steady_tick(SPINNER_TICK);
-            bar
+            (terminal, bar)
         });
+        if shows {
+            let records = if output.stderr.verbosity == Verbosity::Verbose {
+                BlockRecords::Suspend
+            } else {
+                BlockRecords::Hold
+            };
+            begin_status_block(drawn.as_ref().map(|(terminal, _)| terminal), records);
+        }
         Self {
             output,
-            bar,
+            drawn,
             shown: Mutex::new(None),
         }
+    }
+
+    /// Whether the start line and steps print at all.
+    fn shows(&self) -> bool {
+        self.output.stderr.format == Format::Human
+            && self.output.stderr.verbosity != Verbosity::Quiet
     }
 
     /// Shows a compaction step.
@@ -872,15 +890,13 @@ impl StepProgress {
             }
             *shown = Some((number, total));
         }
-        match &self.bar {
-            Some(bar) => {
+        match &self.drawn {
+            Some((_, bar)) => {
                 bar.set_length(u64::try_from(total).unwrap_or(u64::MAX));
                 bar.set_position(u64::try_from(number).unwrap_or(u64::MAX));
                 bar.set_message(action.to_owned());
             }
-            None if self.output.stderr.format == Format::Human
-                && self.output.stderr.verbosity != Verbosity::Quiet =>
-            {
+            None if self.shows() => {
                 let line = StatusLine::new(Glyph::Clean)
                     .value(format!("{number} of {total}"))
                     .text(" ")
@@ -896,8 +912,17 @@ impl StepProgress {
 
     /// Clears the bar; the outcome lines follow.
     fn finish(&self) {
-        if let Some(bar) = &self.bar {
+        if let Some((_, bar)) = &self.drawn {
             bar.finish_and_clear();
+        }
+    }
+}
+
+impl Drop for StepProgress {
+    /// Hands stderr records back to the plain stream, as a sync's stage lines do.
+    fn drop(&mut self) {
+        if self.shows() {
+            end_status_block();
         }
     }
 }
