@@ -12,8 +12,8 @@ use rift_protocol::configuration::{
     CONFIGURATION_FILE_BYTES_MAX, EmbeddedEngine, LspPackageManager, WorkspaceConfiguration,
 };
 use rift_protocol::map::{
-    MAP_RECOMMENDATION_COMMAND_CHARS_MAX, MAP_RECOMMENDATION_ROOT_CHARS_MAX,
-    MAP_RECOMMENDATIONS_MAX,
+    MAP_RECOMMENDATION_COMMAND_CHARS_MAX, MAP_RECOMMENDATION_COMMANDS_MAX,
+    MAP_RECOMMENDATION_ROOT_CHARS_MAX, MAP_RECOMMENDATIONS_MAX,
 };
 use rift_protocol::read::SearchScope;
 
@@ -83,14 +83,19 @@ impl LspRecommendationStatus {
     /// `rift config set` commands that select it. Empty when nothing is to change.
     #[must_use]
     pub fn steps(&self) -> Vec<&str> {
-        let install = match self {
-            Self::Missing { install, .. } => Some(install.as_str()),
-            _ => None,
-        };
-        install
+        self.install()
             .into_iter()
             .chain(self.commands().iter().map(String::as_str))
             .collect()
+    }
+
+    /// The command that installs a missing server, run before [`Self::commands`].
+    #[must_use]
+    pub fn install(&self) -> Option<&str> {
+        match self {
+            Self::Missing { install, .. } => Some(install),
+            _ => None,
+        }
     }
 
     /// The `rift config set` commands, one per property, that apply the recommendation. Empty
@@ -762,7 +767,7 @@ fn append_pending(
                 let (property, value) = selected.lsp();
                 let folder = directory
                     .as_deref()
-                    .map(|directory| quote(&format!("--path={}", written_folder(root, directory))));
+                    .map(|directory| flag("--path", &written_folder(root, directory)));
                 let commands = commands(&item.language, target, property, &value)
                     .into_iter()
                     .map(|command| match &folder {
@@ -937,7 +942,7 @@ enum Outcome {
 /// without a root is refused.
 fn commands(language: &str, target: Target<'_>, property: LspProperty, value: &str) -> Vec<String> {
     let key = property.key();
-    let mut writes = Vec::with_capacity(2);
+    let mut writes = Vec::with_capacity(MAP_RECOMMENDATION_COMMANDS_MAX);
     let lsp = match target {
         Target::Project => format!("languages.{language}.lsp.{key}"),
         Target::Profile { name } => format!("profiles.{name}.languages.{language}.lsp.{key}"),
@@ -1001,16 +1006,42 @@ fn slash(path: &Path) -> String {
     }
 }
 
-/// One shell word: as written when it holds only characters no supported shell treats
-/// specially, else quoted for this operating system's shell.
-fn quote(value: &str) -> String {
-    let plain = !value.is_empty()
+/// Whether `value` passes through POSIX sh, zsh, and PowerShell unchanged as a bare word:
+/// ASCII letters, digits, and `_-./:=` only, and no leading `=` (zsh expands it to a command
+/// path), `-` (PowerShell 5.1 splits such a word at `.`), or `~` (sh expands it to a home
+/// folder).
+fn plain(value: &str) -> bool {
+    !value.starts_with(['=', '-', '~'])
+        && !value.is_empty()
         && value
             .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "_-./:=".contains(character));
-    if plain {
+            .all(|character| character.is_ascii_alphanumeric() || "_-./:=".contains(character))
+}
+
+/// One shell word for a value: as written when it is [`plain`], else quoted for this
+/// operating system's shell.
+fn quote(value: &str) -> String {
+    if plain(value) {
         value.to_owned()
-    } else if cfg!(windows) {
+    } else {
+        quote_word(value)
+    }
+}
+
+/// One `--flag=value` word: as written when `value` is [`plain`] and holds no `.`, which
+/// PowerShell 5.1 splits a word starting with `-` at; else the whole word quoted.
+fn flag(flag: &str, value: &str) -> String {
+    let word = format!("{flag}={value}");
+    if plain(value) && !value.contains('.') {
+        word
+    } else {
+        quote_word(&word)
+    }
+}
+
+/// `value` quoted for this operating system's shell.
+fn quote_word(value: &str) -> String {
+    if cfg!(windows) {
         powershell_quote(value)
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
@@ -1620,16 +1651,34 @@ mod tests {
             "languages.typescript:tsx.lsp.package_manager",
             "fixtures/ts-small",
             "nightly-2026-10-20",
-            "--path=apps/web",
+            "a=b",
             "ty",
         ] {
             assert_eq!(quote(word), word);
         }
-        for word in ["", "docs site", "a'b", "$HOME", "['jdtls']", r"C:\work"] {
-            let quoted = quote(word);
-            assert!(
-                quoted.starts_with('\'') && quoted.ends_with('\''),
-                "{quoted}"
+        for word in [
+            "",
+            "docs site",
+            "a'b",
+            "$HOME",
+            "['jdtls']",
+            r"C:\work",
+            "=docs",
+            "-a.b",
+            "~x",
+        ] {
+            assert_eq!(quote(word), quote_word(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn test_flag_word_stays_bare_when_its_value_is_plain() {
+        assert_eq!(flag("--path", "apps/web"), "--path=apps/web");
+        for value in ["docs site", "=docs", "~x", "apps/web.v2"] {
+            assert_eq!(
+                flag("--path", value),
+                quote_word(&format!("--path={value}")),
+                "{value}"
             );
         }
     }

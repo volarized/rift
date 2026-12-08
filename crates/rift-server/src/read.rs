@@ -1861,10 +1861,7 @@ fn hit_location(
 fn map_recommendation(
     recommendation: crate::LspRecommendation,
 ) -> Option<rift_protocol::map::MapRecommendation> {
-    let install = match &recommendation.status {
-        crate::LspRecommendationStatus::Missing { install, .. } => Some(install.clone()),
-        _ => None,
-    };
+    let install = recommendation.status.install().map(str::to_owned);
     let commands = recommendation.status.commands().to_vec();
     if commands.is_empty() {
         return None;

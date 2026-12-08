@@ -133,17 +133,13 @@ pub(crate) struct RecommendationDocument {
 impl RecommendationDocument {
     fn of(recommendation: &LspRecommendation) -> Self {
         let (state, server) = recommendation_state(&recommendation.status);
-        let install = match &recommendation.status {
-            LspRecommendationStatus::Missing { install, .. } => Some(install.clone()),
-            _ => None,
-        };
         Self {
             language: recommendation.language.clone(),
             root: recommendation.root.clone(),
             origin: recommendation.origin.clone(),
             state,
             server,
-            install,
+            install: recommendation.status.install().map(str::to_owned),
             commands: recommendation.status.commands().to_vec(),
         }
     }
@@ -471,9 +467,7 @@ pub(super) fn run(
     else {
         unreachable!("recommendation commands return before configuration writes")
     };
-    let project = folder
-        .as_ref()
-        .map(|folder| root.join(folder).components().collect::<PathBuf>());
+    let project = folder.as_deref().map(|folder| project_folder(root, folder));
     if let Some(project) = &project
         && !project.is_dir()
     {
@@ -504,6 +498,11 @@ pub(super) fn run(
     };
     set(&path, &keys, value, target)?;
     Ok(ConfigOutcome::Written(path))
+}
+
+/// The `--path` folder below `root`, without the `.` parts the two paths carry inside.
+fn project_folder(root: &Path, folder: &Path) -> PathBuf {
+    root.join(folder).components().collect()
 }
 
 /// How a refusal names the project file `rift config set` writes: below the `--path` folder as
@@ -774,24 +773,10 @@ mod tests {
     }
 
     #[test]
-    fn test_project_path_names_the_written_file_without_current_folder_parts()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        fs::create_dir_all(root.path().join("a/b"))?;
-        let command = ConfigCommand::Set {
-            property: "telemetry.disabled".to_owned(),
-            value: "true".to_owned(),
-            user: false,
-            path: Some(PathBuf::from("./a/./b")),
-        };
-        let ConfigOutcome::Written(path) = run(&command, root.path(), None)? else {
-            panic!("set must return the written path");
-        };
-        assert_eq!(
-            path.display().to_string(),
-            root.path().join("a/b/rift.toml").display().to_string()
-        );
-        Ok(())
+    fn test_project_folder_below_the_current_folder_names_the_written_file_once() {
+        let file =
+            project_folder(Path::new("."), Path::new("./a/./b")).join(WORKSPACE_CONFIGURATION_FILE);
+        assert_eq!(file.display().to_string(), "./a/b/rift.toml");
     }
 
     #[test]
