@@ -35,7 +35,7 @@ const CHART = `
       local_documentation["Documentation"]
       local_context["Revision + origin"]
       local_fts["FTS corpus<br/>Names + signatures + docs + file content"]
-      local_search["Hybrid search<br/>Identifier + BM25"]
+      local_search["Search<br/>Identifier + BM25"]
       local_ranking["Ranking<br/>Weighted reciprocal rank fusion"]
     end
 
@@ -123,7 +123,7 @@ export function CodebaseIntelligence() {
       </div>
       <FlatDiagram
         chart={CHART}
-        alt="Static analysis connects calls to declarations using syntax. Language servers and in-process engines supply semantic facts, including jdtls for Java and kotlin-lsp for Kotlin when configured. The global index holds facts for collected package versions. Local hybrid search combines identifier and BM25 rankings through weighted reciprocal rank fusion."
+        alt="Static analysis connects calls to declarations using syntax. Language servers and in-process engines supply semantic facts, including jdtls for Java and kotlin-lsp for Kotlin when configured. The global index holds facts for collected package versions. Local search combines identifier and BM25 rankings through weighted reciprocal rank fusion."
         variant="soft"
         icons={ICONS}
         nodeBadges={{
