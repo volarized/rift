@@ -1,6 +1,8 @@
 //! Resolves captured ECMAScript exports without a normalized graph.
 
-use super::javascript::{ModuleMode, PackageModes, javascript_or_typescript, js_binding};
+use super::javascript::{
+    ImportKind, ModuleMode, PackageModes, javascript_or_typescript, js_binding,
+};
 use super::{File, Target, Work};
 use crate::analyzer::module::typescript::{
     Loader, binding_name_from_token, folder_path, package_file_candidates,
@@ -157,7 +159,14 @@ impl<'source> Exports<'_, 'source> {
         work: &mut Work,
     ) -> Option<&File<'source>> {
         if module.starts_with('#') {
-            return package_import_file(self.files, self.modes, from, module, false, work);
+            return package_import_file(
+                self.files,
+                self.modes,
+                from,
+                module,
+                ImportKind::Static,
+                work,
+            );
         }
         let from_path = from.document.path.as_str();
         let path = relative_path(from_path, module, work)?;
@@ -278,12 +287,28 @@ impl<'source> Exports<'_, 'source> {
         work: &mut Work,
     ) -> Option<ResolvedExport<'source>> {
         let workspace = (mode == ModuleMode::Esm)
-            .then(|| workspace_import_file(self.files, self.modes, from, module, work))
+            .then(|| {
+                workspace_import_file(
+                    self.files,
+                    self.modes,
+                    from,
+                    module,
+                    ImportKind::Static,
+                    work,
+                )
+            })
             .flatten();
         let imported = if let Some(workspace) = workspace {
             workspace
         } else if mode == ModuleMode::CommonJs && self.modes.exact_import(module) {
-            package_import_file(self.files, self.modes, from, module, true, work)?
+            package_import_file(
+                self.files,
+                self.modes,
+                from,
+                module,
+                ImportKind::Require,
+                work,
+            )?
         } else {
             self.imported_for(from, module, name, mode, work)?
         };
@@ -992,15 +1017,24 @@ pub(super) fn package_import_file<'index, 'source>(
     modes: &PackageModes<'source>,
     from: &File<'source>,
     specifier: &str,
-    require: bool,
+    kind: ImportKind,
     work: &mut Work,
 ) -> Option<&'index File<'source>> {
     let typescript = from.document.facts.language().name == EcmaScriptLanguage::TypeScript.as_str();
     let current = from.document.path.as_str();
-    if !typescript && !require && modes.mode(current, work) == ModuleMode::CommonJs {
+    if !typescript
+        && kind == ImportKind::Static
+        && modes.mode(current, work) == ModuleMode::CommonJs
+    {
         return None;
     }
-    let path = modes.import_alias(current, specifier, typescript, require, work)?;
+    let path = modes.import_alias(
+        current,
+        specifier,
+        typescript,
+        kind == ImportKind::Require,
+        work,
+    )?;
     let path = path.as_str();
     if typescript
         && let Some(typed) = declared_file(
@@ -1008,11 +1042,7 @@ pub(super) fn package_import_file<'index, 'source>(
             modes,
             path,
             Spelling::PackageTarget,
-            if require {
-                Loader::CommonJs
-            } else {
-                modes.typescript_loader(current)
-            },
+            kind.loader(modes, current),
         )
     {
         typed.document.placement.logical_identity(".")?;
@@ -1030,15 +1060,16 @@ pub(super) fn workspace_import_file<'index, 'source>(
     modes: &PackageModes<'source>,
     from: &File<'source>,
     specifier: &str,
+    kind: ImportKind,
     work: &mut Work,
 ) -> Option<&'index File<'source>> {
     let current = from.document.path.as_str();
     let path = modes.workspace_entry(current, specifier, work)?.as_str();
     if is_declaration_file(current)
         || is_declaration_file(path)
-        || super::javascript::typescript_commonjs(current)
+        || (kind != ImportKind::Dynamic && super::javascript::typescript_commonjs(current))
         || super::javascript::typescript_commonjs(path)
-        || modes.mode(current, work) == ModuleMode::CommonJs
+        || (kind != ImportKind::Dynamic && modes.mode(current, work) == ModuleMode::CommonJs)
         || modes.mode(path, work) != ModuleMode::Esm
     {
         return None;

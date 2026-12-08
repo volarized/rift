@@ -616,6 +616,9 @@ pub struct StaticFactsParts {
     pub javascript_module_statement: bool,
     /// Quoted relative specifiers of TypeScript imports in the source file.
     pub typescript_module_imports: Vec<ByteRange>,
+    /// Literal specifier interiors of ECMAScript dynamic import expressions.
+    #[serde(default)]
+    pub javascript_dynamic_imports: Vec<ByteRange>,
     /// The single direct default write in a file with closed `CommonJS` wrapper uses.
     pub commonjs_export: Option<StaticCommonJsExport>,
     /// Whether an unshadowed wrapper assigns an expression directly at the file root.
@@ -836,6 +839,12 @@ impl StaticFacts {
     #[must_use]
     pub fn typescript_module_imports(&self) -> &[ByteRange] {
         &self.0.typescript_module_imports
+    }
+
+    /// Literal specifier interiors of ECMAScript dynamic import expressions.
+    #[must_use]
+    pub fn javascript_dynamic_imports(&self) -> &[ByteRange] {
+        &self.0.javascript_dynamic_imports
     }
 
     /// Assignments to `module.exports` or a computed key of `module` that run while the file
@@ -1440,6 +1449,7 @@ impl StaticFacts {
             self.commonjs_export()
                 .map_or(0, |export| vector_capacity(&export.initialized)),
             vector_capacity(&self.0.typescript_module_imports),
+            vector_capacity(&self.0.javascript_dynamic_imports),
             self.retained_reference_bytes(),
             vector_capacity(&self.0.members),
             vector_capacity(&self.0.member_aliases),
@@ -1523,8 +1533,7 @@ impl StaticFacts {
                 .fold(0, usize::saturating_add),
         )
         .saturating_add(
-            self.0
-                .rust_uses
+            self.rust_uses()
                 .iter()
                 .map(|row| vector_capacity(&row.path))
                 .fold(0, usize::saturating_add),
@@ -1543,6 +1552,7 @@ impl StaticFacts {
             self.commonjs_export()
                 .map_or(0, |export| export.initialized.len()),
             self.typescript_module_imports().len(),
+            self.javascript_dynamic_imports().len(),
             self.references().len(),
             self.0.javascript_documented_types.len(),
             self.members().len(),
@@ -1892,6 +1902,7 @@ impl StaticFacts {
                 .is_some_and(|(start, end)| start < end && source.get(start..end).is_some())
         };
         if !self.typescript_module_imports().iter().copied().all(valid)
+            || !self.javascript_dynamic_imports().iter().copied().all(valid)
             || self
                 .commonjs_export()
                 .is_some_and(|export| !export.ranges_valid(valid))
@@ -2824,5 +2835,52 @@ mod javascript_member_tests {
         .expect("valueless fields");
         assert_eq!(restored.valueless_fields(), fields);
         assert!(restored.valueless_field(fields[1]));
+    }
+}
+
+#[cfg(test)]
+mod javascript_dynamic_import_tests {
+    use crate::{SyntaxLimits, SyntaxSource, registry};
+
+    #[test]
+    fn javascript_dynamic_imports_capture_literals_across_ecmascript_grammars() {
+        let source = concat!(
+            "import('./quoted.js'); import(\"./double.js\"); import(`./template.js`);\n",
+            "function load() { return import(/* specifier */ './nested.js', {}); }\n",
+            "import(name); import('./' + name); import(`./${name}.js`);\n",
+            "object.import('./method.js'); require('./required.js');\n",
+        );
+        for extension in ["js", "jsx", "ts", "tsx"] {
+            let source = if matches!(extension, "ts" | "tsx") {
+                format!("{source}type Inline = import('./types.js').Value;\n")
+            } else {
+                source.to_owned()
+            };
+            let path = rift_core::ProjectPath::new(format!("main.{extension}")).expect("path");
+            let document = registry::provider_for_extension(extension)
+                .expect("provider")
+                .analyze(
+                    SyntaxSource {
+                        path: &path,
+                        text: &source,
+                    },
+                    SyntaxLimits::default(),
+                )
+                .expect("syntax");
+            let facts = document.facts().static_facts().expect("static facts");
+            let specifiers = facts
+                .javascript_dynamic_imports()
+                .iter()
+                .map(|range| {
+                    &source[usize::try_from(range.start).expect("start")
+                        ..usize::try_from(range.end).expect("end")]
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                specifiers,
+                ["./quoted.js", "./double.js", "./template.js", "./nested.js"],
+                "{extension}"
+            );
+        }
     }
 }

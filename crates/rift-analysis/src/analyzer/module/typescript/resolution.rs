@@ -301,6 +301,11 @@ impl ResolutionModes {
         modes
     }
 
+    /// Node module modes preserve import calls even in a `CommonJS` source file.
+    pub(crate) fn dynamic_import_mode(&self, from: &str) -> Loader {
+        nearest(&self.configs, from)
+    }
+
     pub(crate) fn mode(&self, from: &str) -> Loader {
         if nearest(&self.configs, from) != Loader::Module {
             return Loader::CommonJs;

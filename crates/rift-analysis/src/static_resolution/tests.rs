@@ -2204,7 +2204,12 @@ fn typescript_1738_json_module_imports_keep_the_written_file() {
                         end: u64::try_from(start + "'./data.json'".len() - 1).expect("end"),
                     };
                     let imported = index
-                        .javascript_specifier_file(from, range, false, &mut work)
+                        .javascript_specifier_file(
+                            from,
+                            range,
+                            super::javascript::ImportKind::Static,
+                            &mut work,
+                        )
                         .expect("JSON module lookup");
                     assert_eq!(imported.document.path.as_str(), "data.json", "{options}");
                 }
@@ -2266,51 +2271,49 @@ fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
         ],
         WORK_MAX,
         &parsed,
-        &|graph, documents, namespace, work_max| {
-            let mut work = super::Work::new(work_max);
-            let index =
-                super::Index::new(graph, (documents, &[]), namespace, &mut work).expect("index");
-            let from = index.files.get("main.js").expect("importer");
-            for (start, _) in source.match_indices("import('") {
-                let start = start + "import('".len();
-                let end = start + source[start..].find('\'').expect("closing quote");
-                let specifier = &source[start..end];
-                let range = rift_syntax::ByteRange {
-                    start: u64::try_from(start).expect("start"),
-                    end: u64::try_from(end).expect("end"),
-                };
-                let imported = index.javascript_specifier_file(from, range, false, &mut work);
-                let expected = match specifier {
-                    "./tasks.js" => Some("tasks.js"),
-                    "./other.mjs" => Some("other.mjs"),
-                    "./common.cjs" => Some("common.cjs"),
-                    "./data.json" => Some("data.json"),
-                    _ => None,
-                };
-                assert_eq!(
-                    imported.map(|file| file.document.path.as_str()),
-                    expected,
-                    "{specifier}"
-                );
-            }
-            resolve_unshared(graph, documents, namespace, work_max)
-        },
+        &resolve_unshared,
     );
-    let imports = result
+    let mut imports = result
         .occurrences
         .iter()
         .filter(|edge| {
             edge.role == ReferenceRole::Import && edge.binding.unit().key().as_str() == "main.js"
         })
-        .map(|edge| source_of(edge, source))
+        .map(|edge| (source_of(edge, source), target(edge)))
         .collect::<Vec<_>>();
+    imports.sort_unstable();
     // JSON imports keep their edges while import attributes are not recorded.
     assert_eq!(
         imports,
         [
-            "data",
-            "export { run } from './tasks.js';",
-            "export { default as data } from './data.json';"
+            (
+                "'./common.cjs'",
+                "rift://symbol/local/~/javascript/@file/common.cjs"
+            ),
+            (
+                "'./data.json'",
+                "rift://symbol/local/~/javascript/@file/data.json"
+            ),
+            (
+                "'./other.mjs'",
+                "rift://symbol/local/~/javascript/@file/other.mjs"
+            ),
+            (
+                "'./tasks.js'",
+                "rift://symbol/local/~/javascript/@file/tasks.js"
+            ),
+            (
+                "data",
+                "rift://symbol/local/~/javascript/@file/data.json#default"
+            ),
+            (
+                "export { default as data } from './data.json';",
+                "rift://symbol/local/~/javascript/@file/data.json"
+            ),
+            (
+                "export { run } from './tasks.js';",
+                "rift://symbol/local/~/javascript/@file/tasks.js"
+            ),
         ],
         "{:?}",
         labelled(&result)
@@ -2320,6 +2323,120 @@ fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
         .collect::<Vec<_>>();
     assert_eq!(found.len(), 1, "{:?}", labelled(&result));
     assert!(found[0].ends_with("tasks.js#run"));
+}
+
+#[test]
+fn javascript_dynamic_imports_from_commonjs_follow_configured_loader() {
+    let source = concat!(
+        "const loaded = import('./leaf.js'); import('./leaf'); import('./folder');\n",
+        "function load() { return import(`./other.mjs`); }\n",
+        "import(name); import('./' + name); import(`./${name}.js`);\n",
+    );
+    let sources = [
+        ("main.cjs", source),
+        ("leaf.js", "export const value = 1;"),
+        ("folder/index.js", "export const value = 2;"),
+        ("other.mjs", "export const value = 3;"),
+    ];
+    for (config, exact) in [
+        (Some(NODENEXT_CONFIG), true),
+        (Some(r#"{"compilerOptions":{"module":"node16"}}"#), true),
+        (Some(r#"{"compilerOptions":{"module":"node18"}}"#), true),
+        (Some(r#"{"compilerOptions":{"module":"node20"}}"#), true),
+        (
+            Some(r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#),
+            false,
+        ),
+        (
+            Some(r#"{"compilerOptions":{"moduleResolution":"node10"}}"#),
+            false,
+        ),
+        (None, false),
+    ] {
+        let metadata = config.map(|config| ("tsconfig.json", config));
+        let result = resolution("javascript", &sources, metadata.as_slice(), WORK_MAX);
+        let imports = result
+            .occurrences
+            .iter()
+            .filter(|edge| {
+                edge.role == ReferenceRole::Import
+                    && edge.binding.unit().key().as_str() == "main.cjs"
+            })
+            .collect::<Vec<_>>();
+        let mut found = imports
+            .iter()
+            .map(|edge| (source_of(edge, source), target(edge)))
+            .collect::<Vec<_>>();
+        found.sort_unstable();
+        let mut expected = vec![
+            (
+                "'./leaf.js'",
+                "rift://symbol/local/~/javascript/@file/leaf.js",
+            ),
+            (
+                "`./other.mjs`",
+                "rift://symbol/local/~/javascript/@file/other.mjs",
+            ),
+        ];
+        if !exact {
+            expected.extend([
+                (
+                    "'./folder'",
+                    "rift://symbol/local/~/javascript/@file/folder/index.js",
+                ),
+                ("'./leaf'", "rift://symbol/local/~/javascript/@file/leaf.js"),
+            ]);
+        }
+        expected.sort_unstable();
+        assert_eq!(found, expected, "{config:?}: {:?}", labelled(&result));
+        for edge in imports {
+            assert_eq!(
+                edge.edge_from.as_ref().expect("importing file").as_str(),
+                "rift://symbol/local/~/javascript/@file/main.cjs"
+            );
+        }
+    }
+}
+
+#[test]
+fn javascript_dynamic_import_edges_cover_js_ts_jsx_and_tsx() {
+    let source = "import('./leaf.js'); import(`./leaf.js`); import(name); import(`./${name}.js`);";
+    for (language, path) in [
+        ("javascript", "main.js"),
+        ("javascript", "main.jsx"),
+        ("typescript", "main.ts"),
+        ("typescript", "main.tsx"),
+    ] {
+        let result = resolution(
+            language,
+            &[(path, source), ("leaf.js", "export const value = 1;")],
+            &[("tsconfig.json", NODENEXT_CONFIG)],
+            WORK_MAX,
+        );
+        let found = result
+            .occurrences
+            .iter()
+            .filter(|edge| {
+                edge.role == ReferenceRole::Import && edge.binding.unit().key().as_str() == path
+            })
+            .map(|edge| (source_of(edge, source), target(edge)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [
+                (
+                    "'./leaf.js'",
+                    "rift://symbol/local/~/javascript/@file/leaf.js"
+                ),
+                (
+                    "`./leaf.js`",
+                    "rift://symbol/local/~/javascript/@file/leaf.js"
+                ),
+            ],
+            "{path}: {:?}",
+            labelled(&result)
+        );
+    }
 }
 
 #[test]

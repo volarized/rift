@@ -307,6 +307,8 @@ text_enum! {
         StatementBlock => "statement_block",
         String => "string",
         StringFragment => "string_fragment",
+        TemplateString => "template_string",
+        TemplateInterpolation => "template_substitution",
         TernaryExpression => "ternary_expression",
         TypeAliasDeclaration => "type_alias_declaration",
         TypeIdentifier => "type_identifier",

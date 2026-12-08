@@ -39,6 +39,24 @@ pub(super) enum ModuleMode {
     Unknown,
 }
 
+/// The syntax at a module specifier decides its loader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImportKind {
+    Static,
+    Require,
+    Dynamic,
+}
+
+impl ImportKind {
+    pub(super) fn loader(self, modes: &PackageModes<'_>, from: &str) -> Loader {
+        match self {
+            Self::Static => modes.typescript_loader(from),
+            Self::Require => Loader::CommonJs,
+            Self::Dynamic => modes.typescript.dynamic_import_mode(from),
+        }
+    }
+}
+
 /// Module-mode declarations captured from the nearest package manifest.
 pub(super) struct PackageModes<'source> {
     modes: BTreeMap<String, ModuleMode>,
