@@ -10,14 +10,12 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use rift_protocol::lock::ServerLock;
 
-use crate::index_sync::SyncRequestFailure;
-
 /// Bound on one job request: connect, send, and read the answer.
 const JOB_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Most bytes of one job status answer a client reads.
 const JOB_STATUS_BYTES_MAX: usize = 64 * 1024;
-/// Most finished jobs a server keeps the status of, beside the one that runs, so a client
-/// that polls late still reads its own job's outcome.
+/// Most jobs of one kind a server keeps the status of, the running one included, so a
+/// client that polls late still reads its own job's outcome.
 const RETAINED_JOBS_MAX: usize = 8;
 
 /// The status document of one kind of job.
@@ -26,6 +24,38 @@ pub(crate) trait JobStatus: Clone + serde::Serialize + Send + 'static {
     fn id(&self) -> u64;
     /// Whether the job still runs.
     fn running(&self) -> bool;
+}
+
+/// Why a job request, a sync's or a compaction's, to the serving server did not answer a
+/// status.
+#[derive(Debug)]
+pub enum JobRequestFailure {
+    /// The request could not be built or sent, or its answer could not be read.
+    Failed(reqwest::Error),
+    /// The server answered with something other than a status.
+    Refused(reqwest::StatusCode),
+    /// A sync of fewer rows than asked for runs in the server.
+    Busy(rift_protocol::lock::IndexSyncMode),
+    /// The answer was not a status document.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for JobRequestFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(error) => write!(formatter, "the request failed: {error}"),
+            Self::Refused(status) => write!(formatter, "the server answered {status}"),
+            Self::Busy(mode) => write!(
+                formatter,
+                "an {} sync runs in the server; retry once it ends",
+                match mode {
+                    rift_protocol::lock::IndexSyncMode::Initial => "initial",
+                    rift_protocol::lock::IndexSyncMode::Full => "full",
+                }
+            ),
+            Self::Unreadable(detail) => write!(formatter, "the answer was unreadable: {detail}"),
+        }
+    }
 }
 
 pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -75,7 +105,7 @@ impl<Status: JobStatus> JobSlots<Status> {
         }
         recent.next_id = recent.next_id.saturating_add(1);
         let started = Arc::new(Mutex::new(status(recent.next_id)));
-        if recent.jobs.len() > RETAINED_JOBS_MAX {
+        if recent.jobs.len() >= RETAINED_JOBS_MAX {
             recent.jobs.pop_front();
         }
         recent.jobs.push_back(Arc::clone(&started));
@@ -114,35 +144,35 @@ pub(crate) fn json<Status: serde::Serialize>(status: StatusCode, document: &Stat
         .into_response()
 }
 
-fn client() -> Result<reqwest::Client, SyncRequestFailure> {
+fn client() -> Result<reqwest::Client, JobRequestFailure> {
     // The server listens on the loopback; a proxy variable must not route the request away.
     reqwest::Client::builder()
         .no_proxy()
         .timeout(JOB_REQUEST_TIMEOUT)
         .build()
-        .map_err(SyncRequestFailure::Failed)
+        .map_err(JobRequestFailure::Failed)
 }
 
 /// The status a job route answered and the code it answered with; a code other than
 /// success or `409 Conflict` is refused.
 async fn status_of<Status: serde::de::DeserializeOwned>(
     mut response: reqwest::Response,
-) -> Result<(reqwest::StatusCode, Status), SyncRequestFailure> {
+) -> Result<(reqwest::StatusCode, Status), JobRequestFailure> {
     let answered = response.status();
     if !answered.is_success() && answered != reqwest::StatusCode::CONFLICT {
-        return Err(SyncRequestFailure::Refused(answered));
+        return Err(JobRequestFailure::Refused(answered));
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(SyncRequestFailure::Failed)? {
+    while let Some(chunk) = response.chunk().await.map_err(JobRequestFailure::Failed)? {
         if chunk.len() > JOB_STATUS_BYTES_MAX - body.len() {
-            return Err(SyncRequestFailure::Unreadable(format!(
+            return Err(JobRequestFailure::Unreadable(format!(
                 "the status exceeds {JOB_STATUS_BYTES_MAX} bytes"
             )));
         }
         body.extend_from_slice(&chunk);
     }
     let status = serde_json::from_slice(&body)
-        .map_err(|error| SyncRequestFailure::Unreadable(error.to_string()))?;
+        .map_err(|error| JobRequestFailure::Unreadable(error.to_string()))?;
     Ok((answered, status))
 }
 
@@ -151,7 +181,7 @@ pub(crate) async fn start_job<Status: serde::de::DeserializeOwned>(
     lock: &ServerLock,
     path: &str,
     body: Vec<u8>,
-) -> Result<(reqwest::StatusCode, Status), SyncRequestFailure> {
+) -> Result<(reqwest::StatusCode, Status), JobRequestFailure> {
     let response = client()?
         .post(format!("http://127.0.0.1:{}{path}", lock.port))
         .bearer_auth(&lock.token)
@@ -159,7 +189,7 @@ pub(crate) async fn start_job<Status: serde::de::DeserializeOwned>(
         .body(body)
         .send()
         .await
-        .map_err(SyncRequestFailure::Failed)?;
+        .map_err(JobRequestFailure::Failed)?;
     status_of(response).await
 }
 
@@ -168,17 +198,57 @@ pub(crate) async fn read_job<Status: serde::de::DeserializeOwned>(
     lock: &ServerLock,
     path: &str,
     id: u64,
-) -> Result<Status, SyncRequestFailure> {
+) -> Result<Status, JobRequestFailure> {
     let response = client()?
         .get(format!("http://127.0.0.1:{}{path}/{id}", lock.port))
         .bearer_auth(&lock.token)
         .send()
         .await
-        .map_err(SyncRequestFailure::Failed)?;
+        .map_err(JobRequestFailure::Failed)?;
     match status_of(response).await? {
         (reqwest::StatusCode::CONFLICT, _) => {
-            Err(SyncRequestFailure::Refused(reqwest::StatusCode::CONFLICT))
+            Err(JobRequestFailure::Refused(reqwest::StatusCode::CONFLICT))
         }
         (_, status) => Ok(status),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JobSlots, JobStatus, RETAINED_JOBS_MAX, locked};
+
+    #[derive(Clone, Debug, serde::Serialize)]
+    struct Job {
+        id: u64,
+        running: bool,
+    }
+
+    impl JobStatus for Job {
+        fn id(&self) -> u64 {
+            self.id
+        }
+
+        fn running(&self) -> bool {
+            self.running
+        }
+    }
+
+    /// At the cap, a new job drops the oldest status, so the slots keep the cap, not one
+    /// more.
+    #[test]
+    fn the_slots_keep_at_most_the_cap_of_jobs() {
+        let slots = JobSlots::new();
+        let total = u64::try_from(RETAINED_JOBS_MAX).unwrap_or(u64::MAX) + 1;
+        for _ in 0..total {
+            let started = slots
+                .start(|id| Job { id, running: true })
+                .unwrap_or_else(|running| panic!("job {} still runs", running.id));
+            locked(&started).running = false;
+        }
+        assert!(slots.status(1).is_none(), "the oldest job left");
+        for id in 2..=total {
+            assert!(slots.status(id).is_some(), "job {id} is retained");
+        }
+        assert_eq!(locked(&slots.recent).jobs.len(), RETAINED_JOBS_MAX);
     }
 }

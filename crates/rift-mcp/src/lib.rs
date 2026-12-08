@@ -44,10 +44,11 @@ pub use http::{
 };
 pub use identity::{BuildCheckout, product_identity_of};
 pub use index_compact::{read_index_compact, request_index_compact};
-pub use index_sync::{SyncRequestFailure, read_index_sync, request_index_sync};
+pub use index_sync::{read_index_sync, request_index_sync};
 pub use logs::logs_configuration;
 pub use output::OutputPolicy;
 pub use proxy::{forward_budget, serve_proxy};
+pub use served_jobs::JobRequestFailure;
 pub use server::RiftMcp;
 pub use spawn::{
     PRESENCE_POLL_INTERVAL, SERVER_STDERR_FILE_NAME, START_POLL_ATTEMPT_COUNT,

@@ -15,7 +15,9 @@ use rift_protocol::lock::{
 use crate::RiftMcp;
 use crate::http::{INDEX_SYNC_PATH, IdleTracker};
 use crate::index_management::{IndexProgress, SyncMode};
-use crate::served_jobs::{JobSlots, JobStatus, json, locked, read_job, start_job};
+use crate::served_jobs::{
+    JobRequestFailure, JobSlots, JobStatus, json, locked, read_job, start_job,
+};
 
 impl JobStatus for IndexSyncStatus {
     fn id(&self) -> u64 {
@@ -175,52 +177,21 @@ pub(crate) async fn sync_status(State(syncs): State<ServedSyncs>, Path(id): Path
     }
 }
 
-/// Why a sync request to the serving server did not answer a status.
-#[derive(Debug)]
-pub enum SyncRequestFailure {
-    /// The request could not be built or sent, or its answer could not be read.
-    Failed(reqwest::Error),
-    /// The server answered with something other than a status.
-    Refused(reqwest::StatusCode),
-    /// A sync of fewer rows than asked for runs in the server.
-    Busy(IndexSyncMode),
-    /// The answer was not a status document.
-    Unreadable(String),
-}
-
-impl std::fmt::Display for SyncRequestFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Failed(error) => write!(formatter, "the request failed: {error}"),
-            Self::Refused(status) => write!(formatter, "the server answered {status}"),
-            Self::Busy(mode) => write!(
-                formatter,
-                "an {} sync runs in the server; retry once it ends",
-                match mode {
-                    IndexSyncMode::Initial => "initial",
-                    IndexSyncMode::Full => "full",
-                }
-            ),
-            Self::Unreadable(detail) => write!(formatter, "the answer was unreadable: {detail}"),
-        }
-    }
-}
-
 /// Hands an index sync to the server `lock` records, through its authorized `POST
 /// /api/index/sync`, and answers the status of the sync the server runs: the one this
 /// request started, or the one already running.
 ///
 /// # Errors
 ///
-/// Returns [`SyncRequestFailure`] when the request fails, the server refuses it, or its
+/// Returns [`JobRequestFailure`] when the request fails, the server refuses it, or its
 /// answer is not a status.
 pub async fn request_index_sync(
     lock: &ServerLock,
     request: IndexSyncRequest,
-) -> Result<IndexSyncStatus, SyncRequestFailure> {
+) -> Result<IndexSyncStatus, JobRequestFailure> {
     let body = serde_json::to_vec(&request).unwrap_or_default();
     match start_job::<IndexSyncStatus>(lock, INDEX_SYNC_PATH, body).await? {
-        (reqwest::StatusCode::CONFLICT, running) => Err(SyncRequestFailure::Busy(running.mode)),
+        (reqwest::StatusCode::CONFLICT, running) => Err(JobRequestFailure::Busy(running.mode)),
         (_, status) => Ok(status),
     }
 }
@@ -229,11 +200,11 @@ pub async fn request_index_sync(
 ///
 /// # Errors
 ///
-/// Returns [`SyncRequestFailure`] when the request fails, the server no longer retains the
+/// Returns [`JobRequestFailure`] when the request fails, the server no longer retains the
 /// sync, or its answer is not a status.
 pub async fn read_index_sync(
     lock: &ServerLock,
     id: u64,
-) -> Result<IndexSyncStatus, SyncRequestFailure> {
+) -> Result<IndexSyncStatus, JobRequestFailure> {
     read_job(lock, INDEX_SYNC_PATH, id).await
 }

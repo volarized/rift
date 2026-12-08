@@ -784,7 +784,7 @@ async fn served_sync(
     output: &Output,
 ) -> Result<SyncOutcome, RiftError> {
     let started = Instant::now();
-    let refused = |failure: rift_mcp::SyncRequestFailure| {
+    let refused = |failure: rift_mcp::JobRequestFailure| {
         errors::cli::index_sync_served()
             .listening(format!("127.0.0.1:{}", lock.port))
             .pid(lock.pid)

@@ -12,8 +12,9 @@ use rift_protocol::lock::{
 
 use crate::RiftMcp;
 use crate::http::{INDEX_COMPACT_PATH, IdleTracker};
-use crate::index_sync::SyncRequestFailure;
-use crate::served_jobs::{JobSlots, JobStatus, json, locked, read_job, start_job};
+use crate::served_jobs::{
+    JobRequestFailure, JobSlots, JobStatus, json, locked, read_job, start_job,
+};
 
 impl JobStatus for IndexCompactStatus {
     fn id(&self) -> u64 {
@@ -114,11 +115,11 @@ pub(crate) async fn compact_status(
 ///
 /// # Errors
 ///
-/// Returns [`SyncRequestFailure`] when the request fails, the server refuses it, or its
+/// Returns [`JobRequestFailure`] when the request fails, the server refuses it, or its
 /// answer is not a status.
 pub async fn request_index_compact(
     lock: &ServerLock,
-) -> Result<IndexCompactStatus, SyncRequestFailure> {
+) -> Result<IndexCompactStatus, JobRequestFailure> {
     start_job(lock, INDEX_COMPACT_PATH, Vec::new())
         .await
         .map(|(_, status)| status)
@@ -128,11 +129,11 @@ pub async fn request_index_compact(
 ///
 /// # Errors
 ///
-/// Returns [`SyncRequestFailure`] when the request fails, the server no longer retains the
+/// Returns [`JobRequestFailure`] when the request fails, the server no longer retains the
 /// compaction, or its answer is not a status.
 pub async fn read_index_compact(
     lock: &ServerLock,
     id: u64,
-) -> Result<IndexCompactStatus, SyncRequestFailure> {
+) -> Result<IndexCompactStatus, JobRequestFailure> {
     read_job(lock, INDEX_COMPACT_PATH, id).await
 }
