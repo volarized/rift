@@ -696,17 +696,17 @@ fn heads_list_every_live_worktree_git_would_not_prune() {
 }
 
 #[test]
-fn the_checked_out_commit_is_none_on_an_unborn_branch_and_refused_when_unreadable() {
+fn checkouts_skip_an_unborn_branch_and_refuse_an_unreadable_head() {
     let unborn = tempfile::tempdir().expect("temp dir");
     init(unborn.path());
     let repository = Repository::open(unborn.path()).expect("repository");
-    assert_eq!(repository.checked_out().expect("unborn head"), None);
+    assert_eq!(repository.checkouts().expect("unborn head"), []);
 
     let directory = three_commits();
     let root = directory.path();
     let repository = Repository::open(root).expect("repository");
     let head = head_of(&repository);
-    assert_eq!(repository.checked_out().expect("head"), Some(head));
+    assert_eq!(repository.checkouts().expect("head"), [head]);
     drop(repository);
 
     // A detached HEAD naming a commit the repository lacks has nothing to read.
@@ -717,7 +717,47 @@ fn the_checked_out_commit_is_none_on_an_unborn_branch_and_refused_when_unreadabl
     .expect("dangling head");
     let repository = Repository::open(root).expect("repository");
     let error = repository
-        .checked_out()
+        .checkouts()
         .expect_err("a dangling head is unreadable");
     assert_eq!(error.slug(), errors::history::storage::SLUG);
+}
+
+#[test]
+fn checkouts_read_a_locked_worktree_without_its_folder_and_refuse_its_unreadable_head() {
+    let directory = three_commits();
+    let root = directory.path();
+    let others = tempfile::tempdir().expect("temp dir");
+    let locked = others.path().join("locked");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &locked.display().to_string(),
+            "HEAD~2",
+        ],
+    );
+    git(root, &["worktree", "lock", &locked.display().to_string()]);
+    fs::remove_dir_all(&locked).expect("delete a locked worktree folder");
+    let repository = Repository::open(root).expect("repository");
+    assert_eq!(
+        repository.checkouts().expect("checkouts"),
+        [
+            head_of(&repository),
+            repository.resolve("HEAD~2").expect("locked head"),
+        ]
+    );
+
+    fs::write(
+        root.join(".git/worktrees/locked/HEAD"),
+        "0123456789012345678901234567890123456789\n",
+    )
+    .expect("dangling locked head");
+    let error = repository
+        .checkouts()
+        .expect_err("a locked worktree's dangling head is unreadable");
+    assert_eq!(error.slug(), errors::history::storage::SLUG);
+    assert_eq!(repository.live_heads().expect("lenient heads").len(), 1);
 }
