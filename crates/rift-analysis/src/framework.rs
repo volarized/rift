@@ -9,6 +9,7 @@ use rift_protocol::configuration::{SyntaxFrameworkConfiguration, TailwindVersion
 use rift_protocol::read::{ReadWarning, SourceUnitId, SyntaxFramework};
 use rift_syntax::{AngularTemplate, ByteRange, SyntaxDocument, SyntaxLimits, SyntaxSource};
 
+use crate::analyzer::module::typescript::PACKAGE_MANIFEST;
 use crate::{PackageSource, PathMatcher};
 
 #[cfg(test)]
@@ -398,7 +399,7 @@ impl FrameworkContext {
     #[must_use]
     pub fn retains_edited_source(&self, path: &ProjectPath, before: &str, after: &str) -> bool {
         self.for_path(path).is_none()
-            && !matches!(file_name(path), "package.json" | "package-lock.json")
+            && !matches!(file_name(path), PACKAGE_MANIFEST | "package-lock.json")
             && !extension(path).eq_ignore_ascii_case("css")
             && !component_source(path, before)
             && !component_source(path, after)
@@ -524,7 +525,7 @@ impl<'source> FrameworkInputs<'source> {
             .collect();
         let manifests = sources
             .iter()
-            .filter(|(path, _)| file_name(path) == "package.json")
+            .filter(|(path, _)| file_name(path) == PACKAGE_MANIFEST)
             .map(|(path, text)| {
                 (
                     directory(path),

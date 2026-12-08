@@ -140,6 +140,19 @@ pub(super) fn package_result_with_syntax(
     metadata: Option<(&str, &str)>,
     supplied: impl FnMut(&crate::PackageSyntaxSource<'_>) -> Option<crate::PackageSyntax>,
 ) -> Result<PackageAnalysis, RiftError> {
+    package_result_observed(shipped, files, syntax, metadata, false, supplied)
+}
+
+/// The same, with every path the manifest requests observed as an archive of exactly `files`
+/// would report it, when `observed` is set.
+pub(super) fn package_result_observed(
+    shipped: ShippedLanguage,
+    files: Vec<(&str, &str)>,
+    syntax: Option<SyntaxLimits>,
+    metadata: Option<(&str, &str)>,
+    observed: bool,
+    supplied: impl FnMut(&crate::PackageSyntaxSource<'_>) -> Option<crate::PackageSyntax>,
+) -> Result<PackageAnalysis, RiftError> {
     let mut package = identity();
     match shipped {
         ShippedLanguage::JavaScript
@@ -165,23 +178,7 @@ pub(super) fn package_result_with_syntax(
         .iter()
         .map(|(path, text)| PackageSource::new(path, text))
         .collect();
-    let python_module = if shipped == ShippedLanguage::Python {
-        if files
-            .iter()
-            .any(|(path, _)| matches!(path.as_str(), "mod.py" | "mod.pyi"))
-        {
-            Some("mod")
-        } else if files
-            .iter()
-            .any(|(path, _)| path.as_str().starts_with("pkg/"))
-        {
-            Some("pkg")
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let python_module = python_module(shipped, &files);
     let default_metadata = fixture_metadata(shipped, &files, python_module);
     let (metadata_name, metadata_text) = metadata.unwrap_or(default_metadata);
     let metadata_path = ProjectPath::new(metadata_name).expect("fixture metadata path");
@@ -195,7 +192,10 @@ pub(super) fn package_result_with_syntax(
     } else {
         &[]
     };
-    let files_max = u32::try_from(files.len() + context.len()).expect("test file count");
+    let states = observed.then(|| archive_states(metadata[0], &sources, syntax));
+    let observed_paths = states.iter().flatten();
+    let files_max = u32::try_from(files.len() + context.len() + observed_paths.clone().count())
+        .expect("test file count");
     let bytes_max = files
         .iter()
         .map(|(_, text)| u64::try_from(text.len()).expect("test byte count"))
@@ -204,6 +204,7 @@ pub(super) fn package_result_with_syntax(
                 .iter()
                 .map(|_| u64::try_from(metadata_text.len()).expect("metadata byte count")),
         )
+        .chain(observed_paths.map(|(path, _)| u64::try_from(path.0.len()).expect("path bytes")))
         .sum();
     let roots = python_module
         .map(|module| {
@@ -234,7 +235,50 @@ pub(super) fn package_result_with_syntax(
     .expect("captured fixture package metadata")
     .with_import_roots(&roots)
     .expect("captured fixture Python module placement");
+    let input = match &states {
+        Some(states) => input.with_build_paths(states)?,
+        None => input,
+    };
     PackageAnalyzer::analyze_with_syntax(input, 1, supplied)
+}
+
+/// The module a Python fixture places its files under.
+fn python_module(shipped: ShippedLanguage, files: &[(ProjectPath, &str)]) -> Option<&'static str> {
+    if shipped != ShippedLanguage::Python {
+        return None;
+    }
+    if files
+        .iter()
+        .any(|(path, _)| matches!(path.as_str(), "mod.py" | "mod.pyi"))
+    {
+        Some("mod")
+    } else if files
+        .iter()
+        .any(|(path, _)| path.as_str().starts_with("pkg/"))
+    {
+        Some("pkg")
+    } else {
+        None
+    }
+}
+
+/// Every path a manifest requests, as an archive of exactly `sources` reports it.
+fn archive_states(
+    metadata: PackageSource<'_>,
+    sources: &[PackageSource<'_>],
+    syntax: Option<SyntaxLimits>,
+) -> std::collections::BTreeMap<rift_protocol::read::ProjectPath, Option<crate::ArchiveMemberKind>>
+{
+    crate::build_paths(metadata, sources, syntax.unwrap_or_default())
+        .into_iter()
+        .flatten()
+        .map(|path| {
+            let present = sources
+                .iter()
+                .any(|source| source.path().as_str() == path.0);
+            (path, present.then_some(crate::ArchiveMemberKind::File))
+        })
+        .collect()
 }
 
 fn fixture_metadata(

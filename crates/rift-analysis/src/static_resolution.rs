@@ -47,7 +47,9 @@ use rift_syntax::{
 
 pub(crate) use captured_rows::{CapturedRows, ProjectSymbolOrdinals};
 pub(crate) use external::ExternalOccurrence;
-pub(crate) use javascript_exports::{declared_extensions, is_declaration_file};
+pub(crate) use javascript_exports::{
+    Spelling, declared_extensions, is_declaration_file, written_typescript,
+};
 pub(crate) use occurrence_rows::{OccurrenceRange, OccurrenceRows, UsageOrder};
 pub(crate) use replay::{StaticReplay, StaticReplaySource};
 
@@ -4024,6 +4026,23 @@ impl StaticResolution {
         }
         let count = self.omitted.entry(kind).or_default();
         *count = count.saturating_add(1);
+    }
+
+    /// Takes back one site of `kind` a later pass gave a target after it was counted.
+    fn recover_unit_omission(
+        &mut self,
+        unit: &rift_core::SourceUnitId,
+        kind: rift_protocol::read::EdgeKind,
+    ) {
+        if let Some(coverage) = self.edge_calls.get_mut(unit) {
+            coverage.recover(kind, 1);
+        }
+        if let Some(count) = self.omitted.get_mut(&kind) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.omitted.remove(&kind);
+            }
+        }
     }
 
     fn record(&mut self, occurrence: Option<StaticOccurrence>) {

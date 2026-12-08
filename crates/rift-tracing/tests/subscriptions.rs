@@ -4,9 +4,20 @@ use std::time::Duration;
 
 use rift_tracing::{StderrAudience, TracingRuntime};
 
+mod support;
+
 #[tokio::test]
 async fn installed_runtime_delivers_independent_publications_and_closes_after_shutdown()
 -> Result<(), Box<dyn std::error::Error>> {
+    if support::run(
+        "installed_runtime_delivers_independent_publications_and_closes_after_shutdown",
+        &[
+            "subscription publication",
+            "second subscription publication",
+        ],
+    ) {
+        return Ok(());
+    }
     let (runtime, persistence) = TracingRuntime::builder(StderrAudience::ServerLog)
         .capture(&format!("{}=info", module_path!()))
         .queue_records(2)
@@ -38,7 +49,7 @@ async fn installed_runtime_delivers_independent_publications_and_closes_after_sh
     }
     assert_eq!(first.dropped(), 0);
     assert_eq!(second.dropped(), 0);
-    runtime.shutdown().await?;
+    runtime.shutdown_for_test().await?;
     let final_records = second.recv_batch().await;
     assert!(
         final_records.len() <= 2,

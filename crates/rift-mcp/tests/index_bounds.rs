@@ -106,9 +106,20 @@ async fn search_until(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     query: &str,
     what: &str,
-    mut accept: impl FnMut(&Value, &[Value]) -> bool,
+    accept: impl FnMut(&Value, &[Value]) -> bool,
 ) -> TestResult<Value> {
     let mut diagnostics = ReadDiagnostics::capture()?;
+    search_until_under(&mut diagnostics, client, query, what, accept).await
+}
+
+/// Polls as [`search_until`] does, reading the warnings of a recorder the caller installed.
+async fn search_until_under(
+    diagnostics: &mut ReadDiagnostics,
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    query: &str,
+    what: &str,
+    mut accept: impl FnMut(&Value, &[Value]) -> bool,
+) -> TestResult<Value> {
     let mut answer = search_page(client, query)
         .await
         .map_err(|error| format!("{what}. The first search failed with {error}"))?;
@@ -383,6 +394,11 @@ async fn a_workspace_past_workspace_size_refuses_to_build_naming_the_key() -> Te
 async fn the_same_workspace_serves_under_the_default_workspace_size_and_a_change_rebuilds()
 -> TestResult {
     let files = workspace_files();
+    // One recorder from before the server starts: every span the server opens, and each
+    // close a database connection task runs, reaches the same registry. A recorder
+    // installed while the server holds open spans closes their parents in a registry
+    // that never issued them.
+    let mut diagnostics = ReadDiagnostics::capture()?;
     let (directory, client, server_task) = workspace_size_phase(
         "Waiting for workspace startup under the default workspace_size",
         "workspace file contents prepared",
@@ -405,7 +421,7 @@ async fn the_same_workspace_serves_under_the_default_workspace_size_and_a_change
     fs::write(&configuration, lowered)?;
     // The rebuild under the lowered bound fails, and the read answers from the last
     // snapshot with the failure rather than waiting for a rebuild that cannot land.
-    let mut diagnostics = ReadDiagnostics::capture()?;
+    drop(diagnostics.take()?);
     let stale = workspace_size_phase(
         "Waiting for search under the lowered workspace_size",
         "default search returned lib.rs and rift.toml was lowered",
@@ -435,7 +451,8 @@ async fn the_same_workspace_serves_under_the_default_workspace_size_and_a_change
     workspace_size_phase(
         "Waiting for search after restoring workspace_size",
         &lowered_state,
-        search_until(
+        search_until_under(
+            &mut diagnostics,
             &client,
             "beacon",
             "the restored workspace must answer with lib.rs and no stale_index",

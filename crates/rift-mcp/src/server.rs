@@ -9447,6 +9447,63 @@ done
         Ok(())
     }
 
+    /// The dependency context read publishes the same index again at the same epoch, so a
+    /// rebuild failure recorded while it was held still answers the read after it lands.
+    #[tokio::test]
+    async fn a_dependency_context_publication_keeps_a_recorded_rebuild_failure() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        super::hermetic_workspace(directory.path(), "")?;
+        let mut assembled = RiftMcp::assemble(
+            super::absolute_root(directory.path())?,
+            WorkspaceIndexLimits::default(),
+            None,
+            crate::identity::BuildCheckout::Unversioned,
+            unwatched,
+            LexicalLane::spawn,
+            None,
+        )
+        .await?;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let reader = crate::validation::workspace_context_reader();
+        assembled.context.context_reader =
+            Arc::new(move |root, policy, dependencies, cancelled| {
+                // Returns when the test releases it or drops the sender.
+                let _released = held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv();
+                reader(root, policy, dependencies, cancelled)
+            });
+        crate::validation::prepare_initial_workspace(&assembled.context).await?;
+        let server = &assembled.server;
+        assert_eq!(
+            current_publication(server)
+                .await
+                .reads
+                .dependency_context_state(),
+            rift_server::DependencyContextState::Pending
+        );
+        let failed = fail_rebuild_after_events(directory.path(), server, 1).await;
+        drop(release);
+        failed?;
+        let known = known_context_publication(server).await?;
+        assert_eq!(
+            known.epoch, 0,
+            "the context lands on the startup publication"
+        );
+
+        let answer = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
+            .await
+            .map_err(|_| "a read under a recorded failure must not wait")??;
+
+        assert_eq!(answer.results.len(), 1, "the published snapshot answers");
+        let (_, _, detail) = stale_index_of(&answer.warnings)?;
+        assert!(detail.contains("injected failure"), "{detail}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_successful_rebuild_clears_the_stale_warning() -> TestResult {
         let (directory, assembled) = unsupervised_fixture().await?;

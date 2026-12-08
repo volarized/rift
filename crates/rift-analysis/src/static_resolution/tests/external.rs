@@ -724,3 +724,65 @@ fn python_names_a_star_import_reexports_from_a_library_name_its_declarations() {
         []
     );
 }
+
+#[test]
+fn typescript_type_uses_of_declared_values_are_counted_as_type_uses() {
+    let source = "const plain = 1;\nexport type Held = plain;\n";
+    let result = resolution("typescript", &[("index.ts", source)], &[], WORK_MAX);
+    assert_eq!(result.omitted.get(&EdgeKind::HasType), Some(&1));
+    let counted = result
+        .edge_calls
+        .values()
+        .filter_map(|coverage| coverage.omitted.get(&EdgeKind::HasType))
+        .sum::<u64>();
+    assert_eq!(counted, 1, "the unit counts the site as well");
+}
+
+#[test]
+fn typescript_type_parameters_shadow_outer_declarations_of_their_name() {
+    for outer in ["type T = number;", "const T = 1;"] {
+        let source = format!("{outer}\nexport function g<T>(x: T): T {{ return x; }}\n");
+        let result = resolution("typescript", &[("index.ts", &source)], &[], WORK_MAX);
+        assert_eq!(
+            result.omitted.get(&EdgeKind::HasType),
+            None,
+            "the type parameter, not `{outer}`, binds `T`"
+        );
+    }
+}
+
+#[test]
+fn typescript_type_uses_the_namespace_pass_resolves_are_not_counted() {
+    let source = "interface Shape { size: number }\nnamespace Shape { export const unit = 1; }\n\
+                  export type Held = Shape;\n";
+    let result = resolution("typescript", &[("index.ts", source)], &[], WORK_MAX);
+    let held = source.rfind("Shape").expect("type use");
+    assert!(
+        result.occurrences.iter().any(|occurrence| {
+            occurrence.role == ReferenceRole::Type
+                && usize::try_from(occurrence.binding.range().start()).ok() == Some(held)
+        }),
+        "the namespace pass resolves the type use"
+    );
+    assert_eq!(result.omitted.get(&EdgeKind::HasType), None);
+    assert!(
+        result
+            .edge_calls
+            .values()
+            .all(|coverage| !coverage.omitted.contains_key(&EdgeKind::HasType))
+    );
+}
+
+#[test]
+fn python_annotations_of_declared_values_are_counted_once() {
+    // Python annotations never reach the declared-site count: `python_references` records
+    // them apart and `named_type_references` alone counts the ones left without a target.
+    let source = "plain = 1\n\ndef run(value: plain, other: Missing) -> None:\n    return None\n";
+    let result = resolution("python", &[("app.py", source)], &[], WORK_MAX);
+    let plain = source.rfind("plain").expect("annotation");
+    assert!(result.occurrences.iter().any(|occurrence| {
+        occurrence.role == ReferenceRole::Type
+            && usize::try_from(occurrence.binding.range().start()).ok() == Some(plain)
+    }));
+    assert_eq!(result.omitted.get(&EdgeKind::HasType), Some(&1));
+}

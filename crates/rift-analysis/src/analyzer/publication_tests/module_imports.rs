@@ -10552,7 +10552,9 @@ fn checked_typescript_callback_body_keeps_its_selected_file_module() {
         assert!(graph.edges.iter().any(|edge| {
             edge.kinds == [EdgeKind::Imports]
                 && edge.from == module.symbol
-                && edge.to.as_str().to_owned().ends_with("/index.ts")
+                // TypeScript's `loadNodeModuleFromDirectoryWorker` loads `main` through
+                // `loadFileNameFromPackageJsonField`, so index.ts is the package entry.
+                && edge.to.as_str().ends_with("/typescript/beacon")
                 && edge.occurrence.as_ref().is_some_and(|site| {
                     site.unit == module.unit
                         && usize::try_from(site.range.start) == Ok(start)

@@ -118,19 +118,38 @@ pub(super) fn prepare(
                 std::sync::Arc::make_mut(anchors).extend(physical);
             }
             modules.insert((language.name.clone(), module), Some(path.to_owned()));
-            if metadata.exports.is_some() || script || private.contains(file.path) {
-                let names = if ambient_public {
-                    ambient.keys().cloned().collect()
-                } else {
-                    BTreeSet::new()
-                };
-                prepared.unreached_modules.insert(path.to_owned(), names);
-            } else if !ambient.is_empty() && !ambient_public {
-                prepared
-                    .withdrawn_ambient_roots
-                    .insert(path.to_owned(), ambient_roots(file));
-            }
+            let restricted = metadata.exports.is_some() || script || private.contains(file.path);
+            record_ambient_names(file, &ambient, restricted, ambient_public, prepared);
         }
+    }
+}
+
+/// Records which ambient names of a placed file stay public. A restricted file keeps them
+/// all when it is loaded and none otherwise; a deep-importable file no entry loads withdraws
+/// its ambient roots. Relative augmentations take their identities once every module is
+/// placed, so their names are taken from the syntax and follow the other ambient modules.
+fn record_ambient_names(
+    file: &SelectedFile<'_>,
+    ambient: &BTreeMap<String, SymbolFqdn>,
+    restricted: bool,
+    loaded: bool,
+    prepared: &mut PreparedModule,
+) {
+    let augmentations = super::relative_augmentations(file)
+        .map(|(symbol, _)| symbol.qualified_name.clone())
+        .collect::<BTreeSet<_>>();
+    let path = file.path.as_str().to_owned();
+    if restricted {
+        let names = if loaded {
+            ambient.keys().cloned().chain(augmentations).collect()
+        } else {
+            BTreeSet::new()
+        };
+        prepared.unreached_modules.insert(path, names);
+    } else if !(loaded || ambient.is_empty() && augmentations.is_empty()) {
+        prepared
+            .withdrawn_ambient_roots
+            .insert(path, ambient_roots(file));
     }
 }
 
@@ -185,7 +204,7 @@ fn entry_imported_modules(
         }
         pending.extend(references(file).filter_map(|(kind, reference)| match kind {
             EcmaScriptDirective::Path => files.reference_path(file.path, reference),
-            EcmaScriptDirective::Types => files.relative_declaration(file.path, reference),
+            EcmaScriptDirective::Types => files.reference_types(file.path, reference),
             EcmaScriptDirective::Reference => None,
         }));
         pending.extend(module_specifiers(file).filter_map(|range| {
@@ -242,18 +261,17 @@ fn export_roots(files: &PackageFiles<'_>, exports: &Exports) -> BTreeSet<Project
                             )
                             .collect::<Vec<_>>();
                         for path in files.paths() {
-                            let Some(capture) = patterns
+                            for capture in patterns
                                 .iter()
-                                .find_map(|pattern| super::target_pattern_match(pattern, path))
-                            else {
-                                continue;
-                            };
-                            let subpath = key.replace('*', capture);
-                            if exports
-                                .subpath_claim(&subpath)
-                                .is_some_and(|(claimed, _)| std::ptr::eq(claimed, target))
+                                .filter_map(|pattern| super::target_pattern_match(pattern, path))
                             {
-                                add(&relative.replace('*', capture));
+                                let subpath = key.replace('*', capture);
+                                if exports
+                                    .subpath_claim(&subpath)
+                                    .is_some_and(|(claimed, _)| std::ptr::eq(claimed, target))
+                                {
+                                    add(&relative.replace('*', capture));
+                                }
                             }
                         }
                     }
@@ -531,7 +549,7 @@ fn module_specifiers<'a>(
 
 /// Whether a TypeScript file is no module: what it declares belongs to the global scope and
 /// to the ambient modules it names. A `.mts` or `.cts` source is always a module.
-fn is_script(file: &SelectedFile<'_>) -> bool {
+pub(super) fn is_script(file: &SelectedFile<'_>) -> bool {
     file.syntax.language().name == EcmaScriptLanguage::TypeScript.as_str()
         && ![".mts", ".cts"]
             .iter()
@@ -580,7 +598,8 @@ fn foreign_directories(input: &ModulePlacementInput<'_>, package: &str) -> BTree
         .iter()
         .chain(input.context_sources())
         .filter_map(|source| {
-            let directory = source.path().as_str().strip_suffix("/package.json")?;
+            let directory = super::manifest_directory(source.path().as_str())
+                .filter(|directory| !directory.is_empty())?;
             let named = (source.text().len() <= input.syntax().source_bytes_max())
                 .then(|| serde_json::from_str::<NestedManifest>(source.text()).ok())
                 .flatten()
@@ -595,4 +614,88 @@ fn is_foreign(path: &str, foreign: &BTreeSet<String>) -> bool {
         || path
             .match_indices('/')
             .any(|(end, _)| foreign.contains(&path[..end]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_1721_tries_all_captures_with_subpath_specificity() {
+        let path = ProjectPath::new("dist/foo.d.ts").expect("declaration path");
+        let sources = [crate::PackageSource::new(&path, "")];
+        let language = rift_syntax::ShippedLanguage::TypeScript.language();
+        let input = ModulePlacementInput::project(
+            &SymbolNamespace::Local,
+            &language,
+            &sources,
+            &[],
+            &[],
+            crate::ExactPackageLimits::new(10, 1024),
+        )
+        .expect("captured project input");
+        let files = PackageFiles::captured(&input);
+        for exclusion in ["./*.d", "./foo.d"] {
+            let exports: Exports = serde_json::from_value(serde_json::json!({
+                "./*": "./dist/*.js", exclusion: null,
+            }))
+            .expect("exports with an exclusion");
+            assert!(
+                export_roots(&files, &exports).contains(&path),
+                "{exclusion}"
+            );
+        }
+    }
+
+    fn roots_1721(paths: &[&str], exports: serde_json::Value) -> BTreeSet<String> {
+        let paths = paths
+            .iter()
+            .map(|path| ProjectPath::new(*path).expect("package path"))
+            .collect::<Vec<_>>();
+        let sources = paths
+            .iter()
+            .map(|path| crate::PackageSource::new(path, ""))
+            .collect::<Vec<_>>();
+        let language = rift_syntax::ShippedLanguage::TypeScript.language();
+        let input = ModulePlacementInput::project(
+            &SymbolNamespace::Local,
+            &language,
+            &sources,
+            &[],
+            &[],
+            crate::ExactPackageLimits::new(10, 1024),
+        )
+        .expect("captured project input");
+        let files = PackageFiles::captured(&input);
+        let exports: Exports = serde_json::from_value(exports).expect("exports");
+        export_roots(&files, &exports)
+            .into_iter()
+            .map(|path| path.as_str().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn export_pattern_1721_names_written_typescript_files_exactly() {
+        let roots = roots_1721(
+            &["src/a.ts", "src/Button.tsx", "src/c.d.ts"],
+            serde_json::json!({ "./*": "./src/*.ts" }),
+        );
+        assert!(roots.contains("src/a.ts"), "{roots:?}");
+        assert!(!roots.contains("src/Button.tsx"), "{roots:?}");
+    }
+
+    #[test]
+    fn export_target_1721_keeps_written_declaration() {
+        for exports in [
+            serde_json::json!("./index.d.ts"),
+            serde_json::json!({ ".": { "types": "./index.d.ts" } }),
+        ] {
+            let roots = roots_1721(&["index.d.ts", "index.ts"], exports.clone());
+            assert_eq!(
+                roots,
+                BTreeSet::from(["index.d.ts".to_owned()]),
+                "{exports}"
+            );
+        }
+    }
 }

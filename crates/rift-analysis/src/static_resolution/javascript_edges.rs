@@ -634,12 +634,32 @@ impl<'source> Index<'source> {
                 }
                 if let Some(occurrence) = self.typescript_namespace_type_use(file, range, work) {
                     result.unresolved_sites = result.unresolved_sites.saturating_sub(1);
+                    Self::settle_type_site(file, range, result);
                     result.record(Some(occurrence));
                 }
             }
         }
         result.typescript_namespace_type_start =
             (result.occurrences.len() > start).then_some(start);
+    }
+
+    /// Settles the count of a type use a later pass gave a target: a site still waiting
+    /// for the external pass leaves that queue, and a declared site counted as a type use
+    /// left without a target takes its count back.
+    fn settle_type_site(file: &File<'source>, range: ByteRange, result: &mut StaticResolution) {
+        let queued = result
+            .external_references
+            .get_mut(file.document.path)
+            .and_then(|references| {
+                let at = references.iter().position(|reference| {
+                    reference.target == range && reference.role == ReferenceRole::Type
+                })?;
+                references.remove(at);
+                Some(())
+            });
+        if queued.is_none() {
+            result.recover_unit_omission(file.document.placement.unit(), EdgeKind::HasType);
+        }
     }
 
     fn typescript_namespace_type_use(
@@ -1567,7 +1587,12 @@ impl<'source> Index<'source> {
         let path = javascript_exports::relative_path(current, specifier, work)?;
         let declaration_only = javascript_exports::is_declaration_file(current);
         let imported = if declaration_only {
-            javascript_exports::declared_file(&self.files, &self.javascript, &path)
+            javascript_exports::declared_file(
+                &self.files,
+                &self.javascript,
+                &path,
+                javascript_exports::Spelling::Relative,
+            )
         } else {
             if !require && self.javascript.mode(current, work) == ModuleMode::CommonJs {
                 return None;

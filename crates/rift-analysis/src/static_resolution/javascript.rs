@@ -18,7 +18,8 @@ use super::javascript_workspaces::WorkspacePackages;
 use super::{Binding, File, Index, StaticOccurrence, StaticReplay, StaticResolution, Target, Work};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{
-    PackageFiles, PackageImports, nested_runtime_candidates,
+    Manifest, PackageFileField, PackageFileFields, PackageFiles, PackageImports,
+    manifest_directory, nested_runtime_candidates,
 };
 
 /// A member site awaiting proof of its receiver's call-result assignment.
@@ -64,7 +65,7 @@ pub(super) struct Folder {
     pub(super) observes_explicit_main: bool,
     /// Whether an observed file wins before the folder for a bare specifier.
     pub(super) earlier_file: Option<bool>,
-    /// The declaration file, as the manifest writes it.
+    /// The declaration file, as the manifest writes it: `typings`, else `types`.
     pub(super) types: Option<String>,
 }
 
@@ -350,14 +351,6 @@ pub(super) fn typescript_commonjs(path: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("cts"))
 }
 
-fn manifest_directory(path: &str) -> Option<&str> {
-    if path == "package.json" {
-        Some("")
-    } else {
-        path.strip_suffix("/package.json")
-    }
-}
-
 /// Whether `new` can construct the target: in JavaScript every function written with the
 /// `function` keyword is a constructor; an arrow function, a method and a generator are not.
 fn javascript_constructor_function(target: Target<'_>) -> bool {
@@ -375,8 +368,6 @@ fn javascript_constructor_function(target: Target<'_>) -> bool {
             )
         )
 }
-
-type Manifest = serde_json::Map<String, serde_json::Value>;
 
 fn package_mode(manifest: Option<&Manifest>) -> ModuleMode {
     match manifest.map(|manifest| manifest.get("type")) {
@@ -403,20 +394,13 @@ fn folder(manifest: Option<&Manifest>) -> Folder {
     let Some(manifest) = manifest else {
         return Folder::default();
     };
-    let written = |key| {
-        manifest
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    };
     Folder {
         known: true,
-        main: written("main"),
+        main: manifest.path(PackageFileField::Main).map(str::to_owned),
         observed_entry: None,
         observes_explicit_main: false,
         earlier_file: None,
-        types: written("types").or_else(|| written("typings")),
+        types: manifest.declared_types().map(str::to_owned),
     }
 }
 
@@ -2054,4 +2038,29 @@ fn shared_variable_binding(
 /// Whether a syntax facts language name is JavaScript or TypeScript.
 pub(super) fn javascript_or_typescript(name: &str) -> bool {
     EcmaScriptLanguage::JavaScript.matches(name) || EcmaScriptLanguage::TypeScript.matches(name)
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    #[test]
+    fn folder_manifest_1723_reads_typings_before_types() {
+        for (manifest, types, main) in [
+            (
+                r#"{"types":"b.d.ts","typings":"a.d.ts"}"#,
+                Some("a.d.ts"),
+                None,
+            ),
+            (r#"{"typings":"","types":"b.d.ts"}"#, Some("b.d.ts"), None),
+            (
+                r#"{"typings":1,"types":null,"main":"c.js"}"#,
+                None,
+                Some("c.js"),
+            ),
+        ] {
+            let manifest: super::Manifest = serde_json::from_str(manifest).expect("manifest");
+            let folder = super::folder(Some(&manifest));
+            assert_eq!(folder.types.as_deref(), types);
+            assert_eq!(folder.main.as_deref(), main);
+        }
+    }
 }
