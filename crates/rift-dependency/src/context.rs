@@ -44,6 +44,9 @@ pub enum Degraded {
     /// [`DependencyContext::with_requested`] holds it to. The manager is spelled as the
     /// entries spell it, such as `pypi`.
     Manager(String),
+    /// The read of the whole context failed: the context holds no entry until a later
+    /// read answers.
+    Context,
 }
 
 impl Degraded {
@@ -54,6 +57,7 @@ impl Degraded {
         match self {
             Self::Resolver(resolver) => resolver.as_str(),
             Self::Manager(manager) => manager,
+            Self::Context => "context",
         }
     }
 }
@@ -192,6 +196,19 @@ pub struct DependencyContext {
 }
 
 impl DependencyContext {
+    /// The context of a workspace whose read failed: no entry, and the one degradation
+    /// that names the failed read with `reason`.
+    #[must_use]
+    pub fn unavailable(reason: String) -> Self {
+        Self {
+            degradations: vec![Degradation {
+                resolver: Degraded::Context,
+                reason,
+            }],
+            ..Self::default()
+        }
+    }
+
     /// Every package the workspace depends on, in manager, name, then selector order.
     #[must_use]
     pub fn entries(&self) -> &[PackageContextEntry] {

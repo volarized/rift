@@ -5186,19 +5186,25 @@ fn publish_dependency_context_after(
                 Ok(dependency_context) if awaited => Some(Arc::new(
                     previous.with_dependency_context(Arc::new(dependency_context)),
                 )),
-                Ok(_) => None,
-                Err(error) => {
-                    if awaited {
-                        rift_tracing::warn!(
-                            component = "index",
-                            operation = "index.build",
-                            error.slug = error.slug().as_str(),
-                            error = %error,
-                            "dependency context read after the complete publication failed"
-                        );
-                    }
-                    None
+                // A failed read ends the wait: the context is known to be unavailable, so
+                // reads answer at once with its degradation. A later change to a context
+                // input reads again.
+                Err(error) if awaited => {
+                    rift_tracing::warn!(
+                        component = "index",
+                        operation = "index.build",
+                        error.slug = error.slug().as_str(),
+                        error = %error,
+                        "dependency context read after the complete publication failed"
+                    );
+                    let unavailable = DependencyContext::unavailable(format!(
+                        "the dependency context could not be read: {error}"
+                    ));
+                    Some(Arc::new(
+                        previous.with_dependency_context(Arc::new(unavailable)),
+                    ))
                 }
+                Ok(_) | Err(_) => None,
             };
             let answer = answer.filter(|answer| state.publish(Arc::clone(answer), answer.epoch));
             if let Some(answer) = &answer {
@@ -11419,6 +11425,52 @@ pub(crate) mod tests {
         assert!(
             Arc::ptr_eq(&current, &pending),
             "nothing is published after the stop"
+        );
+        Ok(())
+    }
+
+    /// A dependency context read that fails does not leave the workspace pending: the
+    /// same index is published with an empty context that names the failed read, so reads
+    /// stop waiting and report the degradation.
+    #[tokio::test]
+    async fn a_failed_dependency_context_read_publishes_the_context_as_unavailable() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        let (mut context, _invalidations) = initial_preparation_context(root)?;
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = Arc::clone(&released);
+        context.context_reader = Arc::new(move |_, _, _, _| {
+            while !gate.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            rift_error::errors::server::read_unavailable()
+                .operation("dependency context")
+                .detail("the fixture reader fails")
+                .fail()
+        });
+        let pending = pending_complete_publication(&context).await?;
+
+        released.store(true, Ordering::Release);
+        let known = known_context_publication(&context).await?;
+        assert!(std::ptr::eq(
+            known.reads.workspace_index(),
+            pending.reads.workspace_index()
+        ));
+        let dependency_context = known.reads.dependency_context();
+        assert!(dependency_context.entries().is_empty());
+        let degraded: Vec<_> = dependency_context
+            .degradations()
+            .iter()
+            .map(|degradation| degradation.resolver.as_str())
+            .collect();
+        assert_eq!(degraded, ["context"]);
+        assert!(
+            !context
+                .validation
+                .dependency_context_read
+                .load(Ordering::Acquire),
+            "the failed read is over"
         );
         Ok(())
     }
