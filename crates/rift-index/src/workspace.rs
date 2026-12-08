@@ -4383,12 +4383,9 @@ impl WorkspaceIndex {
         let default = if let Some(default) = default {
             match view.commit(&default.commit_id())? {
                 Some(cached) => Some(cached),
-                None => self.seed_repository_generations(
-                    visibility,
-                    commits_max,
-                    (&view, projections.0),
-                    cancelled,
-                )?,
+                None => {
+                    self.seed_repository_generations(visibility, commits_max, &view, cancelled)?
+                }
             }
         } else {
             None
@@ -4746,10 +4743,10 @@ impl WorkspaceIndex {
         file: &CommittedFile<'_>,
     ) -> Result<(Option<TextSourceFile>, Option<IndexedFile>), RiftError> {
         let absolute = self.root.join(file.path.as_str());
-        let text = TextSourceFile::from_identity(
+        let text = TextSourceFile::keyed(
             file.path.clone(),
             file.source.to_owned(),
-            file.identity,
+            file.digest,
             file.executable,
             None,
         );
@@ -4766,13 +4763,13 @@ impl WorkspaceIndex {
     }
 }
 
-/// One file of a retained commit: its path, committed text, the blob that names it, and
-/// its executable bit.
+/// One file of a retained commit: its path, committed text, the key the commit recorded
+/// for it, and its executable bit.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CommittedFile<'a> {
     pub(crate) path: &'a ProjectPath,
     pub(crate) source: &'a str,
-    pub(crate) identity: FileIdentity,
+    pub(crate) digest: FileDigest,
     pub(crate) executable: bool,
 }
 

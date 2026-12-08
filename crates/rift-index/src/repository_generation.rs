@@ -89,6 +89,19 @@ impl<'a> GenerationFile<'a> {
     }
 }
 
+/// One committed file version a retained commit holds with no lexical rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryGap {
+    /// Path of the version.
+    pub path: ProjectPath,
+    /// Committed text.
+    pub source: String,
+    /// The key the commit recorded for `source`.
+    pub source_digest: FileDigest,
+    /// Executable state in the commit.
+    pub executable: bool,
+}
+
 /// Bytes restored for one path in one generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredFile {

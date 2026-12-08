@@ -291,11 +291,7 @@ async fn write_publication(
     let seed_cache = content_cache.clone();
     let seed_reads = Arc::clone(&published.reads);
     let seed_visibility = visibility.clone();
-    let lane_bounds = crate::validation::LexicalLaneBounds::of(index.lexical_limits());
-    let seed_bounds = rift_index::repository_generation::RepositoryLexicalBounds {
-        unit_bytes_max: lane_bounds.unit_bytes_max,
-        units_max: lane_bounds.units_max,
-    };
+    let fill_policy = derivation.clone();
     blocking
         .run_with_cancellation(
             "seed repository generations",
@@ -304,7 +300,7 @@ async fn write_publication(
                 seed_reads.seed_repository_generations(
                     &seed_visibility,
                     commits_max,
-                    (&derivation, seed_bounds),
+                    &derivation,
                     &seed_cache,
                     &|| token.is_cancelled(),
                 )
@@ -338,6 +334,8 @@ async fn write_publication(
     progress(IndexProgress::DocumentationWritten { pages });
     finish_trigrams(index).await?;
     let reads = Arc::clone(&published.reads);
+    let unit_bytes_max =
+        crate::validation::LexicalLaneBounds::of(index.lexical_limits()).unit_bytes_max;
     blocking
         .run_with_cancellation(
             "write repository syntax facts",
@@ -346,7 +344,21 @@ async fn write_publication(
                 content_cache.flush_repository()?;
                 reads.seed_repository_syntax(&visibility, commits_max, &content_cache, &|| {
                     token.is_cancelled()
-                })
+                })?;
+                let fill = reads.fill_commit_history(
+                    &fill_policy,
+                    unit_bytes_max,
+                    &content_cache,
+                    &|| token.is_cancelled(),
+                )?;
+                rift_tracing::debug!(
+                    component = "index",
+                    operation = "index.history_fill",
+                    commits = fill.commits,
+                    paths = fill.paths,
+                    "retained commits took history rows"
+                );
+                Ok(())
             },
         )
         .await?;

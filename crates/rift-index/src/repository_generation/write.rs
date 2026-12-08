@@ -5,7 +5,9 @@ use rift_core::FileDigest;
 use rift_error::RiftError;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 
-use super::{GenerationChange, GenerationFile, GenerationHead, PublishResult, RepositoryView};
+use super::{
+    GenerationChange, GenerationFile, GenerationHead, HistoryGap, PublishResult, RepositoryView,
+};
 use crate::repository_content::{open_connection, storage_error, write_error};
 
 struct File<'a> {
@@ -242,21 +244,6 @@ impl RepositoryView {
         parent: Option<i64>,
         changes: &[GenerationChange<'_>],
     ) -> Result<GenerationHead, RiftError> {
-        self.publish_commit_with(oid, parent, changes, |_, _| Ok(()))
-    }
-
-    /// Writes derived rows through `apply` in the transaction that adds this commit.
-    /// A commit the scope already holds does not invoke `apply`.
-    ///
-    /// # Errors
-    /// Returns the errors of [`Self::publish_commit`] and any error `apply` returns.
-    pub fn publish_commit_with(
-        &self,
-        oid: &str,
-        parent: Option<i64>,
-        changes: &[GenerationChange<'_>],
-        apply: impl FnOnce(&Transaction<'_>, i64) -> rusqlite::Result<()>,
-    ) -> Result<GenerationHead, RiftError> {
         if let Some(head) = self.commit(oid)? {
             return Ok(head);
         }
@@ -273,8 +260,101 @@ impl RepositoryView {
                 "INSERT INTO repo_commits(scope,oid,generation) VALUES(?1,?2,?3)",
                 params![self.scope, oid, new.id],
             )?;
-            apply(tx, new.id)?;
             Ok(new)
+        })
+    }
+
+    /// Retained commit generations of this scope, oldest first.
+    ///
+    /// # Errors
+    /// Returns a database error if the commits cannot be read.
+    pub fn retained_commit_generations(&self) -> Result<Vec<i64>, RiftError> {
+        self.read("read retained commit generations", |db| {
+            let mut query = db.prepare(
+                "SELECT generation FROM repo_commits WHERE scope=?1 ORDER BY generation",
+            )?;
+            query
+                .query_map([self.scope], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()
+        })
+    }
+
+    /// File versions `generation` publishes with no lexical rows that `served` does not
+    /// serve at the same path. A version `served` holds is answered by the current index.
+    /// A checkout keys its bytes by its own read, so equal bytes under another key match.
+    ///
+    /// # Errors
+    /// Returns a database error if either generation cannot be read.
+    pub fn history_gaps(&self, served: i64, generation: i64) -> Result<Vec<HistoryGap>, RiftError> {
+        self.read("read history gaps", |db| {
+            let mut query = db.prepare(
+                "WITH RECURSIVE ancestors(id,depth) AS (
+                    VALUES(?1,0) UNION ALL SELECT g.parent,a.depth+1 FROM ancestors a
+                    JOIN repo_generations g ON g.id=a.id WHERE g.parent IS NOT NULL
+                ), ranked AS (
+                    SELECT p.path,p.source,
+                        row_number() OVER (PARTITION BY p.path ORDER BY a.depth) AS ordinal
+                    FROM ancestors a JOIN repo_paths p ON p.generation=a.id
+                ), live AS MATERIALIZED (
+                    SELECT path,source FROM ranked WHERE ordinal=1 AND source IS NOT NULL
+                )
+                SELECT p.path,CAST(s.bytes AS TEXT),p.source,p.executable FROM repo_paths p
+                JOIN repo_payloads s ON s.digest=p.source
+                WHERE p.generation=?2 AND p.lexical IS NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM live l JOIN repo_payloads b ON b.digest=l.source
+                        WHERE l.path=p.path AND (l.source=p.source OR b.bytes=s.bytes)
+                    )
+                ORDER BY p.path",
+            )?;
+            query
+                .query_map(params![served, generation], |row| {
+                    let path: String = row.get(0)?;
+                    let digest: [u8; 32] = row.get(2)?;
+                    Ok(HistoryGap {
+                        path: rift_core::ProjectPath::new(path).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                0,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        })?,
+                        source: row.get(1)?,
+                        source_digest: FileDigest::from_bytes(digest),
+                        executable: row.get(3)?,
+                    })
+                })?
+                .collect()
+        })
+    }
+
+    /// Writes lexical rows for file versions of one retained commit and marks it ready.
+    /// Answers the paths that took rows; a path another pass already filled is kept.
+    ///
+    /// # Errors
+    /// Returns a database error or an invalid payload error.
+    pub fn fill_history(
+        &self,
+        generation: i64,
+        rows: &BTreeMap<rift_core::ProjectPath, Vec<u8>>,
+    ) -> Result<usize, RiftError> {
+        self.transaction("fill history lexical rows", |tx| {
+            self.require_scope(tx, generation)?;
+            let mut writer = crate::repository_lexical::ProjectionWriter::new(tx)?;
+            let mut attach = tx.prepare_cached(
+                "UPDATE repo_paths SET lexical=?1
+                 WHERE generation=?2 AND path=?3 AND lexical IS NULL AND source IS NOT NULL",
+            )?;
+            let mut filled = 0;
+            for (path, payload) in rows {
+                let (projection, _) = writer.stage(path.as_str(), payload)?;
+                filled += attach.execute(params![projection, generation, path.as_str()])?;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO repo_lexical_ready(generation) VALUES(?1)",
+                [generation],
+            )?;
+            Ok(filled)
         })
     }
 

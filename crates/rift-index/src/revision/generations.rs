@@ -3,32 +3,30 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rift_core::{FileIdentity, ProjectPath, SourceVisibility};
+use rift_core::{FileDigest, FileIdentity, ProjectPath, SourceVisibility};
 use rift_error::{RiftError, errors};
 use rift_history::{Repository, ResolvedRevision, TreeFile};
 use rift_protocol::source::{SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD};
 
 use super::{RevisionPaths, directory_depth};
 use crate::repository_generation::{
-    GenerationChange, GenerationEntry, GenerationFile, GenerationHead, RepositoryLexicalBounds,
-    RepositoryView,
+    GenerationChange, GenerationEntry, GenerationFile, GenerationHead, RepositoryView,
 };
 use crate::workspace::{CommittedFile, WorkspaceIndex};
 
-/// The identity of one committed file: its blob id names the bytes, so a checkout whose
-/// file is that blob keys it the same without reading it.
-fn committed_identity(file: &TreeFile, text: &str) -> FileIdentity {
+/// The key of one committed file: its blob id names the bytes, so a checkout whose file
+/// is that blob keys it the same without reading it.
+fn committed_digest(file: &TreeFile, text: &str) -> FileDigest {
     FileIdentity::Blob {
         id: file.blob(),
         length: u64::try_from(text.len()).unwrap_or(u64::MAX),
     }
+    .digest()
 }
 
 impl WorkspaceIndex {
     /// Imports the retained default branch commits oldest first. The first generation
-    /// holds a complete inventory. Later generations replace only changed paths. Each
-    /// changed path carries lexical rows derived from its committed static facts, under
-    /// `bounds`, so history search reads every retained commit.
+    /// holds a complete inventory. Later generations replace only changed paths.
     /// Returns the newest generation selected while holding the seed lock.
     ///
     /// # Errors
@@ -37,7 +35,7 @@ impl WorkspaceIndex {
         &self,
         visibility: &SourceVisibility,
         commits_max: usize,
-        (view, bounds): (&RepositoryView, RepositoryLexicalBounds),
+        view: &RepositoryView,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<GenerationHead>, RiftError> {
         let _seed = view.claim_commit_seed(cancelled)?;
@@ -50,7 +48,6 @@ impl WorkspaceIndex {
         let mut prior: Option<(ResolvedRevision, GenerationHead)> = None;
         let mut previous_tree = None;
         let mut retained = BTreeSet::new();
-        let writer = view.with_units_max(bounds.units_max);
         for entry in window.iter().rev() {
             check_cancelled(cancelled)?;
             let revision = entry.revision();
@@ -85,7 +82,7 @@ impl WorkspaceIndex {
                 .map(|id| view.inventory(id, self.limits().files_max()))
                 .transpose()?
                 .unwrap_or_default();
-            let mut changes = BTreeMap::<ProjectPath, Option<(String, bool, FileIdentity)>>::new();
+            let mut changes = BTreeMap::<ProjectPath, Option<(String, bool, FileDigest)>>::new();
             let mut admitted = (0usize, 0usize);
             for (path, entry) in &inventory {
                 if listed
@@ -117,12 +114,21 @@ impl WorkspaceIndex {
                     admitted.0 = admitted.0.saturating_add(1);
                     admitted.1 = admitted.1.saturating_add(text.len());
                     self.admit_generation(Path::new(path.as_str()), admitted)?;
-                    let identity = committed_identity(file, &text);
-                    changes.insert(path, Some((text, file.executable(), identity)));
+                    let digest = committed_digest(file, &text);
+                    changes.insert(path, Some((text, file.executable(), digest)));
                 }
             }
+            let delta = changes
+                .iter()
+                .map(|(path, file)| GenerationChange {
+                    path,
+                    file: file.as_ref().map(|(text, executable, digest)| {
+                        GenerationFile::source(text, *digest, *executable)
+                    }),
+                })
+                .collect::<Vec<_>>();
             check_cancelled(cancelled)?;
-            let next = self.publish_seeded_commit(&writer, (&oid, parent), &changes, bounds)?;
+            let next = view.publish_commit(&oid, parent, &delta)?;
             prior = Some((revision.clone(), next));
             previous_tree = Some(listed);
         }
@@ -131,40 +137,51 @@ impl WorkspaceIndex {
         Ok(prior.map(|(_, generation)| generation))
     }
 
-    /// Publishes one retained commit with lexical rows derived from its changed paths.
-    fn publish_seeded_commit(
+    /// Derives lexical rows for retained commit file versions that hold none and that
+    /// the served generation does not serve, then marks each commit ready. Runs after the
+    /// checkout publication, so a branch switch never pays for it. Answers the commits
+    /// visited and the paths that took rows.
+    ///
+    /// # Errors
+    /// Returns a storage, syntax or cancellation error. Commits filled before it stay filled.
+    pub fn fill_commit_history(
         &self,
-        writer: &RepositoryView,
-        (oid, parent): (&str, Option<i64>),
-        changes: &BTreeMap<ProjectPath, Option<(String, bool, FileIdentity)>>,
-        bounds: RepositoryLexicalBounds,
-    ) -> Result<GenerationHead, RiftError> {
-        let committed = changes
-            .iter()
-            .filter_map(|(path, file)| {
-                let (source, executable, identity) = file.as_ref()?;
-                Some(CommittedFile {
-                    path,
-                    source,
-                    identity: *identity,
-                    executable: *executable,
+        view: &RepositoryView,
+        unit_bytes_max: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<HistoryFill, RiftError> {
+        let mut fill = HistoryFill::default();
+        let Some(served) = view.head()? else {
+            return Ok(fill);
+        };
+        for generation in view.retained_commit_generations()? {
+            check_cancelled(cancelled)?;
+            let gaps = view.history_gaps(served.id, generation)?;
+            if gaps.is_empty() {
+                continue;
+            }
+            let committed = gaps
+                .iter()
+                .map(|gap| CommittedFile {
+                    path: &gap.path,
+                    source: &gap.source,
+                    digest: gap.source_digest,
+                    executable: gap.executable,
                 })
-            })
-            .collect::<Vec<_>>();
-        let rows = self.committed_lexical_rows(&committed, bounds.unit_bytes_max)?;
-        let delta = changes
-            .iter()
-            .map(|(path, file)| GenerationChange {
-                path,
-                file: file
-                    .as_ref()
-                    .map(|(text, executable, identity)| GenerationFile {
-                        lexical: Some(rows.get(path).map_or(b"[]", Vec::as_slice)),
-                        ..GenerationFile::source(text, identity.digest(), *executable)
-                    }),
-            })
-            .collect::<Vec<_>>();
-        writer.publish_commit_with(oid, parent, &delta, crate::repository_lexical::mark_ready)
+                .collect::<Vec<_>>();
+            let derived = self.committed_lexical_rows(&committed, unit_bytes_max)?;
+            let rows = gaps
+                .iter()
+                .map(|gap| {
+                    let payload = derived.get(&gap.path).cloned();
+                    (gap.path.clone(), payload.unwrap_or_else(|| b"[]".to_vec()))
+                })
+                .collect::<BTreeMap<_, _>>();
+            check_cancelled(cancelled)?;
+            fill.commits += 1;
+            fill.paths += view.fill_history(generation, &rows)?;
+        }
+        Ok(fill)
     }
 
     fn admit_generation(
@@ -242,6 +259,15 @@ impl WorkspaceIndex {
     }
 }
 
+/// What one history fill wrote.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryFill {
+    /// Retained commits that took rows.
+    pub commits: usize,
+    /// File versions that took rows.
+    pub paths: usize,
+}
+
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), RiftError> {
     if cancelled() {
         errors::index::workspace_cancelled().fail()
@@ -257,14 +283,9 @@ mod tests {
     use rift_history::fixture::{commit_all, git, init};
     use rift_protocol::identity::SymbolNamespace;
 
-    const BOUNDS: RepositoryLexicalBounds = RepositoryLexicalBounds {
-        unit_bytes_max: 65_536,
-        units_max: 100_000,
-    };
-
     #[test]
-    fn history_finds_a_declaration_a_later_commit_removed() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn history_fill_finds_a_declaration_a_later_commit_removed()
+    -> Result<(), Box<dyn std::error::Error>> {
         use rift_ranking::{ParsedQuery, QueryPhase};
 
         let tmp = tempfile::tempdir()?;
@@ -274,6 +295,7 @@ mod tests {
             root.join("lib.rs"),
             "pub fn vanished_beacon() {}\npub fn kept_steady() {}\n",
         )?;
+        std::fs::write(root.join("other.rs"), "pub fn untouched() {}\n")?;
         commit_all(root, "base");
         let repo = Repository::open(root)?;
         let base = repo.resolve("HEAD")?.commit_id();
@@ -286,9 +308,13 @@ mod tests {
             &visibility,
             &rift_core::TextFileInclusion::default(),
         )?;
+        let bounds = crate::repository_generation::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+            units_max: 100_000,
+        };
         assert!(index.publish_repository_generation(
             "policy",
-            BOUNDS,
+            bounds,
             false,
             None,
             (&visibility, 2),
@@ -301,12 +327,24 @@ mod tests {
         let read = view
             .pin_revision(&index.tree_revision())?
             .expect("served generation");
-        let hits = read.search_history(
-            &ParsedQuery::parse("vanished_beacon")?,
-            QueryPhase::Broad,
-            None,
-            10,
-        )?;
+        let query = ParsedQuery::parse("vanished_beacon")?;
+        assert!(
+            read.search_history(&query, QueryPhase::Broad, None, 10)?
+                .is_empty()
+        );
+        // Only the base version of lib.rs is not served: other.rs and the newest lib.rs are.
+        let fill = index.fill_commit_history(&view, 65_536, &|| false)?;
+        assert_eq!(
+            fill,
+            HistoryFill {
+                commits: 1,
+                paths: 1
+            }
+        );
+        let read = view
+            .pin_revision(&index.tree_revision())?
+            .expect("served generation");
+        let hits = read.search_history(&query, QueryPhase::Broad, None, 10)?;
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|hit| hit.commit() == base));
         assert!(hits.iter().any(|hit| {
@@ -315,13 +353,10 @@ mod tests {
                 .as_str()
                 .contains("vanished_beacon")
         }));
-        let kept = read.search_history(
-            &ParsedQuery::parse("kept_steady")?,
-            QueryPhase::Broad,
-            None,
-            10,
-        )?;
-        assert!(kept.is_empty());
+        assert_eq!(
+            index.fill_commit_history(&view, 65_536, &|| false)?,
+            HistoryFill::default()
+        );
         Ok(())
     }
 
@@ -363,7 +398,7 @@ mod tests {
         let peer = scope(&linked)?;
         let repo = Repository::open(&root)?;
         let previous = repo.resolve("HEAD")?.commit_id();
-        index.seed_repository_generations(&visibility, 1, (&peer, BOUNDS), &|| false)?;
+        index.seed_repository_generations(&visibility, 1, &peer, &|| false)?;
         let active = Cell::new(Some(main.claim_commit_seed(&|| false)?));
         let polls = Cell::new(0);
         let cancelled = peer
@@ -374,16 +409,15 @@ mod tests {
             .expect_err("cancellation while another checkout owns the seed");
         assert_eq!(cancelled.slug(), errors::index::workspace_cancelled::SLUG);
         polls.set(0);
-        let selected =
-            index.seed_repository_generations(&visibility, 1, (&peer, BOUNDS), &|| {
-                polls.set(polls.get() + 1);
-                if polls.get() == 2 {
-                    std::fs::write(root.join("second.rs"), "fn second() {}").expect("fixture");
-                    commit_all(&root, "second");
-                    drop(active.take());
-                }
-                false
-            })?;
+        let selected = index.seed_repository_generations(&visibility, 1, &peer, &|| {
+            polls.set(polls.get() + 1);
+            if polls.get() == 2 {
+                std::fs::write(root.join("second.rs"), "fn second() {}").expect("fixture");
+                commit_all(&root, "second");
+                drop(active.take());
+            }
+            false
+        })?;
         let current = repo.resolve("HEAD")?.commit_id();
         assert!(selected.is_some());
         assert_eq!(selected, peer.commit(&current)?);
@@ -414,7 +448,7 @@ mod tests {
             .for_workspace(root)?
             .repository_view(&SymbolNamespace::Local, "policy")?
             .expect("versioned root");
-        index.seed_repository_generations(&visibility, 1, (&view, BOUNDS), &|| false)?;
+        index.seed_repository_generations(&visibility, 1, &view, &|| false)?;
         let seeded = view.commit(&commit)?.expect("seeded commit");
         assert!(
             view.file(seeded.id, &ProjectPath::new("blob.rs")?)?
@@ -459,11 +493,11 @@ mod tests {
         let lib = ProjectPath::new("lib.rs")?;
         let gone = ProjectPath::new("gone.rs")?;
         let error = index
-            .seed_repository_generations(&visibility, 3, (&view, BOUNDS), &|| true)
+            .seed_repository_generations(&visibility, 3, &view, &|| true)
             .expect_err("cancelled");
         assert_eq!(error.slug(), errors::index::workspace_cancelled::SLUG);
         assert!(view.commit(&base)?.is_none());
-        index.seed_repository_generations(&visibility, 3, (&view, BOUNDS), &|| false)?;
+        index.seed_repository_generations(&visibility, 3, &view, &|| false)?;
         let a = view.commit(&base)?.expect("base");
         let b = view.commit(&middle)?.expect("second commit");
         let c = view.commit(&newest)?.expect("latest commit");
@@ -486,7 +520,7 @@ mod tests {
                 changes
             );
         }
-        index.seed_repository_generations(&visibility, 2, (&view, BOUNDS), &|| false)?;
+        index.seed_repository_generations(&visibility, 2, &view, &|| false)?;
         assert!(view.commit(&base)?.is_none());
         assert_eq!(view.commit(&newest)?, Some(c));
         Ok(())
