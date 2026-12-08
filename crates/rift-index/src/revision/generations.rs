@@ -414,6 +414,48 @@ mod tests {
     }
 
     #[test]
+    fn a_store_of_an_earlier_commit_layout_is_rebuilt_and_seeded_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root);
+        std::fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        commit_all(root, "base");
+        let repo = Repository::open(root)?;
+        let base = repo.resolve("HEAD")?.commit_id();
+        let visibility = SourceVisibility::default();
+        let index = WorkspaceIndex::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &visibility,
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        let seed = || -> Result<RepositoryView, Box<dyn std::error::Error>> {
+            let view = WorkspaceContentCache::default()
+                .for_workspace(root)?
+                .repository_view(&SymbolNamespace::Local, "policy")?
+                .expect("versioned root");
+            index.seed_repository_generations(&visibility, 2, &view, &|| false)?;
+            Ok(view)
+        };
+        drop(seed()?);
+        let path = crate::repository_content::RepositoryContent::path(repo.common_directory());
+        rusqlite::Connection::open(&path)?.execute_batch(
+            "DROP TABLE repo_commits;
+             CREATE TABLE repo_commits(
+                scope BLOB NOT NULL, oid TEXT NOT NULL,
+                generation INTEGER NOT NULL REFERENCES repo_generations,
+                PRIMARY KEY(scope,oid)
+             ) WITHOUT ROWID;
+             INSERT INTO repo_commits SELECT scope,'stale',id FROM repo_generations;",
+        )?;
+        let view = seed()?;
+        assert_eq!(view.commit_position(&base)?, Some(0));
+        assert!(view.commit("stale")?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn a_wider_window_keeps_history_naming_the_newest_holding_commit()
     -> Result<(), Box<dyn std::error::Error>> {
         use rift_ranking::{ParsedQuery, QueryPhase};

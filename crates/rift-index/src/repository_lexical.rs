@@ -8,32 +8,40 @@ pub use search::HistoryMatch;
 use crate::lexical::LexicalDocumentRecord;
 use rusqlite::{CachedStatement, Connection, Transaction, params};
 
-pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(&format!(
-        "CREATE TABLE IF NOT EXISTS repo_lexical_ready(
+/// The statements that create the lexical projection tables, in order.
+pub(crate) fn layout() -> [String; 6] {
+    [
+        "CREATE TABLE repo_lexical_ready(
             generation INTEGER PRIMARY KEY REFERENCES repo_generations ON DELETE CASCADE
-        );
-        CREATE TABLE IF NOT EXISTS repo_lexical_projections(
+        )"
+        .to_owned(),
+        "CREATE TABLE repo_lexical_projections(
             id INTEGER PRIMARY KEY, path TEXT NOT NULL, documents INTEGER NOT NULL,
             tokens INTEGER NOT NULL, file_rows INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS repo_lexical_documents(
+        )"
+        .to_owned(),
+        "CREATE TABLE repo_lexical_documents(
             id INTEGER PRIMARY KEY, projection INTEGER NOT NULL, identity TEXT NOT NULL,
             kind TEXT NOT NULL, byte_offset INTEGER, byte_length INTEGER NOT NULL,
             tokens INTEGER NOT NULL, UNIQUE(projection,identity)
-        );
-        CREATE VIRTUAL TABLE IF NOT EXISTS repo_lexical_fts USING fts5(
+        )"
+        .to_owned(),
+        format!(
+            "CREATE VIRTUAL TABLE repo_lexical_fts USING fts5(
             name,qualified_name,identifier_terms,signature,documentation,file_content,
             content='', contentless_delete=1, tokenize='{}'
-        );
-        CREATE VIRTUAL TABLE IF NOT EXISTS repo_lexical_trigram USING fts5(
+        )",
+            rift_ranking::CORPUS_TOKENIZER
+        ),
+        format!(
+            "CREATE VIRTUAL TABLE repo_lexical_trigram USING fts5(
             file_content,content='',contentless_delete=1,detail=none,tokenize='{}'
-        );
-        CREATE VIRTUAL TABLE IF NOT EXISTS repo_lexical_words
-            USING fts5vocab(repo_lexical_fts,'instance');",
-        rift_ranking::CORPUS_TOKENIZER,
-        rift_ranking::TRIGRAM_TOKENIZER
-    ))
+        )",
+            rift_ranking::TRIGRAM_TOKENIZER
+        ),
+        "CREATE VIRTUAL TABLE repo_lexical_words USING fts5vocab(repo_lexical_fts,'instance')"
+            .to_owned(),
+    ]
 }
 
 /// Marks a generation's projections ready once its publication transaction staged them.

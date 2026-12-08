@@ -1217,7 +1217,7 @@ fn open_lock_held(busy_timeout_ms: u32) -> std::io::Error {
 /// The objects of a file, as `(type, name, tbl_name, sql)` in name order: every table,
 /// index, view, and trigger except `SQLite`'s own. The caller keeps its layout's objects
 /// and their attached indexes and triggers: other stores keep tables of their own.
-const LAYOUT_OBJECTS: &str = "SELECT type, name, tbl_name, sql FROM sqlite_schema \
+pub(crate) const LAYOUT_OBJECTS: &str = "SELECT type, name, tbl_name, sql FROM sqlite_schema \
     WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND sql IS NOT NULL ORDER BY name";
 
 /// Creates the layout of `name` in the file at `path`.
@@ -1243,46 +1243,18 @@ async fn prepare_layout(
         .exec(&mut *connection)
         .await
         .map_err(|source| name.failed(path, source))?;
-    let mut expected: Vec<(&str, &str)> = name
-        .layout()
-        .iter()
-        .map(|statement| (layout_object_name(statement), *statement))
-        .collect();
-    expected.sort_unstable();
-    let stored: Vec<(String, String, String, String)> = layout_objects(&rows)
-        .map_err(|source| name.failed(path, source))?
-        .into_iter()
-        .filter(|(_, object, table, _)| {
-            expected
-                .iter()
-                .any(|(named, _)| named == object || named == table)
-        })
-        .collect();
-    let current: Vec<(&str, &str)> = stored
-        .iter()
-        .map(|(_, object, _, sql)| (object.as_str(), sql.as_str()))
-        .collect();
-    if current == expected {
+    let stored = layout_objects(&rows).map_err(|source| name.failed(path, source))?;
+    let Some(drops) = stale_layout_drops(&stored, name.layout()) else {
         return Ok(());
-    }
+    };
     let mut transaction = connection
         .transaction_builder()
         .mode(TransactionMode::Immediate)
         .begin()
         .await
         .map_err(|source| name.failed(path, source))?;
-    // Virtual tables go first: dropping one drops its shadow tables, and a vocabulary
-    // table may name another. `IF EXISTS` skips indexes their table already took along.
-    let mut drops: Vec<&(String, String, String, String)> = stored.iter().collect();
-    drops.sort_by_key(|(kind, _, _, sql)| {
-        (
-            !sql.starts_with("CREATE VIRTUAL TABLE"),
-            kind.as_str() == "index",
-        )
-    });
-    for (kind, object, _, _) in drops {
-        let quoted = object.replace('"', "\"\"");
-        toasty::sql::statement(format!("DROP {kind} IF EXISTS \"{quoted}\""))
+    for drop in drops {
+        toasty::sql::statement(drop)
             .exec(&mut transaction)
             .await
             .map_err(|source| name.failed(path, source))?;
@@ -1297,6 +1269,53 @@ async fn prepare_layout(
         .commit()
         .await
         .map_err(|source| name.failed(path, source))
+}
+
+/// The `DROP` statements that clear a file's layout objects before the layout runs again,
+/// or `None` when `stored`, the [`LAYOUT_OBJECTS`] rows of the file, holds exactly the
+/// objects `layout` creates. Objects of other stores are left out.
+///
+/// Virtual tables go first: dropping one drops its shadow tables, and a vocabulary table
+/// may name another. `IF EXISTS` skips indexes their table already took along.
+pub(crate) fn stale_layout_drops<S: AsRef<str>>(
+    stored: &[(String, String, String, String)],
+    layout: &[S],
+) -> Option<Vec<String>> {
+    let mut expected: Vec<(&str, &str)> = layout
+        .iter()
+        .map(|statement| (layout_object_name(statement.as_ref()), statement.as_ref()))
+        .collect();
+    expected.sort_unstable();
+    let mut drops: Vec<&(String, String, String, String)> = stored
+        .iter()
+        .filter(|(_, object, table, _)| {
+            expected
+                .iter()
+                .any(|(named, _)| named == object || named == table)
+        })
+        .collect();
+    let current: Vec<(&str, &str)> = drops
+        .iter()
+        .map(|(_, object, _, sql)| (object.as_str(), sql.as_str()))
+        .collect();
+    if current == expected {
+        return None;
+    }
+    drops.sort_by_key(|(kind, _, _, sql)| {
+        (
+            !sql.starts_with("CREATE VIRTUAL TABLE"),
+            kind.as_str() == "index",
+        )
+    });
+    Some(
+        drops
+            .into_iter()
+            .map(|(kind, object, _, _)| {
+                let quoted = object.replace('"', "\"\"");
+                format!("DROP {kind} IF EXISTS \"{quoted}\"")
+            })
+            .collect(),
+    )
 }
 
 /// The `(type, name, tbl_name, sql)` rows [`LAYOUT_OBJECTS`] answered; a row of another
