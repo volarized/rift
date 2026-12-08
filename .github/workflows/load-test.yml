@@ -57,7 +57,7 @@ jobs:
           path: target/integration.tar.zst
           key: >-
             integration-archive-${{ runner.os }}-${{ runner.arch }}-${{
-            hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/**', 'vendor/**', '.config/nextest.toml', 'justfile') }}
+            hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/**', '.config/nextest.toml', 'justfile') }}
       # The R2 secrets reach this step alone, and the sccache server it starts
       # holds them for every later compile. See `dev/src/rift_dev/build_cache.py`.
       - name: Start the build cache
