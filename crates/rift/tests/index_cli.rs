@@ -942,3 +942,73 @@ fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
     assert_eq!(synced["warnings"][1]["paths"][0], "GUIDE.md", "{synced}");
     Ok(())
 }
+
+#[test]
+fn prune_keeps_only_the_checkouts_unless_told_a_count_and_covers_every_served_index() -> TestResult
+{
+    let workspace = registered_root()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path();
+    git(root, &["init", "-q"])?;
+    for change in 0..3 {
+        std::fs::write(
+            root.join("change.rs"),
+            format!("pub fn change_{change}() {{}}\n"),
+        )?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", &format!("change {change}")])?;
+    }
+    // The extra keeps its own profiles only as its own repository: inside the root's, the
+    // root's configuration decides.
+    git(&root.join("beta"), &["init", "-q"])?;
+    let synced = rift(root, home.path(), &["index", "sync", "--max-revisions=3"])?;
+    assert!(synced.status.success(), "{synced:?}");
+
+    let kept = json(&rift(
+        root,
+        home.path(),
+        &["index", "prune", "--revisions=3", "--json"],
+    )?)?;
+    assert_eq!(kept["outcome"], "pruned", "{kept}");
+    assert_eq!(kept["revisions"], 0, "three kept of three: {kept}");
+
+    let pruned = rift(root, home.path(), &["index", "prune"])?;
+    assert!(pruned.status.success(), "{pruned:?}");
+    let stderr = String::from_utf8(pruned.stderr)?;
+    assert!(
+        stderr
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("🧹 Pruning indexed Git revisions")),
+        "the start line comes first: {stderr}"
+    );
+    assert!(stderr.contains("1 of 1 trimming"), "{stderr}");
+    let stdout = String::from_utf8(pruned.stdout)?;
+    assert!(
+        stdout.contains("Removed ") && !stdout.contains("Removed 0 "),
+        "the revisions behind the checkout go: {stdout}"
+    );
+    let again = json(&rift(root, home.path(), &["index", "prune", "--json"])?)?;
+    assert_eq!(again["revisions"], 0, "only the checkout is left: {again}");
+
+    let all = json(&rift(
+        root,
+        home.path(),
+        &["index", "prune", "--all", "--json"],
+    )?)?;
+    assert_eq!(all["command"], "index prune");
+    assert_eq!(all["outcome"], "pruned_all", "{all}");
+    assert_eq!(
+        synced_scopes(&all),
+        [
+            (None, None, "pruned"),
+            (None, Some("dev"), "pruned"),
+            (Some("alpha"), None, "pruned"),
+            (Some("beta"), None, "pruned"),
+            (Some("beta"), Some("dev"), "pruned"),
+        ],
+        "{all}"
+    );
+    assert_eq!(all["failed"], 0, "{all}");
+    Ok(())
+}

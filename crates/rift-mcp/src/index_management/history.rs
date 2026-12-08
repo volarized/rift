@@ -71,12 +71,35 @@ pub(super) fn sync(
     Ok(written)
 }
 
-pub(super) fn prune(root: &Path, revisions: u64) -> Result<super::Pruned, RiftError> {
-    let repository = Repository::open(root)?;
+pub(super) fn prune(
+    root: &Path,
+    revisions: Option<u64>,
+    progress: &dyn Fn(usize, usize),
+) -> Result<super::Pruned, RiftError> {
+    let repository = match Repository::open(root) {
+        Ok(repository) => repository,
+        // A project outside Git holds no indexed revision.
+        Err(error) if error.slug() == errors::history::unversioned::SLUG => {
+            return Ok(super::Pruned::default());
+        }
+        Err(error) => return Err(error),
+    };
     let roots = workspace_roots(&repository)?;
+    // Without a count, every worktree's checked-out commit is the whole retained set.
+    let checkouts: BTreeSet<String> = roots
+        .iter()
+        .filter_map(|root| {
+            Repository::open(root)
+                .and_then(|worktree| worktree.resolve("HEAD"))
+                .ok()
+                .map(|head| head.commit_id())
+        })
+        .collect();
     let mut selected = BTreeSet::new();
     let mut pruned = super::Pruned::default();
-    for root in roots {
+    let total = roots.len();
+    for (visited, root) in roots.into_iter().enumerate() {
+        progress(visited + 1, total);
         let configuration = ConfigurationState::accept(&root);
         if let Err(error) = &configuration.accepted {
             return Err((**error).clone());
@@ -93,14 +116,21 @@ pub(super) fn prune(root: &Path, revisions: u64) -> Result<super::Pruned, RiftEr
         {
             continue;
         }
-        let mut history = configuration.history_configuration();
-        history.max_revisions = revisions;
-        let analysis = analysis(&root, &configuration, &history)?;
+        let keep = match revisions {
+            Some(revisions) => {
+                let mut history = configuration.history_configuration();
+                history.max_revisions = revisions;
+                analysis(&root, &configuration, &history)?
+                    .plan(&HashMap::new())?
+                    .keep()
+                    .clone()
+            }
+            None => checkouts.clone(),
+        };
         let store = HistoryStore::open(&location)?;
         let mut writer = filler(&store, "prune index history")?;
         let before = store_bytes();
-        let plan = analysis.plan(&HashMap::new())?;
-        let removed = writer.trim(plan.keep())?;
+        let removed = writer.trim(&keep)?;
         writer.checkpoint()?;
         let after = store_bytes();
         drop(writer);

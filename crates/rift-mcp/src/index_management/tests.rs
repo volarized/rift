@@ -235,7 +235,7 @@ fn pruning_keeps_each_worktrees_window_in_the_shared_store_and_unrelated_files()
         );
     }
 
-    let pruned = prune(&root, 1)?;
+    let pruned = prune(&root, Some(1), &|_, _| {})?;
 
     assert_eq!(pruned.revisions, 3);
     assert!(

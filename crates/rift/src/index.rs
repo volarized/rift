@@ -30,6 +30,9 @@ use each::{EntryResult, IndexEntry, IndexOperation};
 
 const SYNC_REVISIONS_DEFAULT: u64 = 3;
 
+/// What `--max-revisions` of sync and `--revisions` of prune count, in one wording.
+const REVISIONS_HELP: &str = "Most Git revisions kept in total across the default branch or release window and every worktree";
+
 /// Which indexes an index command acts on: the current project's own by default.
 #[derive(Clone, Copy, Debug, clap::Args)]
 pub(super) struct IndexSelection {
@@ -49,9 +52,9 @@ pub(super) enum IndexCommand {
         /// Rewrite the index and reanalyze the selected revisions.
         #[arg(long)]
         full: bool,
-        /// Most Git revisions selected from the default branch or release window.
         #[arg(
             long,
+            help = REVISIONS_HELP,
             default_value_t = SYNC_REVISIONS_DEFAULT,
             value_name = "N",
             value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX)
@@ -63,14 +66,18 @@ pub(super) enum IndexCommand {
         #[command(flatten)]
         selection: IndexSelection,
     },
-    /// Remove indexed Git revisions outside the retained windows.
+    /// Remove indexed Git revisions of the repository and its worktrees: every revision but
+    /// the checked-out ones, or those outside `--revisions`.
     Prune {
-        /// Apply to the repository and its worktrees.
-        #[arg(long, required = true)]
-        all: bool,
-        /// Keep this many recent revisions from the default branch or release window.
-        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX))]
-        revisions: u64,
+        #[command(flatten)]
+        selection: IndexSelection,
+        #[arg(
+            long,
+            help = REVISIONS_HELP,
+            value_name = "N",
+            value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX)
+        )]
+        revisions: Option<u64>,
     },
     /// Compact the workspace and repository indexes. When a server serves the workspace, the
     /// compaction runs in that server between rebuilds and the command follows it.
@@ -133,6 +140,113 @@ pub(super) enum IndexOutcome {
     SyncedAll(SyncReport),
     /// A compaction of the current project and every index it serves, one entry per index.
     CompactedAll(CompactReport),
+    /// A prune of the current project and every index it serves, one entry per index.
+    PrunedAll(PruneReport),
+}
+
+/// What pruning one index removed and did to its history stores' size.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "outcome", rename = "pruned")]
+pub(super) struct PruneOutcome {
+    revisions: u64,
+    bytes_before: u64,
+    bytes_after: u64,
+    /// Bytes the visited stores keep on their freelists, which a compaction returns.
+    free_bytes: u64,
+}
+
+impl From<PruneOutcome> for IndexOutcome {
+    fn from(pruned: PruneOutcome) -> Self {
+        Self::Pruned {
+            revisions: pruned.revisions,
+            bytes_before: pruned.bytes_before,
+            bytes_after: pruned.bytes_after,
+            free_bytes: pruned.free_bytes,
+        }
+    }
+}
+
+/// `rift index prune --all`: each index's own outcome and the summed counts and sizes of
+/// those that pruned.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub(super) struct PruneReport {
+    indexes: Vec<IndexEntry<PruneOutcome>>,
+    revisions: u64,
+    bytes_before: u64,
+    bytes_after: u64,
+    free_bytes: u64,
+    /// Indexes whose prune failed.
+    failed: usize,
+}
+
+impl PruneReport {
+    fn read(indexes: Vec<IndexEntry<PruneOutcome>>) -> Self {
+        let mut report = Self {
+            indexes: Vec::new(),
+            revisions: 0,
+            bytes_before: 0,
+            bytes_after: 0,
+            free_bytes: 0,
+            failed: each::failed(&indexes),
+        };
+        for index in &indexes {
+            if let EntryResult::Done(done) = &index.result {
+                report.revisions = report.revisions.saturating_add(done.revisions);
+                report.bytes_before = report.bytes_before.saturating_add(done.bytes_before);
+                report.bytes_after = report.bytes_after.saturating_add(done.bytes_after);
+                report.free_bytes = report.free_bytes.saturating_add(done.free_bytes);
+            }
+        }
+        report.indexes = indexes;
+        report
+    }
+
+    fn lines(&self) -> Vec<StatusLine> {
+        let mut lines: Vec<_> = self
+            .indexes
+            .iter()
+            .map(|index| match &index.result {
+                EntryResult::Done(done) => reclaimed(
+                    StatusLine::new(Glyph::Clean)
+                        .value(index.label.clone())
+                        .text(": removed ")
+                        .value(counted(done.revisions, "revision", "revisions"))
+                        .text("."),
+                    done.bytes_before,
+                    done.bytes_after,
+                ),
+                EntryResult::Failed(failed) => each::failed_line(&index.label, &failed.error),
+            })
+            .collect();
+        let total = self.indexes.len();
+        let line = StatusLine::new(if self.failed == 0 {
+            Glyph::Clean
+        } else {
+            Glyph::Warn
+        })
+        .text("Removed ")
+        .value(counted(
+            self.revisions,
+            "indexed Git revision",
+            "indexed Git revisions",
+        ))
+        .text(" in ")
+        .value(counted(
+            u64::try_from(total - self.failed).unwrap_or(u64::MAX),
+            "index",
+            "indexes",
+        ))
+        .text(".");
+        let line = reclaimed(line, self.bytes_before, self.bytes_after);
+        lines.push(if self.failed == 0 {
+            line
+        } else {
+            line.text(" ")
+                .value(format!("{} of {total}", self.failed))
+                .text(" failed.")
+        });
+        lines
+    }
 }
 
 /// What compacting one index did to its size.
@@ -463,16 +577,26 @@ pub(super) async fn run(
             }
             sync_all(mode, max_revisions, output, readings).await
         }
-        IndexCommand::Prune { all, revisions } => {
-            debug_assert!(all);
-            super::update::run_blocking(move || index_management::prune(root, revisions))
-                .await
-                .map(|pruned| IndexOutcome::Pruned {
-                    revisions: u64::try_from(pruned.revisions).unwrap_or(u64::MAX),
-                    bytes_before: pruned.bytes_before,
-                    bytes_after: pruned.bytes_after,
-                    free_bytes: pruned.free_bytes,
-                })
+        IndexCommand::Prune {
+            selection,
+            revisions,
+        } => {
+            if !selection.all {
+                return prune_index(root, revisions, output)
+                    .await
+                    .map(IndexOutcome::from);
+            }
+            let entries = each::for_each_index(output, async |root: &Path| {
+                prune_index(root, revisions, output).await
+            })
+            .await?;
+            let failure = each::incomplete(IndexOperation::Prune, &entries);
+            let outcome = IndexOutcome::PrunedAll(PruneReport::read(entries));
+            if let Some(failure) = failure {
+                output.report(IndexOperation::Prune.command(), &outcome);
+                return Err(failure);
+            }
+            Ok(outcome)
         }
         IndexCommand::Compact { selection } => {
             if !selection.all {
@@ -602,12 +726,12 @@ async fn launch_all(mode: SyncMode, max_revisions: u64) -> Result<IndexOutcome, 
 /// Compacts the index at `root`: in the server that serves it, between its rebuilds, else
 /// in this process. Prints the start line at once and each step under it.
 async fn compact_index(root: &Path, output: &Output) -> Result<CompactOutcome, RiftError> {
-    let progress = CompactProgress::start(*output);
+    let progress = StepProgress::start(*output, "Compacting the index");
     let measured = root.to_path_buf();
     let bytes_before = super::update::run_blocking(move || index_size(&measured)).await?;
     let repository = match rift_mcp::read_serving(root) {
         Some(lock) => served_compact(&lock, &progress).await,
-        None => index_management::compact(root, &|step| progress.step(step)).await,
+        None => index_management::compact(root, &|step| progress.compact_step(step)).await,
     };
     progress.finish();
     let repository = repository?;
@@ -622,7 +746,7 @@ async fn compact_index(root: &Path, output: &Output) -> Result<CompactOutcome, R
 
 /// Hands the compaction to the server `lock` records and follows it until it ends,
 /// showing each step the server passes.
-async fn served_compact(lock: &ServerLock, progress: &CompactProgress) -> Result<bool, RiftError> {
+async fn served_compact(lock: &ServerLock, progress: &StepProgress) -> Result<bool, RiftError> {
     let failed = |detail: String| {
         errors::cli::index_compact_failed()
             .detail(format!(
@@ -636,7 +760,7 @@ async fn served_compact(lock: &ServerLock, progress: &CompactProgress) -> Result
         .map_err(|failure| failed(failure.to_string()))?;
     loop {
         if let Some(step) = status.step {
-            progress.step(step);
+            progress.compact_step(step);
         }
         if status.state != IndexJobState::Running {
             break;
@@ -659,22 +783,50 @@ async fn served_compact(lock: &ServerLock, progress: &CompactProgress) -> Result
     }
 }
 
-/// The start line of a compaction and its step under it: a bar reading `N of 4` and the
-/// step's action, redrawn in place on a terminal, or one timestamped line per step where
-/// it cannot redraw. Nothing under `--quiet` or `--json`.
-struct CompactProgress {
-    output: Output,
-    bar: Option<ProgressBar>,
-    shown: Mutex<Option<IndexCompactStep>>,
+/// Prunes the indexed Git revisions of the repository at `root`. Prints the start line at
+/// once and each history store under it.
+async fn prune_index(
+    root: &Path,
+    revisions: Option<u64>,
+    output: &Output,
+) -> Result<PruneOutcome, RiftError> {
+    let progress = Arc::new(StepProgress::start(
+        *output,
+        "Pruning indexed Git revisions",
+    ));
+    let shown = Arc::clone(&progress);
+    let root = root.to_path_buf();
+    let pruned = super::update::run_blocking(move || {
+        index_management::prune(&root, revisions, &|visited, total| {
+            shown.step(visited, total, "trimming a worktree's history store");
+        })
+    })
+    .await;
+    progress.finish();
+    pruned.map(|pruned| PruneOutcome {
+        revisions: u64::try_from(pruned.revisions).unwrap_or(u64::MAX),
+        bytes_before: pruned.bytes_before,
+        bytes_after: pruned.bytes_after,
+        free_bytes: pruned.free_bytes,
+    })
 }
 
-impl CompactProgress {
-    /// Prints the start line at once.
-    fn start(output: Output) -> Self {
+/// The start line of a long index command and its step under it: a bar reading `N of X`
+/// and the step's action, redrawn in place on a terminal, or one timestamped line per step
+/// where it cannot redraw. Nothing under `--quiet` or `--json`.
+struct StepProgress {
+    output: Output,
+    bar: Option<ProgressBar>,
+    shown: Mutex<Option<(usize, usize)>>,
+}
+
+impl StepProgress {
+    /// Prints the start line `start` at once.
+    fn start(output: Output, start: &str) -> Self {
         let shows =
             output.stderr.format == Format::Human && output.stderr.verbosity != Verbosity::Quiet;
         if shows {
-            let line = StatusLine::new(Glyph::Clean).text("Compacting the index");
+            let line = StatusLine::new(Glyph::Clean).text(start.to_owned());
             let prefix = if output.stderr.redraw {
                 String::new()
             } else {
@@ -686,8 +838,7 @@ impl CompactProgress {
             );
         }
         let bar = (shows && output.stderr.redraw).then(|| {
-            let total = u64::try_from(IndexCompactStep::ALL.len()).unwrap_or(u64::MAX);
-            let bar = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr())
+            let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr())
                 .with_style(
                     ProgressStyle::with_template("   {bar:20} {pos} of {len} {wide_msg}")
                         .unwrap_or_else(|_| ProgressStyle::default_bar()),
@@ -703,28 +854,33 @@ impl CompactProgress {
         }
     }
 
-    /// Shows `step` once it differs from the step shown.
-    fn step(&self, step: IndexCompactStep) {
+    /// Shows a compaction step.
+    fn compact_step(&self, step: IndexCompactStep) {
+        self.step(step.number(), IndexCompactStep::ALL.len(), step.action());
+    }
+
+    /// Shows step `number` of `total` doing `action`, once it differs from the step shown.
+    fn step(&self, number: usize, total: usize, action: &str) {
         {
             let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-            if *shown == Some(step) {
+            if *shown == Some((number, total)) {
                 return;
             }
-            *shown = Some(step);
+            *shown = Some((number, total));
         }
-        let total = IndexCompactStep::ALL.len();
         match &self.bar {
             Some(bar) => {
-                bar.set_position(u64::try_from(step.number()).unwrap_or(u64::MAX));
-                bar.set_message(step.action());
+                bar.set_length(u64::try_from(total).unwrap_or(u64::MAX));
+                bar.set_position(u64::try_from(number).unwrap_or(u64::MAX));
+                bar.set_message(action.to_owned());
             }
             None if self.output.stderr.format == Format::Human
                 && self.output.stderr.verbosity != Verbosity::Quiet =>
             {
                 let line = StatusLine::new(Glyph::Clean)
-                    .value(format!("{} of {total}", step.number()))
+                    .value(format!("{number} of {total}"))
                     .text(" ")
-                    .text(step.action());
+                    .text(action.to_owned());
                 self.output.write_text(
                     Stream::Stderr,
                     &format!("{}{}\n", log_prefix(), line.render(self.output.stderr)),
@@ -1340,6 +1496,7 @@ impl Report for IndexOutcome {
             Self::Info(info) => info_lines(info, style),
             Self::SyncedAll(report) => report.lines(),
             Self::CompactedAll(report) => report.lines(),
+            Self::PrunedAll(report) => report.lines(),
         }
     }
 
@@ -1374,6 +1531,11 @@ impl Report for IndexOutcome {
             Self::CompactedAll(report) => vec![
                 detail("bytes before", report.bytes_before),
                 detail("bytes after ", report.bytes_after),
+            ],
+            Self::PrunedAll(report) => vec![
+                detail("bytes before", report.bytes_before),
+                detail("bytes after ", report.bytes_after),
+                detail("free bytes  ", report.free_bytes),
             ],
             Self::Launched { .. } | Self::Info(_) => Vec::new(),
         }
@@ -1948,17 +2110,28 @@ mod tests {
     }
 
     #[test]
-    fn prune_requires_explicit_scope_and_retention() {
-        for flags in [
-            vec!["--revisions=3"],
-            vec!["--all"],
-            vec!["--all", "--revisions=0"],
+    fn prune_takes_its_scope_and_retention_as_options() {
+        for (flags, all, revisions) in [
+            (vec![], false, None),
+            (vec!["--all"], true, None),
+            (vec!["--revisions=3"], false, Some(3)),
+            (vec!["--all", "--revisions=3"], true, Some(3)),
         ] {
-            assert!(
-                Cli::try_parse_from(["rift", "index", "prune"].into_iter().chain(flags)).is_err()
-            );
+            let parsed = Cli::try_parse_from(["rift", "index", "prune"].into_iter().chain(flags))
+                .expect("prune");
+            let Some(CliCommand::Index {
+                command:
+                    IndexCommand::Prune {
+                        selection,
+                        revisions: parsed,
+                    },
+            }) = parsed.command
+            else {
+                panic!("prune parses as prune");
+            };
+            assert_eq!((selection.all, parsed), (all, revisions));
         }
-        assert!(Cli::try_parse_from(["rift", "index", "prune", "--all", "--revisions=3"]).is_ok());
+        assert!(Cli::try_parse_from(["rift", "index", "prune", "--revisions=0"]).is_err());
     }
 
     #[test]
