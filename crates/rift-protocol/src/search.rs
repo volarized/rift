@@ -58,6 +58,8 @@ pub enum MatchedField {
     Edge,
     /// A comparison `change` named found the declaration changed.
     Change,
+    /// A kept commit held the declaration and the served tree no longer does.
+    History,
 }
 
 /// Project-relative glob using *, ?, **, and character classes. Forward-slash separated on
@@ -239,6 +241,10 @@ pub struct SearchHit {
     /// change hit carries no `score`, since a comparison ranks nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<SymbolChange>,
+    /// The newest kept commit whose tree held the declaration, present on a hit the served
+    /// tree no longer holds. Such a hit ranks after every hit of the served tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_revision: Option<crate::revision::Revision>,
 }
 
 /// What a search hit is. Tagged, so the payload correlation survives code generation.

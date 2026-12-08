@@ -142,7 +142,7 @@ impl WorkspaceIndex {
     /// Derives lexical rows for retained commit file versions that hold none and that
     /// the served generation does not serve, then marks each commit ready once, so a later
     /// pass does not scan it again. Runs after the checkout publication, so a branch switch
-    /// never pays for it. Each batch of at most [`HISTORY_FILL_BATCH_BYTES`] source bytes
+    /// never pays for it. Each batch of at most 4 MiB of source
     /// commits on its own, so the writer lock is held for one batch at a time. Rows are
     /// derived on `pool` when given. Answers the commits visited and the paths filled.
     ///

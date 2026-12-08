@@ -1479,6 +1479,7 @@ fn assembled_symbol_hit(
         traversal_path: None,
         distance: None,
         change: None,
+        last_revision: None,
     }
 }
 
@@ -1543,6 +1544,7 @@ fn source_file_hit(
         traversal_path: None,
         distance: None,
         change: None,
+        last_revision: None,
     }
 }
 
@@ -1575,6 +1577,7 @@ fn text_file_hit(
         traversal_path: None,
         distance: None,
         change: None,
+        last_revision: None,
     }
 }
 
@@ -4628,6 +4631,7 @@ impl Tower {
             traversal_path: None,
             distance: None,
             change: None,
+            last_revision: None,
         }
     }
 
