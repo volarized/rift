@@ -87,6 +87,15 @@ error_namespace! {
         },
     }
 
+    index_compact_failed {
+        message = "the index compaction the serving rift server ran failed: {detail}",
+        action = "fix the reported cause and run the compaction again; `rift server logs --level error` shows what the server recorded",
+        fields = {
+            detail: required(string),
+            server_slug: optional(string),
+        },
+    }
+
     index_operation_incomplete {
         message = "the index {operation} failed for {failed} of {total} indexes: {detail}",
         action = "fix the cause reported for each failed index and run the command again",

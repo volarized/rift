@@ -61,11 +61,12 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
     assert_eq!(first.revisions_written, 3);
     assert!(first.counts.symbols >= 2);
     assert!(first.counts.edges >= 1);
+    assert!(first.pages >= 1, "the README is a documentation page");
     assert_eq!(
         *progress.lock().expect("progress"),
         [
             IndexProgress::SourcePrepared,
-            IndexProgress::DocumentationWritten,
+            IndexProgress::DocumentationWritten { pages: first.pages },
             IndexProgress::SourceIndexed,
         ]
     );
@@ -102,6 +103,73 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
     assert!(
         retained.contains_key(
             &rift_history::Repository::open(root)?
+                .resolve("HEAD")?
+                .commit_id()
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sync_analyzes_at_most_max_revisions_in_total_across_live_worktrees() -> TestResult {
+    let (_runtime, _drain) =
+        rift_tracing::TracingRuntime::builder(rift_tracing::StderrAudience::ServerLog)
+            .readings()
+            .install()?;
+    let analyzed = || {
+        rift_tracing::process_readings()
+            .and_then(|readings| readings.collect().sum("history.revisions", &[]))
+            .unwrap_or(0)
+    };
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("project");
+    fs::create_dir(&root)?;
+    fixture(&root)?;
+    fs::write(root.join("src/extra.rs"), "pub fn extra() {}\n")?;
+    commit_all(&root, "revision 4");
+    for name in ["first", "second", "third"] {
+        let worktree = directory.path().join(name);
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                name,
+                worktree.to_str().expect("fixture path"),
+            ],
+        );
+        fs::write(worktree.join(format!("{name}.rs")), "pub fn side() {}\n")?;
+        commit_all(&worktree, &format!("{name} change"));
+    }
+    let during = std::sync::Mutex::new(Vec::new());
+    let record = |_| during.lock().expect("readings").push(analyzed());
+
+    let synced = sync(
+        &root,
+        BuildCheckout::Unversioned,
+        SyncMode::Initial,
+        1,
+        &record,
+    )
+    .await?;
+
+    assert_eq!(synced.revisions_written, 1);
+    assert_eq!(analyzed(), 1);
+    assert!(
+        during
+            .lock()
+            .expect("readings")
+            .iter()
+            .all(|count| *count <= 1),
+        "{during:?}"
+    );
+    let revision = history::store_revision(&ConfigurationState::accept(&root));
+    let retained = held(&StoreLocation::repository(&root.join(".git"), &revision))?;
+    assert_eq!(retained.len(), 1);
+    assert!(
+        retained.contains_key(
+            &rift_history::Repository::open(&root)?
                 .resolve("HEAD")?
                 .commit_id()
         )
@@ -147,14 +215,14 @@ fn pruning_keeps_each_worktrees_window_in_the_shared_store_and_unrelated_files()
             &root,
             &root_config,
             SyncMode::Initial,
-            3,
+            5,
             &tokio_util::sync::CancellationToken::new(),
         )?,
-        4
+        5
     );
     let revision = history::store_revision(&worktree_config);
     let shared = StoreLocation::repository(&root.join(".git"), &revision);
-    assert_eq!(held(&shared)?.len(), 4);
+    assert_eq!(held(&shared)?.len(), 5);
     fs::create_dir_all(&worktree_state)?;
     fs::write(worktree_state.join("operator-file"), b"keep")?;
     let workspaces = info(&root)?.workspaces;
@@ -169,7 +237,7 @@ fn pruning_keeps_each_worktrees_window_in_the_shared_store_and_unrelated_files()
 
     let pruned = prune(&root, 1)?;
 
-    assert_eq!(pruned.revisions, 2);
+    assert_eq!(pruned.revisions, 3);
     assert!(
         pruned.bytes_after <= pruned.bytes_before,
         "a prune measures after the checkpoint, so removing rows never reads as growth: {pruned:?}"

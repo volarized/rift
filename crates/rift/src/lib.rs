@@ -259,7 +259,8 @@ pub async fn run_process() -> ExitCode {
     let logs = serves.then(|| rift_mcp::logs_configuration(&logs_root(&cli, Path::new("."))));
     let mut tracing_builder = tracing_builder(serves, cli.stderr_audience(), logs.as_ref())
         .stderr_color(output.stderr.color)
-        .stderr_verbose(cli.verbose);
+        .stderr_verbose(cli.verbose)
+        .stderr_writer(style::RecordStderr::new);
     if cli.reads_counters() {
         tracing_builder = tracing_builder.readings();
     }
@@ -275,7 +276,10 @@ pub async fn run_process() -> ExitCode {
     let retention_records = logs.map_or(0, |logs| logs.retention_records);
     let export = tracing_runtime.export();
     let readings = tracing_runtime.readings();
-    let succeeded = match run(cli, output, drain, retention_records, export, readings).await {
+    let held = style::HeldRecords::new(output);
+    let ran = run(cli, output, drain, retention_records, export, readings).await;
+    drop(held);
+    let succeeded = match ran {
         Ok(outcome) => {
             if let Some(outcome) = outcome {
                 report(&output, &path, &outcome);
@@ -554,8 +558,9 @@ fn report_error(output: &Output, path: &str, error: &CliError) {
 fn cli_code(error: &rift_error::RiftError) -> String {
     match error.slug().as_str() {
         "rift.mcp.election_already_serving" => "election_already_serving",
-        "rift.cli.index_sync_failed" => "index_sync_failed",
+        "rift.cli.index_compact_failed" => "index_compact_failed",
         "rift.cli.index_operation_incomplete" => "index_operation_incomplete",
+        "rift.cli.index_sync_failed" => "index_sync_failed",
         "rift.cli.index_sync_served" => "index_sync_served",
         "rift.cli.server_already_serving" => "server_already_serving",
         "rift.cli.server_spawn_failed" | "rift.cli.server_start_exited" => "server_start_failed",

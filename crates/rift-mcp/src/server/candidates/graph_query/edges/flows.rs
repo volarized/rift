@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rift_error::RiftError;
+use rift_protocol::mcp_flows::{FLOW_EDGE_KIND, Flow, FlowStep};
 use rift_protocol::read::EdgeKind as StoredEdgeKind;
 use rift_protocol::read::{HopDirection, ReadWarning, SearchHitTarget, SearchResult};
 use rift_search::flow::{
@@ -197,6 +198,7 @@ impl<'request> FlowAcquisition<'request> {
                 .remove(&symbol)
                 .unwrap_or_else(|| BTreeMap::from([(None, BTreeSet::new())]));
             let subject = Arc::new(symbol);
+            let kind = self.walk.step.kind;
             neighbors.extend(
                 evidence
                     .into_iter()
@@ -204,6 +206,7 @@ impl<'request> FlowAcquisition<'request> {
                         subject: Arc::clone(&subject),
                         continuation,
                         evidence: FlowCallSite {
+                            kind,
                             occurrence,
                             providers,
                         },
@@ -227,35 +230,55 @@ impl<'request> FlowAcquisition<'request> {
 }
 
 /// The distinct flows of `flows` that lead from `from` to `to`, shortest first, each cut to
-/// the steps between the pair, at most `limit`.
+/// the steps between the pair, at most `limit`. Each step after the first carries the kind of
+/// the edge that reaches it, read from the evidence of its hop; a path whose hop carries no
+/// evidence is left out.
 fn flows_between(
     flows: &QueryFlows,
     from: &rift_protocol::read::SymbolFqdn,
     to: &rift_protocol::read::SymbolFqdn,
     limit: usize,
-) -> Vec<Vec<rift_protocol::read::SymbolFqdn>> {
+) -> Vec<Flow> {
     let mut between = BTreeSet::new();
     for path in &flows.paths {
-        let steps = path.steps.iter().map(AsRef::as_ref).collect::<Vec<_>>();
-        let Some(start) = steps.iter().position(|step| *step == from) else {
+        let Some(start) = path.steps.iter().position(|step| step.as_ref() == from) else {
             continue;
         };
-        let Some(end) = steps[start..].iter().position(|step| *step == to) else {
+        let Some(end) = path.steps[start..]
+            .iter()
+            .position(|step| step.as_ref() == to)
+        else {
             continue;
         };
-        if end > 0 {
-            between.insert(
-                steps[start..=start + end]
-                    .iter()
-                    .map(|step| (*step).clone())
-                    .collect::<Vec<_>>(),
-            );
+        if end == 0 {
+            continue;
+        }
+        let kept = &path.steps[start..=start + end];
+        let mut steps = vec![FlowStep {
+            symbol: kept[0].as_ref().clone(),
+            kind: None,
+        }];
+        for pair in kept.windows(2) {
+            let kind = flows
+                .evidence(Arc::clone(&pair[0]), Arc::clone(&pair[1]))
+                .and_then(|sites| sites.first())
+                .map(|site| site.kind);
+            let Some(kind) = kind else {
+                break;
+            };
+            steps.push(FlowStep {
+                symbol: pair[1].as_ref().clone(),
+                kind: Some(kind),
+            });
+        }
+        if steps.len() == kept.len() {
+            between.insert(steps);
         }
     }
     let mut between = between.into_iter().collect::<Vec<_>>();
     between.sort_by(|left, right| (left.len(), left).cmp(&(right.len(), right)));
     between.truncate(limit);
-    between
+    between.into_iter().map(|steps| Flow { steps }).collect()
 }
 
 /// The flows from `from` to `to` over the call edges one committed revision stores: the
@@ -268,7 +291,7 @@ pub(in super::super) fn stored_flows(
     to: &rift_protocol::read::SymbolFqdn,
     limit: usize,
     warnings: &mut Vec<ReadWarning>,
-) -> Result<Vec<Vec<rift_protocol::read::SymbolFqdn>>, RiftError> {
+) -> Result<Vec<Flow>, RiftError> {
     let store = reads.edges();
     let acquired = stored_acquisition(from, to, store.is_complete(), |subject, direction| {
         let records = match direction {
@@ -278,13 +301,13 @@ pub(in super::super) fn stored_flows(
         let mut reached = BTreeSet::new();
         for record in records
             .iter()
-            .filter(|record| record.kind() == StoredEdgeKind::Calls)
+            .filter(|record| record.kind() == FLOW_EDGE_KIND)
         {
             let end = match direction {
                 HopDirection::In => record.from(),
                 HopDirection::Out => record.to(),
             };
-            reached.insert(end.clone());
+            reached.insert((end.clone(), record.kind()));
         }
         reached
     });
@@ -292,7 +315,8 @@ pub(in super::super) fn stored_flows(
 }
 
 /// The discovery a committed revision's flows run, seeded with `from` and `to`, each hop
-/// answered by `called`: the call ends one stored edge direction reaches. `complete` says
+/// answered by `called`: the ends one stored edge direction reaches, each with the kind of its
+/// stored edge. `complete` says
 /// whether the edge store covers every selected call direction.
 fn stored_acquisition(
     from: &rift_protocol::read::SymbolFqdn,
@@ -301,7 +325,7 @@ fn stored_acquisition(
     mut called: impl FnMut(
         &rift_protocol::read::SymbolFqdn,
         HopDirection,
-    ) -> BTreeSet<rift_protocol::read::SymbolFqdn>,
+    ) -> BTreeSet<(rift_protocol::read::SymbolFqdn, StoredEdgeKind)>,
 ) -> AcquiredFlows {
     let seeds = [from, to].map(|subject| FlowSeed {
         subject: Arc::new(subject.clone()),
@@ -311,7 +335,7 @@ fn stored_acquisition(
     while let Some(request) = discovery.next_adjacency() {
         let reached = called(&request.subject, request.direction);
         let mut neighbors = Vec::with_capacity(reached.len());
-        for symbol in reached {
+        for (symbol, kind) in reached {
             let continuation = if symbol.namespace().is_local() {
                 FlowContinuation::Traverse
             } else {
@@ -321,6 +345,7 @@ fn stored_acquisition(
                 subject: Arc::new(symbol),
                 continuation,
                 evidence: FlowCallSite {
+                    kind,
                     occurrence: None,
                     providers: BTreeSet::new(),
                 },
@@ -344,7 +369,7 @@ impl AcquiredFlows {
         to: &rift_protocol::read::SymbolFqdn,
         limit: usize,
         warnings: &mut Vec<ReadWarning>,
-    ) -> Result<Vec<Vec<rift_protocol::read::SymbolFqdn>>, RiftError> {
+    ) -> Result<Vec<Flow>, RiftError> {
         let limited = self.partial || self.request_limit;
         let (flows, _) = self.finish(usize::MAX, warnings);
         let incomplete = limited || !flows.cuts.is_empty();
@@ -421,7 +446,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use rift_error::errors;
-    use rift_protocol::read::{HopDirection, ReadWarning, SymbolFqdn};
+    use rift_protocol::mcp_flows::{Flow, FlowStep};
+    use rift_protocol::read::{EdgeKind, HopDirection, ReadWarning, SymbolFqdn};
 
     use super::{AcquiredFlows, stored_acquisition};
 
@@ -435,15 +461,25 @@ mod tests {
 
     /// A walk over `caller -> leaf` when `linked`, over no call at all otherwise.
     fn walk(caller: &SymbolFqdn, leaf: &SymbolFqdn, complete: bool, linked: bool) -> AcquiredFlows {
+        walk_over(caller, leaf, complete, linked.then_some(EdgeKind::Calls))
+    }
+
+    /// A walk over one stored `caller -> leaf` edge of `kind`, over no edge at all without one.
+    fn walk_over(
+        caller: &SymbolFqdn,
+        leaf: &SymbolFqdn,
+        complete: bool,
+        kind: Option<EdgeKind>,
+    ) -> AcquiredFlows {
         stored_acquisition(caller, leaf, complete, |subject, direction| {
             let mut reached = BTreeSet::new();
-            if linked {
+            if let Some(kind) = kind {
                 match direction {
                     HopDirection::Out if subject == caller => {
-                        reached.insert(leaf.clone());
+                        reached.insert((leaf.clone(), kind));
                     }
                     HopDirection::In if subject == leaf => {
-                        reached.insert(caller.clone());
+                        reached.insert((caller.clone(), kind));
                     }
                     _ => {}
                 }
@@ -452,9 +488,23 @@ mod tests {
         })
     }
 
-    fn assert_coverage_refusal(
-        answer: Result<Vec<Vec<SymbolFqdn>>, rift_error::RiftError>,
-    ) -> TestResult {
+    /// The flow from `caller` straight to `leaf` over one edge of `kind`.
+    fn direct(caller: &SymbolFqdn, leaf: &SymbolFqdn, kind: EdgeKind) -> Flow {
+        Flow {
+            steps: vec![
+                FlowStep {
+                    symbol: caller.clone(),
+                    kind: None,
+                },
+                FlowStep {
+                    symbol: leaf.clone(),
+                    kind: Some(kind),
+                },
+            ],
+        }
+    }
+
+    fn assert_coverage_refusal(answer: Result<Vec<Flow>, rift_error::RiftError>) -> TestResult {
         let Err(error) = answer else {
             return Err(format!("an empty incomplete walk must refuse: {answer:?}").into());
         };
@@ -471,7 +521,7 @@ mod tests {
         let (caller, leaf) = (symbol("caller")?, symbol("leaf")?);
         let mut warnings = Vec::new();
         let flows = walk(&caller, &leaf, false, true).between(&caller, &leaf, 8, &mut warnings)?;
-        assert_eq!(flows, vec![vec![caller, leaf]]);
+        assert_eq!(flows, vec![direct(&caller, &leaf, EdgeKind::Calls)]);
         assert!(
             warnings
                 .iter()
@@ -509,7 +559,7 @@ mod tests {
         limited.request_limit = true;
         let mut warnings = Vec::new();
         let flows = limited.between(&caller, &leaf, 8, &mut warnings)?;
-        assert_eq!(flows, vec![vec![caller, leaf]]);
+        assert_eq!(flows, vec![direct(&caller, &leaf, EdgeKind::Calls)]);
         assert!(
             warnings
                 .iter()
@@ -525,5 +575,18 @@ mod tests {
         let mut limited = walk(&caller, &leaf, true, false);
         limited.request_limit = true;
         assert_coverage_refusal(limited.between(&caller, &leaf, 8, &mut Vec::new()))
+    }
+
+    #[test]
+    fn a_stored_flow_step_carries_the_kind_of_its_stored_edge() -> TestResult {
+        let (caller, leaf) = (symbol("caller")?, symbol("leaf")?);
+        let flows = walk_over(&caller, &leaf, true, Some(EdgeKind::Constructs)).between(
+            &caller,
+            &leaf,
+            8,
+            &mut Vec::new(),
+        )?;
+        assert_eq!(flows, vec![direct(&caller, &leaf, EdgeKind::Constructs)]);
+        Ok(())
     }
 }

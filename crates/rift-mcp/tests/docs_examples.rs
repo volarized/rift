@@ -642,7 +642,11 @@ async fn capture_flows_example(
     let example = capture_tool(client, "flows", json!({"from": from, "to": to}), false).await?;
     assert_eq!(
         example["json"]["flows"],
-        json!([{"steps": [from, symbol, to]}]),
+        json!([{"steps": [
+            {"symbol": from},
+            {"symbol": symbol, "kind": "calls"},
+            {"symbol": to, "kind": "calls"}
+        ]}]),
         "{example}"
     );
     queries.insert("flows".to_owned(), example);

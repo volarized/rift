@@ -8,9 +8,11 @@
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal as _, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use anstyle::{AnsiColor, Style};
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle, TermLike};
 
 /// Redraw interval of a spinner standing for a running stage.
 pub(crate) const SPINNER_TICK: std::time::Duration = std::time::Duration::from_millis(80);
@@ -699,11 +701,8 @@ impl Output {
         if !self.stderr.redraw || self.stderr.verbosity == Verbosity::Quiet {
             return Spinner { drawn: None };
         }
-        let drawn = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr())
-            .with_style(
-                ProgressStyle::with_template("{wide_msg} {spinner}")
-                    .unwrap_or_else(|_| ProgressStyle::default_spinner()),
-            )
+        let drawn = ProgressBar::with_draw_target(None, status_target())
+            .with_style(running_style())
             .with_message(line.render(self.stderr));
         drawn.enable_steady_tick(SPINNER_TICK);
         Spinner { drawn: Some(drawn) }
@@ -731,6 +730,274 @@ impl Output {
                     .and_then(|()| writer.flush())
             }
         };
+    }
+}
+
+/// The style of a running status line: the spinner, then the message cut to the width.
+///
+/// The message comes last so nothing is drawn after it: a line is never wider than the
+/// terminal, whatever the message holds.
+pub(crate) fn running_style() -> ProgressStyle {
+    ProgressStyle::with_template("{spinner} {wide_msg}")
+        .unwrap_or_else(|_| ProgressStyle::default_spinner())
+}
+
+/// The style of a finished status line: the message alone, cut to the width.
+pub(crate) fn finished_style() -> ProgressStyle {
+    ProgressStyle::with_template("{wide_msg}").unwrap_or_else(|_| ProgressStyle::default_spinner())
+}
+
+/// What happens to a stderr record while a status block is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockRecords {
+    /// Printed above the block through [`MultiProgress::suspend`]: `--verbose`.
+    Suspend,
+    /// Held until [`HeldRecords`] drops, which prints them below the block's output.
+    Hold,
+}
+
+/// The status block drawn on stderr now, if any, and what its records do.
+static STATUS_BLOCK: Mutex<Option<(Option<MultiProgress>, BlockRecords)>> = Mutex::new(None);
+
+/// Records held while a block drew, at most [`HELD_RECORDS_MAX`], and the count of records
+/// dropped past it.
+static HELD_RECORDS: Mutex<(Vec<u8>, u64, u64)> = Mutex::new((Vec::new(), 0, 0));
+
+/// Records one block holds; past it every later record is counted and dropped, so the held
+/// records keep their order and a sync that logs about every file of a large tree does not
+/// grow the process without bound.
+const HELD_RECORDS_MAX: u64 = 1024;
+
+/// Routes stderr records around `block`, or around status lines printed one per stage when
+/// there is none, as `records` says until [`end_status_block`].
+pub(crate) fn begin_status_block(block: Option<&MultiProgress>, records: BlockRecords) {
+    *STATUS_BLOCK.lock().unwrap_or_else(PoisonError::into_inner) = Some((block.cloned(), records));
+}
+
+/// Writes stderr records straight to the stream again and lets the block's terminal drop.
+/// Records held so far stay held.
+pub(crate) fn end_status_block() {
+    STATUS_BLOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+}
+
+/// Releases the records held while a status block drew when it drops, on a return or
+/// an unwind alike, into `sink`: the process's standard error outside tests.
+pub(crate) struct HeldRecords<W: io::Write = io::Stderr> {
+    output: Output,
+    sink: W,
+}
+
+impl HeldRecords {
+    /// A guard that prints the held records on standard error when it drops.
+    pub(crate) fn new(output: Output) -> Self {
+        Self {
+            output,
+            sink: io::stderr(),
+        }
+    }
+}
+
+impl<W: io::Write> Drop for HeldRecords<W> {
+    /// Prints the held records, then one warn line counting the records dropped past the
+    /// bound, if any.
+    fn drop(&mut self) {
+        let (held, _, dropped) =
+            std::mem::take(&mut *HELD_RECORDS.lock().unwrap_or_else(PoisonError::into_inner));
+        let _ = self.sink.write_all(&held);
+        if dropped > 0 {
+            let noun = if dropped == 1 {
+                "more log record"
+            } else {
+                "more log records"
+            };
+            let line = StatusLine::new(Glyph::Warn)
+                .value(thousands(dropped))
+                .text(format!(" {noun} left out."));
+            let _ = self
+                .sink
+                .write_all(rendered(&[line], self.output.stderr).as_bytes());
+        }
+        let _ = self.sink.flush();
+    }
+}
+
+/// The process's standard error for log records. Each record arrives as one `write_all`;
+/// while a status block is drawn it is held for later, or printed above the block.
+pub(crate) struct RecordStderr;
+
+impl RecordStderr {
+    /// The writer the tracing runtime takes once per record.
+    pub(crate) const fn new() -> Self {
+        Self
+    }
+}
+
+impl io::Write for RecordStderr {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let block = STATUS_BLOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match block {
+            Some((Some(block), BlockRecords::Suspend)) => {
+                block.suspend(|| io::stderr().write_all(bytes))?;
+            }
+            Some((_, BlockRecords::Hold)) => {
+                let mut held = HELD_RECORDS.lock().unwrap_or_else(PoisonError::into_inner);
+                if held.2 == 0 && held.1 < HELD_RECORDS_MAX {
+                    held.0.extend_from_slice(bytes);
+                    held.1 += 1;
+                } else {
+                    held.2 = held.2.saturating_add(1);
+                }
+            }
+            Some((None, BlockRecords::Suspend)) | None => io::stderr().write_all(bytes)?,
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stderr().flush()
+    }
+}
+
+/// The draw target of status lines on stderr, refreshed at most 20 times a second.
+pub(crate) fn status_target() -> ProgressDrawTarget {
+    ProgressDrawTarget::term_like_with_hz(
+        Box::new(StatusTerminal::new(console::Term::buffered_stderr())),
+        20,
+    )
+}
+
+/// A terminal that ends each status line with an explicit line break.
+///
+/// indicatif pads every line with spaces to the full width and relies on the terminal
+/// wrapping there. Where the width is off, or the terminal wraps as soon as the last
+/// column is filled, lines run together or wrap twice, and each redraw lands below the
+/// last instead of over it. Here indicatif sees one column less, so no line reaches the
+/// last column, the padding becomes an erase to the end of the line, and the break before
+/// the next line is written only when that line comes, so the cursor stays at the end of
+/// the last line as indicatif expects. When the terminal is dropped with a line still open,
+/// on every exit, finished or failed, it ends that line, so later text starts on a row of
+/// its own.
+///
+/// The row tracking follows the call order of indicatif 0.18's `draw_to_term`: per line,
+/// one `write_str` of the text, then one of the padding (empty when none is needed), then
+/// a flush, with each frame opened by a cursor move, a `"\r"`, or `clear_line`. Check it
+/// again when upgrading indicatif; `status_terminal_tests` guards it.
+#[derive(Debug)]
+pub(crate) struct StatusTerminal<T: TermLike> {
+    inner: T,
+    row: Mutex<StatusRow>,
+    /// Whether the cursor stands after text on a line not yet ended.
+    open: AtomicBool,
+}
+
+/// Where the cursor of a [`StatusTerminal`] stands in the frame indicatif is drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusRow {
+    /// Placed by a cursor move or a flush: the next write lands where the cursor is.
+    Placed,
+    /// After a line's text: the next write is the padding indicatif adds to it.
+    Written,
+    /// After a line's padding: the next line must start on a new row.
+    Ended,
+}
+
+impl<T: TermLike> StatusTerminal<T> {
+    pub(crate) fn new(inner: T) -> Self {
+        Self {
+            inner,
+            row: Mutex::new(StatusRow::Placed),
+            open: AtomicBool::new(false),
+        }
+    }
+
+    fn place(&self) {
+        *self.row.lock().unwrap_or_else(PoisonError::into_inner) = StatusRow::Placed;
+    }
+}
+
+impl<T: TermLike> TermLike for StatusTerminal<T> {
+    fn width(&self) -> u16 {
+        self.inner.width().saturating_sub(1).max(1)
+    }
+
+    fn height(&self) -> u16 {
+        self.inner.height()
+    }
+
+    fn move_cursor_up(&self, n: usize) -> io::Result<()> {
+        self.place();
+        self.inner.move_cursor_up(n)
+    }
+
+    fn move_cursor_down(&self, n: usize) -> io::Result<()> {
+        self.place();
+        self.inner.move_cursor_down(n)
+    }
+
+    fn move_cursor_right(&self, n: usize) -> io::Result<()> {
+        self.inner.move_cursor_right(n)
+    }
+
+    fn move_cursor_left(&self, n: usize) -> io::Result<()> {
+        self.inner.move_cursor_left(n)
+    }
+
+    fn write_line(&self, s: &str) -> io::Result<()> {
+        self.place();
+        self.open.store(false, Ordering::Relaxed);
+        self.inner.write_line(s)
+    }
+
+    fn write_str(&self, s: &str) -> io::Result<()> {
+        if s == "\r" {
+            self.place();
+            return self.inner.write_str(s);
+        }
+        let mut row = self.row.lock().unwrap_or_else(PoisonError::into_inner);
+        match *row {
+            StatusRow::Written => {
+                *row = StatusRow::Ended;
+                self.inner.write_str("\x1b[K")
+            }
+            StatusRow::Ended => {
+                *row = StatusRow::Written;
+                self.open.store(true, Ordering::Relaxed);
+                self.inner.write_str("\n")?;
+                self.inner.write_str(s)
+            }
+            StatusRow::Placed => {
+                *row = StatusRow::Written;
+                self.open.store(true, Ordering::Relaxed);
+                self.inner.write_str(s)
+            }
+        }
+    }
+
+    fn clear_line(&self) -> io::Result<()> {
+        self.place();
+        self.open.store(false, Ordering::Relaxed);
+        self.inner.clear_line()
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        self.place();
+        self.inner.flush()
+    }
+}
+
+impl<T: TermLike> Drop for StatusTerminal<T> {
+    fn drop(&mut self) {
+        if self.open.load(Ordering::Relaxed) {
+            // Nothing is left to report a failed write to.
+            let _ = self.inner.write_str("\n");
+            let _ = self.inner.flush();
+        }
     }
 }
 
@@ -1053,7 +1320,7 @@ mod tests {
         drawn.force_draw();
         assert_eq!(
             terminal.frames(),
-            ["⏳ Waiting for a very long operation t *"]
+            ["* ⏳ Waiting for a very long operation t"]
         );
     }
 
@@ -1313,5 +1580,382 @@ mod tests {
         assert_eq!(thousands(1_000), "1,000");
         assert_eq!(thousands(18_234), "18,234");
         assert_eq!(thousands(1_234_567), "1,234,567");
+    }
+}
+
+#[cfg(test)]
+mod status_terminal_tests {
+    use std::io;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, TermLike};
+    use unicode_width::UnicodeWidthChar as _;
+
+    use super::{StatusTerminal, finished_style, running_style};
+
+    /// A screen of cells that wraps at its own width, as a terminal does, while telling
+    /// indicatif the width it `reports`.
+    #[derive(Debug, Clone)]
+    struct Screen {
+        reports: u16,
+        state: Arc<Mutex<Cells>>,
+    }
+
+    #[derive(Debug, Default)]
+    struct Cells {
+        width: usize,
+        /// Wraps as soon as the last column is filled, not at the next glyph.
+        eager: bool,
+        rows: Vec<Vec<char>>,
+        row: usize,
+        column: usize,
+    }
+
+    impl Cells {
+        fn cell_row(&mut self) -> &mut Vec<char> {
+            if self.rows.len() <= self.row {
+                self.rows.resize(self.row + 1, Vec::new());
+            }
+            &mut self.rows[self.row]
+        }
+
+        fn put(&mut self, glyph: char) {
+            let width = glyph.width().unwrap_or(0);
+            if width == 0 {
+                return;
+            }
+            if self.column + width > self.width {
+                self.row += 1;
+                self.column = 0;
+            }
+            let column = self.column;
+            let row = self.cell_row();
+            if row.len() < column + width {
+                row.resize(column + width, ' ');
+            }
+            row[column] = glyph;
+            if width == 2 {
+                row[column + 1] = '\0';
+            }
+            self.column += width;
+            if self.eager && self.column >= self.width {
+                self.row += 1;
+                self.column = 0;
+            }
+        }
+    }
+
+    impl Screen {
+        fn new(width: usize, reports: u16, eager: bool) -> Self {
+            Self {
+                reports,
+                state: Arc::new(Mutex::new(Cells {
+                    width,
+                    eager,
+                    ..Cells::default()
+                })),
+            }
+        }
+
+        fn cells(&self) -> std::sync::MutexGuard<'_, Cells> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// The visible rows, trailing blanks dropped.
+        fn lines(&self) -> Vec<String> {
+            let mut lines: Vec<String> = self
+                .cells()
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .filter(|cell| **cell != '\0')
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect();
+            while lines.last().is_some_and(String::is_empty) {
+                lines.pop();
+            }
+            lines
+        }
+    }
+
+    impl TermLike for Screen {
+        fn width(&self) -> u16 {
+            self.reports
+        }
+
+        fn move_cursor_up(&self, n: usize) -> io::Result<()> {
+            let mut cells = self.cells();
+            cells.row = cells.row.saturating_sub(n);
+            Ok(())
+        }
+
+        fn move_cursor_down(&self, n: usize) -> io::Result<()> {
+            self.cells().row += n;
+            Ok(())
+        }
+
+        fn move_cursor_right(&self, n: usize) -> io::Result<()> {
+            self.cells().column += n;
+            Ok(())
+        }
+
+        fn move_cursor_left(&self, n: usize) -> io::Result<()> {
+            let mut cells = self.cells();
+            cells.column = cells.column.saturating_sub(n);
+            Ok(())
+        }
+
+        fn write_line(&self, s: &str) -> io::Result<()> {
+            self.write_str(s)?;
+            self.write_str("\n")
+        }
+
+        fn write_str(&self, s: &str) -> io::Result<()> {
+            let mut cells = self.cells();
+            let mut rest = s;
+            while let Some(glyph) = rest.chars().next() {
+                if let Some(after) = rest.strip_prefix("\x1b[K") {
+                    let column = cells.column;
+                    cells.cell_row().truncate(column);
+                    rest = after;
+                    continue;
+                }
+                match glyph {
+                    '\n' => {
+                        cells.row += 1;
+                        cells.column = 0;
+                    }
+                    '\r' => cells.column = 0,
+                    glyph => cells.put(glyph),
+                }
+                rest = &rest[glyph.len_utf8()..];
+            }
+            Ok(())
+        }
+
+        fn clear_line(&self) -> io::Result<()> {
+            let mut cells = self.cells();
+            cells.cell_row().clear();
+            cells.column = 0;
+            Ok(())
+        }
+
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Draws three status lines through every phase of a sync on `screen` and answers the
+    /// rows shown after each frame.
+    fn frames_on(screen: &Screen) -> Vec<Vec<String>> {
+        let block = MultiProgress::with_draw_target(ProgressDrawTarget::term_like(Box::new(
+            StatusTerminal::new(screen.clone()),
+        )));
+        let bars: Vec<ProgressBar> = [
+            "📦 source  preparing...",
+            "📦 docs    waiting...",
+            "🔍 history analyzing...",
+        ]
+        .into_iter()
+        .map(|message| {
+            block.add(
+                ProgressBar::new_spinner()
+                    .with_style(running_style().tick_strings(&["*", "+", "-"]))
+                    .with_message(message),
+            )
+        })
+        .collect();
+        let mut frames = Vec::new();
+        let mut draw = |bar: &ProgressBar| {
+            bar.force_draw();
+            frames.push(screen.lines());
+        };
+        for tick in 0..4 {
+            bars[0].set_message(format!("📦 source  writing...  {tick} symbols"));
+            bars[0].tick();
+            draw(&bars[0]);
+        }
+        bars[1].set_style(finished_style());
+        bars[1].finish_with_message("📦 docs    written  12 pages");
+        draw(&bars[0]);
+        for tick in 0..3 {
+            bars[0].set_message(format!(
+                "📦 source  writing...  {tick} symbols, a message long enough to pass the width"
+            ));
+            bars[0].tick();
+            draw(&bars[0]);
+        }
+        bars[0].set_style(finished_style());
+        bars[0].finish_with_message("📦 source  indexed  3 symbols");
+        bars[2].set_style(finished_style());
+        bars[2].finish_with_message("🔍 history analyzed  9 Git revisions");
+        draw(&bars[2]);
+        frames
+    }
+
+    #[test]
+    fn status_lines_redraw_in_place_within_the_width() {
+        // The screen as wide as it reports, wrapping late or eagerly, and wider than it
+        // reports.
+        for screen in [
+            Screen::new(40, 40, false),
+            Screen::new(40, 40, true),
+            Screen::new(64, 40, false),
+        ] {
+            let frames = frames_on(&screen);
+            // A block shows only the bars that have drawn: the docs line first draws when it
+            // finishes, the history line at the end.
+            assert_eq!(
+                frames.iter().map(Vec::len).collect::<Vec<_>>(),
+                [1, 1, 1, 1, 2, 2, 2, 2, 3],
+                "{frames:#?}"
+            );
+            for frame in &frames {
+                for line in frame {
+                    assert!(
+                        unicode_width::UnicodeWidthStr::width(line.as_str()) < 40,
+                        "{line:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                frames.last().map(Vec::as_slice),
+                Some(
+                    [
+                        "📦 source  indexed  3 symbols".to_owned(),
+                        "📦 docs    written  12 pages".to_owned(),
+                        "🔍 history analyzed  9 Git revisions".to_owned(),
+                    ]
+                    .as_slice()
+                )
+            );
+            // The tick before the first draw advanced the spinner.
+            assert!(frames[0][0].starts_with("+ 📦 source"), "{:?}", frames[0]);
+        }
+    }
+    #[test]
+    fn a_dropped_block_ends_its_last_line() {
+        let screen = Screen::new(40, 40, false);
+        {
+            let block = MultiProgress::with_draw_target(ProgressDrawTarget::term_like(Box::new(
+                StatusTerminal::new(screen.clone()),
+            )));
+            let bars: Vec<ProgressBar> = ["📦 source  writing...", "🔍 history analyzing..."]
+                .into_iter()
+                .map(|message| {
+                    block.add(
+                        ProgressBar::new_spinner()
+                            .with_style(running_style().tick_strings(&["*", "+"]))
+                            .with_message(message),
+                    )
+                })
+                .collect();
+            for bar in &bars {
+                bar.force_draw();
+            }
+            for bar in &bars {
+                bar.set_style(finished_style());
+                bar.finish();
+            }
+            // Dropped as a sync drops its block, with no line break written after it.
+            drop((block, bars));
+        }
+        screen.write_str("error: the sync failed").expect("written");
+        // The finished lines stay; the next text starts on a row of its own.
+        let lines = screen.lines();
+        assert_eq!(lines.len(), 3, "{lines:#?}");
+        assert!(lines[0].ends_with("📦 source  writing..."), "{lines:#?}");
+        assert!(lines[1].ends_with("🔍 history analyzing..."), "{lines:#?}");
+        assert_eq!(lines[2], "error: the sync failed");
+    }
+}
+
+#[cfg(test)]
+mod held_records_tests {
+    use std::io::{self, Write as _};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::{
+        BlockRecords, HeldRecords, Output, RecordStderr, begin_status_block, end_status_block,
+    };
+
+    /// A sink the test reads back.
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Sink {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+                .into_owned()
+        }
+    }
+
+    impl io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Writes one `warn` record from a target outside the sync through the record writer.
+    fn warn_from_elsewhere() {
+        let (recorder, _drain) = rift_tracing::ScopedRecorder::builder()
+            .stderr_writer(RecordStderr::new)
+            .install()
+            .expect("recorder");
+        rift_tracing::warn!(target: "rift_mcp::other", "an unrelated warning");
+        drop(recorder);
+    }
+
+    /// A record written while the sync's lines show is held, then printed once after those
+    /// lines when the guard drops.
+    #[test]
+    fn a_held_record_prints_once_after_the_block_when_the_guard_drops() {
+        let sink = Sink::default();
+        let mut guard = HeldRecords {
+            output: Output::plain(),
+            sink: sink.clone(),
+        };
+        begin_status_block(None, BlockRecords::Hold);
+        warn_from_elsewhere();
+        assert_eq!(sink.text(), "", "the record waits while the block shows");
+        guard.sink.write_all(b"stage line\n").expect("sink");
+        end_status_block();
+        drop(guard);
+        let text = sink.text();
+        assert_eq!(text.matches("an unrelated warning").count(), 1, "{text}");
+        assert!(text.starts_with("stage line\n"), "{text}");
+        assert!(text.contains("WARN"), "{text}");
+    }
+
+    /// The guard prints the held records when a panic unwinds through it.
+    #[test]
+    fn a_held_record_prints_when_a_panic_unwinds_through_the_guard() {
+        let sink = Sink::default();
+        let held = sink.clone();
+        let unwound = std::panic::catch_unwind(move || {
+            let _guard = HeldRecords {
+                output: Output::plain(),
+                sink: held,
+            };
+            begin_status_block(None, BlockRecords::Hold);
+            warn_from_elsewhere();
+            end_status_block();
+            panic!("the command failed");
+        });
+        assert!(unwound.is_err());
+        let text = sink.text();
+        assert_eq!(text.matches("an unrelated warning").count(), 1, "{text}");
     }
 }

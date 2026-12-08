@@ -199,7 +199,19 @@ async fn flows_tool_answers_the_service_paths_through_a_pair() -> TestResult {
         .as_array()
         .ok_or("the answer lists flows")?
         .iter()
-        .map(|flow| serde_json::from_value::<Vec<String>>(flow["steps"].clone()))
+        .map(|flow| {
+            flow["steps"]
+                .as_array()
+                .ok_or("a flow lists steps")?
+                .iter()
+                .map(|step| {
+                    step["symbol"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or("a step names its symbol")
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(flows.len(), 3, "three paths join the pair: {answer}");
     assert!(

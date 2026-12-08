@@ -87,6 +87,8 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
     Ok(HistoryTask {
         store: Arc::new(opened.store),
         analysis: Arc::new(opened.analysis),
+        bounded_analysis: opened.bounded,
+        pass_queued: Arc::default(),
         progress: Arc::new(FillProgress::default()),
         bounds: FillBounds::from_configuration(&history),
         activity: Arc::new(IdleTracker::new()),
@@ -218,6 +220,120 @@ fn two_analyzers_and_two_strategies_key_distinct_history_scopes() -> TestResult 
     assert_eq!(analyzer_a, store_revision(ANALYZER_A, &everything));
     assert_ne!(analyzer_a, store_revision(ANALYZER_B, &everything));
     assert_ne!(analyzer_a, store_revision(ANALYZER_A, &selective));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_served_sync_pass_holds_at_most_its_revision_bound_across_worktrees() -> TestResult {
+    let directory = committed_workspace("")?;
+    let root = directory.path();
+    fs::write(root.join("lib.rs"), "pub fn beacon() { let _third = 3; }\n")?;
+    commit_all(root, "third beacon");
+    let others = tempfile::tempdir()?;
+    for name in ["first", "second", "third"] {
+        let linked = others.path().join(name);
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                name,
+                linked.to_str().ok_or("path")?,
+            ],
+        );
+        fs::write(linked.join(format!("{name}.rs")), "pub fn side() {}\n")?;
+        commit_all(&linked, &format!("{name} change"));
+    }
+    let task = history_task(root, None)?;
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let pass = super::BoundedPass {
+        revisions: 1,
+        full: false,
+        answer,
+    };
+
+    let filler = task
+        .bounded_pass(None, pass, &CancellationToken::new())
+        .await;
+
+    assert!(filler.is_some(), "the pass hands the fill lock back");
+    assert_eq!(answered.await??, 1);
+    assert_eq!(held(&task)?, 1);
+    assert_eq!(
+        task.store
+            .reader()
+            .connect()?
+            .held()?
+            .into_keys()
+            .collect::<Vec<_>>(),
+        [head_of(root)?]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_running_fill_gives_way_to_a_served_pass_at_its_batch_boundary() -> TestResult {
+    let directory = committed_workspace("[providers.history]\nbatch_commits = 1\n")?;
+    let root = directory.path();
+    for step in 0..3 {
+        fs::write(
+            root.join("lib.rs"),
+            format!("pub fn beacon() {{ {step} }}\n"),
+        )?;
+        commit_all(root, &format!("step {step}"));
+    }
+    let analyzed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (entered, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let counter = Arc::clone(&analyzed);
+    // The first analysis waits for the test; the second opens the next batch, which
+    // waits until the test ends, so a fill that does not give way at the batch boundary
+    // never lets the pass run.
+    let gate: AnalysisGate = Arc::new(move || {
+        let call = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call == 0 {
+            let _ = entered.send(());
+        }
+        if call != 1 {
+            let _ = released.lock().expect("gate").recv();
+        }
+    });
+    let configuration = ConfigurationState::accept(root);
+    let cancellation = CancellationToken::new();
+    let lane = HistoryLane::start(
+        root,
+        &configuration,
+        ANALYZER_A,
+        (
+            Arc::new(IdleTracker::new()),
+            cancellation.clone(),
+            Some(gate),
+        ),
+    )
+    .await
+    .ok_or("a committed workspace opens its history store")?;
+    tokio::task::spawn_blocking(move || entered_rx.recv()).await??;
+    let pass = tokio::spawn({
+        let lane = lane.clone();
+        async move { lane.sync_bounded(1, false).await }
+    });
+    while !lane.pass_queued.load(std::sync::atomic::Ordering::Acquire) {
+        tokio::time::sleep(FILL_POLL).await;
+    }
+    release.send(())?;
+
+    let revisions = tokio::time::timeout(FILL_WAIT_MAX, pass).await???;
+
+    assert_eq!(revisions, 1);
+    assert!(
+        analyzed.load(std::sync::atomic::Ordering::SeqCst) < 5,
+        "the pass ran before the fill analyzed every commit"
+    );
+    cancellation.cancel();
+    drop(release);
     Ok(())
 }
 

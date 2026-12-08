@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use rift_core::constants::{INDEX_DATABASE_FILE_NAME, WRITE_AHEAD_LOG_SUFFIX};
 use rift_error::{RiftError, errors};
+use rift_protocol::lock::IndexCompactStep;
 use rift_tracing::Refusal;
 use toasty::db::{Connection, Transaction};
 use toasty::stmt::{Type, Value};
@@ -234,6 +235,10 @@ impl std::fmt::Display for DatabaseName {
 /// Preparing a new file takes a few milliseconds, so a process that meets the lock
 /// takes it at most one span after the holder releases it.
 const OPEN_LOCK_POLL: Duration = Duration::from_millis(10);
+/// Most attempts a compaction's checkpoint makes while a reader keeps the log busy.
+const COMPACT_CHECKPOINT_ATTEMPTS: u32 = 50;
+/// The wait between a compaction's checkpoint attempts.
+const COMPACT_CHECKPOINT_RETRY: Duration = Duration::from_millis(100);
 
 /// Connection count, wait bounds, memory map size, and write-ahead log size limit for one
 /// database file.
@@ -592,11 +597,18 @@ impl WorkspaceDatabase {
     /// # Errors
     /// Returns an error if the database is busy, either merge fails, or a reader prevents
     /// the checkpoint from truncating the log.
-    pub async fn compact_index(&self) -> Result<(), RiftError> {
+    pub async fn compact_index(
+        &self,
+        progress: &(dyn Fn(IndexCompactStep) + Sync),
+    ) -> Result<(), RiftError> {
         self.name.assert_is(DatabaseName::Index);
         let mut access = self.writing().await?;
         let mut transaction = access.transaction().await?;
-        for table in ["lexical_documents_fts", "lexical_documents_trigram"] {
+        for (step, table) in [
+            (IndexCompactStep::Documents, "lexical_documents_fts"),
+            (IndexCompactStep::SourceText, "lexical_documents_trigram"),
+        ] {
+            progress(step);
             toasty::sql::statement(format!("INSERT INTO {table}({table}) VALUES('optimize')"))
                 .exec(&mut transaction)
                 .await
@@ -606,13 +618,24 @@ impl WorkspaceDatabase {
             .commit()
             .await
             .map_err(|source| self.failed(source))?;
-        let checkpoint = toasty::sql::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .column_types([Type::I64, Type::I64, Type::I64])
-            .exec(&mut access.connection)
-            .await
-            .map_err(|source| self.failed(source))?;
-        let checkpoint =
-            WalCheckpoint::from_row(&checkpoint).map_err(|source| self.failed(source))?;
+        progress(IndexCompactStep::Checkpoint);
+        // A reader that holds an older snapshot keeps the log from truncating; reads are
+        // short, so the checkpoint retries a bounded number of times before it refuses.
+        let mut attempts = 0;
+        let checkpoint = loop {
+            let checkpoint = toasty::sql::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .column_types([Type::I64, Type::I64, Type::I64])
+                .exec(&mut access.connection)
+                .await
+                .map_err(|source| self.failed(source))?;
+            let checkpoint =
+                WalCheckpoint::from_row(&checkpoint).map_err(|source| self.failed(source))?;
+            attempts += 1;
+            if !checkpoint.busy || attempts >= COMPACT_CHECKPOINT_ATTEMPTS {
+                break checkpoint;
+            }
+            tokio::time::sleep(COMPACT_CHECKPOINT_RETRY).await;
+        };
         if checkpoint.busy {
             return self
                 .failed(std::io::Error::new(
@@ -1627,7 +1650,7 @@ mod tests {
         let before = lexical_snapshot(&path)?;
         assert!(before.trigram_pending > 0);
 
-        database.compact_index().await?;
+        database.compact_index(&|_| {}).await?;
 
         let wal = DatabaseName::Index.write_ahead_log_path(directory.path());
         assert_eq!(std::fs::metadata(wal)?.len(), 0);

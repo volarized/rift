@@ -117,6 +117,65 @@ fn a_sync_reports_the_counts_info_reads_afterwards() -> TestResult {
     Ok(())
 }
 
+/// The count the finished `docs` stage line of `stderr` names.
+fn docs_line_pages(stderr: &str) -> Option<u64> {
+    let line = stderr
+        .lines()
+        .find(|line| line.contains("📦 docs    indexed"))?;
+    let count = line.split("indexed").nth(1)?.split_whitespace().next()?;
+    count.replace(',', "").parse().ok()
+}
+
+#[test]
+fn a_sync_names_the_documentation_pages_it_wrote_on_the_docs_line() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    git(root.path(), &["init", "-q"])?;
+    std::fs::create_dir_all(root.path().join("src"))?;
+    std::fs::create_dir_all(root.path().join("docs"))?;
+    std::fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname = \"beacon\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    std::fs::write(root.path().join("src/lib.rs"), "pub fn beacon() {}\n")?;
+    std::fs::write(
+        root.path().join("pyproject.toml"),
+        "[project]\nname = \"beacon\"\nversion = \"0.1.0\"\n",
+    )?;
+    std::fs::write(root.path().join("beacon.py"), "def beacon():\n    pass\n")?;
+    std::fs::write(
+        root.path().join("README.md"),
+        "# Beacon\n\nCall `beacon`.\n",
+    )?;
+    std::fs::write(
+        root.path().join("docs/guide.md"),
+        "# Guide\n\nLight the beacon.\n",
+    )?;
+    std::fs::write(
+        root.path().join("rift.toml"),
+        "[languages.python]\nlsp = { embedded = 'ty' }\n[languages.rust]\nlsp = { package_manager = 'cargo' }\n",
+    )?;
+    git(root.path(), &["add", "."])?;
+    git(root.path(), &["commit", "-qm", "add source"])?;
+
+    let piped = rift(root.path(), home.path(), &["index", "sync", "--full"])?;
+    assert!(piped.status.success(), "{piped:?}");
+    let stderr = String::from_utf8(piped.stderr)?;
+    let pages = docs_line_pages(&stderr);
+    assert!(
+        pages.is_some_and(|pages| pages >= 2),
+        "the docs line names the README and the guide: {stderr}"
+    );
+
+    let synced = json(&rift(
+        root.path(),
+        home.path(),
+        &["index", "sync", "--full", "--json"],
+    )?)?;
+    assert_eq!(synced["pages"].as_u64(), pages, "{synced}");
+    Ok(())
+}
+
 /// Writes a `.rift` folder in `root` holding an index of `index_bytes`, a store file of
 /// `store_bytes`, and the counts `symbols` and `edges`; returns the folder's total bytes.
 fn indexed_project(
@@ -566,5 +625,261 @@ fn sync_all_keeps_syncing_past_a_failed_index_and_names_it() -> TestResult {
     let stderr = String::from_utf8(output.stderr)?;
     assert!(stderr.contains("index_operation_incomplete"), "{stderr}");
     assert!(stderr.contains("1 of 5 indexes: local@alpha: "), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn compact_prints_its_start_line_first_then_each_step() -> TestResult {
+    let workspace = registered_root()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path();
+    let synced = rift(root, home.path(), &["index", "sync"])?;
+    assert!(synced.status.success(), "{synced:?}");
+
+    let compacted = rift(root, home.path(), &["index", "compact"])?;
+    assert!(compacted.status.success(), "{compacted:?}");
+    let stderr = String::from_utf8(compacted.stderr)?;
+    let lines: Vec<_> = stderr.lines().collect();
+    assert!(
+        lines.first().is_some_and(
+            |line| line.starts_with("[rift][") && line.contains("🧹 Compacting the index")
+        ),
+        "the start line comes first: {stderr}"
+    );
+    let steps: Vec<_> = lines
+        .iter()
+        .skip(1)
+        .filter_map(|line| line.split_once("🧹 ").map(|(_, step)| step))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "1 of 4 compacting the repository index",
+            "2 of 4 optimizing the documentation search table",
+            "3 of 4 optimizing the source text table",
+            "4 of 4 folding the write-ahead log into the index",
+        ],
+        "{stderr}"
+    );
+    let quiet = rift(root, home.path(), &["index", "compact", "--quiet"])?;
+    assert!(quiet.stderr.is_empty(), "{quiet:?}");
+    Ok(())
+}
+
+#[test]
+fn compact_all_covers_every_served_index_and_keeps_going_past_a_failure() -> TestResult {
+    let workspace = registered_root()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path();
+    let synced = rift(root, home.path(), &["index", "sync", "--all"])?;
+    assert!(synced.status.success(), "{synced:?}");
+
+    let own = json(&rift(root, home.path(), &["index", "compact", "--json"])?)?;
+    assert_eq!(own["outcome"], "compacted", "{own}");
+
+    let all = json(&rift(
+        root,
+        home.path(),
+        &["index", "compact", "--all", "--json"],
+    )?)?;
+    assert_eq!(all["command"], "index compact");
+    assert_eq!(all["outcome"], "compacted_all", "{all}");
+    let compacted = [
+        (None, None, "compacted"),
+        (None, Some("dev"), "compacted"),
+        (Some("alpha"), None, "compacted"),
+        (Some("beta"), None, "compacted"),
+        (Some("beta"), Some("dev"), "compacted"),
+    ];
+    assert_eq!(synced_scopes(&all), compacted, "{all}");
+    let before: u64 = all["indexes"]
+        .as_array()
+        .ok_or("indexes")?
+        .iter()
+        .map(|index| index["bytes_before"].as_u64().unwrap_or_default())
+        .sum();
+    assert_eq!(all["bytes_before"].as_u64(), Some(before), "{all}");
+
+    std::fs::remove_dir_all(root.join("alpha").join(".rift"))?;
+    std::fs::write(root.join("alpha").join(".rift"), "not a folder")?;
+    let output = rift(root, home.path(), &["index", "compact", "--all", "--json"])?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let mut expected = compacted;
+    expected[2].2 = "failed";
+    assert_eq!(synced_scopes(&document), expected, "{document}");
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("index_operation_incomplete"), "{stderr}");
+    assert!(
+        stderr.contains("compaction failed for 1 of 5 indexes: local@alpha: "),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// On a terminal reader's stdout, `--all` names each index on its own line, a failed one
+/// with its error, and ends with the totals of the indexes that finished and how many of
+/// all of them failed: for a sync and for a compaction alike.
+#[test]
+fn sync_and_compact_all_print_each_index_and_the_failed_count() -> TestResult {
+    let workspace = registered_root()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path();
+    let synced = rift(root, home.path(), &["index", "sync", "--all"])?;
+    assert!(synced.status.success(), "{synced:?}");
+    let compacted = rift(root, home.path(), &["index", "compact", "--all"])?;
+    assert!(compacted.status.success(), "{compacted:?}");
+    let stdout = String::from_utf8(compacted.stdout)?;
+    let lines: Vec<&str> = stdout.lines().collect();
+    for label in [
+        "local:",
+        "local:dev:",
+        "local@alpha:",
+        "local@beta:",
+        "local@beta:dev:",
+    ] {
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.split_whitespace().any(|word| word == label))
+                .count(),
+            1,
+            "{label}: {stdout}"
+        );
+    }
+    assert!(
+        lines
+            .last()
+            .is_some_and(|line| line.contains("Compacted 5 indexes.")),
+        "{stdout}"
+    );
+
+    std::fs::remove_dir_all(root.join("alpha").join(".rift"))?;
+    std::fs::write(root.join("alpha").join(".rift"), "not a folder")?;
+    let failed_sync = rift(root, home.path(), &["index", "sync", "--all"])?;
+    assert_eq!(failed_sync.status.code(), Some(1), "{failed_sync:?}");
+    let stdout = String::from_utf8(failed_sync.stdout)?;
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.split_whitespace().any(|word| word == "local@alpha:"))
+            .count(),
+        1,
+        "{stdout}"
+    );
+    let summary = lines.last().ok_or("a summary line")?;
+    assert!(
+        summary.contains(" in 4 indexes.") && summary.contains("1 of 5 failed."),
+        "{stdout}"
+    );
+
+    let failed_compact = rift(root, home.path(), &["index", "compact", "--all"])?;
+    assert_eq!(failed_compact.status.code(), Some(1), "{failed_compact:?}");
+    let stdout = String::from_utf8(failed_compact.stdout)?;
+    let summary = stdout.lines().last().ok_or("a summary line")?;
+    assert!(
+        summary.contains("Compacted 4 indexes.") && summary.contains("1 of 5 failed."),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+/// A sync that leaves files out and splits a file into chunks keeps its warnings off the
+/// stage lines: after the last stage line each kind prints as one group with its count,
+/// five paths and the rest counted, and its hint, and each named file prints once.
+#[test]
+fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    git(root.path(), &["init", "-q"])?;
+    std::fs::write(
+        root.path().join("rift.toml"),
+        "[search.text]\nmax_chunk = \"1kb\"\n",
+    )?;
+    std::fs::write(root.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+    for number in 0..70 {
+        std::fs::write(
+            root.path().join(format!("blob{number:02}.rs")),
+            b"pub fn held() {}\n\0\0\0\n",
+        )?;
+    }
+    std::fs::write(
+        root.path().join("GUIDE.md"),
+        "Lights the beacon before the caller runs.\n".repeat(200),
+    )?;
+    git(root.path(), &["add", "."])?;
+    git(root.path(), &["commit", "-qm", "add source"])?;
+
+    let piped = rift(root.path(), home.path(), &["index", "sync"])?;
+    assert!(piped.status.success(), "{piped:?}");
+    let stderr = String::from_utf8(piped.stderr)?;
+    let lines: Vec<&str> = stderr.lines().collect();
+    let last_stage = lines
+        .iter()
+        .rposition(|line| line.starts_with("[rift]["))
+        .expect("stage lines print");
+    let left_out = lines
+        .iter()
+        .position(|line| line.contains("70 files left out of the index"))
+        .unwrap_or_else(|| panic!("left-out group: {stderr}"));
+    let chunked = lines
+        .iter()
+        .position(|line| line.contains("1 file past search.text.max_chunk"))
+        .unwrap_or_else(|| panic!("chunked group: {stderr}"));
+    assert!(last_stage < left_out && left_out < chunked, "{stderr}");
+    let group = &lines[left_out + 1..chunked];
+    assert_eq!(
+        group.iter().filter(|line| line.contains("blob")).count(),
+        5,
+        "{stderr}"
+    );
+    assert!(
+        group.iter().any(|line| line.contains("and 65 more")),
+        "{stderr}"
+    );
+    assert!(
+        group
+            .iter()
+            .any(|line| line.contains("exclude the files in [source]"))
+    );
+    assert!(
+        lines[chunked + 1..]
+            .iter()
+            .any(|line| line.contains("GUIDE.md")),
+        "{stderr}"
+    );
+    let hint = chunked
+        + 1
+        + lines[chunked + 1..]
+            .iter()
+            .position(|line| line.contains("increase search.text.max_chunk"))
+            .unwrap_or_else(|| panic!("chunked hint: {stderr}"));
+    assert!(hint > chunked, "{stderr}");
+    // Each named file prints once: in its group, never again as a log record.
+    for path in [
+        "blob00.rs",
+        "blob01.rs",
+        "blob02.rs",
+        "blob03.rs",
+        "blob04.rs",
+        "GUIDE.md",
+    ] {
+        assert_eq!(stderr.matches(path).count(), 1, "{path}: {stderr}");
+    }
+
+    let synced = json(&rift(
+        root.path(),
+        home.path(),
+        &["index", "sync", "--json"],
+    )?)?;
+    assert_eq!(synced["warnings"][0]["kind"], "left_out", "{synced}");
+    assert_eq!(
+        synced["warnings"][0]["paths"].as_array().map(Vec::len),
+        Some(70),
+        "{synced}"
+    );
+    assert_eq!(synced["warnings"][1]["kind"], "chunked", "{synced}");
+    assert_eq!(synced["warnings"][1]["paths"][0], "GUIDE.md", "{synced}");
     Ok(())
 }

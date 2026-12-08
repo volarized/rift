@@ -57,7 +57,7 @@ impl RiftMcp {
         &self,
         params: &rift_protocol::mcp_flows::FlowsParams,
     ) -> Result<rift_protocol::mcp_flows::FlowsResult, ToolFailure> {
-        use rift_protocol::mcp_flows::{Flow, FlowsResult};
+        use rift_protocol::mcp_flows::FlowsResult;
 
         let limit = usize::try_from(params.max_results).unwrap_or(usize::MAX);
         if let Some(git) = params
@@ -74,7 +74,7 @@ impl RiftMcp {
                         edges::stored_flows(reads, &params.from, &params.to, limit, &mut warnings)?;
                     Ok(FlowsResult {
                         revision: reads.served_revision()?,
-                        flows: flows.into_iter().map(|steps| Flow { steps }).collect(),
+                        flows,
                         from: params.from,
                         to: params.to,
                         warnings,
@@ -109,10 +109,7 @@ impl RiftMcp {
         let mut warnings = Vec::new();
         let flows = acquired
             .between(&params.from, &params.to, limit, &mut warnings)
-            .map_err(read_failure)?
-            .into_iter()
-            .map(|steps| Flow { steps })
-            .collect();
+            .map_err(read_failure)?;
         warnings.extend(resolved.stale.clone());
         warnings.extend(resolved.context_pending.clone());
         Ok(FlowsResult {

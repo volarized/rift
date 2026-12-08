@@ -2335,6 +2335,113 @@ fn an_index_sync_beside_a_server_runs_in_that_server() -> TestResult {
     Ok(())
 }
 
+/// `rift index compact` beside a serving server hands the compaction to that server: the
+/// command succeeds where it used to refuse the held election, prints its start line and
+/// the server's steps, reads keep answering while it runs, and the same server serves on.
+#[test]
+fn an_index_compact_beside_a_server_runs_in_that_server() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    let started = rift(root, &["server", "start"])?;
+    require_success(&started, "the server's start")?;
+    let (_, pid) = listening_facts(&stdout_of(&started))?;
+    let synced = rift(root, &["index", "sync"])?;
+    require_success(&synced, "the served sync before the compaction")?;
+
+    let compacting = std::thread::scope(|scope| {
+        let compact =
+            scope.spawn(|| rift(root, &["index", "compact"]).map_err(|error| error.to_string()));
+        let read = rift(root, &["index", "info", "--json"]);
+        (compact.join(), read)
+    });
+    let (compacted, read) = compacting;
+    let compacted = compacted.map_err(|_| "the compaction thread panicked")??;
+    require_success(&read?, "a read while the server compacts")?;
+    let stderr = String::from_utf8_lossy(&compacted.stderr);
+    assert!(
+        compacted.status.success(),
+        "the serving server runs the compaction: {}",
+        harness::bounded_tail(&stderr)
+    );
+    assert!(
+        stderr.contains("Compacting the index") && stderr.contains("4 of 4"),
+        "the command prints its start line and the server's steps: {}",
+        harness::bounded_tail(&stderr)
+    );
+    let json = rift(root, &["index", "compact", "--json"])?;
+    require_success(&json, "the second served compaction")?;
+    let document: serde_json::Value = serde_json::from_str(&stdout_of(&json))?;
+    assert_eq!(document["outcome"], "compacted", "{document}");
+    let serving = serving_document(root).ok_or("the server keeps serving")?;
+    assert_eq!(serving.pid, pid);
+    failure_window.passed();
+    Ok(())
+}
+
+/// A sync handed to a serving server prints the warnings that server collected after its
+/// stage lines, one group per kind, with no raw log record, and `--json` carries them.
+#[test]
+fn a_served_index_sync_prints_the_servers_warnings_below_its_stage_lines() -> TestResult {
+    let directory = workspace_with_tables(
+        &format!("{PROBES_DISABLED}\n[search.text]\nmax_chunk = \"1kb\"\n\n"),
+        &format!("port = {}\n", assigned_port()?),
+    )?;
+    let root = directory.path();
+    for number in 0..7 {
+        fs::write(root.join(format!("blob{number}.rs")), b"x\0\0\n")?;
+    }
+    fs::write(root.join("GUIDE.md"), "Lights the beacon.\n".repeat(300))?;
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = harness::FailureWindow::begin(root);
+    let started = rift(root, &["server", "start"])?;
+    require_success(&started, "the server's start")?;
+
+    let synced = rift(root, &["index", "sync"])?;
+    let stderr = String::from_utf8_lossy(&synced.stderr);
+    assert!(
+        synced.status.success(),
+        "{}",
+        harness::bounded_tail(&stderr)
+    );
+    assert!(
+        !stderr.contains("WARN"),
+        "{}",
+        harness::bounded_tail(&stderr)
+    );
+    let lines: Vec<&str> = stderr.lines().collect();
+    let history = lines
+        .iter()
+        .position(|line| line.contains("history analyzed"))
+        .ok_or("the history stage line prints")?;
+    let left_out = lines
+        .iter()
+        .position(|line| line.contains("7 files left out of the index"))
+        .ok_or("the left-out group prints")?;
+    let chunked = lines
+        .iter()
+        .position(|line| line.contains("1 file past search.text.max_chunk"))
+        .ok_or("the chunked group prints")?;
+    assert!(history < left_out && left_out < chunked, "{stderr}");
+    assert!(
+        lines[left_out + 1..chunked]
+            .iter()
+            .any(|line| line.contains("and 2 more"))
+    );
+
+    let followed = rift(root, &["index", "sync", "--json"])?;
+    require_success(&followed, "the served sync with --json")?;
+    let document: serde_json::Value = serde_json::from_str(&stdout_of(&followed))?;
+    assert_eq!(document["warnings"][0]["kind"], "left_out", "{document}");
+    assert_eq!(
+        document["warnings"][1]["paths"][0], "GUIDE.md",
+        "{document}"
+    );
+    failure_window.passed();
+    Ok(())
+}
+
 /// A refused election names its outcome and the holder's process once `server.json`
 /// publishes it: a foreground start beside a published server leaves with
 /// `server_already_serving`, and its refusal names the holder's pid and address.

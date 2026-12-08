@@ -231,6 +231,7 @@ impl TracingRuntime {
             stderr_color: None,
             stderr_verbose: false,
             readings: false,
+            stderr_writer: None,
         }
     }
 
@@ -330,6 +331,7 @@ pub struct TracingRuntimeBuilder {
     stderr_color: Option<bool>,
     stderr_verbose: bool,
     readings: bool,
+    stderr_writer: Option<BoxMakeWriter>,
 }
 
 impl TracingRuntimeBuilder {
@@ -388,6 +390,14 @@ impl TracingRuntimeBuilder {
     /// provider then holds that reader alone; with one, the export is unchanged.
     pub const fn readings(mut self) -> Self {
         self.readings = true;
+        self
+    }
+
+    /// Writes each [`StderrPolicy::Unbounded`] stderr record through the writer `make`
+    /// returns, one `write_all` per record, in place of the process's standard error. A
+    /// command that draws on the terminal passes a writer that keeps records off its drawing.
+    pub fn stderr_writer<W: std::io::Write + 'static>(mut self, make: fn() -> W) -> Self {
+        self.stderr_writer = Some(BoxMakeWriter::new(make));
         self
     }
 
@@ -508,7 +518,11 @@ impl TracingRuntimeBuilder {
         )
         .map_err(InstallError::InvalidConfiguration)?;
         let (writer, drain) = match self.stderr {
-            StderrPolicy::Unbounded => (BoxMakeWriter::new(std::io::stderr), drain),
+            StderrPolicy::Unbounded => (
+                self.stderr_writer
+                    .unwrap_or_else(|| BoxMakeWriter::new(std::io::stderr)),
+                drain,
+            ),
             StderrPolicy::Bounded => {
                 let bound = Arc::new(StderrBound::new(self.stderr_limit));
                 let drain = drain.map(|drain| drain.with_stderr(Arc::clone(&bound)));

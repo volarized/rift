@@ -3854,8 +3854,18 @@ pub struct FlowsResult {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct Flow {
-    /// The symbols of the path in call order: `from` first, `to` last, each calling the next.
-    pub steps: Vec<String>,
+    /// The steps of the path in call order: `from` first, `to` last, each calling the next.
+    pub steps: Vec<FlowStep>,
+}
+/// One step of a flow: a symbol, and the kind of the edge that reaches it from the step before.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct FlowStep {
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    pub symbol: String,
+    /// One portable category an edge falls into. The local kinds `import` and `use` can share
+    /// the `imports` kind, which lets one query cross languages.
+    pub kind: Option<EdgeKind>,
 }
 /// The raw edge request `/v1/edges` answers.
 #[serde_with::skip_serializing_none]
@@ -5262,7 +5272,7 @@ pub enum EdgesResponse {
     ///default: Unknown response
     Unknown,
 }
-/// Returns the paths of call edges that lead from `from` to `to`, two symbols of one package or runtime owner, in the release `revision` names. Each flow lists its steps in call order, `from` first and `to` last; flows come shortest first.
+/// Returns the paths of call edges that lead from `from` to `to`, two symbols of one package or runtime owner, in the release `revision` names. Each flow lists its steps in call order, `from` first and `to` last, each step after the first with the `kind` of the edge that reaches it; flows come shortest first.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct FlowsRequest {
     /// The pair of symbols and the release to read.
