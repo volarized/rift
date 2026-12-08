@@ -341,6 +341,10 @@ and that read fails. The proxy handles lists spanning projects as it does for
 
 <ReadExample name="symbol-facets" />
 
+Each facet lists the edges that occur in it under `in` and `out`, in the layout of a `symbols`
+declaration: each line names the edge kind and the symbol at the other end. A facet lists every
+such edge, so it shows no counts and no declaration places.
+
 Use the JSON response for syntax elements within a facet. Each syntax element names its facet
 by span and gives its preorder `index` within that facet.
 
