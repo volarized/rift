@@ -1416,3 +1416,106 @@ fn augmentation_1721_reference_types_prefers_file_to_directory() {
         Some(false)
     );
 }
+
+#[test]
+fn augmentation_1721_folder_manifest_precedes_index() {
+    for directive in ["/// <reference types=\"./g\" />\n", "import './g';"] {
+        for (manifest, target) in [
+            (r#"{"types":"lib.d.ts"}"#, "g/lib.d.ts"),
+            (r#"{"typings":"lib.d.ts"}"#, "g/lib.d.ts"),
+            (r#"{"main":"lib.js"}"#, "g/lib.d.ts"),
+            (r#"{"main":"lib.mjs"}"#, "g/lib.d.mts"),
+            (r#"{"main":"lib.cjs"}"#, "g/lib.d.cts"),
+        ] {
+            let found = analyze(
+                r#"{"name":"beacon","version":"1.0.0","exports":"./index.d.ts"}"#,
+                &[
+                    ("index.d.ts", directive),
+                    ("g/package.json", manifest),
+                    (
+                        target,
+                        "export {}; declare module 'beacon/sub' { interface First {} }",
+                    ),
+                    (
+                        "g/index.d.ts",
+                        "export {}; declare module 'beacon/sub' { interface Second {} }",
+                    ),
+                ],
+            );
+            assert_eq!(
+                public(&found, &["beacon/sub", "First"], target),
+                Some(true),
+                "{directive}: {manifest}"
+            );
+            assert_eq!(
+                public(&found, &["beacon/sub", "Second"], "g/index.d.ts"),
+                Some(false),
+                "{directive}: {manifest}"
+            );
+        }
+    }
+}
+
+#[test]
+fn augmentation_1721_reference_types_substitutes_written_typescript_extension() {
+    for (specifier, target) in [
+        ("./g.ts", "g.d.ts"),
+        ("./g.tsx", "g.d.ts"),
+        ("./g.mts", "g.d.mts"),
+        ("./g.cts", "g.d.cts"),
+    ] {
+        let source = format!("/// <reference types=\"{specifier}\" />\n");
+        let found = analyze(
+            r#"{"name":"beacon","version":"1.0.0","exports":"./index.d.ts"}"#,
+            &[
+                ("index.d.ts", &source),
+                (
+                    target,
+                    "export {}; declare module 'beacon/sub' { interface First {} }",
+                ),
+            ],
+        );
+        assert_eq!(
+            public(&found, &["beacon/sub", "First"], target),
+            Some(true),
+            "{specifier}"
+        );
+    }
+}
+
+#[test]
+fn augmentation_1721_import_substitutes_written_declaration_extension() {
+    for (specifier, first, second) in [
+        ("./g.d.ts", "g.ts", "g.d.ts"),
+        ("./g.ts", "g.tsx", "g.d.ts"),
+        ("./g.tsx", "g.tsx", "g.ts"),
+        ("./g.d.mts", "g.mts", "g.d.mts"),
+        ("./g.d.cts", "g.cts", "g.d.cts"),
+    ] {
+        let source = format!("import '{specifier}';");
+        let found = analyze(
+            r#"{"name":"beacon","version":"1.0.0","exports":"./index.d.ts"}"#,
+            &[
+                ("index.d.ts", &source),
+                (
+                    first,
+                    "export {}; declare module 'beacon/sub' { interface First {} }",
+                ),
+                (
+                    second,
+                    "export {}; declare module 'beacon/sub' { interface Second {} }",
+                ),
+            ],
+        );
+        assert_eq!(
+            public(&found, &["beacon/sub", "First"], first),
+            Some(true),
+            "{specifier}"
+        );
+        assert_eq!(
+            public(&found, &["beacon/sub", "Second"], second),
+            Some(false),
+            "{specifier}"
+        );
+    }
+}

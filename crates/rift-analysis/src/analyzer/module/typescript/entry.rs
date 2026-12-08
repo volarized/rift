@@ -53,6 +53,7 @@ enum Presence {
 /// absent keys stay unknown. A selection without an observation never proves absence.
 pub(crate) struct PackageFiles<'input> {
     captured: BTreeSet<(&'input str, Option<usize>)>,
+    manifests: BTreeMap<&'input str, &'input str>,
     observed: Option<&'input BTreeMap<ObservationPath, Option<ArchiveMemberKind>>>,
 }
 
@@ -71,6 +72,12 @@ impl<'input> PackageFiles<'input> {
                 .iter()
                 .map(|source| (source.path().as_str(), Some(source.text().len())))
                 .chain(context.iter().map(|source| (source.path().as_str(), None)))
+                .collect(),
+            manifests: sources
+                .iter()
+                .chain(context)
+                .filter(|source| source.path().as_str().rsplit('/').next() == Some("package.json"))
+                .map(|source| (source.path().as_str(), source.text()))
                 .collect(),
             observed,
         }
@@ -253,11 +260,39 @@ impl<'input> PackageFiles<'input> {
         if !export_subpath_is_valid(&path) {
             return None;
         }
-        let candidates = if let Some(siblings) = type_substitutions(&path) {
-            siblings.collect::<Vec<_>>()
-        } else {
-            types_candidates(&path)?
-        };
+        if let Some(file) = self.first_type_file(type_file_candidates(&path), declarations_only) {
+            return Some(file);
+        }
+        let manifest = format!("{path}/package.json");
+        if self.presence(&manifest) == Presence::File {
+            let metadata: serde_json::Value =
+                serde_json::from_str(self.manifests.get(manifest.as_str())?).ok()?;
+            let types = metadata
+                .get("types")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| metadata.get("typings").and_then(serde_json::Value::as_str));
+            if let Some(types) = types
+                && let Some(target) = folder_path(&path, types)
+                && let Some(candidates) = types_candidates(&target)
+                && let Some(file) = self.first_type_file(candidates, declarations_only)
+            {
+                return Some(file);
+            }
+            let main = metadata.get("main")?.as_str()?;
+            let target = folder_path(&path, main)?;
+            return self.first_type_file(type_file_candidates(&target), declarations_only);
+        }
+        self.first_type_file(
+            TYPES_EXTENSIONS.map(|extension| format!("{path}/index{}", extension.as_str())),
+            declarations_only,
+        )
+    }
+
+    fn first_type_file(
+        &self,
+        candidates: impl IntoIterator<Item = String>,
+        declarations_only: bool,
+    ) -> Option<ProjectPath> {
         candidates
             .into_iter()
             .filter(|path| !declarations_only || is_declaration_file(path))
@@ -517,6 +552,16 @@ pub(super) fn type_substitutions(path: &str) -> Option<impl Iterator<Item = Stri
     )
 }
 
+/// File candidates before TypeScript considers a directory's manifest or index.
+fn type_file_candidates(path: &str) -> Vec<String> {
+    match type_substitutions(path) {
+        Some(candidates) => candidates.collect(),
+        None => TYPES_EXTENSIONS
+            .map(|extension| format!("{path}{}", extension.as_str()))
+            .to_vec(),
+    }
+}
+
 /// Node's `LOAD_AS_DIRECTORY` order for a written `main`, or the package's index without
 /// one. `None` for a target outside the package.
 fn runtime_candidates(main: Option<&str>, directory: &str) -> Option<Vec<String>> {
@@ -732,6 +777,46 @@ mod tests {
             Some("lib/index.node")
         );
     }
+    #[test]
+    fn relative_folder_1721_uses_context_manifest_without_index_fallback() {
+        let from = ProjectPath::new("index.d.ts").expect("entry path");
+        let manifest_path = ProjectPath::new("g/package.json").expect("manifest path");
+        let paths = ["g/index.d.ts", "g/lib.d.ts", "g/main.d.ts"]
+            .map(|path| ProjectPath::new(path).expect("candidate path"));
+        let sources = paths.each_ref().map(|path| PackageSource::new(path, ""));
+        for (manifest, expected) in [
+            ("{}", None),
+            ("invalid json", None),
+            (r#"{"types":"missing.d.ts"}"#, None),
+            (r#"{"main":"missing.js"}"#, None),
+            (r#"{"types":"lib.ts"}"#, None),
+            (r#"{"types":"lib.d.ts","main":"main.js"}"#, Some(&paths[1])),
+            (r#"{"typings":"lib.d.ts"}"#, Some(&paths[1])),
+            (
+                r#"{"types":"missing.d.ts","main":"main.js"}"#,
+                Some(&paths[2]),
+            ),
+            (r#"{"main":"main.js"}"#, Some(&paths[2])),
+        ] {
+            let context = [PackageSource::new(&manifest_path, manifest)];
+            let files = PackageFiles::from_sources(&sources, &context, None);
+            for declarations_only in [true, false] {
+                assert_eq!(
+                    files
+                        .relative_module(&from, "./g", declarations_only)
+                        .as_ref(),
+                    expected,
+                    "{manifest}, declarations only: {declarations_only}"
+                );
+            }
+        }
+        let files = PackageFiles::from_sources(&sources, &[], None);
+        assert_eq!(
+            files.reference_types(&from, "./g").as_ref(),
+            Some(&paths[0])
+        );
+    }
+
     #[test]
     fn reference_path_1721_probes_extensions_without_exact_name_or_directory() {
         let from = ProjectPath::new("index.d.ts").expect("entry path");

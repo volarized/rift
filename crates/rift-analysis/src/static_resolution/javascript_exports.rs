@@ -1051,7 +1051,7 @@ const SOURCES: &[EcmaScriptExtension] = &[EcmaScriptExtension::Ts, EcmaScriptExt
 const JSX_SOURCES: &[EcmaScriptExtension] = &[EcmaScriptExtension::Tsx, EcmaScriptExtension::Ts];
 const DECLARATIONS: &[EcmaScriptExtension] = &[EcmaScriptExtension::Dts];
 
-/// The stem of a written runtime path, with the extensions of its sources and declarations.
+/// The stem of a written path, with the extensions of its sources and declarations.
 pub(crate) fn declared_extensions(
     path: &str,
 ) -> Option<(
@@ -1059,8 +1059,15 @@ pub(crate) fn declared_extensions(
     &'static [EcmaScriptExtension],
     &'static [EcmaScriptExtension],
 )> {
-    use EcmaScriptExtension::{Cjs, Cts, Dcts, Dmts, Js, Jsx, Mjs, Mts};
+    use EcmaScriptExtension::{Cjs, Cts, Dcts, Dmts, Dts, Js, Jsx, Mjs, Mts, Ts, Tsx};
     [
+        (Dts, SOURCES, DECLARATIONS),
+        (Ts, SOURCES, DECLARATIONS),
+        (Tsx, JSX_SOURCES, DECLARATIONS),
+        (Dmts, &[Mts], &[Dmts]),
+        (Mts, &[Mts], &[Dmts]),
+        (Dcts, &[Cts], &[Dcts]),
+        (Cts, &[Cts], &[Dcts]),
         (Js, SOURCES, DECLARATIONS),
         (Jsx, JSX_SOURCES, DECLARATIONS),
         (Mjs, &[Mts], &[Dmts]),
