@@ -3912,7 +3912,10 @@ impl<'facts> PythonExports<'facts> {
                 .get(&(class.container.as_deref(), name))
                 .or_else(|| by_scope.get(&(None, name)));
             if let Some(base) = base {
-                bases.entry(class.qualified_name.as_str()).or_default().push(base);
+                bases
+                    .entry(class.qualified_name.as_str())
+                    .or_default()
+                    .push(base);
             }
         }
         let mut inherited = BTreeSet::new();
@@ -3922,7 +3925,11 @@ impl<'facts> PythonExports<'facts> {
             .filter(|class| self.is_public(class))
             .collect::<Vec<_>>();
         while let Some(class) = pending.pop() {
-            for base in bases.get(class.qualified_name.as_str()).into_iter().flatten() {
+            for base in bases
+                .get(class.qualified_name.as_str())
+                .into_iter()
+                .flatten()
+            {
                 if !self.is_public(base) && inherited.insert(base.qualified_name.as_str()) {
                     pending.push(base);
                 }
