@@ -41,6 +41,19 @@ pub fn is_claimed_manifest(path: &ProjectPath) -> bool {
         .any(|resolver| resolver.manifest_file_name() == file_name)
 }
 
+/// Whether any dependency context read takes `path` as an input, by its name alone: a
+/// manifest or lockfile a shipped resolver claims, or a project registry setting a node
+/// read takes beside a manifest, at any depth, or a standard library pin at the workspace
+/// root.
+#[must_use]
+pub fn is_context_input(path: &ProjectPath) -> bool {
+    let file_name = file_name(path);
+    resolvers().iter().any(|resolver| {
+        resolver.manifest_file_name() == file_name || resolver.lockfile_file_name() == file_name
+    }) || crate::node::REGISTRY_SETTING_FILES.contains(&file_name)
+        || crate::stdlib::is_pin_file(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,6 +67,29 @@ mod tests {
         )));
         assert!(!is_claimed_manifest(&ProjectPath("Cargo.lock".to_owned())));
         assert!(!is_claimed_manifest(&ProjectPath("src/lib.rs".to_owned())));
+    }
+
+    #[test]
+    fn test_is_context_input_matches_manifests_lockfiles_registry_settings_and_root_pins() {
+        for input in [
+            "Cargo.toml",
+            "crates/rift-core/Cargo.lock",
+            "uv.lock",
+            "web/package-lock.json",
+            "bun.lock",
+            "rust-toolchain.toml",
+            ".python-version",
+            ".nvmrc",
+            ".npmrc",
+            "web/.npmrc",
+            "bunfig.toml",
+        ] {
+            assert!(is_context_input(&ProjectPath(input.to_owned())), "{input}");
+        }
+        assert!(!is_context_input(&ProjectPath("src/lib.rs".to_owned())));
+        assert!(!is_context_input(&ProjectPath(
+            "tools/.python-version".to_owned()
+        )));
     }
 
     #[test]

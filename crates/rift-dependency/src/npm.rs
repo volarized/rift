@@ -41,6 +41,10 @@ impl DependencyResolver for NpmResolver {
         PACKAGE_MANIFEST_FILE_NAME
     }
 
+    fn lockfile_file_name(&self) -> &'static str {
+        PACKAGE_LOCK_FILE_NAME
+    }
+
     fn context(
         &self,
         request: &ContextRequest<'_>,

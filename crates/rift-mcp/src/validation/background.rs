@@ -542,6 +542,7 @@ mod tests {
         let (validation, invalidations) = super::super::IndexValidation::new(limits.files_max());
         Ok((
             IndexSupervisorContext {
+                context_reader: crate::validation::workspace_context_reader(),
                 root: root.to_path_buf(),
                 limits,
                 published: Arc::new(tokio::sync::RwLock::new(super::super::IndexState {
@@ -907,6 +908,7 @@ mod tests {
             failure: None,
         }));
         let context = IndexSupervisorContext {
+            context_reader: crate::validation::workspace_context_reader(),
             root: directory.path().to_path_buf(),
             limits,
             published,
@@ -982,6 +984,7 @@ mod tests {
         assert_eq!(current.reads.build_paths().get(&entry), Some(&None));
         let (validation, _invalidations) = super::super::IndexValidation::new(limits.files_max());
         let context = IndexSupervisorContext {
+            context_reader: crate::validation::workspace_context_reader(),
             root: directory.path().to_path_buf(),
             limits,
             published: Arc::new(tokio::sync::RwLock::new(super::super::IndexState {
@@ -1037,6 +1040,7 @@ mod tests {
         let unchanged = Arc::clone(&current);
         let (validation, _invalidations) = super::super::IndexValidation::new(limits.files_max());
         let context = IndexSupervisorContext {
+            context_reader: crate::validation::workspace_context_reader(),
             root: directory.path().to_path_buf(),
             limits,
             published: Arc::new(tokio::sync::RwLock::new(super::super::IndexState {
@@ -1313,6 +1317,7 @@ mod tests {
             failure: None,
         }));
         let context = IndexSupervisorContext {
+            context_reader: crate::validation::workspace_context_reader(),
             root: directory.path().to_path_buf(),
             limits,
             published: Arc::clone(&published),

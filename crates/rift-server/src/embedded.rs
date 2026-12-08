@@ -36,9 +36,10 @@ use rift_dependency::{PROJECT_ENVIRONMENT_DIRECTORY, PROJECT_ENVIRONMENT_MARKER,
 use rift_error::RiftError;
 use rift_lsp::{EngineLaunch, EngineSession, Framing, PositionEncoding};
 use ruff_db::Db as _;
-use ruff_db::files::{File, system_path_to_file};
+use ruff_db::files::{File, system_path_to_file, vendored_path_to_file};
 use ruff_db::source::source_text;
 use ruff_db::system::{SystemPath, SystemPathBuf};
+use ruff_db::vendored::VendoredPathBuf;
 use ruff_text_size::{TextRange, TextSize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -660,10 +661,10 @@ impl TreeEnvironment {
 /// Feeds the database one opened document's on-disk state, so an answer
 /// reads the bytes the server just witnessed.
 fn opened_document(root: &Path, params: &Value) {
-    let Some(path) = params
+    let Some(DocumentAddress::System(path)) = params
         .pointer("/textDocument/uri")
         .and_then(Value::as_str)
-        .and_then(uri_to_path)
+        .and_then(DocumentAddress::parse)
     else {
         return;
     };
@@ -708,13 +709,20 @@ fn feed_document(database: &mut ProjectDatabase, path: SystemPathBuf, exists: bo
     database.apply_changes(&[event]);
 }
 
-/// The ty file behind one `file://` URI, refused as text when it cannot
-/// resolve.
+/// The ty file behind one `file://` or `vendored://` URI, refused as text when
+/// it cannot resolve.
 fn file_at(database: &ProjectDatabase, uri: &Value) -> Result<File, AnswerRefusal> {
-    let path = uri
+    let address = uri
         .as_str()
-        .and_then(uri_to_path)
+        .and_then(DocumentAddress::parse)
         .ok_or_else(|| AnswerRefusal::Invalid(format!("unreadable document uri: {uri}")))?;
+    let path = match address {
+        DocumentAddress::System(path) => path,
+        DocumentAddress::Vendored(stub) => {
+            return vendored_path_to_file(database, &stub)
+                .map_err(|error| AnswerRefusal::Invalid(format!("stub {stub}: {error}")));
+        }
+    };
     let path = path
         .canonicalize()
         .map_err(|error| AnswerRefusal::Moved(format!("document {}: {error}", path.display())))?;
@@ -725,16 +733,51 @@ fn file_at(database: &ProjectDatabase, uri: &Value) -> Result<File, AnswerRefusa
         .map_err(|error| AnswerRefusal::Moved(format!("document {system_path}: {error:?}")))
 }
 
-/// The filesystem path one `file://` URI spells.
-///
-/// The session spells a Windows document `file:///C:/dir/file.py`, whose path
-/// is `C:\dir\file.py`: the drive is the URI path's first segment.
-fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let uri = url::Url::parse(uri).ok()?;
-    if uri.scheme() != "file" {
-        return None;
+/// The file one URI names: a document on the filesystem or a bundled stub.
+#[derive(Debug, PartialEq, Eq)]
+enum DocumentAddress {
+    /// The filesystem path a `file://` URI spells.
+    ///
+    /// The session spells a Windows document `file:///C:/dir/file.py`, whose path
+    /// is `C:\dir\file.py`: the drive is the URI path's first segment.
+    System(PathBuf),
+    /// The typeshed stub a `vendored://` URI names, read back from the spelling
+    /// [`vendored_uri`] writes, its segments joined with the host's separator as ty
+    /// joins them.
+    Vendored(VendoredPathBuf),
+}
+
+impl DocumentAddress {
+    /// The file `uri` names; `None` for another scheme or an unreadable URI.
+    fn parse(uri: &str) -> Option<Self> {
+        if let Some(stub) = uri.strip_prefix(VENDORED_URI_PREFIX) {
+            let mut path = VendoredPathBuf::new();
+            for segment in stub.split('/') {
+                if !is_plain_name(segment) {
+                    return None;
+                }
+                path.push(segment);
+            }
+            return Some(Self::Vendored(path));
+        }
+        let uri = url::Url::parse(uri).ok()?;
+        if uri.scheme() != "file" {
+            return None;
+        }
+        uri.to_file_path().ok().map(Self::System)
     }
-    uri.to_file_path().ok()
+}
+
+/// Whether one vendored URI segment is a plain name: exactly one normal path
+/// component on this host, holding neither a separator nor a drive marker of any
+/// host. `.` and `..` would alias a stub ty interns under its own path, and a
+/// Windows prefix or root is a component ty's vendored paths refuse.
+fn is_plain_name(segment: &str) -> bool {
+    let mut components = Path::new(segment).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(name)), None) if name == segment
+    ) && !segment.contains(['\\', ':'])
 }
 
 /// The `file://` URI one absolute path spells, percent-escaping what RFC 3986
@@ -955,17 +998,11 @@ fn hierarchy_item(
     exchange: &Exchange<'_>,
     item: &ty_ide::CallHierarchyItem,
 ) -> Result<Option<Value>, AnswerRefusal> {
-    let text = source_text(database, item.file);
-    let (uri, range) = match item.file.path(database).as_vendored_path() {
-        Some(vendored) => (
-            vendored_uri(vendored),
-            range_at(text.as_str(), item.full_range)?,
-        ),
-        None => match target_location(database, exchange, item.file, item.full_range)? {
-            Some(location) => location,
-            None => return Ok(None),
-        },
+    let Some((uri, range)) = target_location(database, exchange, item.file, item.full_range)?
+    else {
+        return Ok(None);
     };
+    let text = source_text(database, item.file);
     Ok(Some(json!({
         "name": item.name.as_str(),
         "kind": symbol_kind(item.kind),
@@ -976,7 +1013,8 @@ fn hierarchy_item(
     })))
 }
 
-/// A vendored stub's URI, its path segments joined with `/`.
+/// A vendored stub's URI, its path segments joined with `/`; [`DocumentAddress::parse`]
+/// reads it back.
 ///
 /// ty joins a vendored path with the host's separator, so on Windows the stub reads
 /// `stdlib\builtins.pyi`, and a URI spelled from it the way `VendoredPath` displays it
@@ -1090,14 +1128,49 @@ mod tests {
     }
 
     /// ty joins a vendored stub's path with the host's separator, as `join` does here, and
-    /// the URI joins its segments with `/` on every host.
+    /// the URI joins its segments with `/` on every host and reads back to the same stub.
     #[test]
     fn test_a_vendored_stub_uri_joins_its_segments_with_a_slash() {
         let stub = ruff_db::vendored::VendoredPath::new("stdlib").join("builtins.pyi");
+        let uri = vendored_uri(stub.as_path());
+        assert_eq!(uri, "vendored://stdlib/builtins.pyi");
         assert_eq!(
-            vendored_uri(stub.as_path()),
-            "vendored://stdlib/builtins.pyi"
+            DocumentAddress::parse(&uri),
+            Some(DocumentAddress::Vendored(stub))
         );
+    }
+
+    /// A vendored URI whose segments are not plain names names no stub: `..` and `.`
+    /// would alias a stub ty resolves under another path, and a drive or a backslash
+    /// is a prefix or a separator on Windows. Each item request on one refuses as
+    /// unreadable and keeps the tree's database.
+    #[test]
+    fn test_a_vendored_uri_refuses_segments_that_are_not_plain_names() {
+        let directory = tempfile::tempdir().expect("fixture directory");
+        for uri in [
+            "vendored://stdlib/../stdlib/builtins.pyi",
+            "vendored://stdlib/./builtins.pyi",
+            "vendored://stdlib//builtins.pyi",
+            "vendored://C:/builtins.pyi",
+            "vendored://stdlib/C:builtins.pyi",
+            "vendored://stdlib\\builtins.pyi",
+        ] {
+            assert_eq!(DocumentAddress::parse(uri), None, "{uri}");
+            let item = serde_json::json!({
+                "name": "len",
+                "kind": lsp_types::SymbolKind::FUNCTION,
+                "uri": uri,
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                "selectionRange": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+            });
+            let reply = item_request("callHierarchy/outgoingCalls", &item, directory.path());
+            assert_eq!(reply["error"]["code"], INTERNAL_ERROR, "{uri}: {reply:#}");
+            assert_eq!(
+                reply["error"]["message"],
+                format!("unreadable document uri: {}", serde_json::json!(uri)),
+                "{uri}: {reply:#}"
+            );
+        }
     }
 
     #[test]
@@ -1451,8 +1524,11 @@ mod tests {
         let uri = uri_of(&path);
         assert!(uri.starts_with("file:///"), "{uri}");
         assert!(uri.ends_with("/py%20sources/module%20one.py"), "{uri}");
-        assert_eq!(uri_to_path(&uri), Some(path));
-        assert_eq!(uri_to_path("http://example"), None);
+        assert_eq!(
+            DocumentAddress::parse(&uri),
+            Some(DocumentAddress::System(path))
+        );
+        assert_eq!(DocumentAddress::parse("http://example"), None);
         assert!(path_to_uri(Path::new("relative.py")).is_err());
     }
 
@@ -1469,8 +1545,10 @@ mod tests {
             .document_uri(&project_path)
             .expect("the root spells a document URI");
         assert_eq!(
-            uri_to_path(uri.as_str()),
-            Some(directory.path().join("pkg").join("service.py"))
+            DocumentAddress::parse(uri.as_str()),
+            Some(DocumentAddress::System(
+                directory.path().join("pkg").join("service.py")
+            ))
         );
     }
 
@@ -1820,6 +1898,96 @@ mod tests {
         });
         let got = handle_message(&past_the_file, directory.path(), &empty_documents());
         assert!(matches!(&got, Handled::Reply(r) if r["error"]["code"] == CONTENT_MODIFIED));
+    }
+
+    /// One request on the item `prepared` answered, re-sent as the engine spelled it.
+    fn item_request(method: &str, item: &Value, root: &Path) -> Value {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": method,
+            "params": { "item": item },
+        });
+        let Handled::Reply(reply) = handle_message(&request, root, &empty_documents()) else {
+            panic!("{method} must reply");
+        };
+        reply
+    }
+
+    /// A function a standard-library decorator wraps prepares as the stub's wrapper class,
+    /// and the engine answers the hierarchy of that item in the bundled stub.
+    #[test]
+    fn test_a_type_hierarchy_item_in_a_bundled_stub_answers_its_neighbors() {
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let file = directory.path().join("helpers.py");
+        std::fs::write(
+            &file,
+            "from functools import cache\n\n\n@cache\ndef split(name: str) -> list[str]:\n    return []\n",
+        )
+        .expect("fixture");
+        let prepare = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "textDocument/prepareTypeHierarchy",
+            "params": {
+                "textDocument": { "uri": uri_of(&file) },
+                "position": { "line": 4, "character": 4 },
+            },
+        });
+        let Handled::Reply(prepared) =
+            handle_message(&prepare, directory.path(), &empty_documents())
+        else {
+            panic!("prepare must reply");
+        };
+        let item = &prepared["result"][0];
+        assert_eq!(
+            item["uri"], "vendored://stdlib/functools.pyi",
+            "{prepared:#}"
+        );
+        for method in ["typeHierarchy/supertypes", "typeHierarchy/subtypes"] {
+            let reply = item_request(method, item, directory.path());
+            assert!(reply["result"].is_array(), "{method}: {reply:#}");
+        }
+    }
+
+    /// A builtin callee answers in `builtins.pyi`, and the engine answers the calls of that
+    /// item in the bundled stub.
+    #[test]
+    fn test_a_call_hierarchy_item_in_a_bundled_stub_answers_its_calls() {
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let file = directory.path().join("total.py");
+        std::fs::write(&file, "def total():\n    return len([])\n").expect("fixture");
+        let prepare = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "textDocument/prepareCallHierarchy",
+            "params": {
+                "textDocument": { "uri": uri_of(&file) },
+                "position": { "line": 0, "character": 4 },
+            },
+        });
+        let Handled::Reply(prepared) =
+            handle_message(&prepare, directory.path(), &empty_documents())
+        else {
+            panic!("prepare must reply");
+        };
+        let outgoing = item_request(
+            "callHierarchy/outgoingCalls",
+            &prepared["result"][0],
+            directory.path(),
+        );
+        let len = outgoing["result"]
+            .as_array()
+            .and_then(|calls| calls.iter().find(|call| call["to"]["name"] == "len"))
+            .map_or_else(
+                || panic!("len is a callee: {outgoing:#}"),
+                |call| &call["to"],
+            );
+        assert_eq!(len["uri"], "vendored://stdlib/builtins.pyi", "{outgoing:#}");
+        for method in ["callHierarchy/outgoingCalls", "callHierarchy/incomingCalls"] {
+            let reply = item_request(method, len, directory.path());
+            assert!(reply["result"].is_array(), "{method}: {reply:#}");
+        }
     }
 
     /// An answer that panics, as one does when a dependency it calls panics.

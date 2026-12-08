@@ -73,7 +73,38 @@ struct Build {
 struct Config {
     parent: ProjectPath,
     build: Build,
-    py_modules: Option<Vec<String>>,
+    selection: Option<Selection>,
+}
+
+/// Modules a literal Setuptools configuration names under its package directory.
+enum Selection {
+    /// `py-modules`: top-level module files.
+    PyModules(Vec<String>),
+    /// `packages`: package directories and their direct member modules.
+    Packages(Vec<String>),
+}
+
+impl Selection {
+    fn modules(&self) -> &[String] {
+        match self {
+            Self::PyModules(modules) | Self::Packages(modules) => modules,
+        }
+    }
+
+    const fn origin(&self) -> PackageImportRootOrigin {
+        match self {
+            Self::PyModules(_) => PackageImportRootOrigin::PyModules,
+            Self::Packages(_) => PackageImportRootOrigin::Packages,
+        }
+    }
+
+    /// The path whose observed kind proves one selected module under `root`.
+    fn witness(&self, root: &ProjectPath, module: &str) -> Option<ProjectPath> {
+        match self {
+            Self::PyModules(_) => joined(root, &format!("{module}.py")),
+            Self::Packages(_) => joined(root, &module.replace('.', "/")),
+        }
+    }
 }
 
 pub(super) fn local_module(input: &ModulePlacementInput<'_>, path: &str) -> Option<Vec<String>> {
@@ -141,7 +172,7 @@ fn config(source: PackageSource<'_>, syntax: SyntaxLimits) -> Option<Config> {
         return None;
     }
     let tool = metadata.tool.unwrap_or_default();
-    let (build, py_modules) = match system.build_backend.as_str() {
+    let (build, selection) = match system.build_backend.as_str() {
         "pdm.backend" if system.requires == ["pdm-backend"] => {
             (tool.pdm.unwrap_or_default().build.unwrap_or_default(), None)
         }
@@ -153,36 +184,29 @@ fn config(source: PackageSource<'_>, syntax: SyntaxLimits) -> Option<Config> {
                 return None;
             }
             let settings = tool.setuptools?;
-            if settings
-                .packages
-                .is_some_and(|packages| !packages.is_empty())
-            {
-                return None;
-            }
+            let packages = settings.packages.unwrap_or_default();
+            let selection = match (settings.py_modules.is_empty(), packages.is_empty()) {
+                (_, true) => Selection::PyModules(settings.py_modules),
+                (true, false) => Selection::Packages(packages),
+                (false, false) => return None,
+            };
             let package_dir = match settings.package_dir {
                 None => None,
                 Some(mut paths) if paths.len() == 1 => Some(paths.remove("")?),
                 Some(_) => return None,
             };
-            if settings.py_modules.len() > crate::PACKAGE_IMPORT_ENTRIES_MAX
-                || settings
-                    .py_modules
+            let modules = selection.modules();
+            if modules.len() > crate::PACKAGE_IMPORT_ENTRIES_MAX
+                || modules
                     .iter()
                     .fold(0_usize, |bytes, module| bytes.saturating_add(module.len()))
                     > crate::PACKAGE_IMPORT_BYTES_MAX
             {
                 return None;
             }
-            PackageImportRoot::new(
-                None,
-                settings.py_modules.clone(),
-                PackageImportRootOrigin::PyModules,
-            )
-            .ok()?;
-            if settings
-                .py_modules
-                .iter()
-                .any(|module| module.contains('.'))
+            PackageImportRoot::new(None, modules.to_vec(), selection.origin()).ok()?;
+            if matches!(selection, Selection::PyModules(_))
+                && modules.iter().any(|module| module.contains('.'))
             {
                 return None;
             }
@@ -191,7 +215,7 @@ fn config(source: PackageSource<'_>, syntax: SyntaxLimits) -> Option<Config> {
                     package_dir,
                     ..Build::default()
                 },
-                Some(settings.py_modules),
+                Some(selection),
             )
         }
         _ => return None,
@@ -199,7 +223,7 @@ fn config(source: PackageSource<'_>, syntax: SyntaxLimits) -> Option<Config> {
     Some(Config {
         parent: ProjectPath::new(parent).ok()?,
         build,
-        py_modules,
+        selection,
     })
 }
 
@@ -242,7 +266,7 @@ pub(super) fn build_paths(
         &config.parent,
         config.build.package_dir.as_deref().unwrap_or(""),
     )?;
-    if let Some(modules) = &config.py_modules {
+    if let Some(selection) = &config.selection {
         let mut paths = BTreeSet::from([
             config.parent.clone(),
             metadata.path().clone(),
@@ -250,8 +274,8 @@ pub(super) fn build_paths(
             joined(&config.parent, "setup.py")?,
             joined(&config.parent, "setup.cfg")?,
         ]);
-        for module in modules {
-            paths.insert(joined(&root, &format!("{module}.py"))?);
+        for module in selection.modules() {
+            paths.insert(selection.witness(&root, module)?);
         }
         return Some(
             paths
@@ -395,8 +419,8 @@ fn captured_root(
         return None;
     }
     let config = config(metadata, syntax)?;
-    if let Some(modules) = &config.py_modules {
-        return captured_modules(&config, modules, files, paths);
+    if let Some(selection) = &config.selection {
+        return captured_modules(&config, selection, files, paths);
     }
     let root = root(&config, paths)?;
     let excluded = source_includes(&config)?;
@@ -428,7 +452,7 @@ fn captured_root(
 
 fn captured_modules(
     config: &Config,
-    modules: &[String],
+    selection: &Selection,
     files: &[PackageSource<'_>],
     paths: &BTreeMap<ObservationPath, Option<ArchiveMemberKind>>,
 ) -> Option<PackageImportRoot> {
@@ -449,16 +473,22 @@ fn captured_modules(
     {
         return None;
     }
-    for module in modules {
-        let path = joined(&root, &format!("{module}.py"))?;
-        if !regular(paths, &path) || !files.iter().any(|file| file.path() == &path) {
+    for module in selection.modules() {
+        let path = selection.witness(&root, module)?;
+        let proven = match selection {
+            Selection::PyModules(_) => {
+                regular(paths, &path) && files.iter().any(|file| file.path() == &path)
+            }
+            Selection::Packages(_) => directory(paths, &path),
+        };
+        if !proven {
             return None;
         }
     }
     PackageImportRoot::new(
         (!root.as_str().is_empty()).then_some(root),
-        modules.to_vec(),
-        PackageImportRootOrigin::PyModules,
+        selection.modules().to_vec(),
+        selection.origin(),
     )
     .ok()
 }

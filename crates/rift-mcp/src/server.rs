@@ -453,6 +453,7 @@ fn index_supervisor_context(
         blocking: blocking.clone(),
         population: Some(population.clone()),
         lexical: Some(lexical.clone()),
+        context_reader: crate::validation::workspace_context_reader(),
     }
 }
 
@@ -475,6 +476,9 @@ struct ResolvedWorkspace {
     /// True only when request-time validation accepted this publication.
     verified_current: bool,
     stale: Option<ReadWarning>,
+    /// The `dependency_context_pending` warning of a read that needs the dependency
+    /// context and whose wait for it ended with the context still pending.
+    context_pending: Option<ReadWarning>,
     /// Why a Git workspace cannot serve this publication as its current tree. A read that
     /// uses the current tree raises it; a read of committed revisions alone does not.
     current_tree_refusal: Option<Arc<rift_error::RiftError>>,
@@ -492,6 +496,7 @@ impl ResolvedWorkspace {
             published,
             verified_current: true,
             stale: None,
+            context_pending: None,
             current_tree_refusal: None,
             capture_elapsed,
         }
@@ -527,6 +532,7 @@ impl ResolvedWorkspace {
                 published,
                 verified_current: false,
                 stale: None,
+                context_pending: None,
                 current_tree_refusal: Some(refusal),
                 capture_elapsed,
             });
@@ -536,6 +542,7 @@ impl ResolvedWorkspace {
             published,
             verified_current: false,
             stale,
+            context_pending: None,
             current_tree_refusal: None,
             capture_elapsed,
         })
@@ -563,6 +570,7 @@ fn facets_preparing_warnings(resolved: &ResolvedWorkspace) -> Vec<ReadWarning> {
     if let Some(stale) = resolved.stale.clone() {
         warnings.push(stale);
     }
+    warnings.extend(resolved.context_pending.clone());
     if let Some(warning) = resolved
         .published
         .preparation
@@ -923,7 +931,24 @@ impl RiftMcp {
         )
         .await?
         .supervised()
+        .await
+        .with_settled_dependency_context()
         .await)
+    }
+
+    /// The fixture once its startup's second publication, the one with the dependency
+    /// context known, is the current one; a fixture is not settled before it. The wait is
+    /// the one a read that needs the context makes, bounded at 30 s.
+    async fn with_settled_dependency_context(self) -> Self {
+        let current = Arc::clone(&self.published.read().await.current);
+        let bound = tokio::time::Instant::now() + Duration::from_secs(30);
+        let known = self.dependency_context_known_by(current, bound).await;
+        assert_eq!(
+            known.reads.dependency_context_state(),
+            rift_server::DependencyContextState::Known,
+            "the fixture's dependency context stayed pending"
+        );
+        self
     }
 
     /// Replaces the fixture's complete publication with a new preparation snapshot.
@@ -992,6 +1017,8 @@ impl RiftMcp {
         )
         .await?
         .supervised()
+        .await
+        .with_settled_dependency_context()
         .await)
     }
 
@@ -1281,6 +1308,11 @@ const WALK_BUDGET_RESERVE_DIVISOR: u32 = 10;
 /// the first read of a pending rebuild spends it
 /// ([`IndexValidation::fell_back_from`](crate::validation::IndexValidation::fell_back_from)).
 const STALE_FRESHNESS_WAIT: Duration = Duration::from_secs(1);
+
+/// The share of a request's remaining budget a read may wait for a pending dependency
+/// context: one part in this many. The rest of the budget must still hold the answer
+/// itself, which the read builds after the wait whether the context arrived or not.
+const CONTEXT_WAIT_BUDGET_DIVISOR: u32 = 2;
 
 /// The time a read that answers from a publication behind the tree keeps before its
 /// deadline for that answer: preparing the graph, evaluating, and building the answer
@@ -2535,9 +2567,7 @@ impl RiftMcp {
         ToolFailure,
     > {
         let deadline = self.request_deadline().await;
-        let mut resolved = self
-            .published_workspace(wire::ErrorPhase::Read, deadline)
-            .await?;
+        let mut resolved = self.search_workspace(params, deadline).await?;
         let mut ranking = self.ranking(params, &resolved.published).await?;
         for _retry in 1..INDEX_CAPTURE_ATTEMPTS_MAX {
             // A spent deadline ends the retries before a landed ranking does: another
@@ -2545,9 +2575,7 @@ impl RiftMcp {
             if deadline.is_spent() || ranking.is_some() {
                 break;
             }
-            resolved = self
-                .published_workspace(wire::ErrorPhase::Read, deadline)
-                .await?;
+            resolved = self.search_workspace(params, deadline).await?;
             ranking = self.ranking(params, &resolved.published).await?;
         }
         let requested = params;
@@ -2803,9 +2831,7 @@ impl RiftMcp {
                 return Ok((resolved, ranking, references));
             }
             if attempt + 1 < INDEX_CAPTURE_ATTEMPTS_MAX {
-                resolved = self
-                    .published_workspace(wire::ErrorPhase::Read, deadline)
-                    .await?;
+                resolved = self.search_workspace(params, deadline).await?;
                 ranking = self.ranking(params, &resolved.published).await?;
             }
         }
@@ -3387,6 +3413,16 @@ impl RiftMcp {
                     Err(failure) => return Err(failure),
                 }
             }
+            if let Some(warning) = lists
+                .as_ref()
+                .and_then(|lists| lists.context_pending.as_ref())
+            {
+                for entry in &mut symbols {
+                    if let Some(FacetsEntry::Read(facets)) = entry {
+                        facets.warnings.push(warning.clone());
+                    }
+                }
+            }
             for (slot, id) in symbols.iter_mut().zip(&params.fqdn) {
                 if slot.is_none() {
                     let mut single = params.clone();
@@ -3565,6 +3601,9 @@ impl RiftMcp {
         if let Some(stale) = resolved.stale.clone() {
             answer.warnings_mut().push(stale);
         }
+        if let Some(pending) = resolved.context_pending.clone() {
+            answer.warnings_mut().push(pending);
+        }
         if include_local_preparation
             && let Some(warning) = resolved
                 .published
@@ -3575,6 +3614,93 @@ impl RiftMcp {
             answer.warnings_mut().push(warning);
         }
         Ok(Json(answer))
+    }
+
+    /// Resolves the publication one search attempt reads. A search of another scope than
+    /// `local`, and an outgoing walk of any scope, answers from the dependency context: the
+    /// first resolve and every retry take the same wait and keep its warning.
+    async fn search_workspace(
+        &self,
+        params: &SearchParams,
+        deadline: RequestDeadline,
+    ) -> Result<ResolvedWorkspace, ToolFailure> {
+        let resolved = self
+            .published_workspace(wire::ErrorPhase::Read, deadline)
+            .await?;
+        let outgoing = params
+            .traversal
+            .as_ref()
+            .is_some_and(|traversal| traversal.direction == TraversalDirection::Out);
+        if params.scope != SearchScope::Local || outgoing {
+            Ok(self.with_known_dependency_context(resolved, deadline).await)
+        } else {
+            Ok(resolved)
+        }
+    }
+
+    /// Waits for the dependency context `resolved` still awaits, for a read that answers
+    /// from that context: package and runtime answers, global routing, graph targets.
+    ///
+    /// The wait lasts [`STALE_FRESHNESS_WAIT`], the wait of a read behind the tree, and at
+    /// most the share of the request's remaining budget [`CONTEXT_WAIT_BUDGET_DIVISOR`]
+    /// leaves, so a version probe that does not return never costs such a read its answer.
+    /// A read whose wait ends with the context still pending answers from the pending
+    /// publication with the `dependency_context_pending` warning. The reserve a stale answer keeps is not
+    /// taken out: the context of a small workspace arrives within the wait, and a request
+    /// with a budget under that reserve would otherwise never see it. The read then takes the
+    /// publication that shares this one's index and epoch with the context known, or
+    /// answers from the pending one. A read that needs no context does not call this.
+    async fn with_known_dependency_context(
+        &self,
+        mut resolved: ResolvedWorkspace,
+        deadline: RequestDeadline,
+    ) -> ResolvedWorkspace {
+        let window = STALE_FRESHNESS_WAIT.min(deadline.remaining() / CONTEXT_WAIT_BUDGET_DIVISOR);
+        let end = tokio::time::Instant::now() + window;
+        resolved.published = self
+            .dependency_context_known_by(resolved.published, end)
+            .await;
+        if resolved.published.reads.dependency_context_state()
+            == rift_server::DependencyContextState::Pending
+        {
+            resolved.context_pending = Some(ReadWarning::DependencyContextPending);
+        }
+        resolved
+    }
+
+    /// `published`, or by `end` the publication that shares its index and epoch with the
+    /// dependency context known.
+    async fn dependency_context_known_by(
+        &self,
+        published: Arc<PublishedWorkspace>,
+        end: tokio::time::Instant,
+    ) -> Arc<PublishedWorkspace> {
+        use rift_server::DependencyContextState;
+
+        loop {
+            if published.reads.dependency_context_state() == DependencyContextState::Known {
+                return published;
+            }
+            let changed = self.validation.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let current = Arc::clone(&read_published(&self.published).await.current);
+            let same_files = current.epoch == published.epoch
+                && std::ptr::eq(
+                    current.reads.workspace_index(),
+                    published.reads.workspace_index(),
+                );
+            if !same_files {
+                // A rebuild published meanwhile; the request keeps what it validated.
+                return published;
+            }
+            if current.reads.dependency_context_state() == DependencyContextState::Known {
+                return current;
+            }
+            if tokio::time::timeout_at(end, changed).await.is_err() {
+                return published;
+            }
+        }
     }
 
     /// Returns one atomically published index and configuration policy.
@@ -4302,6 +4428,13 @@ impl RiftMcp {
     async fn read_map(&self, uri: &str) -> Result<ReadResourceResult, ErrorData> {
         self.ensure_workspace_root().await?;
         let current = Arc::clone(&read_published(&self.published).await.current);
+        // The map lists the dependency context's packages.
+        let current = self
+            .dependency_context_known_by(
+                current,
+                tokio::time::Instant::now() + STALE_FRESHNESS_WAIT,
+            )
+            .await;
         if current.map.get().is_none() {
             let published = Arc::clone(&current);
             self.blocking
@@ -4828,6 +4961,15 @@ impl RiftMcp {
         Arc::clone(&self.engines)
     }
 }
+
+/// The fixture global API the `global_routing` suite serves packages from.
+#[cfg(test)]
+#[path = "../tests/global_api.rs"]
+#[allow(
+    dead_code,
+    reason = "the unit suite reads one package through the shared fixture"
+)]
+mod global_api;
 
 #[cfg(test)]
 mod tests {
@@ -6078,6 +6220,29 @@ done
 
     /// How long [`fresh_search_symbols`] reads again before it fails.
     const FRESH_ANSWER_BOUND: Duration = Duration::from_secs(30);
+
+    /// The current publication once its dependency context is known: the second
+    /// publication of a startup, which shares the index of the first. Waits on the
+    /// publication change notification, within [`FRESH_ANSWER_BOUND`].
+    async fn known_context_publication(
+        server: &RiftMcp,
+    ) -> TestResult<Arc<crate::validation::PublishedWorkspace>> {
+        let bound = tokio::time::Instant::now() + FRESH_ANSWER_BOUND;
+        loop {
+            let changed = server.validation.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let current = current_publication(server).await;
+            if current.reads.dependency_context_state()
+                == rift_server::DependencyContextState::Known
+            {
+                return Ok(current);
+            }
+            if tokio::time::timeout_at(bound, changed).await.is_err() {
+                return Err("the dependency context stayed pending".into());
+            }
+        }
+    }
 
     /// Reads `name` again until the answer carries no `stale_index` warning.
     ///
@@ -9323,6 +9488,259 @@ done
             .reuses_unchanged_paths()
     }
 
+    /// A read that needs the dependency context does not wait for a context read that
+    /// does not return: it answers within its budget from the complete publication, with
+    /// the `dependency_context_pending` warning. Once the context is published the same
+    /// read carries no warning. The same holds for a search of another scope, for an
+    /// outgoing walk of scope `local`, and for the workspace map.
+    #[tokio::test]
+    async fn a_read_that_needs_the_pending_dependency_context_answers_with_its_warning()
+    -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        captured_rust_traversal_metadata(directory.path())?;
+        super::hermetic_workspace(directory.path(), "")?;
+        let mut assembled = RiftMcp::assemble(
+            super::absolute_root(directory.path())?,
+            WorkspaceIndexLimits::default(),
+            None,
+            crate::identity::BuildCheckout::Unversioned,
+            unwatched,
+            LexicalLane::spawn,
+            None,
+        )
+        .await?;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let reader = crate::validation::workspace_context_reader();
+        assembled.context.context_reader =
+            Arc::new(move |root, policy, dependencies, cancelled| {
+                // Returns when the test releases it or drops the sender.
+                let _released = held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv();
+                reader(root, policy, dependencies, cancelled)
+            });
+        crate::validation::prepare_initial_workspace(&assembled.context).await?;
+        let server = assembled.supervised().await;
+        let read = || async {
+            let params = serde_json::from_value(json!({
+                "pattern": "beacon", "target": "symbol", "scope": "all"
+            }))?;
+            let answer = server
+                .answered_search(Parameters(params))
+                .await
+                .map_err(rmcp::ErrorData::from)?
+                .0;
+            TestResult::Ok(answer)
+        };
+        let pending = |answer: &SearchResult| {
+            answer
+                .warnings
+                .iter()
+                .filter(|warning| matches!(warning, ReadWarning::DependencyContextPending))
+                .count()
+        };
+
+        let seed = captured_traversal_seed(&current_publication(&server).await.reads, "beacon")?;
+        let walk = || async {
+            let params = serde_json::from_value(json!({"scope": "local", "traversal": {
+                "seed": seed, "direction": "out", "kinds": ["references"], "depth": 1
+            }}))?;
+            let deadline = server.request_deadline().await;
+            let resolved = server
+                .search_workspace(&params, deadline)
+                .await
+                .map_err(rmcp::ErrorData::from)?;
+            TestResult::Ok(usize::from(resolved.context_pending.is_some()))
+        };
+        let flows = || async {
+            let params = serde_json::from_value(json!({"from": seed, "to": seed}))?;
+            let answer = server
+                .local_flows(&params)
+                .await
+                .map_err(rmcp::ErrorData::from)?;
+            let pending = ReadWarning::DependencyContextPending;
+            TestResult::Ok(usize::from(answer.warnings.contains(&pending)))
+        };
+        let pending_in_map = |published: &PublishedWorkspace| {
+            published
+                .workspace_map()
+                .warnings
+                .iter()
+                .filter(|warning| matches!(warning, ReadWarning::DependencyContextPending))
+                .count()
+        };
+
+        let budget = server.request_deadline().await.budget();
+        let started = tokio::time::Instant::now();
+        let during = read().await;
+        let elapsed = started.elapsed();
+        let walk_during = walk().await;
+        let flows_during = flows().await;
+        let map_during = pending_in_map(&*current_publication(&server).await);
+        drop(release);
+        let during = during?;
+        assert_eq!(walk_during?, 1, "an outgoing local walk");
+        assert_eq!(flows_during?, 1, "local flows");
+        assert_eq!(map_during, 1, "the map of the pending publication");
+        assert!(elapsed < budget, "elapsed={elapsed:?}, budget={budget:?}");
+        assert_eq!(pending(&during), 1, "{during:?}");
+        let other_warnings = during.warnings.len() - 1;
+
+        let known = known_context_publication(&server).await?;
+        assert_eq!(pending_in_map(&known), 0, "the map is built again");
+        assert_eq!(walk().await?, 0, "an outgoing local walk");
+        assert_eq!(flows().await?, 0, "local flows");
+        let after = read().await?;
+        assert_eq!(pending(&after), 0, "{after:?}");
+        assert_eq!(after.warnings.len(), other_warnings, "{after:?}");
+        Ok(())
+    }
+
+    /// The `[global]` table naming the fixture endpoint, then the configured `demo`
+    /// release the fixture collection holds.
+    fn package_configuration(endpoint: &str) -> String {
+        format!(
+            "[global]\nenabled = true\nendpoint = \"{endpoint}\"\nattempts = 1\n\
+             request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n\
+             [[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\n\
+             name = \"demo\"\nversion = \"1.0.0\"\n"
+        )
+    }
+
+    /// A served workspace over the fixture global API whose dependency context is read
+    /// by `reader`, supervised once its files are prepared.
+    async fn package_server(
+        root: &std::path::Path,
+        endpoint: &str,
+        reader: crate::validation::DependencyContextReader,
+    ) -> TestResult<RiftMcp> {
+        fs::write(root.join("lib.rs"), "pub fn local_beacon() {}\n")?;
+        super::hermetic_workspace(root, &package_configuration(endpoint))?;
+        let mut assembled = RiftMcp::assemble(
+            super::absolute_root(root)?,
+            WorkspaceIndexLimits::default(),
+            None,
+            crate::identity::BuildCheckout::Unversioned,
+            unwatched,
+            LexicalLane::spawn,
+            None,
+        )
+        .await?;
+        assembled.context.context_reader = reader;
+        crate::validation::prepare_initial_workspace(&assembled.context).await?;
+        Ok(assembled.supervised().await)
+    }
+
+    /// The warnings of the one entry a package `symbols` read answers. Symbol entries keep
+    /// their warnings off the wire, for the server log, so the test reads them here.
+    async fn package_symbol_read(server: &RiftMcp) -> TestResult<Vec<ReadWarning>> {
+        use super::ReadAnswer as _;
+
+        let id = super::global_api::collected_identity(
+            super::global_api::SymbolFixture::Valid,
+            "beacon",
+        );
+        let params: rift_protocol::mcp_symbol::SymbolsParams =
+            serde_json::from_value(json!({"fqdn": id}))?;
+        let mut answer = server
+            .symbols(Parameters(params), rmcp::model::Extensions::new())
+            .await
+            .map_err(rmcp::ErrorData::from)?
+            .0;
+        let [entry] = answer.symbols.as_mut_slice() else {
+            return Err("one package symbol answers one entry".into());
+        };
+        Ok(entry.warnings_mut().clone())
+    }
+
+    /// A package `symbols` read through the fixture global API warns
+    /// `dependency_context_pending` while the context read is held, and not once the
+    /// context is published.
+    #[tokio::test]
+    async fn a_package_read_warns_while_the_dependency_context_is_pending() -> TestResult {
+        let fixture =
+            super::global_api::GlobalFixture::start(super::global_api::SymbolFixture::Valid)
+                .await?;
+        let directory = tempfile::tempdir()?;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let reader = crate::validation::workspace_context_reader();
+        let server = package_server(
+            directory.path(),
+            &fixture.endpoint,
+            Arc::new(move |root, policy, dependencies, cancelled| {
+                // Returns when the test releases it or drops the sender.
+                let _released = held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv();
+                reader(root, policy, dependencies, cancelled)
+            }),
+        )
+        .await?;
+
+        let during = package_symbol_read(&server).await;
+        drop(release);
+        let during = during?;
+        assert!(
+            during.contains(&ReadWarning::DependencyContextPending),
+            "{during:?}"
+        );
+
+        known_context_publication(&server).await?;
+        let after = package_symbol_read(&server).await?;
+        assert!(
+            !after.contains(&ReadWarning::DependencyContextPending),
+            "{after:?}"
+        );
+        Ok(())
+    }
+
+    /// After the context read fails, a package search through the fixture global API warns
+    /// `package_context_degraded` with resolver `context`.
+    #[tokio::test]
+    async fn a_package_search_after_a_failed_context_read_names_the_context() -> TestResult {
+        let fixture =
+            super::global_api::GlobalFixture::start(super::global_api::SymbolFixture::Valid)
+                .await?;
+        let directory = tempfile::tempdir()?;
+        let server = package_server(
+            directory.path(),
+            &fixture.endpoint,
+            Arc::new(|_, _, _, _| {
+                errors::server::read_unavailable()
+                    .operation("dependency context")
+                    .detail("the fixture reader fails")
+                    .fail()
+            }),
+        )
+        .await?;
+
+        known_context_publication(&server).await?;
+        let params = serde_json::from_value(json!({"query": "beacon", "scope": "global"}))?;
+        let warnings = server
+            .answered_search(Parameters(params))
+            .await
+            .map_err(rmcp::ErrorData::from)?
+            .0
+            .warnings;
+        assert!(
+            warnings.iter().any(|warning| matches!(
+                warning,
+                ReadWarning::PackageContextDegraded { resolver, .. } if resolver == "context"
+            )),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings.contains(&ReadWarning::DependencyContextPending),
+            "{warnings:?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn complete_startup_capture_is_offered_to_the_first_symbols_read() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -9332,7 +9750,7 @@ done
         settle_capture_clock(directory.path())?;
         let assembled = Box::pin(unsupervised_server(directory.path())).await?;
         let server = &assembled.server;
-        let current = current_publication(server).await;
+        let current = known_context_publication(server).await?;
         assert!(current.preparation.is_none());
 
         let configuration = &current.configuration;
@@ -10738,7 +11156,7 @@ done
     async fn a_pattern_search_verifies_the_rows_the_trigram_index_lacks_while_they_fit()
     -> TestResult {
         let directory = tempfile::tempdir()?;
-        let (server, _double) = server_with_trigrams_held(directory.path(), "").await?;
+        let (server, _double) = Box::pin(server_with_trigrams_held(directory.path(), "")).await?;
         let params: SearchParams =
             serde_json::from_value(json!({"pattern": r"harbor note 1\d\b", "target": "file"}))?;
         let answer = tokio::time::timeout(
@@ -10781,9 +11199,11 @@ done
     async fn a_pattern_search_past_the_bounds_warns_until_the_trigram_index_catches_up()
     -> TestResult {
         let directory = tempfile::tempdir()?;
-        let (server, double) =
-            server_with_trigrams_held(directory.path(), "[search]\npattern_candidate_rows = 100\n")
-                .await?;
+        let (server, double) = Box::pin(server_with_trigrams_held(
+            directory.path(),
+            "[search]\npattern_candidate_rows = 100\n",
+        ))
+        .await?;
         let params: SearchParams =
             serde_json::from_value(json!({"pattern": r"harbor note 1\d\b", "target": "file"}))?;
         let held = tokio::time::timeout(

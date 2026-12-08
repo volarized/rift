@@ -42,22 +42,28 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            cargo_timeout: 1800
             binary: target/release/rift
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            cargo_timeout: 1800
             binary: target/release/rift
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            cargo_timeout: 3600
             binary: target/release/rift
           - os: macos-15
             target: aarch64-apple-darwin
+            cargo_timeout: 1800
             binary: target/release/rift
           - os: windows-2025
             target: x86_64-pc-windows-msvc
+            cargo_timeout: 1800
             binary: target/release/rift.exe
             rustflags: -C link-arg=/Brepro
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
+            cargo_timeout: 1800
             binary: target/release/rift.exe
             rustflags: -C link-arg=/Brepro
     runs-on: ${{ matrix.os }}
@@ -102,7 +108,7 @@ jobs:
       - name: Build release binary
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
-        run: uv run --locked --project dev rift-dev build --release --locked --package rift
+        run: uv run --locked --project dev rift-dev build --cargo-timeout ${{ matrix.cargo_timeout }} --release --locked --package rift
       - name: Report the build cache
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --show-stats

@@ -232,6 +232,9 @@ pub trait DependencyResolver: fmt::Debug + Send + Sync {
     /// other name is claimed by one resolver alone.
     fn manifest_file_name(&self) -> &'static str;
 
+    /// The lockfile file name this resolver reads beside a claimed manifest.
+    fn lockfile_file_name(&self) -> &'static str;
+
     /// Reports what the request's manifests and lockfiles state about each package the
     /// workspace depends on, reading only through `inputs`.
     ///

@@ -87,6 +87,7 @@ impl RiftMcp {
         let resolved = self
             .published_workspace(super::super::wire::ErrorPhase::Read, deadline)
             .await?;
+        let resolved = self.with_known_dependency_context(resolved, deadline).await;
         resolved
             .published
             .configuration
@@ -112,6 +113,8 @@ impl RiftMcp {
             .into_iter()
             .map(|steps| Flow { steps })
             .collect();
+        warnings.extend(resolved.stale.clone());
+        warnings.extend(resolved.context_pending.clone());
         Ok(FlowsResult {
             from: params.from.clone(),
             to: params.to.clone(),
@@ -146,6 +149,7 @@ impl RiftMcp {
         let resolved = self
             .published_workspace(super::super::wire::ErrorPhase::Read, deadline)
             .await?;
+        let resolved = self.with_known_dependency_context(resolved, deadline).await;
         resolved
             .published
             .reads
@@ -334,6 +338,7 @@ impl RiftMcp {
             warnings.extend(reads.edge_identity_warning());
         }
         warnings.extend(resolved.stale);
+        warnings.extend(resolved.context_pending);
         if let Some(exact) = &mut exact {
             warnings.extend(exact.take_warnings());
         }
