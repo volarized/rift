@@ -416,15 +416,19 @@ fn lexical_index_limits(search: &SearchConfiguration) -> LexicalIndexLimits {
     )
 }
 
-/// The shares the two ranking inputs fuse under, as `[search.ranking]` set them.
+/// The shares the ranking inputs fuse under, as `[search.ranking]` set them.
 ///
-/// Acceptance already refused a share outside its range or a pair of zeroes,
+/// Acceptance already refused a share outside its range or an all-zero set,
 /// so the refusal arm here is a programmer invariant rather
 /// than an operating failure.
 fn ranking_weights(search: &SearchConfiguration) -> RankingWeights {
     let ranking = &search.ranking;
-    RankingWeights::new(ranking.identifier_weight, ranking.lexical_weight, 0.0)
-        .unwrap_or_else(|error| unreachable!("accepted ranking shares must fuse: error={error}"))
+    RankingWeights::new(
+        ranking.identifier_weight,
+        ranking.lexical_weight,
+        ranking.history_weight,
+    )
+    .unwrap_or_else(|error| unreachable!("accepted ranking shares must fuse: error={error}"))
 }
 
 /// Attaches the search tier to the process's index database.
@@ -12871,6 +12875,10 @@ done
         );
         assert!(
             (weights.share(RankingInputKind::Lexical) - search.ranking.lexical_weight).abs()
+                < f64::EPSILON
+        );
+        assert!(
+            (weights.share(RankingInputKind::History) - search.ranking.history_weight).abs()
                 < f64::EPSILON
         );
     }

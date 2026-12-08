@@ -349,8 +349,8 @@ name outranks a body. An answer states which of them carried the term.
 Identifier matching and full-text matching rank one query together. They score in units nothing
 converts between, so Rift
 reads the position each puts a result in and combines those by weighted reciprocal rank.
-[`[search.ranking]`](/docs/developer/configuration#search) carries `identifier_weight` and
-`lexical_weight`. Only the rankings that answered take part.
+[`[search.ranking]`](/docs/developer/configuration#search) carries `identifier_weight`,
+`lexical_weight`, and `history_weight`. Only the rankings that answered take part.
 
 ### Query routing
 
