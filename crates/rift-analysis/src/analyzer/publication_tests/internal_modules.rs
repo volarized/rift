@@ -618,7 +618,17 @@ fn the_ambient_modules_of_an_internal_file_keep_their_identity_and_visibility() 
         ),
     ];
     for manifest in [MAIN, EXPORTS] {
-        let analysis = analyze(manifest, &files);
+        // TypeScript's `loadFileNameFromPackageJsonField` probes index.ts for `main`, so the
+        // archive's absent paths are observed to settle the entry.
+        let analysis = fixture::package_result_observed(
+            ShippedLanguage::JavaScript,
+            files.to_vec(),
+            None,
+            Some(("package.json", manifest)),
+            true,
+            |_| None,
+        )
+        .expect("selected npm package");
         for name in [&["other"][..], &["other", "g"], &["other", "I"]] {
             assert_eq!(
                 public(&analysis, name, "globals.d.ts"),
@@ -2750,4 +2760,70 @@ fn tsx_entry_callback_locals_1666() {
 #[test]
 fn javascript_entry_callback_locals_1666() {
     entry_callback_locals_1666("js", "javascript");
+}
+
+#[test]
+fn an_unreached_relative_module_augmentation_stays_private() {
+    // TypeScript merges an augmentation only from a file of the program; no entry loads
+    // `test/types/plugin.d.ts`.
+    let analysis = fixture::package_result_with_metadata(
+        ShippedLanguage::TypeScript,
+        vec![
+            ("index.d.ts", "export interface Request { id: 1 }\n"),
+            (
+                "test/types/plugin.d.ts",
+                "import '../../index';\ndeclare module '../../index' { interface Request { user: 1 } }\n",
+            ),
+        ],
+        None,
+        Some((
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","types":"index.d.ts"}"#,
+        )),
+    )
+    .expect("TypeScript declaration package");
+    let declared = declared(&analysis);
+    assert_eq!(
+        public(&analysis, &["beacon", "Request", "id"], "index.d.ts"),
+        Some(true),
+        "{declared:?}"
+    );
+    for name in [&["beacon", "Request"][..], &["beacon", "Request", "user"]] {
+        assert_eq!(
+            public(&analysis, name, "test/types/plugin.d.ts"),
+            Some(false),
+            "{name:?} {declared:?}"
+        );
+    }
+}
+
+#[test]
+fn a_reached_relative_module_augmentation_keeps_its_members_public() {
+    let analysis = fixture::package_result_with_metadata(
+        ShippedLanguage::TypeScript,
+        vec![
+            (
+                "index.d.ts",
+                "import './augment';\nexport interface Request { id: 1 }\n",
+            ),
+            (
+                "augment.d.ts",
+                "import './index';\ndeclare module './index' { interface Request { user: 1 } }\n",
+            ),
+        ],
+        None,
+        Some((
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","exports":{".":{"types":"./index.d.ts"}}}"#,
+        )),
+    )
+    .expect("TypeScript declaration package");
+    let declared = declared(&analysis);
+    for name in [&["beacon", "Request"][..], &["beacon", "Request", "user"]] {
+        assert_eq!(
+            public(&analysis, name, "augment.d.ts"),
+            Some(true),
+            "{name:?} {declared:?}"
+        );
+    }
 }

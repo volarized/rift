@@ -107,9 +107,9 @@ pub(crate) use inline_import_types::check as checked_inline_import_types;
 pub use property_selectors::{CheckedKeyofBound, CheckedPropertySelector};
 pub(crate) use property_selectors::{check as checked_property_selectors, closed_keyof_members};
 pub use text::{
-    EcmaScriptDirective, EcmaScriptDocTag, EcmaScriptKeyword, EcmaScriptLanguage,
-    EcmaScriptNodeKind, EcmaScriptPackageCondition, EcmaScriptSyntheticKind, EcmaScriptToken,
-    EcmaScriptWellKnownName,
+    EcmaScriptDirective, EcmaScriptDocTag, EcmaScriptExtension, EcmaScriptKeyword,
+    EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptPackageCondition, EcmaScriptSyntheticKind,
+    EcmaScriptToken, EcmaScriptWellKnownName,
 };
 pub(crate) use wrapped_parameters::arrow_body_with_wrapped_parameters;
 

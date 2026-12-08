@@ -151,7 +151,7 @@ fn prepared_observed(
         &language,
         &origin,
         &sources,
-        ExactPackageLimits::new(20, 16 * 1024 * 1024),
+        ExactPackageLimits::new(25, 16 * 1024 * 1024),
     )
     .expect("bounded captured input")
     .with_framework_context(&context, &[])
@@ -488,7 +488,8 @@ fn unselected_physical_module_and_parser_errors_remain_unresolved() {
 #[test]
 fn types_target_precedence_and_export_conditions_preserve_observed_order() {
     let metadata =
-        r#"{"name":"prettier","version":"3.8.5","types":"./index.d.ts","typings":"./other.d.ts"}"#;
+        r#"{"name":"prettier","version":"3.8.5","types":"./other.d.ts","typings":"./index.d.ts"}"#;
+    // TypeScript's `readPackageJsonTypesFields` reads `typings` before `types`.
     assert!(!one(metadata, "index.d.ts", "export class Example {}").is_empty());
     assert!(in_path_module(
         &one(metadata, "other.d.ts", "export class Example {}"),
@@ -1843,7 +1844,8 @@ fn package_entries_take_declared_types_in_the_compiler_order() {
             Some("lib/index.d.ts"),
         ),
         ("", vec!["index.d.ts"], Some("index.d.ts")),
-        ("", vec!["index.ts", "index.d.ts"], None),
+        // TypeScript's `loadModuleFromFile` tries the package index's `.ts` first.
+        ("", vec!["index.ts", "index.d.ts"], Some("index.ts")),
         ("", vec!["index.tsx", "index.d.ts"], None),
         (r#","main":"""#, vec!["index.d.ts"], Some("index.d.ts")),
         (r#","main":".""#, vec!["index.d.ts"], Some("index.d.ts")),
@@ -1858,7 +1860,13 @@ fn package_entries_take_declared_types_in_the_compiler_order() {
             Some("lib/types.d.mts"),
         ),
         (r#","main":"../index.d.ts""#, vec!["index.d.ts"], None),
-        (r#","main":"./lib.js""#, vec!["index.d.ts"], None),
+        // TypeScript's `loadNodeModuleFromDirectoryWorker` falls back to the package index
+        // when the `main` file is not found.
+        (
+            r#","main":"./lib.js""#,
+            vec!["index.d.ts"],
+            Some("index.d.ts"),
+        ),
     ] {
         let files = members
             .iter()
@@ -1946,8 +1954,11 @@ fn package_entry_paths_are_requested_within_the_source_bound() {
     };
     let paths = requested(manifest.len()).expect("requested paths");
     assert!(paths.iter().any(|path| path.0 == "lib/index.js"));
-    assert!(
-        paths.len() <= 16,
+    // Node's `LOAD_AS_DIRECTORY` order, then TypeScript's `loadNodeModuleFromDirectoryWorker`
+    // probing of `main` and the package index.
+    assert_eq!(
+        paths.len(),
+        19,
         "a manifest requests a fixed number of paths"
     );
     assert!(requested(manifest.len() - 1).is_none());
@@ -2581,4 +2592,116 @@ fn module_holders(prepared: &super::PreparedModule) -> Vec<String> {
         })
         .map(|(path, _)| path.clone())
         .collect()
+}
+
+/// The identities of what a package's `amb.d.ts` declares, by qualified name.
+fn ambient_identities(source: &str) -> BTreeMap<String, String> {
+    one(TYPES, "amb.d.ts", source)
+        .into_iter()
+        .map(|(name, identity)| (name, identity.as_str().to_owned()))
+        .collect()
+}
+
+#[test]
+fn documented_ambient_module_keeps_its_identity() {
+    for quote in ['"', '\''] {
+        let module = format!("{quote}amb:one{quote}");
+        let plain = format!("declare module {module} {{ interface A {{ x: 1 }} export {{ A }} }}");
+        let expected = ambient_identities(&plain);
+        assert_eq!(
+            expected.get(&format!("{module}.A.x")).map(String::as_str),
+            Some("rift://symbol/npm/prettier/~/typescript/amb:one#A/x"),
+            "{expected:?}"
+        );
+        for comment in ["/** doc */\n", "/* block */\n", "// line\n"] {
+            assert_eq!(
+                ambient_identities(&format!("{comment}{plain}")),
+                expected,
+                "{comment}{plain}"
+            );
+        }
+    }
+}
+
+#[test]
+fn relative_module_augmentations_take_the_identity_of_the_resolved_module() {
+    let found = anchors(
+        ShippedLanguage::TypeScript,
+        &[("package.json", TYPES)],
+        &[
+            (
+                "index.d.ts",
+                "export interface FastifyRequest { id: 1 }\nexport interface Y { base: 1 }",
+            ),
+            ("a/x.d.ts", "export interface Y { o: 1 }"),
+            ("b/x.d.ts", "export interface Y { o: 1 }"),
+            (
+                "a/one.d.ts",
+                "import '../index';\ndeclare module './x' { interface Y { p: 1 } }",
+            ),
+            (
+                "b/two.d.ts",
+                "import '../index';\ndeclare module \"./x\" { interface Y { q: 1 } }",
+            ),
+            (
+                "test/types/plugin.d.ts",
+                "import '../../index';\ndeclare module '../../index' { interface FastifyRequest { user: 1 } }",
+            ),
+            (
+                "c/three.d.ts",
+                "import '../index';\ndeclare module './missing' { interface Y { r: 1 } }",
+            ),
+        ],
+    );
+    let identity = |path: &str, name: &str| {
+        found
+            .get(path)
+            .and_then(|anchors| anchors.get(name))
+            .map(|identity| identity.as_str().to_owned())
+    };
+    let module = |path: &str| identity(path, ".").expect("resolved module");
+    assert_eq!(
+        identity("a/one.d.ts", "'./x'.Y"),
+        Some(format!("{}#Y", module("a/x.d.ts"))),
+        "{found:?}"
+    );
+    assert_eq!(
+        identity("b/two.d.ts", "\"./x\".Y.q"),
+        Some(format!("{}#Y/q", module("b/x.d.ts")))
+    );
+    assert_ne!(module("a/x.d.ts"), module("b/x.d.ts"));
+    assert_eq!(
+        identity("test/types/plugin.d.ts", "'../../index'.FastifyRequest"),
+        identity("index.d.ts", "FastifyRequest")
+    );
+    assert!(
+        found
+            .get("c/three.d.ts")
+            .is_none_or(|anchors| !anchors.keys().any(|name| name.starts_with("'./missing'"))),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_relative_ambient_module_in_a_script_augments_nothing() {
+    // In a script `declare module './x'` is no augmentation: TypeScript's
+    // `collectModuleReferences` takes one only from an external module (error 2436).
+    let found = anchors(
+        ShippedLanguage::TypeScript,
+        &[("package.json", TYPES)],
+        &[
+            ("index.d.ts", "export interface Y { base: 1 }"),
+            ("x.d.ts", "export interface Y { o: 1 }"),
+            (
+                "script.d.ts",
+                "declare module './x' { interface Y { s: 1 } }",
+            ),
+        ],
+    );
+    assert!(
+        found
+            .get("script.d.ts")
+            .is_none_or(|anchors| !anchors.keys().any(|name| name.starts_with("'./x'"))),
+        "{found:?}"
+    );
 }

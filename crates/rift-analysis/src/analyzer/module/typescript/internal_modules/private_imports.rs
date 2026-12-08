@@ -46,7 +46,8 @@ pub(super) fn package_scopes<'input>(
         .iter()
         .chain(input.context_sources())
         .filter_map(|source| {
-            let scope = source.path().as_str().strip_suffix("/package.json")?;
+            let scope = super::super::manifest_directory(source.path().as_str())
+                .filter(|scope| !scope.is_empty())?;
             let manifest = (source.text().len() <= input.syntax().source_bytes_max())
                 .then(|| serde_json::from_str::<NestedManifest>(source.text()).ok())
                 .flatten();

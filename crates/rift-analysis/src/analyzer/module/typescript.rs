@@ -8,8 +8,9 @@ use rift_core::ProjectPath;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, EcmaScriptLanguage, EcmaScriptPackageCondition, LogicalDeclaration,
-    ScopedIdentityAnchors, SyntaxExportBinding, SyntaxExportKind, SyntaxFacts, SyntaxSymbol,
+    ByteRange, EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptPackageCondition,
+    LogicalDeclaration, ScopedIdentityAnchors, SyntaxExportBinding, SyntaxExportKind, SyntaxFacts,
+    SyntaxSymbol,
 };
 use serde::{Deserialize, Deserializer, de};
 
@@ -26,7 +27,10 @@ mod scoped_returns;
 
 use entry::Entry;
 pub(super) use entry::build_paths;
-pub(crate) use entry::{PackageFiles, folder_path, nested_runtime_candidates};
+pub(crate) use entry::{
+    Manifest, PACKAGE_MANIFEST, PackageFileField, PackageFileFields, PackageFiles, folder_path,
+    manifest_directory, nested_runtime_candidates, package_file_candidates,
+};
 
 /// Establishes declarations in an entry module from captured owner and metadata.
 /// Conditional targets no static consumer selects and uncaptured module roots remain unresolved.
@@ -143,7 +147,87 @@ fn prepare_with(
             }
         }
     );
+    prepare_relative_augmentations(input, &files, selected, &mut prepared);
     prepared
+}
+
+/// Names what relative module augmentations declare by the module each one augments.
+///
+/// TypeScript's checker resolves an augmentation's name from its containing file
+/// (`mergeModuleAugmentation` calls `resolveExternalModuleName` on `moduleAugmentation.name`).
+/// An augmentation whose module resolves to no file holding a module takes no identity.
+fn prepare_relative_augmentations(
+    input: &ModulePlacementInput<'_>,
+    files: &PackageFiles<'_>,
+    selected: &[SelectedFile<'_>],
+    prepared: &mut PreparedModule,
+) {
+    for file in selected {
+        if !EcmaScriptLanguage::TypeScript.matches(file.syntax.language().name.as_str())
+            || !selected_source_is_valid(files, file)
+        {
+            continue;
+        }
+        let augmentations = relative_augmentations(file)
+            .filter_map(|(symbol, name)| {
+                let target = files.relative_type_module(file.path, &name)?;
+                let module = prepared.anchors.get(target.as_str())?.get(".")?;
+                let module = SymbolFqdn::parse(module.as_str()).ok()?.path().clone();
+                Some((symbol.qualified_name.clone(), module))
+            })
+            .collect::<BTreeMap<_, _>>();
+        if augmentations.is_empty() {
+            continue;
+        }
+        let declared = declaration_anchors_in(input, file, None, &BTreeSet::new(), &augmentations)
+            .into_iter()
+            .filter(|(name, _)| {
+                augmentations.keys().any(|module| {
+                    name.strip_prefix(module.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
+            })
+            .collect::<Vec<_>>();
+        if !declared.is_empty() {
+            let anchors = prepared
+                .anchors
+                .entry(file.path.as_str().to_owned())
+                .or_default();
+            Arc::make_mut(anchors).extend(declared);
+        }
+    }
+}
+
+/// The top-level relative module augmentations of a file, `declare module './x'`, with their
+/// module names. As TypeScript's `collectModuleReferences` does, only an external module
+/// augments a module; in a script the declaration is a global ambient module, which may not
+/// name a relative module (error 2436).
+fn relative_augmentations<'file>(
+    file: &SelectedFile<'file>,
+) -> impl Iterator<Item = (&'file SyntaxSymbol, String)> {
+    let module = !internal_modules::is_script(file);
+    let (syntax, source) = (file.syntax, file.source);
+    syntax
+        .symbols()
+        .iter()
+        .filter(move |_| module)
+        .filter_map(move |symbol| {
+            declared_module_name(symbol, source)
+                .filter(|name| is_relative_module_name(name))
+                .map(|name| (symbol, name))
+        })
+}
+
+/// Whether a module name is resolved relative to its file, as TypeScript's
+/// `isExternalModuleNameRelative` decides: `pathIsRelative` or `isRootedDiskPath`.
+fn is_relative_module_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    matches!(name, "." | "..")
+        || ["./", "../", ".\\", "..\\"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || matches!(bytes.first(), Some(b'/' | b'\\'))
+        || (bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':'))
 }
 
 /// The package entries and observation passes have already claimed their selected files.
@@ -651,7 +735,9 @@ pub(crate) fn checked_javascript_module_paths<'input>(
     let commands = metadata.command_paths();
     let mut scopes = BTreeMap::new();
     for source in input.files().iter().chain(input.context_sources()) {
-        let Some(directory) = source.path().as_str().strip_suffix("/package.json") else {
+        let Some(directory) =
+            manifest_directory(source.path().as_str()).filter(|directory| !directory.is_empty())
+        else {
             continue;
         };
         let mode = (source.text().len() <= input.syntax().source_bytes_max())
@@ -706,7 +792,7 @@ fn captured_metadata(input: &ModulePlacementInput<'_>) -> Option<PackageMetadata
         .files()
         .iter()
         .chain(input.context_sources())
-        .filter(|source| source.path().as_str() == "package.json");
+        .filter(|source| source.path().as_str() == PACKAGE_MANIFEST);
     let source = sources.next()?;
     if source.text().len() > input.syntax().source_bytes_max() || sources.next().is_some() {
         return None;
@@ -1221,7 +1307,7 @@ fn entry_target<'metadata>(
         return None;
     }
     match language {
-        "typescript" => metadata.types.as_deref().or(metadata.typings.as_deref()),
+        "typescript" => metadata.package_file(),
         "javascript" => match (metadata.main(), metadata.module.as_deref()) {
             (Some(main), Some(module)) if main != module => None,
             (Some(main), _) => Some(main),
@@ -1236,8 +1322,9 @@ fn entry_target<'metadata>(
 struct PackageMetadata {
     name: String,
     version: String,
-    types: Option<String>,
-    typings: Option<String>,
+    /// Kept as written: TypeScript reads a field that is no string as unset.
+    types: Option<serde_json::Value>,
+    typings: Option<serde_json::Value>,
     main: Option<CapturedMain>,
     module: Option<String>,
     exports: Option<Exports>,
@@ -1285,6 +1372,16 @@ impl PackageMetadata {
             Some(CapturedCommands::Unresolved(_)) | None => {}
         }
         paths
+    }
+}
+
+impl PackageFileFields for PackageMetadata {
+    fn string(&self, field: PackageFileField) -> Option<&str> {
+        match field {
+            PackageFileField::Typings => self.typings.as_ref()?.as_str(),
+            PackageFileField::Types => self.types.as_ref()?.as_str(),
+            PackageFileField::Main => self.main(),
+        }
     }
 }
 
@@ -1532,8 +1629,11 @@ impl Exports {
         let Some(expanded) = expanded.strip_prefix("./") else {
             return false;
         };
-        crate::static_resolution::declared_extensions(expanded)
-            .is_some_and(|(stem, _, _)| stem == path && !files.has_type_substitution(expanded))
+        crate::static_resolution::declared_extensions(
+            expanded,
+            crate::static_resolution::Spelling::PackageTarget,
+        )
+        .is_some_and(|(stem, _, _)| stem == path && !files.has_type_substitution(expanded))
     }
 
     fn subpath_claim<'path>(
@@ -2039,6 +2139,18 @@ fn declaration_anchors_with_public(
     module: Option<&str>,
     public: &BTreeSet<String>,
 ) -> BTreeMap<String, SymbolFqdn> {
+    declaration_anchors_in(input, file, module, public, &BTreeMap::new())
+}
+
+/// The same, with the module each relative augmentation of the file resolves to, by the
+/// augmentation's qualified name. An unresolved relative augmentation takes no identity.
+fn declaration_anchors_in(
+    input: &ModulePlacementInput<'_>,
+    file: &SelectedFile<'_>,
+    module: Option<&str>,
+    public: &BTreeSet<String>,
+    augmentations: &BTreeMap<String, SymbolPath>,
+) -> BTreeMap<String, SymbolFqdn> {
     let syntax = file.syntax;
     let source = file.source;
     let module = module.map(|name| SymbolPath::module_specifier(name, Vec::new()));
@@ -2089,19 +2201,25 @@ fn declaration_anchors_with_public(
         if conflicting_assignment_name(&symbol.qualified_name, &conflicts) {
             continue;
         }
-        let literal = declared_module_name(symbol, source);
+        let literal = match declared_module_name(symbol, source) {
+            Some(name) if is_relative_module_name(&name) => {
+                let Some(path) = augmentations.get(&symbol.qualified_name) else {
+                    continue;
+                };
+                Some(path.clone())
+            }
+            Some(name) => Some(SymbolPath::module_specifier(&name, Vec::new())),
+            None => None,
+        };
+        let declares_module = literal.is_some();
         let parameter_scope = supplemental_parameter_scope(symbol);
-        let Some(mut path) = literal
-            .as_deref()
-            .map(|name| SymbolPath::module_specifier(name, Vec::new()))
-            .or_else(|| {
-                match &symbol.container {
-                    Some(container) => paths.get(container),
-                    None => module.as_ref(),
-                }
-                .cloned()
-            })
-        else {
+        let Some(mut path) = literal.or_else(|| {
+            match &symbol.container {
+                Some(container) => paths.get(container),
+                None => module.as_ref(),
+            }
+            .cloned()
+        }) else {
             continue;
         };
         if let Some(scope) = parameter_scope {
@@ -2109,7 +2227,7 @@ fn declaration_anchors_with_public(
         } else if symbol.qualified_name != defining_name(symbol) {
             continue;
         }
-        if literal.is_none() {
+        if !declares_module {
             path = path.child(symbol.name.clone());
         }
         let Ok(identity) = SymbolFqdn::new(input.namespace().clone(), syntax.language(), &path)
@@ -2231,18 +2349,19 @@ fn defining_name(symbol: &SyntaxSymbol) -> String {
     }
 }
 
+/// The name of a top-level ambient module, `declare module "m"`, read from the string
+/// literal its declaration names. As TypeScript's `isAmbientModule` does, the kind of the
+/// `name` node decides, whatever comment precedes the declaration.
 fn declared_module_name(symbol: &SyntaxSymbol, source: &str) -> Option<String> {
-    if symbol.kind != "namespace" || symbol.container.is_some() {
+    if symbol.kind != "namespace"
+        || symbol.container.is_some()
+        || !symbol
+            .syntax_element_kind
+            .is_some_and(|kind| EcmaScriptNodeKind::Module.matches(kind))
+    {
         return None;
     }
-    let range = symbol.name_range?;
-    let start = usize::try_from(symbol.range.start).ok()?;
-    let end = usize::try_from(range.start).ok()?;
-    let prefix = source.get(start..end)?;
-    if !prefix.split_whitespace().eq(["declare", "module"]) {
-        return None;
-    }
-    observations::literal_module_name(source, range)
+    observations::literal_module_name(source, symbol.name_range?)
 }
 
 /// The container the syntax provider gives an export assignment that shares its name with

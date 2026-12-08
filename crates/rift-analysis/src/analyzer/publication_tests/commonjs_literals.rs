@@ -510,7 +510,8 @@ fn an_explicit_nested_main_does_not_fall_through_an_unavailable_runtime_file() {
             &language,
             &origin,
             &selected,
-            ExactPackageLimits::new(32, 16_384),
+            // The root manifest's paths include TypeScript's probes for its types entry.
+            ExactPackageLimits::new(37, 16_384),
         )
         .expect("captured byte bounds")
         .with_framework_context(&context, &[])
