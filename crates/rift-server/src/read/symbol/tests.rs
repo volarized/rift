@@ -886,11 +886,13 @@ fn a_rust_miss_in_a_package_whose_inferred_library_root_is_ignored_stays_unavail
     let service = build(directory.path())?;
     assert_insufficient(&service, "rift://symbol/local/~/rust/hidden/item#absent")?;
     assert_insufficient(&service, "rift://symbol/local/~/rust/hidden#absent")?;
-    let params = request(SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#main")?);
+    let params = request(SymbolFqdn::parse(
+        "rift://symbol/local/~/rust/binary#absent",
+    )?);
     let result = service.exact_symbol(&params, true)?;
     assert!(
         matches!(result, ExactSymbolResult::Missing { .. }),
-        "a binary-only package leaves other misses definite: {result:?}"
+        "a binary-only package stays closed: {result:?}"
     );
     Ok(())
 }
