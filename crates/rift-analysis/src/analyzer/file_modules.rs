@@ -1144,6 +1144,47 @@ mod documented_type_tests {
     use rift_protocol::read::{EdgeDerivation, EdgeProvider};
 
     #[test]
+    fn documented_type_retention_joins_provider_rows() {
+        let analysis = super::super::fixture::package_result_with_metadata(
+            rift_syntax::ShippedLanguage::JavaScript,
+            vec![("index.js", "/** @type {import('x').T} */\nexports.value = function() {};\n")],
+            None,
+            Some(("package.json", r#"{"name":"beacon","version":"1.0.0","main":"index.js","type":"commonjs","dependencies":{"x":"1.0.0"}}"#)),
+        ).expect("JavaScript package");
+        let (publication, files, semantics, _) = analysis.into_parts();
+        let candidates = files
+            .iter()
+            .filter_map(|file| semantics.edges().edge_module(file.placement.unit()))
+            .flat_map(|module| {
+                semantics
+                    .edges()
+                    .outgoing(module)
+                    .iter()
+                    .filter(|edge| edge.kind() == EdgeKind::HasType)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(candidates.len(), 1);
+        let expected = candidates[0].to_protocol();
+        let mut provider_row = expected.clone();
+        provider_row.provider = EdgeProvider::Lsp;
+        provider_row.derivation = EdgeDerivation::Heuristic;
+        provider_row.confidence = Some(0.5);
+        let mut records = Records {
+            objects: publication.objects,
+            ..Records::default()
+        };
+        records.retain_javascript_documented_types(&files, &semantics, 2);
+        assert_eq!(records.edges.as_slice(), std::slice::from_ref(&expected));
+        records.edges[0] = provider_row.clone();
+        records.retain_javascript_documented_types(&files, &semantics, 2);
+        assert_eq!(records.edges, [provider_row]);
+        assert_eq!(
+            documented_type_edge_key(&records.edges[0]),
+            documented_type_edge_key(&expected)
+        );
+    }
+
+    #[test]
     fn documented_type_edge_identity_joins_provider_metadata() {
         let first: rift_protocol::index::StoredEdge = serde_json::from_value(serde_json::json!({
             "from": "rift://symbol/local/~/javascript/@file/main.js",
