@@ -343,6 +343,21 @@ impl RepositoryView {
         })
     }
 
+    /// The first-parent position of a retained commit of this scope.
+    ///
+    /// # Errors
+    /// Returns a storage error if the commit cannot be read.
+    pub fn commit_position(&self, oid: &str) -> Result<Option<i64>, RiftError> {
+        self.read("read commit position", |db| {
+            db.query_row(
+                "SELECT position FROM repo_commits WHERE scope=?1 AND oid=?2",
+                params![self.scope, oid],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+    }
+
     fn current(&self, db: &Connection) -> rusqlite::Result<Option<GenerationHead>> {
         db.query_row(
             "SELECT g.id,g.revision,g.git_commit FROM repo_views v

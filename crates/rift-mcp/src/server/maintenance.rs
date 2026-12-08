@@ -336,6 +336,8 @@ async fn write_publication(
     let reads = Arc::clone(&published.reads);
     let unit_bytes_max =
         crate::validation::LexicalLaneBounds::of(index.lexical_limits()).unit_bytes_max;
+    let fill_cache = content_cache.clone();
+    let fill_cancellation = cancellation.clone();
     blocking
         .run_with_cancellation(
             "write repository syntax facts",
@@ -344,24 +346,32 @@ async fn write_publication(
                 content_cache.flush_repository()?;
                 reads.seed_repository_syntax(&visibility, commits_max, &content_cache, &|| {
                     token.is_cancelled()
-                })?;
-                let fill = reads.fill_commit_history(
-                    &fill_policy,
-                    unit_bytes_max,
-                    &content_cache,
-                    &|| token.is_cancelled(),
-                )?;
-                rift_tracing::debug!(
-                    component = "index",
-                    operation = "index.history_fill",
-                    commits = fill.commits,
-                    paths = fill.paths,
-                    "retained commits took history rows"
-                );
-                Ok(())
+                })
             },
         )
         .await?;
+    let reads = Arc::clone(&published.reads);
+    let fill = blocking
+        .run_on_blocking_thread(
+            "fill repository history rows",
+            fill_cancellation,
+            move |token, workers| {
+                reads.fill_commit_history(
+                    &fill_policy,
+                    (unit_bytes_max, Some(workers)),
+                    &fill_cache,
+                    &|| token.is_cancelled(),
+                )
+            },
+        )
+        .await?;
+    rift_tracing::debug!(
+        component = "index",
+        operation = "index.history_fill",
+        commits = fill.commits,
+        paths = fill.paths,
+        "retained commits took history rows"
+    );
     progress(IndexProgress::SourceIndexed);
     Ok((pages, published))
 }

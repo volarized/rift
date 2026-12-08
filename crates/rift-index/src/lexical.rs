@@ -936,6 +936,12 @@ fn projected_record(document: &IndexDocument, path: &ProjectPath) -> LexicalDocu
     }
 }
 
+/// The projection of a path that yields no lexical document, under the same encoding.
+pub(crate) fn empty_repository_projection() -> Result<Vec<u8>, RiftError> {
+    serde_json::to_vec(&Vec::<LexicalDocumentRecord>::new())
+        .map_err(|source| errors::index::lexical_storage().source(source).error())
+}
+
 /// The same bounded rows the lexical store writes, grouped at path granularity.
 pub(crate) fn repository_lexical_projections(
     documents: &[IndexDocument],

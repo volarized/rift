@@ -4701,7 +4701,7 @@ impl WorkspaceIndex {
     /// notebook cells are not derived for committed source.
     ///
     /// # Errors
-    /// Returns a path, syntax or encoding error.
+    /// Returns an encoding error.
     pub(crate) fn committed_lexical_rows(
         &self,
         files: &[CommittedFile<'_>],
@@ -4714,7 +4714,7 @@ impl WorkspaceIndex {
                 let mut units = Vec::new();
                 let mut left_out = LeftOut::default();
                 for file in files {
-                    let (text, facts) = self.committed_static_facts(file)?;
+                    let (text, facts) = self.committed_static_facts(file);
                     self.push_file_documents(
                         facts.as_ref(),
                         text.as_ref(),
@@ -4734,14 +4734,12 @@ impl WorkspaceIndex {
 
     /// The static facts of one committed file, parsed the way a checkout read parses it.
     /// Returns the text a search reads, when the file holds text, and the parsed file,
-    /// when a provider claims it and its syntax bounds admit it.
-    ///
-    /// # Errors
-    /// Returns a path or syntax error that does not leave the file out.
+    /// when a provider claims it and its syntax bounds admit it. A file whose
+    /// classification or parse fails is left out with a warning; the commit goes on.
     pub(crate) fn committed_static_facts(
         &self,
         file: &CommittedFile<'_>,
-    ) -> Result<(Option<TextSourceFile>, Option<IndexedFile>), RiftError> {
+    ) -> (Option<TextSourceFile>, Option<IndexedFile>) {
         let absolute = self.root.join(file.path.as_str());
         let text = TextSourceFile::keyed(
             file.path.clone(),
@@ -4750,16 +4748,31 @@ impl WorkspaceIndex {
             file.executable,
             None,
         );
-        let Some(ClassifiedPath::Source(provider)) = self.language.classifies(&absolute)? else {
-            return Ok((Some(text), None));
-        };
-        Ok(
-            match syntax_read(&text, &absolute, provider, self.limits.syntax())? {
-                IndexRead::Included(parsed) => (Some(text), Some(parsed)),
-                IndexRead::Skipped(warning) if warning.holds_text() => (Some(text), None),
-                IndexRead::Skipped(_) => (None, None),
-            },
-        )
+        let read = self
+            .language
+            .classifies(&absolute)
+            .and_then(|class| match class {
+                Some(ClassifiedPath::Source(provider)) => {
+                    syntax_read(&text, &absolute, provider, self.limits.syntax()).map(Some)
+                }
+                Some(ClassifiedPath::Text) | None => Ok(None),
+            });
+        match read {
+            Ok(None) => (Some(text), None),
+            Ok(Some(IndexRead::Included(parsed))) => (Some(text), Some(parsed)),
+            Ok(Some(IndexRead::Skipped(warning))) if warning.holds_text() => (Some(text), None),
+            Ok(Some(IndexRead::Skipped(_))) => (None, None),
+            Err(error) => {
+                rift_tracing::warn!(
+                    component = "index",
+                    operation = "index.history_fill",
+                    path = file.path.as_str(),
+                    error = error.slug().as_str(),
+                    "committed file left out of history rows: it could not be read"
+                );
+                (None, None)
+            }
+        }
     }
 }
 

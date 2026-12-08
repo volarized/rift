@@ -18,6 +18,7 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS repo_commits(
         scope BLOB NOT NULL, oid TEXT NOT NULL, generation INTEGER NOT NULL REFERENCES repo_generations,
+        position INTEGER NOT NULL,
         PRIMARY KEY(scope,oid)
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS repo_payloads(
@@ -34,6 +35,7 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         PRIMARY KEY(generation,path),
         CHECK (source IS NOT NULL OR (executable=0 AND lexical IS NULL AND semantic IS NULL))
     ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS repo_paths_path ON repo_paths(path,generation);
     CREATE TABLE IF NOT EXISTS repo_lexical_contexts(
         generation INTEGER NOT NULL, path TEXT NOT NULL,
         context BLOB NOT NULL CHECK(length(context)=32),

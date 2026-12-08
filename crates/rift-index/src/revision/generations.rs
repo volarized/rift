@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rift_core::{FileDigest, FileIdentity, ProjectPath, SourceVisibility};
 use rift_error::{RiftError, errors};
-use rift_history::{Repository, ResolvedRevision, TreeFile};
+use rift_history::{Repository, ResolvedRevision, TreeFile, WindowCommit};
 use rift_protocol::source::{SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD};
 
 use super::{RevisionPaths, directory_depth};
@@ -48,7 +48,8 @@ impl WorkspaceIndex {
         let mut prior: Option<(ResolvedRevision, GenerationHead)> = None;
         let mut previous_tree = None;
         let mut retained = BTreeSet::new();
-        for entry in window.iter().rev() {
+        let newest = newest_position(view, &window)?;
+        for (index, entry) in window.iter().enumerate().rev() {
             check_cancelled(cancelled)?;
             let revision = entry.revision();
             let oid = revision.commit_id();
@@ -128,7 +129,8 @@ impl WorkspaceIndex {
                 })
                 .collect::<Vec<_>>();
             check_cancelled(cancelled)?;
-            let next = view.publish_commit(&oid, parent, &delta)?;
+            let position = newest.saturating_sub(i64::try_from(index).unwrap_or(i64::MAX));
+            let next = view.publish_commit_at(&oid, parent, position, &delta)?;
             prior = Some((revision.clone(), next));
             previous_tree = Some(listed);
         }
@@ -138,50 +140,89 @@ impl WorkspaceIndex {
     }
 
     /// Derives lexical rows for retained commit file versions that hold none and that
-    /// the served generation does not serve, then marks each commit ready. Runs after the
-    /// checkout publication, so a branch switch never pays for it. Answers the commits
-    /// visited and the paths that took rows.
+    /// the served generation does not serve, then marks each commit ready once, so a later
+    /// pass does not scan it again. Runs after the checkout publication, so a branch switch
+    /// never pays for it. Each batch of at most [`HISTORY_FILL_BATCH_BYTES`] source bytes
+    /// commits on its own, so the writer lock is held for one batch at a time. Rows are
+    /// derived on `pool` when given. Answers the commits visited and the paths filled.
     ///
     /// # Errors
-    /// Returns a storage, syntax or cancellation error. Commits filled before it stay filled.
+    /// Returns a storage or cancellation error. Batches written before it stay written.
     pub fn fill_commit_history(
         &self,
         view: &RepositoryView,
-        unit_bytes_max: usize,
+        (unit_bytes_max, pool): (usize, Option<&rayon::ThreadPool>),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<HistoryFill, RiftError> {
         let mut fill = HistoryFill::default();
         let Some(served) = view.head()? else {
             return Ok(fill);
         };
-        for generation in view.retained_commit_generations()? {
+        let live = view.served_keys(served.id)?;
+        for generation in view.unfilled_commit_generations()? {
             check_cancelled(cancelled)?;
-            let gaps = view.history_gaps(served.id, generation)?;
-            if gaps.is_empty() {
-                continue;
-            }
-            let committed = gaps
-                .iter()
-                .map(|gap| CommittedFile {
-                    path: &gap.path,
-                    source: &gap.source,
-                    digest: gap.source_digest,
-                    executable: gap.executable,
-                })
+            let versions = view
+                .unfilled_versions(generation)?
+                .into_iter()
+                .filter(|(path, digest, _)| !live.contains(&(path.clone(), *digest)))
                 .collect::<Vec<_>>();
-            let derived = self.committed_lexical_rows(&committed, unit_bytes_max)?;
-            let rows = gaps
-                .iter()
-                .map(|gap| {
-                    let payload = derived.get(&gap.path).cloned();
-                    (gap.path.clone(), payload.unwrap_or_else(|| b"[]".to_vec()))
-                })
-                .collect::<BTreeMap<_, _>>();
-            check_cancelled(cancelled)?;
             fill.commits += 1;
-            fill.paths += view.fill_history(generation, &rows)?;
+            let mut batches = Vec::new();
+            let mut batch = Vec::new();
+            let mut bytes = 0usize;
+            for (path, _, length) in versions {
+                if !batch.is_empty() && bytes.saturating_add(length) > HISTORY_FILL_BATCH_BYTES {
+                    batches.push(std::mem::take(&mut batch));
+                    bytes = 0;
+                }
+                bytes = bytes.saturating_add(length);
+                batch.push(path);
+            }
+            batches.push(batch);
+            let count = batches.len();
+            for (index, paths) in batches.into_iter().enumerate() {
+                check_cancelled(cancelled)?;
+                let rows = self.history_rows(view, generation, &paths, (unit_bytes_max, pool))?;
+                check_cancelled(cancelled)?;
+                fill.paths += view.fill_history(generation, &rows, index + 1 == count)?;
+            }
         }
         Ok(fill)
+    }
+
+    /// Derives the rows of one batch of committed versions. A version that yields no
+    /// document takes an empty projection, so it is not derived again.
+    fn history_rows(
+        &self,
+        view: &RepositoryView,
+        generation: i64,
+        paths: &[String],
+        (unit_bytes_max, pool): (usize, Option<&rayon::ThreadPool>),
+    ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
+        let gaps = view.history_gaps(generation, paths)?;
+        let committed = gaps
+            .iter()
+            .map(|gap| CommittedFile {
+                path: &gap.path,
+                source: &gap.source,
+                digest: gap.source_digest,
+                executable: gap.executable,
+            })
+            .collect::<Vec<_>>();
+        let derive = || self.committed_lexical_rows(&committed, unit_bytes_max);
+        let mut rows = match pool {
+            Some(pool) => pool.install(derive),
+            None => derive(),
+        }?;
+        for gap in &gaps {
+            if !rows.contains_key(&gap.path) {
+                rows.insert(
+                    gap.path.clone(),
+                    crate::lexical::empty_repository_projection()?,
+                );
+            }
+        }
+        Ok(rows)
     }
 
     fn admit_generation(
@@ -259,6 +300,10 @@ impl WorkspaceIndex {
     }
 }
 
+/// Source bytes one history fill batch reads, derives and commits at most, unless one
+/// file alone is larger.
+pub(crate) const HISTORY_FILL_BATCH_BYTES: usize = 4 << 20;
+
 /// What one history fill wrote.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HistoryFill {
@@ -266,6 +311,20 @@ pub struct HistoryFill {
     pub commits: usize,
     /// File versions that took rows.
     pub paths: usize,
+}
+
+/// The position of the window's newest commit. Positions count along the first-parent
+/// chain, anchored on a commit already retained, so a wider or moved window keeps the
+/// order earlier seeds wrote.
+fn newest_position(view: &RepositoryView, window: &[WindowCommit]) -> Result<i64, RiftError> {
+    for (index, entry) in window.iter().enumerate() {
+        if let Some(position) = view.commit_position(&entry.revision().commit_id())? {
+            return Ok(position.saturating_add(i64::try_from(index).unwrap_or(i64::MAX)));
+        }
+    }
+    Ok(i64::try_from(window.len())
+        .unwrap_or(i64::MAX)
+        .saturating_sub(1))
 }
 
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), RiftError> {
@@ -324,21 +383,15 @@ mod tests {
             .for_workspace(root)?
             .repository_view(&SymbolNamespace::Local, "policy")?
             .expect("versioned root");
-        let read = view
-            .pin_revision(&index.tree_revision())?
-            .expect("served generation");
         let query = ParsedQuery::parse("vanished_beacon")?;
-        assert!(
-            read.search_history(&query, QueryPhase::Broad, None, 10)?
-                .is_empty()
-        );
-        // Only the base version of lib.rs is not served: other.rs and the newest lib.rs are.
-        let fill = index.fill_commit_history(&view, 65_536, &|| false)?;
+        // The checkout keys its files by its own read, not by blob, so the served versions
+        // of other.rs and lib.rs are filled too; search leaves their identities out.
+        let fill = index.fill_commit_history(&view, (65_536, None), &|| false)?;
         assert_eq!(
             fill,
             HistoryFill {
-                commits: 1,
-                paths: 1
+                commits: 2,
+                paths: 3
             }
         );
         let read = view
@@ -354,8 +407,94 @@ mod tests {
                 .contains("vanished_beacon")
         }));
         assert_eq!(
-            index.fill_commit_history(&view, 65_536, &|| false)?,
+            index.fill_commit_history(&view, (65_536, None), &|| false)?,
             HistoryFill::default()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_wider_window_keeps_history_naming_the_newest_holding_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_ranking::{ParsedQuery, QueryPhase};
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root);
+        std::fs::write(
+            root.join("lib.rs"),
+            "pub fn first_era() {}\npub fn kept() {}\n",
+        )?;
+        std::fs::write(root.join("old.rs"), "pub fn shared_old() {}\n")?;
+        commit_all(root, "first");
+        let repo = Repository::open(root)?;
+        let first = repo.resolve("HEAD")?.commit_id();
+        std::fs::write(
+            root.join("lib.rs"),
+            "pub fn middle_era() {}\npub fn kept() {}\n",
+        )?;
+        commit_all(root, "middle");
+        let middle = repo.resolve("HEAD")?.commit_id();
+        std::fs::write(root.join("lib.rs"), "pub fn kept() {}\n")?;
+        std::fs::remove_file(root.join("old.rs"))?;
+        commit_all(root, "last");
+        let visibility = SourceVisibility::default();
+        let index = WorkspaceIndex::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &visibility,
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        let cache = WorkspaceContentCache::default().for_workspace(root)?;
+        let view = cache
+            .repository_view(&SymbolNamespace::Local, "policy")?
+            .expect("versioned root");
+        // The wider window adds the oldest commit after the two newer ones: its generation
+        // id is the largest, its position the smallest.
+        index.seed_repository_generations(&visibility, 2, &view, &|| false)?;
+        index.seed_repository_generations(&visibility, 3, &view, &|| false)?;
+        let bounds = crate::repository_generation::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+            units_max: 100_000,
+        };
+        assert!(index.publish_repository_generation(
+            "policy",
+            bounds,
+            false,
+            None,
+            (&visibility, 3),
+            &|| false
+        )?);
+        index.fill_commit_history(&view, (65_536, None), &|| false)?;
+        let read = view
+            .pin_revision(&index.tree_revision())?
+            .expect("served generation");
+        let hits = read.search_history(
+            &ParsedQuery::parse("middle_era")?,
+            QueryPhase::Broad,
+            None,
+            10,
+        )?;
+        let named = |suffix: &str| {
+            hits.iter()
+                .find(|hit| hit.lexical().identity().as_str().ends_with(suffix))
+                .map(|hit| hit.commit().to_owned())
+        };
+        assert_eq!(named("/middle_era"), Some(middle.clone()));
+        assert_eq!(named("/first_era"), Some(first));
+        // Both older commits hold old.rs: the newer of them names it, whatever the order
+        // the seeds wrote them in.
+        let hits = read.search_history(
+            &ParsedQuery::parse("shared_old")?,
+            QueryPhase::Broad,
+            None,
+            10,
+        )?;
+        assert_eq!(
+            hits.iter()
+                .find(|hit| hit.lexical().identity().as_str().ends_with("/shared_old"))
+                .map(|hit| hit.commit().to_owned()),
+            Some(middle)
         );
         Ok(())
     }

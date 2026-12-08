@@ -1080,14 +1080,12 @@ impl ReadService {
     pub fn fill_commit_history(
         &self,
         policy: &str,
-        unit_bytes_max: usize,
+        derive: (usize, Option<&rayon::ThreadPool>),
         cache: &WorkspaceContentCache,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<rift_index::HistoryFill, RiftError> {
         match cache.repository_view(self.index.namespace(), policy)? {
-            Some(view) => self
-                .index
-                .fill_commit_history(&view, unit_bytes_max, cancelled),
+            Some(view) => self.index.fill_commit_history(&view, derive, cancelled),
             None => Ok(rift_index::HistoryFill::default()),
         }
     }

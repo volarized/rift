@@ -244,6 +244,32 @@ impl RepositoryView {
         parent: Option<i64>,
         changes: &[GenerationChange<'_>],
     ) -> Result<GenerationHead, RiftError> {
+        let position = match parent {
+            Some(parent) => self.read("read parent commit position", |db| {
+                db.query_row(
+                    "SELECT position+1 FROM repo_commits WHERE scope=?1 AND generation=?2",
+                    params![self.scope, parent],
+                    |row| row.get(0),
+                )
+                .optional()
+            })?,
+            None => None,
+        };
+        self.publish_commit_at(oid, parent, position.unwrap_or(0), changes)
+    }
+
+    /// Retains one Git commit at `position` on the default branch's first-parent chain:
+    /// a newer commit holds a larger position.
+    ///
+    /// # Errors
+    /// Returns a database error if a parent belongs to another policy or the write fails.
+    pub fn publish_commit_at(
+        &self,
+        oid: &str,
+        parent: Option<i64>,
+        position: i64,
+        changes: &[GenerationChange<'_>],
+    ) -> Result<GenerationHead, RiftError> {
         if let Some(head) = self.commit(oid)? {
             return Ok(head);
         }
@@ -257,21 +283,23 @@ impl RepositoryView {
             }
             let new = self.add(tx, parent, oid, Some(oid), &delta)?;
             tx.execute(
-                "INSERT INTO repo_commits(scope,oid,generation) VALUES(?1,?2,?3)",
-                params![self.scope, oid, new.id],
+                "INSERT INTO repo_commits(scope,oid,generation,position) VALUES(?1,?2,?3,?4)",
+                params![self.scope, oid, new.id, position],
             )?;
             Ok(new)
         })
     }
 
-    /// Retained commit generations of this scope, oldest first.
+    /// Retained commit generations of this scope not yet marked ready, oldest first.
     ///
     /// # Errors
     /// Returns a database error if the commits cannot be read.
-    pub fn retained_commit_generations(&self) -> Result<Vec<i64>, RiftError> {
-        self.read("read retained commit generations", |db| {
+    pub fn unfilled_commit_generations(&self) -> Result<Vec<i64>, RiftError> {
+        self.read("read unfilled commit generations", |db| {
             let mut query = db.prepare(
-                "SELECT generation FROM repo_commits WHERE scope=?1 ORDER BY generation",
+                "SELECT c.generation FROM repo_commits c WHERE c.scope=?1
+                 AND NOT EXISTS(SELECT 1 FROM repo_lexical_ready r WHERE r.generation=c.generation)
+                 ORDER BY c.position",
             )?;
             query
                 .query_map([self.scope], |row| row.get(0))?
@@ -279,14 +307,15 @@ impl RepositoryView {
         })
     }
 
-    /// File versions `generation` publishes with no lexical rows that `served` does not
-    /// serve at the same path. A version `served` holds is answered by the current index.
-    /// A checkout keys its bytes by its own read, so equal bytes under another key match.
+    /// The path and source key of every version `served` serves.
     ///
     /// # Errors
-    /// Returns a database error if either generation cannot be read.
-    pub fn history_gaps(&self, served: i64, generation: i64) -> Result<Vec<HistoryGap>, RiftError> {
-        self.read("read history gaps", |db| {
+    /// Returns a database error if the generation cannot be read.
+    pub fn served_keys(
+        &self,
+        served: i64,
+    ) -> Result<std::collections::HashSet<(String, FileDigest)>, RiftError> {
+        self.read("read served source keys", |db| {
             let mut query = db.prepare(
                 "WITH RECURSIVE ancestors(id,depth) AS (
                     VALUES(?1,0) UNION ALL SELECT g.parent,a.depth+1 FROM ancestors a
@@ -295,41 +324,88 @@ impl RepositoryView {
                     SELECT p.path,p.source,
                         row_number() OVER (PARTITION BY p.path ORDER BY a.depth) AS ordinal
                     FROM ancestors a JOIN repo_paths p ON p.generation=a.id
-                ), live AS MATERIALIZED (
-                    SELECT path,source FROM ranked WHERE ordinal=1 AND source IS NOT NULL
                 )
-                SELECT p.path,CAST(s.bytes AS TEXT),p.source,p.executable FROM repo_paths p
-                JOIN repo_payloads s ON s.digest=p.source
-                WHERE p.generation=?2 AND p.lexical IS NULL
-                    AND NOT EXISTS (
-                        SELECT 1 FROM live l JOIN repo_payloads b ON b.digest=l.source
-                        WHERE l.path=p.path AND (l.source=p.source OR b.bytes=s.bytes)
-                    )
-                ORDER BY p.path",
+                SELECT path,source FROM ranked WHERE ordinal=1 AND source IS NOT NULL",
             )?;
             query
-                .query_map(params![served, generation], |row| {
-                    let path: String = row.get(0)?;
-                    let digest: [u8; 32] = row.get(2)?;
-                    Ok(HistoryGap {
-                        path: rift_core::ProjectPath::new(path).map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                0,
-                                rusqlite::types::Type::Text,
-                                Box::new(error),
-                            )
-                        })?,
-                        source: row.get(1)?,
-                        source_digest: FileDigest::from_bytes(digest),
-                        executable: row.get(3)?,
-                    })
+                .query_map([served], |row| {
+                    Ok((row.get(0)?, FileDigest::from_bytes(row.get(1)?)))
                 })?
                 .collect()
         })
     }
 
-    /// Writes lexical rows for file versions of one retained commit and marks it ready.
-    /// Answers the paths that took rows; a path another pass already filled is kept.
+    /// Versions `generation` publishes with no lexical rows: path, source key and byte
+    /// length, with no source read.
+    ///
+    /// # Errors
+    /// Returns a database error if the generation cannot be read.
+    pub fn unfilled_versions(
+        &self,
+        generation: i64,
+    ) -> Result<Vec<(String, FileDigest, usize)>, RiftError> {
+        self.read("read unfilled versions", |db| {
+            let mut query = db.prepare(
+                "SELECT p.path,p.source,length(s.bytes) FROM repo_paths p
+                 JOIN repo_payloads s ON s.digest=p.source
+                 WHERE p.generation=?1 AND p.lexical IS NULL ORDER BY p.path",
+            )?;
+            query
+                .query_map([generation], |row| {
+                    Ok((
+                        row.get(0)?,
+                        FileDigest::from_bytes(row.get(1)?),
+                        usize::try_from(row.get::<_, i64>(2)?).unwrap_or(usize::MAX),
+                    ))
+                })?
+                .collect()
+        })
+    }
+
+    /// Reads the committed text of the named versions of `generation`.
+    ///
+    /// # Errors
+    /// Returns a database error or an invalid path error.
+    pub fn history_gaps(
+        &self,
+        generation: i64,
+        paths: &[String],
+    ) -> Result<Vec<HistoryGap>, RiftError> {
+        self.read("read history gaps", |db| {
+            let mut query = db.prepare_cached(
+                "SELECT CAST(s.bytes AS TEXT),p.source,p.executable FROM repo_paths p
+                 JOIN repo_payloads s ON s.digest=p.source WHERE p.generation=?1 AND p.path=?2",
+            )?;
+            let mut gaps = Vec::with_capacity(paths.len());
+            for path in paths {
+                let Some((source, digest, executable)) = query
+                    .query_row(params![generation, path], |row| {
+                        Ok((row.get(0)?, row.get::<_, [u8; 32]>(1)?, row.get(2)?))
+                    })
+                    .optional()?
+                else {
+                    continue;
+                };
+                gaps.push(HistoryGap {
+                    path: rift_core::ProjectPath::new(path.clone()).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?,
+                    source,
+                    source_digest: FileDigest::from_bytes(digest),
+                    executable,
+                });
+            }
+            Ok(gaps)
+        })
+    }
+
+    /// Writes one batch of lexical rows for versions of a retained commit. With `last`,
+    /// marks the commit ready: each of its versions then holds rows or was served when the
+    /// pass ran. Answers the paths that took rows; a path another pass filled is kept.
     ///
     /// # Errors
     /// Returns a database error or an invalid payload error.
@@ -337,6 +413,7 @@ impl RepositoryView {
         &self,
         generation: i64,
         rows: &BTreeMap<rift_core::ProjectPath, Vec<u8>>,
+        last: bool,
     ) -> Result<usize, RiftError> {
         self.transaction("fill history lexical rows", |tx| {
             self.require_scope(tx, generation)?;
@@ -350,10 +427,12 @@ impl RepositoryView {
                 let (projection, _) = writer.stage(path.as_str(), payload)?;
                 filled += attach.execute(params![projection, generation, path.as_str()])?;
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO repo_lexical_ready(generation) VALUES(?1)",
-                [generation],
-            )?;
+            if last {
+                tx.execute(
+                    "INSERT OR IGNORE INTO repo_lexical_ready(generation) VALUES(?1)",
+                    [generation],
+                )?;
+            }
             Ok(filled)
         })
     }
