@@ -10,6 +10,7 @@ mod limits;
 mod name;
 mod path;
 mod semantic;
+mod write_turn;
 
 pub mod constants;
 pub mod line;
@@ -44,6 +45,7 @@ pub use semantic::{
     SourceApplicability, SourceKind, SourceLocation, SourceRange, SymbolKind, SymbolRecord,
     SymbolResolution, TypeBinding, fact_indices, is_portable_name,
 };
+pub use write_turn::write_turn;
 
 /// Iterates while charging one unit to a loop budget before each body execution.
 ///

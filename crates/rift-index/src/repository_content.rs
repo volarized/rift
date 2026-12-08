@@ -50,7 +50,9 @@ pub(crate) struct RepositoryContent {
     pub(crate) analyzer: AnalyzerDigest,
     pub(crate) reader: Mutex<Connection>,
     pending: Mutex<BTreeMap<Key, Weak<SyntaxFacts>>>,
-    pub(crate) writer: Mutex<()>,
+    /// The database file's in-process write turn, which the history store's writer of the
+    /// same file takes too: every write transaction here begins inside it.
+    pub(crate) writer: Arc<Mutex<()>>,
     syntax_flush: Mutex<()>,
     scheduled: AtomicBool,
     /// Set once a write of this handle commits; that write retired other analyzer revisions.
@@ -67,7 +69,9 @@ impl RepositoryContent {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            let writer = rift_core::write_turn(&path);
             let mut connection = open_connection(&path, true)?;
+            let held = writer.lock().unwrap_or_else(PoisonError::into_inner);
             // One immediate transaction takes the write lock once per opener instead of once
             // per schema statement. Concurrent openers then queue once through the busy handler,
             // so repeated contention cannot starve a later schema statement past OPEN_WAIT.
@@ -82,18 +86,19 @@ impl RepositoryContent {
             )?;
             crate::repository_generation::initialize(&schema)?;
             schema.commit()?;
+            drop(held);
             // The kept reader answers syntax lookups and waits only as long as a write.
             connection.busy_timeout(WRITE_WAIT)?;
             connection.pragma_update(None, "query_only", true)?;
-            Ok(connection)
+            Ok((connection, writer))
         };
-        let reader = opened().map_err(|source| storage_error(&path, "open", source))?;
+        let (reader, writer) = opened().map_err(|source| storage_error(&path, "open", source))?;
         Ok(Self {
+            writer,
             path,
             analyzer: AnalyzerDigest::current(),
             reader: Mutex::new(reader),
             pending: Mutex::default(),
-            writer: Mutex::default(),
             syntax_flush: Mutex::default(),
             scheduled: AtomicBool::default(),
             retired: AtomicBool::default(),
@@ -305,6 +310,8 @@ impl RepositoryContent {
     pub(crate) fn compact(path: &Path, common_directory: &Path) -> Result<(), RiftError> {
         let mut connection = open_connection(path, false)
             .map_err(|source| storage_error(path, "compact", source))?;
+        let turn = rift_core::write_turn(path);
+        let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
         crate::repository_generation::compact(&mut connection, common_directory, |tx| {
             retire(tx, &AnalyzerDigest::current())
         })

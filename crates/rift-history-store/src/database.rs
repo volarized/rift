@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rift_error::{RiftError, errors};
@@ -22,8 +22,9 @@ use crate::edges::DeclarationKey;
 use crate::namespace::Namespace;
 use crate::record::CommitRecord;
 
-/// How long one connection waits for another's write lock before `SQLite`
-/// reports the database busy.
+/// How long one connection waits for another process's write lock before `SQLite`
+/// reports the database busy. Writers in this process queue on the file's
+/// [`rift_core::write_turn`] first and never wait here for each other.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(1_000);
 
 /// The history tables of one derivation. Each repository scope prefixes their SQL identifiers.
@@ -177,6 +178,8 @@ pub(crate) fn create_schema(
     revision: Option<&str>,
 ) -> Result<Namespace, RiftError> {
     let mut db = connect(database)?;
+    let turn = rift_core::write_turn(database);
+    let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
     Namespace::create(&mut db, revision, &schema()).map_err(|source| {
         errors::history_store::database()
             .operation("create store tables")
@@ -186,7 +189,10 @@ pub(crate) fn create_schema(
 }
 
 pub(crate) fn drop_scope(database: &Path, revision: &str) -> Result<(), RiftError> {
-    Namespace::drop_released(&mut connect(database)?, revision).map_err(|source| {
+    let mut db = connect(database)?;
+    let turn = rift_core::write_turn(database);
+    let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+    Namespace::drop_released(&mut db, revision).map_err(|source| {
         errors::history_store::database()
             .operation("sweep history scope")
             .detail(source)
@@ -222,12 +228,14 @@ pub struct HeldCommit {
     pub boundary: bool,
 }
 
-/// The one writer of a store: the fill lock and a write connection.
+/// The one writer of a store: the fill lock, a write connection, and the database
+/// file's in-process write turn.
 #[derive(Debug)]
 pub struct StoreFiller {
     scope: Namespace,
     _live: Arc<Held<File>>,
     connection: Connection,
+    turn: Arc<Mutex<()>>,
     _fill: Held<File>,
     /// Keeps the store's file sizes reported while the filler lives; absent where the
     /// process installed no meter.
@@ -248,6 +256,7 @@ impl StoreFiller {
         let sizes = database.to_path_buf();
         Ok(Self {
             connection,
+            turn: rift_core::write_turn(database),
             _fill: fill,
             _live: live,
             scope,
@@ -280,6 +289,7 @@ impl StoreFiller {
     pub fn write_batch(&mut self, batch: &[CommitRecord]) -> Result<(), RiftError> {
         in_write_transaction(
             &mut self.connection,
+            &self.turn,
             self.scope,
             INSERT_OPERATION,
             ["begin batch", "commit batch"],
@@ -316,6 +326,7 @@ impl StoreFiller {
     ///
     /// Returns [`RiftError`] when `SQLite` refuses the checkpoint.
     pub fn checkpoint(&mut self) -> Result<(), RiftError> {
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         self.connection
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .map_err(|source| {
@@ -336,6 +347,7 @@ impl StoreFiller {
     pub fn trim(&mut self, keep: &BTreeSet<String>) -> Result<usize, RiftError> {
         in_write_transaction(
             &mut self.connection,
+            &self.turn,
             self.scope,
             TRIM_OPERATION,
             ["begin trim", "commit trim"],
@@ -394,8 +406,9 @@ const SCOPE: rift_tracing::InstrumentScope =
 
 /// The store's name as every signal of its database carries it, `db.namespace`.
 const DB_NAMESPACE: &str = "history";
-/// `sqlite.write_lock.wait.duration`: how long `BEGIN IMMEDIATE` waited for the write
-/// lock, with the result code as `error.type` when it failed.
+/// `sqlite.write_lock.wait.duration`: how long a write transaction waited for the
+/// file's write turn and `BEGIN IMMEDIATE` for the write lock, with the result code as
+/// `error.type` when it failed.
 static WRITE_LOCK_WAIT: Histogram<2> = Histogram::declare(
     SCOPE,
     "sqlite.write_lock.wait.duration",
@@ -519,21 +532,26 @@ impl CountedTransaction<'_> {
 
 /// Runs `body` inside one `BEGIN IMMEDIATE` transaction on `connection` and commits
 /// what it wrote; a failed `body` rolls back. `operations` name the begin and the commit
-/// in a refusal.
+/// in a refusal. The transaction runs inside `turn`, the database file's in-process write
+/// turn, so `BEGIN IMMEDIATE` waits in the busy handler only for another process.
 ///
-/// It records the wait for the write lock, `body` as the `db.client.operation.duration`
-/// point of `operation`, the statements `body` started, the commit, and the transaction
-/// from its begin to its commit or rollback, all under `db.namespace` = `history`.
+/// It records the wait for the write turn and the write lock, `body` as the
+/// `db.client.operation.duration` point of `operation`, the statements `body` started, the
+/// commit, and the transaction from its begin to its commit or rollback, all under
+/// `db.namespace` = `history`.
 fn in_write_transaction<Answer>(
     connection: &mut Connection,
+    turn: &Mutex<()>,
     scope: Namespace,
     operation: &'static str,
     operations: [&'static str; 2],
     body: impl FnOnce(&CountedTransaction<'_>) -> Result<Answer, RiftError>,
 ) -> Result<Answer, RiftError> {
     let [begin_operation, commit_operation] = operations;
+    let held;
     let begun;
     let waited = rift_tracing::measure_elapsed!("sqlite.write_lock.wait", {
+        held = turn.lock().unwrap_or_else(PoisonError::into_inner);
         begun = connection.transaction_with_behavior(TransactionBehavior::Immediate);
     })
     .ok()
@@ -547,11 +565,19 @@ fn in_write_transaction<Answer>(
             .labeled([DB_NAMESPACE, failed])
             .record(waited.elapsed());
     }
-    let transaction = begun.map_err(|source| {
-        errors::history_store::database()
+    let transaction = begun.map_err(|source| match source.sqlite_error_code() {
+        // Writers in this process wait for the write turn, so only another process holds
+        // the write lock past the busy timeout.
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            errors::history_store::busy()
+                .operation(begin_operation)
+                .wait_ms(u64::try_from(BUSY_TIMEOUT.as_millis()).unwrap_or(u64::MAX))
+                .error()
+        }
+        _ => errors::history_store::database()
             .operation(begin_operation)
             .detail(source)
-            .error()
+            .error(),
     })?;
     let ended;
     let lasted = rift_tracing::measure_elapsed!("sqlite.transaction", {
@@ -559,6 +585,7 @@ fn in_write_transaction<Answer>(
     })
     .ok()
     .map(|((), lasted)| lasted);
+    drop(held);
     let (answer, result) = ended;
     if let Some(lasted) = lasted {
         TRANSACTION_DURATION
@@ -1193,7 +1220,7 @@ mod tests {
     use rift_tracing::{MetricSeries, MetricSnapshot, ScopedRecorder, SeriesValue};
     use rusqlite::ffi;
 
-    use super::{QUERY_OPERATION, timed};
+    use super::{BUSY_TIMEOUT, QUERY_OPERATION, timed};
     use crate::{CommitRecord, HistoryStore, StoreLocation};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1338,6 +1365,41 @@ mod tests {
         };
         assert_eq!(refused(Some("5")), 1, "{metrics:?}");
         assert_eq!(refused(None), 1, "{metrics:?}");
+        Ok(())
+    }
+
+    /// Another writer of the store's database file in this process holds its write
+    /// transaction past the busy timeout: the filler's batch waits for the file's write
+    /// turn instead of failing busy, and commits once the other writer commits.
+    #[test]
+    fn a_batch_waits_for_another_writer_of_the_file_past_the_busy_timeout() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let location = StoreLocation::repository(folder.path(), "aa");
+        let store = HistoryStore::open(&location)?;
+        let mut filler = store.filler()?.ok_or("the first filler takes the lock")?;
+        let database = location.database();
+        let mut other = rusqlite::Connection::open(&database)?;
+        let turn = rift_core::write_turn(&database);
+        let held = turn.lock().map_err(|_| "the write turn is poisoned")?;
+        let writing = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        writing.execute_batch("CREATE TABLE other_writer(value INTEGER)")?;
+
+        let (finished, finish) = std::sync::mpsc::channel();
+        let batch = std::thread::spawn(move || {
+            let written = filler.write_batch(&[bare_commit("c1")]);
+            finished.send(()).ok();
+            written.map(|()| filler)
+        });
+        let finished_while_held = finish.recv_timeout(BUSY_TIMEOUT * 2).is_ok();
+        writing.commit()?;
+        drop(held);
+        let filler = batch.join().map_err(|_| "the batch panicked")??;
+
+        assert!(
+            !finished_while_held,
+            "the batch ended while the other writer held the file"
+        );
+        assert!(filler.held()?.contains_key("c1"));
         Ok(())
     }
 
