@@ -1449,6 +1449,10 @@ fn warning_lines(warnings: &[SyncWarning]) -> Vec<StatusLine> {
                 "file held unparsed in the index",
                 "files held unparsed in the index",
             ),
+            SyncWarningKind::HistoryUnfilled => (
+                "retained revision file left out of history search",
+                "retained revision files left out of history search",
+            ),
             SyncWarningKind::Chunked => (
                 "file past search.text.max_chunk, indexed in chunks",
                 "files past search.text.max_chunk, indexed in chunks",

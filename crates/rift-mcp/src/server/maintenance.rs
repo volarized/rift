@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{AssembleOptions, BlockingExecutor, RiftMcp, absolute_root};
 use crate::index_management::{
-    IndexCounts, IndexProgress, SyncMode, SyncResult, SyncWarning, accept_revisions, sync_warnings,
-    unavailable,
+    IndexCounts, IndexProgress, SyncMode, SyncResult, SyncWarning, SyncWarningKind,
+    accept_revisions, sync_warnings, unavailable,
 };
 use crate::validation::{
     IndexState, LexicalCommitState, LexicalLane, LexicalWrite, PublishedWorkspace,
@@ -173,7 +173,7 @@ pub(crate) async fn sync_workspace(
             }
             progress(step);
         };
-        let (pages, published) = write_publication(
+        let (pages, published, history_warnings) = write_publication(
             &published,
             (
                 &assembled.context.blocking,
@@ -185,11 +185,9 @@ pub(crate) async fn sync_workspace(
             &report,
         )
         .await?;
-        Ok::<_, RiftError>((
-            IndexCounts::capture(&published.reads),
-            pages,
-            sync_warnings(&published.reads),
-        ))
+        let mut warnings = sync_warnings(&published.reads);
+        warnings.extend(history_warnings);
+        Ok::<_, RiftError>((IndexCounts::capture(&published.reads), pages, warnings))
     };
     counting_files(Box::pin(work), report_files(&state, &writing, progress)).await
 }
@@ -262,12 +260,14 @@ impl RiftMcp {
                 ),
                 history
             );
-            let (pages, published) = written?;
+            let (pages, published, history_warnings) = written?;
+            let mut warnings = sync_warnings(&published.reads);
+            warnings.extend(history_warnings);
             Ok::<_, RiftError>(SyncResult {
                 counts: IndexCounts::capture(&published.reads),
                 revisions_written: revisions?,
                 pages,
-                warnings: sync_warnings(&published.reads),
+                warnings,
             })
         };
         counting_files(
@@ -353,7 +353,7 @@ async fn write_publication(
     (mode, max_revisions): (SyncMode, u64),
     current: Option<&RwLock<IndexState>>,
     progress: &(impl Fn(IndexProgress) + Sync),
-) -> Result<(u64, Arc<PublishedWorkspace>), RiftError> {
+) -> Result<(u64, Arc<PublishedWorkspace>, Vec<SyncWarning>), RiftError> {
     let content_cache = blocking.content_cache();
     let commits_max = usize::try_from(max_revisions).unwrap_or(usize::MAX);
     let visibility = published.configuration.source_visibility();
@@ -433,25 +433,27 @@ async fn write_publication(
     files.finish();
     let (done, total) = files.read();
     progress(IndexProgress::Files { done, total });
-    fill_history(
+    progress(IndexProgress::SourceIndexed);
+    let warnings = fill_history(
         &published.reads,
         blocking,
         (fill_policy, unit_bytes_max, fill_cache),
         fill_cancellation,
     )
-    .await?;
-    progress(IndexProgress::SourceIndexed);
-    Ok((pages, published))
+    .await;
+    Ok((pages, published, warnings))
 }
 
 /// Fills search rows for file versions of retained commits the served tree no longer
-/// holds, in bounded batches on the blocking pool.
+/// holds, in bounded batches on the blocking pool. Runs once the publication landed, so
+/// a failure never fails the sync: it is logged, the versions it left are named in the
+/// answered warning, and the next sync reads them again.
 async fn fill_history(
     reads: &Arc<rift_server::ReadService>,
     blocking: &BlockingExecutor,
     (policy, unit_bytes_max, cache): (String, usize, rift_index::WorkspaceContentCache),
     cancellation: CancellationToken,
-) -> Result<(), RiftError> {
+) -> Vec<SyncWarning> {
     let reads = Arc::clone(reads);
     let fill = blocking
         .run_on_blocking_thread(
@@ -463,15 +465,39 @@ async fn fill_history(
                 })
             },
         )
-        .await?;
-    rift_tracing::debug!(
-        component = "index",
-        operation = "index.history_fill",
-        commits = fill.commits,
-        paths = fill.paths,
-        "retained commits took history rows"
-    );
-    Ok(())
+        .await;
+    match fill {
+        Ok(fill) => {
+            rift_tracing::debug!(
+                component = "index",
+                operation = "index.history_fill",
+                commits = fill.commits,
+                paths = fill.paths,
+                unfilled = fill.unfilled.len(),
+                "retained commits took history rows"
+            );
+            let mut paths = fill.unfilled;
+            paths.sort_unstable();
+            paths.dedup();
+            if paths.is_empty() {
+                Vec::new()
+            } else {
+                vec![SyncWarning {
+                    kind: SyncWarningKind::HistoryUnfilled,
+                    paths,
+                }]
+            }
+        }
+        Err(error) => {
+            rift_tracing::warn!(
+                component = "index",
+                operation = "index.history_fill",
+                %error,
+                "the history fill stopped; the next sync tries it again"
+            );
+            Vec::new()
+        }
+    }
 }
 
 /// Hands `write` for the publication current in `state`, holding its read guard so no

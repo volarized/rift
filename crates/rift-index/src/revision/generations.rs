@@ -148,6 +148,9 @@ impl WorkspaceIndex {
     /// source commits on its own, so the writer lock is held for one batch at a time. Rows
     /// are derived on `pool` when given. Answers the commits and the paths that took rows.
     ///
+    /// A batch whose rows cannot be derived or written is logged, its paths are named in
+    /// [`HistoryFill::unfilled`], and the pass goes on; the next pass reads them again.
+    ///
     /// # Errors
     /// Returns a storage or cancellation error. Batches written before it stay written.
     pub fn fill_commit_history(
@@ -191,9 +194,28 @@ impl WorkspaceIndex {
             let mut filled = 0;
             for paths in batches {
                 check_cancelled(cancelled)?;
-                let rows = self.history_rows(view, generation, &paths, (unit_bytes_max, pool))?;
-                check_cancelled(cancelled)?;
-                filled += view.fill_history(generation, &rows)?;
+                let written = self
+                    .history_rows(view, generation, &paths, (unit_bytes_max, pool))
+                    .and_then(|rows| {
+                        check_cancelled(cancelled)?;
+                        view.fill_history(generation, &rows)
+                    });
+                match written {
+                    Ok(count) => filled += count,
+                    Err(error) => {
+                        check_cancelled(cancelled)?;
+                        // The batch keeps no rows, so the next pass reads it again.
+                        rift_tracing::warn!(
+                            component = "index",
+                            operation = "index.history_fill",
+                            generation,
+                            paths = paths.len(),
+                            %error,
+                            "a history fill batch took no rows"
+                        );
+                        fill.unfilled.extend(paths);
+                    }
+                }
             }
             fill.commits += usize::from(filled > 0);
             fill.paths += filled;
@@ -316,12 +338,15 @@ impl WorkspaceIndex {
 pub(crate) const HISTORY_FILL_BATCH_BYTES: usize = 4 << 20;
 
 /// What one history fill wrote.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HistoryFill {
     /// Retained commits of which at least one version took rows.
     pub commits: usize,
     /// File versions that took rows.
     pub paths: usize,
+    /// Paths of the versions whose batch took no rows, in fill order. The next pass reads
+    /// them again.
+    pub unfilled: Vec<String>,
 }
 
 /// The position of the window's newest commit. Positions count along the first-parent
@@ -416,7 +441,8 @@ mod tests {
             fill,
             HistoryFill {
                 commits: 1,
-                paths: 1
+                paths: 1,
+                unfilled: Vec::new()
             }
         );
         let read = view
@@ -443,7 +469,7 @@ mod tests {
         assert_eq!(declaration.range(), &(0..27));
         let kept = view
             .file(beacon.generation(), beacon.lexical().path())?
-            .expect("the kept commit holds the file");
+            .expect("the retained revision holds the file");
         assert!(kept.source.starts_with("pub fn vanished_beacon() {}"));
         // The snapshot reads the same file, and the match takes its line and text from it.
         let held = read
@@ -521,7 +547,8 @@ mod tests {
             index.fill_commit_history(&view, (65_536, None), &|| false)?,
             HistoryFill {
                 commits: 1,
-                paths: 1
+                paths: 1,
+                unfilled: Vec::new()
             }
         );
         let read = view
