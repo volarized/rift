@@ -353,16 +353,6 @@ reads the position each puts a result in and combines those by weighted reciproc
 [`[search.ranking]`](/docs/developer/configuration#search) carries `identifier_weight` and
 `lexical_weight`. Only the rankings that answered take part.
 
-### Global ranking
-
-<VersionBadge version="v0.0.43" />
-
-The global server ranks facts from collected OSS package versions. A local server supplies the
-resolved package versions for its project, which keeps the remote answer within the dependencies
-that project can use.
-
-Each index ranks its own corpus, then Rift merges their ranks.
-
 ### Query routing
 
 <VersionBadge version="v0.0.43" />
