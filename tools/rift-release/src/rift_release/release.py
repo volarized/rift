@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -41,9 +42,9 @@ NOTICES_TEMPLATE: Final = Path(__file__).with_name("notices.hbs")
 # The package whose binary the archives ship; notices cover its dependency graph.
 RELEASE_MANIFEST: Final = Path("crates/rift/Cargo.toml")
 # Git sources whose crates carry no license file of their own: (path from the repository
-# root, SPDX license, sha256 of the file at the pinned revision). cargo-about refuses a
-# clarification whose checksum no longer matches, so a pin move that changes a license fails
-# the release instead of shipping a stale notice.
+# root, SPDX license, sha256 of the file at the pinned revision). cargo-about only warns on a
+# checksum mismatch and falls back to the canonical license text, so `verify_clarifications`
+# checks every file against the locked checkout before cargo-about runs.
 GIT_LICENSE_FILES: Final = {
     "https://github.com/volarized/ruff": (
         "MIT",
@@ -139,6 +140,76 @@ def toml_string(value: str) -> str:
     return json.dumps(value)
 
 
+# cargo-about's warning when a clarification file does not match its checksum.
+CLARIFICATION_FAILURE: Final = "failed to validate all files specified in clarification"
+
+
+def git_repository(source: object) -> str | None:
+    """Return the repository URL of a Cargo git source, without query, fragment or `.git`."""
+    text = str(source or "")
+    if not text.startswith("git+"):
+        return None
+    url = text.removeprefix("git+").split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    return url.removesuffix(".git")
+
+
+def clarified_packages(
+    packages: list[dict[str, object]],
+) -> dict[str, list[dict[str, object]]]:
+    """Group locked packages by clarified git repository; refuse a stale repository."""
+    grouped: dict[str, list[dict[str, object]]] = {url: [] for url in GIT_LICENSE_FILES}
+    for package in packages:
+        repository = git_repository(package.get("source"))
+        if repository in grouped:
+            grouped[repository].append(package)
+    missing = sorted(url for url, found in grouped.items() if not found)
+    if missing:
+        raise ValueError(f"no locked package comes from {', '.join(missing)}")
+    return grouped
+
+
+def checkout_root(repository: Path, manifest: Path) -> Path:
+    """Return the workspace root of a git checkout, the root cargo-about reads."""
+    process = subprocess.run(
+        [
+            "cargo",
+            "locate-project",
+            "--workspace",
+            "--message-format",
+            "plain",
+            "--manifest-path",
+            str(manifest),
+        ],
+        cwd=repository,
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    if process.returncode != 0:
+        raise RuntimeError(process.stderr.strip() or "cargo locate-project failed")
+    return Path(process.stdout.strip()).parent
+
+
+def verify_clarifications(repository: Path, packages: list[dict[str, object]]) -> None:
+    """Require each clarified license file to match its checksum in the locked checkout."""
+    for url, found in clarified_packages(packages).items():
+        roots = {
+            checkout_root(repository, Path(str(package["manifest_path"])))
+            for package in found
+        }
+        for root in sorted(roots):
+            for path, _license, checksum in GIT_LICENSE_FILES[url][1]:
+                file = root / path
+                if not file.is_file():
+                    raise ValueError(f"clarified license file missing: {file}")
+                digest = hashlib.sha256(file.read_bytes()).hexdigest()
+                if digest != checksum:
+                    raise ValueError(
+                        f"clarified license file {file} has sha256 {digest}, "
+                        f"expected {checksum}"
+                    )
+
+
 def notices_config(allowed: list[str], packages: list[dict[str, object]]) -> str:
     """Render the cargo-about configuration for the release dependency graph."""
     lines = [
@@ -147,37 +218,21 @@ def notices_config(allowed: list[str], packages: list[dict[str, object]]) -> str
         "ignore-dev-dependencies = true",
         "private = { ignore = true }",
     ]
-    clarified = set()
-    for package in packages:
-        source = str(package.get("source") or "")
-        repository = source.removeprefix("git+").split("?", 1)[0].split("#", 1)[0]
-        name = str(package["name"])
-        if repository not in GIT_LICENSE_FILES or name in clarified:
-            continue
-        clarified.add(name)
-        expression, files = GIT_LICENSE_FILES[repository]
-        lines += [
-            "",
-            f"[{toml_string(name)}.clarify]",
-            f"license = {toml_string(expression)}",
-        ]
-        for path, license, checksum in files:
+    for url, found in clarified_packages(packages).items():
+        expression, files = GIT_LICENSE_FILES[url]
+        for name in sorted({str(package["name"]) for package in found}):
             lines += [
-                f"[[{toml_string(name)}.clarify.git]]",
-                f"path = {toml_string(path)}",
-                f"license = {toml_string(license)}",
-                f"checksum = {toml_string(checksum)}",
+                "",
+                f"[{toml_string(name)}.clarify]",
+                f"license = {toml_string(expression)}",
             ]
-    missing = sorted(
-        repository
-        for repository in GIT_LICENSE_FILES
-        if not any(
-            str(package.get("source") or "").startswith(f"git+{repository}")
-            for package in packages
-        )
-    )
-    if missing:
-        raise ValueError(f"no locked package comes from {', '.join(missing)}")
+            for path, license, checksum in files:
+                lines += [
+                    f"[[{toml_string(name)}.clarify.git]]",
+                    f"path = {toml_string(path)}",
+                    f"license = {toml_string(license)}",
+                    f"checksum = {toml_string(checksum)}",
+                ]
     return "\n".join(lines) + "\n"
 
 
@@ -187,6 +242,7 @@ def generate_notices(repository: Path, output: Path) -> Path:
     packages = cargo_metadata(repository).get("packages")
     if not isinstance(packages, list) or not packages:
         raise RuntimeError("Cargo metadata lists no packages")
+    verify_clarifications(repository, packages)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
         config = Path(directory) / "about.toml"
@@ -211,8 +267,11 @@ def generate_notices(repository: Path, output: Path) -> Path:
             check=False,
             text=True,
         )
+    sys.stderr.write(process.stderr)
     if process.returncode != 0:
         raise RuntimeError(process.stderr.strip() or "cargo about generate failed")
+    if CLARIFICATION_FAILURE in process.stderr:
+        raise RuntimeError(f"cargo about: {CLARIFICATION_FAILURE}")
     validate_notices(output)
     return output
 

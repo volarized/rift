@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import stat
 import tarfile
 import tomllib
@@ -314,10 +315,12 @@ LOCKED_PACKAGES = [
     {
         "name": "ty_ide",
         "source": "git+https://github.com/volarized/ruff?rev=c8a74f4#c8a74f4",
+        "manifest_path": "/checkouts/ruff/crates/ty_ide/Cargo.toml",
     },
     {
         "name": "oxrdf",
-        "source": "git+https://github.com/oxigraph/oxigraph?rev=7dc1266#7dc1266",
+        "source": "git+https://github.com/oxigraph/oxigraph.git?rev=7dc1266#7dc1266",
+        "manifest_path": "/checkouts/oxigraph/lib/oxrdf/Cargo.toml",
     },
 ]
 
@@ -377,6 +380,7 @@ def test_notices_runs_cargo_about_with_generated_config(
         output.write_text(NOTICES, encoding="utf-8")
         return SimpleNamespace(returncode=0, stderr="")
 
+    monkeypatch.setattr(release, "verify_clarifications", lambda *_arguments: None)
     monkeypatch.setattr(release.subprocess, "run", cargo_about)
     output = tmp_path / "dist" / "THIRD_PARTY_NOTICES.md"
 
@@ -417,6 +421,7 @@ def test_notices_fail_on_cargo_about_error_or_empty_output(
         )
         return SimpleNamespace(returncode=returncode, stderr="license not accepted")
 
+    monkeypatch.setattr(release, "verify_clarifications", lambda *_arguments: None)
     monkeypatch.setattr(release.subprocess, "run", cargo_about)
     with pytest.raises((RuntimeError, ValueError), match=message):
         release.generate_notices(tmp_path, tmp_path / "notices.md")
@@ -441,3 +446,123 @@ def test_cli_package_requires_notices(tmp_path: Path) -> None:
     )
     assert result.exit_code == 2
     assert "--notices" in result.output
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "git+https://github.com/volarized/ruff?rev=a#a",
+            "https://github.com/volarized/ruff",
+        ),
+        (
+            "git+https://github.com/volarized/ruff.git#a",
+            "https://github.com/volarized/ruff",
+        ),
+        (
+            "git+https://github.com/volarized/ruff/?branch=b",
+            "https://github.com/volarized/ruff",
+        ),
+        ("registry+https://github.com/rust-lang/crates.io-index", None),
+        (None, None),
+    ],
+)
+def test_git_repository_normalizes_sources(
+    source: str | None, expected: str | None
+) -> None:
+    assert release.git_repository(source) == expected
+
+
+def test_notices_config_clarifies_git_suffix_source() -> None:
+    config = tomllib.loads(release.notices_config(["MIT"], LOCKED_PACKAGES))
+    assert config["oxrdf"]["clarify"]["license"] == "MIT OR Apache-2.0"
+
+
+def write_checkouts(root: Path) -> dict[str, Path]:
+    """Write fixture checkouts whose license files match the clarify checksums' shape."""
+    checkouts = {}
+    for url, (_expression, files) in release.GIT_LICENSE_FILES.items():
+        checkout = root / url.rsplit("/", 1)[1]
+        checkout.mkdir()
+        for path, license, _checksum in files:
+            (checkout / path).write_text(f"{license} fixture\n", encoding="utf-8")
+        checkouts[url] = checkout
+    return checkouts
+
+
+def fixture_license_files(
+    checkouts: dict[str, Path],
+) -> dict[str, tuple[str, tuple[tuple[str, str, str], ...]]]:
+    """Clarify table whose checksums are those of the fixture checkouts."""
+    return {
+        url: (
+            expression,
+            tuple(
+                (
+                    path,
+                    license,
+                    hashlib.sha256((checkouts[url] / path).read_bytes()).hexdigest(),
+                )
+                for path, license, _checksum in files
+            ),
+        )
+        for url, (expression, files) in release.GIT_LICENSE_FILES.items()
+    }
+
+
+def test_verify_clarifications_reads_the_locked_checkout_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkouts = write_checkouts(tmp_path)
+    monkeypatch.setattr(release, "GIT_LICENSE_FILES", fixture_license_files(checkouts))
+    roots = {
+        "/checkouts/ruff/crates/ty_ide/Cargo.toml": checkouts[
+            "https://github.com/volarized/ruff"
+        ],
+        "/checkouts/oxigraph/lib/oxrdf/Cargo.toml": checkouts[
+            "https://github.com/oxigraph/oxigraph"
+        ],
+    }
+    monkeypatch.setattr(
+        release, "checkout_root", lambda _repository, manifest: roots[str(manifest)]
+    )
+
+    release.verify_clarifications(tmp_path, LOCKED_PACKAGES)
+
+    (checkouts["https://github.com/volarized/ruff"] / "LICENSE").write_text(
+        "changed\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match=r"LICENSE has sha256 .*, expected"):
+        release.verify_clarifications(tmp_path, LOCKED_PACKAGES)
+
+    (checkouts["https://github.com/volarized/ruff"] / "LICENSE").unlink()
+    with pytest.raises(ValueError, match="clarified license file missing"):
+        release.verify_clarifications(tmp_path, LOCKED_PACKAGES)
+
+
+def test_notices_fail_on_clarification_warning_and_print_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "deny.toml").write_text(
+        '[licenses]\nallow = ["MIT"]\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        release,
+        "cargo_metadata",
+        lambda _repository, *_arguments: {"packages": LOCKED_PACKAGES},
+    )
+    monkeypatch.setattr(release, "verify_clarifications", lambda *_arguments: None)
+    warning = f"WARN {release.CLARIFICATION_FAILURE} for ty_ide\n"
+
+    def cargo_about(command: list[str], **_options: object) -> SimpleNamespace:
+        Path(command[command.index("--output-file") + 1]).write_text(
+            NOTICES, encoding="utf-8"
+        )
+        return SimpleNamespace(returncode=0, stderr=warning)
+
+    monkeypatch.setattr(release.subprocess, "run", cargo_about)
+    with pytest.raises(RuntimeError, match=release.CLARIFICATION_FAILURE):
+        release.generate_notices(tmp_path, tmp_path / "notices.md")
+    assert capsys.readouterr().err == warning
