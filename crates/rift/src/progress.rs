@@ -7,7 +7,7 @@ use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use semver::Version;
 
 use crate::style::{
-    Format, Glyph, Output, SPINNER_TICK, StatusLine, Stream, Verbosity, log_prefix,
+    Format, Glyph, Output, SPINNER_TICK, StatusLine, Stream, Verbosity, log_prefix, status_target,
 };
 use crate::update::{UpdateProgress, UpdateStage};
 
@@ -205,10 +205,18 @@ struct StageLine {
 impl StageLine {
     /// Replaces the drawn line with a spinner carrying `message`.
     fn start(&mut self, message: String) {
-        let spinner = ProgressBar::new_spinner().with_message(message);
+        self.close();
+        let spinner = ProgressBar::with_draw_target(None, status_target())
+            .with_style(ProgressStyle::default_spinner())
+            .with_message(message);
         spinner.enable_steady_tick(SPINNER_TICK);
         self.drawn = spinner;
         self.on_screen = true;
+    }
+
+    /// Drops the drawn line, which ends it, before another line is drawn below it.
+    fn close(&mut self) {
+        self.drawn = ProgressBar::hidden();
     }
 
     /// Closes the drawn line with the text the finished stage leaves behind.
@@ -219,6 +227,7 @@ impl StageLine {
     /// Opens the byte bar on the first report, then advances it.
     fn download(&mut self, output: &Output, received_bytes: u64, total_bytes: Option<u64>) {
         if self.received_bytes.is_none() {
+            self.close();
             self.drawn = download_bar(output, self.latest.as_ref(), total_bytes);
             self.on_screen = true;
         }
@@ -233,10 +242,12 @@ fn download_bar(
     latest: Option<&Version>,
     total_bytes: Option<u64>,
 ) -> ProgressBar {
-    let bar = match total_bytes {
-        Some(total) => ProgressBar::new(total).with_style(stage_style(SIZED_DOWNLOAD_TEMPLATE)),
-        None => ProgressBar::no_length().with_style(stage_style(UNSIZED_DOWNLOAD_TEMPLATE)),
-    };
+    let bar = ProgressBar::with_draw_target(total_bytes, status_target()).with_style(stage_style(
+        match total_bytes {
+            Some(_) => SIZED_DOWNLOAD_TEMPLATE,
+            None => UNSIZED_DOWNLOAD_TEMPLATE,
+        },
+    ));
     let line = StatusLine::new(Glyph::Get).text("Downloading rift");
     let line = match latest {
         Some(version) => line.text(" ").value(format!("v{version}")),

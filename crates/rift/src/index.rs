@@ -17,7 +17,7 @@ use rift_tracing::Readings;
 
 use crate::style::{
     Format, Glyph, Output, OutputStyle, Report, Role, SPINNER_TICK, StatusLine, Stream, Table,
-    Verbosity, finished_style, log_prefix, running_style, size, thousands,
+    Verbosity, finished_style, log_prefix, running_style, size, status_target, thousands,
 };
 
 mod each;
@@ -1004,7 +1004,7 @@ impl SyncProgress {
             StageState::Running,
         ];
         let drawn = (shows && output.stderr.redraw).then(|| {
-            let terminal = MultiProgress::with_draw_target(crate::style::status_target());
+            let terminal = MultiProgress::with_draw_target(status_target());
             let bars = Stage::ALL.map(|stage| {
                 let bar = terminal.add(
                     ProgressBar::new_spinner()
@@ -1136,10 +1136,6 @@ impl SyncProgress {
     /// Finishes the history line; answers the documentation pages the sync counted.
     fn finish(&self) -> u64 {
         self.advance(Stage::History, StageState::Finished);
-        if self.drawn.is_some() {
-            // The block leaves the cursor at the end of its last line.
-            self.output.write_text(Stream::Stderr, "\n");
-        }
         self.counts().pages
     }
 }

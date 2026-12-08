@@ -8,6 +8,7 @@
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal as _, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use anstyle::{AnsiColor, Style};
@@ -762,11 +763,20 @@ pub(crate) fn status_target() -> ProgressDrawTarget {
 /// last instead of over it. Here indicatif sees one column less, so no line reaches the
 /// last column, the padding becomes an erase to the end of the line, and the break before
 /// the next line is written only when that line comes, so the cursor stays at the end of
-/// the last line as indicatif expects.
+/// the last line as indicatif expects. When the terminal is dropped with a line still open,
+/// on every exit, finished or failed, it ends that line, so later text starts on a row of
+/// its own.
+///
+/// The row tracking follows the call order of indicatif 0.18's `draw_to_term`: per line,
+/// one `write_str` of the text, then one of the padding (empty when none is needed), then
+/// a flush, with each frame opened by a cursor move, a `"\r"`, or `clear_line`. Check it
+/// again when upgrading indicatif; `status_terminal_tests` guards it.
 #[derive(Debug)]
-pub(crate) struct StatusTerminal<T> {
+pub(crate) struct StatusTerminal<T: TermLike> {
     inner: T,
     row: Mutex<StatusRow>,
+    /// Whether the cursor stands after text on a line not yet ended.
+    open: AtomicBool,
 }
 
 /// Where the cursor of a [`StatusTerminal`] stands in the frame indicatif is drawing.
@@ -785,6 +795,7 @@ impl<T: TermLike> StatusTerminal<T> {
         Self {
             inner,
             row: Mutex::new(StatusRow::Placed),
+            open: AtomicBool::new(false),
         }
     }
 
@@ -822,6 +833,7 @@ impl<T: TermLike> TermLike for StatusTerminal<T> {
 
     fn write_line(&self, s: &str) -> io::Result<()> {
         self.place();
+        self.open.store(false, Ordering::Relaxed);
         self.inner.write_line(s)
     }
 
@@ -838,11 +850,13 @@ impl<T: TermLike> TermLike for StatusTerminal<T> {
             }
             StatusRow::Ended => {
                 *row = StatusRow::Written;
+                self.open.store(true, Ordering::Relaxed);
                 self.inner.write_str("\n")?;
                 self.inner.write_str(s)
             }
             StatusRow::Placed => {
                 *row = StatusRow::Written;
+                self.open.store(true, Ordering::Relaxed);
                 self.inner.write_str(s)
             }
         }
@@ -850,12 +864,23 @@ impl<T: TermLike> TermLike for StatusTerminal<T> {
 
     fn clear_line(&self) -> io::Result<()> {
         self.place();
+        self.open.store(false, Ordering::Relaxed);
         self.inner.clear_line()
     }
 
     fn flush(&self) -> io::Result<()> {
         self.place();
         self.inner.flush()
+    }
+}
+
+impl<T: TermLike> Drop for StatusTerminal<T> {
+    fn drop(&mut self) {
+        if self.open.load(Ordering::Relaxed) {
+            // Nothing is left to report a failed write to.
+            let _ = self.inner.write_str("\n");
+            let _ = self.inner.flush();
+        }
     }
 }
 
@@ -1665,8 +1690,14 @@ mod status_terminal_tests {
             Screen::new(64, 40, false),
         ] {
             let frames = frames_on(&screen);
+            // A block shows only the bars that have drawn: the docs line first draws when it
+            // finishes, the history line at the end.
+            assert_eq!(
+                frames.iter().map(Vec::len).collect::<Vec<_>>(),
+                [1, 1, 1, 1, 2, 2, 2, 2, 3],
+                "{frames:#?}"
+            );
             for frame in &frames {
-                assert_eq!(frame.len(), 3, "{frames:#?}");
                 for line in frame {
                     assert!(
                         unicode_width::UnicodeWidthStr::width(line.as_str()) < 40,
@@ -1685,7 +1716,43 @@ mod status_terminal_tests {
                     .as_slice()
                 )
             );
-            assert!(frames[0][0].starts_with("* 📦 source"), "{:?}", frames[0]);
+            // The tick before the first draw advanced the spinner.
+            assert!(frames[0][0].starts_with("+ 📦 source"), "{:?}", frames[0]);
         }
+    }
+    #[test]
+    fn a_dropped_block_ends_its_last_line() {
+        let screen = Screen::new(40, 40, false);
+        {
+            let block = MultiProgress::with_draw_target(ProgressDrawTarget::term_like(Box::new(
+                StatusTerminal::new(screen.clone()),
+            )));
+            let bars: Vec<ProgressBar> = ["📦 source  writing...", "🔍 history analyzing..."]
+                .into_iter()
+                .map(|message| {
+                    block.add(
+                        ProgressBar::new_spinner()
+                            .with_style(running_style().tick_strings(&["*", "+"]))
+                            .with_message(message),
+                    )
+                })
+                .collect();
+            for bar in &bars {
+                bar.force_draw();
+            }
+            for bar in &bars {
+                bar.set_style(finished_style());
+                bar.finish();
+            }
+            // Dropped as a sync drops its block, with no line break written after it.
+            drop((block, bars));
+        }
+        screen.write_str("error: the sync failed").expect("written");
+        // The finished lines stay; the next text starts on a row of its own.
+        let lines = screen.lines();
+        assert_eq!(lines.len(), 3, "{lines:#?}");
+        assert!(lines[0].ends_with("📦 source  writing..."), "{lines:#?}");
+        assert!(lines[1].ends_with("🔍 history analyzing..."), "{lines:#?}");
+        assert_eq!(lines[2], "error: the sync failed");
     }
 }
