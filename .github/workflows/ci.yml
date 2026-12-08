@@ -2,7 +2,7 @@ name: ci
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
 
@@ -30,7 +30,9 @@ jobs:
   # Whether the Rust jobs run. A pull request that changes only files under
   # `docs/` and Markdown files at the repository root runs `generate`, `docs`,
   # and `gate`; any other change, and every push to `main`, runs the Rust jobs.
-  # Dependabot pull requests run macOS only with the `ci-macos` label.
+  # Dependabot pull requests run macOS only with the `ci-macos` label. The label
+  # is read when the run starts: add it, then close and reopen the pull request
+  # (or comment `@dependabot rebase`) to start a run that includes macOS.
   # `rift-dev changes` reads the change with renames split into deletion and
   # addition, and a change it cannot read runs every job.
   changes:
@@ -41,7 +43,7 @@ jobs:
       # Dependabot leaves macOS capacity for other runs unless explicitly requested.
       macos: >-
         ${{ steps.paths.outputs.rust == 'true' &&
-        (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]' ||
+        (github.event_name != 'pull_request' || github.event.pull_request.user.login != 'dependabot[bot]' ||
         contains(github.event.pull_request.labels.*.name, 'ci-macos')) }}
       bun_dependencies: ${{ steps.paths.outputs.bun_dependencies }}
     steps:
@@ -820,7 +822,10 @@ jobs:
         run: |
           if [ "$MACOS" = "true" ] && [ "$(jq -r '."test-macos".result' <<< "$NEEDS")" != "success" ]; then
             jobs=$(gh api --paginate --slurp \
-              "repos/$REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100")
+              "repos/$REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100") || {
+              echo "::warning::could not read the job list of this attempt"
+              jobs='[]'
+            }
             jq -r '
               .[].jobs[]
               | select(.name | startswith("test (macos, "))
