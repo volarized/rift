@@ -9,6 +9,7 @@
 mod error;
 mod facets;
 mod facts;
+mod flow;
 mod layout;
 mod map;
 mod query;
@@ -287,21 +288,31 @@ impl Render for rift_protocol::mcp_flows::FlowsResult {
         record_warnings(&mut self.warnings);
     }
 
-    /// Writes one numbered block per flow, each step on its own line in call order, then the
-    /// release or commit the flows were read at.
+    /// Writes one numbered block per flow, a blank line between two flows: the first step, then
+    /// each further step led by the kind of the edge that reaches it. Then the release or commit
+    /// the flows were read at.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        out.raw_line(
-            0,
-            &format!("flows from {} to {}", self.from.as_str(), self.to.as_str()),
-        )?;
+        use rift_protocol::mcp_flows::FLOW_EDGE_KIND;
+
         if self.flows.is_empty() {
-            out.raw_line(0, "no flow")?;
+            out.raw_line(
+                0,
+                &format!(
+                    "no flow from {} to {}",
+                    self.from.as_str(),
+                    self.to.as_str()
+                ),
+            )?;
         }
         for (index, flow) in self.flows.iter().enumerate() {
-            out.raw_line(0, &format!("flow {}:", index.saturating_add(1)))?;
-            for step in &flow.steps {
-                layout::entry(out, 0, step.as_str())?;
+            if index > 0 {
+                out.blank_line()?;
             }
+            let Some((first, rest)) = flow.steps.split_first() else {
+                continue;
+            };
+            let hops = rest.iter().map(|step| (FLOW_EDGE_KIND, step.as_str()));
+            flow::chain(out, index.saturating_add(1), first.as_str(), hops)?;
         }
         layout::selected_revision(out, Some(&self.revision))
     }

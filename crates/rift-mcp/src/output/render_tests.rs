@@ -4047,3 +4047,95 @@ fn another_unavailable_reason_keeps_its_name_and_no_progress() {
 fn tree_revision() -> rift_protocol::revision::Revision {
     rift_protocol::revision::Revision::tree("0000000000000000.1").expect("tree revision")
 }
+
+const FLOW_CONFIG: &str = "rift://symbol/local/~/rust/example_project/config";
+
+/// The symbol `name` of the example project's `config` module.
+fn config_symbol(name: &str) -> SymbolFqdn {
+    SymbolFqdn::parse(&format!("{FLOW_CONFIG}#{name}")).expect("a symbol of the example project")
+}
+
+#[test]
+fn a_flow_leads_each_step_with_the_kind_of_its_edge() {
+    let mut out = TextWriter::new(1 << 10);
+    let hops = [
+        (EdgeKind::Calls, "rift://symbol/local/~/rust/app#run"),
+        (EdgeKind::HasType, "rift://symbol/local/~/rust/app#Config"),
+        (EdgeKind::Extends, "rift://symbol/local/~/rust/app#Base"),
+        (EdgeKind::Imports, "rift://symbol/local/~/rust/app/io#read"),
+    ];
+    super::flow::chain(
+        &mut out,
+        3,
+        "rift://symbol/local/~/rust/app#main",
+        hops.into_iter(),
+    )
+    .expect("flow renders");
+    assert_eq!(
+        out.finish().expect("flow text"),
+        text(&[
+            "flow 3 (4 hops):",
+            "\trift://symbol/local/~/rust/app#main",
+            "\t↳ [calls] rift://symbol/local/~/rust/app#run",
+            "\t↳ [has_type] rift://symbol/local/~/rust/app#Config",
+            "\t↳ [extends] rift://symbol/local/~/rust/app#Base",
+            "\t↳ [imports] rift://symbol/local/~/rust/app/io#read",
+        ])
+    );
+}
+
+#[test]
+fn flows_render_one_step_per_line_a_blank_line_between_two_flows() {
+    use rift_protocol::mcp_flows::{Flow, FlowsResult};
+
+    let from = config_symbol("load_default_config");
+    let to = config_symbol("parse_config");
+    let answer = FlowsResult {
+        from: from.clone(),
+        to: to.clone(),
+        revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
+        flows: vec![
+            Flow {
+                steps: vec![from.clone(), to.clone()],
+            },
+            Flow {
+                steps: vec![from, config_symbol("load_config"), to],
+            },
+        ],
+        warnings: Vec::new(),
+    };
+    golden(
+        &answer,
+        &[
+            "flow 1 (1 hop):",
+            "\trift://symbol/local/~/rust/example_project/config#load_default_config",
+            "\t↳ [calls] rift://symbol/local/~/rust/example_project/config#parse_config",
+            "",
+            "flow 2 (2 hops):",
+            "\trift://symbol/local/~/rust/example_project/config#load_default_config",
+            "\t↳ [calls] rift://symbol/local/~/rust/example_project/config#load_config",
+            "\t↳ [calls] rift://symbol/local/~/rust/example_project/config#parse_config",
+            "commit 1f2080e4",
+        ],
+    );
+}
+
+#[test]
+fn no_flow_names_the_requested_pair() {
+    use rift_protocol::mcp_flows::FlowsResult;
+
+    let answer = FlowsResult {
+        from: config_symbol("load_default_config"),
+        to: config_symbol("parse_config"),
+        revision: tree_revision(),
+        flows: Vec::new(),
+        warnings: Vec::new(),
+    };
+    golden(
+        &answer,
+        &[
+            "no flow from rift://symbol/local/~/rust/example_project/config#load_default_config \
+             to rift://symbol/local/~/rust/example_project/config#parse_config",
+        ],
+    );
+}

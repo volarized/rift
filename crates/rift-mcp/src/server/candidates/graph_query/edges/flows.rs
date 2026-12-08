@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rift_error::RiftError;
-use rift_protocol::read::EdgeKind as StoredEdgeKind;
+use rift_protocol::mcp_flows::FLOW_EDGE_KIND;
 use rift_protocol::read::{HopDirection, ReadWarning, SearchHitTarget, SearchResult};
 use rift_search::flow::{
     FlowAdjacency, FlowContinuation, FlowCut, FlowDiscovery, FlowLimits, FlowNeighbor, FlowSeed,
@@ -278,7 +278,7 @@ pub(in super::super) fn stored_flows(
         let mut reached = BTreeSet::new();
         for record in records
             .iter()
-            .filter(|record| record.kind() == StoredEdgeKind::Calls)
+            .filter(|record| record.kind() == FLOW_EDGE_KIND)
         {
             let end = match direction {
                 HopDirection::In => record.from(),

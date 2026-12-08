@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{KnownRegistry, Registry, SymbolFqdn};
-use crate::read::ReadWarning;
+use crate::read::{EdgeKind, ReadWarning};
 use crate::revision::Revision;
 
 /// Most flows one answer lists.
@@ -13,6 +13,8 @@ pub const FLOWS_MAX_RESULTS: u64 = 32;
 pub const FLOWS_MAX_RESULTS_DEFAULT: u64 = 5;
 /// Most steps one flow lists: the call hops a flow walk follows, plus its first symbol.
 pub const FLOW_STEPS_MAX: u64 = 9;
+/// Kind of every edge of a flow: each step calls the next.
+pub const FLOW_EDGE_KIND: EdgeKind = EdgeKind::Calls;
 
 /// Reads the paths of call edges that lead from one symbol to another at a selected revision.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
