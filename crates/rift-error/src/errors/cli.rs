@@ -91,10 +91,10 @@ error_namespace! {
         message = "the index {operation} failed for {failed} of {total} indexes: {detail}",
         action = "fix the cause reported for each failed index and run the command again",
         fields = {
-            operation: required(string),
-            failed: required(unsigned),
-            total: required(unsigned),
             detail: required(string),
+            failed: required(unsigned),
+            operation: required(string),
+            total: required(unsigned),
         },
     }
 
