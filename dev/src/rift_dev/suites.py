@@ -54,15 +54,50 @@ def coverage_target(target: Path | None = None) -> None:
     with no hits, and the floor fails on a green suite.
     """
     if target is None:
-        target = Path(
-            os.environ.get(
-                "CARGO_LLVM_COV_TARGET_DIR", REPOSITORY / "target/llvm-cov-target"
-            )
-        )
+        target = coverage_directory()
     target.mkdir(parents=True, exist_ok=True)
     tag = target / "CACHEDIR.TAG"
     if not tag.is_file():
         tag.write_text(CACHEDIR_TAG, encoding="utf-8")
+
+
+def coverage_directory() -> Path:
+    """The directory an instrumented build writes and its report reads."""
+    return Path(
+        os.environ.get(
+            "CARGO_LLVM_COV_TARGET_DIR", REPOSITORY / "target/llvm-cov-target"
+        )
+    )
+
+
+def coverage_isolation(target: Path) -> dict[str, str]:
+    """Keep cargo-llvm-cov's build, clean and report to `target` alone.
+
+    cargo-llvm-cov instruments through its rustc wrapper, which no Cargo
+    fingerprint records, so only a separate directory keeps instrumented objects
+    apart from an ordinary build's. A build directory configured elsewhere
+    (`CARGO_BUILD_BUILD_DIR` or `build.build-dir`) is shared by both: the run reuses
+    uninstrumented objects as fresh, and the report reads a fraction of the lines.
+
+    >>> coverage_isolation(Path("/coverage"))
+    {'CARGO_LLVM_COV_TARGET_DIR': '/coverage', 'CARGO_BUILD_BUILD_DIR': '/coverage'}
+    """
+    return {
+        "CARGO_LLVM_COV_TARGET_DIR": str(target),
+        "CARGO_BUILD_BUILD_DIR": str(target),
+    }
+
+
+def coverage_clean() -> None:
+    """Remove the workspace's instrumented objects and profiles before a measured run.
+
+    The run builds through `cargo llvm-cov show-env`, which cleans nothing, so
+    profiles of earlier runs would otherwise add their counts to this report.
+    """
+    coverage_target()
+    CargoCommand("llvm-cov", "clean", "--workspace").with_env(
+        **coverage_isolation(coverage_directory())
+    ).run()
 
 
 def parse_coverage_environment(output: str) -> dict[str, str]:
@@ -105,11 +140,15 @@ def coverage_environment(
             "--dep-coverage",
             ",".join(packages),
         )
-        .with_env(CARGO_TARGET_DIR=str(COVERAGE_ENV_TARGET))
+        .with_env(
+            CARGO_TARGET_DIR=str(COVERAGE_ENV_TARGET),
+            CARGO_BUILD_BUILD_DIR=str(COVERAGE_ENV_TARGET),
+        )
         .output()
     )
     environment = parse_coverage_environment(output)
     environment["CARGO_TARGET_DIR"] = str(COVERAGE_ENV_TARGET)
+    environment["CARGO_BUILD_BUILD_DIR"] = str(COVERAGE_ENV_TARGET)
     return environment
 
 
@@ -125,7 +164,9 @@ def coverage_report(arguments: Sequence[str]) -> None:
             continue
         packages_selected.extend(packages.replace(",", " ").split())
 
-    command = CargoCommand("llvm-cov", "report", *arguments)
+    command = CargoCommand("llvm-cov", "report", *arguments).with_env(
+        **coverage_isolation(coverage_directory())
+    )
     if TRACING_OPENTELEMETRY in packages_selected:
         command.with_env(
             **coverage_environment(tuple(dict.fromkeys(packages_selected)))
@@ -150,11 +191,10 @@ def unit(*, report: bool = True) -> None:
     """Run the unit suite once and optionally write and check its report.
 
     Unit tests use local fixtures and require no language servers or model
-    downloads. `cargo llvm-cov nextest` cleans before it runs: cargo-llvm-cov 0.8.7
-    removes the measured crates' artifacts and every profraw file unless
-    `--no-clean` is passed, so the suite runs no separate clean.
+    downloads. The run starts from `coverage_clean`, as each CI group's fresh
+    checkout does.
     """
-    coverage_target()
+    coverage_clean()
     nextest_run.run(
         CargoCommand(
             "llvm-cov",
@@ -263,7 +303,7 @@ def group_unit(group: TestGroup, lcov: Path | None) -> None:
     if lcov is None:
         nextest_run.run(CargoCommand("nextest", "run", *run))
         return
-    coverage_target()
+    coverage_clean()
     nextest_run.run(CargoCommand("llvm-cov", "nextest", "--no-report", *run))
     coverage_report(
         [

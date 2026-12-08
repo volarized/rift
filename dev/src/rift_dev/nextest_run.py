@@ -955,14 +955,13 @@ def prepare(command: Command, directory: Path) -> tuple[dict[str, Outcome], Path
         target = source.get(
             "CARGO_LLVM_COV_TARGET_DIR", str(REPOSITORY / "target/llvm-cov-target")
         )
+        isolation = {"CARGO_TARGET_DIR": target, "CARGO_BUILD_BUILD_DIR": target}
         coverage = (
             CargoCommand("llvm-cov", "show-env", "--sh")
             .with_environment(source)
-            .with_env(CARGO_TARGET_DIR=target)
+            .with_env(**isolation)
         )
-        command.with_env(
-            **parse_coverage_environment(coverage.output()), CARGO_TARGET_DIR=target
-        )
+        command.with_env(**parse_coverage_environment(coverage.output()), **isolation)
         command.arguments = [
             "nextest",
             "run",
