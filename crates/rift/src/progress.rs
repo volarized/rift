@@ -189,7 +189,7 @@ impl Drop for TerminalProgress {
 }
 
 /// The line drawn while the latest release is being looked up.
-fn checking_release() -> StatusLine {
+pub(crate) fn checking_release() -> StatusLine {
     StatusLine::new(Glyph::Info).text("Checking the latest rift release...")
 }
 

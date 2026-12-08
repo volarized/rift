@@ -2045,7 +2045,7 @@ async fn restart(root: &Path, output: &Output) -> Result<ServerOutcome, RiftErro
 }
 
 /// The spinner line a detached start draws while it waits.
-fn starting_line() -> StatusLine {
+pub(crate) fn starting_line() -> StatusLine {
     StatusLine::new(Glyph::Wait).text("Starting the rift server for this workspace...")
 }
 

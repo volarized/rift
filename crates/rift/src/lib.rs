@@ -113,10 +113,7 @@ impl CliCommand {
                 index::IndexCommand::Info { .. } => (Glyph::Info, "Reading index information"),
             },
             Self::Server { command } => match command {
-                server::ServerCommand::Start { .. } => (
-                    Glyph::Wait,
-                    "Starting the rift server for this workspace...",
-                ),
+                server::ServerCommand::Start { .. } => return server::starting_line(),
                 server::ServerCommand::Stop { .. } => (
                     Glyph::Stop,
                     "Stopping the rift server for this workspace...",
@@ -131,7 +128,7 @@ impl CliCommand {
                 }
                 server::ServerCommand::Logs { .. } => (Glyph::Info, "Reading the rift server logs"),
             },
-            Self::Update => (Glyph::Info, "Checking the latest rift release..."),
+            Self::Update => return progress::checking_release(),
             Self::Configure { command } => match command {
                 configure::ConfigureCommand::Skill { remove: true, .. } => {
                     (Glyph::Clean, "Removing the Rift skill")

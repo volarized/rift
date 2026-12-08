@@ -726,7 +726,7 @@ async fn launch_projects(mode: SyncMode, max_revisions: u64) -> Result<IndexOutc
 }
 
 /// Compacts the index at `root`: in the server that serves it, between its rebuilds, else
-/// in this process. Prints the start line at once and each step under it.
+/// in this process. Prints each step as it runs.
 async fn compact_index(root: &Path, output: &Output) -> Result<CompactOutcome, RiftError> {
     let progress = StepProgress::new(*output);
     let measured = root.to_path_buf();
@@ -793,8 +793,8 @@ async fn served_compact(lock: &ServerLock, progress: &StepProgress) -> Result<bo
     }
 }
 
-/// Prunes the indexed Git revisions of the repository at `root`. Prints the start line at
-/// once and each history store under it.
+/// Prunes the indexed Git revisions of the repository at `root`. Prints each history store
+/// as it is trimmed.
 async fn prune_index(
     root: &Path,
     revisions: Option<u64>,
@@ -865,7 +865,7 @@ impl StepProgress {
         }
     }
 
-    /// Whether the start line and steps print at all.
+    /// Whether the steps print at all.
     fn shows(&self) -> bool {
         self.output.stderr.format == Format::Human
             && self.output.stderr.verbosity != Verbosity::Quiet
@@ -874,7 +874,7 @@ impl StepProgress {
     /// Shows completed tables, or the action running between counted loops.
     fn compact_step(&self, step: IndexCompactStep) {
         if let IndexCompactStep::Tables { done, total } = step {
-            self.step(done, total, "tables");
+            self.step(done, total, step.action());
             return;
         }
         {

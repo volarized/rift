@@ -278,14 +278,6 @@ pub enum IndexCompactStep {
 }
 
 impl IndexCompactStep {
-    /// The compaction actions, in the order they run.
-    pub const ALL: [Self; 4] = [
-        Self::Repository,
-        Self::Documents,
-        Self::SourceText,
-        Self::Checkpoint,
-    ];
-
     /// What the step does, as a progress line reads it.
     #[must_use]
     pub const fn action(self) -> &'static str {
@@ -311,10 +303,8 @@ pub struct IndexCompactStatus {
     /// The step that runs, or the last one passed once the compaction ended.
     pub step: Option<IndexCompactStep>,
     /// The search tables whose optimization finished.
-    #[serde(default)]
     pub tables_done: usize,
     /// The search tables in the current compaction loop.
-    #[serde(default)]
     pub tables_total: usize,
     /// Whether the compaction compacted the shared repository index, once it succeeded.
     pub repository: bool,
