@@ -2567,12 +2567,7 @@ impl RiftMcp {
         ToolFailure,
     > {
         let deadline = self.request_deadline().await;
-        let mut resolved = self
-            .published_workspace(wire::ErrorPhase::Read, deadline)
-            .await?;
-        if params.scope != SearchScope::Local {
-            resolved = self.with_known_dependency_context(resolved, deadline).await;
-        }
+        let mut resolved = self.search_workspace(params, deadline).await?;
         let mut ranking = self.ranking(params, &resolved.published).await?;
         for _retry in 1..INDEX_CAPTURE_ATTEMPTS_MAX {
             // A spent deadline ends the retries before a landed ranking does: another
@@ -2580,9 +2575,7 @@ impl RiftMcp {
             if deadline.is_spent() || ranking.is_some() {
                 break;
             }
-            resolved = self
-                .published_workspace(wire::ErrorPhase::Read, deadline)
-                .await?;
+            resolved = self.search_workspace(params, deadline).await?;
             ranking = self.ranking(params, &resolved.published).await?;
         }
         let requested = params;
@@ -2838,9 +2831,7 @@ impl RiftMcp {
                 return Ok((resolved, ranking, references));
             }
             if attempt + 1 < INDEX_CAPTURE_ATTEMPTS_MAX {
-                resolved = self
-                    .published_workspace(wire::ErrorPhase::Read, deadline)
-                    .await?;
+                resolved = self.search_workspace(params, deadline).await?;
                 ranking = self.ranking(params, &resolved.published).await?;
             }
         }
@@ -3422,6 +3413,16 @@ impl RiftMcp {
                     Err(failure) => return Err(failure),
                 }
             }
+            if let Some(warning) = lists
+                .as_ref()
+                .and_then(|lists| lists.context_pending.as_ref())
+            {
+                for entry in &mut symbols {
+                    if let Some(FacetsEntry::Read(facets)) = entry {
+                        facets.warnings.push(warning.clone());
+                    }
+                }
+            }
             for (slot, id) in symbols.iter_mut().zip(&params.fqdn) {
                 if slot.is_none() {
                     let mut single = params.clone();
@@ -3613,6 +3614,28 @@ impl RiftMcp {
             answer.warnings_mut().push(warning);
         }
         Ok(Json(answer))
+    }
+
+    /// Resolves the publication one search attempt reads. A search of another scope than
+    /// `local`, and an outgoing walk of any scope, answers from the dependency context: the
+    /// first resolve and every retry take the same wait and keep its warning.
+    async fn search_workspace(
+        &self,
+        params: &SearchParams,
+        deadline: RequestDeadline,
+    ) -> Result<ResolvedWorkspace, ToolFailure> {
+        let resolved = self
+            .published_workspace(wire::ErrorPhase::Read, deadline)
+            .await?;
+        let outgoing = params
+            .traversal
+            .as_ref()
+            .is_some_and(|traversal| traversal.direction == TraversalDirection::Out);
+        if params.scope != SearchScope::Local || outgoing {
+            Ok(self.with_known_dependency_context(resolved, deadline).await)
+        } else {
+            Ok(resolved)
+        }
     }
 
     /// Waits for the dependency context `resolved` still awaits, for a read that answers
@@ -9459,12 +9482,14 @@ done
     /// A read that needs the dependency context does not wait for a context read that
     /// does not return: it answers within its budget from the complete publication, with
     /// the `dependency_context_pending` warning. Once the context is published the same
-    /// read carries no warning.
+    /// read carries no warning. The same holds for a search of another scope, for an
+    /// outgoing walk of scope `local`, and for the workspace map.
     #[tokio::test]
     async fn a_read_that_needs_the_pending_dependency_context_answers_with_its_warning()
     -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        captured_rust_traversal_metadata(directory.path())?;
         super::hermetic_workspace(directory.path(), "")?;
         let mut assembled = RiftMcp::assemble(
             super::absolute_root(directory.path())?,
@@ -9509,17 +9534,44 @@ done
                 .count()
         };
 
+        let seed = captured_traversal_seed(&current_publication(&server).await.reads, "beacon")?;
+        let walk = || async {
+            let params = serde_json::from_value(json!({"scope": "local", "traversal": {
+                "seed": seed, "direction": "out", "kinds": ["references"], "depth": 1
+            }}))?;
+            let deadline = server.request_deadline().await;
+            let resolved = server
+                .search_workspace(&params, deadline)
+                .await
+                .map_err(rmcp::ErrorData::from)?;
+            TestResult::Ok(usize::from(resolved.context_pending.is_some()))
+        };
+        let pending_in_map = |published: &PublishedWorkspace| {
+            published
+                .workspace_map()
+                .warnings
+                .iter()
+                .filter(|warning| matches!(warning, ReadWarning::DependencyContextPending))
+                .count()
+        };
+
         let budget = server.request_deadline().await.budget();
         let started = tokio::time::Instant::now();
         let during = read().await;
         let elapsed = started.elapsed();
+        let walk_during = walk().await;
+        let map_during = pending_in_map(&*current_publication(&server).await);
         drop(release);
         let during = during?;
+        assert_eq!(walk_during?, 1, "an outgoing local walk");
+        assert_eq!(map_during, 1, "the map of the pending publication");
         assert!(elapsed < budget, "elapsed={elapsed:?}, budget={budget:?}");
         assert_eq!(pending(&during), 1, "{during:?}");
         let other_warnings = during.warnings.len() - 1;
 
-        known_context_publication(&server).await?;
+        let known = known_context_publication(&server).await?;
+        assert_eq!(pending_in_map(&known), 0, "the map is built again");
+        assert_eq!(walk().await?, 0, "an outgoing local walk");
         let after = read().await?;
         assert_eq!(pending(&after), 0, "{after:?}");
         assert_eq!(after.warnings.len(), other_warnings, "{after:?}");

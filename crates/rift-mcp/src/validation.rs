@@ -628,6 +628,13 @@ fn publication_map(
     if let Some(warning) = preparation.and_then(LocalIndexPreparation::warning) {
         map.warnings.push(warning);
     }
+    // A complete map built before the dependency context is known lists no package of it.
+    // The publication that carries the known context starts with no map, so this one is
+    // never served past the pending window.
+    if preparation.is_none() && reads.dependency_context_state() == DependencyContextState::Pending
+    {
+        map.warnings.push(ReadWarning::DependencyContextPending);
+    }
     update_map_configuration(&mut map, reads, preparation, configuration);
     map
 }

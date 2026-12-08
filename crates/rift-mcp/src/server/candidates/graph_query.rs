@@ -113,6 +113,8 @@ impl RiftMcp {
             .into_iter()
             .map(|steps| Flow { steps })
             .collect();
+        warnings.extend(resolved.stale.clone());
+        warnings.extend(resolved.context_pending.clone());
         Ok(FlowsResult {
             from: params.from.clone(),
             to: params.to.clone(),
