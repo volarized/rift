@@ -718,8 +718,9 @@ fn compact_all_covers_every_served_index_and_keeps_going_past_a_failure() -> Tes
 }
 
 /// A sync that leaves files out and splits a file into chunks keeps its warnings off the
-/// stage lines: no raw log record prints, and after the last stage line each kind prints
-/// as one group with its count, five paths and the rest counted, and its hint.
+/// stage lines: after the last stage line each kind prints as one group with its count,
+/// five paths and the rest counted, and its hint, and only then the warn records the groups
+/// do not carry.
 #[test]
 fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -730,9 +731,9 @@ fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
         "[search.text]\nmax_chunk = \"1kb\"\n",
     )?;
     std::fs::write(root.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-    for number in 0..7 {
+    for number in 0..70 {
         std::fs::write(
-            root.path().join(format!("blob{number}.rs")),
+            root.path().join(format!("blob{number:02}.rs")),
             b"pub fn held() {}\n\0\0\0\n",
         )?;
     }
@@ -746,10 +747,6 @@ fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
     let piped = rift(root.path(), home.path(), &["index", "sync"])?;
     assert!(piped.status.success(), "{piped:?}");
     let stderr = String::from_utf8(piped.stderr)?;
-    assert!(
-        !stderr.contains("WARN"),
-        "no raw log record reaches the terminal: {stderr}"
-    );
     let lines: Vec<&str> = stderr.lines().collect();
     let last_stage = lines
         .iter()
@@ -757,7 +754,7 @@ fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
         .expect("stage lines print");
     let left_out = lines
         .iter()
-        .position(|line| line.contains("7 files left out of the index"))
+        .position(|line| line.contains("70 files left out of the index"))
         .unwrap_or_else(|| panic!("left-out group: {stderr}"));
     let chunked = lines
         .iter()
@@ -771,7 +768,7 @@ fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
         "{stderr}"
     );
     assert!(
-        group.iter().any(|line| line.contains("and 2 more")),
+        group.iter().any(|line| line.contains("and 65 more")),
         "{stderr}"
     );
     assert!(
@@ -785,11 +782,28 @@ fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
             .any(|line| line.contains("GUIDE.md")),
         "{stderr}"
     );
-    assert!(
-        lines[chunked + 1..]
+    let hint = chunked
+        + 1
+        + lines[chunked + 1..]
             .iter()
-            .any(|line| line.contains("increase search.text.max_chunk")),
+            .position(|line| line.contains("increase search.text.max_chunk"))
+            .unwrap_or_else(|| panic!("chunked hint: {stderr}"));
+    // A warn record the groups do not carry still prints, held until they printed.
+    let first_record = lines
+        .iter()
+        .position(|line| line.contains("WARN"))
+        .unwrap_or_else(|| panic!("the build's count record prints: {stderr}"));
+    assert!(hint < first_record, "{stderr}");
+    assert!(
+        lines[first_record].contains("more files left out of the index or held unparsed"),
         "{stderr}"
+    );
+    assert!(
+        lines
+            .iter()
+            .filter(|line| line.contains("WARN"))
+            .all(|line| line.contains("more files left out of the index or held unparsed")),
+        "the per-file records print no second time: {stderr}"
     );
 
     let synced = json(&rift(
@@ -800,7 +814,7 @@ fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
     assert_eq!(synced["warnings"][0]["kind"], "left_out", "{synced}");
     assert_eq!(
         synced["warnings"][0]["paths"].as_array().map(Vec::len),
-        Some(7),
+        Some(70),
         "{synced}"
     );
     assert_eq!(synced["warnings"][1]["kind"], "chunked", "{synced}");

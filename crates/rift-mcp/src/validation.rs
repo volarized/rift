@@ -3162,7 +3162,7 @@ fn shared_workspace_candidate(
 /// The lexical set is not written here. The lexical lane commits it in publication order.
 pub(crate) fn populate_search(published: &PublishedWorkspace) {
     for (path, chunks) in published.reads.chunked_text_files() {
-        rift_tracing::warn!(
+        rift_tracing::info!(
             component = "search",
             operation = "search.populate",
             path = %path.as_str(),
@@ -14292,7 +14292,7 @@ pub(crate) mod tests {
                     && record.fields().contains("guide.txt")
             })
             .ok_or("population must report the chunked guide")?;
-        assert_eq!(warning.level(), "warn");
+        assert_eq!(warning.level(), "info");
         assert_eq!(warning.component(), "search");
         cancellation.cancel();
         Ok(())

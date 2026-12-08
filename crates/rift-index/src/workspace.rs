@@ -1362,7 +1362,7 @@ impl OmittedFileRecords {
         let path = warning.path().as_str();
         let reason = warning.reason();
         if warning.holds_text() {
-            rift_tracing::warn!(
+            rift_tracing::info!(
                 component = "index",
                 operation = "index.build",
                 path = path,
@@ -1370,7 +1370,7 @@ impl OmittedFileRecords {
                 "file held unparsed in the index"
             );
         } else {
-            rift_tracing::warn!(
+            rift_tracing::info!(
                 component = "index",
                 operation = "index.build",
                 path = path,

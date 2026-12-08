@@ -12043,8 +12043,7 @@ done
     }
 
     /// The build runs on the blocking pool, so only a process-wide subscriber sees its
-    /// records; the sink captures under the workspace's own `[logs] capture` default, the
-    /// filter a served workspace records under.
+    /// records.
     #[tokio::test]
     async fn a_file_past_a_syntax_bound_is_named_in_the_logs_and_the_rest_serves() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -12053,13 +12052,15 @@ done
         fs::write(directory.path().join("src/deep.rs"), deep_source())?;
         super::hermetic_workspace(directory.path(), "")?;
 
-        let capture = crate::logs::logs_configuration(directory.path()).capture;
+        // The per-file records are `info`, below the workspace's default capture: an index
+        // sync reports these files itself, so the test captures the index target at `info`.
+        let capture = "rift=warn,rift_index=info";
         // The runtime falls back to its default targets on a filter it cannot parse; the
         // test refuses one instead.
-        rift_tracing::validate_log_filter(&capture)?;
+        rift_tracing::validate_log_filter(capture)?;
         let (_runtime, drain) =
             rift_tracing::TracingRuntime::builder(rift_tracing::StderrAudience::ServerLog)
-                .capture(&capture)
+                .capture(capture)
                 .install()?;
         let drain = drain.ok_or("a capture filter returns a drain")?;
 
@@ -12191,13 +12192,15 @@ done
             "[providers.syntax]\nmax_file = \"128b\"\n",
         )?;
 
-        let capture = crate::logs::logs_configuration(directory.path()).capture;
+        // The per-file records are `info`, below the workspace's default capture: an index
+        // sync reports these files itself, so the test captures the index target at `info`.
+        let capture = "rift=warn,rift_index=info";
         // The runtime falls back to its default targets on a filter it cannot parse; the
         // test refuses one instead.
-        rift_tracing::validate_log_filter(&capture)?;
+        rift_tracing::validate_log_filter(capture)?;
         let (_runtime, drain) =
             rift_tracing::TracingRuntime::builder(rift_tracing::StderrAudience::ServerLog)
-                .capture(&capture)
+                .capture(capture)
                 .install()?;
         let drain = drain.ok_or("a capture filter returns a drain")?;
 
@@ -12245,7 +12248,7 @@ done
                 "file held unparsed in the index",
                 "{record:#?}"
             );
-            assert_eq!(record.record().level(), "warn", "{record:#?}");
+            assert_eq!(record.record().level(), "info", "{record:#?}");
             assert_eq!(record.record().operation(), "index.build", "{record:#?}");
             let fields: serde_json::Value = serde_json::from_str(record.record().fields())?;
             let reason = fields["reason"].as_str().unwrap_or_default();

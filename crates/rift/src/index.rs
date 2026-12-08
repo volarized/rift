@@ -18,9 +18,9 @@ use rift_protocol::lock::{
 use rift_tracing::Readings;
 
 use crate::style::{
-    Format, Glyph, Output, OutputStyle, Report, Role, SPINNER_TICK, StatusLine, Stream, Table,
-    Verbosity, begin_status_block, end_status_block, finished_style, log_prefix, running_style,
-    size, status_target, thousands,
+    BlockRecords, Format, Glyph, Output, OutputStyle, Report, Role, SPINNER_TICK, StatusLine,
+    Stream, Table, Verbosity, begin_status_block, end_status_block, finished_style, log_prefix,
+    running_style, size, status_target, thousands,
 };
 
 mod each;
@@ -1025,7 +1025,6 @@ impl SyncProgress {
         ];
         let drawn = (shows && output.stderr.redraw).then(|| {
             let terminal = MultiProgress::with_draw_target(status_target());
-            begin_status_block(&terminal);
             let bars = Stage::ALL.map(|stage| {
                 let bar = terminal.add(
                     ProgressBar::new_spinner()
@@ -1040,6 +1039,14 @@ impl SyncProgress {
             });
             (terminal, bars)
         });
+        if shows {
+            let records = if output.stderr.verbosity == Verbosity::Verbose {
+                BlockRecords::Suspend
+            } else {
+                BlockRecords::Hold
+            };
+            begin_status_block(drawn.as_ref().map(|(terminal, _)| terminal), records);
+        }
         let baseline = Counts::read(readings.as_ref());
         Self {
             output,
@@ -1165,7 +1172,7 @@ impl Drop for SyncProgress {
     /// Hands stderr records back to the plain stream, so the block's own terminal drops
     /// with it and ends its last line.
     fn drop(&mut self) {
-        if self.drawn.is_some() {
+        if self.shows() {
             end_status_block();
         }
     }

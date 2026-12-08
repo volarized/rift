@@ -157,9 +157,6 @@ impl Cli {
                         },
                 },
             ) => StderrAudience::ServerLog,
-            Some(CliCommand::Index {
-                command: index::IndexCommand::Sync { .. },
-            }) => StderrAudience::StatusBlock,
             _ => StderrAudience::Command,
         }
     }
@@ -279,7 +276,9 @@ pub async fn run_process() -> ExitCode {
     let retention_records = logs.map_or(0, |logs| logs.retention_records);
     let export = tracing_runtime.export();
     let readings = tracing_runtime.readings();
-    let succeeded = match run(cli, output, drain, retention_records, export, readings).await {
+    let ran = run(cli, output, drain, retention_records, export, readings).await;
+    style::release_held_records();
+    let succeeded = match ran {
         Ok(outcome) => {
             if let Some(outcome) = outcome {
                 report(&output, &path, &outcome);

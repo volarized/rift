@@ -747,16 +747,34 @@ pub(crate) fn finished_style() -> ProgressStyle {
     ProgressStyle::with_template("{wide_msg}").unwrap_or_else(|_| ProgressStyle::default_spinner())
 }
 
-/// The status block drawn on stderr now, if any: stderr records print through its
-/// [`MultiProgress::suspend`] so they land above the block instead of inside it.
-static STATUS_BLOCK: Mutex<Option<MultiProgress>> = Mutex::new(None);
+/// What happens to a stderr record while a status block is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockRecords {
+    /// Printed above the block through [`MultiProgress::suspend`]: `--verbose`.
+    Suspend,
+    /// Held until [`release_held_records`], which prints them below the block's output.
+    Hold,
+}
 
-/// Routes stderr records around `block` until [`end_status_block`].
-pub(crate) fn begin_status_block(block: &MultiProgress) {
-    *STATUS_BLOCK.lock().unwrap_or_else(PoisonError::into_inner) = Some(block.clone());
+/// The status block drawn on stderr now, if any, and what its records do.
+static STATUS_BLOCK: Mutex<Option<(Option<MultiProgress>, BlockRecords)>> = Mutex::new(None);
+
+/// Records held while a block drew, at most [`HELD_RECORD_BYTES_MAX`] bytes, and the count
+/// of bytes past it.
+static HELD_RECORDS: Mutex<(Vec<u8>, u64)> = Mutex::new((Vec::new(), 0));
+
+/// Bytes of records one block holds; past it a record is counted and dropped, so a sync that
+/// warns about every file of a large tree does not grow the process without bound.
+const HELD_RECORD_BYTES_MAX: usize = 256 * 1024;
+
+/// Routes stderr records around `block`, or around status lines printed one per stage when
+/// there is none, as `records` says until [`end_status_block`].
+pub(crate) fn begin_status_block(block: Option<&MultiProgress>, records: BlockRecords) {
+    *STATUS_BLOCK.lock().unwrap_or_else(PoisonError::into_inner) = Some((block.cloned(), records));
 }
 
 /// Writes stderr records straight to the stream again and lets the block's terminal drop.
+/// Records held so far stay held.
 pub(crate) fn end_status_block() {
     STATUS_BLOCK
         .lock()
@@ -764,8 +782,21 @@ pub(crate) fn end_status_block() {
         .take();
 }
 
-/// The process's standard error for log records: each record, written with one
-/// `write_all`, clears the drawn status block, prints, and redraws the block below it.
+/// Prints the records held while a block drew, then a line counting the bytes dropped past
+/// the bound, if any.
+pub(crate) fn release_held_records() {
+    let (held, dropped) =
+        std::mem::take(&mut *HELD_RECORDS.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut stderr = io::stderr().lock();
+    let _ = stderr.write_all(&held);
+    if dropped > 0 {
+        let _ = writeln!(stderr, "rift: {dropped} more bytes of log records left out");
+    }
+    let _ = stderr.flush();
+}
+
+/// The process's standard error for log records. Each record arrives as one `write_all`;
+/// while a status block is drawn it is held for later, or printed above the block.
 pub(crate) struct RecordStderr;
 
 impl RecordStderr {
@@ -782,8 +813,20 @@ impl io::Write for RecordStderr {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         match block {
-            Some(block) => block.suspend(|| io::stderr().write_all(bytes))?,
-            None => io::stderr().write_all(bytes)?,
+            Some((Some(block), BlockRecords::Suspend)) => {
+                block.suspend(|| io::stderr().write_all(bytes))?;
+            }
+            Some((_, BlockRecords::Hold)) => {
+                let mut held = HELD_RECORDS.lock().unwrap_or_else(PoisonError::into_inner);
+                if held.0.len().saturating_add(bytes.len()) <= HELD_RECORD_BYTES_MAX {
+                    held.0.extend_from_slice(bytes);
+                } else {
+                    held.1 = held
+                        .1
+                        .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                }
+            }
+            Some((None, BlockRecords::Suspend)) | None => io::stderr().write_all(bytes)?,
         }
         Ok(bytes.len())
     }

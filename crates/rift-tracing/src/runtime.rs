@@ -46,10 +46,6 @@ pub(crate) const DEFAULT_STDERR_FILTER: &str = "rift=info,rift_mcp=info,rift_ser
 /// all of which [`DEFAULT_STDERR_FILTER`] already keeps at `warn`. The command prints its own
 /// progress and outcome on that terminal; an `info` record would land inside them.
 pub(crate) const COMMAND_STDERR_FILTER: &str = "rift=warn";
-/// Stderr filter of a command that draws a status block and reports the warnings it
-/// collects below it once the block ends: errors of every rift target. A `warn` record
-/// would land inside the block.
-pub(crate) const STATUS_BLOCK_STDERR_FILTER: &str = "rift=error";
 /// Stderr filter of a `--verbose` command: the default targets at `debug`, with only the
 /// stall reports of the table of operations in flight.
 pub(crate) const VERBOSE_STDERR_FILTER: &str = "rift=debug,rift_mcp=debug,rift_server=debug,\
@@ -96,9 +92,6 @@ pub enum StderrAudience {
     /// The terminal of a command that serves no workspace, which prints its own progress and
     /// outcome there: warnings and errors of the rift targets alone.
     Command,
-    /// The terminal of a command that draws a status block there and prints the warnings
-    /// it collects below the block: errors of the rift targets alone.
-    StatusBlock,
 }
 
 impl StderrAudience {
@@ -109,7 +102,6 @@ impl StderrAudience {
             (true, _) => VERBOSE_STDERR_FILTER,
             (false, Self::ServerLog) => DEFAULT_STDERR_FILTER,
             (false, Self::Command) => COMMAND_STDERR_FILTER,
-            (false, Self::StatusBlock) => STATUS_BLOCK_STDERR_FILTER,
         }
     }
 }
@@ -403,7 +395,7 @@ impl TracingRuntimeBuilder {
 
     /// Writes each [`StderrPolicy::Unbounded`] stderr record through the writer `make`
     /// returns, one `write_all` per record, in place of the process's standard error. A
-    /// command that draws on the terminal passes a writer that clears its drawing first.
+    /// command that draws on the terminal passes a writer that keeps records off its drawing.
     pub fn stderr_writer<W: std::io::Write + 'static>(mut self, make: fn() -> W) -> Self {
         self.stderr_writer = Some(BoxMakeWriter::new(make));
         self

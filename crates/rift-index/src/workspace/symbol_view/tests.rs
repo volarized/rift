@@ -535,7 +535,12 @@ fn omission_records(drain: &mut rift_tracing::LogDrain) -> Vec<serde_json::Value
             .contains(&record.message())
         })
         .map(|record| {
-            assert_eq!(record.level(), "warn", "{record:?}");
+            let level = if record.message().starts_with("more files") {
+                "warn"
+            } else {
+                "info"
+            };
+            assert_eq!(record.level(), level, "{record:?}");
             let mut fields: serde_json::Value =
                 serde_json::from_str(record.fields()).expect("fields");
             fields["message"] = serde_json::Value::from(record.message());
@@ -571,7 +576,7 @@ fn a_build_names_the_files_a_bound_left_out_up_to_a_bound_and_counts_the_rest() 
             ..WorkspaceIndexLimits::default()
         };
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
-            .capture("warn")
+            .capture("info")
             .install()
             .expect("recorder");
         let index = build_with(root.path(), limits);
