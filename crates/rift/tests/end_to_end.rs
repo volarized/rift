@@ -205,6 +205,23 @@ const DECLARATION_READS: &[(&str, &str, Option<&str>)] = &[
     ),
 ];
 
+/// The served map once the dependency context is read. The prepared files are served
+/// while the version probes run, and the map lists no packages until the context is known.
+async fn known_map(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+) -> TestResult<serde_json::Value> {
+    loop {
+        let map = client
+            .read_resource(rmcp::model::ReadResourceRequestParams::new("rift://map"))
+            .await?;
+        let map = harness::resource_json(&map, "rift://map")?;
+        if map["packages"].is_array() {
+            return Ok(map);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Declaration facts retain their containers and public import paths through the CLI.
 ///
 /// The one served fixture here that keeps the shipped `[dependencies]` table, so each
@@ -244,11 +261,10 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
     let client = proxy_client(root).await?;
     within("workspace preparation", await_workspace_ready(&client)).await??;
     let map = within(
-        "the served map",
-        client.read_resource(rmcp::model::ReadResourceRequestParams::new("rift://map")),
+        "the map with a known dependency context",
+        known_map(&client),
     )
     .await??;
-    let map = harness::resource_json(&map, "rift://map")?;
     // The server's probe ignores the toolchain cargo selected for this test run.
     let probed = std::process::Command::new("rustc")
         .arg("--version")

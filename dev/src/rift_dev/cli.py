@@ -184,9 +184,25 @@ def start_build_cache() -> None:
     cls=ForwardingTyperCommand,
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
 )
-def build(context: typer.Context) -> None:
+def build(
+    context: typer.Context,
+    cargo_timeout: Annotated[
+        int, typer.Option(min=1, help="Cargo time limit in seconds.")
+    ] = int(build_run.BUILD_SECONDS_MAX),
+) -> None:
     """Run `cargo build` with the given arguments and compact output."""
-    build_run.run(forwarded_arguments(context))
+    # The forwarding command retains every argument, including our own option.
+    arguments = iter(forwarded_arguments(context))
+    cargo_arguments = []
+    for argument in arguments:
+        if argument == "--":
+            cargo_arguments.extend([argument, *arguments])
+            break
+        if argument == "--cargo-timeout":
+            next(arguments)
+        elif not argument.startswith("--cargo-timeout="):
+            cargo_arguments.append(argument)
+    build_run.run(cargo_arguments, cargo_timeout=cargo_timeout)
 
 
 @app.command(

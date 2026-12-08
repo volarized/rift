@@ -44,6 +44,9 @@ pub enum Degraded {
     /// [`DependencyContext::with_requested`] holds it to. The manager is spelled as the
     /// entries spell it, such as `pypi`.
     Manager(String),
+    /// The read of the whole context failed: the context holds no entry until a later
+    /// read answers.
+    Context,
 }
 
 impl Degraded {
@@ -54,6 +57,7 @@ impl Degraded {
         match self {
             Self::Resolver(resolver) => resolver.as_str(),
             Self::Manager(manager) => manager,
+            Self::Context => "context",
         }
     }
 }
@@ -192,6 +196,19 @@ pub struct DependencyContext {
 }
 
 impl DependencyContext {
+    /// The context of a workspace whose read failed: no entry, and the one degradation
+    /// that names the failed read with `reason`.
+    #[must_use]
+    pub fn unavailable(reason: String) -> Self {
+        Self {
+            degradations: vec![Degradation {
+                resolver: Degraded::Context,
+                reason,
+            }],
+            ..Self::default()
+        }
+    }
+
     /// Every package the workspace depends on, in manager, name, then selector order.
     #[must_use]
     pub fn entries(&self) -> &[PackageContextEntry] {
@@ -232,9 +249,20 @@ impl DependencyContext {
     }
 
     /// Whether a change to `path` makes this context stale.
+    ///
+    /// An [unavailable](Self::unavailable) context read no input, so it depends on every
+    /// path a read takes as one: each manifest and lockfile a resolver claims, and each
+    /// standard library pin.
     #[must_use]
     pub fn depends_on(&self, path: &ProjectPath) -> bool {
-        self.inputs.contains(path)
+        self.inputs.contains(path) || (self.is_unavailable() && crate::is_context_input(path))
+    }
+
+    /// Whether this context stands for a read that failed.
+    fn is_unavailable(&self) -> bool {
+        self.degradations
+            .iter()
+            .any(|degradation| degradation.resolver == Degraded::Context)
     }
 
     /// Whether the context listed a project environment when it was read, which only a
@@ -778,6 +806,10 @@ mod tests {
 
         fn manifest_file_name(&self) -> &'static str {
             "probe.toml"
+        }
+
+        fn lockfile_file_name(&self) -> &'static str {
+            "probe.lock"
         }
 
         fn context(

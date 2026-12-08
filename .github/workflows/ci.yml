@@ -2,6 +2,7 @@ name: ci
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
 
@@ -28,7 +29,10 @@ env:
 jobs:
   # Whether the Rust jobs run. A pull request that changes only files under
   # `docs/` and Markdown files at the repository root runs `generate`, `docs`,
-  # and `gate`; any other change, and every push to `main`, runs every job.
+  # and `gate`; any other change, and every push to `main`, runs the Rust jobs.
+  # Dependabot pull requests run macOS only with the `ci-macos` label. The label
+  # is read when the run starts: add it, then close and reopen the pull request
+  # (or comment `@dependabot rebase`) to start a run that includes macOS.
   # `rift-dev changes` reads the change with renames split into deletion and
   # addition, and a change it cannot read runs every job.
   changes:
@@ -36,6 +40,11 @@ jobs:
     timeout-minutes: 3
     outputs:
       rust: ${{ steps.paths.outputs.rust }}
+      # Dependabot leaves macOS capacity for other runs unless explicitly requested.
+      macos: >-
+        ${{ steps.paths.outputs.rust == 'true' &&
+        (github.event_name != 'pull_request' || github.event.pull_request.user.login != 'dependabot[bot]' ||
+        contains(github.event.pull_request.labels.*.name, 'ci-macos')) }}
       bun_dependencies: ${{ steps.paths.outputs.bun_dependencies }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -453,7 +462,7 @@ jobs:
   test-macos:
     name: test (macos, ${{ matrix.group }})
     needs: changes
-    if: ${{ needs.changes.outputs.rust == 'true' }}
+    if: ${{ needs.changes.outputs.macos == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -780,9 +789,12 @@ jobs:
   # The required check: the `main` ruleset requires `gate`. A job whose
   # dependency failed is skipped, and a skipped job reports success to a required
   # check, so this job runs under `always()` and refuses any result other than
-  # `success`. One exception: a job `changes` turned off for a
-  # documentation-only pull request may be skipped.
+  # `success`. A job `changes` turned off for a
+  # documentation-only pull request may be skipped, as may macOS on Dependabot
+  # pull requests without the `ci-macos` label.
   gate:
+    permissions:
+      actions: read
     needs:
       - changes
       - docs
@@ -802,12 +814,30 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           RUST: ${{ needs.changes.outputs.rust }}
+          MACOS: ${{ needs.changes.outputs.macos }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
         run: |
+          if [ "$MACOS" = "true" ] && [ "$(jq -r '."test-macos".result' <<< "$NEEDS")" != "success" ]; then
+            jobs=$(gh api --paginate --slurp \
+              "repos/$REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100") || {
+              echo "::warning::could not read the job list of this attempt"
+              jobs='[]'
+            }
+            jq -r '
+              .[].jobs[]
+              | select(.name | startswith("test (macos, "))
+              | select(.conclusion == "cancelled" and (.runner_name // "") == "" and (.steps | length) == 0)
+              | "::error::native macOS job did not run: \(.name)"' <<< "$jobs"
+          fi
           filtered='["lint","test-linux","test-macos","test-windows","coverage","artifact"]'
-          failed=$(jq -r --arg rust "$RUST" --argjson filtered "$filtered" '
+          failed=$(jq -r --arg rust "$RUST" --arg macos "$MACOS" --argjson filtered "$filtered" '
             to_entries[]
             | select(.value.result != "success")
             | select(($rust == "false" and .value.result == "skipped" and (.key | IN($filtered[]))) | not)
+            | select(($macos == "false" and .value.result == "skipped" and .key == "test-macos") | not)
             | "\(.key): \(.value.result)"' <<< "$NEEDS")
           if [ -n "$failed" ]; then
             echo "$failed"

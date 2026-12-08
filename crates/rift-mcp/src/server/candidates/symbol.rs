@@ -99,6 +99,9 @@ impl RiftMcp {
                     Err(failure) => return Err(failure),
                 }
             }
+            if let Some(lists) = &lists {
+                lists.warn_pending(&mut symbols);
+            }
             for (slot, id) in symbols.iter_mut().zip(&params.fqdn) {
                 if slot.is_none() {
                     let read =
@@ -154,6 +157,9 @@ impl RiftMcp {
                     Err(failure) => return Err(failure),
                 }
             }
+            if let Some(lists) = &lists {
+                lists.warn_pending(&mut symbols);
+            }
             for (slot, id) in symbols.iter_mut().zip(&params.fqdn) {
                 if slot.is_none() {
                     *slot = Some(Box::pin(self.symbol_edges(&params, id)).await?);
@@ -193,6 +199,7 @@ impl RiftMcp {
         let resolved = self
             .published_workspace(super::wire::ErrorPhase::Read, deadline)
             .await?;
+        let resolved = self.with_known_dependency_context(resolved, deadline).await;
         resolved
             .published
             .configuration
@@ -227,6 +234,7 @@ impl RiftMcp {
             client,
             deadline,
             groups,
+            context_pending: resolved.context_pending.clone(),
         }))
     }
 
@@ -283,6 +291,7 @@ impl RiftMcp {
         let resolved = self
             .published_workspace(super::wire::ErrorPhase::Read, deadline)
             .await?;
+        let resolved = self.with_known_dependency_context(resolved, deadline).await;
         resolved
             .published
             .configuration
@@ -296,7 +305,8 @@ impl RiftMcp {
             &mut params.revision,
         );
         let client = within_deadline(deadline, "flows", self.global.client(&configuration)).await?;
-        let flows = within_deadline(deadline, "flows", client.flows(&params)).await?;
+        let mut flows = within_deadline(deadline, "flows", client.flows(&params)).await?;
+        flows.warnings.extend(resolved.context_pending.clone());
         Ok(Json(flows))
     }
 
@@ -324,6 +334,7 @@ impl RiftMcp {
         let resolved = self
             .published_workspace(super::wire::ErrorPhase::Read, deadline)
             .await?;
+        let resolved = self.with_known_dependency_context(resolved, deadline).await;
         self.mcp_symbol_in_publication(&resolved, exact, sections)
             .await
     }
@@ -366,7 +377,7 @@ impl RiftMcp {
             ));
         };
         let mut facets = Box::pin(release_group_facets(&lists, &lists.groups[0], params)).await?;
-        let Some(rift_protocol::mcp_facets::FacetsEntry::Read(facets)) = facets.pop() else {
+        let Some(rift_protocol::mcp_facets::FacetsEntry::Read(mut facets)) = facets.pop() else {
             return Err(read_failure(
                 errors::client::response_invalid()
                     .operation("facets")
@@ -375,6 +386,7 @@ impl RiftMcp {
                     .error(),
             ));
         };
+        facets.warnings.extend(lists.context_pending.clone());
         Ok(Json(facets))
     }
 }
@@ -385,6 +397,24 @@ pub(in crate::server) struct ReleaseLists {
     pub(in crate::server) client: rift_cloud_client::GlobalClient,
     pub(in crate::server) deadline: crate::server::RequestDeadline,
     pub(in crate::server) groups: Vec<ReleaseGroup>,
+    /// The `dependency_context_pending` warning of a list whose releases were selected
+    /// while the workspace's dependency context was still being read.
+    pub(in crate::server) context_pending: Option<super::ReadWarning>,
+}
+
+impl ReleaseLists {
+    /// Adds the pending context warning of this list to the entry of each of its symbols,
+    /// so no entry names a release selected without the workspace's versions silently.
+    pub(in crate::server) fn warn_pending<A: super::ReadAnswer>(&self, entries: &mut [Option<A>]) {
+        let Some(warning) = &self.context_pending else {
+            return;
+        };
+        for (position, _) in self.groups.iter().flat_map(|group| &group.ids) {
+            if let Some(entry) = entries.get_mut(*position).and_then(Option::as_mut) {
+                entry.warnings_mut().push(warning.clone());
+            }
+        }
+    }
 }
 
 /// The package and runtime symbols of one list that read one release, each with its position

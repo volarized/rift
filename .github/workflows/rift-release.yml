@@ -52,34 +52,40 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            cargo_timeout: 1800
             binary: target/release/rift
             registry: lint
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            cargo_timeout: 1800
             binary: target/release/rift
             registry: native-aarch64-unknown-linux-gnu
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            cargo_timeout: 3600
             binary: target/release/rift
             registry: native-x86_64-apple-darwin
           - os: macos-15
             target: aarch64-apple-darwin
+            cargo_timeout: 1800
             binary: target/release/rift
             registry: native-aarch64-apple-darwin
           # See ci.yml's `test-windows` job: without `/Brepro`, link.exe gives
           # every proc-macro build new bytes, and its dependents miss the cache.
           - os: windows-2025
             target: x86_64-pc-windows-msvc
+            cargo_timeout: 1800
             binary: target/release/rift.exe
             registry: native-x86_64-pc-windows-msvc
             rustflags: -C link-arg=/Brepro
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
+            cargo_timeout: 1800
             binary: target/release/rift.exe
             registry: native-aarch64-pc-windows-msvc
             rustflags: -C link-arg=/Brepro
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 70
+    timeout-minutes: 80
     env:
       RIFT_TARGET: ${{ matrix.target }}
       # Release tooling uses x86-64 Python on Windows ARM; Rift stays native.
@@ -137,10 +143,10 @@ jobs:
       # x86-64 macOS at 15.7 s each and had about 40 compiles left at 1809 s,
       # the workspace crates among them at 37 s each.
       - name: Build release binary
-        timeout-minutes: 60
+        timeout-minutes: 65
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
-        run: uv run --locked --project dev rift-dev build --release --locked --package rift
+        run: uv run --locked --project dev rift-dev build --cargo-timeout ${{ matrix.cargo_timeout }} --release --locked --package rift
       - name: Report the build cache
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --show-stats

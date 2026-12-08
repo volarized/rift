@@ -46,6 +46,10 @@ impl DependencyResolver for UvResolver {
         UV_MANIFEST_FILE_NAME
     }
 
+    fn lockfile_file_name(&self) -> &'static str {
+        UV_LOCK_FILE_NAME
+    }
+
     fn context(
         &self,
         request: &ContextRequest<'_>,

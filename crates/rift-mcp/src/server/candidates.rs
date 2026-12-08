@@ -142,6 +142,7 @@ fn preparing_candidates(
     }
     let mut answer_warnings = warnings.to_vec();
     answer_warnings.extend(resolved.stale.clone());
+    answer_warnings.extend(resolved.context_pending.clone());
     answer_warnings.extend(warning);
     Some(rift_protocol::search_read::SearchUnavailable::Unavailable {
         reason: rift_protocol::symbol_read::SymbolUnavailableReason::IndexPreparing,
@@ -289,6 +290,7 @@ impl RiftMcp {
         }
         let mut warnings = Vec::new();
         warnings.extend(resolved.stale.clone());
+        warnings.extend(resolved.context_pending.clone());
         if include_local_preparation {
             warnings.extend(
                 resolved

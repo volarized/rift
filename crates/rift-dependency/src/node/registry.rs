@@ -44,6 +44,8 @@ impl RegistryDegradations {
 
 const NPMRC: &str = ".npmrc";
 const BUNFIG: &str = "bunfig.toml";
+/// The project registry settings a node dependency read takes beside each manifest.
+pub(crate) const REGISTRY_SETTING_FILES: [&str; 2] = [NPMRC, BUNFIG];
 const PUBLIC_REGISTRY: &str = "npmjs.org";
 
 /// Observed project settings only. User configuration, environment variables, and

@@ -217,6 +217,153 @@ fn symlink_setuptools_module_never_establishes_root() {
     assert!(captured_root(metadata, &files, SyntaxLimits::DEFAULT, &paths).is_none());
 }
 
+const PACKAGES: &str = "[build-system]\nrequires=['setuptools==80.9.0']\nbuild-backend='setuptools.build_meta'\n[project]\nname='directory-selection'\nversion='1.0.0'\n[tool.setuptools]\npackages=['sample']\npy-modules=[]\n";
+
+#[test]
+fn literal_setuptools_packages_place_listed_directories_and_direct_members() {
+    let directory = tempfile::tempdir().expect("directory");
+    let sources = [
+        ("sample/__init__.py", "def from_package():\n    return 1\n"),
+        ("sample/mod.py", "def from_member():\n    return 2\n"),
+        ("sample.py", "def from_script():\n    return 3\n"),
+        (
+            "sample/unlisted/__init__.py",
+            "def from_unlisted():\n    return 4\n",
+        ),
+        ("leaf.py", "def from_flat():\n    return 5\n"),
+    ];
+    write(directory.path(), "pyproject.toml", PACKAGES);
+    for (path, text) in sources {
+        write(directory.path(), path, text);
+    }
+    let metadata_path = ProjectPath::new("pyproject.toml").expect("metadata path");
+    let paths = sources
+        .iter()
+        .map(|(path, _)| ProjectPath::new(*path).expect("source path"))
+        .collect::<Vec<_>>();
+    let metadata = PackageSource::new(&metadata_path, PACKAGES);
+    let files = paths
+        .iter()
+        .zip(sources)
+        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .collect::<Vec<_>>();
+    let observed = observations(directory.path(), metadata, &files);
+    let owner = rift_protocol::identity::SymbolNamespace::Local;
+    let language = rift_syntax::ShippedLanguage::Python.language();
+    let context = [metadata];
+    let input = ModulePlacementInput::workspace(
+        &owner,
+        &language,
+        &files,
+        &context,
+        &[],
+        (32, 16 * 1024 * 1024, SyntaxLimits::DEFAULT),
+    )
+    .expect("captured input")
+    .with_build_paths(&observed)
+    .expect("captured path observations");
+    let roots = import_roots(&input);
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].modules(), ["sample"]);
+    assert_eq!(roots[0].origin(), PackageImportRootOrigin::Packages);
+    assert!(roots[0].prefix().is_none());
+    for (path, expected) in [
+        ("sample/__init__.py", Some(&["sample"][..])),
+        ("sample/mod.py", Some(&["sample", "mod"][..])),
+        ("sample.py", None),
+        ("sample/unlisted/__init__.py", None),
+        ("sample/unlisted/deep.py", None),
+        ("leaf.py", None),
+    ] {
+        assert_eq!(
+            super::super::python_module(path, &roots),
+            expected.map(|parts| parts.iter().map(|part| (*part).to_owned()).collect()),
+            "{path}"
+        );
+    }
+    for missing in ["", "pyproject.toml", "setup.py", "setup.cfg", "sample"] {
+        let mut incomplete = observed.clone();
+        incomplete.remove(&ObservationPath(missing.to_owned()));
+        assert!(
+            captured_root(metadata, &files, SyntaxLimits::DEFAULT, &incomplete).is_none(),
+            "{missing}"
+        );
+    }
+    let absent = PACKAGES.replace("['sample']", "['sample','absent']");
+    let absent_metadata = PackageSource::new(&metadata_path, &absent);
+    let observed = observations(directory.path(), absent_metadata, &files);
+    assert!(captured_root(absent_metadata, &files, SyntaxLimits::DEFAULT, &observed).is_none());
+}
+
+#[test]
+fn literal_setuptools_namespace_package_without_init_is_placed() {
+    let directory = tempfile::tempdir().expect("directory");
+    write(directory.path(), "pyproject.toml", PACKAGES);
+    write(directory.path(), "sample/mod.py", SOURCE);
+    let metadata_path = ProjectPath::new("pyproject.toml").expect("path");
+    let member = ProjectPath::new("sample/mod.py").expect("path");
+    let metadata = PackageSource::new(&metadata_path, PACKAGES);
+    let files = [PackageSource::new(&member, SOURCE)];
+    let paths = observations(directory.path(), metadata, &files);
+    let root =
+        captured_root(metadata, &files, SyntaxLimits::DEFAULT, &paths).expect("namespace package");
+    assert_eq!(root.modules(), ["sample"]);
+    assert_eq!(root.origin(), PackageImportRootOrigin::Packages);
+    assert_eq!(
+        super::super::python_module(member.as_str(), &[root]),
+        Some(vec!["sample".to_owned(), "mod".to_owned()])
+    );
+}
+
+#[test]
+fn literal_setuptools_packages_under_src_package_directory_preserve_original_paths() {
+    let directory = tempfile::tempdir().expect("directory");
+    let text = format!("{PACKAGES}package-dir={{''='src'}}\n");
+    write(directory.path(), "nested/pyproject.toml", &text);
+    write(directory.path(), "nested/src/sample/__init__.py", SOURCE);
+    write(directory.path(), "nested/src/sample/mod.py", SOURCE);
+    write(
+        directory.path(),
+        "nested/src/sample/unlisted/__init__.py",
+        SOURCE,
+    );
+    write(directory.path(), "nested/sample/__init__.py", SOURCE);
+    let metadata_path = ProjectPath::new("nested/pyproject.toml").expect("path");
+    let sources = [
+        "nested/src/sample/__init__.py",
+        "nested/src/sample/mod.py",
+        "nested/src/sample/unlisted/__init__.py",
+        "nested/sample/__init__.py",
+    ]
+    .map(|path| ProjectPath::new(path).expect("path"));
+    let metadata = PackageSource::new(&metadata_path, &text);
+    let files = sources
+        .iter()
+        .map(|path| PackageSource::new(path, SOURCE))
+        .collect::<Vec<_>>();
+    let paths = observations(directory.path(), metadata, &files);
+    assert!(paths.contains_key(&ObservationPath("nested/src/sample".to_owned())));
+    let root = captured_root(metadata, &files, SyntaxLimits::DEFAULT, &paths).expect("src layout");
+    assert_eq!(root.prefix().expect("prefix").as_str(), "nested/src");
+    assert_eq!(root.modules(), ["sample"]);
+    let roots = [root];
+    for (path, expected) in [
+        ("nested/src/sample/__init__.py", Some(&["sample"][..])),
+        ("nested/src/sample/mod.py", Some(&["sample", "mod"][..])),
+        ("nested/src/sample/unlisted/__init__.py", None),
+        ("nested/sample/__init__.py", None),
+    ] {
+        assert_eq!(
+            super::super::python_module(path, &roots),
+            expected.map(|parts| parts.iter().map(|part| (*part).to_owned()).collect()),
+            "{path}"
+        );
+    }
+    let mut incomplete = paths.clone();
+    incomplete.remove(&ObservationPath("nested/src/sample".to_owned()));
+    assert!(captured_root(metadata, &files, SyntaxLimits::DEFAULT, &incomplete).is_none());
+}
+
 fn write(root: &Path, path: &str, bytes: &str) {
     let path = root.join(path);
     std::fs::create_dir_all(path.parent().expect("file parent")).expect("directories");

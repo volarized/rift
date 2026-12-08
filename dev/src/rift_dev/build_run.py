@@ -21,6 +21,7 @@ def run(
     cargo_arguments: Sequence[str] = ("build",),
     environment: Mapping[str, str] | None = None,
     label: RunLabel = "build",
+    cargo_timeout: float = BUILD_SECONDS_MAX,
 ) -> None:
     """Run a Cargo command with compact output and a bounded retained log."""
     if any(argument in {"-h", "--help", "-V", "--version"} for argument in arguments):
@@ -49,7 +50,7 @@ def run(
 
         async def execute() -> None:
             command = CargoCommand(*cargo_arguments, *arguments).with_timeout(
-                BUILD_SECONDS_MAX
+                cargo_timeout
             )
             if environment is not None:
                 command.with_env(**environment)

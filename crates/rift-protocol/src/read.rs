@@ -1545,6 +1545,10 @@ pub enum ReadWarning {
         #[schemars(length(max = 4096))]
         detail: String,
     },
+    /// The dependency context of the workspace is still being read. The answer covers
+    /// project files; package and runtime facts selected by that context are missing
+    /// until a later read finds it.
+    DependencyContextPending,
     /// The local index is still preparing selected workspace files. The answer covers only
     /// files whose capture and analysis have finished; `total` is absent until discovery ends.
     LocalIndexPreparing {
@@ -1880,7 +1884,8 @@ pub enum ReadWarning {
         /// What degraded: a resolver by its manager name, `cargo`, `uv`, `npm`, or `bun`, a
         /// standard library entry, `stdlib/rust`, `stdlib/node`, or `stdlib/python`, or the
         /// package manager whose held or requested entries left past the entry bound, such
-        /// as `pypi`.
+        /// as `pypi`, or `context` when the whole dependency context read failed and the
+        /// context holds no entry.
         #[schemars(length(max = 128))]
         resolver: String,
         /// What the resolver could not do - prose for a reader; nothing keys on it.

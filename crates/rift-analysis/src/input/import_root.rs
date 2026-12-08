@@ -24,6 +24,9 @@ pub enum PackageImportRootOrigin {
     Wheel,
     /// A statically captured `py_modules` list.
     PyModules,
+    /// A statically captured literal Setuptools `packages` list: each listed package
+    /// directory and its direct member modules, without unlisted subpackages.
+    Packages,
     /// A statically captured Flit module selection.
     Flit,
     /// A statically captured PDM package layout and build-path observations.
