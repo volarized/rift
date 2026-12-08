@@ -59,7 +59,7 @@ impl WorkspacePackages {
         &mut self,
         directory: &str,
         source: &str,
-        manifest: &serde_json::Map<String, serde_json::Value>,
+        manifest: &crate::analyzer::module::typescript::Manifest,
         work: &mut Work,
     ) -> Option<()> {
         if let Some(name) = manifest.get("name").and_then(serde_json::Value::as_str) {

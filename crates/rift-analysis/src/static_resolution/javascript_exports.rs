@@ -161,6 +161,13 @@ impl<'source> Exports<'_, 'source> {
         }
         let from_path = from.document.path.as_str();
         let path = relative_path(from_path, module, work)?;
+        if EcmaScriptLanguage::JavaScript.matches(&from.document.facts.language().name)
+            && self.modes.mode(from_path, work) == ModuleMode::Esm
+        {
+            return module_extension(&path)
+                .then(|| self.files.get(&path))
+                .flatten();
+        }
         if is_declaration_file(from_path)
             || (loader == Loader::Module
                 && EcmaScriptLanguage::TypeScript.matches(&from.document.facts.language().name))
@@ -1237,7 +1244,22 @@ fn first_declared<'index, 'source>(
 pub(super) fn module_extension(path: &str) -> bool {
     path.rfind('.')
         .and_then(|start| EcmaScriptExtension::parse(&path[start..]))
-        .is_some_and(|extension| !matches!(extension, EcmaScriptExtension::Node))
+        .is_some_and(|extension| {
+            matches!(
+                extension,
+                EcmaScriptExtension::Ts
+                    | EcmaScriptExtension::Tsx
+                    | EcmaScriptExtension::Dts
+                    | EcmaScriptExtension::Mts
+                    | EcmaScriptExtension::Dmts
+                    | EcmaScriptExtension::Cts
+                    | EcmaScriptExtension::Dcts
+                    | EcmaScriptExtension::Js
+                    | EcmaScriptExtension::Jsx
+                    | EcmaScriptExtension::Mjs
+                    | EcmaScriptExtension::Cjs
+            )
+        })
 }
 
 pub(super) fn module_file<'index, 'source>(

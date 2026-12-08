@@ -38,7 +38,19 @@ const TYPES_EXTENSIONS: [EcmaScriptExtension; 3] = [
 ];
 
 /// A package manifest as JSON.
-pub(crate) type Manifest = serde_json::Map<String, serde_json::Value>;
+#[derive(serde::Deserialize)]
+pub(crate) struct Manifest {
+    #[serde(rename = "type")]
+    pub(crate) module_type: Option<super::ModuleType>,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Manifest {
+    pub(crate) fn get(&self, key: &str) -> Option<&serde_json::Value> {
+        self.fields.get(key)
+    }
+}
 
 /// A manifest field TypeScript reads as a package file path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +97,12 @@ pub(crate) trait PackageFileFields {
 }
 
 impl PackageFileFields for Manifest {
+    fn string(&self, field: PackageFileField) -> Option<&str> {
+        self.fields.string(field)
+    }
+}
+
+impl PackageFileFields for serde_json::Map<String, serde_json::Value> {
     fn string(&self, field: PackageFileField) -> Option<&str> {
         self.get(field.name())?.as_str()
     }
@@ -991,6 +1009,34 @@ mod tests {
                     std::collections::BTreeSet::from([expected.clone()])
                 );
             }
+        }
+    }
+
+    #[test]
+    fn root_redirects_1738_use_the_manifest_loader() {
+        use super::Loader;
+        let paths = ["index.d.ts", "target/index.d.ts", "exact.d.ts"]
+            .map(|path| ProjectPath::new(path).expect("path"));
+        let sources = paths.each_ref().map(|path| PackageSource::new(path, ""));
+        let observed = super::written_file_candidates("target", Loader::CommonJs)
+            .into_iter()
+            .map(|path| (super::ObservationPath(path), None))
+            .collect();
+        let files = PackageFiles::from_sources(&sources, &[], Some(&observed));
+        for (kind, expected) in [("module", &paths[2]), ("commonjs", &paths[1])] {
+            let metadata = super::PackageMetadata::parse(&format!(
+                r#"{{"name":"fixture","version":"1.0.0","type":"{kind}","types":"index.d.ts","typesVersions":{{"*":{{"index.d.ts":["target","exact.d.ts"]}}}}}}"#
+            )).expect("metadata");
+            let super::Entry::File(entry) = files.unversioned_types(&metadata) else {
+                panic!("types entry")
+            };
+            assert_eq!(
+                files
+                    .versioned_types(&metadata, &entry, metadata.package_loader())
+                    .as_slice(),
+                std::slice::from_ref(expected),
+                "{kind}"
+            );
         }
     }
 

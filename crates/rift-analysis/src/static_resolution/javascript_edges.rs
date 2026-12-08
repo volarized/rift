@@ -1602,6 +1602,16 @@ impl<'source> Index<'source> {
         } else {
             self.javascript.typescript_loader(current)
         };
+        if !require
+            && EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+            && self.javascript.mode(current, work) == ModuleMode::Esm
+        {
+            let imported = javascript_exports::module_extension(&path)
+                .then(|| self.files.get(&path))
+                .flatten()?;
+            imported.document.placement.logical_identity(".")?;
+            return Some(imported);
+        }
         let imported = if declaration_only
             || (!require
                 && loader == Loader::Module

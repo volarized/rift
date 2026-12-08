@@ -18,8 +18,8 @@ use super::javascript_workspaces::WorkspacePackages;
 use super::{Binding, File, Index, StaticOccurrence, StaticReplay, StaticResolution, Target, Work};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{
-    Loader, Manifest, PackageFileField, PackageFileFields, PackageFiles, PackageImports,
-    ResolutionModes, manifest_directory, nested_runtime_candidates,
+    Loader, Manifest, ModuleType, PackageFileField, PackageFileFields, PackageFiles,
+    PackageImports, ResolutionModes, manifest_directory, nested_runtime_candidates,
 };
 
 /// A member site awaiting proof of its receiver's call-result assignment.
@@ -407,23 +407,11 @@ fn javascript_constructor_function(target: Target<'_>) -> bool {
 }
 
 fn package_mode(manifest: Option<&Manifest>) -> ModuleMode {
-    match manifest.map(|manifest| manifest.get("type")) {
-        Some(Some(value))
-            if value
-                .as_str()
-                .is_some_and(|value| EcmaScriptWellKnownName::Module.matches(value)) =>
-        {
-            ModuleMode::Esm
-        }
-        Some(Some(value))
-            if value
-                .as_str()
-                .is_some_and(|value| EcmaScriptWellKnownName::Commonjs.matches(value)) =>
-        {
-            ModuleMode::CommonJs
-        }
+    match manifest.map(|manifest| manifest.module_type) {
+        Some(Some(ModuleType::Module)) => ModuleMode::Esm,
+        Some(Some(ModuleType::CommonJs)) => ModuleMode::CommonJs,
         Some(None) => ModuleMode::NodeDefault,
-        Some(Some(_)) | None => ModuleMode::Unknown,
+        Some(Some(ModuleType::Other)) | None => ModuleMode::Unknown,
     }
 }
 

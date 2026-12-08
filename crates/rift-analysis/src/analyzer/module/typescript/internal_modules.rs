@@ -194,15 +194,8 @@ fn entry_imported_modules(
         pending.extend(files.versioned_type_roots(metadata, loader));
     }
     if let Entry::File(path) = files.unversioned_types(metadata) {
-        for loader in [Loader::Module, Loader::CommonJs] {
-            // Package-root redirects use the manifest loader; subpaths keep the importer mode.
-            let loader = if metadata.package_loader() == Loader::Module {
-                loader
-            } else {
-                Loader::CommonJs
-            };
-            pending.extend(files.versioned_types(metadata, &path, loader));
-        }
+        // Package-root redirects use the manifest loader; subpaths keep the importer mode.
+        pending.extend(files.versioned_types(metadata, &path, metadata.package_loader()));
         pending.push(path);
     }
     let mut reached = BTreeSet::new();
@@ -596,9 +589,9 @@ fn held_modules(prepared: &PreparedModule) -> BTreeMap<(String, String), Option<
 
 #[derive(Deserialize)]
 pub(super) struct NestedManifest {
-    name: Option<String>,
+    pub(super) name: Option<String>,
     #[serde(rename = "type")]
-    pub(super) module_type: Option<serde_json::Value>,
+    pub(super) module_type: Option<super::ModuleType>,
 }
 
 /// Directories below the package root whose own manifest names another package, or cannot

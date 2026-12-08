@@ -701,7 +701,7 @@ fn selected_source_is_valid(files: &PackageFiles<'_>, file: &SelectedFile<'_>) -
 /// Whether the selected package manifest permits `CommonJS` resolution of `.js` files.
 pub(crate) fn checked_commonjs_package(input: &ModulePlacementInput<'_>) -> bool {
     captured_metadata(input)
-        .is_some_and(|metadata| matches!(metadata.module_type.as_deref(), None | Some("commonjs")))
+        .is_some_and(|metadata| matches!(metadata.module_type, None | Some(ModuleType::CommonJs)))
 }
 
 #[derive(Default)]
@@ -714,13 +714,6 @@ pub(crate) struct JavaScriptModulePaths<'input> {
 pub(crate) fn checked_javascript_module_paths<'input>(
     input: &'input ModulePlacementInput<'_>,
 ) -> JavaScriptModulePaths<'input> {
-    #[derive(Deserialize)]
-    struct NestedMode {
-        name: Option<String>,
-        #[serde(rename = "type")]
-        module_type: Option<String>,
-    }
-
     let Some(metadata) = captured_metadata(input) else {
         return JavaScriptModulePaths::default();
     };
@@ -744,7 +737,7 @@ pub(crate) fn checked_javascript_module_paths<'input>(
             continue;
         };
         let mode = (source.text().len() <= input.syntax().source_bytes_max())
-            .then(|| serde_json::from_str::<NestedMode>(source.text()).ok())
+            .then(|| serde_json::from_str::<internal_modules::NestedManifest>(source.text()).ok())
             .flatten()
             .filter(|manifest| {
                 manifest
@@ -752,13 +745,13 @@ pub(crate) fn checked_javascript_module_paths<'input>(
                     .as_deref()
                     .is_none_or(|name| name == metadata.name)
             })
-            .map(|manifest| manifest.module_type.as_deref() == Some("module"));
+            .map(|manifest| manifest.module_type == Some(ModuleType::Module));
         scopes
             .entry(directory)
             .and_modify(|previous| *previous = None)
             .or_insert(mode);
     }
-    let root = metadata.module_type.as_deref() == Some("module");
+    let root = metadata.module_type == Some(ModuleType::Module);
     let mut paths = JavaScriptModulePaths::default();
     for source in input.files() {
         let path = source.path().as_str();
@@ -1328,6 +1321,17 @@ fn entry_target<'metadata>(
     }
 }
 
+/// The package manifest's module kind, decoded by every manifest reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) enum ModuleType {
+    #[serde(rename = "module")]
+    Module,
+    #[serde(rename = "commonjs")]
+    CommonJs,
+    #[serde(other)]
+    Other,
+}
+
 #[derive(Deserialize)]
 struct PackageMetadata {
     name: String,
@@ -1343,7 +1347,7 @@ struct PackageMetadata {
     #[serde(rename = "typesVersions")]
     types_versions: Option<serde_json::Value>,
     #[serde(rename = "type")]
-    module_type: Option<String>,
+    module_type: Option<ModuleType>,
 }
 
 impl PackageMetadata {
@@ -1358,11 +1362,7 @@ impl PackageMetadata {
     }
 
     fn package_loader(&self) -> Loader {
-        if self
-            .module_type
-            .as_deref()
-            .is_some_and(|value| rift_syntax::EcmaScriptWellKnownName::Module.matches(value))
-        {
+        if self.module_type == Some(ModuleType::Module) {
             Loader::Module
         } else {
             Loader::CommonJs

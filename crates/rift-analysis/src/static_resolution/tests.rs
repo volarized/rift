@@ -2185,11 +2185,23 @@ fn typescript_1738_esm_imports_and_reexports_keep_exact_runtime_files() {
 }
 
 #[test]
-fn typescript_1738_esm_rejects_an_extensionless_captured_file() {
-    let source = "import { run } from './tasks'; export function use() { run(); }";
-    let sources = [("main.mts", source), ("tasks", "export function run() {}")];
-    let mut parsed = parse_sources(&[("main.mts", source), ("tasks.js", sources[1].1)]);
-    parsed[1].0 = ProjectPath::new("tasks").expect("extensionless path");
+fn typescript_1738_importers_resolve_commonjs_extensionless_and_explicit_esm_files() {
+    let common = "import { run } from './tasks'; export function use() { run(); }";
+    let esm = "import { run } from './tasks.js'; export function use() { run(); }";
+    let body = "export function run() {}";
+    let sources = [
+        ("main.cts", common),
+        ("main.mts", esm),
+        ("tasks", body),
+        ("tasks.js", body),
+    ];
+    let mut parsed = parse_sources(&[
+        ("main.cts", common),
+        ("main.mts", esm),
+        ("tasks.js", body),
+        ("tasks.js", body),
+    ]);
+    parsed[2].0 = ProjectPath::new("tasks").expect("extensionless path");
     let result = resolution_from_parsed(
         "typescript",
         &sources,
@@ -2201,13 +2213,54 @@ fn typescript_1738_esm_rejects_an_extensionless_captured_file() {
         &parsed,
         &resolve_unshared,
     );
-    assert_eq!(calls(&result, "main.mts").count(), 0);
-    assert!(
-        !result
-            .occurrences
-            .iter()
-            .any(|edge| edge.role == ReferenceRole::Import)
+    for (from, expected) in [("main.cts", "tasks#run"), ("main.mts", "tasks.js#run")] {
+        let found = calls(&result, from).map(target).collect::<Vec<_>>();
+        assert_eq!(found.len(), 1, "{:?}", labelled(&result));
+        assert!(found[0].ends_with(expected), "{found:?}");
+    }
+}
+
+#[test]
+fn javascript_1738_esm_uses_explicit_files_among_extensionless_imports() {
+    let source = "import { run } from './tasks.js'; import { decoy } from './other'; export function use() { run(); decoy(); }";
+    let sources = [
+        ("main.js", source),
+        ("tasks.js", "export function run() {}"),
+        ("other", "export function decoy() {}"),
+        ("other.js", "export function decoy() {}"),
+        ("other/index.js", "export function decoy() {}"),
+    ];
+    let mut parsed = parse_sources(&[
+        sources[0],
+        sources[1],
+        ("other.js", sources[2].1),
+        sources[3],
+        sources[4],
+    ]);
+    parsed[2].0 = ProjectPath::new("other").expect("extensionless path");
+    let result = resolution_from_parsed(
+        "javascript",
+        &sources,
+        &[("package.json", r#"{"type":"module"}"#)],
+        WORK_MAX,
+        &parsed,
+        &resolve_unshared,
     );
+    let found = calls(&result, "main.js").map(target).collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "{:?}", labelled(&result));
+    assert!(found[0].ends_with("tasks.js#run"));
+    let common = resolution(
+        "javascript",
+        &[
+            ("main.cjs", "const run = require('./tasks').run; run();"),
+            ("tasks.js", "function run() {} module.exports = {run};"),
+        ],
+        &[("package.json", r#"{"type":"commonjs"}"#)],
+        WORK_MAX,
+    );
+    let found = calls(&common, "main.cjs").map(target).collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "{:?}", labelled(&common));
+    assert!(found[0].ends_with("tasks.js#run"));
 }
 
 #[test]

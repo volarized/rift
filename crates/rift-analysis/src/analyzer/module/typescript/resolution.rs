@@ -1,7 +1,10 @@
 //! TypeScript file lookup modes from captured compiler and package settings.
 
 use super::internal_modules::NestedManifest;
-use super::{Loader, folder_path, manifest_directory};
+use super::{
+    Exports, Loader, ModuleType, consumer_conditions, export_subpath_is_valid, folder_path,
+    manifest_directory,
+};
 use crate::PackageSource;
 use rift_syntax::{EcmaScriptExtension, EcmaScriptWellKnownName};
 use serde::Deserialize;
@@ -13,7 +16,7 @@ pub(crate) struct ResolutionModes {
     packages: BTreeMap<String, Loader>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CompilerOptions {
     module_resolution: Option<String>,
@@ -41,11 +44,18 @@ impl Config {
         path: &str,
         sources: &BTreeMap<&str, &str>,
         visiting: &mut BTreeSet<String>,
+        memo: &mut BTreeMap<String, Option<CompilerOptions>>,
     ) -> Option<CompilerOptions> {
         if visiting.len() >= 64 || !visiting.insert(path.to_owned()) {
             return None;
         }
-        let result = Self::read_options(path, sources, visiting);
+        let result = if let Some(options) = memo.get(path) {
+            options.clone()
+        } else {
+            let options = Self::read_options(path, sources, visiting, memo);
+            memo.insert(path.to_owned(), options.clone());
+            options
+        };
         visiting.remove(path);
         result
     }
@@ -54,6 +64,7 @@ impl Config {
         path: &str,
         sources: &BTreeMap<&str, &str>,
         visiting: &mut BTreeSet<String>,
+        memo: &mut BTreeMap<String, Option<CompilerOptions>>,
     ) -> Option<CompilerOptions> {
         // Read a value first so trailing commas in unselected fields are accepted too.
         let value: serde_json_lenient::Value =
@@ -68,7 +79,7 @@ impl Config {
         let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
         for base in inherited {
             if let Some(base) = config_path(directory, &base, sources)
-                && let Some(inherited) = Self::read(&base, sources, visiting)
+                && let Some(inherited) = Self::read(&base, sources, visiting, memo)
             {
                 options.merge(inherited);
             }
@@ -89,27 +100,118 @@ impl CompilerOptions {
     }
 }
 
+#[derive(Deserialize)]
+struct ConfigPackage {
+    tsconfig: Option<serde_json::Value>,
+    exports: Option<Exports>,
+}
+
+fn config_file(sources: &BTreeMap<&str, &str>, path: String) -> Option<String> {
+    if sources.contains_key(path.as_str()) {
+        Some(path)
+    } else if !path.ends_with(EcmaScriptExtension::Json.as_str()) {
+        let path = format!("{path}{}", EcmaScriptExtension::Json.as_str());
+        sources.contains_key(path.as_str()).then_some(path)
+    } else {
+        None
+    }
+}
+
 fn config_path(directory: &str, base: &str, sources: &BTreeMap<&str, &str>) -> Option<String> {
-    let file = |path: String| {
-        if sources.contains_key(path.as_str()) {
-            Some(path)
-        } else {
-            let path = format!("{path}{}", EcmaScriptExtension::Json.as_str());
-            sources.contains_key(path.as_str()).then_some(path)
-        }
+    if base.starts_with("./") || base.starts_with("../") {
+        return config_file(sources, folder_path(directory, base)?);
+    }
+    // getExtendsConfigPath uses nodeNextJsonConfigResolver: JSON with require/node conditions.
+    let split = if base.starts_with('@') {
+        base.find('/')
+            .and_then(|first| base[first + 1..].find('/').map(|next| first + 1 + next))
+    } else {
+        base.find('/')
     };
-    if base.starts_with('.') {
-        return file(folder_path(directory, base)?);
+    let (name, rest) = split.map_or((base, ""), |split| (&base[..split], &base[split + 1..]));
+    if name.is_empty() {
+        return None;
     }
     let mut directory = Some(directory);
     while let Some(folder) = directory {
-        let package = folder_path(folder, &format!("node_modules/{base}"))?;
-        if let Some(path) = file(package.clone()) {
-            return Some(path);
-        }
-        let path = format!("{package}/tsconfig.json");
-        if sources.contains_key(path.as_str()) {
-            return Some(path);
+        let package = folder_path(folder, &format!("node_modules/{name}"))?;
+        let manifest = sources
+            .get(format!("{package}/package.json").as_str())
+            .and_then(|text| serde_json::from_str::<ConfigPackage>(text).ok());
+        if let Some(exports) = manifest
+            .as_ref()
+            .and_then(|manifest| manifest.exports.as_ref())
+        {
+            let subpath = if rest.is_empty() {
+                ".".to_owned()
+            } else {
+                format!("./{rest}")
+            };
+            let exported = match exports {
+                Exports::Direct(path) if rest.is_empty() => Some((path.as_str(), None)),
+                Exports::Subpaths(_) => {
+                    exports
+                        .subpath_claim(&subpath)
+                        .and_then(|(target, capture)| {
+                            target
+                                .selected_target(
+                                    false,
+                                    consumer_conditions(
+                                        rift_syntax::EcmaScriptLanguage::TypeScript.as_str(),
+                                        Loader::CommonJs,
+                                    ),
+                                )
+                                .map(|path| (path, capture))
+                        })
+                }
+                Exports::Direct(_) => None,
+            };
+            if let Some((target, capture)) = exported {
+                let target = capture
+                    .map_or_else(|| target.to_owned(), |capture| target.replace('*', capture));
+                if target
+                    .strip_prefix("./")
+                    .is_some_and(export_subpath_is_valid)
+                    && target.ends_with(EcmaScriptExtension::Json.as_str())
+                {
+                    let path = folder_path(&package, &target)?;
+                    if path.starts_with(&format!("{package}/"))
+                        && sources.contains_key(path.as_str())
+                    {
+                        return Some(path);
+                    }
+                }
+            }
+        } else {
+            let candidate = if rest.is_empty() {
+                package.clone()
+            } else {
+                format!("{package}/{rest}")
+            };
+            if let Some(path) = config_file(sources, candidate.clone()) {
+                return Some(path);
+            }
+            let nested = (!rest.is_empty())
+                .then(|| {
+                    sources
+                        .get(format!("{candidate}/package.json").as_str())
+                        .and_then(|text| serde_json::from_str::<ConfigPackage>(text).ok())
+                })
+                .flatten();
+            let config = nested
+                .as_ref()
+                .or_else(|| rest.is_empty().then_some(manifest.as_ref()).flatten())
+                .and_then(|manifest| manifest.tsconfig.as_ref())
+                .and_then(serde_json::Value::as_str)
+                .filter(|path| !path.is_empty());
+            if let Some(config) = config
+                && let Some(path) = config_file(sources, folder_path(&candidate, config)?)
+            {
+                return Some(path);
+            }
+            if let Some(path) = config_file(sources, format!("{candidate}/tsconfig")) {
+                return Some(path);
+            }
         }
         directory = folder
             .rsplit_once('/')
@@ -131,19 +233,12 @@ impl ResolutionModes {
             let path = source.path().as_str();
             if let Some(directory) = manifest_directory(path) {
                 let module = serde_json::from_str::<NestedManifest>(source.text())
-                    .ok()
-                    .and_then(|manifest| manifest.module_type)
-                    .and_then(|value| {
-                        value
-                            .as_str()
-                            .map(|value| EcmaScriptWellKnownName::Module.matches(value))
-                    })
-                    .unwrap_or(false);
+                    .is_ok_and(|manifest| manifest.module_type == Some(ModuleType::Module));
                 modes.packages.insert(directory.to_owned(), loader(module));
             } else if let Some(directory) = path.strip_suffix("tsconfig.json")
                 && (directory.is_empty() || directory.ends_with('/'))
             {
-                let node = Config::read(path, &configs, &mut BTreeSet::new())
+                let node = Config::read(path, &configs, &mut BTreeSet::new(), &mut BTreeMap::new())
                     .and_then(|options| options.module_resolution.or(options.module))
                     .and_then(|value| EcmaScriptWellKnownName::parse(&value.to_ascii_lowercase()))
                     .is_some_and(|kind| {
@@ -220,6 +315,120 @@ mod tests {
     use super::{Loader, ResolutionModes};
     use crate::PackageSource;
     use rift_core::ProjectPath;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn extends_1738_cycle_merges_both_configs() {
+        let sources = std::collections::BTreeMap::from([
+            (
+                "a.json",
+                r#"{"extends":"./b.json","compilerOptions":{"module":"nodenext"}}"#,
+            ),
+            (
+                "b.json",
+                r#"{"extends":"./a.json","compilerOptions":{"moduleResolution":"node16"}}"#,
+            ),
+        ]);
+        let options = super::Config::read(
+            "a.json",
+            &sources,
+            &mut BTreeSet::new(),
+            &mut BTreeMap::new(),
+        )
+        .expect("cycle options");
+        assert_eq!(options.module.as_deref(), Some("nodenext"));
+        assert_eq!(options.module_resolution.as_deref(), Some("node16"));
+    }
+
+    #[test]
+    fn extends_1738_diamond_reuses_shared_options() {
+        let sources = std::collections::BTreeMap::from([
+            (
+                "tsconfig.json",
+                r#"{"extends":["./left.json","./right.json"]}"#,
+            ),
+            (
+                "left.json",
+                r#"{"extends":"./base.json","compilerOptions":{"module":"commonjs"}}"#,
+            ),
+            (
+                "right.json",
+                r#"{"extends":"./base.json","compilerOptions":{"module":"nodenext"}}"#,
+            ),
+            (
+                "base.json",
+                r#"{"compilerOptions":{"moduleResolution":"node16"}}"#,
+            ),
+        ]);
+        let mut memo = BTreeMap::new();
+        let options =
+            super::Config::read("tsconfig.json", &sources, &mut BTreeSet::new(), &mut memo)
+                .expect("diamond options");
+        assert_eq!(options.module.as_deref(), Some("nodenext"));
+        assert_eq!(options.module_resolution.as_deref(), Some("node16"));
+        assert_eq!(memo.len(), 4);
+    }
+
+    #[test]
+    fn extends_1738_reads_scoped_packages_and_parent_paths() {
+        for (extends, manifest, config) in [
+            (
+                "@scope/pkg",
+                r#"{"tsconfig":"configs/base.json"}"#,
+                "configs/base.json",
+            ),
+            (
+                "@scope/pkg",
+                r#"{"exports":{".":{"import":"./wrong.json","require":"./configs/base.json"}},"tsconfig":"wrong.json"}"#,
+                "configs/base.json",
+            ),
+            (
+                "@scope/pkg/base",
+                r#"{"exports":{"./*":"./configs/*.json"}}"#,
+                "configs/base.json",
+            ),
+            ("@scope/pkg", "{}", "tsconfig.json"),
+            ("../base", "{}", "unused.json"),
+        ] {
+            let files = [
+                ("package.json".to_owned(), r#"{"type":"module"}"#.to_owned()),
+                (
+                    "child/tsconfig.json".to_owned(),
+                    format!(r#"{{"extends":"{extends}"}}"#),
+                ),
+                (
+                    "base.json".to_owned(),
+                    r#"{"compilerOptions":{"moduleResolution":"nodenext"}}"#.to_owned(),
+                ),
+                (
+                    "node_modules/@scope/pkg/package.json".to_owned(),
+                    manifest.to_owned(),
+                ),
+                (
+                    format!("node_modules/@scope/pkg/{config}"),
+                    r#"{"compilerOptions":{"moduleResolution":"node16"}}"#.to_owned(),
+                ),
+                (
+                    "node_modules/@scope/pkg/wrong.json".to_owned(),
+                    r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#.to_owned(),
+                ),
+            ];
+            let paths = files
+                .each_ref()
+                .map(|(path, _)| ProjectPath::new(path).expect("path"));
+            let modes = ResolutionModes::captured(
+                paths
+                    .iter()
+                    .zip(&files)
+                    .map(|(path, (_, text))| PackageSource::new(path, text)),
+            );
+            assert_eq!(
+                modes.mode("child/main.ts"),
+                Loader::Module,
+                "{extends}: {manifest}"
+            );
+        }
+    }
 
     #[test]
     fn inherited_1738_jsonc_options_keep_typescript_precedence() {

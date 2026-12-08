@@ -92,11 +92,10 @@ pub(super) fn admits(
     observation: &ModuleObservation<'_>,
     implementation: &SelectedFile<'_>,
 ) -> bool {
-    metadata
-        .module_type
-        .as_deref()
-        .is_none_or(|value| EcmaScriptWellKnownName::Commonjs.matches(value))
-        && observation.export_conditions() == ["node", EcmaScriptWellKnownName::Require.as_str()]
+    matches!(
+        metadata.module_type,
+        None | Some(super::ModuleType::CommonJs)
+    ) && observation.export_conditions() == ["node", EcmaScriptWellKnownName::Require.as_str()]
         && !is_mjs(implementation.path)
         && entry_matches(files, metadata, observation)
 }
