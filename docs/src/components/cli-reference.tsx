@@ -112,8 +112,14 @@ function CliArguments({ arguments: listed }: { arguments: CliArgument[] }) {
 export function CliCommandView({ command }: { command: CliCommand }) {
   return (
     <div>
-      <p>{command.about}</p>
-      {command.long_about ? <p>{command.long_about}</p> : null}
+      <p>
+        <InlineCode text={command.about} />
+      </p>
+      {command.long_about ? (
+        <p>
+          <InlineCode text={command.long_about} />
+        </p>
+      ) : null}
       <pre>
         <code>{command.usage}</code>
       </pre>
