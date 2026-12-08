@@ -1385,16 +1385,16 @@ impl Report for IndexOutcome {
             && let Some(paths) = document["paths"].as_array_mut()
         {
             for (path, total) in paths.iter_mut().zip(info.row_totals()) {
-                path["bytes"] = total.bytes.into();
-                path["symbols"] = total.symbols.into();
-                path["edges"] = total.edges.into();
+                path["total_bytes"] = total.bytes.into();
+                path["total_symbols"] = total.symbols.into();
+                path["total_edges"] = total.edges.into();
             }
         }
         document
     }
 }
 
-/// Totals for a displayed subtree; absent receipts contribute zero without inventing counts.
+/// Totals for a displayed subtree; any unknown member keeps its column unknown.
 #[derive(Clone, Copy, Debug)]
 struct RowTotals {
     bytes: u64,
@@ -1404,9 +1404,9 @@ struct RowTotals {
 
 impl RowTotals {
     fn add(&mut self, other: Self) {
-        let sum = |left: Option<u64>, right: Option<u64>| match (left, right) {
-            (None, None) => None,
-            _ => Some(left.unwrap_or(0).saturating_add(right.unwrap_or(0))),
+        let sum = |left: Option<u64>, right: Option<u64>| {
+            left.zip(right)
+                .map(|(left, right)| left.saturating_add(right))
         };
         self.bytes = self.bytes.saturating_add(other.bytes);
         self.symbols = sum(self.symbols, other.symbols);
@@ -1422,18 +1422,19 @@ impl InfoReport {
         self.paths
             .iter()
             .map(|row| {
-                let name = row.name.as_deref()?;
-                let project = name
-                    .split_once(PROFILE_SEPARATOR)
-                    .map(|(project, _)| project);
-                project
-                    .filter(|project| !project.is_empty())
-                    .and_then(|project| {
-                        self.paths
-                            .iter()
-                            .position(|row| row.name.as_deref() == Some(project))
-                    })
-                    .or_else(|| self.paths.iter().position(|row| row.name.is_none()))
+                row.name.as_ref()?;
+                match &row.namespace {
+                    SymbolNamespace::NamedProfileLocal { project, .. } => {
+                        self.paths.iter().position(|row| {
+                            matches!(&row.namespace, SymbolNamespace::NamedLocal { name } if name == project)
+                                && row.name.is_some()
+                        })
+                    }
+                    SymbolNamespace::ProfileLocal { .. } | SymbolNamespace::NamedLocal { .. } => {
+                        self.paths.iter().position(|row| row.name.is_none())
+                    }
+                    _ => None,
+                }
             })
             .collect()
     }
@@ -1486,6 +1487,7 @@ impl InfoReport {
                 let row = &report.paths[index];
                 let last = position + 1 == children.len();
                 let label = match row.name.as_deref() {
+                    Some(name) if parent.is_none() => name.to_owned(),
                     Some(name) => format!(
                         "{prefix}{} {}",
                         if last { "└──" } else { "├──" },
@@ -2224,16 +2226,16 @@ mod tests {
         assert_eq!(
             printed(&info, terminal),
             [
-                "PATH              SIZE  SYMBOLS   EDGES  SYNC",
-                "/work/project  14.2 MB   19,438  42,522  idle",
-                "├── docs        2.1 MB    1,204   2,410  idle",
-                "└── tools       2.3 MB        \u{2014}       \u{2014}  preparing 512/2,944 files, 38 files/s, ~1m 04s",
+                "PATH              SIZE  SYMBOLS  EDGES  SYNC",
+                "/work/project  14.2 MB        \u{2014}      \u{2014}  idle",
+                "├── docs        2.1 MB    1,204  2,410  idle",
+                "└── tools       2.3 MB        \u{2014}      \u{2014}  preparing 512/2,944 files, 38 files/s, ~1m 04s",
             ]
         );
         assert_eq!(
             printed(&info, OutputStyle::plain()),
             [
-                "/work/project | 14.2 MB | 19438 symbols, 42522 edges",
+                "/work/project | 14.2 MB | totals unknown",
                 "|- docs | 2.1 MB | 1204 symbols, 2410 edges",
                 "|- tools | 2.3 MB | totals unknown | preparing 512/2944 files, 38 files/s, ~1m 04s",
             ]
@@ -2287,16 +2289,16 @@ mod tests {
         assert_eq!(
             printed(&info, terminal),
             [
-                "PATH              SIZE  SYMBOLS   EDGES  SYNC",
-                "/work/project  14.2 MB   49,534  11,722  assembling 2,944/2,944 files",
-                "├── docs        2.1 MB    1,204   2,410  idle",
-                "└── tools       2.3 MB      120       \u{2014}  preparing 512/2,944 files, 38 files/s, ~1m 04s",
+                "PATH              SIZE  SYMBOLS  EDGES  SYNC",
+                "/work/project  14.2 MB   49,534      \u{2014}  assembling 2,944/2,944 files",
+                "├── docs        2.1 MB    1,204  2,410  idle",
+                "└── tools       2.3 MB      120      \u{2014}  preparing 512/2,944 files, 38 files/s, ~1m 04s",
             ]
         );
         assert_eq!(
             printed(&info, OutputStyle::plain()),
             [
-                "/work/project | 14.2 MB | 49534 symbols, 11722 edges | assembling 2944/2944 files",
+                "/work/project | 14.2 MB | 49534 symbols, edges unknown | assembling 2944/2944 files",
                 "|- docs | 2.1 MB | 1204 symbols, 2410 edges",
                 "|- tools | 2.3 MB | 120 symbols, edges unknown | preparing 512/2944 files, 38 files/s, ~1m 04s",
             ]
@@ -2307,16 +2309,16 @@ mod tests {
     fn parent_rows_sum_their_own_indexes_and_all_descendants() {
         let mut root = served("project", 1_500_000_000, Some((151_711, 2_323)), None);
         root.name = None;
-        let info = super::InfoReport {
+        let mut info = super::InfoReport {
             bytes: 2_890_600_000,
             shared_index_bytes: None,
             syncing: false,
             paths: vec![
                 root,
-                served("cloud", 23_400_000, None, None),
+                served("cloud", 23_400_000, Some((0, 0)), None),
                 served("oss", 1_300_000_000, Some((300_152, 195_661)), None),
                 profile(Some("oss"), "dev", 40_200_000, Some((2_958, 14_167))),
-                profile(Some("oss"), "docs", 27_000_000, None),
+                profile(Some("oss"), "docs", 27_000_000, Some((0, 0))),
             ],
         };
         let totals = info.row_totals();
@@ -2339,6 +2341,13 @@ mod tests {
                 info.paths[leaf].counts()
             );
         }
+        info.paths[1].symbols = None;
+        info.paths[1].edges = None;
+        info.paths[4].symbols = None;
+        info.paths[4].edges = None;
+        let totals = info.row_totals();
+        assert_eq!((totals[0].symbols, totals[0].edges), (None, None));
+        assert_eq!((totals[2].symbols, totals[2].edges), (None, None));
         let outcome = IndexOutcome::Info(info);
         assert_eq!(
             printed(
@@ -2349,26 +2358,32 @@ mod tests {
                 }
             ),
             [
-                "PATH              SIZE  SYMBOLS    EDGES  SYNC",
-                "/work/project   2.8 GB  454,821  212,151  idle",
-                "├── cloud      23.4 MB        \u{2014}        \u{2014}  idle",
-                "└── oss         1.3 GB  303,110  209,828  idle",
-                "    ├── :dev   40.2 MB    2,958   14,167  idle",
-                "    └── :docs  27.0 MB        \u{2014}        \u{2014}  idle",
+                "PATH              SIZE  SYMBOLS   EDGES  SYNC",
+                "/work/project   2.9 GB        \u{2014}       \u{2014}  idle",
+                "├── cloud      23.4 MB        \u{2014}       \u{2014}  idle",
+                "└── oss         1.4 GB        \u{2014}       \u{2014}  idle",
+                "    ├── :dev   40.2 MB    2,958  14,167  idle",
+                "    └── :docs  27.0 MB        \u{2014}       \u{2014}  idle",
             ]
         );
         let document = outcome.json();
-        assert_eq!(document["paths"][0]["bytes"], 2_890_600_000_u64);
-        assert_eq!(document["paths"][0]["symbols"], 454_821);
-        assert_eq!(document["paths"][2]["edges"], 209_828);
+        assert_eq!(document["paths"][0]["bytes"], 1_500_000_000_u64);
+        assert_eq!(document["paths"][0]["symbols"], 151_711);
+        assert_eq!(document["paths"][2]["edges"], 195_661);
+        assert_eq!(document["paths"][0]["total_bytes"], 2_890_600_000_u64);
+        assert_eq!(
+            document["paths"][0]["total_symbols"],
+            serde_json::Value::Null
+        );
+        assert_eq!(document["paths"][2]["total_edges"], serde_json::Value::Null);
         assert_eq!(
             printed(&outcome, OutputStyle::plain())[0],
-            "/work/project | 2.8 GB | 454821 symbols, 212151 edges"
+            "/work/project | 2.8 GB | totals unknown"
         );
     }
 
     #[test]
-    fn subtree_counts_preserve_unknowns_and_sum_each_known_column_independently() {
+    fn subtree_counts_require_every_member_for_each_column() {
         let mut root = served("project", 1, None, None);
         root.name = None;
         let mut info = super::InfoReport {
@@ -2389,16 +2404,49 @@ mod tests {
         info.paths[1].edges = Some(7);
         assert_eq!(
             info.piped_lines()[0].render(OutputStyle::plain()),
-            "/work/project | 0.00 MB | symbols unknown, 7 edges"
+            "/work/project | 0.00 MB | totals unknown"
         );
         info.paths[2].symbols = Some(0);
         let totals = info.row_totals();
-        assert_eq!((totals[0].symbols, totals[0].edges), (Some(0), Some(7)));
-        assert_eq!((totals[1].symbols, totals[1].edges), (Some(0), Some(7)));
+        assert_eq!((totals[0].symbols, totals[0].edges), (None, None));
+        assert_eq!((totals[1].symbols, totals[1].edges), (None, None));
         assert_eq!((totals[2].symbols, totals[2].edges), (Some(0), None));
         assert_eq!(info.parents(), [None, Some(0), Some(1)]);
-        info.paths[2].name = Some(":docs".to_owned());
-        assert_eq!(info.parents(), [None, Some(0), Some(0)]);
+        info.paths[0].symbols = Some(5);
+        info.paths[1].symbols = Some(11);
+        let totals = info.row_totals();
+        assert_eq!((totals[0].symbols, totals[0].edges), (Some(16), None));
+        assert_eq!((totals[1].symbols, totals[1].edges), (Some(11), None));
+        let document = IndexOutcome::Info(info).json();
+        assert_eq!(document["paths"][0]["symbols"], 5);
+        assert_eq!(document["paths"][0]["total_symbols"], 16);
+        assert_eq!(document["paths"][0]["total_edges"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_profile_without_its_project_stays_a_root_with_its_full_name() {
+        let mut root = served("project", 10, Some((1, 2)), None);
+        root.name = None;
+        let info = super::InfoReport {
+            bytes: 30,
+            shared_index_bytes: None,
+            syncing: false,
+            paths: vec![root, profile(Some("oss"), "dev", 20, Some((3, 4)))],
+        };
+        assert_eq!(info.parents(), [None, None]);
+        assert_eq!(
+            info.tree_rows(),
+            [(0, "/work/project".to_owned()), (1, "oss:dev".to_owned())]
+        );
+        let totals = info.row_totals();
+        assert_eq!(
+            (totals[0].bytes, totals[0].symbols, totals[0].edges),
+            (10, Some(1), Some(2))
+        );
+        assert_eq!(
+            (totals[1].bytes, totals[1].symbols, totals[1].edges),
+            (20, Some(3), Some(4))
+        );
     }
 
     #[test]

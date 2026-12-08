@@ -1032,12 +1032,20 @@ pub(crate) fn size(bytes: u64) -> String {
     format!("0.{hundredths:02} MB")
 }
 
-/// A table size uses the existing decimal formatter with exactly one fraction digit.
+/// A table size rounded from bytes to exactly one decimal digit in decimal units.
 pub(crate) fn table_size(bytes: u64) -> String {
-    let rendered = size(bytes);
-    let (number, unit) = rendered.split_once(' ').expect("formatted size has a unit");
-    let (whole, fraction) = number.split_once('.').unwrap_or((number, "0"));
-    format!("{whole}.{} {unit}", &fraction[..1])
+    let mut divisor = 1_000_000_u64;
+    let mut unit = "MB";
+    for next in ["GB", "TB", "PB", "EB"] {
+        if bytes / divisor < 1000 {
+            break;
+        }
+        divisor *= 1000;
+        unit = next;
+    }
+    let tenths = bytes / (divisor / 10);
+    let rounded = tenths + u64::from(bytes % (divisor / 10) >= divisor / 20);
+    format!("{}.{} {unit}", rounded / 10, rounded % 10)
 }
 
 /// Rows of padded columns under a muted header, with no box drawing.
@@ -1655,6 +1663,9 @@ mod tests {
         assert!(plain.iter().all(|line| !line.ends_with(' ')));
         assert_eq!(super::table_size(0), "0.0 MB");
         assert_eq!(super::table_size(123_456), "0.1 MB");
+        assert_eq!(super::table_size(1_960_000_000), "2.0 GB");
+        assert_eq!(super::table_size(1_949_999_999), "1.9 GB");
+        assert_eq!(super::table_size(1_950_000_000), "2.0 GB");
     }
 
     #[test]

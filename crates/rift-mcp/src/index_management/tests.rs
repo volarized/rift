@@ -448,9 +448,6 @@ fn current_info_reads_own_sizes_for_projects_and_their_profiles() -> TestResult 
             edges: 195_661
         })
     );
-    // Child state is outside the parent's state folder, so summing these own sizes
-    // counts every index once even though the project folders are nested.
-    assert!(info.workspaces[0].bytes < info.workspaces[2].bytes + info.workspaces[3].bytes);
     assert_eq!(info.workspaces[1].bytes, 0);
     assert_eq!(info.workspaces[4].bytes, 0);
     Ok(())
