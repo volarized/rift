@@ -1884,7 +1884,8 @@ pub enum ReadWarning {
         /// What degraded: a resolver by its manager name, `cargo`, `uv`, `npm`, or `bun`, a
         /// standard library entry, `stdlib/rust`, `stdlib/node`, or `stdlib/python`, or the
         /// package manager whose held or requested entries left past the entry bound, such
-        /// as `pypi`.
+        /// as `pypi`, or `context` when the whole dependency context read failed and the
+        /// context holds no entry.
         #[schemars(length(max = 128))]
         resolver: String,
         /// What the resolver could not do - prose for a reader; nothing keys on it.
