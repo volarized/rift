@@ -167,7 +167,7 @@ impl<'source> Exports<'_, 'source> {
         {
             return declared_file(self.files, self.modes, &path, Spelling::Relative, loader)
                 .or_else(|| {
-                    (loader == Loader::Module)
+                    (loader == Loader::Module && module_extension(&path))
                         .then(|| self.files.get(&path))
                         .flatten()
                 });
@@ -203,6 +203,8 @@ impl<'source> Exports<'_, 'source> {
         } else {
             self.imported(from, module, work)
         };
+        let typescript =
+            EcmaScriptLanguage::TypeScript.matches(&from.document.facts.language().name);
         let from = from.document.path.as_str();
         let (name, _) = split_export_name(name, mode);
         if module.starts_with('#')
@@ -212,8 +214,14 @@ impl<'source> Exports<'_, 'source> {
             return imported;
         }
         let path = relative_path(from, module, work)?;
-        if mode != ModuleMode::CommonJs && self.modes.typescript_loader(from) == Loader::Module {
-            return self.files.get(&path).or(imported);
+        if typescript
+            && mode != ModuleMode::CommonJs
+            && self.modes.typescript_loader(from) == Loader::Module
+        {
+            return module_extension(&path)
+                .then(|| self.files.get(&path))
+                .flatten()
+                .or(imported);
         }
         module_file(self.files, self.modes, &path, false).or(imported)
     }
@@ -1223,6 +1231,13 @@ fn first_declared<'index, 'source>(
         }
     }
     None
+}
+
+/// Whether the written path has a supported module extension.
+pub(super) fn module_extension(path: &str) -> bool {
+    path.rfind('.')
+        .and_then(|start| EcmaScriptExtension::parse(&path[start..]))
+        .is_some_and(|extension| !matches!(extension, EcmaScriptExtension::Node))
 }
 
 pub(super) fn module_file<'index, 'source>(

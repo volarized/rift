@@ -1615,7 +1615,7 @@ impl<'source> Index<'source> {
                 loader,
             )
             .or_else(|| {
-                (loader == Loader::Module)
+                (loader == Loader::Module && javascript_exports::module_extension(&path))
                     .then(|| self.files.get(&path))
                     .flatten()
             })

@@ -480,6 +480,7 @@ impl<'input> PackageFiles<'input> {
         &self,
         metadata: &PackageMetadata,
         entry: &ProjectPath,
+        loader: Loader,
     ) -> Vec<ProjectPath> {
         let Some(versions) = metadata
             .types_versions
@@ -518,7 +519,7 @@ impl<'input> PackageFiles<'input> {
                     .find_map(|target| {
                         let candidates = written_file_candidates(
                             &normalized(&target.replace('*', matched))?,
-                            Loader::CommonJs,
+                            loader,
                         );
                         match self.first(candidates) {
                             Entry::File(path) => Some(path),
@@ -530,7 +531,11 @@ impl<'input> PackageFiles<'input> {
     }
 
     /// Each versioned subpath can be imported even when exports is not consulted.
-    pub(super) fn versioned_type_roots(&self, metadata: &PackageMetadata) -> BTreeSet<ProjectPath> {
+    pub(super) fn versioned_type_roots(
+        &self,
+        metadata: &PackageMetadata,
+        loader: Loader,
+    ) -> BTreeSet<ProjectPath> {
         let mut requests = BTreeSet::new();
         let mut roots = BTreeSet::new();
         if let Some(versions) = metadata
@@ -554,7 +559,7 @@ impl<'input> PackageFiles<'input> {
                         if !target.contains('*') {
                             if let Some(path) = normalized(target)
                                 && let Entry::File(path) =
-                                    self.first(written_file_candidates(&path, Loader::CommonJs))
+                                    self.first(written_file_candidates(&path, loader))
                             {
                                 roots.insert(path);
                                 break;
@@ -574,23 +579,14 @@ impl<'input> PackageFiles<'input> {
             requests
                 .into_iter()
                 .filter_map(|path| ProjectPath::new(path).ok())
-                .flat_map(|entry| self.versioned_types(metadata, &entry)),
+                .flat_map(|entry| self.versioned_types(metadata, &entry, loader)),
         );
         roots
     }
 
-    /// The package inventory includes entries reached by either supported consumer.
-    /// Each consumer probes the manifest with its own file lookup mode.
+    /// `CommonJS` candidates include every ESM candidate for this package inventory.
     pub(super) fn unversioned_types(&self, metadata: &PackageMetadata) -> Entry {
-        let mut entry = Entry::Absent;
-        for loader in [Loader::Module, Loader::CommonJs] {
-            match self.types_for_loader(metadata, loader) {
-                found @ Entry::File(_) => return found,
-                Entry::Unknown => entry = Entry::Unknown,
-                Entry::Absent => {}
-            }
-        }
-        entry
+        self.types_for_loader(metadata, Loader::CommonJs)
     }
 
     fn types_for_loader(&self, metadata: &PackageMetadata, loader: Loader) -> Entry {
@@ -963,6 +959,38 @@ mod tests {
                 expected,
                 "{written}"
             );
+        }
+    }
+
+    #[test]
+    fn versioned_types_1738_keep_the_importer_loader() {
+        use super::{Loader, PackageMetadata};
+        let paths =
+            ["target/index.d.ts", "exact.d.ts"].map(|path| ProjectPath::new(path).expect("path"));
+        let sources = paths.each_ref().map(|path| PackageSource::new(path, ""));
+        let observed = super::written_file_candidates("target", Loader::CommonJs)
+            .into_iter()
+            .map(|path| (super::ObservationPath(path), None))
+            .collect();
+        let files = PackageFiles::from_sources(&sources, &[], Some(&observed));
+        for mapping in [
+            r#""feature":["target","exact.d.ts"]"#,
+            r#""*":["target","exact.d.ts"]"#,
+        ] {
+            let metadata = PackageMetadata::parse(&format!(
+                r#"{{"name":"fixture","version":"1.0.0","type":"module","typesVersions":{{"*":{{{mapping}}}}}}}"#
+            )).expect("metadata");
+            let entry = ProjectPath::new("feature").expect("entry");
+            for (loader, expected) in [(Loader::Module, &paths[1]), (Loader::CommonJs, &paths[0])] {
+                assert_eq!(
+                    files.versioned_types(&metadata, &entry, loader).as_slice(),
+                    std::slice::from_ref(expected)
+                );
+                assert_eq!(
+                    files.versioned_type_roots(&metadata, loader),
+                    std::collections::BTreeSet::from([expected.clone()])
+                );
+            }
         }
     }
 

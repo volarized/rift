@@ -2160,6 +2160,108 @@ fn javascript_js_modules_follow_the_nearest_explicit_package_mode() {
 }
 
 #[test]
+fn typescript_1738_esm_imports_and_reexports_keep_exact_runtime_files() {
+    let source = "import { run } from './bridge.mjs'; export function use() { run(); }";
+    let result = resolution(
+        "typescript",
+        &[
+            ("main.mts", source),
+            ("bridge.mts", "export { run } from './tasks.js';"),
+            ("tasks.js", "export function run() {}"),
+            ("tasks/index.ts", "export function run() {}"),
+        ],
+        &[
+            ("tsconfig.json", r#"{"extends":"./base.json"}"#),
+            (
+                "base.json",
+                "{ // inherited mode\n \"compilerOptions\": {\"moduleResolution\": \"nodenext\",}, }",
+            ),
+        ],
+        WORK_MAX,
+    );
+    let found = calls(&result, "main.mts").collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "{:?}", labelled(&result));
+    assert!(target(found[0]).ends_with("tasks.js#run"));
+}
+
+#[test]
+fn typescript_1738_esm_rejects_an_extensionless_captured_file() {
+    let source = "import { run } from './tasks'; export function use() { run(); }";
+    let sources = [("main.mts", source), ("tasks", "export function run() {}")];
+    let mut parsed = parse_sources(&[("main.mts", source), ("tasks.js", sources[1].1)]);
+    parsed[1].0 = ProjectPath::new("tasks").expect("extensionless path");
+    let result = resolution_from_parsed(
+        "typescript",
+        &sources,
+        &[(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"moduleResolution":"node16"}}"#,
+        )],
+        WORK_MAX,
+        &parsed,
+        &resolve_unshared,
+    );
+    assert_eq!(calls(&result, "main.mts").count(), 0);
+    assert!(
+        !result
+            .occurrences
+            .iter()
+            .any(|edge| edge.role == ReferenceRole::Import)
+    );
+}
+
+#[test]
+fn typescript_1738_esm_private_imports_substitute_the_written_extension() {
+    let source = "import { run } from '#run'; export function use() { run(); }";
+    let result = resolution(
+        "typescript",
+        &[
+            ("main.mts", source),
+            ("tasks.ts", "export function run() {}"),
+            ("tasks/index.ts", "export function run() {}"),
+        ],
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"moduleResolution":"node16"}}"#,
+            ),
+            (
+                "package.json",
+                r##"{"name":"fixture","version":"1.0.0","type":"module","imports":{"#run":"./tasks.js"}}"##,
+            ),
+        ],
+        WORK_MAX,
+    );
+    let found = calls(&result, "main.mts").collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "{:?}", labelled(&result));
+    assert!(target(found[0]).ends_with("tasks.ts#run"));
+}
+
+#[test]
+fn javascript_1738_esm_reexports_keep_runtime_module_lookup() {
+    let source = "import { run } from './bridge.js'; export function use() { run(); }";
+    let result = resolution(
+        "javascript",
+        &[
+            ("main.js", source),
+            ("bridge.js", "export { run } from './tasks.js';"),
+            ("tasks.js", "export function run() {}"),
+        ],
+        &[
+            ("package.json", r#"{"type":"module"}"#),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"moduleResolution":"nodenext"}}"#,
+            ),
+        ],
+        WORK_MAX,
+    );
+    let found = calls(&result, "main.js").collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "{:?}", labelled(&result));
+    assert!(target(found[0]).ends_with("tasks.js#run"));
+}
+
+#[test]
 fn typescript_1738_relative_imports_use_the_compiler_and_importer_modes() {
     let source = "import { run } from './folder'; import { direct } from './file.mjs'; export function use() { run(); direct(); }";
     for (options, importer, package, expected_calls) in [
