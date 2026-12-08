@@ -4230,7 +4230,7 @@ dependencies = [
 
 [[package]]
 name = "rift"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "anstream",
  "anstyle",
@@ -4280,7 +4280,7 @@ dependencies = [
 
 [[package]]
 name = "rift-analysis"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "data-encoding",
  "flate2",
@@ -4318,7 +4318,7 @@ dependencies = [
 
 [[package]]
 name = "rift-cloud-client"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "anyhow",
  "axum",
@@ -4348,7 +4348,7 @@ dependencies = [
 
 [[package]]
 name = "rift-collect"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "lsp-types",
  "rift-core",
@@ -4367,7 +4367,7 @@ dependencies = [
 
 [[package]]
 name = "rift-core"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "get-size2",
  "jsonschema",
@@ -4380,13 +4380,14 @@ dependencies = [
  "serde_path_to_error",
  "sha2",
  "strum",
+ "tokio",
  "toml",
  "unicode-normalization",
 ]
 
 [[package]]
 name = "rift-dependency"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "ignore",
  "rift-core",
@@ -4400,7 +4401,7 @@ dependencies = [
 
 [[package]]
 name = "rift-error"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "rift-error-macros",
  "serde",
@@ -4408,11 +4409,11 @@ dependencies = [
 
 [[package]]
 name = "rift-error-macros"
-version = "0.0.120"
+version = "0.0.121"
 
 [[package]]
 name = "rift-history"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "data-encoding",
  "digest-io",
@@ -4426,7 +4427,7 @@ dependencies = [
 
 [[package]]
 name = "rift-history-store"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "rift-core",
  "rift-error",
@@ -4437,11 +4438,12 @@ dependencies = [
  "same-file",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
 name = "rift-index"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "async-trait",
  "data-encoding",
@@ -4475,7 +4477,7 @@ dependencies = [
 
 [[package]]
 name = "rift-lsp"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "globset",
  "lsp-types",
@@ -4492,7 +4494,7 @@ dependencies = [
 
 [[package]]
 name = "rift-mcp"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "axum",
  "data-encoding",
@@ -4542,7 +4544,7 @@ dependencies = [
 
 [[package]]
 name = "rift-protocol"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "get-size2",
  "jsonschema",
@@ -4563,7 +4565,7 @@ dependencies = [
 
 [[package]]
 name = "rift-provider"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "get-size2",
  "rift-core",
@@ -4575,7 +4577,7 @@ dependencies = [
 
 [[package]]
 name = "rift-ranking"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "data-encoding",
  "get-size2",
@@ -4590,7 +4592,7 @@ dependencies = [
 
 [[package]]
 name = "rift-schema-export"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "jsonschema",
  "rift-analysis",
@@ -4603,7 +4605,7 @@ dependencies = [
 
 [[package]]
 name = "rift-search"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "data-encoding",
  "oxrdf",
@@ -4628,7 +4630,7 @@ dependencies = [
 
 [[package]]
 name = "rift-server"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "chrono",
  "data-encoding",
@@ -4673,7 +4675,7 @@ dependencies = [
 
 [[package]]
 name = "rift-syntax"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "cpu-time",
  "get-size2",
@@ -4708,7 +4710,7 @@ dependencies = [
 
 [[package]]
 name = "rift-tracing"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "getrandom 0.4.3",
  "jiff 1.0.3",
@@ -4747,7 +4749,7 @@ dependencies = [
 
 [[package]]
 name = "rift-tracing-macros"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -7314,7 +7316,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.0.120"
+version = "0.0.121"
 dependencies = [
  "rift-error",
  "serde",

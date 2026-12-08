@@ -56,6 +56,8 @@ impl ServedSyncs {
             mode: request.mode,
             state: IndexJobState::Running,
             reached: Vec::new(),
+            files: 0,
+            files_total: 0,
             symbols: 0,
             edges: 0,
             pages: 0,
@@ -110,19 +112,7 @@ async fn run(
         IndexSyncMode::Initial => SyncMode::Initial,
         IndexSyncMode::Full => SyncMode::Full,
     };
-    let record = |progress: IndexProgress| {
-        let mut held = locked(&status);
-        let step = match progress {
-            IndexProgress::SourcePrepared => IndexSyncStep::SourcePrepared,
-            IndexProgress::DocumentationWritten { pages } => {
-                // A client draws the finished docs line as soon as it reads the step.
-                held.pages = pages;
-                IndexSyncStep::DocumentationWritten
-            }
-            IndexProgress::SourceIndexed => IndexSyncStep::SourceIndexed,
-        };
-        held.reached.push(step);
-    };
+    let record = |progress: IndexProgress| record_step(&mut locked(&status), progress);
     let result = server
         .sync_served(mode, request.max_revisions, &record)
         .await;
@@ -150,6 +140,33 @@ async fn run(
             });
         }
     }
+}
+
+/// Records `progress` in the running sync's `status`, with the counts it carries, so a
+/// client that reads the status while the rows are written shows them.
+fn record_step(status: &mut IndexSyncStatus, progress: IndexProgress) {
+    let step = match progress {
+        IndexProgress::Files { done, total } => {
+            status.files = done;
+            status.files_total = total;
+            return;
+        }
+        IndexProgress::SourcePrepared { symbols, edges } => {
+            status.symbols = symbols;
+            status.edges = edges;
+            // The write counts its own files from none.
+            status.files = 0;
+            status.files_total = 0;
+            IndexSyncStep::SourcePrepared
+        }
+        IndexProgress::DocumentationWritten { pages } => {
+            // A client draws the finished docs line as soon as it reads the step.
+            status.pages = pages;
+            IndexSyncStep::DocumentationWritten
+        }
+        IndexProgress::SourceIndexed => IndexSyncStep::SourceIndexed,
+    };
+    status.reached.push(step);
 }
 
 /// `POST /api/index/sync`: starts a sync unless one runs, and answers `202 Accepted` with
@@ -209,4 +226,86 @@ pub async fn read_index_sync(
     id: u64,
 ) -> Result<IndexSyncStatus, JobRequestFailure> {
     read_job(lock, INDEX_SYNC_PATH, id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use rift_protocol::lock::{IndexJobState, IndexSyncMode, IndexSyncStatus, IndexSyncStep};
+
+    use super::record_step;
+    use crate::index_management::IndexProgress;
+
+    fn running() -> IndexSyncStatus {
+        IndexSyncStatus {
+            id: 1,
+            mode: IndexSyncMode::Full,
+            state: IndexJobState::Running,
+            reached: Vec::new(),
+            files: 0,
+            files_total: 0,
+            symbols: 0,
+            edges: 0,
+            pages: 0,
+            revisions: 0,
+            failure: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_running_sync_reports_the_files_of_each_source_step() {
+        let mut status = running();
+        record_step(
+            &mut status,
+            IndexProgress::Files {
+                done: 512,
+                total: 2_944,
+            },
+        );
+        assert_eq!((status.files, status.files_total), (512, 2_944));
+        assert!(status.reached.is_empty());
+        record_step(
+            &mut status,
+            IndexProgress::SourcePrepared {
+                symbols: 9_412,
+                edges: 21_880,
+            },
+        );
+        assert_eq!((status.files, status.files_total), (0, 0));
+        record_step(
+            &mut status,
+            IndexProgress::Files {
+                done: 1_234,
+                total: 2_944,
+            },
+        );
+        assert_eq!(status.state, IndexJobState::Running);
+        assert_eq!(status.reached, [IndexSyncStep::SourcePrepared]);
+        assert_eq!((status.files, status.files_total), (1_234, 2_944));
+        let answered: IndexSyncStatus =
+            serde_json::from_value(serde_json::to_value(&status).expect("a status serializes"))
+                .expect("a status reads back");
+        assert_eq!((answered.files, answered.files_total), (1_234, 2_944));
+    }
+
+    #[test]
+    fn a_running_sync_reports_the_prepared_counts_before_it_ends() {
+        let mut status = running();
+        record_step(
+            &mut status,
+            IndexProgress::SourcePrepared {
+                symbols: 9_412,
+                edges: 21_880,
+            },
+        );
+        assert_eq!(status.state, IndexJobState::Running);
+        assert_eq!(status.reached, [IndexSyncStep::SourcePrepared]);
+        assert_eq!((status.symbols, status.edges), (9_412, 21_880));
+        record_step(
+            &mut status,
+            IndexProgress::DocumentationWritten { pages: 3 },
+        );
+        assert_eq!(status.pages, 3);
+        assert_eq!((status.symbols, status.edges), (9_412, 21_880));
+    }
 }

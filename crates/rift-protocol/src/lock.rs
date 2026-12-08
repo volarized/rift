@@ -188,6 +188,13 @@ pub struct IndexSyncStatus {
     pub state: IndexJobState,
     /// The steps the sync has passed, in order.
     pub reached: Vec<IndexSyncStep>,
+    /// Files the running source step finished: files prepared before `source_prepared`,
+    /// then files whose rows are written. The server **MAY** answer a value up to one
+    /// reading interval old.
+    pub files: u64,
+    /// Files the running source step covers: files the preparation selected, then files
+    /// the write covers; `0` while the step has not counted them.
+    pub files_total: u64,
     /// Symbols in the published index, once the sync succeeded.
     pub symbols: u64,
     /// Edges in the published index, once the sync succeeded.
