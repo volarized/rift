@@ -9353,6 +9353,61 @@ done
         Ok(())
     }
 
+    /// A current declaration only the broad phase matches still ranks before a history
+    /// hit the precise phase matches, and a path order puts history hits last.
+    #[tokio::test]
+    async fn history_hits_follow_broad_current_hits_and_every_path() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let (assembled, _) = removed_beacon_server(root).await?;
+        let server = assembled.supervised().await;
+        wait_for_complete_publication(&server).await?;
+        server.lexical_committed().await?;
+        let names = |answer: &SearchResult| {
+            answer
+                .results
+                .iter()
+                .map(|hit| match &hit.hit {
+                    rift_protocol::read::SearchHitTarget::Symbol { symbol } => {
+                        (symbol.name.clone(), hit.last_revision.is_some())
+                    }
+                    _ => (String::new(), hit.last_revision.is_some()),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Only the removed declaration holds both terms; the current one holds one.
+        let broad = searched(
+            &server,
+            json!({"query": "beacon vanished", "target": "symbol"}),
+        )
+        .await?;
+        assert_eq!(
+            names(&broad),
+            [
+                ("beacon_current".to_owned(), false),
+                ("beacon_vanished".to_owned(), true)
+            ],
+            "{broad:#?}"
+        );
+
+        // src/gone.rs sorts before src/lib.rs, yet the history hit stays last.
+        let by_path = searched(
+            &server,
+            json!({"query": "beacon", "target": "symbol", "order": "path"}),
+        )
+        .await?;
+        assert_eq!(
+            names(&by_path),
+            [
+                ("beacon_current".to_owned(), false),
+                ("beacon_vanished".to_owned(), true)
+            ],
+            "{by_path:#?}"
+        );
+        Ok(())
+    }
+
     /// One internal commit search for `beacon`.
     async fn beacon_commits(server: &RiftMcp) -> TestResult<SearchResult> {
         let params = serde_json::from_value(json!({"target": "commit", "query": "beacon"}))?;

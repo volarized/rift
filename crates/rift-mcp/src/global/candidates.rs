@@ -83,6 +83,7 @@ pub(crate) fn package_candidate_pool(
                 kind: RankingInputKind::Lexical,
                 order: project(captured.candidates.broad),
             }],
+            history: Vec::new(),
             warnings: captured.candidates.warnings,
         },
     }))
@@ -107,12 +108,14 @@ pub(crate) fn merge_candidate_pools(
     let mut payloads = BTreeMap::new();
     let mut precise = Vec::new();
     let mut broad = Vec::new();
+    let mut history = Vec::new();
     let mut warnings = Vec::new();
     for pool in pools {
         warnings.extend(pool.inputs.warnings.iter().cloned());
         for (inputs, destination) in [
             (&pool.inputs.precise, &mut precise),
             (&pool.inputs.broad, &mut broad),
+            (&pool.inputs.history, &mut history),
         ] {
             for input in inputs {
                 let mut order = Vec::with_capacity(input.order.len());
@@ -131,6 +134,13 @@ pub(crate) fn merge_candidate_pools(
     if ranked.len() < results_max {
         ranked.append_phase(
             fuse(&broad, weights, QueryPhase::Broad, results_max),
+            results_max,
+        );
+    }
+    // Rows only retained revisions hold take the slots both current phases left.
+    if ranked.len() < results_max && !history.is_empty() {
+        ranked.append_phase(
+            fuse(&history, weights, QueryPhase::Precise, results_max),
             results_max,
         );
     }

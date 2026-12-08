@@ -575,6 +575,8 @@ impl ReadService {
     /// whatever the store answered. The broad phase joins it only when the precise
     /// answer left the candidate pool short, and its identities append after the precise
     /// ones, so one index's widened hit can never displace another index's exact hit.
+    /// History rows join last, only when both current phases left the pool short, so a
+    /// hit of the served tree always ranks before a hit only retained revisions hold.
     ///
     /// Every input is screened by the request's own `paths` and `target` filters before
     /// it is fused, so a candidate the request cannot answer never occupies a slot in the
@@ -632,7 +634,6 @@ impl ReadService {
                 { identifier_input(index, matcher, root, query, sources, fetch_limit) }
             )?];
             inputs.extend(store.precise().iter().cloned());
-            inputs.extend(store.history_input());
             let screened = screen.projected(&inputs, query, QueryPhase::Precise)?;
             let mut ranked = rift_tracing::traced!(
                 component = "search",
@@ -651,6 +652,19 @@ impl ReadService {
                     { fuse(&screened, store.weights(), QueryPhase::Broad, fetch_limit) }
                 );
                 ranked.append_phase(broad, fetch_limit);
+            }
+            // History is the last phase: it takes only the slots both current phases left.
+            if ranked.len() < fetch_limit
+                && let Some(history) = store.history_input()
+            {
+                let screened = screen.projected(&[history], query, QueryPhase::Precise)?;
+                let history = rift_tracing::traced!(
+                    component = "search",
+                    operation = "search.fusion",
+                    phase = "history",
+                    { fuse(&screened, store.weights(), QueryPhase::Precise, fetch_limit) }
+                );
+                ranked.append_phase(history, fetch_limit);
             }
             let ranked = screen.with_body_matches(ranked, fetch_limit);
             rift_tracing::traced!(component = "search", operation = "search.hit_resolution", {
@@ -1918,7 +1932,12 @@ pub(crate) fn order_hits(results: &mut [SearchHit], order: ResultOrder) {
 }
 
 pub(crate) fn hit_ordering(left: &SearchHit, right: &SearchHit, order: ResultOrder) -> Ordering {
-    match order {
+    // A hit only retained revisions hold follows every hit of the served tree in each order.
+    let history = left
+        .last_revision
+        .is_some()
+        .cmp(&right.last_revision.is_some());
+    history.then_with(|| match order {
         ResultOrder::Relevance => right
             .score
             .partial_cmp(&left.score)
@@ -1932,7 +1951,7 @@ pub(crate) fn hit_ordering(left: &SearchHit, right: &SearchHit, order: ResultOrd
             .then_with(|| left.unit.cmp(&right.unit))
             .then_with(|| hit_identity(left).cmp(hit_identity(right))),
         ResultOrder::Identity => hit_identity(left).cmp(hit_identity(right)),
-    }
+    })
 }
 
 /// The wire identity `order_hits` breaks a `relevance` or `path` tie on.

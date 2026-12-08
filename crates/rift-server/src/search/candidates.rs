@@ -39,6 +39,9 @@ pub struct SearchCandidateInputs {
     pub precise: Vec<SearchCandidateInput>,
     /// Widened query input orders.
     pub broad: Vec<SearchCandidateInput>,
+    /// Orders of rows only retained revisions hold. They rank after both current phases.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<SearchCandidateInput>,
     /// Refusals and cuts recorded by this publication.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReadWarning>,
@@ -142,7 +145,6 @@ impl ReadService {
             fetch_limit,
         )?];
         precise.extend(store.precise().iter().cloned());
-        precise.extend(store.history_input());
         let criteria = SearchCriteria {
             query: &query,
             target: params.target,
@@ -161,6 +163,14 @@ impl ReadService {
             store.broad(),
             &query,
             QueryPhase::Broad,
+            criteria,
+            &mut answer.warnings,
+        )?;
+        answer.history = projected_inputs(
+            &screen,
+            &store.history_input().into_iter().collect::<Vec<_>>(),
+            &query,
+            QueryPhase::Precise,
             criteria,
             &mut answer.warnings,
         )?;
