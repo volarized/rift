@@ -372,3 +372,86 @@ fn current_info_lists_the_project_and_its_registered_projects_by_name_without_wo
     assert!(all.contains(&(registered, None)), "{all:?}");
     Ok(())
 }
+
+#[test]
+fn current_info_reads_own_sizes_for_projects_and_their_profiles() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    for folder in ["cloud", "oss/dev", "oss/docs"] {
+        fs::create_dir_all(root.join(folder))?;
+    }
+    fs::write(
+        root.join("rift.toml"),
+        "[projects]\noss = 'oss'\n[profiles.cloud]\nroot = 'cloud'\n",
+    )?;
+    fs::write(
+        root.join("oss/rift.toml"),
+        "[profiles.dev]\nroot = 'dev'\n[profiles.docs]\nroot = 'docs'\n",
+    )?;
+    for (folder, symbols, edges) in [
+        ("", 151_711, 2_323),
+        ("oss", 300_152, 195_661),
+        ("oss/dev", 2_958, 14_167),
+    ] {
+        let state = state::state_directory(&root.join(folder))?;
+        fs::create_dir_all(&state)?;
+        fs::write(rift_index::DatabaseName::Index.path(&state), b"index")?;
+        state::write_counts(
+            &state,
+            &super::IndexCounts {
+                revision: "fixture".to_owned(),
+                symbols,
+                edges,
+            },
+        )?;
+    }
+    let info = super::current_info(root, None)?;
+    let names: Vec<_> = info
+        .workspaces
+        .iter()
+        .map(|row| row.name.as_deref())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            None,
+            Some(":cloud"),
+            Some("oss"),
+            Some("oss:dev"),
+            Some("oss:docs")
+        ]
+    );
+    for row in &info.workspaces {
+        let state = row.root.join(".rift");
+        assert_eq!(
+            row.bytes,
+            if state.exists() {
+                files_bytes(&state)?
+            } else {
+                0
+            }
+        );
+    }
+    assert_eq!(
+        info.workspaces[0].counts,
+        Some(super::IndexCounts {
+            revision: "fixture".to_owned(),
+            symbols: 151_711,
+            edges: 2_323
+        })
+    );
+    assert_eq!(
+        info.workspaces[2].counts,
+        Some(super::IndexCounts {
+            revision: "fixture".to_owned(),
+            symbols: 300_152,
+            edges: 195_661
+        })
+    );
+    // Child state is outside the parent's state folder, so summing these own sizes
+    // counts every index once even though the project folders are nested.
+    assert!(info.workspaces[0].bytes < info.workspaces[2].bytes + info.workspaces[3].bytes);
+    assert_eq!(info.workspaces[1].bytes, 0);
+    assert_eq!(info.workspaces[4].bytes, 0);
+    Ok(())
+}

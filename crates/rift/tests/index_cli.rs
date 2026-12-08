@@ -266,6 +266,23 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
         .map(|row| row["name"].as_str())
         .collect();
     assert_eq!(names, [None, Some("alpha"), Some("beta")], "{current}");
+    assert_eq!(current["paths"][0]["symbols"], 23, "{current}");
+    assert_eq!(current["paths"][0]["edges"], 46, "{current}");
+    assert_eq!(
+        current["paths"][0]["bytes"].as_u64(),
+        Some(bytes),
+        "{current}"
+    );
+    for (row, (_, bytes, symbols)) in current["paths"]
+        .as_array()
+        .ok_or("project rows")?
+        .iter()
+        .skip(1)
+        .zip(expected.iter().skip(1))
+    {
+        assert_eq!(row["bytes"].as_u64(), Some(*bytes), "{current}");
+        assert_eq!(row["symbols"].as_u64(), Some(*symbols), "{current}");
+    }
     assert!(current.get("shared_index_bytes").is_none(), "{current}");
     let table = String::from_utf8(rift(&root, home.path(), &["index", "info"])?.stdout)?;
     assert!(!table.contains(" paths, index sync "), "{table}");
@@ -335,9 +352,9 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
     let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
     let rows = info["paths"].as_array().ok_or("project rows")?;
     assert_eq!(rows.len(), 3, "{info}");
-    for (row, symbols) in rows.iter().zip([5, 7, 11]) {
+    for (row, (symbols, edges)) in rows.iter().zip([(48_222, 9_336), (7, 14), (48_210, 9_312)]) {
         assert_eq!(row["symbols"], symbols, "{info}");
-        assert_eq!(row["edges"], symbols * 2, "{info}");
+        assert_eq!(row["edges"], edges, "{info}");
     }
     assert_eq!(
         rows[2]["syncing"], true,
@@ -358,7 +375,7 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
         "{table}"
     );
     assert!(
-        table.lines().any(|line| line.contains("|- beta")
+        table.lines().any(|line| line.contains("└── beta")
             && line.contains("48,210")
             && line.contains("9,312")),
         "the counts so far replace the published ones while the row indexes: {table}"
@@ -398,7 +415,7 @@ fn info_reads_the_project_that_holds_the_current_folder() -> TestResult {
     };
     let path = |folder: &Path| folder.to_string_lossy().into_owned();
     let current = [
-        (path(&root), None, Some(5)),
+        (path(&root), None, Some(12)),
         (path(&alpha), Some("alpha".to_owned()), Some(7)),
     ];
     assert_eq!(
