@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rift_error::{RiftError, errors};
-use rift_mcp::index_management::{self, IndexInfo, IndexProgress, SyncMode};
+use rift_mcp::index_management::{self, IndexInfo, IndexProgress, IndexScope, SyncMode};
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_protocol::lock::{
     IndexPhase, IndexSyncMode, IndexSyncRequest, IndexSyncState, IndexSyncStatus, IndexSyncStep,
@@ -21,6 +21,14 @@ use crate::style::{
 };
 
 const SYNC_REVISIONS_DEFAULT: u64 = 3;
+
+/// Which indexes an index command acts on: the current project's own by default.
+#[derive(Clone, Copy, Debug, clap::Args)]
+pub(super) struct IndexSelection {
+    /// Also include every registered project and its profiles.
+    #[arg(long)]
+    all: bool,
+}
 
 #[derive(Debug, clap::Subcommand)]
 pub(super) enum IndexCommand {
@@ -44,6 +52,8 @@ pub(super) enum IndexCommand {
         /// Run the sync in a detached process.
         #[arg(long)]
         background: bool,
+        #[command(flatten)]
+        selection: IndexSelection,
     },
     /// Remove indexed Git revisions outside the retained windows.
     Prune {
@@ -104,6 +114,208 @@ pub(super) enum IndexOutcome {
     },
     /// Sizes, totals, and sync status of the listed project folders' indexes.
     Info(InfoReport),
+    /// A sync of the current project and every index it serves, one entry per index.
+    SyncedAll(SyncReport),
+}
+
+/// `rift index sync --all`: each index's own outcome and the totals of those that synced.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub(super) struct SyncReport {
+    indexes: Vec<SyncedIndex>,
+    symbols: u64,
+    edges: u64,
+    pages: u64,
+    revisions: u64,
+    /// Indexes whose sync failed.
+    failed: usize,
+    #[serde(skip)]
+    elapsed: Duration,
+}
+
+/// One index of `rift index sync --all`.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+struct SyncedIndex {
+    /// The registered project the index belongs to; absent for the current project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    /// The profile the index serves; absent for a project's own index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    path: std::path::PathBuf,
+    #[serde(flatten)]
+    result: SyncEntry,
+    #[serde(skip)]
+    label: String,
+}
+
+/// What the sync of one index ended with.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum SyncEntry {
+    Synced {
+        symbols: u64,
+        edges: u64,
+        pages: u64,
+        revisions: u64,
+    },
+    Launched {
+        pid: u32,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+impl SyncedIndex {
+    fn read(
+        scope: &IndexScope,
+        path: std::path::PathBuf,
+        outcome: Result<IndexOutcome, RiftError>,
+    ) -> Self {
+        let result = match outcome {
+            Ok(IndexOutcome::Synced {
+                symbols,
+                edges,
+                pages,
+                revisions,
+                ..
+            }) => SyncEntry::Synced {
+                symbols,
+                edges,
+                pages,
+                revisions,
+            },
+            Ok(IndexOutcome::Launched { pid, .. }) => SyncEntry::Launched { pid },
+            Ok(other) => SyncEntry::Failed {
+                error: format!("unexpected sync outcome {other:?}"),
+            },
+            Err(error) => SyncEntry::Failed {
+                error: error.to_string(),
+            },
+        };
+        Self {
+            project: scope.project().map(str::to_owned),
+            profile: scope.profile().map(str::to_owned),
+            path,
+            result,
+            label: scope.to_string(),
+        }
+    }
+}
+
+impl SyncReport {
+    fn read(indexes: Vec<SyncedIndex>, elapsed: Duration) -> Self {
+        let mut report = Self {
+            indexes: Vec::new(),
+            symbols: 0,
+            edges: 0,
+            pages: 0,
+            revisions: 0,
+            failed: 0,
+            elapsed,
+        };
+        for index in &indexes {
+            match &index.result {
+                SyncEntry::Synced {
+                    symbols,
+                    edges,
+                    pages,
+                    revisions,
+                } => {
+                    report.symbols = report.symbols.saturating_add(*symbols);
+                    report.edges = report.edges.saturating_add(*edges);
+                    report.pages = report.pages.saturating_add(*pages);
+                    report.revisions = report.revisions.saturating_add(*revisions);
+                }
+                SyncEntry::Launched { .. } => {}
+                SyncEntry::Failed { .. } => report.failed += 1,
+            }
+        }
+        report.indexes = indexes;
+        report
+    }
+
+    /// The error naming each index whose sync failed, when any did.
+    fn failure(&self) -> Option<RiftError> {
+        let failed: Vec<_> = self
+            .indexes
+            .iter()
+            .filter_map(|index| match &index.result {
+                SyncEntry::Failed { error } => Some(format!("{}: {error}", index.label)),
+                _ => None,
+            })
+            .collect();
+        (!failed.is_empty()).then(|| {
+            errors::cli::index_sync_incomplete()
+                .failed(failed.len().to_string())
+                .total(self.indexes.len().to_string())
+                .detail(failed.join("; "))
+                .error()
+        })
+    }
+
+    fn lines(&self) -> Vec<StatusLine> {
+        let mut lines: Vec<_> = self
+            .indexes
+            .iter()
+            .map(|index| match &index.result {
+                SyncEntry::Synced {
+                    symbols,
+                    edges,
+                    revisions,
+                    ..
+                } => StatusLine::new(Glyph::Ok)
+                    .value(index.label.clone())
+                    .text(": ")
+                    .value(counted(*symbols, "symbol", "symbols"))
+                    .text(", ")
+                    .value(counted(*edges, "edge", "edges"))
+                    .text(", ")
+                    .value(counted(*revisions, "Git revision", "Git revisions"))
+                    .text("."),
+                SyncEntry::Launched { pid } => StatusLine::new(Glyph::Start)
+                    .value(index.label.clone())
+                    .text(": started (pid ")
+                    .value(pid.to_string())
+                    .text(")."),
+                SyncEntry::Failed { error } => StatusLine::new(Glyph::Error)
+                    .value(index.label.clone())
+                    .text(": ")
+                    .text(error.clone()),
+            })
+            .collect();
+        let total = self.indexes.len();
+        let line = StatusLine::new(if self.failed == 0 {
+            Glyph::Ok
+        } else {
+            Glyph::Warn
+        })
+        .text("Indexed ")
+        .value(counted(self.symbols, "symbol", "symbols"))
+        .text(", ")
+        .value(counted(self.edges, "edge", "edges"))
+        .text(" in ")
+        .value(counted(
+            u64::try_from(total - self.failed).unwrap_or(u64::MAX),
+            "index",
+            "indexes",
+        ))
+        .text(". Analyzed ")
+        .value(counted(self.revisions, "Git revision", "Git revisions"))
+        .text(".");
+        let line = if self.failed == 0 {
+            line
+        } else {
+            line.text(" ")
+                .value(format!("{} of {total}", self.failed))
+                .text(" failed.")
+        };
+        lines.push(
+            line.text(" ")
+                .styled(Role::Muted, format!("({:.1}s)", self.elapsed.as_secs_f64())),
+        );
+        lines
+    }
 }
 
 /// `rift index info` as its lines and its JSON document read it.
@@ -179,54 +391,17 @@ pub(super) async fn run(
             full,
             max_revisions,
             background,
+            selection,
         } => {
             let mode = if full {
                 SyncMode::Full
             } else {
                 SyncMode::Initial
             };
-            if let Some(lock) = rift_mcp::read_serving(root) {
-                let request = IndexSyncRequest {
-                    mode: if full {
-                        IndexSyncMode::Full
-                    } else {
-                        IndexSyncMode::Initial
-                    },
-                    max_revisions,
-                };
-                return served_sync(&lock, request, background, output).await;
+            if selection.all {
+                return sync_all(mode, max_revisions, background, output, readings).await;
             }
-            if background {
-                return super::update::run_blocking(move || {
-                    index_management::spawn_sync(root, mode, max_revisions)
-                })
-                .await
-                .map(|pid| IndexOutcome::Launched { pid, served: false })
-                .map_err(|error| served_refusal(root, error));
-            }
-            let started = Instant::now();
-            let progress = Arc::new(SyncProgress::new(*output, readings));
-            let ticker = progress.tick_every(READING_INTERVAL);
-            let report = |stage| progress.report(stage);
-            let result = Box::pin(index_management::sync(
-                root,
-                super::BUILD_CHECKOUT,
-                mode,
-                max_revisions,
-                &report,
-            ))
-            .await;
-            ticker.abort();
-            let result = result.map_err(|error| served_refusal(root, error))?;
-            let revisions = u64::try_from(result.revisions_written).unwrap_or(u64::MAX);
-            let pages = progress.finish();
-            Ok(IndexOutcome::Synced {
-                symbols: result.counts.symbols,
-                edges: result.counts.edges,
-                pages,
-                revisions,
-                elapsed: started.elapsed(),
-            })
+            sync_index(root, mode, max_revisions, background, output, readings).await
         }
         IndexCommand::Prune { all, revisions } => {
             debug_assert!(all);
@@ -251,6 +426,118 @@ pub(super) async fn run(
         }
         IndexCommand::Info { all } => info_report(all).await.map(IndexOutcome::Info),
     }
+}
+
+/// Syncs the index at `root`: in the server that serves it, else in this process.
+async fn sync_index(
+    root: &Path,
+    mode: SyncMode,
+    max_revisions: u64,
+    background: bool,
+    output: &Output,
+    readings: Option<Readings>,
+) -> Result<IndexOutcome, RiftError> {
+    if let Some(lock) = rift_mcp::read_serving(root) {
+        let request = IndexSyncRequest {
+            mode: match mode {
+                SyncMode::Full => IndexSyncMode::Full,
+                SyncMode::Initial => IndexSyncMode::Initial,
+            },
+            max_revisions,
+        };
+        return served_sync(&lock, request, background, output).await;
+    }
+    if background {
+        let launch = root.to_path_buf();
+        return super::update::run_blocking(move || {
+            index_management::spawn_sync(&launch, mode, max_revisions)
+        })
+        .await
+        .map(|pid| IndexOutcome::Launched { pid, served: false })
+        .map_err(|error| served_refusal(root, error));
+    }
+    let started = Instant::now();
+    let progress = Arc::new(SyncProgress::new(*output, readings));
+    let ticker = progress.tick_every(READING_INTERVAL);
+    let report = |stage| progress.report(stage);
+    let result = Box::pin(index_management::sync(
+        root,
+        super::BUILD_CHECKOUT,
+        mode,
+        max_revisions,
+        &report,
+    ))
+    .await;
+    ticker.abort();
+    let result = result.map_err(|error| served_refusal(root, error))?;
+    let revisions = u64::try_from(result.revisions_written).unwrap_or(u64::MAX);
+    let pages = progress.finish();
+    Ok(IndexOutcome::Synced {
+        symbols: result.counts.symbols,
+        edges: result.counts.edges,
+        pages,
+        revisions,
+        elapsed: started.elapsed(),
+    })
+}
+
+/// Syncs the current project and every index it serves, one after another so one sync
+/// holds memory at a time. A failed index leaves the others to sync; the outcome is
+/// printed whole before the error that names each failed index.
+async fn sync_all(
+    mode: SyncMode,
+    max_revisions: u64,
+    background: bool,
+    output: &Output,
+    readings: Option<Readings>,
+) -> Result<IndexOutcome, RiftError> {
+    let started = Instant::now();
+    let home = std::env::home_dir();
+    let indexes = super::update::run_blocking(move || {
+        index_management::served_indexes(&project_root(Path::new(".")), home.as_deref())
+    })
+    .await?;
+    let shows =
+        output.stderr.format == Format::Human && output.stderr.verbosity != Verbosity::Quiet;
+    let mut synced = Vec::with_capacity(indexes.len());
+    for (scope, path) in indexes {
+        if shows {
+            let line = StatusLine::new(Glyph::Data)
+                .text("index ")
+                .value(scope.to_string());
+            let prefix = if output.stderr.redraw {
+                String::new()
+            } else {
+                log_prefix()
+            };
+            output.write_text(
+                Stream::Stderr,
+                &format!("{prefix}{}\n", line.render(output.stderr)),
+            );
+        }
+        let root = if scope == IndexScope::Current {
+            Path::new(".")
+        } else {
+            path.as_path()
+        };
+        let outcome = Box::pin(sync_index(
+            root,
+            mode,
+            max_revisions,
+            background,
+            output,
+            readings.clone(),
+        ))
+        .await;
+        synced.push(SyncedIndex::read(&scope, path, outcome));
+    }
+    let report = SyncReport::read(synced, started.elapsed());
+    if let Some(failure) = report.failure() {
+        let outcome = IndexOutcome::SyncedAll(report);
+        output.report("index sync", &outcome);
+        return Err(failure);
+    }
+    Ok(IndexOutcome::SyncedAll(report))
 }
 
 /// Reads disk receipts, then takes one bounded status snapshot per live project. The
@@ -450,6 +737,16 @@ struct Counts {
 }
 
 impl Counts {
+    /// The counts added after `baseline`.
+    const fn since(self, baseline: Self) -> Self {
+        Self {
+            symbols: self.symbols.saturating_sub(baseline.symbols),
+            edges: self.edges.saturating_sub(baseline.edges),
+            pages: self.pages.saturating_sub(baseline.pages),
+            revisions: self.revisions.saturating_sub(baseline.revisions),
+        }
+    }
+
     fn read(readings: Option<&Readings>) -> Self {
         let Some(readings) = readings else {
             return Self::default();
@@ -507,6 +804,9 @@ struct SyncProgress {
     /// The counts the serving server reported, read in place of `readings` when the sync
     /// runs in that server.
     served: Mutex<Option<Counts>>,
+    /// The process counters when this sync started: an earlier sync in this process
+    /// already counted them.
+    baseline: Counts,
     drawn: Option<(MultiProgress, [ProgressBar; 3])>,
     states: Mutex<[StageState; 3]>,
 }
@@ -536,10 +836,12 @@ impl SyncProgress {
             });
             (terminal, bars)
         });
+        let baseline = Counts::read(readings.as_ref());
         Self {
             output,
             readings,
             served: Mutex::new(None),
+            baseline,
             drawn,
             states: Mutex::new(states),
         }
@@ -549,7 +851,7 @@ impl SyncProgress {
     /// process's readings.
     fn counts(&self) -> Counts {
         let served = *self.served.lock().unwrap_or_else(PoisonError::into_inner);
-        served.unwrap_or_else(|| Counts::read(self.readings.as_ref()))
+        served.unwrap_or_else(|| Counts::read(self.readings.as_ref()).since(self.baseline))
     }
 
     /// Takes the serving server's counts and reports each step it passed after the first
@@ -767,6 +1069,7 @@ impl Report for IndexOutcome {
                 vec![reclaimed(line, *bytes_before, *bytes_after)]
             }
             Self::Info(info) => info_lines(info, style),
+            Self::SyncedAll(report) => report.lines(),
         }
     }
 
@@ -797,6 +1100,7 @@ impl Report for IndexOutcome {
                 detail("bytes before", *bytes_before),
                 detail("bytes after ", *bytes_after),
             ],
+            Self::SyncedAll(report) => vec![detail("documentation pages", report.pages)],
             Self::Launched { .. } | Self::Info(_) => Vec::new(),
         }
     }
@@ -1048,7 +1352,7 @@ fn counts_text(symbols: u64, edges: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{IndexCommand, IndexOutcome};
+    use super::{IndexCommand, IndexOutcome, IndexSelection};
     use crate::style::{OutputStyle, Report as _};
     use crate::{Cli, CliCommand};
     use clap::Parser;
@@ -1178,6 +1482,7 @@ mod tests {
                     full: false,
                     max_revisions: 3,
                     background: false,
+                    selection: IndexSelection { all: false },
                 }
             })
         ));
@@ -1191,6 +1496,7 @@ mod tests {
                     full: false,
                     max_revisions: 3,
                     background: false,
+                    selection: IndexSelection { all: false },
                 }
             })
         ));
@@ -1201,6 +1507,7 @@ mod tests {
             "--full",
             "--max-revisions=7",
             "--background",
+            "--all",
         ])
         .expect("background sync");
         assert!(matches!(
@@ -1211,6 +1518,7 @@ mod tests {
                     full: true,
                     max_revisions: 7,
                     background: true,
+                    selection: IndexSelection { all: true },
                 }
             })
         ));

@@ -96,6 +96,16 @@ error_namespace! {
         },
     }
 
+    index_sync_incomplete {
+        message = "{failed} of {total} index syncs failed: {detail}",
+        action = "fix the cause reported for each failed index and run the sync again",
+        fields = {
+            failed: required(string),
+            total: required(string),
+            detail: required(string),
+        },
+    }
+
     index_sync_served {
         message = "a rift server serves this workspace and did not take the sync",
         action = "wait until `rift server status` reports serving and retry, or run `rift server stop` and sync again",
