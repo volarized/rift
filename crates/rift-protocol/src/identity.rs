@@ -30,7 +30,7 @@ pub const PROFILE_SEPARATOR: char = ':';
 /// Leading word of every local scope and local symbol namespace.
 const LOCAL_SCOPE_PREFIX: &str = "local";
 
-/// Separator between `local` and an extra project's registration name.
+/// Separator between `local` and a project's registration name.
 const REGISTRATION_SEPARATOR: char = '@';
 
 /// Prefix shared by canonical symbol addresses.
@@ -137,9 +137,9 @@ pub enum SymbolNamespace<RegistryField = String> {
         /// Accepted profile name.
         name: String,
     },
-    /// One profile defined in the root configuration of an extra project.
+    /// One profile defined in the root configuration of a registered project.
     NamedProfileLocal {
-        /// Accepted registration name of the extra project.
+        /// Accepted registration name of the project.
         project: String,
         /// Profile name defined in that project's root configuration.
         name: String,

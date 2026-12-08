@@ -712,7 +712,7 @@ enum StaleIndexReason<'a> {
         /// What this request's exact capture found ahead of the publication.
         changes: &'a PathChanges,
     },
-    /// The tree kept moving ahead of the publication until the request's readiness wait
+    /// The tree kept moving ahead of the publication until the read's wait for the rebuild
     /// ended or its bounded reconciliation attempts ran out, so the request never captured
     /// the tree the publication was built for.
     TreeKeptMoving {
@@ -751,9 +751,10 @@ impl StaleIndexReason<'_> {
                     |named| format!("{named} moved"),
                 );
                 format!(
-                    "the workspace stayed ahead of the publication through the \
-                     request's readiness wait (at most {INDEX_CAPTURE_ATTEMPTS_MAX} bounded \
-                     reconciliation attempts), and the last capture found {found}{served}; \
+                    "the workspace stayed ahead of the publication while the read waited \
+                     for its rebuild (at most {STALE_FRESHNESS_WAIT:?} and \
+                     {INDEX_CAPTURE_ATTEMPTS_MAX} bounded reconciliation attempts), \
+                     and the last capture found {found}{served}; \
                      the rebuild those changes asked for publishes next"
                 )
             }
@@ -1272,10 +1273,20 @@ fn ranking_of(
 /// whose check takes longer.
 const WALK_BUDGET_RESERVE_DIVISOR: u32 = 10;
 
-/// The share of the request budget a read that holds a complete publication behind the
-/// tree keeps for answering from it: a tenth. Reading the publication and building the
-/// answer with its `stale_index` warning fit inside it.
-const READINESS_ANSWER_RESERVE_DIVISOR: u32 = 10;
+/// How long a read that holds a complete publication behind the tree waits for the pending
+/// rebuild to publish before it answers from that publication, marked stale.
+///
+/// The window covers the republication of a small edit, so a read that follows one still
+/// answers current. It is a bound of its own, not a share of the request budget, and only
+/// the first read of a pending rebuild spends it
+/// ([`IndexValidation::fell_back_from`](crate::validation::IndexValidation::fell_back_from)).
+const STALE_FRESHNESS_WAIT: Duration = Duration::from_secs(1);
+
+/// The time a read that answers from a publication behind the tree keeps before its
+/// deadline for that answer: preparing the graph, evaluating, and building the answer
+/// with its `stale_index` warning. A request whose budget is no longer than this reserve
+/// does not wait for the pending rebuild at all.
+const STALE_ANSWER_RESERVE: Duration = Duration::from_secs(2);
 
 /// How long past its own deadline one engine read of an inventory file may run before the
 /// read is dropped.
@@ -1295,6 +1306,52 @@ const ENGINE_READ_GRACE: Duration = Duration::from_millis(50);
 /// The factor covers a check that runs slower than the capture it is predicted from,
 /// such as one queued behind other work on the worker pool.
 const WALK_CAPTURE_RESERVE_FACTOR: u32 = 2;
+
+/// One read's wait for pending rebuilds while it holds a complete publication behind the
+/// tree: every such wait the read makes ends at the same instant, set when the first one
+/// begins.
+struct FreshnessWait {
+    deadline: RequestDeadline,
+    end: Option<FreshnessEnd>,
+}
+
+/// Where one read's wait for a pending rebuild ends.
+#[derive(Clone, Copy, Debug)]
+struct FreshnessEnd {
+    at: tokio::time::Instant,
+    window: FreshnessWindow,
+}
+
+/// Whether a read's wait gave the pending rebuild its whole freshness window.
+///
+/// Only a whole window is recorded as a fallback: a read whose answer reserve cut the wait
+/// short proves nothing about the rebuild, so it must not spare a later read the wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FreshnessWindow {
+    /// The wait lasted [`STALE_FRESHNESS_WAIT`].
+    Whole,
+    /// [`STALE_ANSWER_RESERVE`] ended the wait first.
+    CutByReserve,
+}
+
+impl FreshnessWait {
+    /// The wait of a read that carries `deadline`, not yet begun.
+    const fn within(deadline: RequestDeadline) -> Self {
+        Self {
+            deadline,
+            end: None,
+        }
+    }
+
+    /// Where the read stops waiting, [`RequestDeadline::freshness_end`] of the moment its
+    /// first wait began.
+    fn end(&mut self) -> FreshnessEnd {
+        let deadline = self.deadline;
+        *self
+            .end
+            .get_or_insert_with(|| deadline.freshness_end(tokio::time::Instant::now()))
+    }
+}
 
 tokio::task_local! {
     /// The deadline a list read set for every entry it reads.
@@ -1342,14 +1399,25 @@ impl RequestDeadline {
         self.budget.saturating_sub(self.remaining())
     }
 
-    /// The instant a read stops waiting for a newer publication and answers from the
-    /// complete one its last capture found behind the tree, marked stale.
+    /// The instant a read that began waiting for a pending rebuild at `wait_started` stops
+    /// waiting and answers from the complete publication its last capture found behind the
+    /// tree, marked stale.
     ///
-    /// It holds [`READINESS_ANSWER_RESERVE_DIVISOR`] of the budget back for that answer.
-    /// Only that wait ends here: a read with no complete publication to answer from waits
-    /// until [`RequestDeadline::at`].
-    fn readiness_end(self) -> tokio::time::Instant {
-        self.at - self.budget / READINESS_ANSWER_RESERVE_DIVISOR
+    /// The wait lasts [`STALE_FRESHNESS_WAIT`] and never runs into the
+    /// [`STALE_ANSWER_RESERVE`] kept before the deadline. Only that wait ends here: a read
+    /// with no complete publication to answer from waits until [`RequestDeadline::at`].
+    fn freshness_end(self, wait_started: tokio::time::Instant) -> FreshnessEnd {
+        let window_end = wait_started + STALE_FRESHNESS_WAIT;
+        match self.at.checked_sub(STALE_ANSWER_RESERVE) {
+            Some(answer_start) if window_end <= answer_start => FreshnessEnd {
+                at: window_end,
+                window: FreshnessWindow::Whole,
+            },
+            reserve => FreshnessEnd {
+                at: reserve.unwrap_or(wait_started),
+                window: FreshnessWindow::CutByReserve,
+            },
+        }
     }
 
     /// What is left of the budget for readiness waits, zero once it is spent.
@@ -3538,8 +3606,10 @@ impl RiftMcp {
         phase: wire::ErrorPhase,
         deadline: RequestDeadline,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
+        let freshness = FreshnessWait::within(deadline);
         let Ok(result) =
-            tokio::time::timeout_at(deadline.at(), self.reconcile_workspace(phase, deadline)).await
+            tokio::time::timeout_at(deadline.at(), self.reconcile_workspace(phase, freshness))
+                .await
         else {
             let detail = self.readiness_stall(deadline.waited()).await;
             rift_tracing::warn!(
@@ -3678,14 +3748,14 @@ impl RiftMcp {
     async fn reconcile_workspace(
         &self,
         phase: wire::ErrorPhase,
-        deadline: RequestDeadline,
+        mut freshness: FreshnessWait,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
         let mut spent: Option<SpentCapture> = None;
         let mut wait = ReadWait::Capture;
         let mut previous: Option<PreviousCapture> = None;
         let mut attempts = 0;
         while attempts < INDEX_CAPTURE_ATTEMPTS_MAX {
-            let reconciled = self.await_reconciliation(phase, wait, spent.as_ref(), deadline);
+            let reconciled = self.await_reconciliation(phase, wait, spent.as_ref(), &mut freshness);
             let Some((current, rebuild_failure)) = reconciled.await? else {
                 return finish_reconciliation(wait, spent, phase);
             };
@@ -3780,29 +3850,42 @@ impl RiftMcp {
         finish_reconciliation(wait, spent, phase)
     }
 
-    /// The publication one reconciliation attempt compares, or `None` once the request's
-    /// readiness end passes while `spent` holds a complete publication behind the tree the
-    /// read can answer from, marked stale. Without one, the wait runs to the request's
-    /// deadline.
+    /// The publication one reconciliation attempt compares, or `None` once the read stops
+    /// waiting for the pending rebuild while `spent` holds a complete publication behind
+    /// the tree the read can answer from, marked stale. Without one, the wait runs to the
+    /// request's deadline.
+    ///
+    /// The first read of a pending rebuild waits until `freshness` ends, and records that
+    /// it fell back when that gave the rebuild its whole window. A read that finds the
+    /// record does not wait: its wait is polled once,
+    /// so it still takes a publication the server holds by then.
     async fn await_reconciliation(
         &self,
         phase: wire::ErrorPhase,
         wait: ReadWait,
         spent: Option<&SpentCapture>,
-        deadline: RequestDeadline,
+        freshness: &mut FreshnessWait,
     ) -> Result<Option<(Arc<PublishedWorkspace>, Option<RecordedRebuildFailure>)>, ToolFailure>
     {
-        let answers_stale = matches!(wait, ReadWait::Rebuild { .. })
-            && spent.is_some_and(|spent| spent.current.preparation.is_none());
-        if !answers_stale {
+        let behind = spent.filter(|spent| {
+            matches!(wait, ReadWait::Rebuild { .. }) && spent.current.preparation.is_none()
+        });
+        let Some(behind) = behind else {
             return self.await_current_workspace(phase, wait).await.map(Some);
-        }
-        let Ok(waited) = tokio::time::timeout_at(
-            deadline.readiness_end(),
-            self.await_current_workspace(phase, wait),
-        )
-        .await
+        };
+        let published_epoch = behind.current.epoch;
+        let fell_back = self
+            .validation
+            .fell_back_from(published_epoch, &behind.tree);
+        let waits = (!fell_back).then(|| freshness.end());
+        let stale_at = waits.map_or_else(tokio::time::Instant::now, |end| end.at);
+        let Ok(waited) =
+            tokio::time::timeout_at(stale_at, self.await_current_workspace(phase, wait)).await
         else {
+            if waits.is_some_and(|end| end.window == FreshnessWindow::Whole) {
+                self.validation
+                    .record_stale_fallback(published_epoch, &behind.tree);
+            }
             rift_tracing::debug!(
                 component = "index",
                 operation = "index.reconcile",
@@ -5993,6 +6076,40 @@ done
             .map_err(rmcp::ErrorData::from)
     }
 
+    /// How long [`fresh_search_symbols`] reads again before it fails.
+    const FRESH_ANSWER_BOUND: Duration = Duration::from_secs(30);
+
+    /// Reads `name` again until the answer carries no `stale_index` warning.
+    ///
+    /// After an external edit a read waits at most the freshness window for the rebuild
+    /// and then answers from the publication before it, marked stale; a test that asserts
+    /// the edited content reads again until the rebuild publishes. Each read itself waits
+    /// for the rebuild, and a stale answer waits for the server's next change before it reads
+    /// again, so the loop does not sleep. Past [`FRESH_ANSWER_BOUND`] it fails
+    /// with the last answer.
+    async fn fresh_search_symbols(server: &RiftMcp, name: &str) -> TestResult<SearchResult> {
+        let bound = tokio::time::Instant::now() + FRESH_ANSWER_BOUND;
+        loop {
+            let changed = server.validation.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let answer = search_symbols(server, name).await?;
+            let stale = answer
+                .warnings
+                .iter()
+                .any(|warning| matches!(warning, ReadWarning::StaleIndex { .. }));
+            if !stale {
+                return Ok(answer);
+            }
+            if tokio::time::timeout_at(bound, changed).await.is_err() {
+                return Err(format!(
+                    "no fresh answer for {name} within {FRESH_ANSWER_BOUND:?}: {answer:?}"
+                )
+                .into());
+            }
+        }
+    }
+
     impl RiftMcp {
         async fn answered_search(
             &self,
@@ -6164,18 +6281,18 @@ done
         let (directory, server) = fixture().await?;
         let created = directory.path().join("external.rs");
         fs::write(&created, "pub fn external_created() {}\n")?;
-        let result = search_symbols(&server, "external_created")
+        let result = fresh_search_symbols(&server, "external_created")
             .await
             .map_err(|error| format!("external create must reconcile: {error:?}"))?;
         assert_eq!(result.results.len(), 1);
 
         fs::write(&created, "pub fn external_modified() {}\n")?;
-        let result = search_symbols(&server, "external_modified")
+        let result = fresh_search_symbols(&server, "external_modified")
             .await
             .map_err(|error| format!("external modify must reconcile: {error:?}"))?;
         assert_eq!(result.results.len(), 1);
         assert!(
-            search_symbols(&server, "external_created")
+            fresh_search_symbols(&server, "external_created")
                 .await?
                 .results
                 .is_empty()
@@ -6183,7 +6300,7 @@ done
 
         let renamed = directory.path().join("renamed.rs");
         fs::rename(&created, &renamed)?;
-        let result = search_symbols(&server, "external_modified")
+        let result = fresh_search_symbols(&server, "external_modified")
             .await
             .map_err(|error| format!("external rename must reconcile: {error:?}"))?;
         let path = result.results[0]
@@ -6196,7 +6313,7 @@ done
         );
 
         fs::remove_file(renamed)?;
-        let result = search_symbols(&server, "external_modified")
+        let result = fresh_search_symbols(&server, "external_modified")
             .await
             .map_err(|error| format!("external delete must reconcile: {error:?}"))?;
         assert!(result.results.is_empty());
@@ -6210,11 +6327,16 @@ done
         for sequence in 0..32 {
             fs::write(&path, format!("pub fn burst_{sequence}() {{}}\n"))?;
         }
-        let result = search_symbols(&server, "burst_31")
+        let result = fresh_search_symbols(&server, "burst_31")
             .await
             .map_err(|error| format!("burst final state must reconcile: {error:?}"))?;
         assert_eq!(result.results.len(), 1);
-        assert!(search_symbols(&server, "burst_0").await?.results.is_empty());
+        assert!(
+            fresh_search_symbols(&server, "burst_0")
+                .await?
+                .results
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -6237,7 +6359,7 @@ done
             format!("source file exceeds its accepted byte limit of {max_file_bytes}");
         let expected_observed = format!("observed {}", max_file_bytes + 1);
         fs::write(&path, oversized)?;
-        let skipped = search_symbols(&server, "oversized").await?;
+        let skipped = fresh_search_symbols(&server, "oversized").await?;
         assert!(skipped.results.is_empty());
         // D37: the answer carries nothing for a file a bound left out; the publication the
         // read settled on keeps the omission with its bound and measured size.
@@ -6269,19 +6391,12 @@ done
         );
 
         fs::write(&path, "pub fn recovered() {}\n")?;
-        let mut recovered = false;
-        for _attempt in 0..100 {
-            if search_symbols(&server, "recovered")
-                .await
-                .is_ok_and(|result| result.results.len() == 1)
-            {
-                recovered = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(
-            recovered,
+        assert_eq!(
+            fresh_search_symbols(&server, "recovered")
+                .await?
+                .results
+                .len(),
+            1,
             "bounded external edit must restore indexed content"
         );
         Ok(())
@@ -6295,7 +6410,7 @@ done
             "pub fn policy_hidden() {}\n",
         )?;
         assert_eq!(
-            search_symbols(&server, "policy_hidden")
+            fresh_search_symbols(&server, "policy_hidden")
                 .await?
                 .results
                 .len(),
@@ -6304,14 +6419,14 @@ done
 
         fs::write(directory.path().join(".gitignore"), "policy.rs\n")?;
         assert!(
-            search_symbols(&server, "policy_hidden")
+            fresh_search_symbols(&server, "policy_hidden")
                 .await?
                 .results
                 .is_empty()
         );
         fs::remove_file(directory.path().join(".gitignore"))?;
         assert_eq!(
-            search_symbols(&server, "policy_hidden")
+            fresh_search_symbols(&server, "policy_hidden")
                 .await?
                 .results
                 .len(),
@@ -6324,7 +6439,7 @@ done
             "pub fn hard_floor_hidden() {}\n",
         )?;
         assert!(
-            search_symbols(&server, "hard_floor_hidden")
+            fresh_search_symbols(&server, "hard_floor_hidden")
                 .await?
                 .results
                 .is_empty()
@@ -10876,10 +10991,11 @@ done
     /// ends at: the remainder of the deadline the request carries.
     const STALLED_PUBLICATION_BUDGET: Duration = Duration::from_secs(1);
 
-    /// A publication wait over a complete publication behind the tree ends at the request's
-    /// readiness end and answers from that publication, marked stale.
+    /// A publication wait over a complete publication behind the tree does not run into
+    /// the answer reserve the request's deadline carries: a request with less than the
+    /// reserve left answers from that publication at once, marked stale.
     #[tokio::test]
-    async fn a_publication_wait_answers_stale_at_the_readiness_end_the_request_carries()
+    async fn a_publication_wait_keeps_the_answer_reserve_of_the_deadline_the_request_carries()
     -> TestResult {
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
             .capture("debug")
@@ -10905,7 +11021,7 @@ done
 
         assert!(
             waited < STALLED_PUBLICATION_BUDGET / 2,
-            "the wait ends at the request's readiness end, not a fresh budget: {waited:?}"
+            "the wait keeps the request's answer reserve, not a fresh budget: {waited:?}"
         );
         assert!(!resolved.verified_current);
         assert_eq!(resolved.published.epoch, 0);
@@ -10938,6 +11054,167 @@ done
         assert!(
             fields.get("observed_epoch").is_some() && fields.get("superseded_epoch").is_some(),
             "{waiting:?}"
+        );
+        Ok(())
+    }
+
+    /// A request budget far past the freshness window and the answer reserve.
+    const PENDING_REBUILD_BUDGET: Duration = Duration::from_secs(30);
+
+    /// How long one read under `budget` takes to answer stale from the first publication,
+    /// naming `lantern.rs` ahead of it.
+    async fn stale_read_elapsed(server: &RiftMcp, budget: Duration) -> TestResult<Duration> {
+        let started = std::time::Instant::now();
+        let resolved = server
+            .published_workspace(
+                rift_protocol::error::ErrorPhase::Read,
+                RequestDeadline::starting(budget),
+            )
+            .await?;
+        assert_eq!(resolved.published.epoch, 0);
+        assert!(
+            matches!(
+                &resolved.stale,
+                Some(ReadWarning::StaleIndex { detail, .. }) if detail.contains("lantern.rs")
+            ),
+            "the answer names the publication behind the tree: {:?}",
+            resolved.stale
+        );
+        Ok(started.elapsed())
+    }
+
+    /// A read whose answer reserve left no room to wait says nothing about the pending
+    /// rebuild, so a later read with room still gives it the freshness window.
+    #[tokio::test]
+    async fn a_read_that_could_not_wait_leaves_the_freshness_window_to_a_later_read() -> TestResult
+    {
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
+
+        let unwaited = stale_read_elapsed(server, Duration::from_secs(1)).await?;
+        assert!(
+            unwaited < super::STALE_FRESHNESS_WAIT,
+            "a budget inside the answer reserve does not wait: {unwaited:?}"
+        );
+        let waited = stale_read_elapsed(server, PENDING_REBUILD_BUDGET).await?;
+        assert!(
+            waited >= super::STALE_FRESHNESS_WAIT,
+            "the first read with room gives the rebuild its window: {waited:?}"
+        );
+        Ok(())
+    }
+
+    /// Whether the watcher has reported an edit by the time the next read captures it.
+    #[derive(Clone, Copy)]
+    enum EditReport {
+        /// The read sees the edit through its own capture alone.
+        Unreported,
+        /// An observation naming the edited path came first.
+        Reported,
+    }
+
+    /// An edit made after a read fell back asks for a rebuild of its own, so the next read
+    /// waits one freshness window again, and the read after that does not.
+    async fn an_edit_after_a_stale_fallback_waits_one_window(report: EditReport) -> TestResult {
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        let stale_read = || stale_read_elapsed(server, PENDING_REBUILD_BUDGET);
+        fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
+        stale_read().await?;
+
+        fs::write(directory.path().join("ember.rs"), "pub fn ember() {}\n")?;
+        if matches!(report, EditReport::Reported) {
+            server
+                .validation
+                .observe_paths([CoreProjectPath::new("ember.rs")?])?;
+        }
+        let after_edit = stale_read().await?;
+        assert!(
+            after_edit >= super::STALE_FRESHNESS_WAIT,
+            "the rebuild the new edit asked for gets its window: {after_edit:?}"
+        );
+        assert!(
+            after_edit < super::STALE_FRESHNESS_WAIT + UNWAITED_READ_MAX,
+            "the wait is one window, not the request budget: {after_edit:?}"
+        );
+        let repeated = stale_read().await?;
+        assert!(
+            repeated < super::STALE_FRESHNESS_WAIT,
+            "a later read of the same pending rebuild does not wait again: {repeated:?}"
+        );
+        Ok(())
+    }
+
+    /// The read's own capture is enough to tell a new edit from the pending rebuild an
+    /// earlier read gave up on: no watcher report names the edit.
+    #[tokio::test]
+    async fn an_unreported_edit_after_a_stale_fallback_gets_its_own_freshness_window() -> TestResult
+    {
+        an_edit_after_a_stale_fallback_waits_one_window(EditReport::Unreported).await
+    }
+
+    /// A watcher report of the new edit changes nothing: the edit still gets one window.
+    #[tokio::test]
+    async fn a_reported_edit_after_a_stale_fallback_gets_its_own_freshness_window() -> TestResult {
+        an_edit_after_a_stale_fallback_waits_one_window(EditReport::Reported).await
+    }
+
+    /// A read during an unpublished rename answers from the publication before it, with
+    /// the hit at the old path and a `stale_index` warning naming both paths, and does not
+    /// fail.
+    #[tokio::test]
+    async fn a_read_during_an_unpublished_rename_answers_stale_from_the_old_path() -> TestResult {
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        fs::rename(
+            directory.path().join("lib.rs"),
+            directory.path().join("moved.rs"),
+        )?;
+        let answer = search_symbols(server, "beacon").await?;
+        let paths: Vec<_> = answer
+            .results
+            .iter()
+            .map(|hit| hit.path.as_ref().map(|path| path.0.clone()))
+            .collect();
+        assert_eq!(paths, [Some("lib.rs".to_owned())], "{answer:?}");
+        assert!(
+            answer.warnings.iter().any(|warning| matches!(
+                warning,
+                ReadWarning::StaleIndex { detail, .. }
+                    if detail.contains("lib.rs") && detail.contains("moved.rs")
+            )),
+            "{:?}",
+            answer.warnings
+        );
+        Ok(())
+    }
+
+    /// The first read that meets a pending rebuild over a complete publication waits its
+    /// freshness window, far short of the request budget, and every later read of the same
+    /// pending rebuild answers stale without waiting.
+    #[tokio::test]
+    async fn a_second_read_of_one_pending_rebuild_answers_stale_without_waiting() -> TestResult {
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        // The tree moves past the publication, so each read waits for a rebuild that the
+        // stopped supervisor never runs.
+        fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
+        let stale_read = || stale_read_elapsed(server, PENDING_REBUILD_BUDGET);
+
+        let first = stale_read().await?;
+        assert!(
+            first >= super::STALE_FRESHNESS_WAIT,
+            "the first read gives the pending rebuild its freshness window: {first:?}"
+        );
+        assert!(
+            first < super::STALE_FRESHNESS_WAIT + UNWAITED_READ_MAX,
+            "the first read waits the freshness window, not the request budget: {first:?}"
+        );
+        let second = stale_read().await?;
+        assert!(
+            second < super::STALE_FRESHNESS_WAIT,
+            "a later read of the same pending rebuild does not wait again: {second:?}"
         );
         Ok(())
     }
@@ -11000,11 +11277,19 @@ done
     /// complete publication, and each answer carries the `stale_index` warning.
     #[tokio::test]
     async fn a_preparing_project_answers_from_its_last_publication_marked_stale() -> TestResult {
+        use rift_protocol::query::{QueryAnswer, RdfTerm};
+
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname = 'stale_fixture'\nversion = '1.0.0'\n[lib]\npath = 'lib.rs'\n",
+        )?;
         super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
+        let published = current_publication(server).await;
+        let beacon = captured_traversal_seed(&published.reads, "beacon")?;
         fs::write(directory.path().join("lib.rs"), "pub fn replacement() {}\n")?;
         server
             .validation
@@ -11025,7 +11310,7 @@ done
             .scope(
                 RequestDeadline::starting(Duration::from_secs(1)),
                 server.graph_query(serde_json::from_value(json!({
-                    "query": "SELECT ?name { ?symbol a :Symbol; :name ?name }"
+                    "query": format!("SELECT ?name {{ <{beacon}> :name ?name }}")
                 }))?),
             )
             .await?
@@ -11034,8 +11319,10 @@ done
             return Err("a stale publication still answers graph reads".into());
         };
         assert!(
-            format!("{:?}", result.answer).contains("beacon")
-                && !format!("{:?}", result.answer).contains("replacement"),
+            matches!(&result.answer, QueryAnswer::Bindings { bindings, .. }
+                if bindings.len() == 1
+                    && matches!(&bindings[0]["name"], RdfTerm::Literal { value, .. }
+                        if value == "beacon")),
             "the graph answer holds the published beacon: {result:?}"
         );
         assert!(result.warnings.iter().any(is_stale), "{result:?}");

@@ -2197,7 +2197,7 @@ pub(crate) mod tests {
                 .iter()
                 .all(|matched| matched.file.path().as_str() == "src/lib.rs")
         );
-        let owner = rift_protocol::identity::parse_local_scope("local@cloud")
+        let owner = rift_protocol::identity::parse_local_scope("local@api")
             .expect("registered local scope");
         let foreign = rift_protocol::identity::SymbolFqdn::new(
             owner,

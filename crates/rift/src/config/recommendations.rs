@@ -220,7 +220,7 @@ mod tests {
         std::fs::create_dir(root.path().join("reserved"))?;
         std::fs::write(
             root.path().join("rift.toml"),
-            "[mcp.extra]\nproject-1 = 'reserved'\n",
+            "[projects]\nproject-1 = 'reserved'\n",
         )?;
         let mut markers = vec![
             local_executable(root.path(), "node_modules/.bin/typescript-language-server")?,
@@ -260,7 +260,7 @@ mod tests {
             apply_recommendation(root.path(), command)?;
         }
         let primary = rift_server::load_configuration(root.path())?;
-        assert_eq!(primary.mcp.extra["project-1"], "reserved");
+        assert_eq!(primary.projects["project-1"], "reserved");
         assert_eq!(primary.profiles["docs"].root, "docs");
         assert_eq!(primary.profiles["project-1"].root, "docs space");
         assert!(primary.languages["python"].lsp.is_some());
@@ -478,7 +478,7 @@ mod tests {
         )?;
         std::fs::write(
             root.path().join("rift.toml"),
-            "[mcp.extra]\ndocs = './docs'\n[source]\nexclude = ['docs/**']\n",
+            "[projects]\ndocs = './docs'\n[source]\nexclude = ['docs/**']\n",
         )?;
         let output = recommend(root.path())?.blocks;
         assert!(output.contains("typescript in ."), "{output}");
@@ -647,30 +647,30 @@ mod tests {
     }
 
     #[test]
-    fn test_extra_recommendation_names_folder_without_shell_chaining()
+    fn test_project_recommendation_names_folder_without_shell_chaining()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let external = tempfile::tempdir()?;
-        let extra = external.path().join("extra workspace");
-        std::fs::create_dir(&extra)?;
-        std::fs::write(extra.join("pyproject.toml"), "")?;
-        std::fs::write(extra.join("main.py"), "answer = 1\n")?;
-        let extra = std::fs::canonicalize(extra)?;
-        let saved = toml_edit::Value::from(extra.to_string_lossy().as_ref());
+        let registered = external.path().join("registered workspace");
+        std::fs::create_dir(&registered)?;
+        std::fs::write(registered.join("pyproject.toml"), "")?;
+        std::fs::write(registered.join("main.py"), "answer = 1\n")?;
+        let registered = std::fs::canonicalize(registered)?;
+        let saved = toml_edit::Value::from(registered.to_string_lossy().as_ref());
         std::fs::write(
             root.path().join("rift.toml"),
-            format!("[mcp.extra]\nextra = {saved}\n"),
+            format!("[projects]\nregistered = {saved}\n"),
         )?;
         let output = recommend(root.path())?.blocks;
         let command = output
             .lines()
             .map(str::trim)
             .find(|line| line.contains("rift config set"))
-            .ok_or("extra recommendation missing")?;
+            .ok_or("project recommendation missing")?;
         assert!(!command.contains("&&"), "{command}");
         assert!(!command.contains("cd "), "{command}");
         assert!(
-            command.contains(extra.to_string_lossy().as_ref()),
+            command.contains(registered.to_string_lossy().as_ref()),
             "{command}"
         );
         Ok(())
@@ -678,21 +678,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_same_name_extra_and_profile_recommendations_keep_owners_and_write_roots()
+    fn test_same_name_project_and_profile_recommendations_keep_owners_and_write_roots()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let external = tempfile::tempdir()?;
-        let extra = external.path().join("extra ' workspace");
+        let registered = external.path().join("registered ' workspace");
         let profile = root.path().join("docs");
-        for project in [&profile, &extra] {
+        for project in [&profile, &registered] {
             std::fs::create_dir(project)?;
             std::fs::write(project.join("package.json"), "{}")?;
             std::fs::write(project.join("page.ts"), "export const page = 1;")?;
             local_executable(project, "node_modules/.bin/typescript-language-server")?;
         }
-        let saved = toml_edit::Value::from(extra.to_string_lossy().as_ref());
+        let saved = toml_edit::Value::from(registered.to_string_lossy().as_ref());
         let primary_path = root.path().join("rift.toml");
-        let original = format!("[mcp.extra]\ndocs = {saved}\n[profiles.docs]\nroot = 'docs'\n");
+        let original = format!("[projects]\ndocs = {saved}\n[profiles.docs]\nroot = 'docs'\n");
         std::fs::write(&primary_path, &original)?;
         let output = recommend(root.path())?.blocks;
         assert!(output.contains("scope: local@docs"), "{output}");
@@ -701,7 +701,7 @@ mod tests {
             .lines()
             .map(str::trim)
             .find(|line| line.starts_with("rift config set") && line.contains("--path"))
-            .ok_or("extra recommendation missing")?;
+            .ok_or("project recommendation missing")?;
         assert!(!command.contains("profiles."), "{command}");
         assert!(!command.contains("&&"), "{command}");
         assert!(!command.contains("cd "), "{command}");
@@ -709,7 +709,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(primary_path)?, original);
         assert!(!profile.join("rift.toml").exists());
         assert!(
-            rift_server::load_configuration(&extra)?.languages["typescript"]
+            rift_server::load_configuration(&registered)?.languages["typescript"]
                 .lsp
                 .is_some()
         );

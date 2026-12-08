@@ -4,15 +4,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rift_error::{ErrorContext, RiftError, errors};
-use rift_protocol::configuration::McpConfiguration;
+use rift_protocol::configuration::ProjectsConfiguration;
 use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolNamespace};
 #[cfg(test)]
 mod tests;
 
 /// Canonical roots retained for one connection, keyed by backend name.
 ///
-/// An extra project's own profiles are registered beside it; their own extra
-/// registrations are not followed. An extra project whose configuration is refused
+/// A registered project's own profiles are registered beside it; the projects they register
+/// are not followed. A registered project whose configuration is refused
 /// stays registered without profiles, and the refusal answers its profile scopes.
 #[derive(Debug, Default)]
 pub(super) struct Registrations {
@@ -24,18 +24,18 @@ pub(super) struct Registrations {
 impl Registrations {
     pub(super) fn accept(
         root: &Path,
-        saved: &McpConfiguration,
+        saved: &ProjectsConfiguration,
         cli: &[String],
         home: Option<&Path>,
     ) -> Result<Self, RiftError> {
-        let extra = merged(saved, cli)?;
+        let merged = merged(saved, cli)?;
         let primary = root.canonicalize().map_err(|error| {
             invalid("", &format!("primary root could not be resolved: {error}"))
         })?;
         let mut roots = BTreeMap::new();
         let mut names = BTreeMap::new();
-        for (name, path) in extra.extra {
-            let saved_path = saved.extra.get(&name);
+        for (name, path) in merged.0 {
+            let saved_path = saved.get(&name);
             let resolved = resolve_path(root, &name, &path, home)?;
             if resolved == primary {
                 return Err(invalid(&name, "registration names the primary root"));
@@ -50,7 +50,7 @@ impl Registrations {
             let path = resolved;
             if let Some(first) = names.insert(path.clone(), name.clone()) {
                 return Err(errors::core::configuration_invalid()
-                    .field("mcp.extra")
+                    .field("projects")
                     .name(name)
                     .first(first)
                     .detail("registrations name the same canonical root")
@@ -65,51 +65,51 @@ impl Registrations {
         })
     }
 
-    /// Registers the primary project's profiles and each extra project's own profiles.
+    /// Registers the primary project's profiles and each registered project's own profiles.
     ///
-    /// An extra project's profiles come from the configuration its own server accepts at
-    /// its root, so each profile is served with that profile's root and settings. An extra
+    /// A registered project's profiles come from the configuration its own server accepts at
+    /// its root, so each profile is served with that profile's root and settings. A registered
     /// project whose configuration is refused keeps its registration and serves no profile.
     ///
     /// # Errors
     /// Returns a configuration refusal for an invalid primary profile root, a profile that
     /// names an already registered root or the primary root, a primary profile overlapping
-    /// an extra project or its profile, or an extra profile scope past the identity bound.
+    /// a registered project or its profile, or a project profile scope past the identity bound.
     pub(super) fn with_profiles(
         mut self,
         root: &Path,
         configuration: &rift_protocol::configuration::WorkspaceConfiguration,
     ) -> Result<Self, RiftError> {
         let primary_profiles = rift_server::profile_roots(root, configuration)?;
-        let extra_profiles = self.extra_profiles()?;
-        let extra_paths: Vec<&PathBuf> = self
+        let project_profiles = self.project_profiles()?;
+        let project_paths: Vec<&PathBuf> = self
             .roots
             .values()
-            .chain(extra_profiles.iter().map(|(_, _, path)| path))
+            .chain(project_profiles.iter().map(|(_, _, path)| path))
             .collect();
-        if let Some(name) = overlapping_profile(&primary_profiles, &extra_paths) {
+        if let Some(name) = overlapping_profile(&primary_profiles, &project_paths) {
             return errors::core::configuration_invalid()
                 .field("profiles")
                 .name(name)
-                .detail("profile overlaps an extra project; select separate project folders")
+                .detail("profile overlaps a registered project; select separate project folders")
                 .fail();
         }
         let profiles = primary_profiles
             .into_iter()
             .map(|(name, path)| (super::identity::profile_key(&name), name, path))
-            .chain(extra_profiles);
+            .chain(project_profiles);
         for (key, name, path) in profiles {
             self.register_profile(key, name, path)?;
         }
         Ok(self)
     }
 
-    /// Each extra project's own profiles as backend key, profile name, and root. An extra
+    /// Each registered project's own profiles as backend key, profile name, and root. A registered
     /// project whose configuration is refused contributes none and keeps its refusal.
-    fn extra_profiles(&mut self) -> Result<Vec<(String, String, PathBuf)>, RiftError> {
+    fn project_profiles(&mut self) -> Result<Vec<(String, String, PathBuf)>, RiftError> {
         let mut profiles = Vec::new();
         for (project, project_root) in &self.roots {
-            let roots = match extra_profile_roots(project_root) {
+            let roots = match project_profile_roots(project_root) {
                 Ok(roots) => roots,
                 Err(error) => {
                     self.refused.insert(project.clone(), error);
@@ -132,7 +132,7 @@ impl Registrations {
         let detail = if self.primary.as_ref() == Some(&path) {
             "profile names the primary project root"
         } else if self.roots.values().any(|other| other == &path) {
-            "profile and extra workspace name the same canonical root"
+            "profile and registered project name the same canonical root"
         } else if let std::collections::btree_map::Entry::Vacant(entry) = self.roots.entry(key) {
             entry.insert(path);
             return Ok(());
@@ -166,7 +166,7 @@ impl Registrations {
 
     /// The refusal for a scope that selects no available backend.
     ///
-    /// A profile of an extra project whose configuration was refused answers with that
+    /// A profile of a registered project whose configuration was refused answers with that
     /// configuration refusal; another unknown scope lists the accepted ones.
     pub(super) fn refusal(&self, name: &str, tool: &str, field: &str) -> RiftError {
         let refused = name
@@ -214,13 +214,14 @@ fn overlapping_profile(primary: &BTreeMap<String, PathBuf>, others: &[&PathBuf])
     })
 }
 
-/// The profile roots an extra project's own server serves, or that project's configuration refusal.
-fn extra_profile_roots(project_root: &Path) -> Result<BTreeMap<String, PathBuf>, RiftError> {
+/// The profile roots a registered project's own server serves, or that project's
+/// configuration refusal.
+fn project_profile_roots(project_root: &Path) -> Result<BTreeMap<String, PathBuf>, RiftError> {
     let configuration = rift_server::load_configuration(project_root)?;
     rift_server::profile_roots(project_root, &configuration)
 }
 
-/// The backend key of one extra project's profile, refused when its `local@project:name`
+/// The backend key of one registered project's profile, refused when its `local@project:name`
 /// scope exceeds the symbol FQDN byte bound.
 fn checked_profile_key(project: &str, name: &str) -> Result<String, RiftError> {
     let owner = SymbolNamespace::NamedProfileLocal {
@@ -228,31 +229,36 @@ fn checked_profile_key(project: &str, name: &str) -> Result<String, RiftError> {
         name: name.to_owned(),
     };
     match owner.local_scope() {
-        Ok(_) => Ok(super::identity::extra_profile_key(project, name)),
+        Ok(_) => Ok(super::identity::project_profile_key(project, name)),
         Err(_) => errors::core::configuration_invalid()
             .field("profiles")
-            .name(super::identity::extra_profile_key(project, name))
-            .detail("extra project profile scope exceeds the symbol FQDN byte bound")
+            .name(super::identity::project_profile_key(project, name))
+            .detail(
+                "the scope of a registered project's profile exceeds the symbol FQDN byte bound",
+            )
             .fail(),
     }
 }
 
 /// Why a CLI registration would leave source the primary project also serves, if it would.
 ///
-/// The primary project leaves only saved `[mcp.extra]` folders to their registrations, so a
+/// The primary project leaves only saved `[projects]` folders to their registrations, so a
 /// CLI entry below the primary root, or one replacing a saved entry below it, is refused.
 fn served_twice(primary: &Path, resolved: &Path, replaced: Option<&Path>) -> Option<&'static str> {
     if resolved.starts_with(primary) {
         return Some(
-            "a CLI registration below the primary root is also served by the primary project; save it in mcp.extra",
+            "a CLI registration below the primary root is also served by the primary project; save it under [projects]",
         );
     }
     replaced.filter(|saved| saved.starts_with(primary)).map(|_| {
-        "a CLI registration replaces a saved project below the primary root; save the change in mcp.extra"
+        "a CLI registration replaces a saved project below the primary root; save the change under [projects]"
     })
 }
 
-fn merged(saved: &McpConfiguration, cli: &[String]) -> Result<McpConfiguration, RiftError> {
+fn merged(
+    saved: &ProjectsConfiguration,
+    cli: &[String],
+) -> Result<ProjectsConfiguration, RiftError> {
     let mut supplied = BTreeMap::new();
     for entry in cli {
         let Some((name, path)) = entry.split_once('=') else {
@@ -262,10 +268,10 @@ fn merged(saved: &McpConfiguration, cli: &[String]) -> Result<McpConfiguration, 
             return Err(invalid(name, "CLI registrations repeat this name"));
         }
     }
-    let mut extra = saved.clone();
-    extra.extra.extend(supplied);
-    extra.validate()?;
-    Ok(extra)
+    let mut merged = saved.clone();
+    merged.extend(supplied);
+    merged.validate()?;
+    Ok(merged)
 }
 
 fn resolve_path(
@@ -302,7 +308,7 @@ fn resolve_path(
 
 fn invalid(name: &str, detail: &str) -> RiftError {
     errors::core::configuration_invalid()
-        .field("mcp.extra")
+        .field("projects")
         .name(name)
         .detail(detail)
         .error()

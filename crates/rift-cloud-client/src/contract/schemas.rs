@@ -379,7 +379,7 @@ fn search() -> [(&'static str, Value); 8] {
                         "pattern": "^local(?:@[a-z][a-z0-9_-]*)?(?::[a-z][a-z0-9_-]*)?$",
                     },
                 ],
-                "description": "Which corpus a read searches. local@name selects an accepted extra project; local:name selects a root-defined profile; local@name:profile selects a profile defined by that extra project.",
+                "description": "Which corpus a read searches. local@name selects an accepted project; local:name selects a root-defined profile; local@name:profile selects a profile defined by that project.",
                 "maxLength": 8192,
                 "type": "string",
             }),

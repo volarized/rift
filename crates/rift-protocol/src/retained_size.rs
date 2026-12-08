@@ -545,9 +545,9 @@ mod tests {
     }
 
     #[test]
-    fn extra_profile_owner_material_counts_both_name_capacities() {
+    fn project_profile_owner_material_counts_both_name_capacities() {
         let mut project = String::with_capacity(256);
-        project.push_str("cloud");
+        project.push_str("api");
         let mut name = String::with_capacity(512);
         name.push_str("docs");
         let capacity = project.capacity() + name.capacity();
