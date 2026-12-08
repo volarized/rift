@@ -87,6 +87,7 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
     Ok(HistoryTask {
         store: Arc::new(opened.store),
         analysis: Arc::new(opened.analysis),
+        bounded_analysis: opened.bounded,
         progress: Arc::new(FillProgress::default()),
         bounds: FillBounds::from_configuration(&history),
         activity: Arc::new(IdleTracker::new()),
@@ -218,6 +219,58 @@ fn two_analyzers_and_two_strategies_key_distinct_history_scopes() -> TestResult 
     assert_eq!(analyzer_a, store_revision(ANALYZER_A, &everything));
     assert_ne!(analyzer_a, store_revision(ANALYZER_B, &everything));
     assert_ne!(analyzer_a, store_revision(ANALYZER_A, &selective));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_served_sync_pass_holds_at_most_its_revision_bound_across_worktrees() -> TestResult {
+    let directory = committed_workspace("")?;
+    let root = directory.path();
+    fs::write(root.join("lib.rs"), "pub fn beacon() { let _third = 3; }\n")?;
+    commit_all(root, "third beacon");
+    let others = tempfile::tempdir()?;
+    for name in ["first", "second", "third"] {
+        let linked = others.path().join(name);
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                name,
+                linked.to_str().ok_or("path")?,
+            ],
+        );
+        fs::write(linked.join(format!("{name}.rs")), "pub fn side() {}\n")?;
+        commit_all(&linked, &format!("{name} change"));
+    }
+    let task = history_task(root, None)?;
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let pass = super::BoundedPass {
+        revisions: 1,
+        full: false,
+        answer,
+    };
+
+    let filler = task
+        .bounded_pass(None, pass, &CancellationToken::new())
+        .await;
+
+    assert!(filler.is_some(), "the pass hands the fill lock back");
+    let revisions = answered.await??;
+    assert!(revisions <= 1, "{revisions}");
+    assert_eq!(revisions, 1);
+    assert_eq!(held(&task)?, 1);
+    assert_eq!(
+        task.store
+            .reader()
+            .connect()?
+            .held()?
+            .into_keys()
+            .collect::<Vec<_>>(),
+        [head_of(root)?]
+    );
     Ok(())
 }
 

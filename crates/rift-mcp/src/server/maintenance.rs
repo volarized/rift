@@ -137,8 +137,8 @@ pub(crate) async fn sync_workspace(
 impl RiftMcp {
     /// Runs a sync in this serving process over the publication it serves: waits for its
     /// preparation, commits the publication's rows in `mode`, and catches the source text
-    /// index up. The history lane this server runs keeps the Git revisions, so the answer
-    /// names the revisions its store holds.
+    /// index up. The history lane runs one pass bounded to `max_revisions` commits in total
+    /// alongside, and the answer names the selected revisions its store holds after it.
     ///
     /// # Errors
     ///
@@ -184,23 +184,31 @@ impl RiftMcp {
         progress(IndexProgress::SourcePrepared);
         let lane = &self.lexical;
         let index = self.search_index_handle();
-        let (pages, published) = write_publication(
-            &published,
-            (&self.blocking, cancellation),
-            (lane, &index),
-            (mode, max_revisions),
-            Some(&*self.published),
-            progress,
-        )
-        .await?;
-        let revisions = self
-            .history
-            .as_ref()
-            .and_then(|history| history.stored().progress().counts())
-            .map_or(0, rift_server::FillCounts::analyzed);
+        let history = async {
+            match &self.history {
+                Some(history) => {
+                    history
+                        .sync_bounded(max_revisions, mode == SyncMode::Full)
+                        .await
+                }
+                None => Ok(0),
+            }
+        };
+        let (written, revisions) = tokio::join!(
+            write_publication(
+                &published,
+                (&self.blocking, cancellation),
+                (lane, &index),
+                (mode, max_revisions),
+                Some(&*self.published),
+                progress,
+            ),
+            history
+        );
+        let (pages, published) = written?;
         Ok(SyncResult {
             counts: IndexCounts::capture(&published.reads),
-            revisions_written: usize::try_from(revisions).unwrap_or(usize::MAX),
+            revisions_written: revisions?,
             pages,
         })
     }
