@@ -185,7 +185,7 @@ fn entry_imported_modules(
         }
         pending.extend(references(file).filter_map(|(kind, reference)| match kind {
             EcmaScriptDirective::Path => files.reference_path(file.path, reference),
-            EcmaScriptDirective::Types => files.relative_declaration(file.path, reference),
+            EcmaScriptDirective::Types => files.reference_types(file.path, reference),
             EcmaScriptDirective::Reference => None,
         }));
         pending.extend(module_specifiers(file).filter_map(|range| {
@@ -242,18 +242,17 @@ fn export_roots(files: &PackageFiles<'_>, exports: &Exports) -> BTreeSet<Project
                             )
                             .collect::<Vec<_>>();
                         for path in files.paths() {
-                            let Some(capture) = patterns
+                            for capture in patterns
                                 .iter()
-                                .find_map(|pattern| super::target_pattern_match(pattern, path))
-                            else {
-                                continue;
-                            };
-                            let subpath = key.replace('*', capture);
-                            if exports
-                                .subpath_claim(&subpath)
-                                .is_some_and(|(claimed, _)| std::ptr::eq(claimed, target))
+                                .filter_map(|pattern| super::target_pattern_match(pattern, path))
                             {
-                                add(&relative.replace('*', capture));
+                                let subpath = key.replace('*', capture);
+                                if exports
+                                    .subpath_claim(&subpath)
+                                    .is_some_and(|(claimed, _)| std::ptr::eq(claimed, target))
+                                {
+                                    add(&relative.replace('*', capture));
+                                }
                             }
                         }
                     }
@@ -595,4 +594,36 @@ fn is_foreign(path: &str, foreign: &BTreeSet<String>) -> bool {
         || path
             .match_indices('/')
             .any(|(end, _)| foreign.contains(&path[..end]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_1721_tries_all_captures_with_subpath_specificity() {
+        let path = ProjectPath::new("dist/foo.d.ts").expect("declaration path");
+        let sources = [crate::PackageSource::new(&path, "")];
+        let language = rift_syntax::ShippedLanguage::TypeScript.language();
+        let input = ModulePlacementInput::project(
+            &SymbolNamespace::Local,
+            &language,
+            &sources,
+            &[],
+            &[],
+            crate::ExactPackageLimits::new(10, 1024),
+        )
+        .expect("captured project input");
+        let files = PackageFiles::captured(&input);
+        for exclusion in ["./*.d", "./foo.d"] {
+            let exports: Exports = serde_json::from_value(serde_json::json!({
+                "./*": "./dist/*.js", exclusion: null,
+            }))
+            .expect("exports with an exclusion");
+            assert!(
+                export_roots(&files, &exports).contains(&path),
+                "{exclusion}"
+            );
+        }
+    }
 }

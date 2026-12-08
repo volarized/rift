@@ -1291,3 +1291,128 @@ fn an_unreached_augmentation_keeps_the_files_own_exports_public() {
         ],
     );
 }
+
+#[test]
+fn augmentation_1721_relative_import_uses_first_candidate() {
+    for (specifier, first, second) in [
+        ("./g", "g.ts", "g.d.ts"),
+        ("./g", "g.d.ts", "g/index.d.ts"),
+        ("./g.jsx", "g.tsx", "g.ts"),
+        ("./g.js", "g.ts", "g.tsx"),
+        ("./g.mjs", "g.mts", "g.d.mts"),
+        ("./g.cjs", "g.cts", "g.d.cts"),
+    ] {
+        let source = format!("import '{specifier}';");
+        let found = analyze(
+            r#"{"name":"beacon","version":"1.0.0","exports":"./index.d.ts"}"#,
+            &[
+                ("index.d.ts", &source),
+                (
+                    first,
+                    "export {}; declare module 'beacon/sub' { interface First {} }",
+                ),
+                (
+                    second,
+                    "export {}; declare module 'beacon/sub' { interface Second {} }",
+                ),
+            ],
+        );
+        assert_eq!(
+            public(&found, &["beacon/sub", "First"], first),
+            Some(true),
+            "{specifier}"
+        );
+        assert_eq!(
+            public(&found, &["beacon/sub", "Second"], second),
+            Some(false),
+            "{specifier}"
+        );
+    }
+}
+
+#[test]
+fn augmentation_1721_reference_types_uses_first_declaration() {
+    for second in ["g.ts", "g/index.d.ts", "g/package.json"] {
+        let found = analyze(
+            r#"{"name":"beacon","version":"1.0.0","exports":"./index.d.ts"}"#,
+            &[
+                ("index.d.ts", "/// <reference types=\"./g\" />\n"),
+                (
+                    "g.d.ts",
+                    "export {}; declare module 'beacon/sub' { interface First {} }",
+                ),
+                (
+                    second,
+                    if second == "g/package.json" {
+                        "{}"
+                    } else {
+                        "export {}; declare module 'beacon/sub' { interface Second {} }"
+                    },
+                ),
+            ],
+        );
+        assert_eq!(
+            public(&found, &["beacon/sub", "First"], "g.d.ts"),
+            Some(true),
+            "{second}"
+        );
+        if second != "g/package.json" {
+            assert_eq!(
+                public(&found, &["beacon/sub", "Second"], second),
+                Some(false),
+                "{second}"
+            );
+        }
+    }
+}
+
+#[test]
+fn augmentation_1721_jsx_export_uses_tsx_before_ts() {
+    let found = analyze(
+        r#"{"name":"beacon","version":"1.0.0","exports":"./g.jsx"}"#,
+        &[
+            (
+                "g.tsx",
+                "export {}; declare module 'beacon/sub' { interface First {} }",
+            ),
+            (
+                "g.ts",
+                "export {}; declare module 'beacon/sub' { interface Second {} }",
+            ),
+        ],
+    );
+    assert_eq!(
+        public(&found, &["beacon/sub", "First"], "g.tsx"),
+        Some(true)
+    );
+    assert_eq!(
+        public(&found, &["beacon/sub", "Second"], "g.ts"),
+        Some(false)
+    );
+}
+
+#[test]
+fn augmentation_1721_reference_types_prefers_file_to_directory() {
+    let found = analyze(
+        r#"{"name":"beacon","version":"1.0.0","exports":"./index.d.ts"}"#,
+        &[
+            ("index.d.ts", "/// <reference types=\"./g\" />\n"),
+            (
+                "g.d.ts",
+                "export {}; declare module 'beacon/sub' { interface First {} }",
+            ),
+            (
+                "g/index.d.ts",
+                "export {}; declare module 'beacon/sub' { interface Second {} }",
+            ),
+        ],
+    );
+    assert_eq!(
+        public(&found, &["beacon/sub", "First"], "g.d.ts"),
+        Some(true)
+    );
+    assert_eq!(
+        public(&found, &["beacon/sub", "Second"], "g/index.d.ts"),
+        Some(false)
+    );
+}

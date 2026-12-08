@@ -3,13 +3,13 @@
 use super::javascript::{ModuleMode, PackageModes, javascript_or_typescript, js_binding};
 use super::{File, Target, Work};
 use crate::analyzer::module::typescript::{binding_name_from_token, folder_path};
-use rift_syntax::EcmaScriptKeyword;
 use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::EcmaScriptToken;
 use rift_syntax::EcmaScriptWellKnownName;
 use rift_syntax::{
     ByteRange, JavaScriptSyntaxProvider, StaticBindingKind, SyntaxExportBinding, SyntaxExportKind,
 };
+use rift_syntax::{EcmaScriptExtension, EcmaScriptKeyword};
 use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1047,22 +1047,28 @@ pub(super) fn declared_file<'index, 'source>(
     first_declared(files, &stems, SOURCES, DECLARATIONS)
 }
 
-const SOURCES: &[&str] = &[".ts", ".tsx"];
-const DECLARATIONS: &[&str] = &[".d.ts"];
+const SOURCES: &[EcmaScriptExtension] = &[EcmaScriptExtension::Ts, EcmaScriptExtension::Tsx];
+const JSX_SOURCES: &[EcmaScriptExtension] = &[EcmaScriptExtension::Tsx, EcmaScriptExtension::Ts];
+const DECLARATIONS: &[EcmaScriptExtension] = &[EcmaScriptExtension::Dts];
 
 /// The stem of a written runtime path, with the extensions of its sources and declarations.
 pub(crate) fn declared_extensions(
     path: &str,
-) -> Option<(&str, &'static [&'static str], &'static [&'static str])> {
+) -> Option<(
+    &str,
+    &'static [EcmaScriptExtension],
+    &'static [EcmaScriptExtension],
+)> {
+    use EcmaScriptExtension::{Cjs, Cts, Dcts, Dmts, Js, Jsx, Mjs, Mts};
     [
-        (".js", SOURCES, DECLARATIONS),
-        (".jsx", SOURCES, DECLARATIONS),
-        (".mjs", &[".mts"], &[".d.mts"]),
-        (".cjs", &[".cts"], &[".d.cts"]),
+        (Js, SOURCES, DECLARATIONS),
+        (Jsx, JSX_SOURCES, DECLARATIONS),
+        (Mjs, &[Mts], &[Dmts]),
+        (Cjs, &[Cts], &[Dcts]),
     ]
     .into_iter()
     .find_map(|(written, sources, declarations)| {
-        Some((path.strip_suffix(written)?, sources, declarations))
+        Some((path.strip_suffix(written.as_str())?, sources, declarations))
     })
 }
 
@@ -1079,14 +1085,14 @@ fn typed_file<'index, 'source>(
 fn first_declared<'index, 'source>(
     files: &'index dyn ExportFiles<'source>,
     stems: &[String],
-    sources: &[&str],
-    declarations: &[&str],
+    sources: &[EcmaScriptExtension],
+    declarations: &[EcmaScriptExtension],
 ) -> Option<&'index File<'source>> {
     for extensions in [sources, declarations] {
         let mut found = None;
         for stem in stems {
             for extension in extensions {
-                if let Some(file) = typed_file(files, &format!("{stem}{extension}"))
+                if let Some(file) = typed_file(files, &format!("{stem}{}", extension.as_str()))
                     && found.replace(file).is_some()
                 {
                     return None;

@@ -1,6 +1,6 @@
 //! The file a package entry names, decided over captured evidence.
 
-use rift_syntax::EcmaScriptLanguage;
+use rift_syntax::{EcmaScriptExtension, EcmaScriptLanguage};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProjectPath;
@@ -11,11 +11,24 @@ use crate::static_resolution::{declared_extensions, is_declaration_file};
 use crate::{ArchiveMemberKind, ModulePlacementInput, PackageSource};
 
 /// Extensions Node tries after an exact file name, in its order.
-const RUNTIME_EXTENSIONS: [&str; 3] = [".js", ".json", ".node"];
+const RUNTIME_EXTENSIONS: [EcmaScriptExtension; 3] = [
+    EcmaScriptExtension::Js,
+    EcmaScriptExtension::Json,
+    EcmaScriptExtension::Node,
+];
 /// Extensions TypeScript tries for a path without one, in its order.
-const TYPES_EXTENSIONS: [&str; 3] = [".ts", ".tsx", ".d.ts"];
+const TYPES_EXTENSIONS: [EcmaScriptExtension; 3] = [
+    EcmaScriptExtension::Ts,
+    EcmaScriptExtension::Tsx,
+    EcmaScriptExtension::Dts,
+];
 /// Extensions of a file TypeScript reads as it is spelled.
-const TYPES_SOURCES: [&str; 4] = [".ts", ".tsx", ".mts", ".cts"];
+const TYPES_SOURCES: [EcmaScriptExtension; 4] = [
+    EcmaScriptExtension::Ts,
+    EcmaScriptExtension::Tsx,
+    EcmaScriptExtension::Mts,
+    EcmaScriptExtension::Cts,
+];
 
 /// What an entry of a package resolves to.
 pub(super) enum Entry {
@@ -191,9 +204,7 @@ impl<'input> PackageFiles<'input> {
             .and_then(|path| ProjectPath::new(path).ok())
     }
 
-    /// A written relative module confirms only one captured declaration path. A typed
-    /// source or another possible declaration with captured file evidence takes precedence
-    /// over this proof.
+    /// The declaration chosen by a relative import, when no source candidate precedes it.
     pub(super) fn relative_declaration(
         &self,
         from: &ProjectPath,
@@ -203,11 +214,29 @@ impl<'input> PackageFiles<'input> {
             .filter(|path| is_declaration_file(path.as_str()))
     }
 
-    /// A unique captured TypeScript source loaded by a relative import or re-export.
+    /// Relative reference-types directives probe only declaration candidates.
+    pub(super) fn reference_types(
+        &self,
+        from: &ProjectPath,
+        specifier: &str,
+    ) -> Option<ProjectPath> {
+        self.relative_module(from, specifier, true)
+    }
+
+    /// The first captured TypeScript source loaded by a relative import or re-export.
     pub(super) fn relative_type_module(
         &self,
         from: &ProjectPath,
         specifier: &str,
+    ) -> Option<ProjectPath> {
+        self.relative_module(from, specifier, false)
+    }
+
+    fn relative_module(
+        &self,
+        from: &ProjectPath,
+        specifier: &str,
+        declarations_only: bool,
     ) -> Option<ProjectPath> {
         if !(specifier.starts_with("./") || specifier.starts_with("../"))
             || specifier.contains(['%', '?', '#'])
@@ -227,20 +256,13 @@ impl<'input> PackageFiles<'input> {
         let candidates = if let Some(siblings) = type_substitutions(&path) {
             siblings.collect::<Vec<_>>()
         } else {
-            if self.presence(&format!("{path}/package.json")) == Presence::File {
-                return None;
-            }
             types_candidates(&path)?
         };
-        let mut existing = candidates
+        candidates
             .into_iter()
-            .filter(|path| self.presence(path) == Presence::File);
-        let first = existing.next()?;
-        existing
-            .next()
-            .is_none()
-            .then(|| ProjectPath::new(first).ok())
-            .flatten()
+            .filter(|path| !declarations_only || is_declaration_file(path))
+            .find(|path| self.presence(path) == Presence::File)
+            .and_then(|path| ProjectPath::new(path).ok())
     }
 
     /// A reference-path directive probes supported extensions when none is written.
@@ -254,17 +276,16 @@ impl<'input> PackageFiles<'input> {
             .rsplit_once('/')
             .map_or("", |(folder, _)| folder);
         let path = folder_path(folder, reference)?;
-        let extensions = if std::path::Path::new(&path).extension().is_none() {
-            TYPES_EXTENSIONS.as_slice()
+        // TypeScript's hasExtension checks for any dot in the base name, including a leading dot.
+        let candidates = if path.rsplit('/').next()?.contains('.') {
+            vec![path]
         } else {
-            &[]
+            TYPES_EXTENSIONS
+                .map(|extension| format!("{path}{}", extension.as_str()))
+                .to_vec()
         };
-        std::iter::once(path.clone())
-            .chain(
-                extensions
-                    .iter()
-                    .map(|extension| format!("{path}{extension}")),
-            )
+        candidates
+            .into_iter()
             .find(|candidate| self.presence(candidate) == Presence::File)
             .and_then(|path| ProjectPath::new(path).ok())
     }
@@ -461,7 +482,7 @@ fn default_types(main: Option<&str>) -> Option<Vec<String>> {
     if main.is_empty() {
         return Some(
             TYPES_EXTENSIONS
-                .map(|extension| format!("index{extension}"))
+                .map(|extension| format!("index{}", extension.as_str()))
                 .to_vec(),
         );
     }
@@ -492,7 +513,7 @@ pub(super) fn type_substitutions(path: &str) -> Option<impl Iterator<Item = Stri
         sources
             .iter()
             .chain(declarations)
-            .map(move |extension| format!("{stem}{extension}")),
+            .map(move |extension| format!("{stem}{}", extension.as_str())),
     )
 }
 
@@ -504,8 +525,9 @@ fn runtime_candidates(main: Option<&str>, directory: &str) -> Option<Vec<String>
         let path = normalized(main)?;
         if !path.is_empty() {
             candidates.extend(runtime_file_candidates(&path));
-            candidates
-                .extend(RUNTIME_EXTENSIONS.map(|extension| format!("{path}/index{extension}")));
+            candidates.extend(
+                RUNTIME_EXTENSIONS.map(|extension| format!("{path}/index{}", extension.as_str())),
+            );
         }
     }
     let index = if directory.is_empty() {
@@ -513,7 +535,7 @@ fn runtime_candidates(main: Option<&str>, directory: &str) -> Option<Vec<String>
     } else {
         format!("{directory}/index")
     };
-    candidates.extend(RUNTIME_EXTENSIONS.map(|extension| format!("{index}{extension}")));
+    candidates.extend(RUNTIME_EXTENSIONS.map(|extension| format!("{index}{}", extension.as_str())));
     Some(candidates)
 }
 
@@ -521,7 +543,7 @@ fn runtime_file_candidates(path: &str) -> impl Iterator<Item = String> + '_ {
     std::iter::once(path.to_owned()).chain(
         RUNTIME_EXTENSIONS
             .into_iter()
-            .map(move |extension| format!("{path}{extension}")),
+            .map(move |extension| format!("{path}{}", extension.as_str())),
     )
 }
 
@@ -559,20 +581,22 @@ fn types_candidates(types: &str) -> Option<Vec<String>> {
     let path = normalized(types)?;
     if TYPES_SOURCES
         .iter()
-        .any(|extension| path.ends_with(extension))
+        .any(|extension| path.ends_with(extension.as_str()))
     {
         return Some(vec![path]);
     }
     let mut candidates = Vec::new();
     if !path.is_empty() {
-        candidates.extend(TYPES_EXTENSIONS.map(|extension| format!("{path}{extension}")));
+        candidates
+            .extend(TYPES_EXTENSIONS.map(|extension| format!("{path}{}", extension.as_str())));
     }
     let folder = if path.is_empty() {
         String::new()
     } else {
         format!("{path}/")
     };
-    candidates.extend(TYPES_EXTENSIONS.map(|extension| format!("{folder}index{extension}")));
+    candidates
+        .extend(TYPES_EXTENSIONS.map(|extension| format!("{folder}index{}", extension.as_str())));
     Some(candidates)
 }
 
@@ -706,6 +730,29 @@ mod tests {
         assert_eq!(
             folder.paths.last().map(String::as_str),
             Some("lib/index.node")
+        );
+    }
+    #[test]
+    fn reference_path_1721_probes_extensions_without_exact_name_or_directory() {
+        let from = ProjectPath::new("index.d.ts").expect("entry path");
+        let paths = [
+            "g",
+            "g.ts",
+            "g.tsx",
+            "g.d.ts",
+            "g/index.d.ts",
+            ".hidden.ts",
+            "folder/index.d.ts",
+        ]
+        .map(|path| ProjectPath::new(path).expect("candidate path"));
+        let sources = paths.each_ref().map(|path| PackageSource::new(path, ""));
+        let files = PackageFiles::from_sources(&sources, &[], None);
+        assert_eq!(files.reference_path(&from, "g").as_ref(), Some(&paths[1]));
+        assert!(files.reference_path(&from, ".hidden").is_none());
+        assert!(files.reference_path(&from, "folder").is_none());
+        assert_eq!(
+            files.reference_path(&from, "g.d.ts").as_ref(),
+            Some(&paths[3])
         );
     }
 }

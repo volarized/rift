@@ -54,6 +54,25 @@ macro_rules! text_enum {
 }
 
 text_enum! {
+    /// File extensions used by ECMAScript package resolution.
+    EcmaScriptExtension, ecmascript_extensions_round_trip {
+        Ts => ".ts",
+        Tsx => ".tsx",
+        Dts => ".d.ts",
+        Mts => ".mts",
+        Dmts => ".d.mts",
+        Cts => ".cts",
+        Dcts => ".d.cts",
+        Js => ".js",
+        Jsx => ".jsx",
+        Mjs => ".mjs",
+        Cjs => ".cjs",
+        Json => ".json",
+        Node => ".node",
+    }
+}
+
+text_enum! {
     /// Standard package export conditions used by ECMAScript resolution.
     EcmaScriptPackageCondition, ecmascript_package_conditions_round_trip {
         Types => "types",

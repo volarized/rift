@@ -45,9 +45,9 @@ pub use document::{
 };
 pub use ecmascript::{
     CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, EcmaScriptDirective,
-    EcmaScriptDocTag, EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind,
-    EcmaScriptPackageCondition, EcmaScriptSymbolKind, EcmaScriptSyntheticKind, EcmaScriptToken,
-    EcmaScriptWellKnownName, syntax_cache_path_mode,
+    EcmaScriptDocTag, EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptLanguage,
+    EcmaScriptNodeKind, EcmaScriptPackageCondition, EcmaScriptSymbolKind, EcmaScriptSyntheticKind,
+    EcmaScriptToken, EcmaScriptWellKnownName, syntax_cache_path_mode,
 };
 pub use html::HtmlSyntaxProvider;
 pub use javascript::JavaScriptSyntaxProvider;
