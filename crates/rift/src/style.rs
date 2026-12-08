@@ -784,42 +784,43 @@ pub(crate) fn end_status_block() {
 }
 
 /// Releases the records held while a status block drew when it drops, on a return or
-/// an unwind alike.
-pub(crate) struct HeldRecords {
+/// an unwind alike, into `sink`: the process's standard error outside tests.
+pub(crate) struct HeldRecords<W: io::Write = io::Stderr> {
     output: Output,
+    sink: W,
 }
 
 impl HeldRecords {
-    /// A guard that prints the held records through `output` when it drops.
-    pub(crate) const fn new(output: Output) -> Self {
-        Self { output }
+    /// A guard that prints the held records on standard error when it drops.
+    pub(crate) fn new(output: Output) -> Self {
+        Self {
+            output,
+            sink: io::stderr(),
+        }
     }
 }
 
-impl Drop for HeldRecords {
+impl<W: io::Write> Drop for HeldRecords<W> {
     /// Prints the held records, then one warn line counting the records dropped past the
     /// bound, if any.
     fn drop(&mut self) {
         let (held, _, dropped) =
             std::mem::take(&mut *HELD_RECORDS.lock().unwrap_or_else(PoisonError::into_inner));
-        {
-            let mut stderr = io::stderr().lock();
-            let _ = stderr.write_all(&held);
-            let _ = stderr.flush();
-        }
+        let _ = self.sink.write_all(&held);
         if dropped > 0 {
             let noun = if dropped == 1 {
                 "more log record"
             } else {
                 "more log records"
             };
-            self.output.write(
-                Stream::Stderr,
-                &[StatusLine::new(Glyph::Warn)
-                    .value(thousands(dropped))
-                    .text(format!(" {noun} left out."))],
-            );
+            let line = StatusLine::new(Glyph::Warn)
+                .value(thousands(dropped))
+                .text(format!(" {noun} left out."));
+            let _ = self
+                .sink
+                .write_all(rendered(&[line], self.output.stderr).as_bytes());
         }
+        let _ = self.sink.flush();
     }
 }
 
@@ -1870,5 +1871,92 @@ mod status_terminal_tests {
         assert!(lines[0].ends_with("📦 source  writing..."), "{lines:#?}");
         assert!(lines[1].ends_with("🔍 history analyzing..."), "{lines:#?}");
         assert_eq!(lines[2], "error: the sync failed");
+    }
+}
+
+#[cfg(test)]
+mod held_records_tests {
+    use std::io::{self, Write as _};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::{
+        BlockRecords, HeldRecords, Output, RecordStderr, begin_status_block, end_status_block,
+    };
+
+    /// A sink the test reads back.
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Sink {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+                .into_owned()
+        }
+    }
+
+    impl io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Writes one `warn` record from a target outside the sync through the record writer.
+    fn warn_from_elsewhere() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(RecordStderr::new)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: "rift_mcp::other", "an unrelated warning");
+        });
+    }
+
+    /// A record written while the sync's lines show is held, then printed once after those
+    /// lines when the guard drops.
+    #[test]
+    fn a_held_record_prints_once_after_the_block_when_the_guard_drops() {
+        let sink = Sink::default();
+        let mut guard = HeldRecords {
+            output: Output::plain(),
+            sink: sink.clone(),
+        };
+        begin_status_block(None, BlockRecords::Hold);
+        warn_from_elsewhere();
+        assert_eq!(sink.text(), "", "the record waits while the block shows");
+        guard.sink.write_all(b"stage line\n").expect("sink");
+        end_status_block();
+        drop(guard);
+        let text = sink.text();
+        assert_eq!(text.matches("an unrelated warning").count(), 1, "{text}");
+        assert!(text.starts_with("stage line\n"), "{text}");
+        assert!(text.contains("WARN rift_mcp::other"), "{text}");
+    }
+
+    /// The guard prints the held records when a panic unwinds through it.
+    #[test]
+    fn a_held_record_prints_when_a_panic_unwinds_through_the_guard() {
+        let sink = Sink::default();
+        let held = sink.clone();
+        let unwound = std::panic::catch_unwind(move || {
+            let _guard = HeldRecords {
+                output: Output::plain(),
+                sink: held,
+            };
+            begin_status_block(None, BlockRecords::Hold);
+            warn_from_elsewhere();
+            end_status_block();
+            panic!("the command failed");
+        });
+        assert!(unwound.is_err());
+        let text = sink.text();
+        assert_eq!(text.matches("an unrelated warning").count(), 1, "{text}");
     }
 }

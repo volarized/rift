@@ -4271,6 +4271,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml_edit",
+ "tracing",
+ "tracing-subscriber",
  "ty_vendored",
  "unicode-width",
  "waitpid-any",
