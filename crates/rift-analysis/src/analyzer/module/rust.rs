@@ -6,6 +6,7 @@ use rift_core::{FileDigest, ProjectPath};
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_protocol::read::Language;
+use rift_protocol::read::ProjectPath as ObservationPath;
 use rift_syntax::{
     RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind, ShippedLanguage, SyntaxFacts,
     SyntaxLimits,
@@ -78,17 +79,17 @@ pub(super) fn prepare(
     };
     let originals = original_sources(input);
     let configurations = configuration::Configurations::new(input);
-    let Some((mut assigned, mut pending, root, crate_preludes)) =
+    let Some((mut assigned, mut pending, root, crate_preludes, mut walks)) =
         library_roots_pending(input, &inventory, &configurations)
     else {
         return super::PreparedModule::default();
     };
-    let (mut closed, mut routes) = (true, shared::Routes::default());
+    let mut routes = shared::Routes::default();
     let mut files = FileProducts::default();
     let mut declaring = BTreeMap::<String, Vec<(String, Declaring)>>::new();
     while let Some((path, namespace, directory, scope, library)) = pending.pop_front() {
         let Some(file) = original_file(&inventory, &originals, &path) else {
-            closed = false;
+            walks.open(&path);
             continue;
         };
         let mut admitted = std::collections::BTreeSet::new();
@@ -110,7 +111,7 @@ pub(super) fn prepare(
         );
         routes.record(file, &namespace, &ordinary, &children);
         let prelude = file_prelude(&crate_preludes, &namespace, textual, defined);
-        closed &= module_traversal_is_closed(file, &ordinary, &admitted, input.syntax());
+        walks.record(&path, file, (&ordinary, &admitted, &children));
         files.request(&namespace, exports);
         record_module_declarations(&mut declaring, &path, ordinary, conditioned, &configuration);
         retain_file_declarations(
@@ -150,14 +151,14 @@ pub(super) fn prepare(
         &mut files.anchors,
     );
     let mut prepared = super::PreparedModule {
-        rust_crates: file_crates(&assigned, &shared_rust_modules),
+        outside_modules: walks.outside_modules(input, &inventory, &originals, &assigned),
+        rust_crates: walks.charged(file_crates(&assigned, &shared_rust_modules)),
         anchors: files.anchors,
         rust_macro_items: files.macro_items,
         rust_macro_expansions: files.expansions,
         rust_replaced_scopes: files.replaced,
         rust_modules,
         shared_rust_modules,
-        outside_modules: target_paths(input, &inventory, &originals, &assigned, closed),
         ..Default::default()
     };
     thread_locals::retain_public(&mut prepared);
@@ -533,28 +534,219 @@ fn module_traversal_is_closed(
         })
 }
 
+/// The Cargo packages of a workspace and whether each one's library walk is closed.
+///
+/// Cargo closes each package's targets over its own module tree, so a file no target of a
+/// package reaches can hold a library item of that package only while that package's own
+/// walk leaves module source unresolved. A file under no package can be reached from any
+/// library, so it follows every walk.
+#[derive(Debug)]
+struct PackageWalks {
+    /// Directories of the manifests that declare a package.
+    packages: std::collections::BTreeSet<String>,
+    /// The library crate each package directory's manifest declares.
+    crates: BTreeMap<String, String>,
+    /// Package directories whose library walk leaves module source unresolved.
+    open: std::collections::BTreeSet<String>,
+    /// Whether a walk left module source unresolved in a file under no package.
+    unpackaged_open: bool,
+    /// Files no library reaches, not exempt, by the library of their package.
+    charged: BTreeMap<String, String>,
+    limits: SyntaxLimits,
+}
+
+/// The modules one file declares, ordinary and through macros, and its admitted
+/// invocations.
+type FileModules<'a> = (
+    &'a [ChildModulePath],
+    &'a std::collections::BTreeSet<rift_syntax::ByteRange>,
+    &'a [(String, Vec<String>, macros::Scope)],
+);
+
+impl PackageWalks {
+    /// The packages of the captured manifests, with every package whose declared library
+    /// no walk of `roots` covers already open: a duplicate library name, a shared root, or a
+    /// root the inventory does not hold leaves its library items unestablished.
+    fn of(input: &ModulePlacementInput<'_>, roots: &BTreeMap<String, Vec<String>>) -> Self {
+        let (packages, crates) = package_directories(input);
+        let mut walks = Self {
+            packages,
+            crates,
+            open: std::collections::BTreeSet::new(),
+            unpackaged_open: false,
+            charged: BTreeMap::new(),
+            limits: input.syntax(),
+        };
+        let walked = roots
+            .keys()
+            .filter_map(|root| walks.package(root))
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>();
+        walks.open = walks
+            .crates
+            .keys()
+            .filter(|package| !walked.contains(*package))
+            .cloned()
+            .collect();
+        walks
+    }
+
+    /// The directory of the innermost package manifest above `path`.
+    fn package(&self, path: &str) -> Option<&str> {
+        let mut directory = path;
+        while let Some((parent, _)) = directory.rsplit_once('/') {
+            directory = parent;
+            if let Some(package) = self.packages.get(directory) {
+                return Some(package);
+            }
+        }
+        self.packages.get("").map(String::as_str)
+    }
+
+    /// Records that the walk through `path` leaves module source unresolved.
+    fn open(&mut self, path: &str) {
+        match self.package(path).map(str::to_owned) {
+            Some(package) => {
+                self.open.insert(package);
+            }
+            None => self.unpackaged_open = true,
+        }
+    }
+
+    /// Records the walk through `path`: it is open when the file leaves module source
+    /// unresolved, or declares a module outside its own package, as a `#[path]` attribute
+    /// can place it.
+    fn record(&mut self, path: &str, file: &super::SelectedFile<'_>, modules: FileModules<'_>) {
+        let (ordinary, admitted, children) = modules;
+        let package = self.package(path);
+        if !module_traversal_is_closed(file, ordinary, admitted, self.limits)
+            || children
+                .iter()
+                .any(|(child, ..)| self.package(child) != package)
+        {
+            self.open(path);
+        }
+    }
+
+    /// Whether every walk that could reach `path` is closed.
+    fn closed_for(&self, path: &str) -> bool {
+        match self.package(path) {
+            Some(package) => !self.open.contains(package),
+            None => self.open.is_empty() && !self.unpackaged_open,
+        }
+    }
+
+    /// The files exempt from identity coverage, as [`target_paths`] selects them. Each
+    /// other Rust file no library reaches is charged to the library of the package that
+    /// contains it.
+    fn outside_modules(
+        &mut self,
+        input: &ModulePlacementInput<'_>,
+        inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
+        originals: &BTreeMap<&str, &str>,
+        assigned: &BTreeMap<String, Vec<String>>,
+    ) -> std::collections::BTreeSet<String> {
+        let exempt = target_paths(input, inventory, originals, assigned, self);
+        self.charged = inventory
+            .iter()
+            .filter(|(path, file)| {
+                *file.syntax.language() == ShippedLanguage::Rust.language()
+                    && !assigned.contains_key(**path)
+                    && !exempt.contains(**path)
+            })
+            .filter_map(|(path, _)| {
+                let name = self.crates.get(self.package(path)?)?;
+                Some(((*path).to_owned(), name.clone()))
+            })
+            .collect();
+        exempt
+    }
+
+    /// The crate of each file one library reaches, with the unreached files charged to
+    /// their package's library.
+    fn charged(&mut self, mut crates: BTreeMap<String, String>) -> BTreeMap<String, String> {
+        crates.append(&mut self.charged);
+        crates
+    }
+}
+
+/// Directories of the captured manifests that declare a package, and the library crate
+/// of each one with a library target: a `[lib]` table, or a captured inferred root.
+fn package_directories(
+    input: &ModulePlacementInput<'_>,
+) -> (std::collections::BTreeSet<String>, BTreeMap<String, String>) {
+    let mut packages = std::collections::BTreeSet::new();
+    let mut crates = BTreeMap::new();
+    let captured = std::cell::OnceCell::new();
+    for source in input.files().iter().chain(input.context_sources()) {
+        let manifest = source.path().as_str();
+        let parent = if manifest == "Cargo.toml" {
+            ""
+        } else if let Some(parent) = manifest.strip_suffix("/Cargo.toml") {
+            parent
+        } else {
+            continue;
+        };
+        if source.text().len() > input.syntax().source_bytes_max() {
+            continue;
+        }
+        let Ok(metadata) = toml::from_str::<RuntimeCargoMetadata>(source.text()) else {
+            continue;
+        };
+        if metadata.package.is_none() {
+            continue;
+        }
+        packages.insert(parent.to_owned());
+        let Some((_, name, Some(root))) = library_target(parent, &metadata) else {
+            continue;
+        };
+        // A `[lib]` table declares a library whether or not its root was captured. Cargo
+        // infers one only from a root that exists: a captured root, or a root the observed
+        // build paths report as a file. Without observations the capture is the whole
+        // release, so an uncaptured root is absent; an unobserved root may exist.
+        let exists = metadata.lib.is_some()
+            || captured
+                .get_or_init(|| original_sources(input))
+                .contains_key(root.as_str())
+            || input.build_paths().is_some_and(|observed| {
+                !matches!(
+                    observed.get(&ObservationPath(root.clone())),
+                    Some(None | Some(crate::ArchiveMemberKind::Directory))
+                )
+            });
+        if exists {
+            crates.insert(parent.to_owned(), name);
+        }
+    }
+    (packages, crates)
+}
+
 /// Original paths of the Cargo targets other than a library, and of the modules they
 /// declare, that no library namespace reaches.
 ///
 /// A library namespace is the only Rust namespace that establishes identities, so a
 /// declaration in one of these files carries none by construction. A file no target
-/// reaches is exempt only when the library traversal is closed. Otherwise its
-/// declarations may belong to a library module hidden by unresolved source.
+/// reaches is exempt only when every walk that could reach it is closed: its package's
+/// own, or every walk for a file under no package. Otherwise its declarations may belong
+/// to a library module hidden by unresolved source.
 fn target_paths(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
     originals: &BTreeMap<&str, &str>,
     assigned: &BTreeMap<String, Vec<String>>,
-    closed: bool,
+    walks: &PackageWalks,
 ) -> std::collections::BTreeSet<String> {
-    if closed {
-        return inventory
-            .iter()
-            .filter(|(path, file)| {
-                !assigned.contains_key(**path) && original_source_is_valid(file, originals)
-            })
-            .map(|(path, _)| (*path).to_owned())
-            .collect();
+    let unreached = inventory
+        .iter()
+        .filter(|(path, file)| {
+            !assigned.contains_key(**path)
+                && walks.closed_for(path)
+                && original_source_is_valid(file, originals)
+        })
+        .map(|(path, _)| (*path).to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    if walks.open.is_empty() && !walks.unpackaged_open {
+        return unreached;
     }
     let mut reached = std::collections::BTreeSet::new();
     let configurations = configuration::Configurations::new(input);
@@ -591,6 +783,7 @@ fn target_paths(
         }
     }
     reached.retain(|path| !assigned.contains_key(path));
+    reached.extend(unreached);
     reached
 }
 
@@ -664,6 +857,7 @@ type LibraryRoots = (
     Pending,
     Option<String>,
     BTreeMap<String, rift_syntax::RustPreludeMacros>,
+    PackageWalks,
 );
 
 /// Prelude macros that the crate root's `extern crate` items replace in every file of
@@ -724,7 +918,8 @@ fn library_roots_pending(
         .front()
         .filter(|_| matches!(input.namespace(), SymbolNamespace::Package { .. }))
         .map(|(path, ..)| path.clone());
-    Some((assigned, pending, package_root, preludes))
+    let walks = PackageWalks::of(input, &assigned);
+    Some((assigned, pending, package_root, preludes, walks))
 }
 
 fn library_root(
@@ -1229,17 +1424,56 @@ pub(crate) fn cargo_library_target(
     manifest: &str,
 ) -> Option<(String, String, Option<String>)> {
     let metadata = toml::from_str::<RuntimeCargoMetadata>(manifest).ok()?;
-    let package = metadata.package?;
+    library_target(directory, &metadata)
+}
+
+/// The package name, library crate name, and library root path a parsed manifest in
+/// `directory` declares.
+fn library_target(
+    directory: &str,
+    metadata: &RuntimeCargoMetadata,
+) -> Option<(String, String, Option<String>)> {
+    let package = metadata.package.as_ref()?;
     let enabled = package.autolib != Some(false) || metadata.lib.is_some();
-    let library = metadata.lib.unwrap_or_default();
-    let name = crate_name(package.name.clone(), library.name);
+    let library = metadata.lib.as_ref();
+    let name = crate_name(
+        package.name.clone(),
+        library.and_then(|library| library.name.clone()),
+    );
     if !crate_name_is_valid(&name) {
         return None;
     }
     let path = enabled
-        .then(|| library.path.as_deref().unwrap_or("src/lib.rs"))
+        .then(|| {
+            library
+                .and_then(|library| library.path.as_deref())
+                .unwrap_or("src/lib.rs")
+        })
         .and_then(|path| target_path(directory, path));
-    Some((package.name, name, path))
+    Some((package.name.clone(), name, path))
+}
+
+/// Requests the inferred library root of a Cargo package manifest, so its existence is
+/// observed rather than read from selected-file absence.
+pub(super) fn build_paths(
+    metadata: crate::PackageSource<'_>,
+    source_bytes_max: usize,
+) -> Option<Vec<ObservationPath>> {
+    let manifest = metadata.path().as_str();
+    let parent = if manifest == "Cargo.toml" {
+        ""
+    } else {
+        manifest.strip_suffix("/Cargo.toml")?
+    };
+    if metadata.text().len() > source_bytes_max {
+        return None;
+    }
+    let parsed = toml::from_str::<RuntimeCargoMetadata>(metadata.text()).ok()?;
+    if parsed.lib.is_some() {
+        return None;
+    }
+    let (_, _, root) = library_target(parent, &parsed)?;
+    Some(vec![ObservationPath(root?)])
 }
 
 fn source_identifier(name: &str) -> Option<String> {

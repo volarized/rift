@@ -4102,3 +4102,192 @@ fn block_reads_consume_a_work_bound() -> TestResult {
     }
     Ok(())
 }
+
+/// Reorders complete central records without changing local headers or member bytes.
+fn shuffle_zip_directory(
+    bytes: &[u8],
+) -> Result<(Vec<u8>, Vec<usize>), Box<dyn std::error::Error>> {
+    let archive = rawzip::ZipArchive::from_slice(bytes).map_err(|error| error.to_string())?;
+    let mut entries = archive.entries();
+    let mut offsets = Vec::new();
+    while let Some(entry) = entries.next_entry()? {
+        offsets.push(usize::try_from(entry.central_directory_offset())?);
+    }
+    let count = offsets.len();
+    offsets.push(bytes.len() - ZIP_FOOTER_BYTES);
+    let order = (0..count)
+        .map(|index| (index * 7919) % count)
+        .collect::<Vec<_>>();
+    let mut shuffled = bytes[..offsets[0]].to_vec();
+    for &index in &order {
+        shuffled.extend_from_slice(&bytes[offsets[index]..offsets[index + 1]]);
+    }
+    shuffled.extend_from_slice(&bytes[*offsets.last().ok_or("missing footer")?..]);
+    Ok((shuffled, order))
+}
+
+// Issue #1132: directory order must not turn a forward payload pass into one block per member.
+#[test]
+fn shuffled_zip_directory_reads_the_same_blocks_as_file_order() -> TestResult {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for index in 0..20_000_u32 {
+        writer.start_file(format!("release/{index:05}"), options)?;
+        writer.write_all(&index.to_le_bytes())?;
+    }
+    let original = writer.finish()?.into_inner();
+    for repeated in [false, true] {
+        let mut bytes = original.clone();
+        if repeated {
+            replace_zip_name(&mut bytes, b"release/19999", b"release/00000");
+        }
+        let (shuffled, order) = shuffle_zip_directory(&bytes)?;
+        let read = |bytes: &[u8]| -> Result<_, Box<dyn std::error::Error>> {
+            let digest = ArchiveDigest::Sha256(Sha256::digest(bytes).into());
+            let mut reader = Cursor::new(bytes);
+            let mut source = Source::verified(&mut reader, &digest, ArchiveLimits::default())?;
+            let before = source.reads;
+            let visited = std::cell::RefCell::new(Vec::new());
+            let files = read_source(
+                &mut source,
+                ArchiveFormat::Zip,
+                Some("release"),
+                ArchiveLimits::default(),
+                &|path, _| {
+                    visited.borrow_mut().push(path.as_str().to_owned());
+                    true
+                },
+            )?;
+            Ok((files, before - source.reads, visited.into_inner()))
+        };
+        let (_, ordered_reads, _) = read(&bytes)?;
+        let (files, shuffled_reads, visited) = read(&shuffled)?;
+        eprintln!(
+            "repeated={repeated}: file order {ordered_reads} blocks, shuffled {shuffled_reads} blocks"
+        );
+        assert_eq!(shuffled_reads, ordered_reads, "repeated={repeated}");
+        let expected = order
+            .iter()
+            .map(|&index| {
+                format!(
+                    "{:05}",
+                    if repeated && index == 19_999 {
+                        0
+                    } else {
+                        index
+                    }
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(visited, expected);
+        assert_eq!(files.files().len(), if repeated { 19_999 } else { 20_000 });
+        if repeated {
+            let last = order
+                .iter()
+                .rev()
+                .find(|&&index| index == 0 || index == 19_999)
+                .ok_or("missing duplicate")?;
+            assert_eq!(
+                files.files()[&ProjectPath::new("00000")?],
+                u32::try_from(*last)?.to_le_bytes()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shuffled_zip_directory_preserves_local_header_refusals() -> TestResult {
+    let regular = tar::EntryType::Regular;
+    let original = zip_members_bytes(&[
+        ("release/a", b"first", regular),
+        ("release/b", b"second", regular),
+        ("release/c", b"third", regular),
+    ])?;
+    let archive = zip::ZipArchive::new(Cursor::new(&original))?;
+    let central = usize::try_from(archive.by_index_data(1)?.central_header_start())?;
+    let first = archive.by_index_data(0)?.header_start();
+    for repeated in [false, true] {
+        for offset in [u32::try_from(first + 1)?, u32::MAX] {
+            let mut bytes = original.clone();
+            if repeated {
+                replace_zip_name(&mut bytes, b"release/b", b"release/a");
+            }
+            bytes[central + 42..central + 46].copy_from_slice(&offset.to_le_bytes());
+            let (shuffled, _) = shuffle_zip_directory(&bytes)?;
+            let expected = read_zip_fixture(&bytes, ArchiveLimits::default())
+                .expect_err("invalid local header");
+            assert_eq!(
+                expected,
+                ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata)
+            );
+            assert_eq!(
+                read_zip_fixture(&shuffled, ArchiveLimits::default())
+                    .expect_err("shuffled invalid local header"),
+                expected
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shuffled_zip_members_keep_directory_order_for_replacements_and_links() -> TestResult {
+    let regular = tar::EntryType::Regular;
+    for method in [
+        zip::CompressionMethod::Stored,
+        zip::CompressionMethod::Deflated,
+        zip::CompressionMethod::Zstd,
+    ] {
+        let options = zip::write::SimpleFileOptions::default().compression_method(method);
+        for repeated in [false, true] {
+            let entries = [
+                ("release/dir/", b"".as_slice(), tar::EntryType::Directory),
+                ("release/a", b"kept", regular),
+                ("release/link-a", b"", tar::EntryType::Symlink),
+                ("release/link-b", b"", tar::EntryType::Symlink),
+                (
+                    if repeated { "release/b" } else { "release/./a" },
+                    b"omitted",
+                    regular,
+                ),
+            ];
+            let mut original = zip_members_bytes_with_options(&entries, options)?;
+            if repeated {
+                replace_zip_name(&mut original, b"release/b", b"release/a");
+            }
+            let (shuffled, order) = shuffle_zip_directory(&original)?;
+            let reordered = order
+                .iter()
+                .map(|&index| entries[index])
+                .collect::<Vec<_>>();
+            let mut reference = zip_members_bytes_with_options(&reordered, options)?;
+            if repeated {
+                replace_zip_name(&mut reference, b"release/b", b"release/a");
+            }
+            for selected in [true, false] {
+                let read = |bytes: &[u8]| {
+                    let digest = ArchiveDigest::Sha256(Sha256::digest(bytes).into());
+                    read_archive_from(
+                        Cursor::new(bytes),
+                        ArchiveFormat::Zip,
+                        &digest,
+                        Some("release"),
+                        ArchiveLimits::default(),
+                        &|_, size| selected || size == 4,
+                    )
+                };
+                let actual = read(&shuffled)?;
+                let expected = read(&reference)?;
+                assert_eq!(actual.files(), expected.files());
+                assert_eq!(actual.members(), expected.members());
+                assert_eq!(actual.skipped_links(), expected.skipped_links());
+                assert_eq!(actual.omissions(), expected.omissions());
+                assert_eq!(actual.replaced(), expected.replaced());
+                assert_eq!(actual.files()[&ProjectPath::new("a")?], b"kept");
+            }
+        }
+    }
+    Ok(())
+}

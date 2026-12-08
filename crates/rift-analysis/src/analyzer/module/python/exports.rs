@@ -56,6 +56,13 @@ pub(crate) fn importable_namespace(path: &SymbolPath) -> Option<&[String]> {
     .then_some(namespace)
 }
 
+/// Whether the file at `path` is a package's own module, `__init__.py` or its stub.
+pub(super) fn is_package_file(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .is_some_and(|name| matches!(name, "__init__.py" | "__init__.pyi"))
+}
+
 /// Leading dots climb from the importing package without passing its top level.
 pub(crate) fn python_import_target(
     module: &[String],
@@ -93,12 +100,7 @@ fn requests<'source>(
     module: &[String],
     unresolved: &mut bool,
 ) -> Vec<PythonReexport<'source>> {
-    let is_package = file
-        .path
-        .as_str()
-        .rsplit('/')
-        .next()
-        .is_some_and(|name| matches!(name, "__init__.py" | "__init__.pyi"));
+    let is_package = is_package_file(file.path.as_str());
     let spelled = |range: Option<rift_syntax::ByteRange>| {
         let range = range?;
         file.source
@@ -224,13 +226,16 @@ pub(in crate::analyzer::module) fn prepare(
 ) {
     let mut modules = BTreeMap::new();
     let mut imports = Vec::new();
+    let mut established = BTreeMap::new();
     for file in selected {
         let Some(module) = established_module(file, captured, prepared) else {
             continue;
         };
         imports.extend(requests(file, &module, &mut prepared.unresolved_exports));
+        established.insert(file.path.as_str(), module.clone());
         modules.insert(module, file.path.as_str());
     }
+    super::inherited::publish(selected, &established, prepared);
     let reexported = imports
         .iter()
         .map(|request| {
