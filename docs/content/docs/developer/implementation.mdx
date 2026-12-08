@@ -497,10 +497,12 @@ publication owns its map, source catalog, configuration, and preparation counts.
 The complete index publishes before the dependency context is read, so a version probe that
 does not return keeps no prepared file from a read. The context is read after that publication
 and arrives as a second publication over the same index: no file is read and no row is built
-again. One background reader owns that read and its version probes. A rebuild that starts from
-a publication whose context is still pending keeps the pending context and runs no probe: the
-reader publishes the context onto the rebuilt index, and reads again when the rebuild changed
-what the context is read from.
+again. One background reader owns every read of the context and its version probes. No rebuild
+reads the context or runs a probe. A rebuild that changes what the context is read from, such
+as a manifest or lockfile edit, the first file of a language, or a full rescan, publishes its
+files with the context pending again and keeps serving the context it holds until the reader
+publishes the new one onto the rebuilt index. A rebuild that changes none of that keeps a known
+context known, and keeps a read under way when the context is pending.
 
 Every read that answers from the context waits for that second publication at most 1 second,
 and at most half of what is left of its request budget: a `search` outside the `local` scope or
