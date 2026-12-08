@@ -95,6 +95,7 @@ impl PackageImportRoot {
     }
 
     /// Captures the two independent lists installed under a Setuptools root.
+    #[cfg(feature = "collector")]
     pub(crate) fn setuptools(
         prefix: Option<ProjectPath>,
         py_modules: Vec<String>,
@@ -122,6 +123,7 @@ impl PackageImportRoot {
         Ok(root)
     }
 
+    #[cfg(feature = "collector")]
     pub(crate) fn setuptools_py_modules(&self) -> &[String] {
         match self.origin {
             PackageImportRootOrigin::PyModules => &self.modules,
@@ -134,6 +136,7 @@ impl PackageImportRoot {
         }
     }
 
+    #[cfg(feature = "collector")]
     pub(crate) fn setuptools_packages(&self) -> &[String] {
         match self.origin {
             PackageImportRootOrigin::Packages => &self.modules,
