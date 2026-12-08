@@ -11093,6 +11093,64 @@ done
         Ok(())
     }
 
+    /// A served sync after startup reports the pages of the publication it hands its write
+    /// for, once, never those of the publication the server answered from before an edit
+    /// added a page.
+    #[tokio::test(start_paused = true)]
+    async fn a_served_sync_reports_the_pages_of_the_publication_it_hands() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let (server, double) = server_over_gated_store(root, "").await?;
+        let stale = current_publication(&server).await;
+        double.release_one();
+        let pages_of = |published: &crate::validation::PublishedWorkspace| {
+            published
+                .reads
+                .documentation_snapshot()
+                .index()
+                .sources
+                .len() as u64
+        };
+        fs::write(root.join("README.md"), "# Example\n\nCalls `beacon`.\n")?;
+        let mut newer = current_publication(&server).await;
+        for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
+            if pages_of(&newer) != pages_of(&stale) && newer.preparation.is_none() {
+                break;
+            }
+            tokio::time::sleep(SEARCH_TIER_POLL).await;
+            newer = current_publication(&server).await;
+        }
+        assert_eq!(
+            pages_of(&newer),
+            pages_of(&stale) + 1,
+            "the edit adds a page"
+        );
+
+        let handed = super::maintenance::hand_current(
+            &server.published,
+            &server.lexical,
+            (crate::validation::LexicalWrite::Refresh, &Arc::default()),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await?;
+        let steps = std::sync::Mutex::new(Vec::new());
+        let record = |step| steps.lock().expect("steps").push(step);
+        let report = super::maintenance::PagesReport::default();
+        report.report(&handed, &record);
+        report.report(&stale, &record);
+
+        assert_eq!(
+            *steps.lock().expect("steps"),
+            [
+                crate::index_management::IndexProgress::DocumentationWritten {
+                    pages: pages_of(&newer)
+                }
+            ]
+        );
+        assert_eq!(report.pages(), Some(pages_of(&newer)));
+        Ok(())
+    }
+
     /// A served sync whose lexical lane ended with the server answers that the server
     /// stopped, instead of reporting a write the lane dropped.
     #[tokio::test(start_paused = true)]

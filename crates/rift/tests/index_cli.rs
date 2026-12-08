@@ -735,15 +735,47 @@ fn compact_prints_its_start_line_first_then_each_step() -> TestResult {
     assert_eq!(
         steps,
         [
-            "1 of 4 compacting the repository index",
-            "2 of 4 optimizing the documentation search table",
-            "3 of 4 optimizing the source text table",
-            "4 of 4 folding the write-ahead log into the index",
+            "compacting the repository index",
+            "0 of 2 tables",
+            "optimizing the documentation search table",
+            "1 of 2 tables",
+            "optimizing the source text table",
+            "2 of 2 tables",
+            "folding the write-ahead log into the index",
         ],
         "{stderr}"
     );
     let quiet = rift(root, home.path(), &["index", "compact", "--quiet"])?;
     assert!(quiet.stderr.is_empty(), "{quiet:?}");
+    Ok(())
+}
+
+#[test]
+fn repository_compact_reports_completed_search_tables() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    git(root.path(), &["init", "-q"])?;
+    std::fs::write(root.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+    git(root.path(), &["add", "lib.rs"])?;
+    git(root.path(), &["commit", "-qm", "add source"])?;
+    json(&rift(
+        root.path(),
+        home.path(),
+        &["index", "sync", "--json"],
+    )?)?;
+    let compacted = rift(root.path(), home.path(), &["index", "compact"])?;
+    assert!(compacted.status.success(), "{compacted:?}");
+    let stderr = String::from_utf8(compacted.stderr)?;
+    let tables: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| line.split_once("🧹 ").map(|(_, action)| action))
+        .filter(|action| action.ends_with(" tables"))
+        .collect();
+    assert_eq!(
+        tables,
+        ["0 of 2 tables", "1 of 2 tables", "2 of 2 tables"],
+        "{stderr}"
+    );
     Ok(())
 }
 

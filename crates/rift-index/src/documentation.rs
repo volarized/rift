@@ -1924,6 +1924,89 @@ mod tests {
     }
 
     #[test]
+    fn a_preparation_publishes_its_pages_before_its_sources_and_attaches_them_once_complete() {
+        use crate::{DocumentationPhase, WorkspaceIndexPreparation};
+
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        write_attachment_library(root, "pub mod a;\n");
+        std::fs::write(
+            root.join("src/a.rs"),
+            "/// The beacon comment.\npub fn beacon() {}\n",
+        )
+        .expect("documented source");
+        std::fs::write(root.join("guide.md"), "# Guide\n\nSee `beacon`.\n").expect("guide");
+        let mut preparation = WorkspaceIndexPreparation::new(
+            root,
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &rift_core::LanguageFileSelections::default(),
+        )
+        .expect("preparation configuration");
+        let total = preparation
+            .discover(&SourceVisibility::default(), &|| false)
+            .expect("selected paths");
+
+        let pages = preparation.read_pages(&|| false).expect("pages read ahead");
+        assert_eq!(pages.documentation_phase(), DocumentationPhase::Pages);
+        assert_eq!(preparation.prepared(), 1, "the guide alone is read ahead");
+        let held = pages.documentation().index();
+        assert_eq!(held.sources.len(), 1, "the guide alone: {:?}", held.sources);
+        assert!(held.references.is_empty());
+        assert!(
+            held.unresolved_references
+                .iter()
+                .any(|row| row.authored == "beacon")
+        );
+
+        let complete = preparation
+            .advance_to(total, &|| false)
+            .expect("complete preparation");
+        assert_eq!(complete.documentation_phase(), DocumentationPhase::Attached);
+        let attached = complete.documentation().index();
+        assert!(attached.sources.len() > 1, "{:?}", attached.sources);
+        assert!(
+            attached
+                .references
+                .iter()
+                .any(|row| row.authored == "beacon")
+        );
+
+        // A source edit keeps the stored pages; a page edit builds the pages again, still
+        // with no declaration.
+        let source_edit = save_for_attachment_rebuild(
+            &pages,
+            root,
+            "src/a.rs",
+            "/// The beacon comment.\npub fn beacon() -> u8 { 1 }\n",
+        );
+        let kept = pages.rebuilt(&source_edit).expect("source edit");
+        assert_eq!(kept.documentation_phase(), DocumentationPhase::Pages);
+        assert!(Arc::ptr_eq(
+            &kept.documentation_snapshot(),
+            &pages.documentation_snapshot()
+        ));
+        let page_edit =
+            save_for_attachment_rebuild(&kept, root, "guide.md", "# Guide\n\nSee `lantern`.\n");
+        let edited = kept.rebuilt(&page_edit).expect("page edit");
+        assert_eq!(edited.documentation_phase(), DocumentationPhase::Pages);
+        let edited = edited.documentation().index();
+        assert_eq!(
+            edited.sources.len(),
+            1,
+            "the guide alone: {:?}",
+            edited.sources
+        );
+        assert!(edited.references.is_empty());
+        assert!(
+            edited
+                .unresolved_references
+                .iter()
+                .any(|row| row.authored == "lantern")
+        );
+    }
+
+    #[test]
     fn named_attachments_preserve_full_documentation_and_wake_missing_names() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();

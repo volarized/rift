@@ -218,6 +218,17 @@ impl WorkspaceContentCache {
     /// # Errors
     /// Returns a repository discovery or database error if compaction cannot finish.
     pub fn compact_repository(root: &Path) -> Result<bool, RiftError> {
+        Self::compact_repository_with_progress(root, &|_| {})
+    }
+
+    /// Compacts the repository and reports each completed search table.
+    ///
+    /// # Errors
+    /// Returns a repository discovery or database error if compaction cannot finish.
+    pub fn compact_repository_with_progress(
+        root: &Path,
+        progress: &dyn Fn(rift_protocol::lock::IndexCompactStep),
+    ) -> Result<bool, RiftError> {
         let repository = match rift_history::Repository::open(root) {
             Ok(repository) => repository,
             Err(error) if error.slug() == errors::history::unversioned::SLUG => return Ok(false),
@@ -228,7 +239,7 @@ impl WorkspaceContentCache {
         if !path.exists() {
             return Ok(false);
         }
-        RepositoryContent::compact(&path, common)?;
+        RepositoryContent::compact(&path, common, progress)?;
         Ok(true)
     }
 

@@ -2366,7 +2366,9 @@ fn an_index_compact_beside_a_server_runs_in_that_server() -> TestResult {
         harness::bounded_tail(&stderr)
     );
     assert!(
-        stderr.contains("Compacting the index") && stderr.contains("4 of 4"),
+        stderr.contains("Compacting the index")
+            && stderr.contains("folding the write-ahead log into the index")
+            && stderr.contains("2 of 2 tables"),
         "the command prints its start line and the server's steps: {}",
         harness::bounded_tail(&stderr)
     );

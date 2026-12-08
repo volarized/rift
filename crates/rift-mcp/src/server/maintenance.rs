@@ -113,6 +113,59 @@ async fn report_files(
     }
 }
 
+/// The one `DocumentationWritten` step of a sync.
+///
+/// The step names the pages of the sync's own publication: the publication of the pages
+/// its preparation read ahead of the sources, or the publication the sync hands its write
+/// for, whichever comes first. A sync that fails before either reports no step.
+#[derive(Debug, Default)]
+pub(super) struct PagesReport {
+    reported: OnceLock<u64>,
+}
+
+impl PagesReport {
+    /// Reports the pages `published` holds, unless the sync already reported its pages.
+    pub(super) fn report(
+        &self,
+        published: &PublishedWorkspace,
+        progress: &(impl Fn(IndexProgress) + Sync),
+    ) {
+        let sources = published
+            .reads
+            .documentation_snapshot()
+            .index()
+            .sources
+            .len();
+        let pages = u64::try_from(sources).unwrap_or(u64::MAX);
+        if self.reported.set(pages).is_ok() {
+            progress(IndexProgress::DocumentationWritten { pages });
+        }
+    }
+
+    /// The pages the sync reported, or none before it reported.
+    pub(super) fn pages(&self) -> Option<u64> {
+        self.reported.get().copied()
+    }
+}
+
+/// Reports the pages once the publication in `state` holds the pages a preparation read
+/// ahead of the sources, read every [`COUNT_INTERVAL`] beside the source step. Only a sync
+/// that runs its own preparation watches: a served sync's publication holds no such pages.
+async fn watch_pages(
+    state: &RwLock<IndexState>,
+    report: &PagesReport,
+    progress: &(impl Fn(IndexProgress) + Sync),
+) -> Infallible {
+    let mut ticks = tokio::time::interval(COUNT_INTERVAL);
+    loop {
+        ticks.tick().await;
+        let (current, _) = state.read().await.snapshot();
+        if current.reads.documentation_phase() == rift_index::DocumentationPhase::Pages {
+            report.report(&current, progress);
+        }
+    }
+}
+
 /// Aborts the task it holds when dropped, whichever way the sync leaves.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -149,6 +202,15 @@ pub(crate) async fn sync_workspace(
     assembled.context.lexical = None;
     let state = Arc::clone(&assembled.server.published);
     let writing = OnceLock::new();
+    // The pages count lands before the step reaches `progress`, which draws the finished
+    // docs line from it.
+    let report = |step| {
+        if let IndexProgress::DocumentationWritten { pages } = step {
+            crate::metrics::INDEX_PAGES.add(pages);
+        }
+        progress(step);
+    };
+    let pages = PagesReport::default();
     let work = async {
         let counted = Arc::new(std::sync::Mutex::new(Counted::default()));
         let watch = watch_published(&state, &counted);
@@ -165,15 +227,7 @@ pub(crate) async fn sync_workspace(
         let files = start_writing(&published, &writing);
         progress(IndexCounts::capture(&published.reads).prepared());
         let index = assembled.server.search_index_handle();
-        // The pages count lands before the step reaches `progress`, which draws the finished
-        // docs line from it.
-        let report = |step| {
-            if let IndexProgress::DocumentationWritten { pages } = step {
-                crate::metrics::INDEX_PAGES.add(pages);
-            }
-            progress(step);
-        };
-        let (pages, published) = write_publication(
+        let published = write_publication(
             &published,
             (
                 &assembled.context.blocking,
@@ -182,16 +236,22 @@ pub(crate) async fn sync_workspace(
             (&lane, &index, &files),
             (mode, max_revisions),
             None,
-            &report,
+            (&pages, &report),
         )
         .await?;
         Ok::<_, RiftError>((
             IndexCounts::capture(&published.reads),
-            pages,
             sync_warnings(&published.reads),
         ))
     };
-    counting_files(Box::pin(work), report_files(&state, &writing, progress)).await
+    let watching = async {
+        tokio::select! {
+            never = report_files(&state, &writing, progress) => never,
+            never = watch_pages(&state, &pages, &report) => never,
+        }
+    };
+    let (counts, warnings) = counting_files(Box::pin(work), watching).await?;
+    Ok((counts, pages.pages().unwrap_or_default(), warnings))
 }
 
 /// The count of the sync's write over the file rows `published` holds, set in `writing`
@@ -236,6 +296,7 @@ impl RiftMcp {
         let cancellation = self.validation.cancellation.clone();
         let lane = &self.lexical;
         let writing = OnceLock::new();
+        let pages = PagesReport::default();
         let work = async {
             let published = self.prepared("sync index").await?;
             let files = start_writing(&published, &writing);
@@ -258,23 +319,23 @@ impl RiftMcp {
                     (lane, &index, &files),
                     (mode, max_revisions),
                     Some(&*self.published),
-                    progress,
+                    (&pages, progress),
                 ),
                 history
             );
-            let (pages, published) = written?;
-            Ok::<_, RiftError>(SyncResult {
-                counts: IndexCounts::capture(&published.reads),
-                revisions_written: revisions?,
-                pages,
-                warnings: sync_warnings(&published.reads),
-            })
+            Ok::<_, RiftError>((written?, revisions?))
         };
-        counting_files(
+        let (published, revisions_written) = counting_files(
             Box::pin(work),
             report_files(&self.published, &writing, progress),
         )
-        .await
+        .await?;
+        Ok(SyncResult {
+            counts: IndexCounts::capture(&published.reads),
+            revisions_written,
+            pages: pages.pages().unwrap_or_default(),
+            warnings: sync_warnings(&published.reads),
+        })
     }
 
     /// The publication once the server's workspace preparation finished, waiting at most
@@ -323,11 +384,18 @@ impl RiftMcp {
         self.prepared("compact index").await?;
         progress(rift_protocol::lock::IndexCompactStep::Repository);
         let root = self.root.clone();
-        let repository = tokio::task::spawn_blocking(move || {
-            rift_index::WorkspaceContentCache::compact_repository(&root)
-        })
-        .await
-        .map_err(|error| unavailable("compact index", error))??;
+        let (steps, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let work = tokio::task::spawn_blocking(move || {
+            rift_index::WorkspaceContentCache::compact_repository_with_progress(&root, &|step| {
+                let _ = steps.send(step);
+            })
+        });
+        while let Some(step) = received.recv().await {
+            progress(step);
+        }
+        let repository = work
+            .await
+            .map_err(|error| unavailable("compact index", error))??;
         self.search_index_handle().compact(progress).await?;
         Ok(repository)
     }
@@ -335,8 +403,8 @@ impl RiftMcp {
 
 /// Seeds the repository generations of the selected revisions from `published`, commits a
 /// publication's rows through `lane` in `mode`, seeds the syntax facts, and catches
-/// `index`'s source text up. Answers the documentation pages the committed publication
-/// holds, and that publication.
+/// `index`'s source text up. Reports the pages of the publication it hands its write for,
+/// unless the sync reported its pages earlier. Answers the committed publication.
 ///
 /// With `current`, the publication a serving process publishes into, the write goes to
 /// the publication current when it is handed, under the read guard every publisher hands
@@ -352,8 +420,8 @@ async fn write_publication(
     ),
     (mode, max_revisions): (SyncMode, u64),
     current: Option<&RwLock<IndexState>>,
-    progress: &(impl Fn(IndexProgress) + Sync),
-) -> Result<(u64, Arc<PublishedWorkspace>), RiftError> {
+    (pages, progress): (&PagesReport, &(impl Fn(IndexProgress) + Sync)),
+) -> Result<Arc<PublishedWorkspace>, RiftError> {
     let content_cache = blocking.content_cache();
     let commits_max = usize::try_from(max_revisions).unwrap_or(usize::MAX);
     let visibility = published.configuration.source_visibility();
@@ -391,22 +459,13 @@ async fn write_publication(
         }
         None => return Err(stopped()),
     };
+    pages.report(&published, progress);
     let revision = published.reads.tree_revision().to_owned();
     wait_for_publication(lane, &revision).await?;
     // A lane that ended while the write waited answers it settled without committing it.
     if cancellation.is_cancelled() {
         return Err(stopped());
     }
-    let pages = u64::try_from(
-        published
-            .reads
-            .documentation_snapshot()
-            .index()
-            .sources
-            .len(),
-    )
-    .unwrap_or(u64::MAX);
-    progress(IndexProgress::DocumentationWritten { pages });
     finish_trigrams(index).await?;
     let reads = Arc::clone(&published.reads);
     let syntax_files = Arc::clone(files);
@@ -429,7 +488,7 @@ async fn write_publication(
     let (done, total) = files.read();
     progress(IndexProgress::Files { done, total });
     progress(IndexProgress::SourceIndexed);
-    Ok((pages, published))
+    Ok(published)
 }
 
 /// Hands `write` for the publication current in `state`, holding its read guard so no

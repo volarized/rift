@@ -304,14 +304,21 @@ impl RepositoryContent {
         write().map_err(|source| write_error(&self.path, "write syntax facts", source))
     }
 
-    pub(crate) fn compact(path: &Path, common_directory: &Path) -> Result<(), RiftError> {
+    pub(crate) fn compact(
+        path: &Path,
+        common_directory: &Path,
+        progress: &dyn Fn(rift_protocol::lock::IndexCompactStep),
+    ) -> Result<(), RiftError> {
         let mut connection = open_connection(path, false)
             .map_err(|source| storage_error(path, "compact", source))?;
         let turn = rift_core::write_turn(path);
         let _turn = turn.blocking_lock();
-        crate::repository_generation::compact(&mut connection, common_directory, |tx| {
-            retire(tx, &AnalyzerDigest::current())
-        })
+        crate::repository_generation::compact(
+            &mut connection,
+            common_directory,
+            |tx| retire(tx, &AnalyzerDigest::current()),
+            progress,
+        )
         .map_err(|source| storage_error(path, "compact generations", source))?;
         reclaim_free_pages(&connection)
             .map_err(|source| storage_error(path, "reclaim free pages", source))?;

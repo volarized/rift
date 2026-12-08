@@ -726,9 +726,9 @@ async fn launch_projects(mode: SyncMode, max_revisions: u64) -> Result<IndexOutc
 }
 
 /// Compacts the index at `root`: in the server that serves it, between its rebuilds, else
-/// in this process. Prints the start line at once and each step under it.
+/// in this process. Prints each step as it runs.
 async fn compact_index(root: &Path, output: &Output) -> Result<CompactOutcome, RiftError> {
-    let progress = StepProgress::start(*output, "Compacting the index");
+    let progress = StepProgress::new(*output);
     let measured = root.to_path_buf();
     let bytes_before = super::update::run_blocking(move || index_size(&measured)).await?;
     let repository = match rift_mcp::read_serving(root) {
@@ -757,10 +757,18 @@ async fn served_compact(lock: &ServerLock, progress: &StepProgress) -> Result<bo
             ))
             .error()
     };
+    let mut tables = (0, 0);
     let mut status = rift_mcp::request_index_compact(lock)
         .await
         .map_err(|failure| failed(failure.to_string()))?;
     loop {
+        if status.tables_total > 0 && tables != (status.tables_done, status.tables_total) {
+            tables = (status.tables_done, status.tables_total);
+            progress.compact_step(IndexCompactStep::Tables {
+                done: tables.0,
+                total: tables.1,
+            });
+        }
         if let Some(step) = status.step {
             progress.compact_step(step);
         }
@@ -785,17 +793,14 @@ async fn served_compact(lock: &ServerLock, progress: &StepProgress) -> Result<bo
     }
 }
 
-/// Prunes the indexed Git revisions of the repository at `root`. Prints the start line at
-/// once and each history store under it.
+/// Prunes the indexed Git revisions of the repository at `root`. Prints each history store
+/// as it is trimmed.
 async fn prune_index(
     root: &Path,
     revisions: Option<u64>,
     output: &Output,
 ) -> Result<PruneOutcome, RiftError> {
-    let progress = Arc::new(StepProgress::start(
-        *output,
-        "Pruning indexed Git revisions",
-    ));
+    let progress = Arc::new(StepProgress::new(*output));
     let shown = Arc::clone(&progress);
     let root = root.to_path_buf();
     let pruned = super::update::run_blocking(move || {
@@ -813,41 +818,33 @@ async fn prune_index(
     })
 }
 
-/// The start line of a long index command and its step under it: a bar reading `N of X`
-/// and the step's action, redrawn in place on a terminal, or one timestamped line per step
+/// The steps of a long index command: a bar reading `N of X` and the step's action,
+/// redrawn over the start line on a terminal, or one timestamped line per step
 /// where it cannot redraw. Nothing under `--quiet` or `--json`. While it shows, stderr
 /// records route around it as around a sync's stage lines.
 struct StepProgress {
     output: Output,
     drawn: Option<(MultiProgress, ProgressBar)>,
-    shown: Mutex<Option<(usize, usize)>>,
+    shown: Mutex<Option<StepState>>,
+}
+
+/// The counted work or action currently drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepState {
+    Count { number: usize, total: usize },
+    Action(IndexCompactStep),
 }
 
 impl StepProgress {
-    /// Prints the start line `start` at once.
-    fn start(output: Output, start: &str) -> Self {
+    /// Opens the steps on the command's start row.
+    fn new(output: Output) -> Self {
         let shows =
             output.stderr.format == Format::Human && output.stderr.verbosity != Verbosity::Quiet;
-        if shows {
-            let line = StatusLine::new(Glyph::Clean).text(start.to_owned());
-            let prefix = if output.stderr.redraw {
-                String::new()
-            } else {
-                log_prefix()
-            };
-            output.write_text(
-                Stream::Stderr,
-                &format!("{prefix}{}\n", line.render(output.stderr)),
-            );
-        }
         let drawn = (shows && output.stderr.redraw).then(|| {
             let terminal = MultiProgress::with_draw_target(status_target());
             let bar = terminal.add(
                 ProgressBar::no_length()
-                    .with_style(
-                        ProgressStyle::with_template("   {bar:20} {pos} of {len} {wide_msg}")
-                            .unwrap_or_else(|_| ProgressStyle::default_bar()),
-                    )
+                    .with_style(running_style())
                     .with_message("waiting for the index..."),
             );
             bar.enable_steady_tick(SPINNER_TICK);
@@ -868,28 +865,52 @@ impl StepProgress {
         }
     }
 
-    /// Whether the start line and steps print at all.
+    /// Whether the steps print at all.
     fn shows(&self) -> bool {
         self.output.stderr.format == Format::Human
             && self.output.stderr.verbosity != Verbosity::Quiet
     }
 
-    /// Shows a compaction step.
+    /// Shows completed tables, or the action running between counted loops.
     fn compact_step(&self, step: IndexCompactStep) {
-        self.step(step.number(), IndexCompactStep::ALL.len(), step.action());
+        if let IndexCompactStep::Tables { done, total } = step {
+            self.step(done, total, step.action());
+            return;
+        }
+        {
+            let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+            if *shown == Some(StepState::Action(step)) {
+                return;
+            }
+            *shown = Some(StepState::Action(step));
+        }
+        match &self.drawn {
+            Some((_, bar)) => {
+                bar.set_style(running_style());
+                bar.set_message(step.action());
+            }
+            None if self.shows() => {
+                self.print_step(&StatusLine::new(Glyph::Clean).text(step.action()));
+            }
+            None => {}
+        }
     }
 
     /// Shows step `number` of `total` doing `action`, once it differs from the step shown.
     fn step(&self, number: usize, total: usize, action: &str) {
         {
             let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-            if *shown == Some((number, total)) {
+            if *shown == Some(StepState::Count { number, total }) {
                 return;
             }
-            *shown = Some((number, total));
+            *shown = Some(StepState::Count { number, total });
         }
         match &self.drawn {
             Some((_, bar)) => {
+                bar.set_style(
+                    ProgressStyle::with_template("   {bar:20} {pos} of {len} {wide_msg}")
+                        .unwrap_or_else(|_| ProgressStyle::default_bar()),
+                );
                 bar.set_length(u64::try_from(total).unwrap_or(u64::MAX));
                 bar.set_position(u64::try_from(number).unwrap_or(u64::MAX));
                 bar.set_message(action.to_owned());
@@ -899,13 +920,18 @@ impl StepProgress {
                     .value(format!("{number} of {total}"))
                     .text(" ")
                     .text(action.to_owned());
-                self.output.write_text(
-                    Stream::Stderr,
-                    &format!("{}{}\n", log_prefix(), line.render(self.output.stderr)),
-                );
+                self.print_step(&line);
             }
             None => {}
         }
+    }
+
+    /// Prints one step where stderr cannot redraw.
+    fn print_step(&self, line: &StatusLine) {
+        self.output.write_text(
+            Stream::Stderr,
+            &format!("{}{}\n", log_prefix(), line.render(self.output.stderr)),
+        );
     }
 
     /// Clears the bar; the outcome lines follow.
@@ -2066,6 +2092,42 @@ mod tests {
     }
 
     #[test]
+    fn compact_table_progress_redraws_the_completed_count() {
+        use crate::progress::tests::RecordingTerminal;
+        use rift_protocol::lock::IndexCompactStep;
+        let terminal = RecordingTerminal::new(80);
+        let output = crate::style::Output {
+            stderr: OutputStyle {
+                redraw: true,
+                ..OutputStyle::plain()
+            },
+            ..crate::style::Output::plain()
+        };
+        let progress = super::StepProgress::new(output);
+        let (block, bar) = progress.drawn.as_ref().expect("terminal progress");
+        block.set_draw_target(indicatif::ProgressDrawTarget::term_like(Box::new(
+            terminal.clone(),
+        )));
+        bar.disable_steady_tick();
+        for done in 0..=2 {
+            progress.compact_step(IndexCompactStep::Tables { done, total: 2 });
+            bar.force_draw();
+        }
+        let frames = terminal.frames();
+        for done in 0..=2 {
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame.contains(&format!("{done} of 2 tables"))),
+                "{frames:?}"
+            );
+        }
+        assert_eq!(bar.position(), 2);
+        assert_eq!(bar.length(), Some(2));
+        progress.finish();
+    }
+
+    #[test]
     fn dropped_progress_clears_the_bars_an_early_error_left_running() {
         let output = crate::style::Output {
             stderr: OutputStyle {
@@ -2074,7 +2136,7 @@ mod tests {
             },
             ..crate::style::Output::plain()
         };
-        let step = super::StepProgress::start(output, "Compacting the index");
+        let step = super::StepProgress::new(output);
         let bar = step
             .drawn
             .as_ref()

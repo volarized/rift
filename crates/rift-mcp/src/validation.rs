@@ -4644,6 +4644,50 @@ async fn prepare_initial_workspace_with_epoch(
     result
 }
 
+/// A test's hold on the source batches of one workspace's preparation: a preparation of a
+/// held root publishes its documentation pages and waits before its first source batch
+/// until the hold drops.
+#[cfg(test)]
+pub(crate) mod source_hold {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    use tokio::sync::watch;
+
+    static HELD: LazyLock<watch::Sender<BTreeSet<PathBuf>>> =
+        LazyLock::new(|| watch::Sender::new(BTreeSet::new()));
+    static HOLDS: Mutex<()> = Mutex::new(());
+
+    /// Holds the source batches of `root` until the answer drops.
+    pub(crate) fn hold(root: &Path) -> Held {
+        let _turn = HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
+        HELD.send_modify(|held| {
+            held.insert(root.to_path_buf());
+        });
+        Held(root.to_path_buf())
+    }
+
+    /// One hold; dropping it releases the preparation.
+    pub(crate) struct Held(PathBuf);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            HELD.send_modify(|held| {
+                held.remove(&self.0);
+            });
+        }
+    }
+
+    /// Waits while a test holds `root`.
+    pub(super) async fn passed(root: &Path) {
+        let mut held = HELD.subscribe();
+        let _released = held
+            .wait_for(|held| !held.iter().any(|path| root.starts_with(path)))
+            .await;
+    }
+}
+
 /// Retained owner and immutable discovery result for one startup preparation.
 pub(crate) struct InitialWorkspacePreparation {
     preparation: WorkspaceIndexPreparation,
@@ -4696,6 +4740,14 @@ pub(crate) async fn discover_initial_workspace(
                     let mut preparation = preparation;
                     let total = preparation.discover(&visibility, &cancelled)?;
                     let map_paths = preparation.discovered_map_paths()?;
+                    // The first publication carries the documentation pages, read ahead
+                    // of every source, so a docs read answers before the sources are
+                    // prepared.
+                    let empty_index = if total > 0 {
+                        preparation.read_pages(&cancelled)?
+                    } else {
+                        empty_index
+                    };
                     Ok((
                         preparation,
                         Arc::new(policy),
@@ -4868,6 +4920,8 @@ async fn prepare_initial_workspace_steps(
         phase = "start",
         "index preparation started"
     );
+    #[cfg(test)]
+    source_hold::passed(&context.root).await;
     while let Some(target) = initial.preparation.next_checkpoint() {
         let (next_initial, outcome) =
             prepare_initial_workspace_batch(context, initial, target, cancellation.clone()).await?;

@@ -616,15 +616,24 @@ impl WorkspaceDatabase {
         self.name.assert_is(DatabaseName::Index);
         let mut access = self.writing().await?;
         let mut transaction = access.transaction().await?;
-        for (step, table) in [
+        let tables = [
             (IndexCompactStep::Documents, "lexical_documents_fts"),
             (IndexCompactStep::SourceText, "lexical_documents_trigram"),
-        ] {
+        ];
+        progress(IndexCompactStep::Tables {
+            done: 0,
+            total: tables.len(),
+        });
+        for (done, (step, table)) in tables.into_iter().enumerate() {
             progress(step);
             toasty::sql::statement(format!("INSERT INTO {table}({table}) VALUES('optimize')"))
                 .exec(&mut transaction)
                 .await
                 .map_err(|source| self.failed(source))?;
+            progress(IndexCompactStep::Tables {
+                done: done + 1,
+                total: tables.len(),
+            });
         }
         transaction
             .commit()
@@ -3542,10 +3551,20 @@ mod tests {
 
     /// A close behind a held worker does not fail: the worker's stop is recorded at `warn`,
     /// the close's record follows, and the files the running worker leaves recover every
-    /// committed row from the log at the next open.
+    /// committed row from the log at the next open. After release, the test joins the
+    /// worker before the second close, so that close reads the completed join.
     #[tokio::test]
     async fn a_close_behind_a_held_worker_closes_and_the_next_open_recovers_the_log() -> TestResult
     {
+        #[derive(Debug, PartialEq, Eq)]
+        enum CloseEvent {
+            Opened,
+            LogKept,
+            WorkerOutlasted,
+            LogLeft,
+            Completed,
+        }
+
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let directory = tempfile::tempdir()?;
         let path = DatabaseName::Index.path(directory.path());
@@ -3560,31 +3579,55 @@ mod tests {
         let copies = tempfile::tempdir()?;
         let left = copy_left_files(&path, copies.path())?;
         release.send(()).map_err(|()| "the held worker resumes")?;
+        // The database close accepts a deadline failure. The worker's shutdown answers
+        // success after the released worker handles its pending stop and the join completes.
+        database
+            .thread
+            .shutdown(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await?;
         database
             .shutdown(tokio::time::Instant::now() + Duration::from_secs(5))
             .await?;
         drop(recorder);
 
-        let closes = close_records(&drain.queued_records())?;
-        let messages: Vec<(&str, &str)> = closes
+        let records = drain.queued_records();
+        let events = records
             .iter()
-            .map(|(level, message, _)| (level.as_str(), message.as_str()))
-            .collect();
+            .filter(|record| record.operation() == "database.close")
+            .map(|record| {
+                Ok(match (record.level(), record.message()) {
+                    ("info", "operation opened") => CloseEvent::Opened,
+                    ("debug", "the close keeps the write-ahead log") => CloseEvent::LogKept,
+                    (
+                        "warn",
+                        "SQLite worker outlasted the shutdown deadline; the write-ahead log \
+                         stays for the next open",
+                    ) => CloseEvent::WorkerOutlasted,
+                    ("info", "database closed; the write-ahead log stays for the next open") => {
+                        CloseEvent::LogLeft
+                    }
+                    ("info", "database.close") => {
+                        let fields: serde_json::Value = serde_json::from_str(record.fields())?;
+                        assert_eq!(fields["status.code"], "Ok", "{fields}");
+                        CloseEvent::Completed
+                    }
+                    _ => return Err(format!("unexpected close record: {record:?}").into()),
+                })
+            })
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         assert_eq!(
-            messages,
+            events,
             [
-                ("debug", "the close keeps the write-ahead log"),
-                (
-                    "warn",
-                    "SQLite worker outlasted the shutdown deadline; the write-ahead log stays \
-                     for the next open"
-                ),
-                (
-                    "info",
-                    "database closed; the write-ahead log stays for the next open"
-                ),
+                CloseEvent::Opened,
+                CloseEvent::LogKept,
+                CloseEvent::WorkerOutlasted,
+                CloseEvent::LogLeft,
+                CloseEvent::Completed,
+                CloseEvent::Opened,
+                CloseEvent::Completed,
             ]
         );
+        let closes = close_records(&records)?;
         assert!(
             closes[1].2["error"]
                 .as_str()

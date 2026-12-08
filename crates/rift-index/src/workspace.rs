@@ -447,6 +447,16 @@ impl Default for WorkspaceIndexLimits {
     }
 }
 
+/// The documentation and notebooks of `previous` a build may reuse: none when `previous`
+/// holds pages alone, because its references were resolved against no declaration.
+fn reusable_documentation(
+    previous: Option<&WorkspaceIndex>,
+) -> Option<(&DocumentationCollection, &NotebookFiles)> {
+    previous
+        .filter(|index| index.documentation_phase == DocumentationPhase::Attached)
+        .map(|index| (&*index.documentation, &index.notebooks))
+}
+
 /// The documentation selection the `[documentation]` table `inclusion` carries compiles
 /// to, under the same `[source]` glob semantics every other index pattern matches with.
 fn documentation_selection(
@@ -1815,6 +1825,16 @@ pub struct WorkspaceMapPaths {
     pub text: Vec<ProjectPath>,
 }
 
+/// What one index's documentation holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentationPhase {
+    /// The pages alone, built before any declaration: no block is attached to a
+    /// declaration and no reference is resolved.
+    Pages,
+    /// The pages with the blocks declarations attach and the references they resolve.
+    Attached,
+}
+
 /// One cancellable workspace preparation, retaining every completed file for later
 /// immutable snapshots.
 pub struct WorkspaceIndexPreparation {
@@ -1838,6 +1858,11 @@ pub struct WorkspaceIndexPreparation {
     /// Prepared files a capture found rewritten while it read them. Each keeps the bytes
     /// this preparation read, and later captures of this preparation leave it out.
     pending: BTreeSet<PathBuf>,
+    /// The documentation of the pages [`Self::read_pages`] read ahead, which every
+    /// publication before the complete one carries.
+    pages: Option<Arc<DocumentationCollection>>,
+    /// How many pages [`Self::read_pages`] read ahead of the sources.
+    pages_ahead: usize,
 }
 
 /// Counts of one running preparation, read without waiting for it.
@@ -1986,6 +2011,8 @@ impl WorkspaceIndexPreparation {
             lockfile_position: 0,
             progress: Arc::default(),
             pending: BTreeSet::new(),
+            pages: None,
+            pages_ahead: 0,
         })
     }
 
@@ -2067,7 +2094,92 @@ impl WorkspaceIndexPreparation {
     /// publishes the first batch for early reads and then the complete index.
     #[must_use]
     pub fn next_checkpoint(&self) -> Option<usize> {
-        checkpoint_after(self.prepared(), self.total()?)
+        let ahead = self.pages_read_ahead();
+        checkpoint_after(
+            self.prepared().saturating_sub(ahead),
+            self.total()?.saturating_sub(ahead),
+        )
+        .map(|checkpoint| checkpoint.saturating_add(ahead))
+    }
+
+    /// The documentation pages [`Self::read_pages`] read ahead of every source.
+    fn pages_read_ahead(&self) -> usize {
+        self.pages.as_ref().map_or(0, |_| self.pages_ahead)
+    }
+
+    /// Reads every discovered documentation page ahead of the sources and answers an index
+    /// over those pages alone: their documentation is built with no declaration, so it
+    /// carries the pages and none of the blocks a declaration attaches. Every publication
+    /// before the complete one keeps this documentation, and the complete one replaces it.
+    ///
+    /// The pages stay prepared: the preparation reads each of them once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] for a read, bound, or cancellation.
+    ///
+    /// # Panics
+    ///
+    /// Panics before discovery or after any file was prepared.
+    pub fn read_pages(
+        &mut self,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<WorkspaceIndex, RiftError> {
+        assert_eq!(self.prepared(), 0, "pages are read before any other file");
+        let selection = documentation_selection(&self.text_inclusion)?;
+        let mut paths = self.discovered.take().unwrap_or_else(|| {
+            unreachable!("documentation pages cannot be read before discovery completes")
+        });
+        let root = self.root.clone();
+        let is_page = |path: &PathBuf| {
+            path.strip_prefix(&root)
+                .ok()
+                .and_then(|relative| relative_path(relative).ok())
+                .is_some_and(|relative| selection.format(relative.as_str()).is_some())
+        };
+        // A page a syntax provider claims, such as Markdown, is discovered as a source.
+        let (mut source_pages, sources): (Vec<_>, Vec<_>) = std::mem::take(&mut paths.source)
+            .into_iter()
+            .partition(|(path, _)| is_page(path));
+        let source_count = source_pages.len();
+        source_pages.extend(sources);
+        paths.source = source_pages;
+        let (mut text_pages, texts): (Vec<PathBuf>, Vec<PathBuf>) = std::mem::take(&mut paths.text)
+            .into_iter()
+            .partition(is_page);
+        let text_count = text_pages.len();
+        text_pages.extend(texts);
+        paths.text = text_pages;
+        let read = (|| {
+            let completed = self.contents.hold_parsed_sources_progress(
+                &self.root,
+                &paths.source[..source_count],
+                (self.limits, &self.read),
+                &mut self.workspace_bytes,
+                None,
+                &self.content_cache,
+                (&*self.progress, cancelled),
+            );
+            self.source_position = batch_completed(&completed);
+            completed.map(|_| ()).map_err(|(_, error)| error)?;
+            let completed = self.contents.hold_read_texts_progress(
+                &self.root,
+                &paths.text[..text_count],
+                (self.limits, &self.read),
+                &mut self.workspace_bytes,
+                (&*self.progress, cancelled),
+            );
+            self.text_position = batch_completed(&completed);
+            completed.map(|_| ()).map_err(|(_, error)| error)?;
+            self.snapshot(None, false)
+        })();
+        self.discovered = Some(paths);
+        self.progress.set_files(self.prepared());
+        let index = read?;
+        let pages = index.documentation_snapshot();
+        self.pages_ahead = source_count.saturating_add(text_count);
+        self.pages = Some(Arc::clone(&pages));
+        Ok(index.with_pages(pages))
     }
 
     /// Number of selected visible files, once discovery has completed.
@@ -2108,7 +2220,17 @@ impl WorkspaceIndexPreparation {
     ///
     /// Returns [`RiftError`] when a discovered path cannot be made project-relative.
     pub fn prepared_paths(&self) -> Result<Vec<ProjectPath>, RiftError> {
-        self.paths_through(self.prepared())
+        let Some(paths) = &self.discovered else {
+            return Ok(Vec::new());
+        };
+        self.relative_paths(
+            paths,
+            (
+                self.source_position,
+                self.text_position,
+                self.lockfile_position,
+            ),
+        )
     }
 
     /// Replaces prepared file contents with the result of an incremental rebuild of this
@@ -2367,6 +2489,16 @@ impl WorkspaceIndexPreparation {
         let text_count = remaining.min(paths.text.len());
         remaining -= text_count;
         let lockfile_count = remaining.min(paths.lockfiles.len());
+        self.relative_paths(paths, (source_count, text_count, lockfile_count))
+    }
+
+    /// The project-relative paths of the first `source_count`, `text_count`, and
+    /// `lockfile_count` discovered paths of each kind.
+    fn relative_paths(
+        &self,
+        paths: &DiscoveredPaths,
+        (source_count, text_count, lockfile_count): (usize, usize, usize),
+    ) -> Result<Vec<ProjectPath>, RiftError> {
         paths.source[..source_count]
             .iter()
             .map(|(path, _)| path)
@@ -2529,7 +2661,7 @@ impl WorkspaceIndexPreparation {
         let mut contents = self.contents.clone();
         contents.partial = !complete;
         contents.capture_build_paths(&self.root, self.limits, &|| false)?;
-        WorkspaceIndex::from_parts_with_owner(
+        let index = WorkspaceIndex::from_parts_with_owner(
             (self.root.clone(), self.owner.clone()),
             contents,
             self.composition.clone(),
@@ -2542,7 +2674,11 @@ impl WorkspaceIndexPreparation {
                 self.read.proof(),
             ),
             previous.filter(|index| self.accepts_previous(index)),
-        )
+        )?;
+        Ok(match (&self.pages, complete) {
+            (Some(pages), false) => index.with_pages(Arc::clone(pages)),
+            _ => index,
+        })
     }
 
     fn accepts_previous(&self, previous: &WorkspaceIndex) -> bool {
@@ -3139,6 +3275,8 @@ pub struct WorkspaceIndex {
     read_proof: ReadProof,
     semantics: Arc<WorkspaceSemantics>,
     documentation: Arc<DocumentationCollection>,
+    /// Whether `documentation` holds the pages alone or the blocks declarations attach.
+    documentation_phase: DocumentationPhase,
     documentation_declarations: DeclarationFiles,
     /// The documentation layer over `documentation`, built by the first read that projects
     /// onto it; the next publication is a new index and builds its own.
@@ -3484,7 +3622,7 @@ impl WorkspaceIndex {
             &rift_analysis::documentation::DocumentationLimits::from_configuration(
                 text_inclusion.documentation(),
             )?,
-            previous.map(|index| (&*index.documentation, &index.notebooks)),
+            reusable_documentation(previous),
         )?;
         let documentation_declarations = declarations.into_filed();
         let lexical_projection_changes = previous.map_or_else(Vec::new, |prior| {
@@ -3512,6 +3650,7 @@ impl WorkspaceIndex {
             read_proof,
             semantics: Arc::new(semantics),
             documentation: Arc::new(documentation),
+            documentation_phase: DocumentationPhase::Attached,
             documentation_declarations,
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
@@ -3686,8 +3825,12 @@ impl WorkspaceIndex {
             Some(&self.documentation_declarations),
         );
         check_cancelled(cancelled)?;
-        let (documentation, notebooks) =
-            self.rebuild_documentation(&files, &text_files, &declarations)?;
+        let (documentation, notebooks) = match self.documentation_phase {
+            DocumentationPhase::Pages => self.rebuild_pages(&files, &text_files, changes)?,
+            DocumentationPhase::Attached => {
+                self.rebuild_documentation(&files, &text_files, &declarations)?
+            }
+        };
         let documentation_declarations = declarations.into_filed();
         check_cancelled(cancelled)?;
         let lexical_projection_changes = self.projection_changes(&files, &raw_syntax, &frameworks);
@@ -3713,6 +3856,7 @@ impl WorkspaceIndex {
             read_proof,
             semantics: Arc::new(semantics),
             documentation,
+            documentation_phase: self.documentation_phase,
             documentation_declarations,
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
@@ -3722,6 +3866,39 @@ impl WorkspaceIndex {
             notebooks,
             warnings,
         })
+    }
+
+    /// The pages of a rebuild of an index holding pages alone: the stored pages and their
+    /// notebooks while no changed path is a page, and otherwise the pages built again with
+    /// no declaration, so the rebuild still holds pages alone, of the files it read.
+    fn rebuild_pages(
+        &self,
+        files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
+        text: &BTreeMap<ProjectPath, Arc<TextSourceFile>>,
+        changes: &PathChanges,
+    ) -> Result<(Arc<DocumentationCollection>, NotebookFiles), RiftError> {
+        let selection = documentation_selection(&self.text_inclusion)?;
+        let is_page = |path: &ProjectPath| selection.format(path.as_str()).is_some();
+        if !changes.paths().any(is_page) {
+            return Ok((Arc::clone(&self.documentation), self.notebooks.clone()));
+        }
+        let pages: BTreeMap<ProjectPath, Arc<IndexedFile>> = files
+            .iter()
+            .filter(|(path, _)| is_page(path))
+            .map(|(path, file)| (path.clone(), Arc::clone(file)))
+            .collect();
+        let (documentation, notebooks) = crate::documentation::build(
+            &pages,
+            text,
+            crate::documentation::DeclarationInputs::Scanned(&[]),
+            &selection,
+            checked_chunk_bytes_max(self.text_inclusion.chunk_bytes_max()),
+            &rift_analysis::documentation::DocumentationLimits::from_configuration(
+                self.text_inclusion.documentation(),
+            )?,
+            None,
+        )?;
+        Ok((Arc::new(documentation), notebooks))
     }
 
     fn rebuild_documentation(
@@ -3969,7 +4146,7 @@ impl WorkspaceIndex {
             &rift_analysis::documentation::DocumentationLimits::from_configuration(
                 text_inclusion.documentation(),
             )?,
-            previous.map(|index| (&*index.documentation, &index.notebooks)),
+            reusable_documentation(previous),
         )?;
         let documentation_declarations = declarations.into_filed();
         let lexical_projection_changes = previous.map_or_else(Vec::new, |prior| {
@@ -3997,6 +4174,7 @@ impl WorkspaceIndex {
             read_proof: proof,
             semantics: Arc::new(semantics),
             documentation: Arc::new(documentation),
+            documentation_phase: DocumentationPhase::Attached,
             documentation_declarations,
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
@@ -4230,6 +4408,22 @@ impl WorkspaceIndex {
     #[must_use]
     pub fn documentation_snapshot(&self) -> Arc<DocumentationCollection> {
         Arc::clone(&self.documentation)
+    }
+
+    /// Whether this index's documentation holds the pages alone or the blocks
+    /// declarations attach.
+    #[must_use]
+    pub const fn documentation_phase(&self) -> DocumentationPhase {
+        self.documentation_phase
+    }
+
+    /// This index with `pages` as its documentation, the pages a preparation read ahead
+    /// of its sources.
+    fn with_pages(mut self, pages: Arc<DocumentationCollection>) -> Self {
+        self.documentation = pages;
+        self.documentation_phase = DocumentationPhase::Pages;
+        self.documentation_layer = OnceLock::new();
+        self
     }
 
     /// Returns bytes addressed by one documentation content owner.

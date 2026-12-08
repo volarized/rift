@@ -7,6 +7,11 @@ description: Commands of the rift executable and their arguments.
 `rift config set --user` writes to the user scope, and `rift update` replaces the installed
 executable when a newer release is available. The reference comes from the command tree.
 
+Commands that read or write files or contact a server print their action on stderr before work
+starts. Measured progress updates in place on a terminal and prints plain lines in a pipe.
+`rift index compact` reports completed search tables. `--quiet` and `--json` omit these status
+lines; their outcome output keeps its existing format.
+
 ## rift config
 
 ### rift config set
