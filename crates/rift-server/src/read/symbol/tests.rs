@@ -695,3 +695,163 @@ fn a_module_a_library_and_a_binary_share_keeps_its_library_identity() -> TestRes
     ));
     Ok(())
 }
+
+/// The `beacon` package with a valid file no target reaches, beside a nested package `other`
+/// whose library walk is open: it declares a module whose file is absent, and holds a valid
+/// file no target reaches.
+fn rust_package_beside_an_open_package(directory: &std::path::Path) -> TestResult {
+    rust_package(directory, "pub mod config;\n")?;
+    let write = |path: &str, text: &str| -> TestResult {
+        let path = directory.join(path);
+        std::fs::create_dir_all(path.parent().ok_or("parent")?)?;
+        std::fs::write(path, text)?;
+        Ok(())
+    };
+    write("tests/fixtures/valid.rs", "pub fn answer() -> u8 { 42 }\n")?;
+    write(
+        "other/Cargo.toml",
+        "[package]\nname = 'other'\nversion = '0.1.0'\nedition = '2024'\n",
+    )?;
+    write("other/src/lib.rs", "pub mod absent;\n")?;
+    write("other/src/stray.rs", "pub fn stray() {}\n")?;
+    Ok(())
+}
+
+// Cargo closes each package's targets over its own module tree. A file no target of
+// `beacon` reaches cannot hold a `beacon` library item while `beacon`'s own walk is closed,
+// whatever another package leaves open.
+#[test]
+fn a_rust_miss_beside_an_open_package_answers_missing() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package_beside_an_open_package(directory.path())?;
+    let service = build(directory.path())?;
+    let params = request(SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#main")?);
+    let result = service.exact_symbol(&params, true)?;
+    let ExactSymbolResult::Missing {
+        symbol_not_found, ..
+    } = result
+    else {
+        return Err(format!("a miss in a closed package is definite: {result:?}").into());
+    };
+    assert!(
+        symbol_not_found
+            .alternatives
+            .iter()
+            .any(|alternative| alternative.fqdn.as_str()
+                == "rift://symbol/local/~/rust/beacon/config#load_config"),
+        "{symbol_not_found:?}"
+    );
+    Ok(())
+}
+
+// The open package's unreached file may hold one of its library items.
+#[test]
+fn a_rust_miss_inside_an_open_package_stays_unavailable() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package_beside_an_open_package(directory.path())?;
+    let service = build(directory.path())?;
+    let params = request(SymbolFqdn::parse(
+        "rift://symbol/local/~/rust/other#missing",
+    )?);
+    assert_eq!(
+        service.exact_symbol(&params, true)?,
+        ExactSymbolResult::Unavailable {
+            fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/other#missing")?,
+            revision: None,
+            reason: SymbolUnavailableReason::InsufficientCoverage,
+            warnings: Vec::new(),
+        }
+    );
+    Ok(())
+}
+
+// A file under no package cannot be charged to one, so while a walk is open it keeps every
+// Rust miss unavailable.
+#[test]
+fn an_unreached_file_under_no_package_with_an_open_walk_keeps_rust_misses_unavailable() -> TestResult
+{
+    let directory = tempfile::tempdir()?;
+    rust_package_beside_an_open_package(&directory.path().join("beacon"))?;
+    std::fs::create_dir_all(directory.path().join("stray"))?;
+    std::fs::write(
+        directory.path().join("stray/valid.rs"),
+        "pub fn answer() -> u8 { 42 }\n",
+    )?;
+    let service = build(directory.path())?;
+    let fqdn = "rift://symbol/local/~/rust/beacon#main";
+    assert_eq!(
+        service.exact_symbol(&request(SymbolFqdn::parse(fqdn)?), true)?,
+        ExactSymbolResult::Unavailable {
+            fqdn: SymbolFqdn::parse(fqdn)?,
+            revision: None,
+            reason: SymbolUnavailableReason::InsufficientCoverage,
+            warnings: Vec::new(),
+        }
+    );
+    Ok(())
+}
+
+/// The `beacon` package beside nested packages whose library no walk covers: two packages
+/// that share the library name `dup`, and a package `ghost` whose library root is absent.
+fn rust_package_beside_unwalked_libraries(directory: &std::path::Path) -> TestResult {
+    rust_package(directory, "pub mod config;\n")?;
+    let write = |path: &str, text: &str| -> TestResult {
+        let path = directory.join(path);
+        std::fs::create_dir_all(path.parent().ok_or("parent")?)?;
+        std::fs::write(path, text)?;
+        Ok(())
+    };
+    for package in ["dup1", "dup2"] {
+        write(
+            &format!("{package}/Cargo.toml"),
+            "[package]\nname = 'dup'\nversion = '0.1.0'\nedition = '2024'\n",
+        )?;
+        write(&format!("{package}/src/lib.rs"), "pub fn present() {}\n")?;
+    }
+    write(
+        "ghost/Cargo.toml",
+        "[package]\nname = 'ghost'\nversion = '0.1.0'\nedition = '2024'\n\n[lib]\npath = 'src/absent.rs'\n",
+    )?;
+    write("ghost/src/present.rs", "pub fn present() {}\n")?;
+    Ok(())
+}
+
+fn assert_insufficient(service: &ReadService, fqdn: &str) -> TestResult {
+    assert_eq!(
+        service.exact_symbol(&request(SymbolFqdn::parse(fqdn)?), true)?,
+        ExactSymbolResult::Unavailable {
+            fqdn: SymbolFqdn::parse(fqdn)?,
+            revision: None,
+            reason: SymbolUnavailableReason::InsufficientCoverage,
+            warnings: Vec::new(),
+        }
+    );
+    Ok(())
+}
+
+// Two packages declare the library `dup`, so neither library is walked: their items carry
+// no identity and a read of one cannot claim a complete miss.
+#[test]
+fn a_rust_miss_in_a_library_name_two_packages_share_stays_unavailable() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package_beside_unwalked_libraries(directory.path())?;
+    let service = build(directory.path())?;
+    assert_insufficient(&service, "rift://symbol/local/~/rust/dup#present")?;
+    let params = request(SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#main")?);
+    let result = service.exact_symbol(&params, true)?;
+    assert!(
+        matches!(result, ExactSymbolResult::Missing { .. }),
+        "a miss in a walked closed package is definite: {result:?}"
+    );
+    Ok(())
+}
+
+// A library root the index does not hold is never walked: the package's other files may
+// be its library modules.
+#[test]
+fn a_rust_miss_in_a_package_whose_library_root_is_absent_stays_unavailable() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package_beside_unwalked_libraries(directory.path())?;
+    let service = build(directory.path())?;
+    assert_insufficient(&service, "rift://symbol/local/~/rust/ghost#present")
+}

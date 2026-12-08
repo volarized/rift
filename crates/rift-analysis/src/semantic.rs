@@ -664,7 +664,9 @@ impl WorkspaceSemantics {
         self.outside_modules.contains(unit)
     }
 
-    /// The crate whose library namespace alone reaches the Rust `unit`, if one does.
+    /// The crate whose coverage the Rust `unit` counts toward, if one does: the crate whose
+    /// library namespace alone reaches it, or for a file no library reaches, the library of
+    /// the innermost package that contains it.
     #[must_use]
     pub fn crate_of(&self, unit: &rift_core::SourceUnitId) -> Option<&str> {
         self.rust_crates.get(unit).map(String::as_str)
