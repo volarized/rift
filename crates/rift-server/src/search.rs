@@ -102,7 +102,7 @@ impl<'a> HistoryRows<'a> {
     pub(crate) const EMPTY: HistoryRows<'static> = HistoryRows { answer: None };
 
     /// The row `identity` names, when the store read one.
-    fn get(self, identity: &DocumentIdentity) -> Option<&'a HistoryMatch> {
+    pub(crate) fn get(self, identity: &DocumentIdentity) -> Option<&'a HistoryMatch> {
         let answer = self.answer?;
         answer
             .by_identity
@@ -112,7 +112,7 @@ impl<'a> HistoryRows<'a> {
 
     /// The text of the declaration `matched` names, read out of the file version its
     /// retained revision holds. One read per call, so callers ask for returned hits only.
-    fn text(self, matched: &HistoryMatch) -> Result<Option<String>, RiftError> {
+    pub(crate) fn text(self, matched: &HistoryMatch) -> Result<Option<String>, RiftError> {
         match self.answer {
             Some(answer) => answer.source.history_text(matched),
             None => Ok(None),
@@ -1351,21 +1351,13 @@ fn resolve_ranked_hits(
 
 impl CandidateScreen<'_> {
     /// The hit of a row only retained revisions hold, when `candidate` names one this
-    /// request read. A candidate answer is paged by its reader, so each hit carries its
-    /// text when the request asks for source.
-    fn history_hit(
-        &self,
-        candidate: &FusedCandidate,
-        payloads: HitPayloads,
-    ) -> Result<Option<SearchHit>, RiftError> {
-        let Some(matched) = self.history.get(candidate.identity()) else {
-            return Ok(None);
-        };
-        let mut hit = history_hit(matched, candidate)?;
-        if payloads.source {
-            hit.source = self.history.text(matched)?;
-        }
-        Ok(Some(hit))
+    /// request read. It carries no text: the caller reads the text of the hits its page
+    /// can hold.
+    fn history_hit(&self, candidate: &FusedCandidate) -> Result<Option<SearchHit>, RiftError> {
+        self.history
+            .get(candidate.identity())
+            .map(|matched| history_hit(matched, candidate))
+            .transpose()
     }
 }
 

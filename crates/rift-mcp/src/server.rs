@@ -3071,7 +3071,7 @@ impl RiftMcp {
             .repository_read(published)
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
-        // Kept commits answer the served project alone, for the served tree alone, and
+        // Retained revisions answer the served project alone, for the served tree alone, and
         // only while their share is positive.
         let history = HistoryRead::of(
             params.scope == SearchScope::Local
@@ -6011,7 +6011,7 @@ done
     }
 
     /// Waits until one publication answers the current filesystem epoch without preparation.
-    async fn wait_for_complete_publication(server: &RiftMcp) -> TestResult {
+    pub(super) async fn wait_for_complete_publication(server: &RiftMcp) -> TestResult {
         if tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let changed = server.validation.changed.notified();
@@ -9264,13 +9264,19 @@ done
     async fn removed_beacon_server(
         root: &std::path::Path,
     ) -> TestResult<(super::AssembledServer, String)> {
+        removed_file_server(root, "// kept\npub fn beacon_vanished() {}\n").await
+    }
+
+    /// A served project whose second retained revision removed `src/gone.rs`, first written
+    /// as `gone`, indexed with both revisions retained, and the id of the first commit.
+    pub(super) async fn removed_file_server(
+        root: &std::path::Path,
+        gone: &str,
+    ) -> TestResult<(super::AssembledServer, String)> {
         rift_history::fixture::init(root);
         fs::create_dir(root.join("src"))?;
         fs::write(root.join("src/lib.rs"), "pub fn beacon_current() {}\n")?;
-        fs::write(
-            root.join("src/gone.rs"),
-            "// kept\npub fn beacon_vanished() {}\n",
-        )?;
+        fs::write(root.join("src/gone.rs"), gone)?;
         super::hermetic_workspace(root, "")?;
         rift_history::fixture::commit_all(root, "introduce beacons");
         let base = rift_history::Repository::open(root)?

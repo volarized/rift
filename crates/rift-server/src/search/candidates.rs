@@ -1,5 +1,7 @@
 use rift_error::{RiftError, errors};
-use rift_protocol::read::{ReadWarning, SearchHit, SearchParams, SearchParamsTarget, SearchScope};
+use rift_protocol::read::{
+    ReadWarning, ResultOrder, SearchHit, SearchParams, SearchParamsTarget, SearchScope,
+};
 use rift_ranking::{QueryPhase, RankedCandidates, RankedIdentity, RankingInputKind};
 
 use super::{
@@ -174,6 +176,14 @@ impl ReadService {
             criteria,
             &mut answer.warnings,
         )?;
+        if criteria.payloads.source {
+            let page_end = usize::try_from(params.page)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(search_page_limit(params)?);
+            for input in &mut answer.history {
+                history_sources(&mut input.order, screen.history, params.order, page_end)?;
+            }
+        }
         Ok((answer, selected.force_include))
     }
 
@@ -210,6 +220,38 @@ impl ReadService {
     }
 }
 
+/// Gives the text of its declaration to each history candidate the requested page can
+/// hold, and to no other. The reader of these inputs puts every current hit before every
+/// history hit and keeps each input's own order, so a candidate takes a place on the page
+/// only when fewer than `page_end` candidates before it in `order` can sort ahead of it.
+fn history_sources(
+    order: &mut [SearchCandidateItem],
+    history: super::HistoryRows<'_>,
+    sort: ResultOrder,
+    page_end: usize,
+) -> Result<(), RiftError> {
+    for position in 0..order.len() {
+        let ahead = match sort {
+            ResultOrder::Relevance => position,
+            ResultOrder::Path | ResultOrder::Identity => order[..position]
+                .iter()
+                .filter(|earlier| {
+                    super::hit_ordering(&earlier.hit, &order[position].hit, sort).is_le()
+                })
+                .take(page_end)
+                .count(),
+        };
+        if ahead >= page_end {
+            continue;
+        }
+        let item = &mut order[position];
+        if let Some(matched) = history.get(item.ranked.identity()) {
+            item.hit.source = history.text(matched)?;
+        }
+    }
+    Ok(())
+}
+
 fn projected_inputs(
     screen: &CandidateScreen<'_>,
     inputs: &[rift_ranking::RankingInput],
@@ -237,7 +279,7 @@ fn projected_inputs(
                 match resolve_candidate(screen.index, screen.resolution, candidate.identity())? {
                     Some(resolved) => resolved.into_hit(criteria, candidate)?,
                     // A row only retained revisions hold answers as the symbol it declared.
-                    None => match screen.history_hit(candidate, criteria.payloads)? {
+                    None => match screen.history_hit(candidate)? {
                         Some(hit) => hit,
                         None => continue,
                     },
