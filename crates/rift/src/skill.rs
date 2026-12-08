@@ -1,4 +1,4 @@
-//! The Rift skill writer `rift install skill` uses: the skill comes from
+//! The Rift skill writer `rift configure skill` uses: the skill comes from
 //! [`rift_mcp::skill::generate`], and each file lands atomically.
 
 use std::fs;
@@ -16,13 +16,13 @@ use rift_mcp::skill::{SkillForm, TOOLS_REFERENCE_FILE};
 pub(super) fn write_skill(skill_root: &Path) -> Result<(), RiftError> {
     let tools = rift_mcp::schema::tool_listing();
     let generated = rift_mcp::skill::generate(&tools, SkillForm::Installed).map_err(|missing| {
-        errors::cli::install_skill_template_missing_tool()
+        errors::cli::configure_skill_template_missing_tool()
             .tool(missing.name)
             .error()
     })?;
     let references = skill_root.join("references");
     fs::create_dir_all(&references).map_err(|source| {
-        errors::cli::install_write_failed()
+        errors::cli::configure_write_failed()
             .path(references.clone())
             .source(source)
             .error()
@@ -38,7 +38,7 @@ pub(super) fn remove_skill(skill_root: &Path) -> Result<(), RiftError> {
     match fs::remove_dir_all(skill_root) {
         Ok(()) => Ok(()),
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => errors::cli::install_skill_remove_failed()
+        Err(source) => errors::cli::configure_skill_remove_failed()
             .path(skill_root)
             .source(source)
             .fail(),
@@ -50,7 +50,7 @@ pub(super) fn remove_skill(skill_root: &Path) -> Result<(), RiftError> {
 /// never a partial write.
 pub(super) fn write_atomic(path: &Path, content: &str) -> Result<(), RiftError> {
     let failed = |source: io::Error| {
-        errors::cli::install_write_failed()
+        errors::cli::configure_write_failed()
             .path(path)
             .source(source)
             .error()

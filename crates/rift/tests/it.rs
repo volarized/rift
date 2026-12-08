@@ -3,9 +3,9 @@
 //! is not compiled.
 
 mod config_cli;
+mod configure_cli;
 mod end_to_end;
 mod index_cli;
-mod install_cli;
 mod logs_cli;
 mod mcp_proxy;
 mod output_cli;

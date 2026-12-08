@@ -356,7 +356,7 @@ pub(crate) const HELP_GLYPHS: [(&str, char); 6] = [
     ("index", '📚'),
     ("server", '🌐'),
     ("update", '🆕'),
-    ("install", '🧩'),
+    ("configure", '🧩'),
 ];
 
 /// The styles of `--help`: section headings bold, literals in the command role, and

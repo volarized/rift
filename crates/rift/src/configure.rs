@@ -1,4 +1,4 @@
-//! `rift install skill` and `rift install mcp` write the Rift skill and the
+//! `rift configure skill` and `rift configure mcp` write the Rift skill and the
 //! `rift` MCP server entry where each coding agent reads them.
 //!
 //! [`Agent`] carries every agent's project locations as data: its skills folder
@@ -21,7 +21,7 @@ use crate::skill::{remove_skill, write_atomic, write_skill};
 use crate::style::{Glyph, OutputStyle, Report, StatusLine};
 
 #[derive(Debug, Subcommand)]
-pub(super) enum InstallCommand {
+pub(super) enum ConfigureCommand {
     /// Write the Rift skill into each agent's skills folder, `.agents/skills` by default.
     Skill {
         /// Agents whose skills folder receives the skill, comma-separated.
@@ -48,7 +48,7 @@ pub(super) enum InstallCommand {
     },
 }
 
-/// A coding agent `rift install` writes for. Variants carry no documentation
+/// A coding agent `rift configure` writes for. Variants carry no documentation
 /// of their own: clap renders a value's doc comment as per-value help, which
 /// turns the whole command's help into its long form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -117,9 +117,9 @@ const OPENCODE_CONFIG_STEM: &str = "opencode";
 /// The file that makes a folder an Omnigent agent folder.
 const OMNIGENT_AGENT_CONFIG: &str = "config.yaml";
 
-/// The skills folder `rift install skill` writes without `--agent` or `--path`.
+/// The skills folder `rift configure skill` writes without `--agent` or `--path`.
 const DEFAULT_SKILLS_DIR: &str = ".agents/skills";
-/// The MCP configuration `rift install mcp` writes without `--agent` or `--path`.
+/// The MCP configuration `rift configure mcp` writes without `--agent` or `--path`.
 const DEFAULT_MCP_FILE: &str = ".mcp.json";
 /// Key of the installed server entry in every configuration shape.
 const MCP_SERVER: &str = "rift";
@@ -385,7 +385,7 @@ impl McpFormat {
             Some("json") => Ok(Self::Json(JsonShape::McpServers)),
             Some("toml") => Ok(Self::CodexToml),
             Some("yaml") => Ok(Self::OmnigentYaml),
-            _ => errors::cli::install_mcp_path_unsupported()
+            _ => errors::cli::configure_mcp_path_unsupported()
                 .path(path)
                 .fail(),
         }
@@ -573,7 +573,7 @@ impl fmt::Display for McpShape {
 
 impl StdError for McpShape {}
 
-/// What `rift install skill` did to its skills folders.
+/// What `rift configure skill` did to its skills folders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SkillAction {
@@ -583,7 +583,7 @@ pub(crate) enum SkillAction {
     Removed,
 }
 
-/// `rift install skill --json`: each `rift` skill folder written or removed.
+/// `rift configure skill --json`: each `rift` skill folder written or removed.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct SkillOutcome {
     action: SkillAction,
@@ -591,7 +591,7 @@ pub(crate) struct SkillOutcome {
     roots: Vec<String>,
 }
 
-/// What `rift install mcp` did to one configuration file.
+/// What `rift configure mcp` did to one configuration file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum McpAction {
@@ -614,7 +614,7 @@ impl McpAction {
     }
 }
 
-/// One configuration file `rift install mcp` handled.
+/// One configuration file `rift configure mcp` handled.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct McpFile {
     /// The configuration file as named, as [`shown`] renders it.
@@ -622,20 +622,20 @@ pub(crate) struct McpFile {
     action: McpAction,
 }
 
-/// `rift install mcp --json`: each configuration file and what happened to its `rift` entry.
+/// `rift configure mcp --json`: each configuration file and what happened to its `rift` entry.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct McpOutcome {
     files: Vec<McpFile>,
 }
 
-/// What a completed `rift install` command produces.
+/// What a completed `rift configure` command produces.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum InstallOutcome {
+pub(super) enum ConfigureOutcome {
     Skill(SkillOutcome),
     Mcp(McpOutcome),
 }
 
-impl Report for InstallOutcome {
+impl Report for ConfigureOutcome {
     fn lines(&self, _style: OutputStyle) -> Vec<StatusLine> {
         match self {
             Self::Skill(outcome) => {
@@ -683,7 +683,7 @@ impl Report for InstallOutcome {
     }
 }
 
-/// Runs one `rift install` command against the current directory.
+/// Runs one `rift configure` command against the current directory.
 ///
 /// # Errors
 ///
@@ -691,18 +691,18 @@ impl Report for InstallOutcome {
 /// the skill names, `--path` names an unsupported configuration file, an
 /// existing configuration cannot be merged into, or a file could not be
 /// written or removed.
-pub(super) fn run(command: InstallCommand) -> Result<InstallOutcome, RiftError> {
+pub(super) fn run(command: ConfigureCommand) -> Result<ConfigureOutcome, RiftError> {
     match command {
-        InstallCommand::Skill {
+        ConfigureCommand::Skill {
             agent,
             path,
             remove,
-        } => install_skill(&agent, path, Change::of(remove)).map(InstallOutcome::Skill),
-        InstallCommand::Mcp {
+        } => configure_skill(&agent, path, Change::of(remove)).map(ConfigureOutcome::Skill),
+        ConfigureCommand::Mcp {
             agent,
             path,
             remove,
-        } => install_mcp(&agent, path, Change::of(remove)).map(InstallOutcome::Mcp),
+        } => configure_mcp(&agent, path, Change::of(remove)).map(ConfigureOutcome::Mcp),
     }
 }
 
@@ -741,7 +741,7 @@ fn distinct<T: PartialEq>(items: impl IntoIterator<Item = T>) -> Vec<T> {
 fn allowed_root(explicit: Option<&Path>) -> Result<PathBuf, RiftError> {
     let base = explicit.map_or(Path::new("."), parent_or_current);
     resolve(base).map_err(|source| {
-        errors::cli::install_write_failed()
+        errors::cli::configure_write_failed()
             .path(base)
             .source(source)
             .error()
@@ -775,7 +775,7 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
 /// a link a repository carries cannot redirect a write to a file outside it.
 fn confined(path: &Path, allowed: &Path) -> Result<PathBuf, RiftError> {
     let resolved = resolve(path).map_err(|source| {
-        errors::cli::install_write_failed()
+        errors::cli::configure_write_failed()
             .path(path)
             .source(source)
             .error()
@@ -783,14 +783,14 @@ fn confined(path: &Path, allowed: &Path) -> Result<PathBuf, RiftError> {
     if resolved.starts_with(allowed) {
         Ok(resolved)
     } else {
-        errors::cli::install_link_outside()
+        errors::cli::configure_link_outside()
             .link(path)
             .target(resolved)
             .fail()
     }
 }
 
-fn install_skill(
+fn configure_skill(
     agents: &[Agent],
     path: Option<PathBuf>,
     change: Change,
@@ -843,7 +843,7 @@ fn install_skill(
     Ok(SkillOutcome { action, roots })
 }
 
-fn install_mcp(
+fn configure_mcp(
     agents: &[Agent],
     path: Option<PathBuf>,
     change: Change,
@@ -870,7 +870,7 @@ fn install_mcp(
     // would be written and never read.
     let agent_config = Path::new(OMNIGENT_AGENT_CONFIG);
     if change == Change::Write && agents.contains(&Agent::Omnigent) && !agent_config.is_file() {
-        return errors::cli::install_mcp_agent_folder_missing()
+        return errors::cli::configure_mcp_agent_folder_missing()
             .config(agent_config)
             .fail();
     }
@@ -917,14 +917,14 @@ fn plan_mcp(
         Ok(text) => text,
         Err(source) if source.kind() == io::ErrorKind::NotFound => String::new(),
         Err(source) => {
-            return errors::cli::install_mcp_unparsable()
+            return errors::cli::configure_mcp_unparsable()
                 .path(path)
                 .source(source)
                 .fail();
         }
     };
     let merged = format.merge(&text, change).map_err(|source| {
-        errors::cli::install_mcp_unparsable()
+        errors::cli::configure_mcp_unparsable()
             .path(path.clone())
             .source(source)
             .error()
@@ -941,7 +941,7 @@ fn plan_mcp(
 fn write_config(target: &Path, rendered: &str) -> Result<(), RiftError> {
     let parent = parent_or_current(target);
     fs::create_dir_all(parent).map_err(|source| {
-        errors::cli::install_write_failed()
+        errors::cli::configure_write_failed()
             .path(parent)
             .source(source)
             .error()
@@ -952,7 +952,7 @@ fn write_config(target: &Path, rendered: &str) -> Result<(), RiftError> {
 /// Deletes `path` as named, a file or link that holds the `rift` entry alone.
 fn remove_config(path: &Path) -> Result<(), RiftError> {
     fs::remove_file(path).map_err(|source| {
-        errors::cli::install_write_failed()
+        errors::cli::configure_write_failed()
             .path(path)
             .source(source)
             .error()
@@ -1272,7 +1272,7 @@ mod tests {
         let refused = McpFormat::of_path(Path::new("mcp.ini")).err();
         assert_eq!(
             refused.map(|error| error.slug()),
-            Some(rift_error::errors::cli::install_mcp_path_unsupported::SLUG)
+            Some(rift_error::errors::cli::configure_mcp_path_unsupported::SLUG)
         );
     }
 }
