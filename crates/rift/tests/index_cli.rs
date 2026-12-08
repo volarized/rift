@@ -293,6 +293,37 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
     Ok(())
 }
 
+#[test]
+fn info_marks_primary_and_registered_profiles_and_keeps_project_names_plain() -> TestResult {
+    let workspace = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path().canonicalize()?;
+    for folder in ["docs", "oss", "oss/dev", "oss/docs", "nested/folder"] {
+        std::fs::create_dir_all(root.join(folder))?;
+    }
+    std::fs::write(
+        root.join("rift.toml"),
+        "[projects]\noss = 'oss'\ndocs = 'nested/folder'\n[profiles.docs]\nroot = 'docs'\n",
+    )?;
+    std::fs::write(
+        root.join("oss/rift.toml"),
+        "[profiles.dev]\nroot = 'dev'\n[profiles.docs]\nroot = 'docs'\n",
+    )?;
+    let output = rift(&root, home.path(), &["index", "info", "--color", "always"])?;
+    assert!(output.status.success(), "{output:?}");
+    let table = String::from_utf8(output.stdout)?;
+    for label in [
+        "├── :docs",
+        "├── docs",
+        "└── oss",
+        "    ├── :dev",
+        "    └── :docs",
+    ] {
+        assert!(table.contains(label), "missing {label}: {table}");
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn info_reads_each_projects_live_index_status_once() -> TestResult {
     use axum::{Router, routing::get};

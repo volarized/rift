@@ -11,7 +11,7 @@ use rift_mcp::index_management::{
     self, IndexInfo, IndexProgress, SyncMode, SyncWarning, SyncWarningKind,
 };
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
-use rift_protocol::identity::PROFILE_SEPARATOR;
+use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolNamespace};
 use rift_protocol::lock::{
     IndexCompactStep, IndexJobState, IndexPhase, IndexSyncMode, IndexSyncRequest, IndexSyncStatus,
     IndexSyncStep, ServerLock,
@@ -388,6 +388,8 @@ struct PathReport {
     /// The registration name of a project or profile the current project serves.
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(skip)]
+    namespace: SymbolNamespace,
     bytes: u64,
     symbols: Option<u64>,
     edges: Option<u64>,
@@ -415,6 +417,7 @@ impl InfoReport {
                 .map(|workspace| PathReport {
                     path: workspace.root,
                     name: workspace.name,
+                    namespace: workspace.namespace,
                     bytes: workspace.bytes,
                     symbols: workspace.counts.as_ref().map(|counts| counts.symbols),
                     edges: workspace.counts.as_ref().map(|counts| counts.edges),
@@ -1486,7 +1489,13 @@ impl InfoReport {
                     Some(name) => format!(
                         "{prefix}{} {}",
                         if last { "└──" } else { "├──" },
-                        name.rsplit(PROFILE_SEPARATOR).next().unwrap_or(name)
+                        match &row.namespace {
+                            SymbolNamespace::ProfileLocal { name }
+                            | SymbolNamespace::NamedProfileLocal { name, .. } => {
+                                format!("{PROFILE_SEPARATOR}{name}")
+                            }
+                            _ => name.to_owned(),
+                        }
                     ),
                     None => row.path.display().to_string(),
                 };
@@ -1578,7 +1587,7 @@ impl InfoReport {
         .with_units(1);
         let known = |value: Option<u64>| match value {
             Some(value) => (thousands(value), None),
-            None => ("—".to_owned(), Some(Role::Muted)),
+            None => ("\u{2014}".to_owned(), Some(Role::Muted)),
         };
         let totals = self.row_totals();
         for (index, label) in self.tree_rows() {
@@ -1753,6 +1762,8 @@ fn counts_text(symbols: u64, edges: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use rift_protocol::identity::SymbolNamespace;
+
     use super::{IndexCommand, IndexOutcome, IndexSelection};
     use crate::style::{OutputStyle, Report as _};
     use crate::{Cli, CliCommand};
@@ -2068,6 +2079,7 @@ mod tests {
                 super::PathReport {
                     path: "/work/project".into(),
                     name: None,
+                    namespace: SymbolNamespace::Local,
                     bytes: 9_800_000,
                     symbols: Some(18_234),
                     edges: Some(40_112),
@@ -2077,6 +2089,7 @@ mod tests {
                 super::PathReport {
                     path: "/work/project-spike".into(),
                     name: None,
+                    namespace: SymbolNamespace::Local,
                     bytes: 2_300_000,
                     symbols: None,
                     edges: None,
@@ -2110,7 +2123,7 @@ mod tests {
                 "",
                 "PATH                   SIZE  SYMBOLS   EDGES  SYNC",
                 "/work/project        9.8 MB   18,234  40,112  idle",
-                "/work/project-spike  2.3 MB        —       —  indexing",
+                "/work/project-spike  2.3 MB        \u{2014}       \u{2014}  indexing",
             ]
         );
         let document = info.json().to_string();
@@ -2132,6 +2145,26 @@ mod tests {
         assert!(parsed(&["rift", "index", "info", "--all"]));
     }
 
+    fn profile(
+        project: Option<&str>,
+        name: &str,
+        bytes: u64,
+        counts: Option<(u64, u64)>,
+    ) -> super::PathReport {
+        let mut row = served("", bytes, counts, None);
+        row.name = Some(format!("{}:{name}", project.unwrap_or_default()));
+        row.namespace = match project {
+            Some(project) => SymbolNamespace::NamedProfileLocal {
+                project: project.to_owned(),
+                name: name.to_owned(),
+            },
+            None => SymbolNamespace::ProfileLocal {
+                name: name.to_owned(),
+            },
+        };
+        row
+    }
+
     fn served(
         name: &str,
         bytes: u64,
@@ -2141,6 +2174,9 @@ mod tests {
         super::PathReport {
             path: format!("/work/{name}").into(),
             name: Some(name.to_owned()),
+            namespace: SymbolNamespace::NamedLocal {
+                name: name.to_owned(),
+            },
             bytes,
             symbols: counts.map(|(symbols, _)| symbols),
             edges: counts.map(|(_, edges)| edges),
@@ -2170,6 +2206,7 @@ mod tests {
                 super::PathReport {
                     path: "/work/project".into(),
                     name: None,
+                    namespace: SymbolNamespace::Local,
                     bytes: 9_800_000,
                     symbols: Some(18_234),
                     edges: Some(40_112),
@@ -2190,7 +2227,7 @@ mod tests {
                 "PATH              SIZE  SYMBOLS   EDGES  SYNC",
                 "/work/project  14.2 MB   19,438  42,522  idle",
                 "├── docs        2.1 MB    1,204   2,410  idle",
-                "└── tools       2.3 MB        —       —  preparing 512/2,944 files, 38 files/s, ~1m 04s",
+                "└── tools       2.3 MB        \u{2014}       \u{2014}  preparing 512/2,944 files, 38 files/s, ~1m 04s",
             ]
         );
         assert_eq!(
@@ -2253,7 +2290,7 @@ mod tests {
                 "PATH              SIZE  SYMBOLS   EDGES  SYNC",
                 "/work/project  14.2 MB   49,534  11,722  assembling 2,944/2,944 files",
                 "├── docs        2.1 MB    1,204   2,410  idle",
-                "└── tools       2.3 MB      120       —  preparing 512/2,944 files, 38 files/s, ~1m 04s",
+                "└── tools       2.3 MB      120       \u{2014}  preparing 512/2,944 files, 38 files/s, ~1m 04s",
             ]
         );
         assert_eq!(
@@ -2278,8 +2315,8 @@ mod tests {
                 root,
                 served("cloud", 23_400_000, None, None),
                 served("oss", 1_300_000_000, Some((300_152, 195_661)), None),
-                served("oss:dev", 40_200_000, Some((2_958, 14_167)), None),
-                served("oss:docs", 27_000_000, None, None),
+                profile(Some("oss"), "dev", 40_200_000, Some((2_958, 14_167))),
+                profile(Some("oss"), "docs", 27_000_000, None),
             ],
         };
         let totals = info.row_totals();
@@ -2314,10 +2351,10 @@ mod tests {
             [
                 "PATH              SIZE  SYMBOLS    EDGES  SYNC",
                 "/work/project   2.8 GB  454,821  212,151  idle",
-                "├── cloud      23.4 MB        —        —  idle",
+                "├── cloud      23.4 MB        \u{2014}        \u{2014}  idle",
                 "└── oss         1.3 GB  303,110  209,828  idle",
-                "    ├── dev    40.2 MB    2,958   14,167  idle",
-                "    └── docs   27.0 MB        —        —  idle",
+                "    ├── :dev   40.2 MB    2,958   14,167  idle",
+                "    └── :docs  27.0 MB        \u{2014}        \u{2014}  idle",
             ]
         );
         let document = outcome.json();
@@ -2341,7 +2378,7 @@ mod tests {
             paths: vec![
                 root,
                 served("oss", 2, None, None),
-                served("oss:docs", 3, None, None),
+                profile(Some("oss"), "docs", 3, None),
             ],
         };
         assert!(
@@ -2374,9 +2411,9 @@ mod tests {
             syncing: false,
             paths: vec![
                 root,
-                served("oss:dev", 0, None, None),
+                profile(Some("oss"), "dev", 0, None),
                 served("oss", 0, None, None),
-                served(":docs", 0, None, None),
+                profile(None, "docs", 0, None),
             ],
         };
         assert_eq!(
@@ -2384,10 +2421,44 @@ mod tests {
             [
                 (0, "/work/project".to_owned()),
                 (2, "├── oss".to_owned()),
-                (1, "│   └── dev".to_owned()),
-                (3, "└── docs".to_owned()),
+                (1, "│   └── :dev".to_owned()),
+                (3, "└── :docs".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn profile_markers_are_part_of_the_table_width_and_projects_keep_plain_names() {
+        let mut root = served("nested", 0, None, None);
+        root.name = None;
+        let info = IndexOutcome::Info(super::InfoReport {
+            bytes: 0,
+            shared_index_bytes: None,
+            syncing: false,
+            paths: vec![
+                root,
+                served("documentation", 0, None, None),
+                profile(None, "documentation", 0, None),
+            ],
+        });
+        let lines = printed(
+            &info,
+            OutputStyle {
+                terminal: true,
+                ..OutputStyle::plain()
+            },
+        );
+        assert!(lines[1].starts_with("/work/nested"));
+        assert!(lines[2].starts_with("├── documentation"));
+        assert!(lines[3].starts_with("└── :documentation"));
+        let columns: Vec<_> = lines[1..]
+            .iter()
+            .map(|line| {
+                let size = line.find("0.0 MB").expect("size cell");
+                unicode_width::UnicodeWidthStr::width(&line[..size])
+            })
+            .collect();
+        assert_eq!(columns, [20, 20, 20]);
     }
 
     #[test]

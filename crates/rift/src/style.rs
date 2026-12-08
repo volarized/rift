@@ -1623,10 +1623,10 @@ mod tests {
         .with_units(1);
         for (path, bytes, symbols, edges) in [
             ("/work/project", 1_500_000_000, "151,711", "2,323"),
-            ("├── cloud", 23_400_000, "—", "—"),
+            ("├── cloud", 23_400_000, "\u{2014}", "\u{2014}"),
             ("└── oss", 1_300_000_000, "300,152", "195,661"),
-            ("    ├── dev", 40_200_000, "2,958", "14,167"),
-            ("    └── docs", 27_000_000, "—", "—"),
+            ("    ├── :dev", 40_200_000, "2,958", "14,167"),
+            ("    └── :docs", 27_000_000, "\u{2014}", "\u{2014}"),
         ] {
             table.row(vec![
                 (path.to_owned(), None),
@@ -1646,10 +1646,10 @@ mod tests {
             [
                 "PATH              SIZE  SYMBOLS    EDGES  SYNC",
                 "/work/project   1.5 GB  151,711    2,323  idle",
-                "├── cloud      23.4 MB        —        —  idle",
+                "├── cloud      23.4 MB        \u{2014}        \u{2014}  idle",
                 "└── oss         1.3 GB  300,152  195,661  idle",
-                "    ├── dev    40.2 MB    2,958   14,167  idle",
-                "    └── docs   27.0 MB        —        —  idle",
+                "    ├── :dev   40.2 MB    2,958   14,167  idle",
+                "    └── :docs  27.0 MB        \u{2014}        \u{2014}  idle",
             ]
         );
         assert!(plain.iter().all(|line| !line.ends_with(' ')));
