@@ -4028,6 +4028,23 @@ impl StaticResolution {
         *count = count.saturating_add(1);
     }
 
+    /// Takes back one site of `kind` a later pass gave a target after it was counted.
+    fn recover_unit_omission(
+        &mut self,
+        unit: &rift_core::SourceUnitId,
+        kind: rift_protocol::read::EdgeKind,
+    ) {
+        if let Some(coverage) = self.edge_calls.get_mut(unit) {
+            coverage.recover(kind, 1);
+        }
+        if let Some(count) = self.omitted.get_mut(&kind) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.omitted.remove(&kind);
+            }
+        }
+    }
+
     fn record(&mut self, occurrence: Option<StaticOccurrence>) {
         match occurrence {
             Some(occurrence) => self.occurrences.push(occurrence),
