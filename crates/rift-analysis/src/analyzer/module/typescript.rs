@@ -8,8 +8,8 @@ use rift_core::ProjectPath;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, LogicalDeclaration, ScopedIdentityAnchors, SyntaxExportBinding, SyntaxExportKind,
-    SyntaxFacts, SyntaxSymbol,
+    ByteRange, EcmaScriptLanguage, LogicalDeclaration, ScopedIdentityAnchors, SyntaxExportBinding,
+    SyntaxExportKind, SyntaxFacts, SyntaxSymbol,
 };
 use serde::{Deserialize, Deserializer, de};
 
@@ -60,7 +60,8 @@ fn prepare_with(
                 .iter()
                 .any(|file| file.syntax.language().name == language);
             let (modules, unresolved) = entry_modules(&files, metadata, language, has_files);
-            prepared.unresolved_exports |= unresolved;
+            prepared.unresolved_exports |=
+                unresolved && (has_files || !EcmaScriptLanguage::TypeScript.matches(language));
             (language, modules)
         });
         // The file an admitted observation names holds its module before any file the
@@ -788,7 +789,7 @@ fn entry_modules(
                     .and_then(|relative| ProjectPath::new(relative).ok())
             });
         let Some(path) = path else {
-            unresolved = true;
+            unresolved |= !target.excludes_all(language);
             continue;
         };
         candidates.entry(path).or_default().push(EntryCandidate {
@@ -823,6 +824,9 @@ fn pattern_candidates(
             && !suffix.contains('*')
             && export_subpath_is_valid(&key[2..].replace('*', "pattern"))
     })?;
+    if target.excludes_all(language) {
+        return Some(BTreeMap::new());
+    }
     let pattern = target.target(language)?;
     if !pattern.contains('*') {
         return None;
@@ -1443,8 +1447,31 @@ impl Exports {
     /// matches them.
     fn spells_other_file(&self, path: &str, language: &str) -> bool {
         let spelled = format!("./{path}");
-        self.subpath_claim(&spelled)
-            .is_some_and(|(target, matched)| target.names_other(&spelled, matched, language))
+        let Some((claim, capture)) = self.subpath_claim(&spelled) else {
+            return false;
+        };
+        // An excluded expansion keeps its private physical identity only when the
+        // inverting pattern also wins the claim for that identity.
+        if capture.is_some()
+            && let Self::Subpaths(exports) = self
+            && let Some((key, target)) = exports
+                .0
+                .iter()
+                .find(|(_, target)| std::ptr::eq(target, claim))
+            && let Some((prefix, suffix)) = key.split_once('*')
+            && let Some(matched) = target
+                .target(language)
+                .and_then(|pattern| target_pattern_match(pattern, &spelled))
+        {
+            let subpath = format!("{prefix}{matched}{suffix}");
+            if self
+                .subpath_claim(&subpath)
+                .is_some_and(|(selected, _)| selected.excludes_all(language))
+            {
+                return false;
+            }
+        }
+        claim.names_other(&spelled, capture, language)
     }
 
     /// A direct runtime pattern may append a runtime extension to a physical declaration
@@ -1628,6 +1655,52 @@ impl ExportTarget {
             }
         }
         None
+    }
+
+    /// Every static loader must exclude this key. TypeScript falls through null
+    /// branches, so every reachable branch must exclude it too.
+    fn excludes_all(&self, language: &str) -> bool {
+        [Loader::Module, Loader::CommonJs]
+            .into_iter()
+            .all(|loader| {
+                let conditions = consumer_conditions(language, loader);
+                if EcmaScriptLanguage::TypeScript.matches(language) {
+                    self.typescript_excludes_all(conditions)
+                } else {
+                    matches!(
+                        self.select(false, conditions, false),
+                        SelectedTarget::Excluded
+                    )
+                }
+            })
+    }
+
+    fn typescript_excludes_all(&self, selected: &[&str]) -> bool {
+        match self {
+            Self::Unresolved(UnresolvedTarget::Excluded) => true,
+            Self::Direct(_) | Self::Unresolved(UnresolvedTarget::List) => false,
+            Self::Alternatives(targets) => targets
+                .iter()
+                .all(|target| target.typescript_excludes_all(selected)),
+            Self::Conditions(conditions) => {
+                let mut matched = false;
+                for (name, target) in &conditions.0 {
+                    if name.starts_with("types@") {
+                        return false;
+                    }
+                    if name == DEFAULT_CONDITION
+                        || name == TYPES_CONDITION
+                        || selected.contains(&name.as_str())
+                    {
+                        matched = true;
+                        if !target.typescript_excludes_all(selected) {
+                            return false;
+                        }
+                    }
+                }
+                matched
+            }
+        }
     }
 
     /// Whether the target was resolved by its first condition alone: a direct file, a first
