@@ -19,6 +19,7 @@ mod semantic;
 mod trigram_store;
 
 mod edge;
+mod file_progress;
 mod revision;
 mod workspace;
 pub use workspace::WorkspaceSymbolView;
@@ -34,6 +35,7 @@ pub use database::{
     DatabaseName, DatabasePool, DatabaseReadings, HeldConnection, WorkspaceDatabase,
 };
 pub use edge::{EDGES_MAX, Edge, EdgeStore};
+pub use file_progress::FileProgress;
 pub use language::{EffectiveLanguage, WorkspaceLanguagePolicy};
 pub use lexical::{
     LexicalChange, LexicalIndexLimits, LexicalMatch, LexicalRanking, LexicalSearchIndex,

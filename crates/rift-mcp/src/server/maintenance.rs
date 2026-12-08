@@ -1,7 +1,9 @@
 //! One-shot workspace preparation through the server's publication and lexical lane.
 
+use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rift_error::RiftError;
@@ -26,7 +28,7 @@ const SYNC_WRITE_TIMEOUT: Duration = Duration::from_secs(3_600);
 /// How often a served sync reads whether the server's workspace preparation finished.
 const PREPARATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How often a sync reads the published snapshot to advance its symbol and edge counters
-/// while the preparation runs.
+/// while the preparation runs, and how often it reports the files its source step finished.
 const COUNT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The symbols and edges a sync has added to its counters so far.
@@ -71,6 +73,49 @@ fn watch_published(
     }))
 }
 
+/// Runs `work` while `counting` reports the files the source step finished, and answers
+/// what `work` answers.
+async fn counting_files<T>(
+    work: impl Future<Output = T>,
+    counting: impl Future<Output = Infallible>,
+) -> T {
+    tokio::select! {
+        output = work => output,
+        never = counting => match never {},
+    }
+}
+
+/// Reports, every [`COUNT_INTERVAL`], the files the source step finished of the files it
+/// covers: the preparation's prepared and selected files from the publication in `state`
+/// until `writing` is set, then the files `lane` wrote of the files its writes cover. Both
+/// are atomic counters the running work advances, so a reading takes no lock beyond the
+/// publication read.
+async fn report_files(
+    state: &RwLock<IndexState>,
+    lane: &LexicalLane,
+    writing: &AtomicBool,
+    progress: &(impl Fn(IndexProgress) + Sync),
+) -> Infallible {
+    let wide = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+    let mut ticks = tokio::time::interval(COUNT_INTERVAL);
+    loop {
+        ticks.tick().await;
+        let files = if writing.load(Ordering::Relaxed) {
+            let total = lane.files().total();
+            Some((lane.files().done().min(total), total))
+        } else {
+            let (current, _) = state.read().await.snapshot();
+            current.preparation.as_ref().and_then(|preparation| {
+                let total = preparation.total?;
+                Some((wide(preparation.progress.files().min(total)), wide(total)))
+            })
+        };
+        if let Some((done, total)) = files {
+            progress(IndexProgress::Files { done, total });
+        }
+    }
+}
+
 /// Aborts the task it holds when dropped, whichever way the sync leaves.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -105,45 +150,62 @@ pub(crate) async fn sync_workspace(
     .await?;
     let lane = assembled.server.lexical.clone();
     assembled.context.lexical = None;
-    let counted = Arc::new(std::sync::Mutex::new(Counted::default()));
-    let watch = watch_published(&assembled.server.published, &counted);
-    prepare_initial_workspace(&assembled.context).await?;
-    drop(watch);
-    let (published, _) = assembled.server.published.read().await.snapshot();
-    if published.preparation.is_some() {
-        return Err(unavailable(
-            "sync index",
-            "workspace preparation did not finish",
-        ));
-    }
-    count_published(&published, &counted);
-    progress(IndexCounts::capture(&published.reads).prepared());
-    let index = assembled.server.search_index_handle();
-    // The pages count lands before the step reaches `progress`, which draws the finished
-    // docs line from it.
-    let report = |step| {
-        if let IndexProgress::DocumentationWritten { pages } = step {
-            crate::metrics::INDEX_PAGES.add(pages);
+    let state = Arc::clone(&assembled.server.published);
+    let writing = AtomicBool::new(false);
+    let work = async {
+        let counted = Arc::new(std::sync::Mutex::new(Counted::default()));
+        let watch = watch_published(&state, &counted);
+        prepare_initial_workspace(&assembled.context).await?;
+        drop(watch);
+        let (published, _) = state.read().await.snapshot();
+        if published.preparation.is_some() {
+            return Err(unavailable(
+                "sync index",
+                "workspace preparation did not finish",
+            ));
         }
-        progress(step);
+        count_published(&published, &counted);
+        start_writing(&lane, &writing);
+        progress(IndexCounts::capture(&published.reads).prepared());
+        let index = assembled.server.search_index_handle();
+        // The pages count lands before the step reaches `progress`, which draws the finished
+        // docs line from it.
+        let report = |step| {
+            if let IndexProgress::DocumentationWritten { pages } = step {
+                crate::metrics::INDEX_PAGES.add(pages);
+            }
+            progress(step);
+        };
+        let (pages, published) = write_publication(
+            &published,
+            (
+                &assembled.context.blocking,
+                assembled.context.validation.cancellation.clone(),
+            ),
+            (&lane, &index),
+            (mode, max_revisions),
+            None,
+            &report,
+        )
+        .await?;
+        Ok::<_, RiftError>((
+            IndexCounts::capture(&published.reads),
+            pages,
+            sync_warnings(&published.reads),
+        ))
     };
-    let (pages, published) = write_publication(
-        &published,
-        (
-            &assembled.context.blocking,
-            assembled.context.validation.cancellation.clone(),
-        ),
-        (&lane, &index),
-        (mode, max_revisions),
-        None,
-        &report,
+    counting_files(
+        Box::pin(work),
+        report_files(&state, &lane, &writing, progress),
     )
-    .await?;
-    Ok((
-        IndexCounts::capture(&published.reads),
-        pages,
-        sync_warnings(&published.reads),
-    ))
+    .await
+}
+
+/// Starts the lane's file count over and turns the reported files to the write, before
+/// the sync reports its publication prepared.
+fn start_writing(lane: &LexicalLane, writing: &AtomicBool) {
+    lane.files().reset();
+    writing.store(true, Ordering::Relaxed);
 }
 
 impl RiftMcp {
@@ -174,38 +236,47 @@ impl RiftMcp {
                 .await
                 .map_err(|error| unavailable("prepare index sync", error))??;
         let cancellation = self.validation.cancellation.clone();
-        let published = self.prepared("sync index").await?;
-        progress(IndexCounts::capture(&published.reads).prepared());
         let lane = &self.lexical;
-        let index = self.search_index_handle();
-        let history = async {
-            match &self.history {
-                Some(history) => {
-                    history
-                        .sync_bounded(max_revisions, mode == SyncMode::Full)
-                        .await
+        let writing = AtomicBool::new(false);
+        let work = async {
+            let published = self.prepared("sync index").await?;
+            start_writing(lane, &writing);
+            progress(IndexCounts::capture(&published.reads).prepared());
+            let index = self.search_index_handle();
+            let history = async {
+                match &self.history {
+                    Some(history) => {
+                        history
+                            .sync_bounded(max_revisions, mode == SyncMode::Full)
+                            .await
+                    }
+                    None => Ok(0),
                 }
-                None => Ok(0),
-            }
+            };
+            let (written, revisions) = tokio::join!(
+                write_publication(
+                    &published,
+                    (&self.blocking, cancellation),
+                    (lane, &index),
+                    (mode, max_revisions),
+                    Some(&*self.published),
+                    progress,
+                ),
+                history
+            );
+            let (pages, published) = written?;
+            Ok::<_, RiftError>(SyncResult {
+                counts: IndexCounts::capture(&published.reads),
+                revisions_written: revisions?,
+                pages,
+                warnings: sync_warnings(&published.reads),
+            })
         };
-        let (written, revisions) = tokio::join!(
-            write_publication(
-                &published,
-                (&self.blocking, cancellation),
-                (lane, &index),
-                (mode, max_revisions),
-                Some(&*self.published),
-                progress,
-            ),
-            history
-        );
-        let (pages, published) = written?;
-        Ok(SyncResult {
-            counts: IndexCounts::capture(&published.reads),
-            revisions_written: revisions?,
-            pages,
-            warnings: sync_warnings(&published.reads),
-        })
+        counting_files(
+            Box::pin(work),
+            report_files(&self.published, lane, &writing, progress),
+        )
+        .await
     }
 
     /// The publication once the server's workspace preparation finished, waiting at most
@@ -333,15 +404,19 @@ async fn write_publication(
     progress(IndexProgress::DocumentationWritten { pages });
     finish_trigrams(index).await?;
     let reads = Arc::clone(&published.reads);
+    let files = Arc::clone(lane.files());
     blocking
         .run_with_cancellation(
             "write repository syntax facts",
             cancellation,
             move |token| {
                 content_cache.flush_repository()?;
-                reads.seed_repository_syntax(&visibility, commits_max, &content_cache, &|| {
-                    token.is_cancelled()
-                })
+                reads.seed_repository_syntax(
+                    &visibility,
+                    commits_max,
+                    &content_cache,
+                    (&files, &|| token.is_cancelled()),
+                )
             },
         )
         .await?;

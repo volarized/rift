@@ -1124,13 +1124,16 @@ enum StageState {
     Finished,
 }
 
-/// The counts a stage line shows, read from the `rift-tracing` counters.
+/// The counts a stage line shows, read from the `rift-tracing` counters, and the files
+/// the running source step finished of the files it covers, which the sync reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counts {
     symbols: u64,
     edges: u64,
     pages: u64,
     revisions: u64,
+    files: u64,
+    files_total: u64,
 }
 
 impl Counts {
@@ -1141,6 +1144,8 @@ impl Counts {
             edges: self.edges.saturating_sub(baseline.edges),
             pages: self.pages.saturating_sub(baseline.pages),
             revisions: self.revisions.saturating_sub(baseline.revisions),
+            files: self.files,
+            files_total: self.files_total,
         }
     }
 
@@ -1155,6 +1160,8 @@ impl Counts {
             edges: sum("index.edges"),
             pages: sum("index.pages"),
             revisions: sum("history.revisions"),
+            files: 0,
+            files_total: 0,
         }
     }
 }
@@ -1167,11 +1174,23 @@ fn stage_line(stage: Stage, stage_state: StageState, counts: Counts) -> StatusLi
             .value(thousands(value))
             .styled(Role::Muted, format!(" {unit}"))
     };
+    // Files show once the running step counted the files it covers.
+    let with_files = |line: StatusLine| {
+        if counts.files_total == 0 {
+            return line;
+        }
+        line.plain("  ")
+            .value(thousands(counts.files))
+            .plain("/")
+            .value(thousands(counts.files_total))
+            .styled(Role::Muted, " files")
+    };
     match (stage, stage_state) {
         (Stage::Docs, StageState::Waiting) => line.plain("waiting for source..."),
-        (Stage::Source, StageState::Waiting) => line.plain("preparing..."),
+        (Stage::Source, StageState::Waiting) => with_files(line.plain("preparing...")),
         (Stage::Source, StageState::Running) => {
-            let line = with_count(line.plain("writing..."), counts.symbols, "symbols");
+            let line = with_files(line.plain("writing..."));
+            let line = with_count(line, counts.symbols, "symbols");
             with_count(line, counts.edges, "edges")
         }
         (Stage::Source, StageState::Finished) => {
@@ -1201,6 +1220,9 @@ struct SyncProgress {
     /// The counts the serving server reported, read in place of `readings` when the sync
     /// runs in that server.
     served: Mutex<Option<Counts>>,
+    /// The files the running source step finished and the files it covers, as the sync
+    /// last reported them.
+    files: Mutex<(u64, u64)>,
     /// The process counters when this sync started: an earlier sync in this process
     /// already counted them.
     baseline: Counts,
@@ -1246,6 +1268,7 @@ impl SyncProgress {
             output,
             readings,
             served: Mutex::new(None),
+            files: Mutex::new((0, 0)),
             baseline,
             drawn,
             states: Mutex::new(states),
@@ -1256,7 +1279,18 @@ impl SyncProgress {
     /// process's readings.
     fn counts(&self) -> Counts {
         let served = *self.served.lock().unwrap_or_else(PoisonError::into_inner);
-        served.unwrap_or_else(|| Counts::read(self.readings.as_ref()).since(self.baseline))
+        let counts =
+            served.unwrap_or_else(|| Counts::read(self.readings.as_ref()).since(self.baseline));
+        let (files, files_total) = *self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        Counts {
+            files,
+            files_total,
+            ..counts
+        }
+    }
+
+    fn take_files(&self, files: u64, files_total: u64) {
+        *self.files.lock().unwrap_or_else(PoisonError::into_inner) = (files, files_total);
     }
 
     /// Takes the serving server's counts and reports each step it passed after the first
@@ -1267,6 +1301,8 @@ impl SyncProgress {
             edges: status.edges,
             pages: status.pages,
             revisions: status.revisions,
+            files: 0,
+            files_total: 0,
         });
         for step in status.reached.iter().skip(*reported) {
             self.report(match step {
@@ -1281,6 +1317,8 @@ impl SyncProgress {
             });
         }
         *reported = status.reached.len();
+        // After the steps: a step that starts the write over clears the files first.
+        self.take_files(status.files, status.files_total);
     }
 
     /// Whether the stage lines print at all.
@@ -1347,7 +1385,10 @@ impl SyncProgress {
 
     fn report(&self, stage: IndexProgress) {
         match stage {
+            IndexProgress::Files { done, total } => self.take_files(done, total),
             IndexProgress::SourcePrepared { .. } => {
+                // The write counts its own files from none.
+                self.take_files(0, 0);
                 self.advance(Stage::Source, StageState::Running);
                 self.advance(Stage::Docs, StageState::Running);
             }
@@ -2841,12 +2882,27 @@ mod tests {
             edges: 21_880,
             pages: 212,
             revisions: 2,
+            ..super::Counts::default()
         };
         let plain = OutputStyle::plain();
         let line = |stage, state| super::stage_line(stage, state, counts).render(plain);
         assert_eq!(
             line(super::Stage::Source, super::StageState::Running),
             "📦 source  writing...  9,412 symbols  21,880 edges"
+        );
+        let counting = super::Counts {
+            files: 1_234,
+            files_total: 5_000,
+            ..counts
+        };
+        let line = |stage, state| super::stage_line(stage, state, counting).render(plain);
+        assert_eq!(
+            line(super::Stage::Source, super::StageState::Waiting),
+            "📦 source  preparing...  1,234/5,000 files"
+        );
+        assert_eq!(
+            line(super::Stage::Source, super::StageState::Running),
+            "📦 source  writing...  1,234/5,000 files  9,412 symbols  21,880 edges"
         );
         assert_eq!(
             line(super::Stage::Docs, super::StageState::Waiting),

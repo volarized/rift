@@ -56,6 +56,8 @@ impl ServedSyncs {
             mode: request.mode,
             state: IndexJobState::Running,
             reached: Vec::new(),
+            files: 0,
+            files_total: 0,
             symbols: 0,
             edges: 0,
             pages: 0,
@@ -144,9 +146,17 @@ async fn run(
 /// client that reads the status while the rows are written shows them.
 fn record_step(status: &mut IndexSyncStatus, progress: IndexProgress) {
     let step = match progress {
+        IndexProgress::Files { done, total } => {
+            status.files = done;
+            status.files_total = total;
+            return;
+        }
         IndexProgress::SourcePrepared { symbols, edges } => {
             status.symbols = symbols;
             status.edges = edges;
+            // The write counts its own files from none.
+            status.files = 0;
+            status.files_total = 0;
             IndexSyncStep::SourcePrepared
         }
         IndexProgress::DocumentationWritten { pages } => {
@@ -225,20 +235,62 @@ mod tests {
     use super::record_step;
     use crate::index_management::IndexProgress;
 
-    #[test]
-    fn a_running_sync_reports_the_prepared_counts_before_it_ends() {
-        let mut status = IndexSyncStatus {
+    fn running() -> IndexSyncStatus {
+        IndexSyncStatus {
             id: 1,
             mode: IndexSyncMode::Full,
             state: IndexJobState::Running,
             reached: Vec::new(),
+            files: 0,
+            files_total: 0,
             symbols: 0,
             edges: 0,
             pages: 0,
             revisions: 0,
             failure: None,
             warnings: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_running_sync_reports_the_files_of_each_source_step() {
+        let mut status = running();
+        record_step(
+            &mut status,
+            IndexProgress::Files {
+                done: 512,
+                total: 2_944,
+            },
+        );
+        assert_eq!((status.files, status.files_total), (512, 2_944));
+        assert!(status.reached.is_empty());
+        record_step(
+            &mut status,
+            IndexProgress::SourcePrepared {
+                symbols: 9_412,
+                edges: 21_880,
+            },
+        );
+        assert_eq!((status.files, status.files_total), (0, 0));
+        record_step(
+            &mut status,
+            IndexProgress::Files {
+                done: 1_234,
+                total: 2_944,
+            },
+        );
+        assert_eq!(status.state, IndexJobState::Running);
+        assert_eq!(status.reached, [IndexSyncStep::SourcePrepared]);
+        assert_eq!((status.files, status.files_total), (1_234, 2_944));
+        let answered: IndexSyncStatus =
+            serde_json::from_value(serde_json::to_value(&status).expect("a status serializes"))
+                .expect("a status reads back");
+        assert_eq!((answered.files, answered.files_total), (1_234, 2_944));
+    }
+
+    #[test]
+    fn a_running_sync_reports_the_prepared_counts_before_it_ends() {
+        let mut status = running();
         record_step(
             &mut status,
             IndexProgress::SourcePrepared {

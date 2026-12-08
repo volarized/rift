@@ -14,10 +14,11 @@ struct File<'a> {
 
 struct Delta<'a> {
     paths: BTreeMap<&'a str, File<'a>>,
+    files: Option<&'a crate::FileProgress>,
 }
 
 impl<'a> Delta<'a> {
-    fn new(view: &RepositoryView, changes: &[GenerationChange<'a>]) -> Result<Self, RiftError> {
+    fn new(view: &'a RepositoryView, changes: &[GenerationChange<'a>]) -> Result<Self, RiftError> {
         let mut paths = BTreeMap::new();
         for change in changes {
             let file = File {
@@ -32,7 +33,10 @@ impl<'a> Delta<'a> {
                 ));
             }
         }
-        Ok(Self { paths })
+        Ok(Self {
+            paths,
+            files: view.files(),
+        })
     }
 
     /// Writes this delta's rows and answers the change in lexical units it makes against
@@ -98,6 +102,13 @@ impl<'a> Delta<'a> {
             ])?;
             if let Some(context) = file.payload.and_then(|value| value.lexical_context) {
                 lexical_context.execute(params![generation, path, context.as_bytes()])?;
+            }
+            // The whole generation commits as one transaction, so a path counts once its
+            // rows are written into it: counting at the commit would move once per sync.
+            if let Some(files) = self.files
+                && file.payload.is_some()
+            {
+                files.advance(1);
             }
         }
         Ok(documents)

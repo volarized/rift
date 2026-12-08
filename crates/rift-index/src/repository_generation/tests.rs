@@ -1328,3 +1328,81 @@ fn content_openers_of_a_fresh_wal_file_wait_out_a_slow_concurrent_opener() -> Te
     assert_eq!(opened.len(), openers);
     Ok(())
 }
+
+#[test]
+fn a_publication_counts_each_written_path_before_its_transaction_commits() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let (a, b, gone) = (
+        ProjectPath::new("a.rs")?,
+        ProjectPath::new("b.rs")?,
+        ProjectPath::new("gone.rs")?,
+    );
+    let files = std::sync::Arc::new(crate::FileProgress::default());
+    let counting = view(tmp.path(), "p")?.with_files(std::sync::Arc::clone(&files));
+    let first = published(counting.publish(None, None, "first", None, &[put(&gone, "x")])?);
+    assert_eq!(files.done(), 1);
+    let changes = [
+        put(&a, "a"),
+        put(&b, "b"),
+        GenerationChange {
+            path: &gone,
+            file: None,
+        },
+    ];
+    let mut inside = None;
+    published(counting.publish_with(
+        Some(first.id),
+        Some(first.id),
+        "second",
+        None,
+        &changes,
+        |_, _| {
+            inside = Some(files.done());
+            Ok(())
+        },
+    )?);
+    // A removed path writes no rows, so it counts no file.
+    assert_eq!(
+        inside,
+        Some(3),
+        "each written path counts inside the transaction"
+    );
+    assert_eq!(files.done(), 3);
+    Ok(())
+}
+
+#[test]
+fn a_workspace_publication_writes_every_file_it_covers() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    std::fs::write(root.join("lib.rs"), "pub fn amber() {}\n")?;
+    std::fs::write(root.join("notes.md"), "# Notes\n")?;
+    commit_all(root, "base");
+    let visibility = SourceVisibility::default();
+    let index = crate::WorkspaceIndex::build(
+        root,
+        crate::WorkspaceIndexLimits::default(),
+        &visibility,
+        &TextFileInclusion::default(),
+    )?;
+    let files = std::sync::Arc::new(crate::FileProgress::default());
+    index.publish_repository_generation_on(
+        "p",
+        (
+            super::RepositoryLexicalBounds {
+                unit_bytes_max: 65_536,
+                units_max: u32::MAX,
+            },
+            None,
+        ),
+        false,
+        None,
+        (&visibility, 1),
+        (&files, &|| false),
+    )?;
+    assert!(files.total() >= 2, "{}", files.total());
+    assert_eq!(files.done(), files.total());
+    Ok(())
+}

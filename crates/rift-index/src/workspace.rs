@@ -4332,12 +4332,14 @@ impl WorkspaceIndex {
             refresh,
             changed,
             (visibility, commits_max),
-            cancelled,
+            (&Arc::default(), cancelled),
         )
     }
 
     /// Publishes on the caller's blocking thread and uses the supplied pool for parallel
     /// lexical projection. With no pool it uses the caller's existing Rayon context.
+    /// `files` grows by the files the publication writes rows for, and advances as each
+    /// one's rows are written.
     ///
     /// # Errors
     /// Returns the same Git, index and storage errors as [`Self::publish_repository_generation`].
@@ -4351,7 +4353,7 @@ impl WorkspaceIndex {
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<ProjectPath>)>,
         (visibility, commits_max): (&SourceVisibility, usize),
-        cancelled: &dyn Fn() -> bool,
+        (files, cancelled): (&Arc<crate::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<bool, RiftError> {
         use crate::repository_generation::PublishResult;
 
@@ -4398,7 +4400,7 @@ impl WorkspaceIndex {
                 &view,
                 identity,
                 default.as_ref().and_then(|head| head.commit.as_deref()),
-                projections,
+                (projections, files),
             )?
         {
             return Ok(true);
@@ -4431,6 +4433,7 @@ impl WorkspaceIndex {
             identity,
             delta,
             projections,
+            files,
         )? {
             PublishResult::Published(_) => Ok(true),
             PublishResult::Conflict => errors::index::database_failed()
@@ -4448,9 +4451,12 @@ impl WorkspaceIndex {
         view: &crate::repository_generation::RepositoryView,
         (revision, commit): (&str, Option<&str>),
         default_commit: Option<&str>,
-        projections: (
-            crate::repository_generation::RepositoryLexicalBounds,
-            Option<&rayon::ThreadPool>,
+        (projections, files): (
+            (
+                crate::repository_generation::RepositoryLexicalBounds,
+                Option<&rayon::ThreadPool>,
+            ),
+            &Arc<crate::FileProgress>,
         ),
     ) -> Result<bool, RiftError> {
         use crate::repository_generation::PublishResult;
@@ -4484,6 +4490,7 @@ impl WorkspaceIndex {
             (revision, commit),
             self.repository_delta(&mut known, false),
             projections,
+            files,
         )
         .map(|result| matches!(result, PublishResult::Published(_)))
     }
@@ -4498,7 +4505,14 @@ impl WorkspaceIndex {
             crate::repository_generation::RepositoryLexicalBounds,
             Option<&rayon::ThreadPool>,
         ),
+        files: &Arc<crate::FileProgress>,
     ) -> Result<crate::repository_generation::PublishResult, RiftError> {
+        files.grow(
+            changes
+                .iter()
+                .filter(|change| change.file.is_some())
+                .count(),
+        );
         let projections = rift_tracing::traced!(
             component = "index",
             operation = "index.repository_projections",
@@ -4550,14 +4564,16 @@ impl WorkspaceIndex {
             operation = "index.repository_commit",
             paths = changes.len(),
             {
-                view.with_units_max(bounds.units_max).publish_with(
-                    expected,
-                    parent,
-                    revision,
-                    commit,
-                    &changes,
-                    crate::repository_lexical::mark_ready,
-                )
+                view.with_units_max(bounds.units_max)
+                    .with_files(Arc::clone(files))
+                    .publish_with(
+                        expected,
+                        parent,
+                        revision,
+                        commit,
+                        &changes,
+                        crate::repository_lexical::mark_ready,
+                    )
             }
         )
     }

@@ -148,6 +148,15 @@ pub enum IndexProgress {
     },
     /// The source text trigram index caught up to the published file rows.
     SourceIndexed,
+    /// The files the running source step finished, of the files it covers: files prepared
+    /// before [`Self::SourcePrepared`], files written after it. A sync reports them at
+    /// every reading while the source step runs.
+    Files {
+        /// Files prepared, or files whose rows are written.
+        done: u64,
+        /// Files the preparation selected, or files the write covers.
+        total: u64,
+    },
 }
 
 /// The workspace totals captured by one index publication.

@@ -1057,7 +1057,8 @@ impl ReadService {
         self.index.prepare_reads();
     }
 
-    /// Saves source facts for the default branch's latest commits.
+    /// Saves source facts for the default branch's latest commits, counting the files it
+    /// writes in `files`.
     ///
     /// # Errors
     /// Returns a repository, syntax, or database error if the seed cannot finish.
@@ -1066,10 +1067,10 @@ impl ReadService {
         visibility: &SourceVisibility,
         commits_max: usize,
         cache: &WorkspaceContentCache,
-        cancelled: &dyn Fn() -> bool,
+        progress: (&rift_index::FileProgress, &dyn Fn() -> bool),
     ) -> Result<(), RiftError> {
         self.index
-            .seed_repository_syntax(visibility, commits_max, cache, cancelled)
+            .seed_repository_syntax(visibility, commits_max, cache, progress)
     }
 
     /// Publishes the complete captured source inventory in the shared repository index.
@@ -1091,12 +1092,13 @@ impl ReadService {
             refresh,
             changed,
             base,
-            cancelled,
+            (&Arc::default(), cancelled),
         )
     }
 
     /// Publishes on the caller's blocking thread and uses the supplied pool for parallel
     /// lexical projection. With no pool it uses the caller's existing Rayon context.
+    /// `progress` carries the count of the files written, and whether to stop.
     ///
     /// # Errors
     /// Returns the same Git, index and storage errors as [`Self::publish_repository_generation`].
@@ -1110,7 +1112,7 @@ impl ReadService {
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<CoreProjectPath>)>,
         base: (&SourceVisibility, usize),
-        cancelled: &dyn Fn() -> bool,
+        progress: (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<bool, RiftError> {
         self.index.publish_repository_generation_on(
             policy,
@@ -1118,7 +1120,7 @@ impl ReadService {
             refresh,
             changed,
             base,
-            cancelled,
+            progress,
         )
     }
 
