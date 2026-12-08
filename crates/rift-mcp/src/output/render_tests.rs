@@ -4059,10 +4059,20 @@ fn config_symbol(name: &str) -> SymbolFqdn {
 fn a_flow_leads_each_step_with_the_kind_of_its_edge() {
     let mut out = TextWriter::new(1 << 10);
     let hops = [
-        (EdgeKind::Calls, "rift://symbol/local/~/rust/app#run"),
-        (EdgeKind::HasType, "rift://symbol/local/~/rust/app#Config"),
-        (EdgeKind::Extends, "rift://symbol/local/~/rust/app#Base"),
-        (EdgeKind::Imports, "rift://symbol/local/~/rust/app/io#read"),
+        (Some(EdgeKind::Calls), "rift://symbol/local/~/rust/app#run"),
+        (
+            Some(EdgeKind::HasType),
+            "rift://symbol/local/~/rust/app#Config",
+        ),
+        (
+            Some(EdgeKind::Extends),
+            "rift://symbol/local/~/rust/app#Base",
+        ),
+        (
+            Some(EdgeKind::Imports),
+            "rift://symbol/local/~/rust/app/io#read",
+        ),
+        (None, "rift://symbol/local/~/rust/app/io#close"),
     ];
     super::flow::chain(
         &mut out,
@@ -4074,20 +4084,22 @@ fn a_flow_leads_each_step_with_the_kind_of_its_edge() {
     assert_eq!(
         out.finish().expect("flow text"),
         text(&[
-            "flow 3 (4 hops):",
+            "flow 3 (5 hops):",
             "\trift://symbol/local/~/rust/app#main",
             "\t↳ [calls] rift://symbol/local/~/rust/app#run",
             "\t↳ [has_type] rift://symbol/local/~/rust/app#Config",
             "\t↳ [extends] rift://symbol/local/~/rust/app#Base",
             "\t↳ [imports] rift://symbol/local/~/rust/app/io#read",
+            "\t↳ [edge] rift://symbol/local/~/rust/app/io#close",
         ])
     );
 }
 
 #[test]
 fn flows_render_one_step_per_line_a_blank_line_between_two_flows() {
-    use rift_protocol::mcp_flows::{Flow, FlowsResult};
+    use rift_protocol::mcp_flows::{Flow, FlowStep, FlowsResult};
 
+    let step = |symbol: SymbolFqdn, kind: Option<EdgeKind>| FlowStep { symbol, kind };
     let from = config_symbol("load_default_config");
     let to = config_symbol("parse_config");
     let answer = FlowsResult {
@@ -4096,10 +4108,17 @@ fn flows_render_one_step_per_line_a_blank_line_between_two_flows() {
         revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
         flows: vec![
             Flow {
-                steps: vec![from.clone(), to.clone()],
+                steps: vec![
+                    step(from.clone(), None),
+                    step(to.clone(), Some(EdgeKind::Calls)),
+                ],
             },
             Flow {
-                steps: vec![from, config_symbol("load_config"), to],
+                steps: vec![
+                    step(from, None),
+                    step(config_symbol("load_config"), Some(EdgeKind::References)),
+                    step(to, Some(EdgeKind::Calls)),
+                ],
             },
         ],
         warnings: Vec::new(),
@@ -4113,7 +4132,7 @@ fn flows_render_one_step_per_line_a_blank_line_between_two_flows() {
             "",
             "flow 2 (2 hops):",
             "\trift://symbol/local/~/rust/example_project/config#load_default_config",
-            "\t↳ [calls] rift://symbol/local/~/rust/example_project/config#load_config",
+            "\t↳ [references] rift://symbol/local/~/rust/example_project/config#load_config",
             "\t↳ [calls] rift://symbol/local/~/rust/example_project/config#parse_config",
             "commit 1f2080e4",
         ],

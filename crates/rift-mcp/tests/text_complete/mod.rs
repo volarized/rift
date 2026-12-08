@@ -144,7 +144,6 @@ fn syntax_elements_summary_text_states(
 /// Checks a `flows` answer: each flow opens its numbered block counting its hops, lists its first
 /// step, then each further step led by the kind of the edge that reaches it.
 fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
-    let kind = rift_protocol::mcp_flows::FLOW_EDGE_KIND;
     let mut lines = text.lines();
     for (index, flow) in structured["flows"]
         .as_array()
@@ -159,12 +158,14 @@ fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
         if !lines.any(|line| line == title) {
             return Err(format!("missing `{title}`"));
         }
-        for (position, step) in steps.iter().enumerate() {
-            let step = step.as_str().ok_or("$.flows[].steps[]")?;
-            let line_text = if position == 0 {
-                step.to_owned()
-            } else {
-                format!("↳ [{}] {step}", kind.as_ref())
+        for step in steps {
+            let symbol = step["symbol"].as_str().ok_or("$.flows[].steps[].symbol")?;
+            let line_text = match step.get("kind") {
+                None => symbol.to_owned(),
+                Some(kind) => {
+                    let kind = kind.as_str().ok_or("$.flows[].steps[].kind")?;
+                    format!("↳ [{kind}] {symbol}")
+                }
             };
             if !lines.any(|line| line.trim() == line_text) {
                 return Err(format!("missing the step `{line_text}` of `{title}`"));

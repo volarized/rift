@@ -292,8 +292,6 @@ impl Render for rift_protocol::mcp_flows::FlowsResult {
     /// each further step led by the kind of the edge that reaches it. Then the release or commit
     /// the flows were read at.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        use rift_protocol::mcp_flows::FLOW_EDGE_KIND;
-
         if self.flows.is_empty() {
             out.raw_line(
                 0,
@@ -311,8 +309,8 @@ impl Render for rift_protocol::mcp_flows::FlowsResult {
             let Some((first, rest)) = flow.steps.split_first() else {
                 continue;
             };
-            let hops = rest.iter().map(|step| (FLOW_EDGE_KIND, step.as_str()));
-            flow::chain(out, index.saturating_add(1), first.as_str(), hops)?;
+            let hops = rest.iter().map(|step| (step.kind, step.symbol.as_str()));
+            flow::chain(out, index.saturating_add(1), first.symbol.as_str(), hops)?;
         }
         layout::selected_revision(out, Some(&self.revision))
     }

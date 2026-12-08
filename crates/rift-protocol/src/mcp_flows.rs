@@ -13,7 +13,7 @@ pub const FLOWS_MAX_RESULTS: u64 = 32;
 pub const FLOWS_MAX_RESULTS_DEFAULT: u64 = 5;
 /// Most steps one flow lists: the call hops a flow walk follows, plus its first symbol.
 pub const FLOW_STEPS_MAX: u64 = 9;
-/// Kind of every edge of a flow: each step calls the next.
+/// Kind of the edges a flow walk follows: each step calls the next.
 pub const FLOW_EDGE_KIND: EdgeKind = EdgeKind::Calls;
 
 /// Reads the paths of call edges that lead from one symbol to another at a selected revision.
@@ -88,9 +88,20 @@ fn default_max_results() -> u64 {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Flow {
-    /// The symbols of the path in call order: `from` first, `to` last, each calling the next.
+    /// The steps of the path in call order: `from` first, `to` last, each calling the next.
     #[schemars(length(min = 2, max = FLOW_STEPS_MAX))]
-    pub steps: Vec<SymbolFqdn>,
+    pub steps: Vec<FlowStep>,
+}
+
+/// One step of a flow: a symbol, and the kind of the edge that reaches it from the step before.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowStep {
+    /// The symbol of this step.
+    pub symbol: SymbolFqdn,
+    /// The kind of the edge from the step before to this one. Absent on the first step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<EdgeKind>,
 }
 
 /// The flows between a pair of symbols, shortest first.
@@ -102,9 +113,9 @@ pub struct Flow {
         "to": "rift://symbol/local/~/rust/app/parser#parse",
         "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
         "flows": [{"steps": [
-            "rift://symbol/local/~/rust/app#main",
-            "rift://symbol/local/~/rust/app/config#load",
-            "rift://symbol/local/~/rust/app/parser#parse"
+            {"symbol": "rift://symbol/local/~/rust/app#main"},
+            {"symbol": "rift://symbol/local/~/rust/app/config#load", "kind": "calls"},
+            {"symbol": "rift://symbol/local/~/rust/app/parser#parse", "kind": "calls"}
         ]}]
     }
 ]))]
@@ -131,8 +142,13 @@ impl FlowsResult {
             && self.to == request.to
             && u64::try_from(self.flows.len()).is_ok_and(|count| count <= request.max_results)
             && self.flows.iter().all(|flow| {
-                flow.steps.first() == Some(&request.from)
-                    && flow.steps.last() == Some(&request.to)
+                flow.steps.first().map(|step| &step.symbol) == Some(&request.from)
+                    && flow.steps.last().map(|step| &step.symbol) == Some(&request.to)
+                    && flow
+                        .steps
+                        .iter()
+                        .enumerate()
+                        .all(|(index, step)| step.kind.is_some() == (index > 0))
                     && u64::try_from(flow.steps.len())
                         .is_ok_and(|steps| (2..=FLOW_STEPS_MAX).contains(&steps))
             })
@@ -158,12 +174,31 @@ mod tests {
         let middle = "rift://symbol/local/~/rust/app/config#load";
         let answer: FlowsResult = serde_json::from_value(json!({
             "from": FROM, "to": TO, "revision": TREE,
-            "flows": [{"steps": [FROM, TO]}, {"steps": [FROM, middle, TO]}]
+            "flows": [
+                {"steps": [{"symbol": FROM}, {"symbol": TO, "kind": "calls"}]},
+                {"steps": [
+                    {"symbol": FROM},
+                    {"symbol": middle, "kind": "calls"},
+                    {"symbol": TO, "kind": "calls"}
+                ]}
+            ]
         }))?;
         assert!(answer.is_valid_for_request(&request));
+        let unlabeled: FlowsResult = serde_json::from_value(json!({
+            "from": FROM, "to": TO, "revision": TREE,
+            "flows": [{"steps": [{"symbol": FROM}, {"symbol": TO}]}]
+        }))?;
+        assert!(!unlabeled.is_valid_for_request(&request));
         let reversed: FlowsResult = serde_json::from_value(json!({
             "from": FROM, "to": TO, "revision": TREE,
-            "flows": [{"steps": [FROM, middle, TO]}, {"steps": [FROM, TO]}]
+            "flows": [
+                {"steps": [
+                    {"symbol": FROM},
+                    {"symbol": middle, "kind": "calls"},
+                    {"symbol": TO, "kind": "calls"}
+                ]},
+                {"steps": [{"symbol": FROM}, {"symbol": TO, "kind": "calls"}]}
+            ]
         }))?;
         assert!(!reversed.is_valid_for_request(&request));
         let schema = serde_json::to_value(schemars::schema_for!(FlowsParams))?;
