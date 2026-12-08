@@ -2650,6 +2650,31 @@ async fn an_advertised_entry_bound_below_the_requested_count_cuts_requested_entr
     Ok(())
 }
 
+/// Waits until the server's dependency context lists `name`, reading the `rift://map`
+/// resource, which makes no global request.
+async fn wait_for_context_package(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    name: &str,
+) -> TestResult {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let answer = client
+            .read_resource(ReadResourceRequestParams::new("rift://map".to_owned()))
+            .await?;
+        let map = workspace_client::resource_json(&answer, "rift://map")?;
+        let listed = map["packages"]
+            .as_array()
+            .is_some_and(|packages| packages.iter().any(|package| package["name"] == name));
+        if listed {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("the dependency context never listed {name}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// A workspace whose lockfile fills the dependency context to its bound still answers a
 /// read naming one more package: the requested package goes out, the context entry sorted
 /// last leaves with a `package_context_degraded` warning naming its package manager, and
@@ -2686,6 +2711,10 @@ async fn a_requested_package_past_the_entry_bound_displaces_a_context_entry() ->
         Some(configuration),
     )
     .await?;
+    // A read waits for the dependency context about a second before it answers with
+    // `dependency_context_pending`; a lockfile at the entry bound can take longer than that
+    // to read on a loaded machine, and the displacement needs the context.
+    wait_for_context_package(&client, "pkg-00000").await?;
 
     let request = json!({
         "query": "helper_beacon",
@@ -2715,7 +2744,7 @@ async fn a_requested_package_past_the_entry_bound_displaces_a_context_entry() ->
                  read, the requested packages first"
             )
         })],
-        "{answer:#}"
+        "warnings={warnings:#?}; answer={answer:#}"
     );
     let unanswered = [
         "global_api_unavailable",

@@ -76,7 +76,7 @@ pub fn served_info(root: &Path, home: Option<&Path>) -> Result<IndexInfo, RiftEr
     };
     let mut shared = Vec::new();
     project(root, &mut output, &mut shared)?;
-    let mut served: Vec<_> = crate::proxy::served_projects(root, home)?
+    let mut served: Vec<_> = crate::proxy::served_indexes(root, home)?
         .into_iter()
         .map(|(_, path)| path)
         .collect();
@@ -336,6 +336,7 @@ pub(super) fn spawn(
     directory: &Path,
     mode: &'static str,
     max_revisions: u64,
+    all: bool,
 ) -> Result<u32, RiftError> {
     std::fs::create_dir_all(directory).map_err(|error| disk(directory, error))?;
     let path = directory.join(SYNC_LOG);
@@ -345,7 +346,7 @@ pub(super) fn spawn(
         .create(true)
         .open(&path)
         .map_err(|error| disk(&path, error))?;
-    crate::spawn::spawn_detached_index(root, mode, max_revisions, log)
+    crate::spawn::spawn_detached_index(root, (mode, max_revisions, all), log)
         .map_err(|error| disk(&path, error))
 }
 

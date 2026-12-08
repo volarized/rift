@@ -277,11 +277,63 @@ impl Verification {
     }
 }
 
+/// The declaration one `pattern` symbol hit answers for: the file holding it, a project
+/// path or a source unit, and its byte range there.
+///
+/// A pattern search answers one symbol hit per declaration holding a match, at its first
+/// match, in a project and in a package alike. A symbol declared in several files, a type
+/// and its `impl` blocks, answers once per declaration, and repeated matches of one
+/// declaration collapse.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct PatternDeclaration<'a> {
+    file: DeclarationFile<'a>,
+    start: u64,
+    end: u64,
+}
+
+/// The file a declaration sits in: a project path, or the source unit of a package file.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum DeclarationFile<'a> {
+    Path(&'a str),
+    Unit(&'a str),
+}
+
+impl<'a> PatternDeclaration<'a> {
+    /// The declaration spanning `start..end` in the project file at `path`.
+    fn in_project(path: &'a ProjectPath, start: u64, end: u64) -> Self {
+        Self {
+            file: DeclarationFile::Path(path.as_str()),
+            start,
+            end,
+        }
+    }
+
+    /// The declaration a symbol hit answers for, or `None` for another hit or a symbol hit
+    /// that carries no file or no range.
+    #[must_use]
+    pub fn of(hit: &'a SearchHit) -> Option<Self> {
+        let SearchHitTarget::Symbol { .. } = &hit.hit else {
+            return None;
+        };
+        let range = hit.range.as_ref()?;
+        let file = match (&hit.path, &hit.unit) {
+            (Some(path), _) => DeclarationFile::Path(path.0.as_str()),
+            (None, Some(unit)) => DeclarationFile::Unit(unit.0.as_str()),
+            (None, None) => return None,
+        };
+        Some(Self {
+            file,
+            start: range.start,
+            end: range.end,
+        })
+    }
+}
+
 /// One candidate's matches as they are recorded: the declarations already answered, and
 /// the file's line starts once a file hit needs them.
 struct FileMatches<'a> {
     candidate: &'a Candidate<'a>,
-    declared: BTreeSet<(u64, u64)>,
+    declared: BTreeSet<PatternDeclaration<'a>>,
     starts: Option<Vec<usize>>,
 }
 
@@ -309,7 +361,12 @@ impl<'a> FileMatches<'a> {
         let Some(symbol) = parsed.enclosing_symbol(start, end) else {
             return Ok(None);
         };
-        if !self.declared.insert((symbol.range.start, symbol.range.end)) {
+        let declaration = PatternDeclaration::in_project(
+            self.candidate.path(),
+            symbol.range.start,
+            symbol.range.end,
+        );
+        if !self.declared.insert(declaration) {
             return Ok(None);
         }
         let matched = SymbolMatch {

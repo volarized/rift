@@ -129,9 +129,39 @@ pub async fn serve_proxy(
     outcome
 }
 
-/// The projects a proxy started at `root` serves besides `root` itself, by registration
-/// name: the primary project's profiles, each saved project, and each registered
-/// project's own profiles, ordered by name.
+/// The registrations a proxy started at `root` accepts: one configuration load, the saved
+/// projects, and the profiles of the primary project and of each registered project.
+///
+/// # Errors
+///
+/// Returns the configuration refusal the proxy would answer with at start.
+fn served_registrations(
+    root: &Path,
+    home: Option<&Path>,
+) -> Result<projects::Registrations, RiftError> {
+    let configuration = rift_server::load_configuration(root)?;
+    projects::Registrations::accept(root, &configuration.projects, &[], home)?
+        .with_profiles(root, &configuration)
+}
+
+/// The indexes a proxy started at `root` serves besides `root` itself, as what each
+/// serves and its root: the primary project's profiles, each saved project, and each
+/// registered project's own profiles, ordered by registration name.
+///
+/// # Errors
+///
+/// Returns the configuration refusal the proxy would answer with at start.
+pub(crate) fn served_indexes(
+    root: &Path,
+    home: Option<&Path>,
+) -> Result<Vec<(crate::index_management::IndexScope, std::path::PathBuf)>, RiftError> {
+    Ok(served_registrations(root, home)?
+        .scoped_entries()
+        .map(|(scope, path)| (scope.clone(), path.to_path_buf()))
+        .collect())
+}
+
+/// [`served_indexes`] by registration name.
 ///
 /// # Errors
 ///
@@ -140,10 +170,7 @@ pub(crate) fn served_projects(
     root: &Path,
     home: Option<&Path>,
 ) -> Result<Vec<(String, std::path::PathBuf)>, RiftError> {
-    let configuration = rift_server::load_configuration(root)?;
-    let registrations = projects::Registrations::accept(root, &configuration.projects, &[], home)?
-        .with_profiles(root, &configuration)?;
-    Ok(registrations
+    Ok(served_registrations(root, home)?
         .entries()
         .map(|(name, path)| (name.to_owned(), path.to_path_buf()))
         .collect())

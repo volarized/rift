@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{AssembleOptions, BlockingExecutor, RiftMcp, absolute_root};
 use crate::index_management::{
-    IndexCounts, IndexProgress, SyncMode, SyncResult, accept_revisions, unavailable,
+    IndexCounts, IndexProgress, SyncMode, SyncResult, SyncWarning, accept_revisions, sync_warnings,
+    unavailable,
 };
 use crate::validation::{
     IndexState, LexicalCommitState, LexicalLane, LexicalWrite, PublishedWorkspace,
@@ -86,7 +87,7 @@ pub(crate) async fn sync_workspace(
     mode: SyncMode,
     max_revisions: u64,
     progress: &(impl Fn(IndexProgress) + Sync),
-) -> Result<(IndexCounts, u64), RiftError> {
+) -> Result<(IndexCounts, u64, Vec<SyncWarning>), RiftError> {
     let mut assembled = RiftMcp::assemble_with_executor(
         absolute_root(root)?,
         WorkspaceIndexLimits::default(),
@@ -118,6 +119,14 @@ pub(crate) async fn sync_workspace(
     count_published(&published, &counted);
     progress(IndexProgress::SourcePrepared);
     let index = assembled.server.search_index_handle();
+    // The pages count lands before the step reaches `progress`, which draws the finished
+    // docs line from it.
+    let report = |step| {
+        if let IndexProgress::DocumentationWritten { pages } = step {
+            crate::metrics::INDEX_PAGES.add(pages);
+        }
+        progress(step);
+    };
     let (pages, published) = write_publication(
         &published,
         (
@@ -127,18 +136,21 @@ pub(crate) async fn sync_workspace(
         (&lane, &index),
         (mode, max_revisions),
         None,
-        progress,
+        &report,
     )
     .await?;
-    crate::metrics::INDEX_PAGES.add(pages);
-    Ok((IndexCounts::capture(&published.reads), pages))
+    Ok((
+        IndexCounts::capture(&published.reads),
+        pages,
+        sync_warnings(&published.reads),
+    ))
 }
 
 impl RiftMcp {
     /// Runs a sync in this serving process over the publication it serves: waits for its
     /// preparation, commits the publication's rows in `mode`, and catches the source text
-    /// index up. The history lane this server runs keeps the Git revisions, so the answer
-    /// names the revisions its store holds.
+    /// index up. The history lane runs one pass bounded to `max_revisions` commits in total
+    /// alongside, and the answer names the selected revisions its store holds after it.
     ///
     /// # Errors
     ///
@@ -162,7 +174,48 @@ impl RiftMcp {
                 .await
                 .map_err(|error| unavailable("prepare index sync", error))??;
         let cancellation = self.validation.cancellation.clone();
-        let published = tokio::time::timeout(SYNC_WRITE_TIMEOUT, async {
+        let published = self.prepared("sync index").await?;
+        progress(IndexProgress::SourcePrepared);
+        let lane = &self.lexical;
+        let index = self.search_index_handle();
+        let history = async {
+            match &self.history {
+                Some(history) => {
+                    history
+                        .sync_bounded(max_revisions, mode == SyncMode::Full)
+                        .await
+                }
+                None => Ok(0),
+            }
+        };
+        let (written, revisions) = tokio::join!(
+            write_publication(
+                &published,
+                (&self.blocking, cancellation),
+                (lane, &index),
+                (mode, max_revisions),
+                Some(&*self.published),
+                progress,
+            ),
+            history
+        );
+        let (pages, published) = written?;
+        Ok(SyncResult {
+            counts: IndexCounts::capture(&published.reads),
+            revisions_written: revisions?,
+            pages,
+            warnings: sync_warnings(&published.reads),
+        })
+    }
+
+    /// The publication once the server's workspace preparation finished, waiting at most
+    /// one hour; `operation` names the waiting command in the refusal.
+    async fn prepared(
+        &self,
+        operation: &'static str,
+    ) -> Result<Arc<PublishedWorkspace>, RiftError> {
+        let cancellation = self.validation.cancellation.clone();
+        tokio::time::timeout(SYNC_WRITE_TIMEOUT, async {
             loop {
                 let (published, _) = self.published.read().await.snapshot();
                 if published.preparation.is_none() {
@@ -177,32 +230,37 @@ impl RiftMcp {
         .await
         .map_err(|_| {
             unavailable(
-                "sync index",
+                operation,
                 "the workspace preparation did not finish in one hour",
             )
-        })??;
-        progress(IndexProgress::SourcePrepared);
-        let lane = &self.lexical;
-        let index = self.search_index_handle();
-        let (pages, published) = write_publication(
-            &published,
-            (&self.blocking, cancellation),
-            (lane, &index),
-            (mode, max_revisions),
-            Some(&*self.published),
-            progress,
-        )
-        .await?;
-        let revisions = self
-            .history
-            .as_ref()
-            .and_then(|history| history.stored().progress().counts())
-            .map_or(0, rift_server::FillCounts::analyzed);
-        Ok(SyncResult {
-            counts: IndexCounts::capture(&published.reads),
-            revisions_written: usize::try_from(revisions).unwrap_or(usize::MAX),
-            pages,
+        })?
+    }
+
+    /// Compacts the shared repository index and this server's workspace index once the
+    /// preparation finished. The compaction holds no publication lock: its merges and its
+    /// checkpoint run in one write through the index's one writer, so a rebuild that ends
+    /// meanwhile publishes at once, and its lexical commit, which takes the same writer,
+    /// waits until the compaction ends. Reads answer from the publication throughout.
+    /// Answers whether the shared repository index was compacted.
+    ///
+    /// # Errors
+    ///
+    /// Reports a server with no index open, a stopped server, or a failed merge or
+    /// checkpoint.
+    pub(crate) async fn compact_served(
+        &self,
+        progress: &(dyn Fn(rift_protocol::lock::IndexCompactStep) + Sync),
+    ) -> Result<bool, RiftError> {
+        self.prepared("compact index").await?;
+        progress(rift_protocol::lock::IndexCompactStep::Repository);
+        let root = self.root.clone();
+        let repository = tokio::task::spawn_blocking(move || {
+            rift_index::WorkspaceContentCache::compact_repository(&root)
         })
+        .await
+        .map_err(|error| unavailable("compact index", error))??;
+        self.search_index_handle().compact(progress).await?;
+        Ok(repository)
     }
 }
 
@@ -263,13 +321,16 @@ async fn write_publication(
     if cancellation.is_cancelled() {
         return Err(stopped());
     }
-    let pages = published
-        .reads
-        .documentation_snapshot()
-        .index()
-        .sources
-        .len();
-    progress(IndexProgress::DocumentationWritten);
+    let pages = u64::try_from(
+        published
+            .reads
+            .documentation_snapshot()
+            .index()
+            .sources
+            .len(),
+    )
+    .unwrap_or(u64::MAX);
+    progress(IndexProgress::DocumentationWritten { pages });
     finish_trigrams(index).await?;
     let reads = Arc::clone(&published.reads);
     blocking
@@ -285,7 +346,7 @@ async fn write_publication(
         )
         .await?;
     progress(IndexProgress::SourceIndexed);
-    Ok((u64::try_from(pages).unwrap_or(u64::MAX), published))
+    Ok((pages, published))
 }
 
 /// Hands `write` for the publication current in `state`, holding its read guard so no

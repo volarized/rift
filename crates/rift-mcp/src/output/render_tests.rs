@@ -3088,7 +3088,7 @@ fn control_characters_in_symbol_lookup_facts_are_escaped() {
 // Facets answers.
 
 #[test]
-fn facets_render_declaration_location_source_and_edges_heading() {
+fn facets_render_declaration_location_and_source_without_an_empty_edges_heading() {
     let answer = example::<SymbolFacets>(0);
     let text = rendered(&answer);
     let declaration = &answer.declarations[0];
@@ -3101,8 +3101,127 @@ fn facets_render_declaration_location_source_and_edges_heading() {
         assert!(text.contains(line), "{text}");
     }
     assert!(text.contains("code:\n"), "{text}");
-    assert!(text.contains("edges:\n"), "{text}");
+    assert!(!text.contains("edges:"), "{text}");
     assert!(!text.contains("index "), "{text}");
+}
+
+/// A `symbols` answer of one symbol with one declaration listing `edges`.
+fn symbol_with_edges(
+    edges: Vec<rift_protocol::mcp_symbol::FacetEdges>,
+) -> rift_protocol::mcp_symbol::SymbolsResult {
+    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolFacet, SymbolResult, SymbolsResult};
+    SymbolsResult {
+        symbols: vec![SymbolResult::Found(Box::new(FoundSymbol {
+            declarations: vec![SymbolFacet {
+                binding: rift_protocol::symbol_read::SymbolFacet {
+                    origin: symbol(Some(A_ID), "A").origin,
+                    path: Some(project_path("src/config.rs")),
+                    unit: None,
+                    range: range(218, 361),
+                    line: 11,
+                    signature_indices: Vec::new(),
+                    type_indices: Vec::new(),
+                    documentation_indices: Vec::new(),
+                },
+                source: None,
+                edges,
+            }],
+            symbol: Box::new(symbol(Some(A_ID), "A")),
+            revision: tree_revision(),
+            pagination: Pagination::new(1, 10, 1),
+            history: None,
+            documentation: None,
+            warnings: Vec::new(),
+        }))],
+    }
+}
+
+#[test]
+fn every_answer_lays_out_edges_alike_with_the_details_it_has() {
+    use rift_protocol::mcp_edges::{EdgesResult, SymbolEdge, SymbolEdges};
+    use rift_protocol::mcp_symbol::{FacetEdge, FacetEdges};
+    use rift_protocol::read::TraversalDirection;
+    let module = "rift://symbol/local/~/rust/app/config";
+    let parse = "rift://symbol/local/~/rust/app/config#parse_config";
+    let read = "rift://symbol/stdlib/rust/~/rust/std/fs#read_to_string";
+    let fqdn = |symbol: &str| SymbolFqdn::parse(symbol).expect("canonical symbol FQDN");
+
+    // Without details: the facets and edges answers list each direction uncounted and unplaced.
+    let edge = |direction, kind: &str, symbol: &str| SymbolEdge {
+        direction,
+        kind: ExactKind(kind.to_owned()),
+        symbol: fqdn(symbol),
+    };
+    let edges = vec![
+        edge(TraversalDirection::Out, "calls", parse),
+        edge(TraversalDirection::In, "contains", module),
+        edge(TraversalDirection::Out, "calls", read),
+    ];
+    let bare = format!(
+        "\nedges:\n\tin:\n\t\tcontains | {module}\n\tout:\n\t\tcalls | {parse}\n\t\tcalls | {read}\n"
+    );
+    let mut facets = rift_protocol::mcp_facets::SymbolFacets::from(example::<SymbolFacets>(0));
+    facets.declarations.truncate(1);
+    facets.declarations[0].edges.clone_from(&edges);
+    let facets_text = rendered(&facets);
+    assert_no_trailing_space(&facets_text);
+    assert!(facets_text.contains(&bare), "{facets_text}");
+    assert!(!facets_text.contains("note:"), "{facets_text}");
+    let edges_text = rendered(&EdgesResult {
+        symbols: vec![SymbolEdges::Found {
+            origin: None,
+            fqdn: facets.fqdn.clone(),
+            revision: tree_revision(),
+            edges,
+            warnings: Vec::new(),
+        }],
+    });
+    assert!(edges_text.contains(&bare), "{edges_text}");
+
+    // With details: a symbols declaration counts each direction and places each symbol it can.
+    let placed = |kind: &str, symbol: &str, place: Option<(&str, u64)>| FacetEdge {
+        kind: ExactKind(kind.to_owned()),
+        fqdn: fqdn(symbol),
+        path: place.map(|(path, _)| project_path(path)),
+        unit: None,
+        line: place.map(|(_, line)| line),
+    };
+    let symbols = symbol_with_edges(vec![
+        FacetEdges {
+            direction: TraversalDirection::In,
+            total: 1,
+            shown: 1,
+            edges: vec![placed("contains", module, Some(("src/lib.rs", 1)))],
+        },
+        FacetEdges {
+            direction: TraversalDirection::Out,
+            total: 6,
+            shown: 2,
+            edges: vec![
+                placed("calls", parse, Some(("src/config.rs", 21))),
+                placed("calls", read, None),
+            ],
+        },
+    ]);
+    let symbols_text = rendered(&symbols);
+    assert!(
+        symbols_text.contains(&format!(
+            "\tin: 1/1\n\t\tcontains | {module} | src/lib.rs:1\n\
+             \tout: 2/6\n\t\tcalls | {parse} | src/config.rs:21\n\t\tcalls | {read}\n"
+        )),
+        "{symbols_text}"
+    );
+    assert!(
+        symbols_text.ends_with("\nnote: to show more edges, use search or edges tool.\n"),
+        "{symbols_text}"
+    );
+
+    facets.declarations[0].edges.clear();
+    let empty = rendered(&facets);
+    assert!(
+        !empty.contains("edges:") && !empty.contains("in:"),
+        "{empty}"
+    );
 }
 
 #[test]
@@ -3773,7 +3892,7 @@ fn edges_render_groups_each_symbol_under_in_and_out() {
     assert_eq!(
         rendered(&answer),
         format!(
-            "{id}\nedges:\n\tin:\n\t\treferences: {second}\n\tout:\n\t\tcalls: {first}\n\t\tcalls: {second}\n\n{other}\n\nsymbol not found: {missing}\n\nunavailable | ReadFailed\n{unread}\n"
+            "{id}\nedges:\n\tin:\n\t\treferences | {second}\n\tout:\n\t\tcalls | {first}\n\t\tcalls | {second}\n\n{other}\n\nsymbol not found: {missing}\n\nunavailable | ReadFailed\n{unread}\n"
         )
     );
 }
@@ -3927,4 +4046,115 @@ fn another_unavailable_reason_keeps_its_name_and_no_progress() {
 
 fn tree_revision() -> rift_protocol::revision::Revision {
     rift_protocol::revision::Revision::tree("0000000000000000.1").expect("tree revision")
+}
+
+const FLOW_CONFIG: &str = "rift://symbol/local/~/rust/example_project/config";
+
+/// The symbol `name` of the example project's `config` module.
+fn config_symbol(name: &str) -> SymbolFqdn {
+    SymbolFqdn::parse(&format!("{FLOW_CONFIG}#{name}")).expect("a symbol of the example project")
+}
+
+#[test]
+fn a_flow_leads_each_step_with_the_kind_of_its_edge() {
+    let mut out = TextWriter::new(1 << 10);
+    let hops = [
+        (Some(EdgeKind::Calls), "rift://symbol/local/~/rust/app#run"),
+        (
+            Some(EdgeKind::HasType),
+            "rift://symbol/local/~/rust/app#Config",
+        ),
+        (
+            Some(EdgeKind::Extends),
+            "rift://symbol/local/~/rust/app#Base",
+        ),
+        (
+            Some(EdgeKind::Imports),
+            "rift://symbol/local/~/rust/app/io#read",
+        ),
+        (None, "rift://symbol/local/~/rust/app/io#close"),
+    ];
+    super::flow::chain(
+        &mut out,
+        3,
+        "rift://symbol/local/~/rust/app#main",
+        hops.into_iter(),
+    )
+    .expect("flow renders");
+    assert_eq!(
+        out.finish().expect("flow text"),
+        text(&[
+            "flow 3 (5 hops):",
+            "\trift://symbol/local/~/rust/app#main",
+            "\t↳ [calls] rift://symbol/local/~/rust/app#run",
+            "\t↳ [has_type] rift://symbol/local/~/rust/app#Config",
+            "\t↳ [extends] rift://symbol/local/~/rust/app#Base",
+            "\t↳ [imports] rift://symbol/local/~/rust/app/io#read",
+            "\t↳ [edge] rift://symbol/local/~/rust/app/io#close",
+        ])
+    );
+}
+
+#[test]
+fn flows_render_one_step_per_line_a_blank_line_between_two_flows() {
+    use rift_protocol::mcp_flows::{Flow, FlowStep, FlowsResult};
+
+    let step = |symbol: SymbolFqdn, kind: Option<EdgeKind>| FlowStep { symbol, kind };
+    let from = config_symbol("load_default_config");
+    let to = config_symbol("parse_config");
+    let answer = FlowsResult {
+        from: from.clone(),
+        to: to.clone(),
+        revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
+        flows: vec![
+            Flow {
+                steps: vec![
+                    step(from.clone(), None),
+                    step(to.clone(), Some(EdgeKind::Calls)),
+                ],
+            },
+            Flow {
+                steps: vec![
+                    step(from, None),
+                    step(config_symbol("load_config"), Some(EdgeKind::References)),
+                    step(to, Some(EdgeKind::Calls)),
+                ],
+            },
+        ],
+        warnings: Vec::new(),
+    };
+    golden(
+        &answer,
+        &[
+            "flow 1 (1 hop):",
+            "\trift://symbol/local/~/rust/example_project/config#load_default_config",
+            "\t↳ [calls] rift://symbol/local/~/rust/example_project/config#parse_config",
+            "",
+            "flow 2 (2 hops):",
+            "\trift://symbol/local/~/rust/example_project/config#load_default_config",
+            "\t↳ [references] rift://symbol/local/~/rust/example_project/config#load_config",
+            "\t↳ [calls] rift://symbol/local/~/rust/example_project/config#parse_config",
+            "commit 1f2080e4",
+        ],
+    );
+}
+
+#[test]
+fn no_flow_names_the_requested_pair() {
+    use rift_protocol::mcp_flows::FlowsResult;
+
+    let answer = FlowsResult {
+        from: config_symbol("load_default_config"),
+        to: config_symbol("parse_config"),
+        revision: tree_revision(),
+        flows: Vec::new(),
+        warnings: Vec::new(),
+    };
+    golden(
+        &answer,
+        &[
+            "no flow from rift://symbol/local/~/rust/example_project/config#load_default_config \
+             to rift://symbol/local/~/rust/example_project/config#parse_config",
+        ],
+    );
 }

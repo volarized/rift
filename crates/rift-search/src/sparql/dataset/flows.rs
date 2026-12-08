@@ -16,6 +16,8 @@ use crate::sparql::{
 /// The source unit and half-open byte offsets of one call site, when established.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct FlowCallSite {
+    /// Kind of the edge this site establishes.
+    pub kind: EdgeKind,
     /// Physical source unit and half-open byte range, when established.
     pub occurrence: Option<(SourceUnitId, u64, u64)>,
     /// Analyses that established this call at this occurrence.
@@ -110,7 +112,7 @@ fn write_sites(
                     end: *end,
                 },
             },
-            kind: EdgeKind::Calls,
+            kind: site.kind,
         };
         GraphFact::Occurrence {
             key: &key,

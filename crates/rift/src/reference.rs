@@ -161,8 +161,8 @@ fn outcome_schema(path: &[String]) -> Result<Option<schemars::Schema>, rift_erro
         ["server", "list"] => Some(schemars::schema_for!(crate::server::ListDocument<'static>)),
         ["server", _] => Some(schemars::schema_for!(crate::server::ServerOutcome)),
         ["update"] => Some(schemars::schema_for!(crate::update::UpdateDocument)),
-        ["install", "skill"] => Some(schemars::schema_for!(crate::install::SkillOutcome)),
-        ["install", "mcp"] => Some(schemars::schema_for!(crate::install::McpOutcome)),
+        ["configure", "skill"] => Some(schemars::schema_for!(crate::configure::SkillOutcome)),
+        ["configure", "mcp"] => Some(schemars::schema_for!(crate::configure::McpOutcome)),
         _ => None,
     };
     schema

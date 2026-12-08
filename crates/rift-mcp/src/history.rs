@@ -13,6 +13,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rift_error::errors;
@@ -23,7 +24,7 @@ use rift_server::{
     StoredHistory,
 };
 use sha2::{Digest as _, Sha256};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::http::IdleTracker;
@@ -155,12 +156,74 @@ pub(crate) fn owner_store_revision(
 #[derive(Clone, Debug)]
 pub(crate) struct HistoryLane {
     stored: StoredHistory,
+    bounded: mpsc::Sender<BoundedPass>,
+    /// Set while a bounded pass waits, so a running fill gives way at its next batch.
+    pass_queued: Arc<AtomicBool>,
 }
+
+/// One served sync's history pass: at most `revisions` commits in total, analyzed by the
+/// lane's task under its fill lock and written without trimming, so the configured window
+/// stays the store's retention policy. `full` rewrites the selected commits the store holds.
+struct BoundedPass {
+    revisions: u64,
+    full: bool,
+    answer: oneshot::Sender<Result<usize, String>>,
+}
+
+/// Clears the queued-pass flag on drop unless the pass reached the task.
+struct QueuedPass<'flag>(Option<&'flag AtomicBool>);
+
+impl Drop for QueuedPass<'_> {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0 {
+            flag.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Opens the analysis a bounded pass selects with: the lane's policy at another
+/// revision bound.
+type BoundedAnalysis = Arc<dyn Fn(u64) -> Result<HistoryAnalysis, RiftError> + Send + Sync>;
 
 impl HistoryLane {
     /// The store handle a snapshot attaches.
     pub(crate) const fn stored(&self) -> &StoredHistory {
         &self.stored
+    }
+
+    /// Runs one history pass bounded to `revisions` commits in total, in the lane's task
+    /// between its fills, and answers how many of the selected commits the store holds
+    /// after it: never more than `revisions`. The lane resumes its configured fill after.
+    ///
+    /// # Errors
+    ///
+    /// Reports a lane that stopped, another server holding the fill lock, or a failed
+    /// plan, analysis, or write.
+    pub(crate) async fn sync_bounded(
+        &self,
+        revisions: u64,
+        full: bool,
+    ) -> Result<usize, RiftError> {
+        let (answer, answered) = oneshot::channel();
+        // Queued before the send, so the task cannot clear it first; the guard clears it
+        // again when the pass never reaches the task, so the fill never keeps giving way.
+        self.pass_queued.store(true, Ordering::Release);
+        let mut queued = QueuedPass(Some(&self.pass_queued));
+        let failed =
+            |detail: String| crate::index_management::unavailable("sync index history", detail);
+        self.bounded
+            .send(BoundedPass {
+                revisions,
+                full,
+                answer,
+            })
+            .await
+            .map_err(|_| failed("the history lane stopped".to_owned()))?;
+        queued.0 = None;
+        answered
+            .await
+            .map_err(|_| failed("the history lane stopped".to_owned()))?
+            .map_err(failed)
     }
 
     /// Opens the history store once and spawns the task that fills it, with
@@ -210,9 +273,13 @@ impl HistoryLane {
         if let Some(plan) = &opened.plan {
             progress.record_plan(plan.keep().len(), plan.pending().len());
         }
+        let (bounded, requests) = mpsc::channel(1);
+        let pass_queued = Arc::new(AtomicBool::new(false));
         let task = HistoryTask {
             store: Arc::new(opened.store),
             analysis: Arc::new(opened.analysis),
+            bounded_analysis: opened.bounded,
+            pass_queued: Arc::clone(&pass_queued),
             progress,
             bounds: FillBounds::from_configuration(&history),
             activity,
@@ -220,8 +287,12 @@ impl HistoryLane {
             warned_past_bound: 0,
             gate,
         };
-        tokio::spawn(task.run(wake, cancellation));
-        Some(Self { stored })
+        tokio::spawn(task.run(wake, requests, cancellation));
+        Some(Self {
+            stored,
+            bounded,
+            pass_queued,
+        })
     }
 }
 
@@ -230,6 +301,7 @@ impl HistoryLane {
 struct OpenedStore {
     store: HistoryStore,
     analysis: HistoryAnalysis,
+    bounded: BoundedAnalysis,
     plan: Option<FillPlan>,
 }
 
@@ -265,6 +337,17 @@ impl OpenedStore {
                 HistoryAnalysis::open(&root, &history, (&policy.0, &policy.1, &policy.2), syntax)
                     .map_err(|error| open_failed("history.open", &error))
                     .ok()?;
+            let bounded: BoundedAnalysis = Arc::new(move |revisions| {
+                let mut history = history.clone();
+                history.max_revisions = revisions;
+                Ok(HistoryAnalysis::open(
+                    &root,
+                    &history,
+                    (&policy.0, &policy.1, &policy.2),
+                    syntax,
+                )?
+                .with_selection_bound(usize::try_from(revisions).unwrap_or(usize::MAX)))
+            });
             let location = StoreLocation::repository(&analysis.common_directory(), &revision);
             let store = HistoryStore::open(&location)
                 .map_err(|error| {
@@ -283,6 +366,7 @@ impl OpenedStore {
             Some(Self {
                 store,
                 analysis,
+                bounded,
                 plan,
             })
         }
@@ -351,6 +435,8 @@ fn sweep(store: &HistoryStore) {
 struct HistoryTask {
     store: Arc<HistoryStore>,
     analysis: Arc<HistoryAnalysis>,
+    bounded_analysis: BoundedAnalysis,
+    pass_queued: Arc<AtomicBool>,
     progress: Arc<FillProgress>,
     bounds: FillBounds,
     activity: Arc<IdleTracker>,
@@ -367,7 +453,12 @@ impl HistoryTask {
     ///
     /// The task ends at its next await once `cancellation` fires; a commit
     /// already parsing on a blocking thread stops at its next changed path.
-    async fn run(mut self, wake: Arc<Notify>, cancellation: CancellationToken) {
+    async fn run(
+        mut self,
+        wake: Arc<Notify>,
+        mut requests: mpsc::Receiver<BoundedPass>,
+        cancellation: CancellationToken,
+    ) {
         let mut filler: Option<StoreFiller> = None;
         loop {
             let fill = self.fill(filler.take(), &cancellation);
@@ -375,12 +466,67 @@ impl HistoryTask {
                 () = cancellation.cancelled() => return,
                 held = fill => filler = held,
             }
+            // A queued pass goes first: a fill that gave way for it replans after it.
             tokio::select! {
+                biased;
                 () = cancellation.cancelled() => return,
+                Some(pass) = requests.recv() => {
+                    self.pass_queued.store(false, Ordering::Release);
+                    filler = self.bounded_pass(filler.take(), pass, &cancellation).await;
+                }
                 () = wake.notified() => {}
                 () = tokio::time::sleep(REPLAN_INTERVAL) => {}
             }
         }
+    }
+
+    /// Runs one bounded pass under the fill lock and answers it; hands the lock back.
+    async fn bounded_pass(
+        &self,
+        held: Option<StoreFiller>,
+        pass: BoundedPass,
+        cancellation: &CancellationToken,
+    ) -> Option<StoreFiller> {
+        let filler = match held {
+            Some(filler) => filler,
+            None => {
+                if let Some(filler) = self.take_filler().await {
+                    filler
+                } else {
+                    // Another server fills the shared store: answer what it holds of the
+                    // bounded selection through a read connection.
+                    let store = Arc::clone(&self.store);
+                    let open = Arc::clone(&self.bounded_analysis);
+                    let revisions = pass.revisions;
+                    let observed = blocking(move || observed_bounded(&store, &*open, revisions))
+                        .await
+                        .unwrap_or_else(|| Err("the history read panicked".to_owned()));
+                    let _ = pass.answer.send(observed);
+                    return None;
+                }
+            }
+        };
+        let open = Arc::clone(&self.bounded_analysis);
+        let stop = cancellation.clone();
+        let BoundedPass {
+            revisions,
+            full,
+            answer,
+        } = pass;
+        let done = blocking(move || {
+            let mut filler = filler;
+            let outcome = bounded_write(&mut filler, &*open, revisions, full, &|| {
+                stop.is_cancelled()
+            });
+            (filler, outcome)
+        })
+        .await;
+        let Some((filler, outcome)) = done else {
+            let _ = answer.send(Err("the history pass panicked".to_owned()));
+            return None;
+        };
+        let _ = answer.send(outcome);
+        Some(filler)
     }
 
     /// One fill: takes the fill lock unless another server holds it, plans,
@@ -481,7 +627,8 @@ impl HistoryTask {
         let mut pending = plan.pending().iter();
         let mut carried: Option<AnalyzedCommit> = None;
         loop {
-            if cancellation.is_cancelled() {
+            // A served sync's bounded pass waits for this boundary; the next fill replans.
+            if cancellation.is_cancelled() || self.pass_queued.load(Ordering::Acquire) {
                 return Some(filler);
             }
             let settled = self.activity.settled(self.bounds.idle_wait);
@@ -733,6 +880,66 @@ fn fill_failed(error: &str) {
         error,
         "a history store fill stopped; the next fill plans again from what the store holds"
     );
+}
+
+/// Plans the bounded selection against what `filler` holds, writes each owed commit in a
+/// transaction of its own, and answers how many selected commits the store then holds.
+fn bounded_write(
+    filler: &mut StoreFiller,
+    open: &(dyn Fn(u64) -> Result<HistoryAnalysis, RiftError> + Send + Sync),
+    revisions: u64,
+    full: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<usize, String> {
+    let analysis = open(revisions).map_err(|error| error.to_string())?;
+    let held = if full {
+        std::collections::HashMap::new()
+    } else {
+        filler.held().map_err(|error| error.to_string())?
+    };
+    let plan = analysis.plan(&held).map_err(|error| error.to_string())?;
+    for pending in plan.pending() {
+        if cancelled() {
+            break;
+        }
+        let Some(analyzed) = analysis
+            .analyze(pending, cancelled)
+            .map_err(|error| error.to_string())?
+        else {
+            break;
+        };
+        filler
+            .write_batch(&[analyzed.into_record()])
+            .map_err(|error| error.to_string())?;
+        crate::metrics::HISTORY_REVISIONS.add(1);
+    }
+    let held = filler.held().map_err(|error| error.to_string())?;
+    Ok(selected_held(&plan, &held))
+}
+
+/// How many commits of the bounded selection the store holds, read through a read
+/// connection while another server's task holds the fill lock.
+fn observed_bounded(
+    store: &HistoryStore,
+    open: &(dyn Fn(u64) -> Result<HistoryAnalysis, RiftError> + Send + Sync),
+    revisions: u64,
+) -> Result<usize, String> {
+    let analysis = open(revisions).map_err(|error| error.to_string())?;
+    let held = store
+        .reader()
+        .connect()
+        .and_then(|reads| reads.held())
+        .map_err(|error| error.to_string())?;
+    let plan = analysis.plan(&held).map_err(|error| error.to_string())?;
+    Ok(selected_held(&plan, &held))
+}
+
+/// The commits `plan` selects that `held` names.
+fn selected_held<V>(plan: &FillPlan, held: &std::collections::HashMap<String, V>) -> usize {
+    plan.keep()
+        .iter()
+        .filter(|id| held.contains_key(*id))
+        .count()
 }
 
 /// Runs `work` on the runtime's blocking threads; `None` when it panicked,

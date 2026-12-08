@@ -189,6 +189,46 @@ fn the_default_branch_window_is_bounded_and_shared_with_linked_worktrees() -> Te
 }
 
 #[test]
+fn a_selection_bound_keeps_the_first_selected_commits_across_worktrees() -> TestResult {
+    let directory = three_commits()?;
+    let root = directory.path();
+    let others = tempfile::tempdir()?;
+    let linked = others.path().join("linked");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            &linked.display().to_string(),
+            "HEAD~1",
+        ],
+    );
+    write(&linked, "src/side.rs", "pub fn side() {}\n")?;
+    commit_all(&linked, "work on the side");
+    let default = rev(root, "HEAD")?;
+    let parent = rev(root, "HEAD~1")?;
+    let side = rev(&linked, "HEAD")?;
+    let selected = |bound| -> TestResult<(Vec<String>, usize)> {
+        let plan = analysis(root, &everything(2))?
+            .with_selection_bound(bound)
+            .plan(&HashMap::new())?;
+        let pending = plan
+            .pending()
+            .iter()
+            .map(|change| change.revision().commit_id())
+            .collect();
+        Ok((pending, plan.keep().len()))
+    };
+    assert_eq!(selected(1)?, (vec![default.clone()], 1));
+    assert_eq!(selected(2)?, (vec![default.clone(), parent.clone()], 2));
+    assert_eq!(selected(10)?, (vec![default, parent, side], 3));
+    Ok(())
+}
+
+#[test]
 fn a_selective_plan_keeps_the_newest_releases_in_version_order() -> TestResult {
     let directory = three_commits()?;
     let root = directory.path();

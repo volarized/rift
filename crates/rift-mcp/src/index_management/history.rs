@@ -26,8 +26,12 @@ pub(super) fn sync(
         return Ok(0);
     }
     history.max_revisions = max_revisions;
+    // `--max-revisions` bounds every revision the sync selects; the configured strategy
+    // applies its bound to the default branch and to each live worktree apiece.
     let analysis = match analysis(root, configuration, &history) {
-        Ok(analysis) => analysis,
+        Ok(analysis) => {
+            analysis.with_selection_bound(usize::try_from(max_revisions).unwrap_or(usize::MAX))
+        }
         Err(error) if error.slug() == errors::history::unversioned::SLUG => return Ok(0),
         Err(error) => return Err(error),
     };

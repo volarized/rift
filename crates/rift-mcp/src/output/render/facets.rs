@@ -1,6 +1,7 @@
 //! Text of a facets answer, with declaration source and observed edges.
 
-use super::layout;
+use super::layout::{self, Lines};
+use super::symbol;
 use crate::output::text::{TextError, TextWriter, quoted, visible};
 use rift_protocol::mcp_facets::{Facet, SymbolFacets};
 use rift_protocol::read::SymbolFqdn;
@@ -50,13 +51,12 @@ fn declaration_text(
     )?;
     out.raw_line(0, "code:")?;
     out.raw_lines(1, &facet.source.text)?;
-    out.raw_line(0, "edges:")?;
-    for edge in &declaration.edges {
-        layout::entry(
-            out,
-            0,
-            &format!("{}: {}", edge.kind.0, edge.symbol.as_str()),
-        )?;
+    if declaration.edges.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    out.raw_line(0, "edges:")?;
+    symbol::edge_directions(
+        &mut Lines::new(out, 0, 1),
+        symbol::EdgeDirection::listed(&declaration.edges),
+    )
 }

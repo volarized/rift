@@ -20,6 +20,13 @@ from rift_release import release
 
 REPOSITORY = Path(__file__).parents[3]
 VERSION = "v1.2.3"
+# The hint off a terminal: no color, and each link as its URL in parentheses.
+STATISTICS_HINT = (
+    "By default rift collects aggregated download and cloud request statistics to measure "
+    "adoption and improve the service. Please check here "
+    "(https://volar.sh/rift/docs/privacy#telemetry-settings) on how to disable telemetry, "
+    "and here (https://volar.sh/rift/docs/privacy) for details.\n"
+)
 
 
 def architecture() -> str:
@@ -215,25 +222,85 @@ class TestBashInstaller:
         ]
 
     @pytest.mark.parametrize("disabled", ["true", "false", "invalid"])
-    def test_request_opt_out_and_notice_before_failed_download(
+    def test_request_opt_out_and_hint_after_install(
         self,
         bash_installer: BashInstallerFixture,
         disabled: str,
     ) -> None:
-        bash_installer.archive.unlink()
         result = bash_installer.run(download_base=None, telemetry_disabled=disabled)
-        assert result.returncode != 0
+        assert result.returncode == 0, result.stderr
         requests = [
             json.loads(line) for line in bash_installer.log.read_text().splitlines()
         ]
-        assert len(requests) == 1
-        assert ("DNT: 1" in requests[0]) == (disabled != "false")
-        notice = "Rift collects aggregate download and cloud request statistics"
-        assert (notice in result.stderr) == (disabled == "false")
+        assert len(requests) == 2
+        assert all(("DNT: 1" in request) == (disabled != "false") for request in requests)
+        assert "Installed Rift" in result.stdout
         if disabled == "false":
-            assert result.stderr.index(notice) < result.stderr.index("fixture missing")
-            assert "rift config set --user telemetry.disabled true" in result.stderr
-        assert "Rift collects" not in result.stdout
+            assert result.stderr == STATISTICS_HINT
+        else:
+            assert "statistics" not in result.stderr
+        assert "statistics" not in result.stdout
+
+    def test_failed_download_prints_no_statistics_hint(
+        self,
+        bash_installer: BashInstallerFixture,
+    ) -> None:
+        bash_installer.archive.unlink()
+        result = bash_installer.run(download_base=None)
+        assert result.returncode != 0
+        assert "fixture missing" in result.stderr
+        assert "statistics" not in result.stderr
+
+    @pytest.mark.parametrize(
+        ("variables", "expected"),
+        [
+            ({"TERM_PROGRAM": "iTerm.app"}, "yes"),
+            ({"TERM_PROGRAM": "Apple_Terminal"}, "no"),
+            ({"TERM_PROGRAM": "iTerm.app", "TMUX": "/tmp/tmux-1/default,1,0"}, "no"),
+            ({"WT_SESSION": "1", "STY": "1.pts-0"}, "no"),
+            ({"TERM_PROGRAM": "iTerm.app", "TERM": "screen-256color"}, "no"),
+            ({"TERM": "tmux-256color", "KONSOLE_VERSION": "230800"}, "no"),
+            ({"TMUX": "1", "FORCE_HYPERLINK": "1"}, "yes"),
+            ({"TERM_PROGRAM": "iTerm.app", "FORCE_HYPERLINK": "0"}, "no"),
+        ],
+    )
+    def test_hyperlinks_only_on_known_terminals_outside_multiplexers(
+        self,
+        tmp_path: Path,
+        variables: dict[str, str],
+        expected: str,
+    ) -> None:
+        import pty
+
+        script = REPOSITORY / "docs" / "public" / "install.sh"
+        functions = tmp_path / "functions.sh"
+        functions.write_text(
+            script.read_text(encoding="utf-8").replace('\nmain "$@"\n', "\n"),
+            encoding="utf-8",
+        )
+        environment = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
+        environment.update(variables)
+        primary, secondary = pty.openpty()
+        try:
+            result = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    'source "$1"; stderr_opens_hyperlinks && echo yes || echo no',
+                    "bash",
+                    str(functions),
+                ],
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=secondary,
+                check=False,
+                text=True,
+            )
+        finally:
+            os.close(secondary)
+            os.close(primary)
+        assert result.returncode == 0
+        assert result.stdout == f"{expected}\n"
 
     def test_explicit_and_latest_install(
         self,

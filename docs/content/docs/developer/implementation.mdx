@@ -112,10 +112,18 @@ runtime. MCP clients use its `/api/mcp` route, which serves Streamable HTTP thro
 [rmcp](https://github.com/modelcontextprotocol/rust-sdk)'s service layer. `/api/stop` serves
 `rift server stop`. `/api/index/sync` serves `rift index sync` while the server holds the
 workspace: a `POST` starts a sync over the publication the server serves and answers its id,
-and `GET /api/index/sync/{id}` reads the steps that sync passed and how it ended. A request
+and `GET /api/index/sync/{id}` reads the steps that sync passed and how it ended, with the
+files the published index left out, held unparsed, or split into chunks. A request
 beside a running sync follows that sync, except a full one beside an initial one, which the
 server refuses until the running sync ends. The server's history lane keeps the Git
 revisions, so a sync in the server analyzes none itself.
+`/api/index/compact` serves `rift index compact` the same way: a `POST` starts a compaction,
+or answers the running one, and `GET /api/index/compact/{id}` reads the step it reached and
+how it ended. The server compacts once its preparation finished. The compaction holds no
+publication lock: its merges and its checkpoint go through the index's one writer, so a
+rebuild that ends meanwhile publishes at once and reads keep answering, while that
+rebuild's lexical commit waits for the compaction. Sync and compaction share one job runner
+that keeps the recent jobs of each kind and their statuses.
 
 <VersionBadge version="v0.0.62" />
 

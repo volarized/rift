@@ -218,7 +218,7 @@ pub(super) fn qualify_flows(
     qualify_id(&mut result.to, backend)?;
     for flow in &mut result.flows {
         for step in &mut flow.steps {
-            qualify_id(step, backend)?;
+            qualify_id(&mut step.symbol, backend)?;
         }
     }
     qualify_warnings(&mut result.warnings, backend)

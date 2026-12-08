@@ -117,6 +117,19 @@ impl SearchIndex {
         self.database.shutdown(deadline).await
     }
 
+    /// Merges the index's search tables and checkpoints its write-ahead log, through the
+    /// database's one writer, reporting each step to `progress`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when a merge fails or a reader keeps the log from truncating.
+    pub async fn compact(
+        &self,
+        progress: &(dyn Fn(rift_protocol::lock::IndexCompactStep) + Sync),
+    ) -> Result<(), RiftError> {
+        self.database.compact_index(progress).await
+    }
+
     /// Keeps readings for the index database.
     #[must_use]
     pub fn database_readings(&self) -> Vec<Arc<DatabaseReadings>> {

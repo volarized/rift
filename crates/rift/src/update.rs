@@ -18,10 +18,11 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use tokio::io::AsyncWriteExt as _;
 
 use crate::progress::TerminalProgress;
-use crate::style::{Glyph, Output, OutputStyle, Report, StatusLine};
+use crate::style::{Glyph, Output, OutputStyle, Report, StatusLine, Stream};
 
 /// File name for the staged latest-release metadata response.
 const RELEASE_METADATA_FILE_NAME: &str = "latest.json";
@@ -85,6 +86,40 @@ pub(super) enum UpdateOutcome {
         to: Version,
         cleanup: OldBinaryCleanup,
     },
+}
+
+/// A finished `rift update`: its outcome, and whether it downloaded a counted archive.
+#[derive(Debug)]
+pub(super) struct UpdateRun {
+    pub(super) outcome: UpdateOutcome,
+    /// Whether the archive came from the official download base with telemetry enabled,
+    /// the condition under which the statistics hint follows the outcome.
+    pub(super) counted: bool,
+}
+
+impl UpdateRun {
+    /// Writes the outcome on stdout, then the statistics hint on stderr when the update
+    /// downloaded a counted archive.
+    pub(super) fn report(&self, output: &Output, path: &str) {
+        output.report(path, &self.outcome);
+        if self.counted {
+            let style = output.style(Stream::Stderr);
+            let hyperlinks = style.hyperlinks(|name| std::env::var_os(name));
+            output.write(Stream::Stderr, &[statistics_hint(hyperlinks)]);
+        }
+    }
+}
+
+/// The hint that request statistics are on, with links to disable them and to the details.
+fn statistics_hint(hyperlinks: bool) -> StatusLine {
+    use rift_mcp::telemetry::{NoticePart, REQUEST_STATISTICS_NOTICE};
+
+    REQUEST_STATISTICS_NOTICE
+        .iter()
+        .fold(StatusLine::new(Glyph::Hint), |line, part| match *part {
+            NoticePart::Text(text) => line.text(text),
+            NoticePart::Link { text, url } => line.link(text, url, hyperlinks),
+        })
 }
 
 /// What became of the binary an update replaced.
@@ -304,6 +339,8 @@ trait Publisher {
 struct ReqwestTransport {
     client: reqwest::Client,
     telemetry: rift_mcp::telemetry::Policy,
+    /// Set once an archive request went to the official download base with telemetry on.
+    counted: AtomicBool,
 }
 struct GitHubReleaseSource<T> {
     transport: T,
@@ -333,7 +370,7 @@ struct AtomicPublisher;
 /// Windows replacement may leave sibling files that the next `rift update`
 /// run removes or reports. The stage line the drop interrupts stays on
 /// stderr as it was last drawn.
-pub(super) async fn update(output: &Output) -> Result<UpdateOutcome, RiftError> {
+pub(super) async fn update(output: &Output) -> Result<UpdateRun, RiftError> {
     let current = std::env::current_exe().map_err(|source| {
         let invoked_as = std::env::args_os().next().map_or_else(
             || "rift".to_owned(),
@@ -351,16 +388,25 @@ pub(super) async fn update(output: &Output) -> Result<UpdateOutcome, RiftError> 
             .source(source)
             .error()
     })?;
-    update_with(
-        &GitHubReleaseSource {
-            transport: ReqwestTransport::new()?,
-        },
-        &AtomicPublisher,
-        &current,
-        current_version,
-        &TerminalProgress::new(*output),
-    )
-    .await
+    let source = GitHubReleaseSource {
+        transport: ReqwestTransport::new()?,
+    };
+    let outcome = {
+        // The progress drops before the outcome prints, ending its last line.
+        let progress = TerminalProgress::new(*output);
+        update_with(
+            &source,
+            &AtomicPublisher,
+            &current,
+            current_version,
+            &progress,
+        )
+        .await?
+    };
+    Ok(UpdateRun {
+        outcome,
+        counted: source.transport.counted.load(AtomicOrdering::Relaxed),
+    })
 }
 
 async fn update_with(
@@ -452,6 +498,7 @@ impl ReqwestTransport {
         Ok(Self {
             client,
             telemetry: rift_mcp::telemetry::Policy::of_process(Path::new(".")),
+            counted: AtomicBool::new(false),
         })
     }
 }
@@ -471,8 +518,8 @@ impl DownloadTransport for ReqwestTransport {
         let disabled = self.telemetry.disabled().await;
         if disabled {
             request = request.header(reqwest::header::DNT, "1");
-        } else if url.starts_with(RELEASE_DOWNLOAD_BASE_URL) && !url.ends_with("checksums.sha256") {
-            eprintln!("{}", rift_mcp::telemetry::REQUEST_STATISTICS_NOTICE);
+        } else if counted_archive(url) {
+            self.counted.store(true, AtomicOrdering::Relaxed);
         }
         let mut response = request
             .send()
@@ -502,6 +549,12 @@ impl DownloadTransport for ReqwestTransport {
             .map_err(|source| errors::cli::update_download_failed().source(source).error())?;
         Ok(())
     }
+}
+
+/// Whether a request to `url` with telemetry on adds to the download counters: an archive
+/// from the official download base, not its checksum manifest.
+fn counted_archive(url: &str) -> bool {
+    url.starts_with(RELEASE_DOWNLOAD_BASE_URL) && !url.ends_with("checksums.sha256")
 }
 
 /// Streams a response body to `output`, counting at most one byte past `bytes_max`.
@@ -2552,9 +2605,71 @@ mod tests {
         )
         .await?;
         assert_eq!(fs::read(destination)?, b"payload");
+        assert!(
+            !transport.counted.load(std::sync::atomic::Ordering::Relaxed),
+            "an opted-out download shows no statistics hint"
+        );
         server.abort();
         assert!(server.await.expect_err("fixture aborted").is_cancelled());
         Ok(())
+    }
+
+    #[test]
+    fn only_official_archives_count_toward_the_statistics_hint() {
+        let artifact = super::ReleaseArtifact::new(version("0.0.2"));
+        assert!(super::counted_archive(
+            &artifact.download_url(&artifact.archive_name)
+        ));
+        assert!(!super::counted_archive(
+            &artifact.download_url(&artifact.checksum_name)
+        ));
+        assert!(!super::counted_archive(
+            rift_core::constants::RELEASE_API_URL
+        ));
+        assert!(!super::counted_archive(
+            "https://github.com/volarized/rift/releases/download/v0.0.2/rift.tar.gz"
+        ));
+    }
+
+    #[test]
+    fn statistics_hint_renders_plain_colored_and_hyperlinked() {
+        use crate::style::OutputStyle;
+
+        const TEXT: &str = "By default rift collects aggregated download and cloud request \
+            statistics to measure adoption and improve the service. Please check here";
+        let settings = "https://volar.sh/rift/docs/privacy#telemetry-settings";
+        let privacy = "https://volar.sh/rift/docs/privacy";
+
+        let plain = super::statistics_hint(false).render(OutputStyle::plain());
+        assert_eq!(
+            plain,
+            format!(
+                "💡 {TEXT} ({settings}) on how to disable telemetry, and here ({privacy}) for \
+                 details."
+            )
+        );
+        assert!(!plain.contains('\x1b'), "{plain:?}");
+
+        let colored = OutputStyle {
+            color: true,
+            ..OutputStyle::plain()
+        };
+        let dim = super::statistics_hint(false).render(colored);
+        assert!(dim.starts_with("💡 \x1b[2m"), "{dim:?}");
+        assert!(dim.ends_with("\x1b[0m"), "{dim:?}");
+        assert!(dim.contains(&format!("here ({settings})")), "{dim:?}");
+        assert!(!dim.contains("\x1b]8;"), "{dim:?}");
+
+        let linked = super::statistics_hint(true).render(colored);
+        assert!(
+            linked.contains(&format!("\x1b]8;;{settings}\x1b\\here\x1b]8;;\x1b\\")),
+            "{linked:?}"
+        );
+        assert!(
+            linked.contains(&format!("\x1b]8;;{privacy}\x1b\\here\x1b]8;;\x1b\\")),
+            "{linked:?}"
+        );
+        assert!(!linked.contains(&format!("({privacy})")), "{linked:?}");
     }
 
     #[tokio::test]
