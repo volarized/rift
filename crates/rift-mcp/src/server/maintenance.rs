@@ -446,8 +446,9 @@ async fn write_publication(
 
 /// Fills search rows for file versions of retained commits the served tree no longer
 /// holds, in bounded batches on the blocking pool. Runs once the publication landed, so
-/// a failure never fails the sync: it is logged, the versions it left are named in the
-/// answered warning, and the next sync reads them again.
+/// a failure never fails the sync: it is logged and answered as a `HistoryUnfilled`
+/// warning, and the next sync reads the versions again. A failed batch names its paths.
+/// A pass that stopped before it ended names none.
 async fn fill_history(
     reads: &Arc<rift_server::ReadService>,
     blocking: &BlockingExecutor,
@@ -495,7 +496,10 @@ async fn fill_history(
                 %error,
                 "the history fill stopped; the next sync tries it again"
             );
-            Vec::new()
+            vec![SyncWarning {
+                kind: SyncWarningKind::HistoryUnfilled,
+                paths: Vec::new(),
+            }]
         }
     }
 }
