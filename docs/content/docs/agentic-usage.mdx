@@ -102,3 +102,18 @@ rift configure mcp --path <FILE>
 </Tab>
 
 </AgentTabs>
+
+## Use
+
+1. Run [`rift config recommend`](/docs/cli#rift-config-recommend) from the project directory.
+   It reads the visible project files and prints one block per detected language: an install
+   command when the language server is missing and Rift knows one, then the `rift config set`
+   command that selects the server. It leaves `rift.toml` unchanged.
+2. Apply the proposed configuration blocks: run the printed commands, or set the same properties
+   in `rift.toml` (see [LSP recommendations](/docs/developer/configuration#lsp-recommendations)).
+   Read each install command before you run it.
+3. Ask the agent to use Rift, for example:
+
+   ```text
+   show me the authentication flow using rift via mcp
+   ```
