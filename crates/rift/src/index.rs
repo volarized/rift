@@ -42,7 +42,7 @@ macro_rules! revisions_help {
 pub(super) struct IndexSelection {
     /// Also include every registered project and its profiles.
     #[arg(long)]
-    all: bool,
+    projects: bool,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -73,8 +73,9 @@ pub(super) enum IndexCommand {
     /// Remove indexed Git revisions of the repository and its worktrees: every revision but
     /// the checked-out ones, and those within `--revisions` when given.
     Prune {
-        #[command(flatten)]
-        selection: IndexSelection,
+        /// Also include every registered project and its profiles.
+        #[arg(long)]
+        all: bool,
         #[arg(
             long,
             help = concat!(revisions_help!(), ", besides each worktree's checked-out commit"),
@@ -95,7 +96,7 @@ pub(super) enum IndexCommand {
         /// Show every project folder the current project serves, with its worktrees, and the
         /// shared repository index.
         #[arg(long)]
-        all: bool,
+        projects: bool,
     },
 }
 
@@ -263,7 +264,7 @@ pub(super) struct CompactOutcome {
     bytes_after: u64,
 }
 
-/// `rift index compact --all`: each index's own outcome and the summed sizes of those that
+/// `rift index compact --projects`: each index's own outcome and the summed sizes of those that
 /// compacted.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct CompactReport {
@@ -336,7 +337,7 @@ impl CompactReport {
     }
 }
 
-/// `rift index sync --all`: each index's own outcome and the totals of those that synced.
+/// `rift index sync --projects`: each index's own outcome and the totals of those that synced.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct SyncReport {
     indexes: Vec<IndexEntry<SyncOutcome>>,
@@ -492,7 +493,7 @@ impl SyncReport {
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct InfoReport {
     bytes: u64,
-    /// Bytes of the shared repository indexes, read with `--all` only.
+    /// Bytes of the shared repository indexes, read with `--projects` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     shared_index_bytes: Option<u64>,
     syncing: bool,
@@ -517,8 +518,8 @@ struct PathReport {
 }
 
 impl InfoReport {
-    /// The report of `info`; `all` keeps the shared repository index size.
-    fn read(info: IndexInfo, all: bool) -> Self {
+    /// The report of `info`; `projects` keeps the shared repository index size.
+    fn read(info: IndexInfo, projects: bool) -> Self {
         let bytes = info
             .workspaces
             .iter()
@@ -527,7 +528,7 @@ impl InfoReport {
             });
         Self {
             bytes,
-            shared_index_bytes: all.then_some(info.shared_index_bytes),
+            shared_index_bytes: projects.then_some(info.shared_index_bytes),
             syncing: info.workspaces.iter().any(|workspace| workspace.syncing),
             paths: info
                 .workspaces
@@ -571,7 +572,7 @@ pub(super) async fn run(
             } else {
                 SyncMode::Initial
             };
-            if !selection.all {
+            if !selection.projects {
                 return sync_index(root, mode, max_revisions, background, output, readings)
                     .await
                     .map(IndexOutcome::from);
@@ -581,11 +582,8 @@ pub(super) async fn run(
             }
             sync_all(mode, max_revisions, output, readings).await
         }
-        IndexCommand::Prune {
-            selection,
-            revisions,
-        } => {
-            if !selection.all {
+        IndexCommand::Prune { all, revisions } => {
+            if !all {
                 return prune_index(root, revisions, output)
                     .await
                     .map(IndexOutcome::from);
@@ -603,7 +601,7 @@ pub(super) async fn run(
             Ok(outcome)
         }
         IndexCommand::Compact { selection } => {
-            if !selection.all {
+            if !selection.projects {
                 return compact_index(root, output).await.map(|compacted| {
                     IndexOutcome::Compacted {
                         repository: compacted.repository,
@@ -624,7 +622,7 @@ pub(super) async fn run(
             }
             Ok(outcome)
         }
-        IndexCommand::Info { all } => info_report(all).await.map(IndexOutcome::Info),
+        IndexCommand::Info { projects } => info_report(projects).await.map(IndexOutcome::Info),
     }
 }
 
@@ -716,7 +714,7 @@ async fn sync_all(
     Ok(outcome)
 }
 
-/// Starts one detached process that runs `rift index sync --all`, so the indexes sync one
+/// Starts one detached process that runs `rift index sync --projects`, so the indexes sync one
 /// after another rather than all at once.
 async fn launch_all(mode: SyncMode, max_revisions: u64) -> Result<IndexOutcome, RiftError> {
     let root = project_root(Path::new("."));
@@ -936,18 +934,18 @@ impl Drop for StepProgress {
 
 /// Reads disk receipts, then takes one bounded status snapshot per live project. The
 /// snapshots run at once, so the command waits one status bound however many servers live.
-async fn info_report(all: bool) -> Result<InfoReport, RiftError> {
+async fn info_report(projects: bool) -> Result<InfoReport, RiftError> {
     let home = std::env::home_dir();
     let info = super::update::run_blocking(move || {
         let root = project_root(Path::new("."));
-        if all {
+        if projects {
             index_management::served_info(&root, home.as_deref())
         } else {
             index_management::current_info(&root, home.as_deref())
         }
     })
     .await?;
-    let mut report = InfoReport::read(info, all);
+    let mut report = InfoReport::read(info, projects);
     let roots: Vec<_> = report.paths.iter().map(|path| path.path.clone()).collect();
     let locks = super::update::run_blocking(move || {
         Ok(roots
@@ -1745,7 +1743,7 @@ impl InfoReport {
         if self.syncing { "indexing" } else { "idle" }
     }
 
-    /// The header lines `--all` prints above the table.
+    /// The header lines `--projects` prints above the table.
     fn header_lines(&self, shared_index_bytes: u64) -> Vec<StatusLine> {
         let totals = match self.totals() {
             Some((symbols, edges, counted)) => format!(
@@ -1813,7 +1811,7 @@ impl InfoReport {
         lines
     }
 
-    /// The ` | ` rows a pipe reads, below the `Key: value` lines `--all` adds.
+    /// The ` | ` rows a pipe reads, below the `Key: value` lines `--projects` adds.
     fn piped_lines(&self) -> Vec<StatusLine> {
         let mut lines: Vec<String> = match self.shared_index_bytes {
             Some(shared) => vec![
@@ -2082,7 +2080,7 @@ mod tests {
             parsed.command,
             Some(CliCommand::Index {
                 command: IndexCommand::Compact {
-                    selection: IndexSelection { all: false }
+                    selection: IndexSelection { projects: false }
                 }
             })
         ));
@@ -2130,7 +2128,7 @@ mod tests {
                     full: false,
                     max_revisions: 3,
                     background: false,
-                    selection: IndexSelection { all: false },
+                    selection: IndexSelection { projects: false },
                 }
             })
         ));
@@ -2144,7 +2142,7 @@ mod tests {
                     full: false,
                     max_revisions: 3,
                     background: false,
-                    selection: IndexSelection { all: false },
+                    selection: IndexSelection { projects: false },
                 }
             })
         ));
@@ -2155,7 +2153,7 @@ mod tests {
             "--full",
             "--max-revisions=7",
             "--background",
-            "--all",
+            "--projects",
         ])
         .expect("background sync");
         assert!(matches!(
@@ -2166,7 +2164,7 @@ mod tests {
                     full: true,
                     max_revisions: 7,
                     background: true,
-                    selection: IndexSelection { all: true },
+                    selection: IndexSelection { projects: true },
                 }
             })
         ));
@@ -2194,14 +2192,14 @@ mod tests {
             let Some(CliCommand::Index {
                 command:
                     IndexCommand::Prune {
-                        selection,
+                        all: parsed_all,
                         revisions: parsed,
                     },
             }) = parsed.command
             else {
                 panic!("prune parses as prune");
             };
-            assert_eq!((selection.all, parsed), (all, revisions));
+            assert_eq!((parsed_all, parsed), (all, revisions));
         }
         assert!(Cli::try_parse_from(["rift", "index", "prune", "--revisions=0"]).is_err());
     }
@@ -2376,18 +2374,18 @@ mod tests {
     }
 
     #[test]
-    fn info_defaults_to_the_current_project_and_takes_all() {
+    fn info_defaults_to_the_current_project_and_takes_projects() {
         let parsed = |arguments: &[&str]| {
             let Some(CliCommand::Index {
-                command: IndexCommand::Info { all },
+                command: IndexCommand::Info { projects },
             }) = Cli::try_parse_from(arguments).expect("arguments").command
             else {
                 panic!("not index info: {arguments:?}");
             };
-            all
+            projects
         };
         assert!(!parsed(&["rift", "index", "info"]));
-        assert!(parsed(&["rift", "index", "info", "--all"]));
+        assert!(parsed(&["rift", "index", "info", "--projects"]));
     }
 
     fn profile(

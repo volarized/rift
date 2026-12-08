@@ -222,7 +222,7 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
     let info = json(&rift(
         &root,
         home.path(),
-        &["index", "info", "--all", "--json"],
+        &["index", "info", "--projects", "--json"],
     )?)?;
     let rows = info["paths"].as_array().cloned().unwrap_or_default();
     let listed: Vec<_> = rows
@@ -242,7 +242,7 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
     let table = rift(
         &root,
         home.path(),
-        &["index", "info", "--all", "--color", "always"],
+        &["index", "info", "--projects", "--color", "always"],
     )?;
     assert!(table.status.success(), "{table:?}");
     let table = String::from_utf8(table.stdout)?;
@@ -464,7 +464,10 @@ fn info_reads_the_project_that_holds_the_current_folder() -> TestResult {
         rows(&root.join("sub"), &["index", "info", "--json"])?,
         current
     );
-    let all = rows(&root.join("sub"), &["index", "info", "--all", "--json"])?;
+    let all = rows(
+        &root.join("sub"),
+        &["index", "info", "--projects", "--json"],
+    )?;
     assert_eq!(all.first(), Some(&(path(&root), None, Some(5))), "{all:?}");
     assert_eq!(
         rows(&alpha.join("inner"), &["index", "info", "--json"])?,
@@ -503,12 +506,12 @@ fn info_includes_registered_projects_worktree_indexes() -> TestResult {
             .ok_or("project rows")?
             .iter()
             .all(|row| row["path"].as_str() != linked.to_str()),
-        "worktrees appear only with --all: {current}"
+        "worktrees appear only with --projects: {current}"
     );
     let info = json(&rift(
         &root,
         home.path(),
-        &["index", "info", "--all", "--json"],
+        &["index", "info", "--projects", "--json"],
     )?)?;
     let rows = info["paths"].as_array().ok_or("project rows")?;
     let row = rows
@@ -569,7 +572,7 @@ fn registered_root() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
     Ok(workspace)
 }
 
-/// The project and profile of each entry of a `--all` sync document.
+/// The project and profile of each entry of a `--projects` sync document.
 fn synced_scopes(document: &serde_json::Value) -> Vec<(Option<&str>, Option<&str>, &str)> {
     document["indexes"]
         .as_array()
@@ -589,7 +592,7 @@ fn synced_scopes(document: &serde_json::Value) -> Vec<(Option<&str>, Option<&str
 }
 
 #[test]
-fn sync_all_covers_every_registered_project_and_profile_and_sums_them() -> TestResult {
+fn sync_projects_covers_every_registered_project_and_profile_and_sums_them() -> TestResult {
     let workspace = registered_root()?;
     let home = tempfile::tempdir()?;
     let root = workspace.path();
@@ -604,7 +607,7 @@ fn sync_all_covers_every_registered_project_and_profile_and_sums_them() -> TestR
     let all = json(&rift(
         root,
         home.path(),
-        &["index", "sync", "--all", "--json"],
+        &["index", "sync", "--projects", "--json"],
     )?)?;
     assert_eq!(all["command"], "index sync");
     assert_eq!(all["outcome"], "synced_all", "{all}");
@@ -631,7 +634,7 @@ fn sync_all_covers_every_registered_project_and_profile_and_sums_them() -> TestR
     assert!(all["symbols"].as_u64().unwrap_or_default() >= 10, "{all}");
     assert_eq!(all["failed"], 0, "{all}");
 
-    let piped = rift(root, home.path(), &["index", "sync", "--all"])?;
+    let piped = rift(root, home.path(), &["index", "sync", "--projects"])?;
     assert!(piped.status.success(), "{piped:?}");
     let stderr = String::from_utf8(piped.stderr)?;
     for block in [
@@ -653,20 +656,28 @@ fn sync_all_covers_every_registered_project_and_profile_and_sums_them() -> TestR
             .is_some_and(|line| line.starts_with("✅ Indexed ") && line.contains(" in 5 indexes.")),
         "{stdout}"
     );
-    let quiet = rift(root, home.path(), &["index", "sync", "--all", "--quiet"])?;
+    let quiet = rift(
+        root,
+        home.path(),
+        &["index", "sync", "--projects", "--quiet"],
+    )?;
     let quiet = String::from_utf8(quiet.stdout)?;
     assert_eq!(quiet.lines().count(), 1, "{quiet}");
     Ok(())
 }
 
 #[test]
-fn sync_all_keeps_syncing_past_a_failed_index_and_names_it() -> TestResult {
+fn sync_projects_keeps_syncing_past_a_failed_index_and_names_it() -> TestResult {
     let workspace = registered_root()?;
     let home = tempfile::tempdir()?;
     let root = workspace.path();
     std::fs::write(root.join("alpha").join(".rift"), "not a folder")?;
 
-    let output = rift(root, home.path(), &["index", "sync", "--all", "--json"])?;
+    let output = rift(
+        root,
+        home.path(),
+        &["index", "sync", "--projects", "--json"],
+    )?;
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let document: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(
@@ -726,11 +737,11 @@ fn compact_prints_its_start_line_first_then_each_step() -> TestResult {
 }
 
 #[test]
-fn compact_all_covers_every_served_index_and_keeps_going_past_a_failure() -> TestResult {
+fn compact_projects_covers_every_served_index_and_keeps_going_past_a_failure() -> TestResult {
     let workspace = registered_root()?;
     let home = tempfile::tempdir()?;
     let root = workspace.path();
-    let synced = rift(root, home.path(), &["index", "sync", "--all"])?;
+    let synced = rift(root, home.path(), &["index", "sync", "--projects"])?;
     assert!(synced.status.success(), "{synced:?}");
 
     let own = json(&rift(root, home.path(), &["index", "compact", "--json"])?)?;
@@ -739,7 +750,7 @@ fn compact_all_covers_every_served_index_and_keeps_going_past_a_failure() -> Tes
     let all = json(&rift(
         root,
         home.path(),
-        &["index", "compact", "--all", "--json"],
+        &["index", "compact", "--projects", "--json"],
     )?)?;
     assert_eq!(all["command"], "index compact");
     assert_eq!(all["outcome"], "compacted_all", "{all}");
@@ -761,7 +772,11 @@ fn compact_all_covers_every_served_index_and_keeps_going_past_a_failure() -> Tes
 
     std::fs::remove_dir_all(root.join("alpha").join(".rift"))?;
     std::fs::write(root.join("alpha").join(".rift"), "not a folder")?;
-    let output = rift(root, home.path(), &["index", "compact", "--all", "--json"])?;
+    let output = rift(
+        root,
+        home.path(),
+        &["index", "compact", "--projects", "--json"],
+    )?;
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let document: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     let mut expected = compacted;
@@ -776,17 +791,17 @@ fn compact_all_covers_every_served_index_and_keeps_going_past_a_failure() -> Tes
     Ok(())
 }
 
-/// On a terminal reader's stdout, `--all` names each index on its own line, a failed one
+/// On a terminal reader's stdout, `--projects` names each index on its own line, a failed one
 /// with its error, and ends with the totals of the indexes that finished and how many of
 /// all of them failed: for a sync and for a compaction alike.
 #[test]
-fn sync_and_compact_all_print_each_index_and_the_failed_count() -> TestResult {
+fn sync_and_compact_projects_print_each_index_and_the_failed_count() -> TestResult {
     let workspace = registered_root()?;
     let home = tempfile::tempdir()?;
     let root = workspace.path();
-    let synced = rift(root, home.path(), &["index", "sync", "--all"])?;
+    let synced = rift(root, home.path(), &["index", "sync", "--projects"])?;
     assert!(synced.status.success(), "{synced:?}");
-    let compacted = rift(root, home.path(), &["index", "compact", "--all"])?;
+    let compacted = rift(root, home.path(), &["index", "compact", "--projects"])?;
     assert!(compacted.status.success(), "{compacted:?}");
     let stdout = String::from_utf8(compacted.stdout)?;
     let lines: Vec<&str> = stdout.lines().collect();
@@ -815,7 +830,7 @@ fn sync_and_compact_all_print_each_index_and_the_failed_count() -> TestResult {
 
     std::fs::remove_dir_all(root.join("alpha").join(".rift"))?;
     std::fs::write(root.join("alpha").join(".rift"), "not a folder")?;
-    let failed_sync = rift(root, home.path(), &["index", "sync", "--all"])?;
+    let failed_sync = rift(root, home.path(), &["index", "sync", "--projects"])?;
     assert_eq!(failed_sync.status.code(), Some(1), "{failed_sync:?}");
     let stdout = String::from_utf8(failed_sync.stdout)?;
     let lines: Vec<&str> = stdout.lines().collect();
@@ -833,7 +848,7 @@ fn sync_and_compact_all_print_each_index_and_the_failed_count() -> TestResult {
         "{stdout}"
     );
 
-    let failed_compact = rift(root, home.path(), &["index", "compact", "--all"])?;
+    let failed_compact = rift(root, home.path(), &["index", "compact", "--projects"])?;
     assert_eq!(failed_compact.status.code(), Some(1), "{failed_compact:?}");
     let stdout = String::from_utf8(failed_compact.stdout)?;
     let summary = stdout.lines().last().ok_or("a summary line")?;

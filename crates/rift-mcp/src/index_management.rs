@@ -279,7 +279,7 @@ pub async fn sync(
     })
 }
 
-/// Starts a detached one-shot sync and returns its process ID; with `all`, the sync covers
+/// Starts a detached one-shot sync and returns its process ID; with `projects`, the sync covers
 /// every index the project at `root` serves, one after another.
 ///
 /// # Errors
@@ -288,7 +288,7 @@ pub fn spawn_sync(
     root: &Path,
     mode: SyncMode,
     max_revisions: u64,
-    all: bool,
+    projects: bool,
 ) -> Result<u32, RiftError> {
     accept_revisions(max_revisions)?;
     let directory = state::state_directory(root)?;
@@ -301,11 +301,11 @@ pub fn spawn_sync(
             "another process holds the workspace index",
         ));
     }
-    // With `all`, the detached sync hands each served index to its server itself.
-    if !all && crate::election_claim_blocked(&directory) {
+    // With `projects`, the detached sync hands each served index to its server itself.
+    if !projects && crate::election_claim_blocked(&directory) {
         return errors::mcp::election_already_serving().fail();
     }
-    state::spawn(root, &directory, mode.argument(), max_revisions, all)
+    state::spawn(root, &directory, mode.argument(), max_revisions, projects)
 }
 
 /// Claims the workspace's sync lock for a sync this process runs, so `rift index info`
