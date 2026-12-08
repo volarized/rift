@@ -717,6 +717,74 @@ fn compact_all_covers_every_served_index_and_keeps_going_past_a_failure() -> Tes
     Ok(())
 }
 
+/// On a terminal reader's stdout, `--all` names each index on its own line, a failed one
+/// with its error, and ends with the totals of the indexes that finished and how many of
+/// all of them failed: for a sync and for a compaction alike.
+#[test]
+fn sync_and_compact_all_print_each_index_and_the_failed_count() -> TestResult {
+    let workspace = registered_root()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path();
+    let synced = rift(root, home.path(), &["index", "sync", "--all"])?;
+    assert!(synced.status.success(), "{synced:?}");
+    let compacted = rift(root, home.path(), &["index", "compact", "--all"])?;
+    assert!(compacted.status.success(), "{compacted:?}");
+    let stdout = String::from_utf8(compacted.stdout)?;
+    let lines: Vec<&str> = stdout.lines().collect();
+    for label in [
+        "local:",
+        "local:dev:",
+        "local@alpha:",
+        "local@beta:",
+        "local@beta:dev:",
+    ] {
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.split_whitespace().any(|word| word == label))
+                .count(),
+            1,
+            "{label}: {stdout}"
+        );
+    }
+    assert!(
+        lines
+            .last()
+            .is_some_and(|line| line.contains("Compacted 5 indexes.")),
+        "{stdout}"
+    );
+
+    std::fs::remove_dir_all(root.join("alpha").join(".rift"))?;
+    std::fs::write(root.join("alpha").join(".rift"), "not a folder")?;
+    let failed_sync = rift(root, home.path(), &["index", "sync", "--all"])?;
+    assert_eq!(failed_sync.status.code(), Some(1), "{failed_sync:?}");
+    let stdout = String::from_utf8(failed_sync.stdout)?;
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.split_whitespace().any(|word| word == "local@alpha:"))
+            .count(),
+        1,
+        "{stdout}"
+    );
+    let summary = lines.last().ok_or("a summary line")?;
+    assert!(
+        summary.contains(" in 4 indexes.") && summary.contains("1 of 5 failed."),
+        "{stdout}"
+    );
+
+    let failed_compact = rift(root, home.path(), &["index", "compact", "--all"])?;
+    assert_eq!(failed_compact.status.code(), Some(1), "{failed_compact:?}");
+    let stdout = String::from_utf8(failed_compact.stdout)?;
+    let summary = stdout.lines().last().ok_or("a summary line")?;
+    assert!(
+        summary.contains("Compacted 4 indexes.") && summary.contains("1 of 5 failed."),
+        "{stdout}"
+    );
+    Ok(())
+}
+
 /// A sync that leaves files out and splits a file into chunks keeps its warnings off the
 /// stage lines: after the last stage line each kind prints as one group with its count,
 /// five paths and the rest counted, and its hint, and each named file prints once.
