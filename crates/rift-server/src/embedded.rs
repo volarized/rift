@@ -753,7 +753,7 @@ impl DocumentAddress {
         if let Some(stub) = uri.strip_prefix(VENDORED_URI_PREFIX) {
             let mut path = VendoredPathBuf::new();
             for segment in stub.split('/') {
-                if segment.is_empty() {
+                if !is_plain_name(segment) {
                     return None;
                 }
                 path.push(segment);
@@ -766,6 +766,18 @@ impl DocumentAddress {
         }
         uri.to_file_path().ok().map(Self::System)
     }
+}
+
+/// Whether one vendored URI segment is a plain name: exactly one normal path
+/// component on this host, holding neither a separator nor a drive marker of any
+/// host. `.` and `..` would alias a stub ty interns under its own path, and a
+/// Windows prefix or root is a component ty's vendored paths refuse.
+fn is_plain_name(segment: &str) -> bool {
+    let mut components = Path::new(segment).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(name)), None) if name == segment
+    ) && !segment.contains(['\\', ':'])
 }
 
 /// The `file://` URI one absolute path spells, percent-escaping what RFC 3986
@@ -1126,10 +1138,39 @@ mod tests {
             DocumentAddress::parse(&uri),
             Some(DocumentAddress::Vendored(stub))
         );
-        assert_eq!(
-            DocumentAddress::parse("vendored://stdlib//builtins.pyi"),
-            None
-        );
+    }
+
+    /// A vendored URI whose segments are not plain names names no stub: `..` and `.`
+    /// would alias a stub ty resolves under another path, and a drive or a backslash
+    /// is a prefix or a separator on Windows. Each item request on one refuses as
+    /// unreadable and keeps the tree's database.
+    #[test]
+    fn test_a_vendored_uri_refuses_segments_that_are_not_plain_names() {
+        let directory = tempfile::tempdir().expect("fixture directory");
+        for uri in [
+            "vendored://stdlib/../stdlib/builtins.pyi",
+            "vendored://stdlib/./builtins.pyi",
+            "vendored://stdlib//builtins.pyi",
+            "vendored://C:/builtins.pyi",
+            "vendored://stdlib/C:builtins.pyi",
+            "vendored://stdlib\\builtins.pyi",
+        ] {
+            assert_eq!(DocumentAddress::parse(uri), None, "{uri}");
+            let item = serde_json::json!({
+                "name": "len",
+                "kind": lsp_types::SymbolKind::FUNCTION,
+                "uri": uri,
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                "selectionRange": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+            });
+            let reply = item_request("callHierarchy/outgoingCalls", &item, directory.path());
+            assert_eq!(reply["error"]["code"], INTERNAL_ERROR, "{uri}: {reply:#}");
+            assert_eq!(
+                reply["error"]["message"],
+                format!("unreadable document uri: {}", serde_json::json!(uri)),
+                "{uri}: {reply:#}"
+            );
+        }
     }
 
     #[test]
