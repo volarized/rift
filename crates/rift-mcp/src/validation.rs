@@ -5110,17 +5110,16 @@ async fn ensure_dependency_context_read(context: &IndexSupervisorContext) {
 
 /// Whether a context read for `pending` answers for `current`, which still awaits one.
 ///
-/// "Same" is one snapshot under one configuration: both publications hold the same
-/// [`ReadService`], so the same index, files and source policy, and their configuration
-/// fingerprints are equal, so the same `[dependencies]` table. The epoch is not compared:
-/// an observation that changed no file republishes the snapshot under a later epoch, and
-/// no input of the context moved with it. Any other publication may hold a manifest or a
-/// lockfile that changed after the read saw it, and the pending context names no input to
-/// tell by, so a context read for another snapshot is never published onto it.
+/// "Same" is one awaited read under one configuration: both snapshots await the same
+/// read (see [`ReadService::awaits_same_context_read`]), so every rebuild between them
+/// left the context inputs and the set of languages in the index as they were, and their
+/// configuration fingerprints are equal, so the same `[dependencies]` table. A source
+/// edit therefore keeps the read under way. A rebuild that touched a manifest, a
+/// lockfile or the set of languages, and every rescan, awaits a read of its own, so a
+/// context read for another one is never published onto it.
 fn awaits_same_context(current: &PublishedWorkspace, pending: &PublishedWorkspace) -> bool {
     current.preparation.is_none()
-        && current.reads.dependency_context_state() == DependencyContextState::Pending
-        && Arc::ptr_eq(&current.reads, &pending.reads)
+        && current.reads.awaits_same_context_read(&pending.reads)
         && current.configuration.fingerprint == pending.configuration.fingerprint
 }
 
@@ -11337,8 +11336,8 @@ pub(crate) mod tests {
 
     /// While the context read does not return, a full rescan that meets an added source
     /// file and a manifest edit publishes without a read of its own and stays pending.
-    /// The held read was made for a publication that is no longer current, so it is
-    /// dropped and the context is read again for the one that is.
+    /// A rescan awaits a read of its own, so the held read is dropped and the context is
+    /// read again for the rescanned publication.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_rebuild_publishes_while_the_dependency_context_read_is_held() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -11393,6 +11392,57 @@ pub(crate) mod tests {
         );
         assert!(known.epoch > pending.epoch);
         assert_eq!(reader.reads.load(Ordering::Acquire), 2);
+        Ok(())
+    }
+
+    /// While the context read does not return, a source edit rebuilds and publishes, and
+    /// the read under way goes on: the edit is no input of the context and adds no
+    /// language, so the read answers for the rebuilt publication too. One read runs in
+    /// all, and its context is published onto the rebuilt publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_source_edit_keeps_the_dependency_context_read_under_way() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        let (mut context, _invalidations) = initial_preparation_context(root)?;
+        let reader = HeldContextReader::install(&mut context);
+        pending_complete_publication(&context).await?;
+
+        fs::write(
+            root.join("lib.rs"),
+            "pub fn beacon() {}\npub fn extra() {}\n",
+        )?;
+        context
+            .validation
+            .observe_paths([ProjectPath::new("lib.rs")?])?;
+        let request = context.validation.take_pending();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            super::rebuild_workspace(&context, request, super::workspace_capture()),
+        )
+        .await
+        .map_err(|_| "the rebuild waited for the held dependency context read")??;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let rebuilt = Arc::clone(&context.published.read().await.current);
+        assert_eq!(
+            rebuilt.reads.dependency_context_state(),
+            rift_server::DependencyContextState::Pending
+        );
+        // The read keeps polling its cancellation check while held.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        reader.release();
+        let known = known_context_publication(&context).await?;
+        assert!(
+            std::ptr::eq(
+                known.reads.workspace_index(),
+                rebuilt.reads.workspace_index()
+            ),
+            "the context is published onto the rebuilt publication"
+        );
+        assert_eq!(declarations_named(&known, "extra")?, 1);
+        assert_eq!(reader.cancelled_reads.load(Ordering::Acquire), 0);
+        assert_eq!(reader.reads.load(Ordering::Acquire), 1, "one read in all");
         Ok(())
     }
 

@@ -70,6 +70,21 @@ pub enum DependencyContextState {
     Pending,
 }
 
+/// The identity of the one dependency context read a pending snapshot awaits.
+///
+/// Snapshots that hold the same identity await the same read: no change between them
+/// touched an input of the context or the set of languages it reads standard libraries
+/// for, so the context that read answers holds for each of them.
+#[derive(Debug, Clone)]
+struct AwaitedContextRead(Arc<()>);
+
+impl AwaitedContextRead {
+    /// A read no other snapshot awaits.
+    fn fresh() -> Self {
+        Self(Arc::new(()))
+    }
+}
+
 /// Immutable direct-filesystem workspace read service.
 #[derive(Debug)]
 pub struct ReadService {
@@ -90,8 +105,9 @@ pub struct ReadService {
     /// those files and shared across incremental rebuilds until one of them changes.
     /// Empty for a revision snapshot, which has no working tree to read.
     context: Arc<DependencyContext>,
-    /// Whether `context` is the one read for this snapshot's file set.
-    context_state: DependencyContextState,
+    /// The context read this snapshot awaits, or `None` when `context` is the one read
+    /// for its file set.
+    awaited_context: Option<AwaitedContextRead>,
     /// The accepted `[dependencies]` table: the configured packages, and whether the
     /// standard library version probes run.
     dependency_configuration: DependenciesConfiguration,
@@ -247,7 +263,7 @@ impl ReadService {
                 history,
                 source_policy: Some(Arc::new(source_policy)),
                 context,
-                context_state: DependencyContextState::Known,
+                awaited_context: None,
                 dependency_configuration: dependencies,
                 stored_history: OnceLock::new(),
             })
@@ -275,7 +291,7 @@ impl ReadService {
             history,
             source_policy,
             context,
-            context_state: DependencyContextState::Known,
+            awaited_context: None,
             dependency_configuration: dependencies,
             stored_history: OnceLock::new(),
         }
@@ -284,7 +300,7 @@ impl ReadService {
     /// The same snapshot with its dependency context marked as still being read.
     #[must_use]
     pub fn awaiting_dependency_context(mut self) -> Self {
-        self.context_state = DependencyContextState::Pending;
+        self.awaited_context = Some(AwaitedContextRead::fresh());
         self
     }
 
@@ -300,7 +316,7 @@ impl ReadService {
             history: self.history.clone(),
             source_policy: self.source_policy.clone(),
             context,
-            context_state: DependencyContextState::Known,
+            awaited_context: None,
             dependency_configuration: self.dependency_configuration.clone(),
             stored_history: self.carried_history(),
         }
@@ -309,7 +325,25 @@ impl ReadService {
     /// Whether this snapshot's dependency context is known or still being read.
     #[must_use]
     pub const fn dependency_context_state(&self) -> DependencyContextState {
-        self.context_state
+        if self.awaited_context.is_some() {
+            DependencyContextState::Pending
+        } else {
+            DependencyContextState::Known
+        }
+    }
+
+    /// Whether this snapshot and `other` both await one and the same dependency context
+    /// read, whose answer then holds for either.
+    ///
+    /// A rebuild keeps the read its base awaits when no changed path is a context input
+    /// and the set of languages in the index stays the same; any other rebuild, and every
+    /// rescan, awaits a read of its own.
+    #[must_use]
+    pub fn awaits_same_context_read(&self, other: &Self) -> bool {
+        match (&self.awaited_context, &other.awaited_context) {
+            (Some(own), Some(other)) => Arc::ptr_eq(&own.0, &other.0),
+            _ => false,
+        }
     }
 
     /// Reads dependency context through one compiled source policy, checking `cancelled`
@@ -621,9 +655,14 @@ impl ReadService {
                 span.record("outcome", "error");
             })?;
             let revisions = captured_revisions(&index);
-            // A snapshot that awaits its context keeps awaiting it: the read under way
-            // owns the version probes, and one that hangs must hold no rescan.
-            let context = if self.context_state == DependencyContextState::Pending {
+            // A snapshot that awaits its context keeps awaiting one: the read under way
+            // owns the version probes, and one that hangs must hold no rescan. A rescan
+            // may move any input, so it awaits a read of its own.
+            let awaited_context = self
+                .awaited_context
+                .as_ref()
+                .map(|_| AwaitedContextRead::fresh());
+            let context = if awaited_context.is_some() {
                 Arc::clone(&self.context)
             } else {
                 Arc::new(resolved_context(
@@ -643,7 +682,7 @@ impl ReadService {
                 history: self.history.clone(),
                 source_policy: Some(Arc::new(source_policy)),
                 context,
-                context_state: self.context_state,
+                awaited_context,
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
             })
@@ -695,11 +734,13 @@ impl ReadService {
                 })?;
             let revisions = captured_revisions(&index);
             let context = self.context_after(source_policy, changes, &index, cancelled)?;
-            let context_state = if Arc::ptr_eq(&context, &self.context) {
-                self.context_state
-            } else {
-                DependencyContextState::Known
-            };
+            let awaited_context = self.awaited_context.as_ref().map(|awaited| {
+                if self.awaits_unchanged_context(source_policy, changes, &index) {
+                    awaited.clone()
+                } else {
+                    AwaitedContextRead::fresh()
+                }
+            });
             span.record("files_count", index.file_count());
             span.record("tree_revision", revisions.wire_tree_revision());
             span.record("outcome", "ok");
@@ -710,7 +751,7 @@ impl ReadService {
                 history: self.history.clone(),
                 source_policy: self.source_policy.clone(),
                 context,
-                context_state,
+                awaited_context,
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
             })
@@ -736,9 +777,7 @@ impl ReadService {
         index: &WorkspaceIndex,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Arc<DependencyContext>, RiftError> {
-        if self.context_state == DependencyContextState::Pending
-            || self.dependency_context_outlives(changes, index)
-        {
+        if self.awaited_context.is_some() || self.dependency_context_outlives(changes, index) {
             return Ok(Arc::clone(&self.context));
         }
         let context = resolved_context(
@@ -794,6 +833,50 @@ impl ReadService {
                     crate::dependency::ResolutionPolicy::from(&self.dependency_configuration),
                 ),
             )
+    }
+
+    /// Whether the read this pending snapshot awaits still answers for the snapshot
+    /// `changes` leads to, whose index is `rebuilt`: no changed path is a context input,
+    /// and no change adds the first path of a language with a standard library or removes
+    /// its last one, judged from this index and `rebuilt`.
+    ///
+    /// The pending context names no input or library yet, so the judgment rests on the
+    /// paths and indexes alone. Each library a change names is looked up in one pass over
+    /// the index it must be found in, and a rebuild that only modifies non-input paths
+    /// reads no index.
+    fn awaits_unchanged_context(
+        &self,
+        source_policy: &WorkspaceSourcePolicy,
+        changes: &PathChanges,
+        rebuilt: &WorkspaceIndex,
+    ) -> bool {
+        if changes
+            .paths()
+            .any(|path| rift_dependency::is_context_input(&project_path(path)))
+        {
+            return false;
+        }
+        let libraries_of = |wanted: PathChange| -> BTreeSet<StandardLibrary> {
+            changes
+                .iter()
+                .filter(|(_, change)| *change == wanted)
+                .filter_map(|(path, _)| path_library(source_policy, path.as_str()))
+                .collect()
+        };
+        let present_in = |libraries: BTreeSet<StandardLibrary>, index: &WorkspaceIndex| {
+            let mut missing = libraries;
+            for file in index.files() {
+                if missing.is_empty() {
+                    break;
+                }
+                if let Some(library) = path_library(source_policy, file.path().as_str()) {
+                    missing.remove(&library);
+                }
+            }
+            missing.is_empty()
+        };
+        present_in(libraries_of(PathChange::Added), &self.index)
+            && present_in(libraries_of(PathChange::Removed), rebuilt)
     }
 
     /// Whether `changes` adds the first visible path of a language whose standard
@@ -946,7 +1029,7 @@ impl ReadService {
             history,
             source_policy: None,
             context: Arc::new(DependencyContext::default()),
-            context_state: DependencyContextState::Known,
+            awaited_context: None,
             dependency_configuration: DependenciesConfiguration::default(),
             stored_history: OnceLock::new(),
         })
@@ -3594,6 +3677,109 @@ pub(crate) mod tests {
         assert_eq!(
             rescanned.dependency_context_state(),
             DependencyContextState::Pending
+        );
+        Ok(())
+    }
+
+    /// A rebuild of a pending snapshot awaits the same read as its base while no changed
+    /// path is a context input and the set of languages in the index stays the same: a
+    /// source edit or a further file of a present language keeps it. A manifest, a
+    /// lockfile, a first path of another language, the removal of a language's last path,
+    /// and a full rescan await a read of their own.
+    #[test]
+    fn a_pending_rebuild_keeps_the_awaited_read_while_no_context_input_moves() -> TestResult {
+        let (directory, service) = beacon_fixture()?;
+        assert!(!service.awaits_same_context_read(&service));
+        let pending = service.awaiting_dependency_context();
+        assert!(pending.awaits_same_context_read(&pending));
+        let digests = |paths: &[(&str, &[u8])]| {
+            rift_index::WorkspaceDigests::new(paths.iter().map(|(path, bytes)| {
+                (
+                    rift_core::ProjectPath::new(*path).expect("fixture path"),
+                    rift_index::FileDigest::of(bytes),
+                )
+            }))
+        };
+        let source: &[u8] = b"pub fn beacon() {}\n";
+        let edited: &[u8] = b"pub fn beacon() {}\npub fn signal() {}\n";
+        let other: &[u8] = b"pub fn other() {}\n";
+        let tool: &[u8] = b"print('probe')\n";
+        let manifest: &[u8] =
+            b"[package]\nname = \"beacon\"\nversion = \"1.0.1\"\n[lib]\npath = \"src/lib.rs\"\n";
+        let lockfile: &[u8] = b"version = 4\n";
+        fs::write(directory.path().join("src/lib.rs"), edited)?;
+        fs::write(directory.path().join("src/other.rs"), other)?;
+        fs::write(directory.path().join("tool.py"), tool)?;
+        fs::write(directory.path().join("Cargo.toml"), manifest)?;
+        fs::write(directory.path().join("Cargo.lock"), lockfile)?;
+        let rebuilt = |before: &[(&str, &[u8])], after: &[(&str, &[u8])]| {
+            pending.rebuilt(&rift_index::PathChanges::between(
+                &digests(before),
+                &digests(after),
+            ))
+        };
+
+        for (case, before, after, keeps) in [
+            (
+                "a source edit",
+                &[("src/lib.rs", source)][..],
+                &[("src/lib.rs", edited)][..],
+                true,
+            ),
+            (
+                "a further Rust file",
+                &[][..],
+                &[("src/other.rs", other)][..],
+                true,
+            ),
+            (
+                "a manifest edit",
+                &[("Cargo.toml", source)][..],
+                &[("Cargo.toml", manifest)][..],
+                false,
+            ),
+            (
+                "a lockfile",
+                &[][..],
+                &[("Cargo.lock", lockfile)][..],
+                false,
+            ),
+            (
+                "a first Python path",
+                &[][..],
+                &[("tool.py", tool)][..],
+                false,
+            ),
+        ] {
+            let rebuilt = rebuilt(before, after)?;
+            assert_eq!(
+                rebuilt.dependency_context_state(),
+                DependencyContextState::Pending,
+                "{case}"
+            );
+            assert_eq!(rebuilt.awaits_same_context_read(&pending), keeps, "{case}");
+        }
+
+        fs::remove_file(directory.path().join("src/lib.rs"))?;
+        let removed = rebuilt(&[("src/lib.rs", source)], &[])?;
+        assert!(
+            !removed.awaits_same_context_read(&pending),
+            "the removal of the last Rust path"
+        );
+
+        let rescanned = pending.rescanned(
+            directory.path(),
+            &SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            &rift_core::LanguageFileSelections::default(),
+        )?;
+        assert_eq!(
+            rescanned.dependency_context_state(),
+            DependencyContextState::Pending
+        );
+        assert!(
+            !rescanned.awaits_same_context_read(&pending),
+            "a full rescan"
         );
         Ok(())
     }
