@@ -11080,7 +11080,7 @@ done
         let handed = super::maintenance::hand_current(
             &server.published,
             &lane,
-            crate::validation::LexicalWrite::Refresh,
+            (crate::validation::LexicalWrite::Refresh, &Arc::default()),
             &tokio_util::sync::CancellationToken::new(),
         )
         .await?;
@@ -11113,7 +11113,7 @@ done
         let refused = super::maintenance::hand_current(
             &server.published,
             &lane,
-            crate::validation::LexicalWrite::Refresh,
+            (crate::validation::LexicalWrite::Refresh, &Arc::default()),
             &tokio_util::sync::CancellationToken::new(),
         )
         .await

@@ -1328,3 +1328,102 @@ fn content_openers_of_a_fresh_wal_file_wait_out_a_slow_concurrent_opener() -> Te
     assert_eq!(opened.len(), openers);
     Ok(())
 }
+
+#[test]
+fn a_publication_counts_each_written_path_before_its_transaction_commits() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let (a, b, gone) = (
+        ProjectPath::new("a.rs")?,
+        ProjectPath::new("b.rs")?,
+        ProjectPath::new("gone.rs")?,
+    );
+    let first =
+        published(view(tmp.path(), "p")?.publish(None, None, "first", None, &[put(&gone, "x")])?);
+    // Four files under four steps: the row step alone moves one file once it finishes.
+    let files = std::sync::Arc::new(crate::FileProgress::over(4));
+    let counting =
+        view(tmp.path(), "p")?.with_files(std::sync::Arc::clone(&files), crate::WriteStep::Rows);
+    let changes = [
+        put(&a, "a"),
+        put(&b, "b"),
+        GenerationChange {
+            path: &gone,
+            file: None,
+        },
+    ];
+    let mut inside = None;
+    published(counting.publish_with(
+        Some(first.id),
+        Some(first.id),
+        "second",
+        None,
+        &changes,
+        |_, _| {
+            inside = Some(files.read());
+            Ok(())
+        },
+    )?);
+    assert_eq!(
+        inside,
+        Some((1, 4)),
+        "each written path counts inside the transaction"
+    );
+    let again = std::sync::Arc::new(crate::FileProgress::over(4));
+    let second = view(tmp.path(), "p")?
+        .head()?
+        .ok_or("the second publication is the head")?;
+    view(tmp.path(), "p")?
+        .with_files(std::sync::Arc::clone(&again), crate::WriteStep::Rows)
+        .publish_with(
+            Some(second.id),
+            Some(first.id),
+            "second",
+            None,
+            &changes,
+            |_, _| Ok(()),
+        )?;
+    assert_eq!(
+        again.read(),
+        (1, 4),
+        "a publication already current writes no row and finishes its step"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_workspace_publication_finishes_its_artifact_and_row_steps() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    std::fs::write(root.join("lib.rs"), "pub fn amber() {}\n")?;
+    std::fs::write(root.join("notes.md"), "# Notes\n")?;
+    commit_all(root, "base");
+    let visibility = SourceVisibility::default();
+    let index = crate::WorkspaceIndex::build(
+        root,
+        crate::WorkspaceIndexLimits::default(),
+        &visibility,
+        &TextFileInclusion::default(),
+    )?;
+    let files = std::sync::Arc::new(crate::FileProgress::over(index.repository_file_count()));
+    index.publish_repository_generation_on(
+        "p",
+        (
+            super::RepositoryLexicalBounds {
+                unit_bytes_max: 65_536,
+                units_max: u32::MAX,
+            },
+            None,
+        ),
+        false,
+        None,
+        (&visibility, 1),
+        (&files, &|| false),
+    )?;
+    // Two of the four steps ran over every file: half of each file is written.
+    let (done, total) = files.read();
+    assert!(total >= 2, "{total}");
+    assert_eq!(done, total / 2);
+    Ok(())
+}
