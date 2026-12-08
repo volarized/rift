@@ -342,6 +342,18 @@ mod tests {
     use rift_history::fixture::{commit_all, git, init};
     use rift_protocol::identity::SymbolNamespace;
 
+    /// Moves the modification time of each of `files` below `root` a minute back, so the
+    /// Git index the next commit writes is never racy and each clean file names its blob.
+    fn settle(root: &std::path::Path, files: &[&str]) -> std::io::Result<()> {
+        for file in files {
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(file))?
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn history_fill_finds_a_declaration_a_later_commit_removed()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -355,10 +367,12 @@ mod tests {
             "pub fn vanished_beacon() {}\npub fn kept_steady() {}\n",
         )?;
         std::fs::write(root.join("other.rs"), "pub fn untouched() {}\n")?;
+        settle(root, &["lib.rs", "other.rs"])?;
         commit_all(root, "base");
         let repo = Repository::open(root)?;
         let base = repo.resolve("HEAD")?.commit_id();
         std::fs::write(root.join("lib.rs"), "pub fn kept_steady() {}\n")?;
+        settle(root, &["lib.rs"])?;
         commit_all(root, "remove beacon");
         let visibility = SourceVisibility::default();
         let index = WorkspaceIndex::build(
@@ -384,14 +398,14 @@ mod tests {
             .repository_view(&SymbolNamespace::Local, "policy")?
             .expect("versioned root");
         let query = ParsedQuery::parse("vanished_beacon")?;
-        // The checkout keys its files by its own read, not by blob, so the served versions
-        // of other.rs and lib.rs are filled too; search leaves their identities out.
+        // Settled files are clean under Git's racy rule, so the checkout names their blobs
+        // and only the removed version of lib.rs is filled.
         let fill = index.fill_commit_history(&view, (65_536, None), &|| false)?;
         assert_eq!(
             fill,
             HistoryFill {
                 commits: 2,
-                paths: 3
+                paths: 1
             }
         );
         let read = view
