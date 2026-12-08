@@ -801,6 +801,218 @@ fn an_entry_imported_typescript_augmentation_stays_public() {
 }
 
 #[test]
+fn augmentation_1715_every_export_condition_is_a_root() {
+    for (exports, first, second) in [
+        (
+            r#"{".":{"import":{"types":"./esm.d.ts"},"require":{"types":"./cjs.d.ts"}}}"#,
+            "esm.d.ts",
+            "cjs.d.ts",
+        ),
+        (
+            r#"{"./*":{"import":{"types":"./esm/*.d.ts"},"require":{"types":"./cjs/*.d.ts"}}}"#,
+            "esm/sub.d.ts",
+            "cjs/sub.d.ts",
+        ),
+        (
+            r#"{"./*":{"import":{"types":"./esm.d.ts"},"require":{"types":"./cjs.d.ts"}}}"#,
+            "esm.d.ts",
+            "cjs.d.ts",
+        ),
+        (
+            r#"{"./sub":{"browser":{"types":"./esm.d.ts"},"default":"./cjs.d.ts"}}"#,
+            "esm.d.ts",
+            "cjs.d.ts",
+        ),
+        (
+            r#"{"./sub":{"browser":{"types":"./esm.d.ts"},"default":"./cjs.d.ts"}}"#,
+            "cjs.d.ts",
+            "esm.d.ts",
+        ),
+    ] {
+        let manifest = format!(r#"{{"name":"beacon","version":"1.0.0","exports":{exports}}}"#);
+        let found = analyze(
+            &manifest,
+            &[
+                (first, "export {};\n"),
+                (second, "import './augmentation';\n"),
+                (
+                    "augmentation.d.ts",
+                    "export {}; declare module 'beacon/sub' { interface X {} }\n",
+                ),
+                (
+                    "cjs/augmentation.d.ts",
+                    "export {}; declare module 'beacon/sub' { interface X {} }\n",
+                ),
+            ],
+        );
+        let augmentation = if second.contains('/') {
+            "cjs/augmentation.d.ts"
+        } else {
+            "augmentation.d.ts"
+        };
+        assert_eq!(
+            public(&found, &["beacon/sub", "X"], augmentation),
+            Some(true),
+            "{manifest}"
+        );
+    }
+}
+
+#[test]
+fn augmentation_1715_reference_paths_are_edges() {
+    for directive in [
+        "/// <reference path=\"bridge.d.ts\" />\n",
+        "/// <reference path = 'bridge.d.ts'/>\n",
+    ] {
+        let found = analyze(
+            r#"{"name":"beacon","version":"1.0.0","exports":{".":"./index.d.ts"}}"#,
+            &[
+                ("index.d.ts", directive),
+                (
+                    "bridge.d.ts",
+                    "/// <reference path=\"./index.d.ts\" />\n/// <reference path=\"./augmentation.d.ts\" />\n",
+                ),
+                (
+                    "augmentation.d.ts",
+                    "export {}; declare module 'beacon/sub' { interface X {} }\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            public(&found, &["beacon/sub", "X"], "augmentation.d.ts"),
+            Some(true),
+            "{directive}"
+        );
+    }
+}
+
+#[test]
+fn augmentation_1715_reference_paths_require_leading_comments() {
+    for source in [
+        "export {};\n/// <reference path=\"augmentation.d.ts\" />\n",
+        "const text = '/// <reference path=\"augmentation.d.ts\" />';\nexport {};\n",
+        "/* /// <reference path=\"augmentation.d.ts\" /> */\nexport {};\n",
+        "/// <reference path=\"../augmentation.d.ts\" />\n",
+    ] {
+        let found = analyze(
+            r#"{"name":"beacon","version":"1.0.0","exports":"./index.d.ts"}"#,
+            &[
+                ("index.d.ts", source),
+                (
+                    "augmentation.d.ts",
+                    "export {}; declare module 'beacon/sub' { interface X {} }",
+                ),
+            ],
+        );
+        assert_eq!(
+            public(&found, &["beacon/sub", "X"], "augmentation.d.ts"),
+            Some(false),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn augmentation_1715_types_versions_with_exports_are_roots() {
+    for (mapping, entry) in [
+        (r#"{"*":["ts5.6/*"]}"#, "ts5.6/index.d.ts"),
+        (
+            r#"{"feature":["ts5.6/feature.d.ts"]}"#,
+            "ts5.6/feature.d.ts",
+        ),
+        (
+            r#"{"*":["ts5.6/fixed.d.ts"],"index.d.ts":["ts5.6/special.d.ts"]}"#,
+            "ts5.6/fixed.d.ts",
+        ),
+    ] {
+        let manifest = format!(
+            r#"{{"name":"beacon","version":"1.0.0","exports":{{".":{{"types":"./modern.d.ts"}}}},"types":"index.d.ts","typesVersions":{{"<=5.6":{mapping}}}}}"#
+        );
+        let found = analyze(
+            &manifest,
+            &[
+                ("modern.d.ts", "export {};\n"),
+                (entry, "import './augmentation';\n"),
+                (
+                    "ts5.6/augmentation.d.ts",
+                    "export {}; declare module 'beacon/sub' { interface X {} }\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            public(&found, &["beacon/sub", "X"], "ts5.6/augmentation.d.ts"),
+            Some(true),
+            "{manifest}"
+        );
+    }
+}
+
+#[test]
+fn augmentation_1715_observation_filtered_entries_are_roots() {
+    use super::fixture;
+    use crate::{ExactPackageInput, ExactPackageLimits, ModuleObservation, PackageSource};
+    use rift_core::ProjectPath;
+    let mut package = fixture::identity();
+    package.manager = "npm".to_owned();
+    package.registry = "registry.npmjs.org".to_owned();
+    let owner = package.namespace().expect("owner");
+    let origin = fixture::origin(&package);
+    let texts = [
+        (
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","exports":{".":{"import":{"types":"./static.d.ts","default":"./entry.js"},"require":{"types":"./observed.d.ts","default":"./entry.cjs"}}}}"#,
+        ),
+        (
+            "static.d.ts",
+            "import './augmentation'; export declare function load(): void;",
+        ),
+        ("observed.d.ts", "export declare function load(): void;"),
+        ("entry.js", "export function load() {}"),
+        ("entry.cjs", "exports.load = function () {};"),
+        (
+            "augmentation.d.ts",
+            "export {}; declare module 'beacon/sub' { interface X {} }",
+        ),
+    ];
+    let paths = texts
+        .iter()
+        .map(|(path, _)| ProjectPath::new(*path).expect("path"))
+        .collect::<Vec<_>>();
+    let sources = paths
+        .iter()
+        .zip(texts)
+        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .collect::<Vec<_>>();
+    let declarations = [sources[2]];
+    let conditions = [
+        rift_syntax::EcmaScriptPackageCondition::Node.as_str(),
+        rift_syntax::EcmaScriptPackageCondition::Require.as_str(),
+    ];
+    let observations = [ModuleObservation::new(
+        "beacon",
+        sources[4],
+        &declarations,
+        &conditions,
+    )];
+    let language = rift_syntax::ShippedLanguage::JavaScript.language();
+    let input = ExactPackageInput::new(
+        &owner,
+        &language,
+        &origin,
+        &sources,
+        ExactPackageLimits::new(20, 16384),
+    )
+    .expect("input")
+    .with_modules(&observations)
+    .expect("observations");
+    let found = super::PackageAnalyzer::analyze(input, 1).expect("analysis");
+    assert_eq!(
+        public(&found, &["beacon/sub", "X"], "augmentation.d.ts"),
+        Some(true)
+    );
+}
+
+#[test]
 fn unreached_typescript_ambient_scripts_keep_their_public_declarations() {
     for manifest in [
         r#"{"name":"beacon","version":"1.0.0","types":"index.d.ts"}"#,

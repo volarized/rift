@@ -236,6 +236,22 @@ impl<'input> PackageFiles<'input> {
             .flatten()
     }
 
+    /// A reference-path directive names an exact file relative to its containing file.
+    pub(super) fn reference_path(
+        &self,
+        from: &ProjectPath,
+        reference: &str,
+    ) -> Option<ProjectPath> {
+        let folder = from
+            .as_str()
+            .rsplit_once('/')
+            .map_or("", |(folder, _)| folder);
+        let path = folder_path(folder, reference)?;
+        (self.presence(&path) == Presence::File)
+            .then(|| ProjectPath::new(path).ok())
+            .flatten()
+    }
+
     /// Resolves a captured runtime file at a written relative specifier. A `CommonJS`
     /// extensionless request can name a single captured JavaScript file or its directory index.
     pub(super) fn relative_runtime(
@@ -354,6 +370,60 @@ impl<'input> PackageFiles<'input> {
                 }
             })
             .collect()
+    }
+
+    /// Each versioned subpath can be imported even when exports is not consulted.
+    pub(super) fn versioned_type_roots(&self, metadata: &PackageMetadata) -> BTreeSet<ProjectPath> {
+        let mut requests = BTreeSet::new();
+        let mut roots = BTreeSet::new();
+        if let Some(versions) = metadata
+            .types_versions
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+        {
+            for mappings in versions.values().filter_map(serde_json::Value::as_object) {
+                for (key, targets) in mappings {
+                    if !key.contains('*') {
+                        requests.insert(key.clone());
+                        continue;
+                    }
+                    for target in targets
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(serde_json::Value::as_str)
+                    {
+                        let target = target.strip_prefix("./").unwrap_or(target);
+                        if !target.contains('*') {
+                            let candidates = targets
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(serde_json::Value::as_str)
+                                .filter(|target| !target.contains('*'))
+                                .filter_map(types_candidates)
+                                .flatten();
+                            if let Entry::File(path) = self.first(candidates) {
+                                roots.insert(path);
+                            }
+                            break;
+                        }
+                        for path in self.paths() {
+                            if let Some(capture) = super::target_pattern_match(target, path) {
+                                requests.insert(key.replace('*', capture));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        roots.extend(
+            requests
+                .into_iter()
+                .filter_map(|path| ProjectPath::new(path).ok())
+                .flat_map(|entry| self.versioned_types(metadata, &entry)),
+        );
+        roots
     }
 
     /// The TypeScript entry before compiler-version redirects.

@@ -7,8 +7,8 @@ use super::{
     observations, prepare_anchors, selected_source_is_valid,
 };
 use crate::static_resolution::is_declaration_file;
-use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::ScopedIdentityAnchors;
+use rift_syntax::{EcmaScriptDirective, EcmaScriptLanguage};
 use serde::Deserialize;
 
 mod private_imports;
@@ -143,7 +143,7 @@ fn ambient_roots(file: &SelectedFile<'_>) -> BTreeSet<String> {
         .collect()
 }
 
-/// Only imports and re-exports rooted in package entries load module augmentations.
+/// Imports, re-exports and reference paths rooted in package entries load augmentations.
 /// Script-level ambient modules do not depend on this walk.
 fn entry_imported_modules(
     files: &PackageFiles<'_>,
@@ -166,9 +166,12 @@ fn entry_imported_modules(
         .filter(|(language, _)| *language == EcmaScriptLanguage::TypeScript.as_str())
         .map(|(_, path)| path.clone())
         .collect::<Vec<_>>();
-    if metadata.exports.is_none()
-        && let Entry::File(path) = files.unversioned_types(metadata)
-    {
+    if let Some(exports) = &metadata.exports {
+        pending.extend(export_roots(files, exports));
+    }
+    // Resolution modes that do not read exports still apply typesVersions.
+    pending.extend(files.versioned_type_roots(metadata));
+    if let Entry::File(path) = files.unversioned_types(metadata) {
         pending.extend(files.versioned_types(metadata, &path));
         pending.push(path);
     }
@@ -180,12 +183,127 @@ fn entry_imported_modules(
         if !reached.insert(path) {
             continue;
         }
+        pending.extend(
+            reference_paths(file)
+                .filter_map(|reference| files.reference_path(file.path, reference)),
+        );
         pending.extend(module_specifiers(file).filter_map(|range| {
             let specifier = observations::literal_module_name(file.source, range)?;
             files.relative_type_module(file.path, &specifier)
         }));
     }
     reached
+}
+
+/// Reachability is independent of the single file chosen to hold a module identity.
+fn export_roots(files: &PackageFiles<'_>, exports: &Exports) -> BTreeSet<ProjectPath> {
+    let mut roots = BTreeSet::new();
+    let mut add = |path: &str| {
+        if !super::export_subpath_is_valid(path) {
+            return;
+        }
+        if let Ok(path) = ProjectPath::new(path) {
+            roots.insert(path);
+        }
+        roots.extend(files.runtime_declaration(path));
+    };
+    let Exports::Subpaths(routes) = exports else {
+        if let Exports::Direct(path) = exports
+            && let Some(path) = path.strip_prefix("./")
+        {
+            add(path);
+        }
+        return roots;
+    };
+    for (key, target) in &routes.0 {
+        if key != "."
+            && !key
+                .strip_prefix("./")
+                .is_some_and(|path| super::export_subpath_is_valid(&path.replace('*', "pattern")))
+        {
+            continue;
+        }
+        let mut pending = vec![target];
+        while let Some(next) = pending.pop() {
+            match next {
+                super::ExportTarget::Direct(path) => {
+                    let Some(relative) = path.strip_prefix("./") else {
+                        continue;
+                    };
+                    if !relative.contains('*') {
+                        add(relative);
+                    } else if key.contains('*') && relative.contains('*') {
+                        for path in files.paths() {
+                            let Some(capture) = super::target_pattern_match(relative, path) else {
+                                continue;
+                            };
+                            let subpath = key.replace('*', capture);
+                            if exports
+                                .subpath_claim(&subpath)
+                                .is_some_and(|(claimed, _)| std::ptr::eq(claimed, target))
+                            {
+                                add(path);
+                            }
+                        }
+                    }
+                }
+                super::ExportTarget::Conditions(conditions) => {
+                    pending.extend(conditions.0.iter().map(|(_, target)| target));
+                }
+                super::ExportTarget::Alternatives(targets) => pending.extend(targets),
+                super::ExportTarget::Unresolved(_) => {}
+            }
+        }
+    }
+    roots
+}
+
+/// TypeScript processes directives only in the leading comment section of a file.
+fn reference_paths<'a>(file: &'a SelectedFile<'_>) -> impl Iterator<Item = &'a str> {
+    let mut leading = file.source.trim_start_matches('\u{feff}');
+    std::iter::from_fn(move || {
+        loop {
+            leading = leading.trim_start();
+            if leading.starts_with("//") {
+                let (comment, rest) = leading.split_once('\n').unwrap_or((leading, ""));
+                leading = rest;
+                if let Some(path) = reference_path(comment) {
+                    return Some(path);
+                }
+            } else {
+                let block = leading.strip_prefix("/*")?;
+                let (_, rest) = block.split_once("*/")?;
+                leading = rest;
+            }
+        }
+    })
+}
+
+fn reference_path(comment: &str) -> Option<&str> {
+    let directive = comment.strip_prefix("///")?.trim().strip_prefix('<')?;
+    let attributes = directive.strip_prefix(EcmaScriptDirective::Reference.as_str())?;
+    if !attributes.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut attributes = attributes.trim().strip_suffix("/>")?.trim();
+    let mut path = None;
+    while !attributes.is_empty() {
+        let (name, value) = attributes.split_once('=')?;
+        let value = value.trim_start();
+        let quote = value
+            .chars()
+            .next()
+            .filter(|quote| matches!(quote, '\'' | '"'))?;
+        let (value, rest) = value.get(1..)?.split_once(quote)?;
+        if EcmaScriptDirective::Path.matches(name.trim()) && path.replace(value).is_some() {
+            return None;
+        }
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        attributes = rest.trim_start();
+    }
+    path
 }
 
 /// Places checked file-local scopes without obscuring a separate module binding.

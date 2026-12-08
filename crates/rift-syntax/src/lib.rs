@@ -44,9 +44,10 @@ pub use document::{
     SyntaxOrigin, SyntaxPlace, SyntaxSymbol,
 };
 pub use ecmascript::{
-    CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, EcmaScriptDocTag,
-    EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind,
-    EcmaScriptSyntheticKind, EcmaScriptToken, EcmaScriptWellKnownName, syntax_cache_path_mode,
+    CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, EcmaScriptDirective,
+    EcmaScriptDocTag, EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind,
+    EcmaScriptPackageCondition, EcmaScriptSymbolKind, EcmaScriptSyntheticKind, EcmaScriptToken,
+    EcmaScriptWellKnownName, syntax_cache_path_mode,
 };
 pub use html::HtmlSyntaxProvider;
 pub use javascript::JavaScriptSyntaxProvider;

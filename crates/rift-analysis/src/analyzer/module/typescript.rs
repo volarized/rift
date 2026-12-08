@@ -8,8 +8,8 @@ use rift_core::ProjectPath;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, EcmaScriptLanguage, LogicalDeclaration, ScopedIdentityAnchors, SyntaxExportBinding,
-    SyntaxExportKind, SyntaxFacts, SyntaxSymbol,
+    ByteRange, EcmaScriptLanguage, EcmaScriptPackageCondition, LogicalDeclaration,
+    ScopedIdentityAnchors, SyntaxExportBinding, SyntaxExportKind, SyntaxFacts, SyntaxSymbol,
 };
 use serde::{Deserialize, Deserializer, de};
 
@@ -1616,9 +1616,9 @@ impl Exports {
 }
 
 /// The condition naming declared types, which a TypeScript consumer alone selects.
-const TYPES_CONDITION: &str = "types";
+const TYPES_CONDITION: &str = EcmaScriptPackageCondition::Types.as_str();
 /// The condition every consumer selects.
-const DEFAULT_CONDITION: &str = "default";
+const DEFAULT_CONDITION: &str = EcmaScriptPackageCondition::Default.as_str();
 /// How a static consumer loads a module. Node matches exactly one of `import` and `require`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Loader {
@@ -1630,10 +1630,40 @@ enum Loader {
 /// community and bundler conditions match none: no static consumer enables them.
 fn consumer_conditions(language: &str, loader: Loader) -> &'static [&'static str] {
     match (language, loader) {
-        ("typescript", Loader::Module) => &["node", "import"],
-        ("typescript", Loader::CommonJs) => &["node", "require"],
-        (_, Loader::Module) => &["node", "import", "module-sync"],
-        (_, Loader::CommonJs) => &["node", "require", "module-sync"],
+        ("typescript", Loader::Module) => {
+            const {
+                &[
+                    EcmaScriptPackageCondition::Node.as_str(),
+                    EcmaScriptPackageCondition::Import.as_str(),
+                ]
+            }
+        }
+        ("typescript", Loader::CommonJs) => {
+            const {
+                &[
+                    EcmaScriptPackageCondition::Node.as_str(),
+                    EcmaScriptPackageCondition::Require.as_str(),
+                ]
+            }
+        }
+        (_, Loader::Module) => {
+            const {
+                &[
+                    EcmaScriptPackageCondition::Node.as_str(),
+                    EcmaScriptPackageCondition::Import.as_str(),
+                    EcmaScriptPackageCondition::ModuleSync.as_str(),
+                ]
+            }
+        }
+        (_, Loader::CommonJs) => {
+            const {
+                &[
+                    EcmaScriptPackageCondition::Node.as_str(),
+                    EcmaScriptPackageCondition::Require.as_str(),
+                    EcmaScriptPackageCondition::ModuleSync.as_str(),
+                ]
+            }
+        }
     }
 }
 
@@ -1761,7 +1791,7 @@ impl ExportTarget {
             Self::Conditions(conditions) => {
                 let mut matched = false;
                 for (name, target) in &conditions.0 {
-                    if name.starts_with("types@") {
+                    if name.starts_with(EcmaScriptPackageCondition::VersionedTypes.as_str()) {
                         return false;
                     }
                     if name == DEFAULT_CONDITION
@@ -1857,7 +1887,7 @@ impl ExportTarget {
         };
         for (name, target) in &conditions.0 {
             // A compiler version decides this selector, and no version is captured.
-            if name.starts_with("types@") {
+            if name.starts_with(EcmaScriptPackageCondition::VersionedTypes.as_str()) {
                 if types {
                     return SelectedTarget::Refused;
                 }
