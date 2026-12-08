@@ -241,10 +241,11 @@ const REPLACED_AT: &str = "SELECT min(n.position) FROM repo_paths q
 
 static HISTORY_QUERY: OnceLock<String> = OnceLock::new();
 
-/// The history query. Matching rows are scored by the history index alone. A row whose
-/// identity the served tree holds is dropped: the served file at the row's path is found
-/// by key among the served generation and its parents, so no tree is scanned. The newest
-/// row of each identity stands for it, and the best `?4` rows are returned.
+/// The history query. Matching rows are scored by the history index alone, and the newest
+/// row of each identity stands for it. The served check then runs once per identity: the
+/// served file of each matched path is found through the path index, so no tree is
+/// scanned, and a query that matches no history row reads nothing else. The best `?4`
+/// rows are returned.
 fn history_query() -> String {
     let weights = crate::lexical::rank_weights();
     let mut sql = format!(
@@ -270,16 +271,25 @@ fn history_query() -> String {
             WHERE repo_history_fts MATCH ?2 AND d.id=repo_history_fts.rowid
             AND v.id=d.version AND (?3 IS NULL OR v.path=?3)
             AND c.generation=v.generation AND c.scope={SCOPE}
-            AND NOT EXISTS(SELECT 1 FROM repo_lexical_documents s
-                WHERE s.identity=d.identity AND s.projection=(
-                    SELECT p.lexical FROM ancestors a
-                    JOIN repo_paths p ON p.generation=a.id AND p.path=v.path
-                    ORDER BY a.depth LIMIT 1))
-        ), newest AS (
-            SELECT *,row_number() OVER (PARTITION BY identity ORDER BY position DESC) AS ordinal
-            FROM matched
+        ), newest AS MATERIALIZED (
+            SELECT * FROM (
+                SELECT *,row_number() OVER (PARTITION BY identity ORDER BY position DESC) AS ordinal
+                FROM matched
+            ) WHERE ordinal=1
+        ), served AS MATERIALIZED (
+            SELECT path,lexical FROM (
+                SELECT p.path,p.lexical,
+                    row_number() OVER (PARTITION BY p.path ORDER BY a.depth) AS nearest
+                FROM (SELECT DISTINCT path FROM newest) n
+                JOIN repo_paths p ON p.path=n.path
+                JOIN ancestors a ON a.id=p.generation
+            ) WHERE nearest=1 AND lexical IS NOT NULL
         )
-        SELECT * FROM newest WHERE ordinal=1 ORDER BY rank,identity LIMIT ?4"
+        SELECT n.* FROM newest n WHERE NOT EXISTS(
+            SELECT 1 FROM served s
+            JOIN repo_lexical_documents c ON c.projection=s.lexical AND c.identity=n.identity
+            WHERE s.path=n.path)
+        ORDER BY n.rank,n.identity LIMIT ?4"
     );
     sql
 }
