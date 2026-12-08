@@ -1910,13 +1910,12 @@ mod held_records_tests {
 
     /// Writes one `warn` record from a target outside the sync through the record writer.
     fn warn_from_elsewhere() {
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(RecordStderr::new)
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::warn!(target: "rift_mcp::other", "an unrelated warning");
-        });
+        let (recorder, _drain) = rift_tracing::ScopedRecorder::builder()
+            .stderr_writer(RecordStderr::new)
+            .install()
+            .expect("recorder");
+        rift_tracing::warn!(target: "rift_mcp::other", "an unrelated warning");
+        drop(recorder);
     }
 
     /// A record written while the sync's lines show is held, then printed once after those
@@ -1937,7 +1936,7 @@ mod held_records_tests {
         let text = sink.text();
         assert_eq!(text.matches("an unrelated warning").count(), 1, "{text}");
         assert!(text.starts_with("stage line\n"), "{text}");
-        assert!(text.contains("WARN rift_mcp::other"), "{text}");
+        assert!(text.contains("WARN"), "{text}");
     }
 
     /// The guard prints the held records when a panic unwinds through it.

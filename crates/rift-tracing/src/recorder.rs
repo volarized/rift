@@ -38,7 +38,9 @@ use crate::flight::{FlightLayer, FlightTable, observe_active};
 use crate::measurement::monotonic_now;
 use crate::metrics::ObservationGuard;
 use crate::otlp::{self, ExportShutdownError, OtlpExport, SDK_TARGET};
+use crate::render::LevelColor;
 use crate::runtime::{LogFilterError, capture_layer, parsed_filter};
+use crate::stderr::StderrLines;
 
 pub use self::metrics::{MetricSeries, MetricSnapshot, SeriesValue};
 
@@ -299,6 +301,7 @@ impl ScopedRecorder {
         ScopedRecorderBuilder {
             capture: None,
             clock: None,
+            stderr_writer: None,
         }
     }
 
@@ -329,6 +332,8 @@ pub struct ScopedRecorderBuilder {
     capture: Option<String>,
     /// The clock [`Self::clock`] named.
     clock: Option<Arc<dyn Fn() -> Duration + Send + Sync>>,
+    /// The writer [`Self::stderr_writer`] named.
+    stderr_writer: Option<tracing_subscriber::fmt::writer::BoxMakeWriter>,
 }
 
 impl std::fmt::Debug for ScopedRecorderBuilder {
@@ -337,6 +342,7 @@ impl std::fmt::Debug for ScopedRecorderBuilder {
             .debug_struct("ScopedRecorderBuilder")
             .field("capture", &self.capture)
             .field("clock", &self.clock.is_some())
+            .field("stderr_writer", &self.stderr_writer.is_some())
             .finish()
     }
 }
@@ -383,6 +389,15 @@ impl ScopedRecorderBuilder {
         self
     }
 
+    /// Also writes every record as the stderr line a command prints, uncolored, through
+    /// the writer `make` returns, one `write_all` per record: the shape
+    /// [`TracingRuntimeBuilder::stderr_writer`](crate::TracingRuntimeBuilder::stderr_writer)
+    /// hands a command's writer.
+    pub fn stderr_writer<W: std::io::Write + 'static>(mut self, make: fn() -> W) -> Self {
+        self.stderr_writer = Some(tracing_subscriber::fmt::writer::BoxMakeWriter::new(make));
+        self
+    }
+
     /// Installs the recorder as the calling thread's default subscriber, and the process's
     /// meter unless one is installed, and returns the recorder with the drain its records
     /// reach.
@@ -410,7 +425,11 @@ impl ScopedRecorderBuilder {
             .with(span_context)
             .with(FlightLayer::new(flights))
             .with(capture_layer(sink, filter))
-            .with(otlp_layer);
+            .with(otlp_layer)
+            .with(
+                self.stderr_writer
+                    .map(|writer| StderrLines::new(writer, LevelColor::Plain)),
+            );
         let recorder = ScopedRecorder {
             _in_flight: in_flight,
             _default: tracing::subscriber::set_default(subscriber),
