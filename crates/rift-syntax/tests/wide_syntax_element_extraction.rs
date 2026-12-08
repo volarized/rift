@@ -7,7 +7,7 @@
 //! the larger file, a quadratic one about its square, and [`ratio_max`] tells the two apart.
 //! Process CPU time measures the analyzer's work, including any worker threads, without
 //! charging it for another process's scheduling time. The existing nextest wall-clock
-//! deadline still bounds the whole test. Bounded batches reach [`CPU_SAMPLE_MIN`] before
+//! deadline still bounds the whole test. Compared samples reach [`CPU_SAMPLE_MIN`] before
 //! averaging, so a coarse CPU clock can measure short analyses too. Their documents stay
 //! alive until the clock stops, excluding result destruction from the measured work.
 //! The smaller file grows until one analysis takes [`SMALL_RUN_MIN`] of CPU time or reaches
@@ -52,10 +52,6 @@ fn ratio_max() -> f64 {
     (linear * quadratic).sqrt()
 }
 
-/// Samples of the smaller file, and at most as many of the larger one. The fastest counts,
-/// reducing incidental work inside the test process.
-const REPEATS: usize = 3;
-
 /// Target CPU time of one smaller-file analysis, within the existing input bounds.
 const SMALL_RUN_MIN: Duration = Duration::from_millis(20);
 
@@ -63,11 +59,18 @@ const SMALL_RUN_MIN: Duration = Duration::from_millis(20);
 /// deadline it has on main, held in CPU time so another process's load cannot spend it.
 const AGGREGATE_CPU_MAX: Duration = Duration::from_secs(60);
 
-/// CPU work accumulated by one sample before normalizing by its analysis count.
-const CPU_SAMPLE_MIN: Duration = SMALL_RUN_MIN.saturating_mul(2);
+/// CPU work accumulated by each sample before normalizing by its repetition count.
+/// This spans many coarse accounting ticks, including the 15.625 ms Windows CPU tick.
+const CPU_SAMPLE_MIN: Duration = Duration::from_millis(200);
 
-/// Bounds retained documents while measuring clocks with coarse accounting intervals.
-const ANALYSES_PER_SAMPLE_MAX: usize = 64;
+/// Calibration only estimates whether one analysis reaches [`SMALL_RUN_MIN`],
+/// so warm-up and doubling steps keep their smaller accounting interval.
+const CALIBRATION_SAMPLE_MIN: Duration = Duration::from_millis(5);
+
+/// Shortest supported analysis: 40 ms over 64 analyses.
+/// Scale the retained-document bound with the interval so the longer compared samples
+/// do not require faster runners to grow inputs beyond the calibration or input limits.
+const ANALYSIS_CPU_MIN: Duration = Duration::from_micros(625);
 
 /// Doublings of a shape's starting count calibration takes at most: sixteen times the
 /// start, which the fastest shape on an Apple M-series debug build, a JSON wide syntax element at
@@ -157,49 +160,55 @@ fn attached_run(language: &Language) -> Option<(&'static str, &'static str, &'st
     }
 }
 
-/// Measures a bounded batch and returns its last document and average analysis CPU time, or
-/// no time when [`ANALYSES_PER_SAMPLE_MAX`] analyses did not move the process CPU clock by
-/// [`CPU_SAMPLE_MIN`].
-///
-/// A clock that counts whole ticks can charge less than a batch spent: Windows adds one tick
-/// of 15.6 ms to the thread that runs when the tick ends.
+/// Measures a bounded batch and returns its last result and average CPU time, or
+/// no time when the repetition bound derived from [`ANALYSIS_CPU_MIN`] cannot reach `sample_min`.
+/// Results stay alive until the clock stops, excluding their destruction from the sample.
+fn sampled_work<T>(sample_min: Duration, mut work: impl FnMut() -> T) -> (T, Option<Duration>) {
+    let analyses_max = usize::try_from(sample_min.as_nanos().div_ceil(ANALYSIS_CPU_MIN.as_nanos()))
+        .expect("the sample count is bounded");
+    let mut results = Vec::with_capacity(analyses_max);
+    let start = ProcessTime::try_now().expect("the process CPU clock must be available");
+    let elapsed = loop {
+        results.push(work());
+        let elapsed = start
+            .try_elapsed()
+            .expect("the process CPU clock must be readable");
+        if elapsed >= sample_min {
+            break Some(elapsed);
+        }
+        if results.len() == analyses_max {
+            break None;
+        }
+    };
+    let repetitions = u32::try_from(results.len()).expect("the sample count is bounded");
+    let result = results.pop().expect("at least one measured repetition");
+    (result, elapsed.map(|elapsed| elapsed / repetitions))
+}
+
 fn sampled_analysis(
     provider: &dyn SyntaxProvider,
     text: &str,
+    sample_min: Duration,
 ) -> (SyntaxDocument, Option<Duration>) {
     let path = ProjectPath::new("wide").expect("valid fixture path");
-    let mut documents = Vec::with_capacity(ANALYSES_PER_SAMPLE_MAX);
-    let start = ProcessTime::try_now().expect("the process CPU clock must be available");
-    let elapsed = loop {
+    sampled_work(sample_min, || {
         let source = SyntaxSource { path: &path, text };
         let (analysis, _) = rift_tracing::measure_elapsed!("syntax.analyze", {
             provider.analyze(source, SyntaxLimits::default())
         })
         .expect("the monotonic clock must not regress");
-        documents.push(analysis.unwrap_or_else(|error| {
+        analysis.unwrap_or_else(|error| {
             panic!(
                 "a wide shape must analyze under the default limits: language={:?}, error={error}",
                 provider.language()
             )
-        }));
-        let elapsed = start
-            .try_elapsed()
-            .expect("the process CPU clock must be readable");
-        if elapsed >= CPU_SAMPLE_MIN {
-            break Some(elapsed);
-        }
-        if documents.len() == ANALYSES_PER_SAMPLE_MAX {
-            break None;
-        }
-    };
-    let analyses = u32::try_from(documents.len()).expect("the sample count is bounded");
-    let document = documents.pop().expect("at least one measured analysis");
-    (document, elapsed.map(|elapsed| elapsed / analyses))
+        })
+    })
 }
 
 /// The sample of a calibrated file, which the clock must measure.
 fn timed_analysis(provider: &dyn SyntaxProvider, text: &str) -> (SyntaxDocument, Duration) {
-    let (document, elapsed) = sampled_analysis(provider, text);
+    let (document, elapsed) = sampled_analysis(provider, text, CPU_SAMPLE_MIN);
     let elapsed = elapsed
         .expect("the CPU sample must reach its accounting interval within the document bound");
     (document, elapsed)
@@ -219,11 +228,11 @@ fn calibrated_lines(
 ) -> usize {
     let limits = SyntaxLimits::default();
     let next_large = 2 * usize::from(GROWTH_FACTOR);
-    sampled_analysis(provider, &build(lines_min));
+    sampled_analysis(provider, &build(lines_min), CALIBRATION_SAMPLE_MIN);
     let mut lines = lines_min;
     for _ in 0..CALIBRATION_DOUBLINGS_MAX {
         let text = build(lines);
-        let (document, elapsed) = sampled_analysis(provider, &text);
+        let (document, elapsed) = sampled_analysis(provider, &text, CALIBRATION_SAMPLE_MIN);
         let measured = elapsed.is_some_and(|elapsed| elapsed >= SMALL_RUN_MIN);
         let bytes_fit = text.len() * next_large <= limits.source_bytes_max();
         let syntax_elements_fit =
@@ -240,10 +249,9 @@ fn calibrated_lines(
 /// and refuses a time ratio at or above [`ratio_max`]; returns the larger file's document and
 /// count.
 ///
-/// The larger file runs between two runs of the smaller one, so their CPU work is compared
-/// under the same process conditions. A larger run counts by its fastest sample, so another
-/// sample can only lower the ratio: once the ratio is below the bound the larger file is not
-/// analyzed again, and a ratio at or above it is refused after [`REPEATS`] samples of each.
+/// Both sizes accumulate at least [`CPU_SAMPLE_MIN`] before averaging, including when
+/// a single analysis of the larger file is shorter than a clock tick. Each size is sampled
+/// once, independently of whether the resulting ratio passes the bound.
 fn analyze_linearly(
     provider: &dyn SyntaxProvider,
     build: impl Fn(usize) -> String,
@@ -253,29 +261,69 @@ fn analyze_linearly(
     let lines = small_lines * usize::from(GROWTH_FACTOR);
     let small_text = build(small_lines);
     let large_text = build(lines);
-    let ratio_max = ratio_max();
-    let mut small = timed_analysis(provider, &small_text).1;
-    let (mut document, mut large) = timed_analysis(provider, &large_text);
-    for _ in 1..REPEATS {
-        small = small.min(timed_analysis(provider, &small_text).1);
-    }
-    for _ in 1..REPEATS {
-        if large.as_secs_f64() / small.as_secs_f64() < ratio_max {
-            break;
-        }
-        let (analysis, elapsed) = timed_analysis(provider, &large_text);
-        large = large.min(elapsed);
-        document = analysis;
-    }
-    let ratio = large.as_secs_f64() / small.as_secs_f64();
-    assert!(
-        ratio < ratio_max,
-        "analysis CPU time must grow linearly with the sibling count: language={:?}, \
-         lines={lines}, small={small:?}, large={large:?}, ratio={ratio:.2}, \
-         ratio_max={ratio_max:.2}",
-        provider.language(),
+    let small = timed_analysis(provider, &small_text).1;
+    let (document, large) = timed_analysis(provider, &large_text);
+    assert_linear_growth(
+        small,
+        large,
+        format_args!("language={:?}, lines={lines}", provider.language()),
     );
     (document, lines)
+}
+
+fn assert_linear_growth(small: Duration, large: Duration, context: std::fmt::Arguments<'_>) {
+    let ratio = large.as_secs_f64() / small.as_secs_f64();
+    let ratio_max = ratio_max();
+    assert!(
+        ratio < ratio_max,
+        "analysis CPU time must grow linearly with the sibling count: {context}, \
+         small={small:?}, large={large:?}, ratio={ratio:.2}, ratio_max={ratio_max:.2}",
+    );
+}
+
+#[test]
+fn short_work_is_sampled_over_many_clock_ticks() {
+    let start = ProcessTime::try_now().expect("the process CPU clock must be available");
+    let mut repetitions = 0;
+    let ((), average) = sampled_work(CPU_SAMPLE_MIN, || {
+        repetitions += 1;
+        let start = ProcessTime::try_now().expect("the process CPU clock must be available");
+        while start.try_elapsed().expect("read CPU clock") < Duration::from_millis(1) {
+            std::hint::spin_loop();
+        }
+    });
+    let average = average.expect("short work must accumulate a measurable batch");
+    assert!(repetitions > 1, "short work must be repeated");
+    // Duration division truncates by less than one nanosecond per repetition.
+    assert!(
+        average * repetitions + Duration::from_nanos(u64::from(repetitions)) >= CPU_SAMPLE_MIN,
+        "the measured batch must span many clock ticks: average={average:?}, repetitions={repetitions}"
+    );
+    assert!(start.try_elapsed().expect("read CPU clock") >= CPU_SAMPLE_MIN);
+}
+
+#[test]
+#[should_panic(expected = "analysis CPU time must grow linearly with the sibling count")]
+fn quadratic_work_fails_the_linear_growth_bound() {
+    let quadratic = |count| {
+        let mut sum = 0_usize;
+        for left in 0..count {
+            for right in 0..count {
+                sum = std::hint::black_box(sum.wrapping_add(left ^ right));
+            }
+        }
+        std::hint::black_box(sum)
+    };
+    let small_count = 2_048;
+    let (_, small) = sampled_work(CPU_SAMPLE_MIN, || quadratic(small_count));
+    let (_, large) = sampled_work(CPU_SAMPLE_MIN, || {
+        quadratic(small_count * usize::from(GROWTH_FACTOR))
+    });
+    assert_linear_growth(
+        small.expect("small quadratic sample"),
+        large.expect("large quadratic sample"),
+        format_args!("synthetic quadratic work"),
+    );
 }
 
 /// The aggregate case from main: every registered provider inside one test deadline and one
