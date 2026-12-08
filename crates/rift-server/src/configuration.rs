@@ -33,28 +33,45 @@ pub fn load_configuration(root: &Path) -> Result<WorkspaceConfiguration, RiftErr
     load(None, root)
 }
 
+/// Where a workspace sees one project it loads: the workspace root, and the
+/// project folder as the workspace writes it, such as `app` or `../other`.
+#[derive(Clone, Copy, Debug)]
+pub struct ProjectOrigin<'a> {
+    /// The workspace root a refusal is shown relative to.
+    pub workspace: &'a Path,
+    /// The project folder as the workspace writes it.
+    pub written: &'a str,
+}
+
 /// [`load_configuration`] of the project at `root`, loaded on behalf of the
-/// workspace at `workspace`: a refusal names the file it read relative to
-/// `workspace` when the file lies inside it, or by its full path otherwise.
+/// workspace in `origin`: a refusal names the file it read relative to the
+/// workspace when the file lies inside it, else below the project folder as
+/// the workspace writes it.
 ///
 /// # Errors
 ///
 /// As [`load_configuration`].
 pub fn load_configuration_within(
-    workspace: &Path,
+    origin: ProjectOrigin<'_>,
     root: &Path,
 ) -> Result<WorkspaceConfiguration, RiftError> {
-    load(Some(workspace), root)
+    load(Some(origin), root)
 }
 
-/// Loads the project at `root`; a refusal names its file relative to
-/// `workspace`, or to the file's own folder without one.
-fn load(workspace: Option<&Path>, root: &Path) -> Result<WorkspaceConfiguration, RiftError> {
+/// Loads the project at `root`; a refusal names its file as `origin` sees it,
+/// or relative to the file's own folder without one.
+fn load(
+    origin: Option<ProjectOrigin<'_>>,
+    root: &Path,
+) -> Result<WorkspaceConfiguration, RiftError> {
     let normalized = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root = normalized.as_path();
     let file = configuration_file(root);
     let configuration_root = file.parent().unwrap_or(root);
-    let named = file_name_within(workspace.unwrap_or(configuration_root), &file);
+    let named = origin.map_or_else(
+        || WORKSPACE_CONFIGURATION_FILE.to_owned(),
+        |origin| configuration_file_name(origin, root, &file),
+    );
     let document = read_document(configuration_root, &named)?;
     if configuration_root == root {
         return accept_root(
@@ -85,17 +102,18 @@ fn load(workspace: Option<&Path>, root: &Path) -> Result<WorkspaceConfiguration,
 /// Accepts `document` as the `rift.toml` of the project at `root` with every check
 /// [`load_configuration`] and the index's language policy apply to that file, without
 /// `RIFT_*` overrides, so a writer refuses a document the next load or index would refuse.
+/// A refusal names the document as `file`.
 ///
 /// # Errors
 ///
 /// Returns [`RiftError`] for an undocumented shape, an unshipped language without an include
 /// list, an unavailable, escaping, or overlapping profile root, or a value outside a
 /// documented bound.
-pub fn accept_root_document(root: &Path, document: &str) -> Result<(), RiftError> {
+pub fn accept_root_document(root: &Path, file: &str, document: &str) -> Result<(), RiftError> {
     let normalized = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let configuration = accept_root(
         &normalized,
-        WORKSPACE_CONFIGURATION_FILE,
+        file,
         Some(document),
         &ConfigurationEnvironment::default(),
     )?;
@@ -237,20 +255,42 @@ fn profile_invalid(name: &str, detail: &str) -> RiftError {
         .error()
 }
 
-/// How a refusal names `file`: relative to `workspace` when inside it, else
-/// its full path.
-fn file_name_within(workspace: &Path, file: &Path) -> String {
-    let workspace = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    file.strip_prefix(&workspace).map_or_else(
-        |_| file.display().to_string(),
-        |relative| {
-            relative
-                .components()
-                .map(|component| component.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/")
-        },
-    )
+/// How `origin` sees the `file` of the project at `root`: relative to the
+/// workspace when inside it, below the project folder as written when inside
+/// the project, else with the home folder shown as `~`.
+fn configuration_file_name(origin: ProjectOrigin<'_>, root: &Path, file: &Path) -> String {
+    let workspace =
+        std::fs::canonicalize(origin.workspace).unwrap_or_else(|_| origin.workspace.to_path_buf());
+    if let Ok(relative) = file.strip_prefix(&workspace) {
+        return slashed(relative);
+    }
+    if let Ok(relative) = file.strip_prefix(root) {
+        return format!(
+            "{}/{}",
+            origin.written.trim_end_matches(['/', '\\']),
+            slashed(relative)
+        );
+    }
+    home_relative(file)
+}
+
+/// `path` with the home folder shown as `~`, so a message holds no home path.
+#[must_use]
+pub fn home_relative(path: &Path) -> String {
+    std::env::home_dir()
+        .and_then(|home| path.strip_prefix(home).ok().map(slashed))
+        .map_or_else(
+            || path.display().to_string(),
+            |relative| format!("~/{relative}"),
+        )
+}
+
+fn slashed(relative: &Path) -> String {
+    relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// The file's text, or `None` when the workspace has no `rift.toml`; `named`

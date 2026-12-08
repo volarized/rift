@@ -28,9 +28,24 @@ pub(super) fn recommend(root: &Path) -> Result<Recommendations, RiftError> {
     let mut inputs = LspRecommendationInputs::new(&root, configuration.clone())?;
     include_project(&mut inputs, &root, &configuration)?;
     // Only the primary document registers projects; their own registrations are not followed.
-    let registrations: Vec<_> = inputs.registered_projects().values().cloned().collect();
-    for project in registrations {
-        let configuration = rift_server::load_configuration_within(&root, &project)?;
+    let registrations: Vec<_> = inputs
+        .registered_projects()
+        .iter()
+        .map(|(name, project)| (name.clone(), project.clone()))
+        .collect();
+    for (name, project) in registrations {
+        // A profile lies below the root, so only a saved registration's text can name it.
+        let written = configuration
+            .projects
+            .get(&name)
+            .map_or_else(|| rift_server::home_relative(&project), Clone::clone);
+        let configuration = rift_server::load_configuration_within(
+            rift_server::ProjectOrigin {
+                workspace: &root,
+                written: &written,
+            },
+            &project,
+        )?;
         include_project(&mut inputs, &project, &configuration)?;
     }
     let items = inputs.finish()?;
