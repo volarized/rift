@@ -18,8 +18,8 @@ use super::javascript_workspaces::WorkspacePackages;
 use super::{Binding, File, Index, StaticOccurrence, StaticReplay, StaticResolution, Target, Work};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{
-    Manifest, PackageFileField, PackageFileFields, PackageFiles, PackageImports,
-    manifest_directory, nested_runtime_candidates,
+    Loader, Manifest, PackageFileField, PackageFileFields, PackageFiles, PackageImports,
+    ResolutionModes, manifest_directory, nested_runtime_candidates,
 };
 
 /// A member site awaiting proof of its receiver's call-result assignment.
@@ -42,6 +42,7 @@ pub(super) enum ModuleMode {
 /// Module-mode declarations captured from the nearest package manifest.
 pub(super) struct PackageModes<'source> {
     modes: BTreeMap<String, ModuleMode>,
+    typescript: ResolutionModes,
     /// What the manifest of each folder names for a specifier of the folder.
     folders: BTreeMap<String, Folder>,
     module_syntax: std::collections::BTreeSet<&'source str>,
@@ -73,6 +74,7 @@ pub(super) struct Folder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ModuleContext {
     modes: BTreeMap<String, ModuleMode>,
+    typescript: ResolutionModes,
     folders: BTreeMap<String, Folder>,
     imports: Option<PackageImports>,
     workspace: WorkspacePackages,
@@ -101,6 +103,7 @@ impl ModuleContext {
             .collect::<Vec<_>>();
         (
             &self.modes,
+            &self.typescript,
             folders,
             &self.imports,
             self.workspace.witness(),
@@ -127,12 +130,14 @@ impl ModuleContext {
                 let (entry, tracker) = folder.observed_entry.get_heap_size_with_tracker(tracker);
                 (main.saturating_add(types).saturating_add(entry), tracker)
             });
+        let (typescript, tracker) = self.typescript.retained_size(tracker);
         let (imports, tracker) = match &self.imports {
             Some(imports) => imports.retained_size(tracker),
             None => (0, tracker),
         };
         let (workspace, tracker) = self.workspace.retained_size(tracker);
         let bytes = modes
+            .saturating_add(typescript)
             .saturating_add(folders)
             .saturating_add(imports)
             .saturating_add(workspace)
@@ -219,6 +224,13 @@ impl<'source> PackageModes<'source> {
             scopes.insert(file.document.path.as_str(), scope);
         }
         Some(Self {
+            typescript: ResolutionModes::captured(
+                namespace
+                    .files()
+                    .iter()
+                    .chain(namespace.context_sources())
+                    .copied(),
+            ),
             modes,
             folders,
             module_syntax,
@@ -233,11 +245,16 @@ impl<'source> PackageModes<'source> {
     pub(super) fn context(&self) -> ModuleContext {
         ModuleContext {
             modes: self.modes.clone(),
+            typescript: self.typescript.clone(),
             folders: self.folders.clone(),
             imports: self.imports.clone(),
             workspace: self.workspace.clone(),
             owner: self.owner.local_scope().unwrap_or_default(),
         }
+    }
+
+    pub(super) fn typescript_loader(&self, from: &str) -> Loader {
+        self.typescript.mode(from)
     }
 
     /// What the manifest of a folder names, or `None` for a folder without one.

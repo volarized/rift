@@ -2160,6 +2160,83 @@ fn javascript_js_modules_follow_the_nearest_explicit_package_mode() {
 }
 
 #[test]
+fn typescript_1738_relative_imports_use_the_compiler_and_importer_modes() {
+    let source = "import { run } from './folder'; import { direct } from './file.mjs'; export function use() { run(); direct(); }";
+    for (options, importer, package, expected_calls) in [
+        (r#"{"moduleResolution":"node16"}"#, "main.d.ts", "module", 1),
+        (
+            r#"{"moduleResolution":"nodenext"}"#,
+            "main.d.mts",
+            "commonjs",
+            1,
+        ),
+        (
+            r#"{"moduleResolution":"node16"}"#,
+            "main.mts",
+            "commonjs",
+            1,
+        ),
+        (r#"{"module":"nodenext"}"#, "main.ts", "module", 1),
+        (
+            r#"{"moduleResolution":"nodenext"}"#,
+            "main.d.cts",
+            "module",
+            2,
+        ),
+        (
+            r#"{"moduleResolution":"node16"}"#,
+            "main.d.ts",
+            "commonjs",
+            2,
+        ),
+        (
+            r#"{"moduleResolution":"bundler"}"#,
+            "main.d.mts",
+            "module",
+            2,
+        ),
+        (
+            r#"{"moduleResolution":"node10"}"#,
+            "main.d.mts",
+            "module",
+            2,
+        ),
+    ] {
+        let config = format!(r#"{{"compilerOptions":{options}}}"#);
+        let manifest = format!(r#"{{"type":"{package}"}}"#);
+        let result = resolution(
+            "typescript",
+            &[
+                (importer, source),
+                ("folder/main.d.ts", "export declare function run(): number;"),
+                ("folder/main.ts", "export function run() { return 1; }"),
+                (
+                    "folder/index.d.ts",
+                    "export declare function run(): number;",
+                ),
+                ("file.mts", "export function direct() { return 1; }"),
+            ],
+            &[
+                ("tsconfig.json", &config),
+                ("package.json", &manifest),
+                (
+                    "folder/package.json",
+                    r#"{"type":"commonjs","types":"main.d.ts","main":"main.js"}"#,
+                ),
+            ],
+            WORK_MAX,
+        );
+        assert_eq!(
+            calls(&result, importer).count(),
+            expected_calls,
+            "{options}, {importer}, {package}: {:?}",
+            labelled(&result)
+        );
+        assert!(calls(&result, importer).any(|edge| target(edge).ends_with("file.mts#direct")));
+    }
+}
+
+#[test]
 fn test_typescript_merged_type_alias_keeps_raw_property_containment() {
     let source = "declare namespace Config {
   namespace Options { export type Mode = 'strict'; }

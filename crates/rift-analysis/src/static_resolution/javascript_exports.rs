@@ -3,7 +3,7 @@
 use super::javascript::{ModuleMode, PackageModes, javascript_or_typescript, js_binding};
 use super::{File, Target, Work};
 use crate::analyzer::module::typescript::{
-    binding_name_from_token, folder_path, package_file_candidates,
+    Loader, binding_name_from_token, folder_path, package_file_candidates,
 };
 use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::EcmaScriptToken;
@@ -141,13 +141,36 @@ impl<'source> Exports<'_, 'source> {
         module: &str,
         work: &mut Work,
     ) -> Option<&File<'source>> {
+        self.imported_with_loader(
+            from,
+            module,
+            self.modes.typescript_loader(from.document.path.as_str()),
+            work,
+        )
+    }
+
+    fn imported_with_loader(
+        &self,
+        from: &File<'source>,
+        module: &str,
+        loader: Loader,
+        work: &mut Work,
+    ) -> Option<&File<'source>> {
         if module.starts_with('#') {
             return package_import_file(self.files, self.modes, from, module, false, work);
         }
         let from_path = from.document.path.as_str();
         let path = relative_path(from_path, module, work)?;
-        if is_declaration_file(from_path) {
-            return declared_file(self.files, self.modes, &path, Spelling::Relative);
+        if is_declaration_file(from_path)
+            || (loader == Loader::Module
+                && EcmaScriptLanguage::TypeScript.matches(&from.document.facts.language().name))
+        {
+            return declared_file(self.files, self.modes, &path, Spelling::Relative, loader)
+                .or_else(|| {
+                    (loader == Loader::Module)
+                        .then(|| self.files.get(&path))
+                        .flatten()
+                });
         }
         let commonjs = self
             .modes
@@ -175,7 +198,11 @@ impl<'source> Exports<'_, 'source> {
         mode: ModuleMode,
         work: &mut Work,
     ) -> Option<&File<'source>> {
-        let imported = self.imported(from, module, work);
+        let imported = if mode == ModuleMode::CommonJs {
+            self.imported_with_loader(from, module, Loader::CommonJs, work)
+        } else {
+            self.imported(from, module, work)
+        };
         let from = from.document.path.as_str();
         let (name, _) = split_export_name(name, mode);
         if module.starts_with('#')
@@ -185,6 +212,9 @@ impl<'source> Exports<'_, 'source> {
             return imported;
         }
         let path = relative_path(from, module, work)?;
+        if mode != ModuleMode::CommonJs && self.modes.typescript_loader(from) == Loader::Module {
+            return self.files.get(&path).or(imported);
+        }
         module_file(self.files, self.modes, &path, false).or(imported)
     }
 
@@ -955,7 +985,19 @@ pub(super) fn package_import_file<'index, 'source>(
     }
     let path = modes.import_alias(current, specifier, typescript, require, work)?;
     let path = path.as_str();
-    if typescript && let Some(typed) = declared_file(files, modes, path, Spelling::PackageTarget) {
+    if typescript
+        && let Some(typed) = declared_file(
+            files,
+            modes,
+            path,
+            Spelling::PackageTarget,
+            if require {
+                Loader::CommonJs
+            } else {
+                modes.typescript_loader(current)
+            },
+        )
+    {
         typed.document.placement.logical_identity(".")?;
         return Some(typed);
     }
@@ -1008,6 +1050,7 @@ pub(super) fn declared_file<'index, 'source>(
     modes: &PackageModes<'source>,
     path: &str,
     spelling: Spelling,
+    loader: Loader,
 ) -> Option<&'index File<'source>> {
     let directory = path.strip_suffix('/');
     let mut stems = Vec::new();
@@ -1023,6 +1066,9 @@ pub(super) fn declared_file<'index, 'source>(
         }
         stems.push(path.to_owned());
     }
+    if loader == Loader::Module {
+        return None;
+    }
     let folder = directory.unwrap_or(path);
     let manifest = modes.folder(folder);
     if manifest.is_some_and(|manifest| !manifest.known) {
@@ -1035,7 +1081,7 @@ pub(super) fn declared_file<'index, 'source>(
             first_declared(files, std::slice::from_ref(stem), SOURCES, DECLARATIONS).is_none()
         })
         && let Some(file) = folder_path(folder, written).and_then(|written| {
-            package_file_candidates(&written, false)
+            package_file_candidates(&written, false, loader)
                 .into_iter()
                 .find_map(|candidate| typed_file(files, &candidate))
         })

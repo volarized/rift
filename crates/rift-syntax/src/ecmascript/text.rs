@@ -124,6 +124,8 @@ text_enum! {
     /// Well-known ECMAScript names and exact standard constructs recognized by resolution.
     EcmaScriptWellKnownName, ecmascript_well_known_names_round_trip {
         Commonjs => "commonjs",
+        Node16 => "node16",
+        NodeNext => "nodenext",
         Undefined => "undefined",
         Module => "module",
         Exports => "exports",

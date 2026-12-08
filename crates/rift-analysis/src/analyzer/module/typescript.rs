@@ -23,6 +23,7 @@ pub(crate) mod commonjs;
 mod entry;
 mod internal_modules;
 mod observations;
+mod resolution;
 mod scoped_assignment_properties;
 mod scoped_returns;
 
@@ -32,6 +33,7 @@ pub(crate) use entry::{
     Manifest, PACKAGE_MANIFEST, PackageFileField, PackageFileFields, PackageFiles, folder_path,
     manifest_directory, nested_runtime_candidates, package_file_candidates,
 };
+pub(crate) use resolution::ResolutionModes;
 
 /// Establishes declarations in an entry module from captured owner and metadata.
 /// Conditional targets no static consumer selects and uncaptured module roots remain unresolved.
@@ -1355,6 +1357,18 @@ impl PackageMetadata {
         }
     }
 
+    fn package_loader(&self) -> Loader {
+        if self
+            .module_type
+            .as_deref()
+            .is_some_and(|value| rift_syntax::EcmaScriptWellKnownName::Module.matches(value))
+        {
+            Loader::Module
+        } else {
+            Loader::CommonJs
+        }
+    }
+
     fn main(&self) -> Option<&str> {
         match self.main.as_ref()? {
             CapturedMain::Path(path) => Some(path),
@@ -1750,8 +1764,8 @@ impl<'a> PackageCondition<'a> {
 }
 
 /// How a static consumer loads a module. Node matches exactly one of `import` and `require`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Loader {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum Loader {
     Module,
     CommonJs,
 }

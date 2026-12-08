@@ -21,6 +21,7 @@ use super::javascript::{AssignedMemberSite, MemberMode, ModuleMode, js_binding};
 use super::javascript_exports::{self, is_declaration_file, matches_export_form};
 use super::javascript_parameters::ParameterReads;
 use super::{Binding, File, Index, StaticOccurrence, StaticResolution, Target, Work};
+use crate::analyzer::module::typescript::Loader;
 
 impl<'source> Index<'source> {
     /// References local export names at their written declaration namespace sites.
@@ -1596,13 +1597,28 @@ impl<'source> Index<'source> {
         }
         let path = javascript_exports::relative_path(current, specifier, work)?;
         let declaration_only = javascript_exports::is_declaration_file(current);
-        let imported = if declaration_only {
+        let loader = if require {
+            Loader::CommonJs
+        } else {
+            self.javascript.typescript_loader(current)
+        };
+        let imported = if declaration_only
+            || (!require
+                && loader == Loader::Module
+                && EcmaScriptLanguage::TypeScript.matches(&file.document.facts.language().name))
+        {
             javascript_exports::declared_file(
                 &self.files,
                 &self.javascript,
                 &path,
                 javascript_exports::Spelling::Relative,
+                loader,
             )
+            .or_else(|| {
+                (loader == Loader::Module)
+                    .then(|| self.files.get(&path))
+                    .flatten()
+            })
         } else {
             if !require && self.javascript.mode(current, work) == ModuleMode::CommonJs {
                 return None;
