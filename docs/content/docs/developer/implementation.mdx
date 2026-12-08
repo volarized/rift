@@ -354,7 +354,9 @@ is the exception: the published index still applies the ignore files it was buil
 rebuilding that one file changes nothing, and the read asks for the whole workspace without
 waiting for the watcher to report the `.gitignore` write. A read that holds a complete
 publication behind the tree waits at most 1 second for the rebuild, once per edit, and then
-answers from that publication with a `stale_index` warning.
+answers from that publication with a `stale_index` warning. Every answer from before an edit
+carries that warning, including one from an in-between publication during a rename that dropped
+the old path before it added the new one, and a client that needs the edit reads again.
 
 The watcher can report that `.gitignore` write after the read's capture already found it. The
 report asks for the whole workspace, so it supersedes the rebuild the read asked for, and the

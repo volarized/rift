@@ -6076,6 +6076,40 @@ done
             .map_err(rmcp::ErrorData::from)
     }
 
+    /// How long [`fresh_search_symbols`] reads again before it fails.
+    const FRESH_ANSWER_BOUND: Duration = Duration::from_secs(30);
+
+    /// Reads `name` again until the answer carries no `stale_index` warning.
+    ///
+    /// After an external edit a read waits at most the freshness window for the rebuild
+    /// and then answers from the publication before it, marked stale; a test that asserts
+    /// the edited content reads again until the rebuild publishes. Each read itself waits
+    /// for the rebuild, and a stale answer waits for the server's next change before it reads
+    /// again, so the loop does not sleep. Past [`FRESH_ANSWER_BOUND`] it fails
+    /// with the last answer.
+    async fn fresh_search_symbols(server: &RiftMcp, name: &str) -> TestResult<SearchResult> {
+        let bound = tokio::time::Instant::now() + FRESH_ANSWER_BOUND;
+        loop {
+            let changed = server.validation.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let answer = search_symbols(server, name).await?;
+            let stale = answer
+                .warnings
+                .iter()
+                .any(|warning| matches!(warning, ReadWarning::StaleIndex { .. }));
+            if !stale {
+                return Ok(answer);
+            }
+            if tokio::time::timeout_at(bound, changed).await.is_err() {
+                return Err(format!(
+                    "no fresh answer for {name} within {FRESH_ANSWER_BOUND:?}: {answer:?}"
+                )
+                .into());
+            }
+        }
+    }
+
     impl RiftMcp {
         async fn answered_search(
             &self,
@@ -6247,18 +6281,18 @@ done
         let (directory, server) = fixture().await?;
         let created = directory.path().join("external.rs");
         fs::write(&created, "pub fn external_created() {}\n")?;
-        let result = search_symbols(&server, "external_created")
+        let result = fresh_search_symbols(&server, "external_created")
             .await
             .map_err(|error| format!("external create must reconcile: {error:?}"))?;
         assert_eq!(result.results.len(), 1);
 
         fs::write(&created, "pub fn external_modified() {}\n")?;
-        let result = search_symbols(&server, "external_modified")
+        let result = fresh_search_symbols(&server, "external_modified")
             .await
             .map_err(|error| format!("external modify must reconcile: {error:?}"))?;
         assert_eq!(result.results.len(), 1);
         assert!(
-            search_symbols(&server, "external_created")
+            fresh_search_symbols(&server, "external_created")
                 .await?
                 .results
                 .is_empty()
@@ -6266,7 +6300,7 @@ done
 
         let renamed = directory.path().join("renamed.rs");
         fs::rename(&created, &renamed)?;
-        let result = search_symbols(&server, "external_modified")
+        let result = fresh_search_symbols(&server, "external_modified")
             .await
             .map_err(|error| format!("external rename must reconcile: {error:?}"))?;
         let path = result.results[0]
@@ -6279,7 +6313,7 @@ done
         );
 
         fs::remove_file(renamed)?;
-        let result = search_symbols(&server, "external_modified")
+        let result = fresh_search_symbols(&server, "external_modified")
             .await
             .map_err(|error| format!("external delete must reconcile: {error:?}"))?;
         assert!(result.results.is_empty());
@@ -6293,11 +6327,16 @@ done
         for sequence in 0..32 {
             fs::write(&path, format!("pub fn burst_{sequence}() {{}}\n"))?;
         }
-        let result = search_symbols(&server, "burst_31")
+        let result = fresh_search_symbols(&server, "burst_31")
             .await
             .map_err(|error| format!("burst final state must reconcile: {error:?}"))?;
         assert_eq!(result.results.len(), 1);
-        assert!(search_symbols(&server, "burst_0").await?.results.is_empty());
+        assert!(
+            fresh_search_symbols(&server, "burst_0")
+                .await?
+                .results
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -6320,7 +6359,7 @@ done
             format!("source file exceeds its accepted byte limit of {max_file_bytes}");
         let expected_observed = format!("observed {}", max_file_bytes + 1);
         fs::write(&path, oversized)?;
-        let skipped = search_symbols(&server, "oversized").await?;
+        let skipped = fresh_search_symbols(&server, "oversized").await?;
         assert!(skipped.results.is_empty());
         // D37: the answer carries nothing for a file a bound left out; the publication the
         // read settled on keeps the omission with its bound and measured size.
@@ -6352,19 +6391,12 @@ done
         );
 
         fs::write(&path, "pub fn recovered() {}\n")?;
-        let mut recovered = false;
-        for _attempt in 0..100 {
-            if search_symbols(&server, "recovered")
-                .await
-                .is_ok_and(|result| result.results.len() == 1)
-            {
-                recovered = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(
-            recovered,
+        assert_eq!(
+            fresh_search_symbols(&server, "recovered")
+                .await?
+                .results
+                .len(),
+            1,
             "bounded external edit must restore indexed content"
         );
         Ok(())
@@ -6378,7 +6410,7 @@ done
             "pub fn policy_hidden() {}\n",
         )?;
         assert_eq!(
-            search_symbols(&server, "policy_hidden")
+            fresh_search_symbols(&server, "policy_hidden")
                 .await?
                 .results
                 .len(),
@@ -6387,14 +6419,14 @@ done
 
         fs::write(directory.path().join(".gitignore"), "policy.rs\n")?;
         assert!(
-            search_symbols(&server, "policy_hidden")
+            fresh_search_symbols(&server, "policy_hidden")
                 .await?
                 .results
                 .is_empty()
         );
         fs::remove_file(directory.path().join(".gitignore"))?;
         assert_eq!(
-            search_symbols(&server, "policy_hidden")
+            fresh_search_symbols(&server, "policy_hidden")
                 .await?
                 .results
                 .len(),
@@ -6407,7 +6439,7 @@ done
             "pub fn hard_floor_hidden() {}\n",
         )?;
         assert!(
-            search_symbols(&server, "hard_floor_hidden")
+            fresh_search_symbols(&server, "hard_floor_hidden")
                 .await?
                 .results
                 .is_empty()
@@ -11126,6 +11158,36 @@ done
     #[tokio::test]
     async fn a_reported_edit_after_a_stale_fallback_gets_its_own_freshness_window() -> TestResult {
         an_edit_after_a_stale_fallback_waits_one_window(EditReport::Reported).await
+    }
+
+    /// A read during an unpublished rename answers from the publication before it, with
+    /// the hit at the old path and a `stale_index` warning naming both paths, and does not
+    /// fail.
+    #[tokio::test]
+    async fn a_read_during_an_unpublished_rename_answers_stale_from_the_old_path() -> TestResult {
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        fs::rename(
+            directory.path().join("lib.rs"),
+            directory.path().join("moved.rs"),
+        )?;
+        let answer = search_symbols(server, "beacon").await?;
+        let paths: Vec<_> = answer
+            .results
+            .iter()
+            .map(|hit| hit.path.as_ref().map(|path| path.0.clone()))
+            .collect();
+        assert_eq!(paths, [Some("lib.rs".to_owned())], "{answer:?}");
+        assert!(
+            answer.warnings.iter().any(|warning| matches!(
+                warning,
+                ReadWarning::StaleIndex { detail, .. }
+                    if detail.contains("lib.rs") && detail.contains("moved.rs")
+            )),
+            "{:?}",
+            answer.warnings
+        );
+        Ok(())
     }
 
     /// The first read that meets a pending rebuild over a complete publication waits its
