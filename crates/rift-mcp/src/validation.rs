@@ -890,7 +890,9 @@ pub(crate) struct IndexValidation {
     /// capture and its publication cannot be lost.
     pub(crate) publication_lane: SyncMutex<PendingWork>,
     paths_max: usize,
-    warm_reads: bool,
+    /// Whether this validation serves reads. A one-shot sync serves none: it prepares no
+    /// read and starts no dependency context read, whose probes nothing would wait for.
+    serves_reads: bool,
     initial_preparation: SyncMutex<Option<WorkspaceIndexPreparation>>,
 
     /// The current publication as event classification sees it: the inclusion policy
@@ -1266,7 +1268,7 @@ impl IndexValidation {
 
     fn with_read_preparation(
         paths_max: usize,
-        warm_reads: bool,
+        serves_reads: bool,
     ) -> (Arc<Self>, mpsc::Receiver<()>) {
         let (invalidations, receiver) = mpsc::channel(INDEX_INVALIDATIONS_MAX);
         (
@@ -1284,7 +1286,7 @@ impl IndexValidation {
                 stale_fallback: SyncMutex::new(None),
                 publication_lane: SyncMutex::new(PendingWork::default()),
                 paths_max,
-                warm_reads,
+                serves_reads,
                 initial_preparation: SyncMutex::new(None),
                 published: SyncRwLock::new(None),
                 cancellation: CancellationToken::new(),
@@ -4724,7 +4726,7 @@ async fn prepare_initial_workspace_steps(
         if outcome == RebuildOutcome::Cancelled {
             return Ok(());
         }
-        if outcome == RebuildOutcome::Published && validation.warm_reads {
+        if outcome == RebuildOutcome::Published && validation.serves_reads {
             context.blocking.content_cache().schedule_repository_flush();
         }
         rift_tracing::info!(
@@ -4944,7 +4946,7 @@ fn finish_initial_capture(
     if cancelled() {
         return errors::server::read_cancelled().fail();
     }
-    if validation.warm_reads {
+    if validation.serves_reads {
         rift_tracing::traced!(component = "index", operation = "index.prepare_reads", {
             candidate.reads.prepare_reads();
         });
@@ -5076,7 +5078,8 @@ impl Drop for DependencyContextRead {
 }
 
 /// Starts the dependency context read `current` awaits, unless `current` is a part of a
-/// preparation, holds a known context, or a read is already under way.
+/// preparation, holds a known context, a read is already under way, or the validation
+/// serves no reads, as a one-shot sync does.
 ///
 /// Every place that can leave a pending publication current calls it: the startup
 /// preparation after its complete publication, the supervisor as it starts, and a rebuild
@@ -5087,7 +5090,8 @@ fn start_dependency_context_read(
     context: &IndexSupervisorContext,
     current: &Arc<PublishedWorkspace>,
 ) {
-    if current.preparation.is_some()
+    if !context.validation.serves_reads
+        || current.preparation.is_some()
         || current.reads.dependency_context_state() != DependencyContextState::Pending
         || context
             .validation
@@ -5132,8 +5136,11 @@ fn awaits_same_context(current: &PublishedWorkspace, pending: &PublishedWorkspac
 /// and nothing a rebuild waits for. No rebuild reads the context while one is awaited, so
 /// this task is the one owner of the version probes until the context is known.
 ///
-/// The read stops when the supervisor is cancelled or when the current publication is no
-/// longer the one it reads for; see [`awaits_same_context`]. Under the publication lane
+/// The read holds the validation weakly: a server dropped without a stop drops its
+/// validation, whose drop cancels the read, and the read then publishes nothing.
+///
+/// The read stops when the supervisor is cancelled or when the current publication no
+/// longer awaits the read under way; see [`awaits_same_context`]. Under the publication lane
 /// and the state lock, the context is published only onto that publication. A current
 /// publication that awaits a context for another snapshot drops the result, and the read
 /// runs again for it in this same task; one that holds a known context ends the task.
@@ -5150,17 +5157,18 @@ fn publish_dependency_context_after(
 ) -> JoinHandle<()> {
     let root = context.root.clone();
     let published = Arc::clone(&context.published);
-    let validation = Arc::clone(&context.validation);
+    let owner = Arc::downgrade(&context.validation);
+    let cancellation = context.validation.cancellation.clone();
+    let reading = DependencyContextRead(Arc::clone(&context.validation.dependency_context_read));
     let reader = Arc::clone(&context.context_reader);
     tokio::task::spawn_blocking(move || {
-        let reading = DependencyContextRead(Arc::clone(&validation.dependency_context_read));
         let mut pending = pending;
         loop {
             let Some(source_policy) = pending.source_policy.as_deref() else {
                 return;
             };
             let cancelled = || {
-                validation.cancellation.is_cancelled()
+                cancellation.is_cancelled()
                     || !awaits_same_context(&published.blocking_read().current, &pending)
             };
             let read = reader(
@@ -5169,6 +5177,9 @@ fn publish_dependency_context_after(
                 &pending.configuration.dependencies_configuration(),
                 &cancelled,
             );
+            let Some(validation) = owner.upgrade() else {
+                return;
+            };
             let lane = validation.locked_pending();
             let mut state = write_published(&published);
             let previous = Arc::clone(&state.current);
@@ -5178,6 +5189,7 @@ fn publish_dependency_context_after(
             if awaited && !awaits_same_context(&previous, &pending) {
                 drop(state);
                 drop(lane);
+                drop(validation);
                 pending = previous;
                 continue;
             }
@@ -6784,8 +6796,19 @@ pub(crate) mod tests {
         super::IndexSupervisorContext,
         tokio::sync::mpsc::Receiver<()>,
     )> {
+        preparation_context(root, IndexValidation::new)
+    }
+
+    /// The preparation context of `root` over the validation `validation` makes.
+    fn preparation_context(
+        root: &std::path::Path,
+        validation: fn(usize) -> (Arc<IndexValidation>, tokio::sync::mpsc::Receiver<()>),
+    ) -> TestResult<(
+        super::IndexSupervisorContext,
+        tokio::sync::mpsc::Receiver<()>,
+    )> {
         let limits = WorkspaceIndexLimits::default();
-        let (validation, invalidations) = IndexValidation::new(limits.files_max());
+        let (validation, invalidations) = validation(limits.files_max());
         let (empty, preparation) = super::empty_workspace_preparation(
             root,
             limits,
@@ -11476,6 +11499,58 @@ pub(crate) mod tests {
             Arc::ptr_eq(&current, &pending),
             "nothing is published after the stop"
         );
+        Ok(())
+    }
+
+    /// A server dropped without a stop drops its validation while the context read is
+    /// held: the drop cancels the read, which ends and publishes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_validation_ends_the_dependency_context_read() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        let (mut context, _invalidations) = initial_preparation_context(root)?;
+        let reader = HeldContextReader::install(&mut context);
+        let pending = pending_complete_publication(&context).await?;
+        let published = Arc::clone(&context.published);
+        let reading = Arc::clone(&context.validation.dependency_context_read);
+
+        drop(context);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while reading.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| "the context read outlived its dropped validation")?;
+        assert_eq!(reader.cancelled_reads.load(Ordering::Acquire), 1);
+        let current = Arc::clone(&published.read().await.current);
+        assert!(
+            Arc::ptr_eq(&current, &pending),
+            "nothing is published after the drop"
+        );
+        Ok(())
+    }
+
+    /// A one-shot sync serves no reads, so its complete publication starts no context
+    /// read: a reader that does not return holds nothing, and the preparation returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_one_shot_preparation_starts_no_dependency_context_read() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        let (mut context, _invalidations) =
+            preparation_context(root, IndexValidation::new_for_sync)?;
+        let reader = HeldContextReader::install(&mut context);
+        let complete = pending_complete_publication(&context).await?;
+        assert_eq!(declarations_named(&complete, "beacon")?, 1);
+        assert!(
+            !context
+                .validation
+                .dependency_context_read
+                .load(Ordering::Acquire)
+        );
+        assert_eq!(reader.reads.load(Ordering::Acquire), 0, "no read starts");
         Ok(())
     }
 
