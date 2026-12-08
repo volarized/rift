@@ -71,6 +71,10 @@ mod store;
 mod subscriptions;
 mod traced;
 
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_collector;
+
 pub use capture::{
     LOG_QUEUE_RECORDS, LogSink, PANIC_PAYLOAD_BYTES_MAX, install_panic_hook, log_capture,
     panic_payload,

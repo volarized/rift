@@ -1589,6 +1589,12 @@ mod tests {
 
     #[test]
     fn staged_shutdown_keeps_logs_open_until_trace_and_meter_shutdown_finishes() {
+        if crate::test_collector::run(
+            "otlp::tests::staged_shutdown_keeps_logs_open_until_trace_and_meter_shutdown_finishes",
+            &["/v1/logs", "shutdown_snapshot"],
+        ) {
+            return;
+        }
         let runtime = runtime();
         let _entered = runtime.enter();
         let spans = RecordingExporter::default();
@@ -1604,7 +1610,7 @@ mod tests {
             ))
             .with(export_layer(&tracer, EnvFilter::new("rift_tracing=debug")));
         let export = OtlpExport::holding(Some(tracer), None, Some(logs));
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + crate::recorder::TEST_EXPORT_TIMEOUT;
 
         let (
             flush_result,
@@ -1677,7 +1683,7 @@ mod tests {
         assert_eq!(flush_result, Ok(()));
         assert_eq!(shutdown_result, Ok(()));
         assert_eq!(logs_result, Ok(()));
-        assert_diagnostic_collector_shutdown(&collector_result);
+        assert_eq!(collector_result, Ok(()));
         assert!(
             exported_span_count > 0,
             "the stop stage span reaches the exporter: {exported_span_count}"
@@ -1686,22 +1692,6 @@ mod tests {
             exported_logs.contains(&AnyValue::from("otlp export ended".to_owned())),
             "the shutdown result is logged after trace shutdown"
         );
-    }
-
-    fn assert_diagnostic_collector_shutdown(collector_result: &Result<(), ExportShutdownError>) {
-        // XFAIL: https://github.com/volarized/rift/issues/585
-        // Only the recorded Windows arm64 diagnostic-provider timeout is expected.
-        if cfg!(all(windows, target_arch = "aarch64"))
-            && matches!(
-                collector_result,
-                Err(ExportShutdownError::Failed(reason))
-                    if reason == "Operation failed: Shutdown errors: [Timeout(2s)]"
-            )
-        {
-            eprintln!("XFAIL https://github.com/volarized/rift/issues/585: {collector_result:?}");
-        } else {
-            assert_eq!(collector_result, &Ok(()));
-        }
     }
 
     /// The bound the shutdown test waits at most past its deadline: thread start and the

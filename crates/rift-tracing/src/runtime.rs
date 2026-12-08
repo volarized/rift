@@ -269,6 +269,25 @@ impl TracingRuntime {
     /// [`crate::ExportShutdownError::Failed`] when a provider reports an export or
     /// shutdown failure.
     pub async fn shutdown(self) -> Result<(), crate::ExportShutdownError> {
+        self.shutdown_with_timeout(OTLP_SHUTDOWN_TIMEOUT).await
+    }
+
+    /// Shuts down a fixture without racing the application's exit budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same export failures as [`Self::shutdown`].
+    #[cfg(any(test, feature = "fixtures"))]
+    #[doc(hidden)]
+    pub async fn shutdown_for_test(self) -> Result<(), crate::ExportShutdownError> {
+        self.shutdown_with_timeout(crate::recorder::TEST_EXPORT_TIMEOUT)
+            .await
+    }
+
+    async fn shutdown_with_timeout(
+        self,
+        timeout: Duration,
+    ) -> Result<(), crate::ExportShutdownError> {
         let Self {
             export,
             stall,
@@ -279,7 +298,7 @@ impl TracingRuntime {
         if let Some(stall) = stall {
             stall.stop().await;
         }
-        let deadline = tokio::time::Instant::now() + OTLP_SHUTDOWN_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + timeout;
 
         let providers_deadline = deadline - OTLP_LOG_SHUTDOWN_RESERVE;
         let started = tokio::time::Instant::now();
@@ -801,6 +820,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_install_accepts_minimum_log_limits() -> Result<(), Box<dyn std::error::Error>> {
+        if crate::test_collector::run(
+            "runtime::tests::test_install_accepts_minimum_log_limits",
+            &["/v1/metrics"],
+        ) {
+            return Ok(());
+        }
         let (runtime, drain) = crate::TracingRuntime::builder(StderrAudience::ServerLog)
             .queue_records(1)
             .cardinality_limit(1)
@@ -808,12 +833,18 @@ mod tests {
             .retry_interval(super::Duration::from_millis(1))
             .install()?;
         assert!(drain.is_none());
-        runtime.shutdown().await?;
+        runtime.shutdown_for_test().await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn test_install_accepts_maximum_log_limits() -> Result<(), Box<dyn std::error::Error>> {
+        if crate::test_collector::run(
+            "runtime::tests::test_install_accepts_maximum_log_limits",
+            &["/v1/metrics"],
+        ) {
+            return Ok(());
+        }
         let (runtime, drain) = crate::TracingRuntime::builder(StderrAudience::ServerLog)
             .capture("info")
             .queue_records(65_536)
@@ -822,7 +853,7 @@ mod tests {
             .retry_interval(super::Duration::from_secs(3_600))
             .install()?;
         assert!(drain.is_some());
-        runtime.shutdown().await?;
+        runtime.shutdown_for_test().await?;
         Ok(())
     }
 
