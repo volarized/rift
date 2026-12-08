@@ -144,7 +144,7 @@ async fn map_profile_advice_requires_reconnect_before_named_project_reads() -> T
         "applying profile advice writes only the root configuration"
     );
     let configuration = rift_server::load_configuration(root)?;
-    assert!(configuration.mcp.extra.is_empty());
+    assert!(configuration.projects.is_empty());
     assert_eq!(configuration.profiles["docs"].root, "docs");
     wait_until_configured(&client).await?;
     let query = serde_json::to_value(query::retrieval(&serde_json::from_value(json!({

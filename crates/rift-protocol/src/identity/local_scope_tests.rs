@@ -53,7 +53,7 @@ fn local_scope_renderer_refuses_released_invalid_and_overbound_owners() {
             name: "beacon".to_owned(),
         },
         SymbolNamespace::NamedLocal {
-            name: "Cloud".to_owned(),
+            name: "Api".to_owned(),
         },
     ] {
         assert_eq!(
@@ -95,7 +95,7 @@ fn invalid_local_scope_cannot_select_primary_or_release_owner() {
         "local@local",
         "local@global",
         "local@all",
-        "local@Cloud",
+        "local@Api",
         "local@sdk/path",
         "local@%63loud",
         "local@sdk ",
@@ -114,10 +114,10 @@ fn invalid_local_scope_cannot_select_primary_or_release_owner() {
 }
 
 #[test]
-fn profile_scope_and_extra_scope_keep_same_name_distinct() {
+fn profile_scope_and_project_scope_keep_same_name_distinct() {
     let profile = parse_local_scope("local:docs").expect("profile scope");
-    let extra = parse_local_scope("local@docs").expect("extra scope");
-    assert_ne!(profile, extra);
+    let project = parse_local_scope("local@docs").expect("project scope");
+    assert_ne!(profile, project);
     assert_eq!(
         profile,
         SymbolNamespace::ProfileLocal {
@@ -217,31 +217,31 @@ fn profile_symbol_bound_counts_scope_separator() {
 }
 
 #[test]
-fn extra_profile_scope_keeps_extra_primary_and_root_profile_distinct() {
-    let extra_profile = parse_local_scope("local@sdk:docs").expect("extra profile scope");
+fn project_profile_scope_keeps_project_primary_and_root_profile_distinct() {
+    let project_profile = parse_local_scope("local@sdk:docs").expect("project profile scope");
     assert_eq!(
-        extra_profile,
+        project_profile,
         SymbolNamespace::NamedProfileLocal {
             project: "sdk".to_owned(),
             name: "docs".to_owned(),
         }
     );
-    let extra = parse_local_scope("local@sdk").expect("extra scope");
+    let project = parse_local_scope("local@sdk").expect("project scope");
     let profile = parse_local_scope("local:docs").expect("profile scope");
-    assert_ne!(extra_profile, extra);
-    assert_ne!(extra_profile, profile);
+    assert_ne!(project_profile, project);
+    assert_ne!(project_profile, profile);
     let identity = SymbolFqdn::new(
-        extra_profile,
+        project_profile,
         &Language::from_identity_segment("rust").expect("language"),
         &SymbolPath::declaration(vec!["app".to_owned()], vec!["load".to_owned()]),
     )
-    .expect("extra profile identity");
+    .expect("project profile identity");
     assert_eq!(
         identity.as_str().to_owned(),
         "rift://symbol/local@sdk:docs/~/rust/app#load"
     );
     assert_eq!(
-        SymbolFqdn::parse(identity.as_str()).expect("extra profile identity parses"),
+        SymbolFqdn::parse(identity.as_str()).expect("project profile identity parses"),
         identity
     );
     let schema = serde_json::to_value(schemars::schema_for!(SymbolFqdn)).expect("schema");
@@ -263,7 +263,7 @@ fn extra_profile_scope_keeps_extra_primary_and_root_profile_distinct() {
 }
 
 #[test]
-fn extra_profile_scope_refuses_reserved_and_noncanonical_spellings() {
+fn project_profile_scope_refuses_reserved_and_noncanonical_spellings() {
     for scope in [
         "local@:docs",
         "local@sdk:",
@@ -283,7 +283,7 @@ fn extra_profile_scope_refuses_reserved_and_noncanonical_spellings() {
 }
 
 #[test]
-fn extra_profile_scope_accepts_exact_byte_bound() {
+fn project_profile_scope_accepts_exact_byte_bound() {
     let fixed = "local@sdk:".len();
     let owner = SymbolNamespace::NamedProfileLocal {
         project: "sdk".to_owned(),

@@ -1469,7 +1469,7 @@ mod tests {
         let first = tempfile::tempdir()?;
         let second = tempfile::tempdir()?;
         let owner = SymbolNamespace::NamedLocal {
-            name: "cloud".to_owned(),
+            name: "api".to_owned(),
         };
         let mut lock = valid_document();
         assert!(
@@ -1505,7 +1505,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let other_root = tempfile::tempdir()?;
         let owner = SymbolNamespace::NamedLocal {
-            name: "cloud".to_owned(),
+            name: "api".to_owned(),
         };
         let guard = super::claim_with_owner(directory.path(), &owner)?;
         let mut document = valid_document();
@@ -1548,7 +1548,7 @@ mod tests {
             ServerPresence::Serving(_)
         ));
         let owner = SymbolNamespace::NamedLocal {
-            name: "cloud".to_owned(),
+            name: "api".to_owned(),
         };
         let state = crate::storage::workspace_state_directory(directory.path(), &owner)?;
         let observed = super::observe_with_owner(directory.path(), &owner)?;

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
@@ -6,19 +7,42 @@ use serde::{Deserialize, Serialize};
 use super::{CONFIGURATION_FILE_BYTES_MAX, ConfigurationViolation};
 use crate::identity::{SYMBOL_FQDN_BYTES_MAX, SymbolNamespace, parse_local_scope};
 
-/// The `[mcp]` table: explicit local projects registered for one connection.
+/// The `[projects]` table: other local projects served under this root, by registration
+/// name and path.
+///
+/// Relative paths start at the primary project root. `rift mcp --project` entries replace
+/// saved entries with the same name. Each project keeps its own configuration, and its
+/// profiles are served as `local@name:profile`; the projects a project registers are not
+/// followed. A saved project below the primary root is left out of the primary project's
+/// source.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct McpConfiguration {
-    /// Registration names and paths. Relative paths start at the primary project root.
-    /// CLI entries replace saved entries with the same name. Each project keeps its own
-    /// configuration, and its profiles are served as `local@name:profile`; extra
-    /// registrations are not imported recursively. A saved project below the primary root
-    /// is left out of the primary project's source.
-    pub extra: BTreeMap<String, String>,
+#[serde(transparent)]
+pub struct ProjectsConfiguration(pub BTreeMap<String, String>);
+
+impl Deref for ProjectsConfiguration {
+    type Target = BTreeMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
-impl McpConfiguration {
+impl DerefMut for ProjectsConfiguration {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a ProjectsConfiguration {
+    type Item = (&'a String, &'a String);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, String>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl ProjectsConfiguration {
     /// Checks names, path forms and the aggregate UTF-8 input byte budget before roots
     /// are resolved. This check reads neither the environment nor the filesystem.
     ///
@@ -32,7 +56,7 @@ impl McpConfiguration {
     }
 
     pub(super) fn violation(&self) -> Option<ConfigurationViolation> {
-        let lengths = self.extra.iter().map(|(name, path)| {
+        let lengths = self.0.iter().map(|(name, path)| {
             (
                 u64::try_from(name.len()).unwrap_or(u64::MAX),
                 u64::try_from(path.len()).unwrap_or(u64::MAX),
@@ -41,7 +65,7 @@ impl McpConfiguration {
         if let Err(violation) = registration_bytes(lengths) {
             return Some(violation);
         }
-        self.extra.iter().find_map(|(name, path)| {
+        self.0.iter().find_map(|(name, path)| {
             let registration = parse_local_scope(&format!("local@{name}"));
             let detail = if !matches!(registration, Ok(SymbolNamespace::NamedLocal { .. })) {
                 "registration name is not canonical"
@@ -53,8 +77,8 @@ impl McpConfiguration {
             } else {
                 return None;
             };
-            Some(ConfigurationViolation::McpRegistrationInvalid {
-                field: "mcp.extra",
+            Some(ConfigurationViolation::ScopeRegistrationInvalid {
+                field: "projects",
                 name: name.clone(),
                 detail,
             })
@@ -84,7 +108,7 @@ fn registration_bytes(
         match bytes {
             Some(value) if value <= CONFIGURATION_FILE_BYTES_MAX => Ok(value),
             _ => Err(ConfigurationViolation::LimitOutOfRange {
-                field: "mcp.extra",
+                field: "projects",
                 value: bytes.unwrap_or(u64::MAX),
                 min: 0,
                 max: CONFIGURATION_FILE_BYTES_MAX,
@@ -93,39 +117,33 @@ fn registration_bytes(
     })
 }
 
-impl JsonSchema for McpConfiguration {
+impl JsonSchema for ProjectsConfiguration {
     fn schema_name() -> std::borrow::Cow<'static, str> {
-        "McpConfiguration".into()
+        "ProjectsConfiguration".into()
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "extra": {
-                    "type": "object",
-                    "default": {},
-                    "description": "Explicit named local projects. Aggregate UTF-8 name and path bytes must fit the configuration document byte budget before roots are resolved.",
-                    "propertyNames": {
-                        "pattern": "^[a-z][a-z0-9_-]*$",
-                        "maxLength": SYMBOL_FQDN_BYTES_MAX - "local@".len(),
-                        "not": {"enum": ["local", "global", "all"]}
-                    },
-                    "additionalProperties": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": CONFIGURATION_FILE_BYTES_MAX,
-                        "allOf": [
-                            {"not": {"pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"}},
-                            {"anyOf": [
-                                {"const": "~"},
-                                {"pattern": "^~/"},
-                                {"not": {"pattern": "^~"}}
-                            ]}
-                        ]
-                    }
-                }
+            "default": {},
+            "description": "Other local projects served under this root, by registration name and path. Aggregate UTF-8 name and path bytes must fit the configuration document byte budget before roots are resolved.",
+            "propertyNames": {
+                "pattern": "^[a-z][a-z0-9_-]*$",
+                "maxLength": SYMBOL_FQDN_BYTES_MAX - "local@".len(),
+                "not": {"enum": ["local", "global", "all"]}
+            },
+            "additionalProperties": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": CONFIGURATION_FILE_BYTES_MAX,
+                "allOf": [
+                    {"not": {"pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"}},
+                    {"anyOf": [
+                        {"const": "~"},
+                        {"pattern": "^~/"},
+                        {"not": {"pattern": "^~"}}
+                    ]}
+                ]
             }
         })
     }

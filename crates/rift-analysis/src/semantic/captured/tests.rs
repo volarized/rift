@@ -725,7 +725,7 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
     for owner in [
         SymbolNamespace::Local,
         SymbolNamespace::NamedLocal {
-            name: "cloud".to_owned(),
+            name: "api".to_owned(),
         },
     ] {
         let input = ModulePlacementInput::project(

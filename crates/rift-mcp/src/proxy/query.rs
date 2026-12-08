@@ -229,7 +229,7 @@ impl RiftProxy {
         let owner = self
             .backends
             .get(backend)
-            .ok_or_else(|| self.extra.refusal(backend, "search", "scope"))?;
+            .ok_or_else(|| self.registrations.refusal(backend, "search", "scope"))?;
         let response = owner.forward_read(request).await?;
         let Ok(CallToolResponse::Complete(result)) = &response else {
             return Ok(response);

@@ -2216,10 +2216,10 @@ const ANCESTRY_MARKERS: [u8; 2] = *b"~^";
 
 /// Which corpus a read searches. The names identify logical corpora, not storage
 /// locations: `global` reaches collected package and runtime facts selected by the dependency context.
-/// A `local@name` scope selects an extra project accepted by the current connection.
+/// A `local@name` scope selects a registered project accepted by the current connection.
 /// A `local:name` scope selects a profile defined in the root configuration.
 /// A `local@name:profile` scope selects a profile defined in the root configuration of
-/// that extra project.
+/// that project.
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum SearchScope {
     /// The project tree the server serves.
@@ -2227,10 +2227,10 @@ pub enum SearchScope {
     Local,
     /// Collected package and runtime facts selected by the dependency context.
     Global,
-    /// The primary project, configured profiles, accepted extra projects with their profiles,
+    /// The primary project, configured profiles, accepted projects with their profiles,
     /// and global facts, merged by rank.
     All,
-    /// One extra project accepted by the current connection.
+    /// One registered project accepted by the current connection.
     NamedLocal {
         /// Accepted registration name.
         name: String,
@@ -2240,9 +2240,9 @@ pub enum SearchScope {
         /// Accepted profile name.
         name: String,
     },
-    /// One profile defined in the root configuration of an extra project.
+    /// One profile defined in the root configuration of a registered project.
     NamedProfileLocal {
-        /// Accepted registration name of the extra project.
+        /// Accepted registration name of the project.
         project: String,
         /// Profile name defined in that project's root configuration.
         name: String,
@@ -2337,7 +2337,7 @@ impl JsonSchema for SearchScope {
                     "not": {"pattern": crate::identity::LOCAL_SCOPE_RESERVED_PATTERN}
                 }
             ],
-            "description": "Which corpus a read searches. local@name selects an accepted extra project; local:name selects a root-defined profile; local@name:profile selects a profile defined by that extra project."
+            "description": "Which corpus a read searches. local@name selects an accepted project; local:name selects a root-defined profile; local@name:profile selects a profile defined by that project."
         })
     }
 }
@@ -3265,22 +3265,22 @@ mod tests {
             ("global", SearchScope::Global),
             ("all", SearchScope::All),
             (
-                "local@cloud",
+                "local@api",
                 SearchScope::NamedLocal {
-                    name: "cloud".to_owned(),
+                    name: "api".to_owned(),
                 },
             ),
             (
-                "local:cloud",
+                "local:api",
                 SearchScope::ProfileLocal {
-                    name: "cloud".to_owned(),
+                    name: "api".to_owned(),
                 },
             ),
             (
-                "local@cloud:docs",
+                "local@api:guide",
                 SearchScope::NamedProfileLocal {
-                    project: "cloud".to_owned(),
-                    name: "docs".to_owned(),
+                    project: "api".to_owned(),
+                    name: "guide".to_owned(),
                 },
             ),
         ] {
@@ -3299,25 +3299,25 @@ mod tests {
             "local@local",
             "local@global",
             "local@all",
-            "local@Cloud",
-            "local@cloud/path",
-            "local@cloud%2D",
+            "local@Api",
+            "local@api/path",
+            "local@api%2D",
             "local:",
             "local:local",
             "local:global",
             "local:all",
-            "local:Cloud",
-            "local:cloud/path",
-            "local:cloud%2D",
-            "local#cloud",
-            "local%23cloud",
-            "local@cloud:",
-            "local@cloud:all",
+            "local:Api",
+            "local:api/path",
+            "local:api%2D",
+            "local#api",
+            "local%23api",
+            "local@api:",
+            "local@api:all",
             "local@all:docs",
-            "local@cloud:Docs",
-            "local@cloud#docs",
-            "local:docs@cloud",
-            "local@cloud:docs:api",
+            "local@api:Guide",
+            "local@api#guide",
+            "local:guide@api",
+            "local@api:guide:web",
             "npm/npmjs.org/beacon@1.0.0",
         ] {
             assert!(!validator.is_valid(&json!(wire)));
@@ -3326,13 +3326,13 @@ mod tests {
         for name in [
             String::new(),
             "global".to_owned(),
-            "Cloud".to_owned(),
+            "Api".to_owned(),
             "x".repeat(crate::identity::SYMBOL_FQDN_BYTES_MAX + 1),
         ] {
             assert!(serde_json::to_value(SearchScope::NamedLocal { name: name.clone() }).is_err());
             assert!(
                 serde_json::to_value(SearchScope::NamedProfileLocal {
-                    project: "cloud".to_owned(),
+                    project: "api".to_owned(),
                     name: name.clone(),
                 })
                 .is_err()
@@ -3378,7 +3378,7 @@ mod tests {
             |word| format!("local@{word}"),
             |word| format!("local:{word}"),
             |word| format!("local@{word}:docs"),
-            |word| format!("local@cloud:{word}"),
+            |word| format!("local@api:{word}"),
         ];
         for (word, reserved) in [
             ("local", true),
@@ -3408,16 +3408,16 @@ mod tests {
     }
 
     #[test]
-    fn search_extra_profile_scope_bound_matches_the_shared_codec_and_schema() {
+    fn search_project_profile_scope_bound_matches_the_shared_codec_and_schema() {
         let name = "x".repeat(crate::identity::SYMBOL_FQDN_BYTES_MAX - "local@sample:".len());
         let scope = SearchScope::NamedProfileLocal {
             project: "sample".to_owned(),
             name: name.clone(),
         };
-        let wire = serde_json::to_value(&scope).expect("exact extra profile bound serializes");
+        let wire = serde_json::to_value(&scope).expect("exact project profile bound serializes");
         assert_eq!(
             serde_json::from_value::<SearchScope>(wire.clone())
-                .expect("exact extra profile bound parses"),
+                .expect("exact project profile bound parses"),
             scope
         );
         let schema = serde_json::to_value(schema_for!(SearchScope)).expect("scope schema");
@@ -3443,7 +3443,7 @@ mod tests {
         assert_eq!(SearchScope::default(), SearchScope::Local);
         assert_ne!(
             serde_json::from_value::<SearchScope>(json!("local:docs")).expect("profile scope"),
-            serde_json::from_value::<SearchScope>(json!("local@docs")).expect("extra scope"),
+            serde_json::from_value::<SearchScope>(json!("local@docs")).expect("project scope"),
         );
         let name = "x".repeat(crate::identity::SYMBOL_FQDN_BYTES_MAX - "local:".len());
         let scope = SearchScope::ProfileLocal { name: name.clone() };
