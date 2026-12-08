@@ -626,4 +626,56 @@ mod tests {
             );
         }
     }
+
+    fn roots_1721(paths: &[&str], exports: serde_json::Value) -> BTreeSet<String> {
+        let paths = paths
+            .iter()
+            .map(|path| ProjectPath::new(*path).expect("package path"))
+            .collect::<Vec<_>>();
+        let sources = paths
+            .iter()
+            .map(|path| crate::PackageSource::new(path, ""))
+            .collect::<Vec<_>>();
+        let language = rift_syntax::ShippedLanguage::TypeScript.language();
+        let input = ModulePlacementInput::project(
+            &SymbolNamespace::Local,
+            &language,
+            &sources,
+            &[],
+            &[],
+            crate::ExactPackageLimits::new(10, 1024),
+        )
+        .expect("captured project input");
+        let files = PackageFiles::captured(&input);
+        let exports: Exports = serde_json::from_value(exports).expect("exports");
+        export_roots(&files, &exports)
+            .into_iter()
+            .map(|path| path.as_str().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn export_pattern_1721_names_written_typescript_files_exactly() {
+        let roots = roots_1721(
+            &["src/a.ts", "src/Button.tsx", "src/c.d.ts"],
+            serde_json::json!({ "./*": "./src/*.ts" }),
+        );
+        assert!(roots.contains("src/a.ts"), "{roots:?}");
+        assert!(!roots.contains("src/Button.tsx"), "{roots:?}");
+    }
+
+    #[test]
+    fn export_target_1721_keeps_written_declaration() {
+        for exports in [
+            serde_json::json!("./index.d.ts"),
+            serde_json::json!({ ".": { "types": "./index.d.ts" } }),
+        ] {
+            let roots = roots_1721(&["index.d.ts", "index.ts"], exports.clone());
+            assert_eq!(
+                roots,
+                BTreeSet::from(["index.d.ts".to_owned()]),
+                "{exports}"
+            );
+        }
+    }
 }

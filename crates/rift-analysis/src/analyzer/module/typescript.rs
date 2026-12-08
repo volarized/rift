@@ -1532,8 +1532,11 @@ impl Exports {
         let Some(expanded) = expanded.strip_prefix("./") else {
             return false;
         };
-        crate::static_resolution::declared_extensions(expanded)
-            .is_some_and(|(stem, _, _)| stem == path && !files.has_type_substitution(expanded))
+        crate::static_resolution::declared_extensions(
+            expanded,
+            crate::static_resolution::Spelling::PackageTarget,
+        )
+        .is_some_and(|(stem, _, _)| stem == path && !files.has_type_substitution(expanded))
     }
 
     fn subpath_claim<'path>(

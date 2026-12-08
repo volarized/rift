@@ -145,7 +145,7 @@ impl<'source> Exports<'_, 'source> {
         let from_path = from.document.path.as_str();
         let path = relative_path(from_path, module, work)?;
         if is_declaration_file(from_path) {
-            return declared_file(self.files, self.modes, &path);
+            return declared_file(self.files, self.modes, &path, Spelling::Relative);
         }
         let commonjs = self
             .modes
@@ -945,7 +945,7 @@ pub(super) fn package_import_file<'index, 'source>(
     }
     let path = modes.import_alias(current, specifier, typescript, require, work)?;
     let path = path.as_str();
-    if typescript && let Some(typed) = declared_file(files, modes, path) {
+    if typescript && let Some(typed) = declared_file(files, modes, path, Spelling::PackageTarget) {
         typed.document.placement.logical_identity(".")?;
         return Some(typed);
     }
@@ -993,6 +993,7 @@ pub(super) fn declared_file<'index, 'source>(
     files: &'index dyn ExportFiles<'source>,
     modes: &PackageModes<'source>,
     path: &str,
+    spelling: Spelling,
 ) -> Option<&'index File<'source>> {
     let directory = path.strip_suffix('/');
     let mut stems = Vec::new();
@@ -1000,23 +1001,11 @@ pub(super) fn declared_file<'index, 'source>(
         if let Some(file) = typed_file(files, path) {
             return Some(file);
         }
-        if let Some((stem, sources, declarations)) = declared_extensions(path) {
+        if let Some((stem, sources, declarations)) = declared_extensions(path, spelling) {
             return first_declared(files, &[stem.to_owned()], sources, declarations);
         }
-        if !is_declaration_file(path)
-            && let Some(file) = [
-                (".ts", ".d.ts"),
-                (".tsx", ".d.ts"),
-                (".mts", ".d.mts"),
-                (".cts", ".d.cts"),
-            ]
-            .into_iter()
-            .find_map(|(source, declaration)| {
-                let stem = path.strip_suffix(source)?;
-                typed_file(files, &format!("{stem}{declaration}"))
-            })
-        {
-            return Some(file);
+        if written_typescript(path) {
+            return None;
         }
         stems.push(path.to_owned());
     }
@@ -1032,11 +1021,11 @@ pub(super) fn declared_file<'index, 'source>(
         })
         && let Some(file) = folder_path(folder, written).and_then(|written| {
             typed_file(files, &written).or_else(|| {
-                let (stem, sources, declarations) = declared_extensions(&written).unwrap_or((
-                    written.as_str(),
-                    SOURCES,
-                    DECLARATIONS,
-                ));
+                let (stem, sources, declarations) = declared_extensions(
+                    &written,
+                    Spelling::Relative,
+                )
+                .unwrap_or((written.as_str(), SOURCES, DECLARATIONS));
                 first_declared(files, &[stem.to_owned()], sources, declarations)
             })
         })
@@ -1051,32 +1040,94 @@ const SOURCES: &[EcmaScriptExtension] = &[EcmaScriptExtension::Ts, EcmaScriptExt
 const JSX_SOURCES: &[EcmaScriptExtension] = &[EcmaScriptExtension::Tsx, EcmaScriptExtension::Ts];
 const DECLARATIONS: &[EcmaScriptExtension] = &[EcmaScriptExtension::Dts];
 
-/// The stem of a written path, with the extensions of its sources and declarations.
+/// How a module path was written. TypeScript substitutes a written TypeScript extension only
+/// for a relative specifier; a package `exports` or `imports` target names its file exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Spelling {
+    Relative,
+    PackageTarget,
+}
+
+/// A written extension with the source and declaration extensions TypeScript tries for it.
+type Substitution = (
+    EcmaScriptExtension,
+    &'static [EcmaScriptExtension],
+    &'static [EcmaScriptExtension],
+);
+
+/// Declaration suffixes precede the source suffixes they end with.
+const TYPESCRIPT_SUBSTITUTIONS: &[Substitution] = &[
+    (EcmaScriptExtension::Dts, SOURCES, DECLARATIONS),
+    (EcmaScriptExtension::Ts, SOURCES, DECLARATIONS),
+    (EcmaScriptExtension::Tsx, JSX_SOURCES, DECLARATIONS),
+    (
+        EcmaScriptExtension::Dmts,
+        &[EcmaScriptExtension::Mts],
+        &[EcmaScriptExtension::Dmts],
+    ),
+    (
+        EcmaScriptExtension::Mts,
+        &[EcmaScriptExtension::Mts],
+        &[EcmaScriptExtension::Dmts],
+    ),
+    (
+        EcmaScriptExtension::Dcts,
+        &[EcmaScriptExtension::Cts],
+        &[EcmaScriptExtension::Dcts],
+    ),
+    (
+        EcmaScriptExtension::Cts,
+        &[EcmaScriptExtension::Cts],
+        &[EcmaScriptExtension::Dcts],
+    ),
+];
+
+const RUNTIME_SUBSTITUTIONS: &[Substitution] = &[
+    (EcmaScriptExtension::Js, SOURCES, DECLARATIONS),
+    (EcmaScriptExtension::Jsx, JSX_SOURCES, DECLARATIONS),
+    (
+        EcmaScriptExtension::Mjs,
+        &[EcmaScriptExtension::Mts],
+        &[EcmaScriptExtension::Dmts],
+    ),
+    (
+        EcmaScriptExtension::Cjs,
+        &[EcmaScriptExtension::Cts],
+        &[EcmaScriptExtension::Dcts],
+    ),
+];
+
+/// The stem of a written path, with the extensions of its sources and declarations. A written
+/// TypeScript extension is substituted only in a relative spelling.
 pub(crate) fn declared_extensions(
     path: &str,
+    spelling: Spelling,
 ) -> Option<(
     &str,
     &'static [EcmaScriptExtension],
     &'static [EcmaScriptExtension],
 )> {
-    use EcmaScriptExtension::{Cjs, Cts, Dcts, Dmts, Dts, Js, Jsx, Mjs, Mts, Ts, Tsx};
-    [
-        (Dts, SOURCES, DECLARATIONS),
-        (Ts, SOURCES, DECLARATIONS),
-        (Tsx, JSX_SOURCES, DECLARATIONS),
-        (Dmts, &[Mts], &[Dmts]),
-        (Mts, &[Mts], &[Dmts]),
-        (Dcts, &[Cts], &[Dcts]),
-        (Cts, &[Cts], &[Dcts]),
-        (Js, SOURCES, DECLARATIONS),
-        (Jsx, JSX_SOURCES, DECLARATIONS),
-        (Mjs, &[Mts], &[Dmts]),
-        (Cjs, &[Cts], &[Dcts]),
-    ]
-    .into_iter()
-    .find_map(|(written, sources, declarations)| {
-        Some((path.strip_suffix(written.as_str())?, sources, declarations))
-    })
+    let typescript = match spelling {
+        Spelling::Relative => TYPESCRIPT_SUBSTITUTIONS,
+        Spelling::PackageTarget => &[],
+    };
+    typescript
+        .iter()
+        .chain(RUNTIME_SUBSTITUTIONS)
+        .find_map(|(written, sources, declarations)| {
+            Some((
+                path.strip_suffix(written.as_str())?,
+                *sources,
+                *declarations,
+            ))
+        })
+}
+
+/// Whether the path ends with an extension TypeScript loads as written.
+pub(crate) fn written_typescript(path: &str) -> bool {
+    TYPESCRIPT_SUBSTITUTIONS
+        .iter()
+        .any(|(written, _, _)| path.ends_with(written.as_str()))
 }
 
 fn typed_file<'index, 'source>(

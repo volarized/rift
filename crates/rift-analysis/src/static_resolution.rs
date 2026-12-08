@@ -47,7 +47,9 @@ use rift_syntax::{
 
 pub(crate) use captured_rows::{CapturedRows, ProjectSymbolOrdinals};
 pub(crate) use external::ExternalOccurrence;
-pub(crate) use javascript_exports::{declared_extensions, is_declaration_file};
+pub(crate) use javascript_exports::{
+    Spelling, declared_extensions, is_declaration_file, written_typescript,
+};
 pub(crate) use occurrence_rows::{OccurrenceRange, OccurrenceRows, UsageOrder};
 pub(crate) use replay::{StaticReplay, StaticReplaySource};
 

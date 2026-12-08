@@ -7,9 +7,15 @@ use rift_core::ProjectPath;
 use rift_protocol::read::ProjectPath as ObservationPath;
 
 use super::{Loader, PackageMetadata, entry_path, export_subpath_is_valid};
-use crate::static_resolution::{declared_extensions, is_declaration_file};
+use crate::static_resolution::{
+    Spelling, declared_extensions, is_declaration_file, written_typescript,
+};
 use crate::{ArchiveMemberKind, ModulePlacementInput, PackageSource};
 
+/// The file name of a package or folder manifest.
+const PACKAGE_MANIFEST: &str = "package.json";
+/// The folder manifest fields TypeScript reads for a package file, in order.
+const PACKAGE_FILE_FIELDS: [&str; 3] = ["typings", "types", "main"];
 /// Extensions Node tries after an exact file name, in its order.
 const RUNTIME_EXTENSIONS: [EcmaScriptExtension; 3] = [
     EcmaScriptExtension::Js,
@@ -76,7 +82,9 @@ impl<'input> PackageFiles<'input> {
             manifests: sources
                 .iter()
                 .chain(context)
-                .filter(|source| source.path().as_str().rsplit('/').next() == Some("package.json"))
+                .filter(|source| {
+                    source.path().as_str().rsplit('/').next() == Some(PACKAGE_MANIFEST)
+                })
                 .map(|source| (source.path().as_str(), source.text()))
                 .collect(),
             observed,
@@ -221,7 +229,8 @@ impl<'input> PackageFiles<'input> {
             .filter(|path| is_declaration_file(path.as_str()))
     }
 
-    /// Relative reference-types directives probe only declaration candidates.
+    /// Relative reference-types directives probe declaration candidates for files; a folder's
+    /// own manifest step also tries sources, as TypeScript does.
     pub(super) fn reference_types(
         &self,
         from: &ProjectPath,
@@ -263,24 +272,16 @@ impl<'input> PackageFiles<'input> {
         if let Some(file) = self.first_type_file(type_file_candidates(&path), declarations_only) {
             return Some(file);
         }
-        let manifest = format!("{path}/package.json");
-        if self.presence(&manifest) == Presence::File {
-            let metadata: serde_json::Value =
-                serde_json::from_str(self.manifests.get(manifest.as_str())?).ok()?;
-            let types = metadata
-                .get("types")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| metadata.get("typings").and_then(serde_json::Value::as_str));
-            if let Some(types) = types
-                && let Some(target) = folder_path(&path, types)
-                && let Some(candidates) = types_candidates(&target)
-                && let Some(file) = self.first_type_file(candidates, declarations_only)
-            {
-                return Some(file);
-            }
-            let main = metadata.get("main")?.as_str()?;
-            let target = folder_path(&path, main)?;
-            return self.first_type_file(type_file_candidates(&target), declarations_only);
+        // A folder's own manifest names one package file; the folder index follows when that
+        // file is not found or the manifest names none.
+        let manifest = format!("{path}/{PACKAGE_MANIFEST}");
+        if self.presence(&manifest) == Presence::File
+            && let Some(file) = package_file(self.manifests.get(manifest.as_str())?)
+            && let Some(target) = folder_path(&path, &file)
+            && let Some(found) =
+                self.first_type_file(package_file_candidates(&target, declarations_only), false)
+        {
+            return Some(found);
         }
         self.first_type_file(
             TYPES_EXTENSIONS.map(|extension| format!("{path}/index{}", extension.as_str())),
@@ -359,7 +360,7 @@ impl<'input> PackageFiles<'input> {
                 observed.get(&ObservationPath(path.clone())),
                 Some(Some(ArchiveMemberKind::Link))
             )
-        }) || self.presence(&format!("{path}/package.json")) == Presence::File
+        }) || self.presence(&format!("{path}/{PACKAGE_MANIFEST}")) == Presence::File
         {
             return None;
         }
@@ -542,8 +543,13 @@ pub(super) fn resolve(
     }
 }
 
+/// The TypeScript files tried for a runtime spelling in a package target.
 pub(super) fn type_substitutions(path: &str) -> Option<impl Iterator<Item = String> + '_> {
-    let (stem, sources, declarations) = declared_extensions(path)?;
+    substitutions(path, Spelling::PackageTarget)
+}
+
+fn substitutions(path: &str, spelling: Spelling) -> Option<impl Iterator<Item = String> + '_> {
+    let (stem, sources, declarations) = declared_extensions(path, spelling)?;
     Some(
         sources
             .iter()
@@ -552,14 +558,49 @@ pub(super) fn type_substitutions(path: &str) -> Option<impl Iterator<Item = Stri
     )
 }
 
-/// File candidates before TypeScript considers a directory's manifest or index.
+/// TypeScript's `loadModuleFromFile`: the written extension substituted, then each supported
+/// extension appended.
 fn type_file_candidates(path: &str) -> Vec<String> {
-    match type_substitutions(path) {
-        Some(candidates) => candidates.collect(),
-        None => TYPES_EXTENSIONS
-            .map(|extension| format!("{path}{}", extension.as_str()))
-            .to_vec(),
+    substitutions(path, Spelling::Relative)
+        .into_iter()
+        .flatten()
+        .chain(TYPES_EXTENSIONS.map(|extension| format!("{path}{}", extension.as_str())))
+        .collect()
+}
+
+/// The package file a folder manifest names: `typings`, then `types`, then `main`. An empty or
+/// non-string field is unset, and unreadable JSON names none.
+fn package_file(manifest: &str) -> Option<String> {
+    let metadata: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(manifest).ok()?;
+    PACKAGE_FILE_FIELDS.into_iter().find_map(|field| {
+        metadata
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+/// TypeScript's loader for a folder manifest's package file. The file is first read as
+/// written: exactly with a TypeScript extension, else substituted, keeping declarations for a
+/// declarations-only lookup. Sources then join, with appended extensions and the file's index.
+fn package_file_candidates(file: &str, declarations_only: bool) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if written_typescript(file) && (is_declaration_file(file) || !declarations_only) {
+        candidates.push(file.to_owned());
+    } else {
+        candidates.extend(
+            substitutions(file, Spelling::Relative)
+                .into_iter()
+                .flatten()
+                .filter(|path| !declarations_only || is_declaration_file(path)),
+        );
     }
+    candidates.extend(type_file_candidates(file));
+    candidates
+        .extend(TYPES_EXTENSIONS.map(|extension| format!("{file}/index{}", extension.as_str())));
+    candidates
 }
 
 /// Node's `LOAD_AS_DIRECTORY` order for a written `main`, or the package's index without
@@ -682,8 +723,8 @@ pub(in crate::analyzer) fn build_paths(
         return None;
     }
     let path = manifest.path().as_str();
-    if path != "package.json" {
-        let directory = path.strip_suffix("/package.json")?;
+    if path != PACKAGE_MANIFEST {
+        let directory = path.strip_suffix(PACKAGE_MANIFEST)?.strip_suffix('/')?;
         let metadata: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(manifest.text()).ok()?;
         let main = metadata.get("main")?.as_str()?;
@@ -778,25 +819,33 @@ mod tests {
         );
     }
     #[test]
-    fn relative_folder_1721_uses_context_manifest_without_index_fallback() {
+    fn relative_folder_1721_follows_typescript_manifest_order() {
         let from = ProjectPath::new("index.d.ts").expect("entry path");
         let manifest_path = ProjectPath::new("g/package.json").expect("manifest path");
-        let paths = ["g/index.d.ts", "g/lib.d.ts", "g/main.d.ts"]
-            .map(|path| ProjectPath::new(path).expect("candidate path"));
+        let paths = [
+            "g/index.d.ts",
+            "g/lib.d.ts",
+            "g/main.d.ts",
+            "g/sub/index.d.ts",
+        ]
+        .map(|path| ProjectPath::new(path).expect("candidate path"));
         let sources = paths.each_ref().map(|path| PackageSource::new(path, ""));
         for (manifest, expected) in [
-            ("{}", None),
-            ("invalid json", None),
-            (r#"{"types":"missing.d.ts"}"#, None),
-            (r#"{"main":"missing.js"}"#, None),
-            (r#"{"types":"lib.ts"}"#, None),
-            (r#"{"types":"lib.d.ts","main":"main.js"}"#, Some(&paths[1])),
-            (r#"{"typings":"lib.d.ts"}"#, Some(&paths[1])),
-            (
-                r#"{"types":"missing.d.ts","main":"main.js"}"#,
-                Some(&paths[2]),
-            ),
-            (r#"{"main":"main.js"}"#, Some(&paths[2])),
+            ("{}", &paths[0]),
+            ("invalid json", &paths[0]),
+            (r#"{"types":"missing.d.ts"}"#, &paths[0]),
+            (r#"{"main":"missing.js"}"#, &paths[0]),
+            (r#"{"types":"missing.d.ts","main":"main.js"}"#, &paths[0]),
+            (r#"{"types":"lib.ts"}"#, &paths[1]),
+            (r#"{"types":"lib.d.ts","main":"main.js"}"#, &paths[1]),
+            (r#"{"typings":"lib.d.ts"}"#, &paths[1]),
+            (r#"{"types":"main.d.ts","typings":"lib.d.ts"}"#, &paths[1]),
+            (r#"{"typings":"","types":"lib.d.ts"}"#, &paths[1]),
+            (r#"{"types":"","main":"main.js"}"#, &paths[2]),
+            (r#"{"types":1,"main":"main.js"}"#, &paths[2]),
+            (r#"{"main":"main.js"}"#, &paths[2]),
+            (r#"{"main":"sub"}"#, &paths[3]),
+            (r#"{"types":"sub"}"#, &paths[3]),
         ] {
             let context = [PackageSource::new(&manifest_path, manifest)];
             let files = PackageFiles::from_sources(&sources, &context, None);
@@ -805,7 +854,7 @@ mod tests {
                     files
                         .relative_module(&from, "./g", declarations_only)
                         .as_ref(),
-                    expected,
+                    Some(expected),
                     "{manifest}, declarations only: {declarations_only}"
                 );
             }

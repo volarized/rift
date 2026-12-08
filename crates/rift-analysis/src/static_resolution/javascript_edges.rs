@@ -1567,7 +1567,12 @@ impl<'source> Index<'source> {
         let path = javascript_exports::relative_path(current, specifier, work)?;
         let declaration_only = javascript_exports::is_declaration_file(current);
         let imported = if declaration_only {
-            javascript_exports::declared_file(&self.files, &self.javascript, &path)
+            javascript_exports::declared_file(
+                &self.files,
+                &self.javascript,
+                &path,
+                javascript_exports::Spelling::Relative,
+            )
         } else {
             if !require && self.javascript.mode(current, work) == ModuleMode::CommonJs {
                 return None;
