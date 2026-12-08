@@ -8,9 +8,10 @@
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal as _, Write as _};
+use std::sync::{Mutex, PoisonError};
 
 use anstyle::{AnsiColor, Style};
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle, TermLike};
 
 /// Redraw interval of a spinner standing for a running stage.
 pub(crate) const SPINNER_TICK: std::time::Duration = std::time::Duration::from_millis(80);
@@ -699,11 +700,8 @@ impl Output {
         if !self.stderr.redraw || self.stderr.verbosity == Verbosity::Quiet {
             return Spinner { drawn: None };
         }
-        let drawn = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr())
-            .with_style(
-                ProgressStyle::with_template("{wide_msg} {spinner}")
-                    .unwrap_or_else(|_| ProgressStyle::default_spinner()),
-            )
+        let drawn = ProgressBar::with_draw_target(None, status_target())
+            .with_style(running_style())
             .with_message(line.render(self.stderr));
         drawn.enable_steady_tick(SPINNER_TICK);
         Spinner { drawn: Some(drawn) }
@@ -731,6 +729,133 @@ impl Output {
                     .and_then(|()| writer.flush())
             }
         };
+    }
+}
+
+/// The style of a running status line: the spinner, then the message cut to the width.
+///
+/// The message comes last so nothing is drawn after it: a line is never wider than the
+/// terminal, whatever the message holds.
+pub(crate) fn running_style() -> ProgressStyle {
+    ProgressStyle::with_template("{spinner} {wide_msg}")
+        .unwrap_or_else(|_| ProgressStyle::default_spinner())
+}
+
+/// The style of a finished status line: the message alone, cut to the width.
+pub(crate) fn finished_style() -> ProgressStyle {
+    ProgressStyle::with_template("{wide_msg}").unwrap_or_else(|_| ProgressStyle::default_spinner())
+}
+
+/// The draw target of status lines on stderr, refreshed at most 20 times a second.
+pub(crate) fn status_target() -> ProgressDrawTarget {
+    ProgressDrawTarget::term_like_with_hz(
+        Box::new(StatusTerminal::new(console::Term::buffered_stderr())),
+        20,
+    )
+}
+
+/// A terminal that ends each status line with an explicit line break.
+///
+/// indicatif pads every line with spaces to the full width and relies on the terminal
+/// wrapping there. Where the width is off, or the terminal wraps as soon as the last
+/// column is filled, lines run together or wrap twice, and each redraw lands below the
+/// last instead of over it. Here indicatif sees one column less, so no line reaches the
+/// last column, the padding becomes an erase to the end of the line, and the break before
+/// the next line is written only when that line comes, so the cursor stays at the end of
+/// the last line as indicatif expects.
+#[derive(Debug)]
+pub(crate) struct StatusTerminal<T> {
+    inner: T,
+    row: Mutex<StatusRow>,
+}
+
+/// Where the cursor of a [`StatusTerminal`] stands in the frame indicatif is drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusRow {
+    /// Placed by a cursor move or a flush: the next write lands where the cursor is.
+    Placed,
+    /// After a line's text: the next write is the padding indicatif adds to it.
+    Written,
+    /// After a line's padding: the next line must start on a new row.
+    Ended,
+}
+
+impl<T: TermLike> StatusTerminal<T> {
+    pub(crate) fn new(inner: T) -> Self {
+        Self {
+            inner,
+            row: Mutex::new(StatusRow::Placed),
+        }
+    }
+
+    fn place(&self) {
+        *self.row.lock().unwrap_or_else(PoisonError::into_inner) = StatusRow::Placed;
+    }
+}
+
+impl<T: TermLike> TermLike for StatusTerminal<T> {
+    fn width(&self) -> u16 {
+        self.inner.width().saturating_sub(1).max(1)
+    }
+
+    fn height(&self) -> u16 {
+        self.inner.height()
+    }
+
+    fn move_cursor_up(&self, n: usize) -> io::Result<()> {
+        self.place();
+        self.inner.move_cursor_up(n)
+    }
+
+    fn move_cursor_down(&self, n: usize) -> io::Result<()> {
+        self.place();
+        self.inner.move_cursor_down(n)
+    }
+
+    fn move_cursor_right(&self, n: usize) -> io::Result<()> {
+        self.inner.move_cursor_right(n)
+    }
+
+    fn move_cursor_left(&self, n: usize) -> io::Result<()> {
+        self.inner.move_cursor_left(n)
+    }
+
+    fn write_line(&self, s: &str) -> io::Result<()> {
+        self.place();
+        self.inner.write_line(s)
+    }
+
+    fn write_str(&self, s: &str) -> io::Result<()> {
+        if s == "\r" {
+            self.place();
+            return self.inner.write_str(s);
+        }
+        let mut row = self.row.lock().unwrap_or_else(PoisonError::into_inner);
+        match *row {
+            StatusRow::Written => {
+                *row = StatusRow::Ended;
+                self.inner.write_str("\x1b[K")
+            }
+            StatusRow::Ended => {
+                *row = StatusRow::Written;
+                self.inner.write_str("\n")?;
+                self.inner.write_str(s)
+            }
+            StatusRow::Placed => {
+                *row = StatusRow::Written;
+                self.inner.write_str(s)
+            }
+        }
+    }
+
+    fn clear_line(&self) -> io::Result<()> {
+        self.place();
+        self.inner.clear_line()
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        self.place();
+        self.inner.flush()
     }
 }
 
@@ -1053,7 +1178,7 @@ mod tests {
         drawn.force_draw();
         assert_eq!(
             terminal.frames(),
-            ["⏳ Waiting for a very long operation t *"]
+            ["* ⏳ Waiting for a very long operation t"]
         );
     }
 
@@ -1313,5 +1438,254 @@ mod tests {
         assert_eq!(thousands(1_000), "1,000");
         assert_eq!(thousands(18_234), "18,234");
         assert_eq!(thousands(1_234_567), "1,234,567");
+    }
+}
+
+#[cfg(test)]
+mod status_terminal_tests {
+    use std::io;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, TermLike};
+    use unicode_width::UnicodeWidthChar as _;
+
+    use super::{StatusTerminal, finished_style, running_style};
+
+    /// A screen of cells that wraps at its own width, as a terminal does, while telling
+    /// indicatif the width it `reports`.
+    #[derive(Debug, Clone)]
+    struct Screen {
+        reports: u16,
+        state: Arc<Mutex<Cells>>,
+    }
+
+    #[derive(Debug, Default)]
+    struct Cells {
+        width: usize,
+        /// Wraps as soon as the last column is filled, not at the next glyph.
+        eager: bool,
+        rows: Vec<Vec<char>>,
+        row: usize,
+        column: usize,
+    }
+
+    impl Cells {
+        fn cell_row(&mut self) -> &mut Vec<char> {
+            if self.rows.len() <= self.row {
+                self.rows.resize(self.row + 1, Vec::new());
+            }
+            &mut self.rows[self.row]
+        }
+
+        fn put(&mut self, glyph: char) {
+            let width = glyph.width().unwrap_or(0);
+            if width == 0 {
+                return;
+            }
+            if self.column + width > self.width {
+                self.row += 1;
+                self.column = 0;
+            }
+            let column = self.column;
+            let row = self.cell_row();
+            if row.len() < column + width {
+                row.resize(column + width, ' ');
+            }
+            row[column] = glyph;
+            if width == 2 {
+                row[column + 1] = '\0';
+            }
+            self.column += width;
+            if self.eager && self.column >= self.width {
+                self.row += 1;
+                self.column = 0;
+            }
+        }
+    }
+
+    impl Screen {
+        fn new(width: usize, reports: u16, eager: bool) -> Self {
+            Self {
+                reports,
+                state: Arc::new(Mutex::new(Cells {
+                    width,
+                    eager,
+                    ..Cells::default()
+                })),
+            }
+        }
+
+        fn cells(&self) -> std::sync::MutexGuard<'_, Cells> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// The visible rows, trailing blanks dropped.
+        fn lines(&self) -> Vec<String> {
+            let mut lines: Vec<String> = self
+                .cells()
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .filter(|cell| **cell != '\0')
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect();
+            while lines.last().is_some_and(String::is_empty) {
+                lines.pop();
+            }
+            lines
+        }
+    }
+
+    impl TermLike for Screen {
+        fn width(&self) -> u16 {
+            self.reports
+        }
+
+        fn move_cursor_up(&self, n: usize) -> io::Result<()> {
+            let mut cells = self.cells();
+            cells.row = cells.row.saturating_sub(n);
+            Ok(())
+        }
+
+        fn move_cursor_down(&self, n: usize) -> io::Result<()> {
+            self.cells().row += n;
+            Ok(())
+        }
+
+        fn move_cursor_right(&self, n: usize) -> io::Result<()> {
+            self.cells().column += n;
+            Ok(())
+        }
+
+        fn move_cursor_left(&self, n: usize) -> io::Result<()> {
+            let mut cells = self.cells();
+            cells.column = cells.column.saturating_sub(n);
+            Ok(())
+        }
+
+        fn write_line(&self, s: &str) -> io::Result<()> {
+            self.write_str(s)?;
+            self.write_str("\n")
+        }
+
+        fn write_str(&self, s: &str) -> io::Result<()> {
+            let mut cells = self.cells();
+            let mut rest = s;
+            while let Some(glyph) = rest.chars().next() {
+                if let Some(after) = rest.strip_prefix("\x1b[K") {
+                    let column = cells.column;
+                    cells.cell_row().truncate(column);
+                    rest = after;
+                    continue;
+                }
+                match glyph {
+                    '\n' => {
+                        cells.row += 1;
+                        cells.column = 0;
+                    }
+                    '\r' => cells.column = 0,
+                    glyph => cells.put(glyph),
+                }
+                rest = &rest[glyph.len_utf8()..];
+            }
+            Ok(())
+        }
+
+        fn clear_line(&self) -> io::Result<()> {
+            let mut cells = self.cells();
+            cells.cell_row().clear();
+            cells.column = 0;
+            Ok(())
+        }
+
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Draws three status lines through every phase of a sync on `screen` and answers the
+    /// rows shown after each frame.
+    fn frames_on(screen: &Screen) -> Vec<Vec<String>> {
+        let block = MultiProgress::with_draw_target(ProgressDrawTarget::term_like(Box::new(
+            StatusTerminal::new(screen.clone()),
+        )));
+        let bars: Vec<ProgressBar> = [
+            "📦 source  preparing...",
+            "📦 docs    waiting...",
+            "🔍 history analyzing...",
+        ]
+        .into_iter()
+        .map(|message| {
+            block.add(
+                ProgressBar::new_spinner()
+                    .with_style(running_style().tick_strings(&["*", "+", "-"]))
+                    .with_message(message),
+            )
+        })
+        .collect();
+        let mut frames = Vec::new();
+        let mut draw = |bar: &ProgressBar| {
+            bar.force_draw();
+            frames.push(screen.lines());
+        };
+        for tick in 0..4 {
+            bars[0].set_message(format!("📦 source  writing...  {tick} symbols"));
+            bars[0].tick();
+            draw(&bars[0]);
+        }
+        bars[1].set_style(finished_style());
+        bars[1].finish_with_message("📦 docs    written  12 pages");
+        draw(&bars[0]);
+        for tick in 0..3 {
+            bars[0].set_message(format!(
+                "📦 source  writing...  {tick} symbols, a message long enough to pass the width"
+            ));
+            bars[0].tick();
+            draw(&bars[0]);
+        }
+        bars[0].set_style(finished_style());
+        bars[0].finish_with_message("📦 source  indexed  3 symbols");
+        bars[2].set_style(finished_style());
+        bars[2].finish_with_message("🔍 history analyzed  9 Git revisions");
+        draw(&bars[2]);
+        frames
+    }
+
+    #[test]
+    fn status_lines_redraw_in_place_within_the_width() {
+        // The screen as wide as it reports, wrapping late or eagerly, and wider than it
+        // reports.
+        for screen in [
+            Screen::new(40, 40, false),
+            Screen::new(40, 40, true),
+            Screen::new(64, 40, false),
+        ] {
+            let frames = frames_on(&screen);
+            for frame in &frames {
+                assert_eq!(frame.len(), 3, "{frames:#?}");
+                for line in frame {
+                    assert!(
+                        unicode_width::UnicodeWidthStr::width(line.as_str()) < 40,
+                        "{line:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                frames.last().map(Vec::as_slice),
+                Some(
+                    [
+                        "📦 source  indexed  3 symbols".to_owned(),
+                        "📦 docs    written  12 pages".to_owned(),
+                        "🔍 history analyzed  9 Git revisions".to_owned(),
+                    ]
+                    .as_slice()
+                )
+            );
+            assert!(frames[0][0].starts_with("* 📦 source"), "{:?}", frames[0]);
+        }
     }
 }

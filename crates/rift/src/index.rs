@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar};
 use rift_error::{RiftError, errors};
 use rift_mcp::index_management::{self, IndexInfo, IndexProgress, SyncMode};
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
@@ -17,7 +17,7 @@ use rift_tracing::Readings;
 
 use crate::style::{
     Format, Glyph, Output, OutputStyle, Report, Role, SPINNER_TICK, StatusLine, Stream, Table,
-    Verbosity, log_prefix, size, thousands,
+    Verbosity, finished_style, log_prefix, running_style, size, thousands,
 };
 
 mod each;
@@ -1004,7 +1004,7 @@ impl SyncProgress {
             StageState::Running,
         ];
         let drawn = (shows && output.stderr.redraw).then(|| {
-            let terminal = MultiProgress::with_draw_target(ProgressDrawTarget::stderr());
+            let terminal = MultiProgress::with_draw_target(crate::style::status_target());
             let bars = Stage::ALL.map(|stage| {
                 let bar = terminal.add(
                     ProgressBar::new_spinner()
@@ -1136,17 +1136,12 @@ impl SyncProgress {
     /// Finishes the history line; answers the documentation pages the sync counted.
     fn finish(&self) -> u64 {
         self.advance(Stage::History, StageState::Finished);
+        if self.drawn.is_some() {
+            // The block leaves the cursor at the end of its last line.
+            self.output.write_text(Stream::Stderr, "\n");
+        }
         self.counts().pages
     }
-}
-
-fn running_style() -> ProgressStyle {
-    ProgressStyle::with_template("{wide_msg} {spinner}")
-        .unwrap_or_else(|_| ProgressStyle::default_spinner())
-}
-
-fn finished_style() -> ProgressStyle {
-    ProgressStyle::with_template("{wide_msg}").unwrap_or_else(|_| ProgressStyle::default_spinner())
 }
 
 /// A count and its noun, singular for one.
@@ -1593,7 +1588,7 @@ mod tests {
         assert_eq!(
             frames,
             [
-                "📦 source  writing...  123,456,789 sym ⠁",
+                "⠁ 📦 source  writing...  123,456,789 sym",
                 "📦 source  writing...  123,456,789 symbo",
             ]
         );
