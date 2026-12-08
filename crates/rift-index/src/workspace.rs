@@ -6,7 +6,7 @@ pub(crate) use revision::{BuildRead, IndexLineage, ReadProof};
 pub use symbol_view::WorkspaceSymbolView;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
@@ -4692,7 +4692,18 @@ impl WorkspaceIndex {
         paths: impl Iterator<Item = &'a ProjectPath>,
         unit_bytes_max: usize,
     ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
-        bounded_lexical_projections(self.index_documents_for(paths), unit_bytes_max)
+        let paths = paths.collect::<Vec<_>>();
+        let mut declarations = HashMap::new();
+        for path in &paths {
+            if let Some(file) = self.files.get(*path) {
+                repository_declarations(file, &mut declarations);
+            }
+        }
+        bounded_lexical_projections(
+            self.index_documents_for(paths),
+            &declarations,
+            unit_bytes_max,
+        )
     }
 
     /// Lexical rows for files of one retained commit, from committed source. Each file is
@@ -4712,9 +4723,13 @@ impl WorkspaceIndex {
             .par_chunks(PATHS_PER_BATCH)
             .map(|files| {
                 let mut units = Vec::new();
+                let mut declarations = HashMap::new();
                 let mut left_out = LeftOut::default();
                 for file in files {
                     let (text, facts) = self.committed_static_facts(file);
+                    if let Some(facts) = &facts {
+                        repository_declarations(facts, &mut declarations);
+                    }
                     self.push_file_documents(
                         facts.as_ref(),
                         text.as_ref(),
@@ -4722,7 +4737,7 @@ impl WorkspaceIndex {
                         &mut left_out,
                     );
                 }
-                bounded_lexical_projections(units, unit_bytes_max)
+                bounded_lexical_projections(units, &declarations, unit_bytes_max)
             })
             .collect::<Vec<_>>();
         let mut projections = BTreeMap::new();
@@ -4789,6 +4804,7 @@ pub(crate) struct CommittedFile<'a> {
 /// Leaves out each document wider than `unit_bytes_max`, then encodes the rest per path.
 fn bounded_lexical_projections(
     mut documents: Vec<IndexDocument>,
+    declarations: &HashMap<String, crate::lexical::RepositoryDeclaration>,
     unit_bytes_max: usize,
 ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
     documents.retain(|document| {
@@ -4806,7 +4822,28 @@ fn bounded_lexical_projections(
         );
         false
     });
-    crate::lexical::repository_lexical_projections(&documents)
+    crate::lexical::repository_lexical_projections(&documents, declarations)
+}
+
+/// Adds the declaration facts of every symbol `file` declares, keyed by the identity its
+/// symbol row carries.
+fn repository_declarations(
+    file: &IndexedFile,
+    declarations: &mut HashMap<String, crate::lexical::RepositoryDeclaration>,
+) {
+    let language = file.syntax().language();
+    let segment = language.identity_segment();
+    for symbol in file.syntax().symbols() {
+        declarations.insert(
+            symbol.provider_address(&segment, file.path().as_str()),
+            crate::lexical::RepositoryDeclaration {
+                language: language.clone(),
+                exact_kind: rift_core::ExactKind(symbol.kind.to_owned()),
+                start: symbol.range.start,
+                end: symbol.range.end,
+            },
+        );
+    }
 }
 
 impl WorkspaceIndex {

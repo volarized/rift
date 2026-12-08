@@ -29,7 +29,7 @@
 //! for it, and [`LexicalSearchIndex::index_trigrams`] indexes them later, in bounded
 //! transactions of their own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::ops::Range;
 
@@ -942,17 +942,42 @@ pub(crate) fn empty_repository_projection() -> Result<Vec<u8>, RiftError> {
         .map_err(|source| errors::index::lexical_storage().source(source).error())
 }
 
-/// The same bounded rows the lexical store writes, grouped at path granularity.
+/// The declaration facts a repository row keeps beside its searchable fields, so a row the
+/// served tree no longer holds still reads as a symbol.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RepositoryDeclaration {
+    pub(crate) language: rift_core::Language,
+    pub(crate) exact_kind: rift_core::ExactKind,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+}
+
+/// One repository row: the record the lexical store writes, and the declaration facts of a
+/// symbol row.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RepositoryLexicalRecord {
+    #[serde(flatten)]
+    pub(crate) record: LexicalDocumentRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) declaration: Option<RepositoryDeclaration>,
+}
+
+/// The same bounded rows the lexical store writes, grouped at path granularity, each
+/// symbol row carrying the facts `declarations` holds for its identity.
 pub(crate) fn repository_lexical_projections(
     documents: &[IndexDocument],
+    declarations: &HashMap<String, RepositoryDeclaration>,
 ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
-    let mut files: BTreeMap<ProjectPath, Vec<LexicalDocumentRecord>> = BTreeMap::new();
+    let mut files: BTreeMap<ProjectPath, Vec<RepositoryLexicalRecord>> = BTreeMap::new();
     for document in documents {
         let path = project_location(document)?;
         files
             .entry(path.clone())
             .or_default()
-            .push(projected_record(document, path));
+            .push(RepositoryLexicalRecord {
+                record: projected_record(document, path),
+                declaration: declarations.get(document.identity().as_str()).cloned(),
+            });
     }
     files
         .into_iter()

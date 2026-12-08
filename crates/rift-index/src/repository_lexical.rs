@@ -5,7 +5,7 @@ mod search;
 
 pub use search::HistoryMatch;
 
-use crate::lexical::LexicalDocumentRecord;
+use crate::lexical::RepositoryLexicalRecord;
 use rusqlite::{CachedStatement, Connection, Transaction, params};
 
 /// The statements that create the lexical projection tables, in order.
@@ -23,7 +23,8 @@ pub(crate) fn layout() -> [String; 6] {
         "CREATE TABLE repo_lexical_documents(
             id INTEGER PRIMARY KEY, projection INTEGER NOT NULL, identity TEXT NOT NULL,
             kind TEXT NOT NULL, byte_offset INTEGER, byte_length INTEGER NOT NULL,
-            tokens INTEGER NOT NULL, UNIQUE(projection,identity)
+            tokens INTEGER NOT NULL, language TEXT, exact_kind TEXT, name TEXT,
+            qualified_name TEXT, start INTEGER, end INTEGER, UNIQUE(projection,identity)
         )"
         .to_owned(),
         format!(
@@ -51,6 +52,10 @@ pub(crate) fn mark_ready(tx: &Transaction<'_>, generation: i64) -> rusqlite::Res
         [generation],
     )?;
     Ok(())
+}
+
+fn stored_offset(offset: u64) -> rusqlite::Result<i64> {
+    i64::try_from(offset).map_err(|_| rusqlite::Error::InvalidQuery)
 }
 
 fn invalid_path() -> rusqlite::Error {
@@ -87,8 +92,9 @@ impl<'db> ProjectionWriter<'db> {
                  WHERE id=?1",
             )?,
             document: db.prepare_cached(
-                "INSERT INTO repo_lexical_documents(projection,identity,kind,byte_offset,byte_length,tokens)
-                 VALUES(?1,?2,?3,?4,?5,0)",
+                "INSERT INTO repo_lexical_documents(projection,identity,kind,byte_offset,byte_length,tokens,
+                 language,exact_kind,name,qualified_name,start,end)
+                 VALUES(?1,?2,?3,?4,?5,0,?6,?7,?8,?9,?10,?11)",
             )?,
             words: db.prepare_cached(
                 "INSERT INTO repo_lexical_fts(rowid,name,qualified_name,identifier_terms,signature,documentation,file_content)
@@ -105,22 +111,38 @@ impl<'db> ProjectionWriter<'db> {
     /// Stages the encoded lexical records of `path` and answers the projection's row id and
     /// its document count.
     pub(crate) fn stage(&mut self, path: &str, payload: &[u8]) -> rusqlite::Result<(i64, i64)> {
-        let records: Vec<LexicalDocumentRecord> =
+        let records: Vec<RepositoryLexicalRecord> =
             serde_json::from_slice(payload).map_err(invalid_payload)?;
         self.projection.execute([path])?;
         let projection = self.db.last_insert_rowid();
         let mut total = 0i64;
         let mut files = 0i64;
-        for rec in &records {
+        for row in &records {
+            let rec = &row.record;
             if rec.path != path {
                 return Err(invalid_path());
             }
+            let declaration = row.declaration.as_ref();
+            let language = declaration
+                .map(|declaration| serde_json::to_string(&declaration.language))
+                .transpose()
+                .map_err(invalid_payload)?;
             self.document.execute(params![
                 projection,
                 rec.identity,
                 rec.kind,
                 rec.byte_offset,
-                rec.byte_length
+                rec.byte_length,
+                language,
+                declaration.map(|declaration| declaration.exact_kind.0.as_str()),
+                declaration.and(rec.name.as_deref()),
+                declaration.and(rec.qualified_name.as_deref()),
+                declaration
+                    .map(|declaration| stored_offset(declaration.start))
+                    .transpose()?,
+                declaration
+                    .map(|declaration| stored_offset(declaration.end))
+                    .transpose()?
             ])?;
             let id = self.db.last_insert_rowid();
             self.words.execute(params![

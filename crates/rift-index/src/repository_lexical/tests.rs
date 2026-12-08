@@ -1,5 +1,6 @@
 use super::*;
 use crate::WorkspaceContentCache;
+use crate::lexical::LexicalDocumentRecord;
 use crate::repository_generation::{
     GenerationChange, GenerationFile, PublishResult, RepositoryView,
 };
