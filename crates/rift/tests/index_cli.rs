@@ -117,6 +117,65 @@ fn a_sync_reports_the_counts_info_reads_afterwards() -> TestResult {
     Ok(())
 }
 
+/// The count the finished `docs` stage line of `stderr` names.
+fn docs_line_pages(stderr: &str) -> Option<u64> {
+    let line = stderr
+        .lines()
+        .find(|line| line.contains("📦 docs    indexed"))?;
+    let count = line.split("indexed").nth(1)?.split_whitespace().next()?;
+    count.replace(',', "").parse().ok()
+}
+
+#[test]
+fn a_sync_names_the_documentation_pages_it_wrote_on_the_docs_line() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    git(root.path(), &["init", "-q"])?;
+    std::fs::create_dir_all(root.path().join("src"))?;
+    std::fs::create_dir_all(root.path().join("docs"))?;
+    std::fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname = \"beacon\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    std::fs::write(root.path().join("src/lib.rs"), "pub fn beacon() {}\n")?;
+    std::fs::write(
+        root.path().join("pyproject.toml"),
+        "[project]\nname = \"beacon\"\nversion = \"0.1.0\"\n",
+    )?;
+    std::fs::write(root.path().join("beacon.py"), "def beacon():\n    pass\n")?;
+    std::fs::write(
+        root.path().join("README.md"),
+        "# Beacon\n\nCall `beacon`.\n",
+    )?;
+    std::fs::write(
+        root.path().join("docs/guide.md"),
+        "# Guide\n\nLight the beacon.\n",
+    )?;
+    std::fs::write(
+        root.path().join("rift.toml"),
+        "[languages.python]\nlsp = { embedded = 'ty' }\n[languages.rust]\nlsp = { package_manager = 'cargo' }\n",
+    )?;
+    git(root.path(), &["add", "."])?;
+    git(root.path(), &["commit", "-qm", "add source"])?;
+
+    let piped = rift(root.path(), home.path(), &["index", "sync", "--full"])?;
+    assert!(piped.status.success(), "{piped:?}");
+    let stderr = String::from_utf8(piped.stderr)?;
+    let pages = docs_line_pages(&stderr);
+    assert!(
+        pages.is_some_and(|pages| pages >= 2),
+        "the docs line names the README and the guide: {stderr}"
+    );
+
+    let synced = json(&rift(
+        root.path(),
+        home.path(),
+        &["index", "sync", "--full", "--json"],
+    )?)?;
+    assert_eq!(synced["pages"].as_u64(), pages, "{synced}");
+    Ok(())
+}
+
 /// Writes a `.rift` folder in `root` holding an index of `index_bytes`, a store file of
 /// `store_bytes`, and the counts `symbols` and `edges`; returns the folder's total bytes.
 fn indexed_project(

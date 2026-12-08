@@ -131,8 +131,13 @@ impl SyncMode {
 pub enum IndexProgress {
     /// Source analysis and the map are ready.
     SourcePrepared,
-    /// The source and documentation rows are committed.
-    DocumentationWritten,
+    /// The source and documentation rows are committed, holding `pages` documentation
+    /// pages. The count travels with the step so a status line drawn when it arrives
+    /// names it.
+    DocumentationWritten {
+        /// The documentation pages the committed publication holds.
+        pages: u64,
+    },
     /// The source text trigram index caught up to the published file rows.
     SourceIndexed,
 }

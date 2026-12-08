@@ -805,7 +805,9 @@ impl SyncProgress {
         for step in status.reached.iter().skip(*reported) {
             self.report(match step {
                 IndexSyncStep::SourcePrepared => IndexProgress::SourcePrepared,
-                IndexSyncStep::DocumentationWritten => IndexProgress::DocumentationWritten,
+                IndexSyncStep::DocumentationWritten => IndexProgress::DocumentationWritten {
+                    pages: status.pages,
+                },
                 IndexSyncStep::SourceIndexed => IndexProgress::SourceIndexed,
             });
         }
@@ -880,7 +882,9 @@ impl SyncProgress {
                 self.advance(Stage::Source, StageState::Running);
                 self.advance(Stage::Docs, StageState::Running);
             }
-            IndexProgress::DocumentationWritten => self.advance(Stage::Docs, StageState::Finished),
+            IndexProgress::DocumentationWritten { .. } => {
+                self.advance(Stage::Docs, StageState::Finished);
+            }
             IndexProgress::SourceIndexed => self.advance(Stage::Source, StageState::Finished),
         }
     }

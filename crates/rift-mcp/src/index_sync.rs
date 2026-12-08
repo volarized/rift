@@ -135,11 +135,17 @@ async fn run(
         IndexSyncMode::Full => SyncMode::Full,
     };
     let record = |progress: IndexProgress| {
-        locked(&status).reached.push(match progress {
+        let mut held = locked(&status);
+        let step = match progress {
             IndexProgress::SourcePrepared => IndexSyncStep::SourcePrepared,
-            IndexProgress::DocumentationWritten => IndexSyncStep::DocumentationWritten,
+            IndexProgress::DocumentationWritten { pages } => {
+                // A client draws the finished docs line as soon as it reads the step.
+                held.pages = pages;
+                IndexSyncStep::DocumentationWritten
+            }
             IndexProgress::SourceIndexed => IndexSyncStep::SourceIndexed,
-        });
+        };
+        held.reached.push(step);
     };
     let result = server
         .sync_served(mode, request.max_revisions, &record)

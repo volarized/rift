@@ -61,11 +61,12 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
     assert_eq!(first.revisions_written, 3);
     assert!(first.counts.symbols >= 2);
     assert!(first.counts.edges >= 1);
+    assert!(first.pages >= 1, "the README is a documentation page");
     assert_eq!(
         *progress.lock().expect("progress"),
         [
             IndexProgress::SourcePrepared,
-            IndexProgress::DocumentationWritten,
+            IndexProgress::DocumentationWritten { pages: first.pages },
             IndexProgress::SourceIndexed,
         ]
     );

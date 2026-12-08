@@ -118,6 +118,14 @@ pub(crate) async fn sync_workspace(
     count_published(&published, &counted);
     progress(IndexProgress::SourcePrepared);
     let index = assembled.server.search_index_handle();
+    // The pages count lands before the step reaches `progress`, which draws the finished
+    // docs line from it.
+    let report = |step| {
+        if let IndexProgress::DocumentationWritten { pages } = step {
+            crate::metrics::INDEX_PAGES.add(pages);
+        }
+        progress(step);
+    };
     let (pages, published) = write_publication(
         &published,
         (
@@ -127,10 +135,9 @@ pub(crate) async fn sync_workspace(
         (&lane, &index),
         (mode, max_revisions),
         None,
-        progress,
+        &report,
     )
     .await?;
-    crate::metrics::INDEX_PAGES.add(pages);
     Ok((IndexCounts::capture(&published.reads), pages))
 }
 
@@ -271,13 +278,16 @@ async fn write_publication(
     if cancellation.is_cancelled() {
         return Err(stopped());
     }
-    let pages = published
-        .reads
-        .documentation_snapshot()
-        .index()
-        .sources
-        .len();
-    progress(IndexProgress::DocumentationWritten);
+    let pages = u64::try_from(
+        published
+            .reads
+            .documentation_snapshot()
+            .index()
+            .sources
+            .len(),
+    )
+    .unwrap_or(u64::MAX);
+    progress(IndexProgress::DocumentationWritten { pages });
     finish_trigrams(index).await?;
     let reads = Arc::clone(&published.reads);
     blocking
@@ -293,7 +303,7 @@ async fn write_publication(
         )
         .await?;
     progress(IndexProgress::SourceIndexed);
-    Ok((u64::try_from(pages).unwrap_or(u64::MAX), published))
+    Ok((pages, published))
 }
 
 /// Hands `write` for the publication current in `state`, holding its read guard so no
