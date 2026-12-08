@@ -138,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn map_text_lists_the_install_step_before_the_command() {
+    fn map_text_lists_the_install_step_before_the_commands() {
         use rift_protocol::map::MapRecommendation;
         let mut map = empty_map();
         map.recommendations = vec![MapRecommendation {
@@ -149,8 +149,11 @@ mod tests {
                 "npm install --ignore-scripts --save-dev typescript-language-server typescript"
                     .to_owned(),
             ),
-            command: "rift config set 'languages.typescript.lsp' '{ package_manager = \"npm\" }'"
-                .to_owned(),
+            commands: vec![
+                "rift config set profiles.web.root web".to_owned(),
+                "rift config set profiles.web.languages.typescript.lsp.package_manager npm"
+                    .to_owned(),
+            ],
         }];
         let answer = map_answer(MAP_URI, &map).expect("the map renders");
         let (compact, _) = contents(&answer, MAP_URI);
@@ -158,8 +161,9 @@ mod tests {
             compact,
             "workspace map\nlanguage server recommendations:\n\ttypescript | .\n\t\tinstall once \
              the user confirms: npm install --ignore-scripts --save-dev \
-             typescript-language-server typescript\n\t\trift config set \
-             'languages.typescript.lsp' '{ package_manager = \"npm\" }'\nNo indexed files.\n"
+             typescript-language-server typescript\n\t\trift config set profiles.web.root \
+             web\n\t\trift config set profiles.web.languages.typescript.lsp.package_manager \
+             npm\nNo indexed files.\n"
         );
     }
 }

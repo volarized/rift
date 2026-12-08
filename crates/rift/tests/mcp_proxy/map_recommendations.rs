@@ -57,24 +57,26 @@ async fn wait_until_configured(client: &Client) -> TestResult<WorkspaceMap> {
 }
 
 async fn apply(root: &Path, recommendation: &MapRecommendation) -> TestResult {
-    let command = recommendation.command.clone();
-    // The CLI's existing regression parses native shell quoting without executing
-    // the suggested program. The binary harness then applies those exact arguments.
-    let parsed = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("sh")
-            .args(["-c", &format!("set -- {command}; printf '%s\\0' \"$@\"")])
-            .output()
-    })
-    .await??;
-    require_success(&parsed, "parse map apply command")?;
-    let arguments = String::from_utf8(parsed.stdout)?;
-    let arguments: Vec<_> = arguments
-        .split('\0')
-        .filter(|value| !value.is_empty())
-        .collect();
-    assert_eq!(arguments.first(), Some(&"rift"), "{recommendation:?}");
-    let applied = run_rift(root, &arguments[1..]).await?;
-    require_success(&applied, "apply map recommendation")
+    for command in recommendation.commands.clone() {
+        // The CLI's existing regression parses native shell quoting without executing
+        // the suggested program. The binary harness then applies those exact arguments.
+        let parsed = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("sh")
+                .args(["-c", &format!("set -- {command}; printf '%s\\0' \"$@\"")])
+                .output()
+        })
+        .await??;
+        require_success(&parsed, "parse map apply command")?;
+        let arguments = String::from_utf8(parsed.stdout)?;
+        let arguments: Vec<_> = arguments
+            .split('\0')
+            .filter(|value| !value.is_empty())
+            .collect();
+        assert_eq!(arguments.first(), Some(&"rift"), "{recommendation:?}");
+        let applied = run_rift(root, &arguments[1..]).await?;
+        require_success(&applied, "apply map recommendation")?;
+    }
+    Ok(())
 }
 
 fn recommendation(map: &WorkspaceMap, root: &str) -> MapRecommendation {
@@ -104,7 +106,10 @@ async fn installed_map_advice_matches_cli_and_disappears_on_same_connection() ->
     let recommendation = recommendation(&initial, ".");
     let cli = run_rift(root, &["config", "recommend"]).await?;
     require_success(&cli, "CLI recommendations")?;
-    assert!(String::from_utf8(cli.stdout)?.contains(&recommendation.command));
+    let printed = String::from_utf8(cli.stdout)?;
+    for command in &recommendation.commands {
+        assert!(printed.contains(command.as_str()), "{printed}");
+    }
     assert_eq!(map(&client).await?, initial, "map advice is retained");
     assert_eq!(fs::read(root.join("rift.toml"))?, before);
     assert!(!marker.exists(), "reading recommendations starts no engine");
@@ -137,7 +142,10 @@ async fn map_profile_advice_requires_reconnect_before_named_project_reads() -> T
     let client = proxy_client(root).await?;
     await_workspace_ready(&client).await?;
     let recommendation = recommendation(&map(&client).await?, "docs");
-    assert!(recommendation.command.contains("'profiles.docs'"));
+    assert_eq!(
+        recommendation.commands.first().map(String::as_str),
+        Some("rift config set profiles.docs.root docs")
+    );
     apply(root, &recommendation).await?;
     assert!(
         !docs.join("rift.toml").exists(),

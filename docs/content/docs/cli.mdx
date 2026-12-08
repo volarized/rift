@@ -39,6 +39,13 @@ and edge counts, and current indexing state. With `--all`, it lists every projec
 current project serves, with their worktrees, and adds the totals and the shared repository index;
 those totals include every listed path and each shared repository index once.
 
+In text output, each parent row includes its own index and all descendants. A symbol or edge
+total is unknown if any member of that subtree has an unknown value for that column; the table
+shows unknown values as an em dash. Table sizes use decimal units rounded to one decimal.
+JSON keeps each path's own `bytes`, `symbols`, and `edges` and adds `total_bytes`, `total_symbols`,
+and `total_edges` for its subtree. Unknown JSON counts are `null`.
+While a sync runs, table and JSON counts use the live counts collected so far.
+
 The command reads the status of each row's running server once, all rows at the same time. While a
 server indexes, the row shows the phase, its file progress, the server's recent rate, and the time
 left at that rate, as in `preparing 512/2,944 files, 38 files/s, ~1m 04s`; before discovery

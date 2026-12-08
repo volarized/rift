@@ -266,6 +266,30 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
         .map(|row| row["name"].as_str())
         .collect();
     assert_eq!(names, [None, Some("alpha"), Some("beta")], "{current}");
+    assert_eq!(current["paths"][0]["symbols"], 5, "{current}");
+    assert_eq!(current["paths"][0]["edges"], 10, "{current}");
+    assert_eq!(
+        current["paths"][0]["bytes"].as_u64(),
+        Some(expected[0].1),
+        "{current}"
+    );
+    assert_eq!(current["paths"][0]["total_symbols"], 23, "{current}");
+    assert_eq!(current["paths"][0]["total_edges"], 46, "{current}");
+    assert_eq!(
+        current["paths"][0]["total_bytes"].as_u64(),
+        Some(bytes),
+        "{current}"
+    );
+    for (row, (_, bytes, symbols)) in current["paths"]
+        .as_array()
+        .ok_or("project rows")?
+        .iter()
+        .skip(1)
+        .zip(expected.iter().skip(1))
+    {
+        assert_eq!(row["bytes"].as_u64(), Some(*bytes), "{current}");
+        assert_eq!(row["symbols"].as_u64(), Some(*symbols), "{current}");
+    }
     assert!(current.get("shared_index_bytes").is_none(), "{current}");
     let table = String::from_utf8(rift(&root, home.path(), &["index", "info"])?.stdout)?;
     assert!(!table.contains(" paths, index sync "), "{table}");
@@ -273,6 +297,37 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
         table.lines().any(|line| line.starts_with("|- alpha | ")),
         "{table}"
     );
+    Ok(())
+}
+
+#[test]
+fn info_marks_primary_and_registered_profiles_and_keeps_project_names_plain() -> TestResult {
+    let workspace = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path().canonicalize()?;
+    for folder in ["docs", "oss", "oss/dev", "oss/docs", "nested/folder"] {
+        std::fs::create_dir_all(root.join(folder))?;
+    }
+    std::fs::write(
+        root.join("rift.toml"),
+        "[projects]\noss = 'oss'\ndocs = 'nested/folder'\n[profiles.docs]\nroot = 'docs'\n",
+    )?;
+    std::fs::write(
+        root.join("oss/rift.toml"),
+        "[profiles.dev]\nroot = 'dev'\n[profiles.docs]\nroot = 'docs'\n",
+    )?;
+    let output = rift(&root, home.path(), &["index", "info", "--color", "always"])?;
+    assert!(output.status.success(), "{output:?}");
+    let table = String::from_utf8(output.stdout)?;
+    for label in [
+        "├── :docs",
+        "├── docs",
+        "└── oss",
+        "    ├── :dev",
+        "    └── :docs",
+    ] {
+        assert!(table.contains(label), "missing {label}: {table}");
+    }
     Ok(())
 }
 
@@ -335,9 +390,13 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
     let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
     let rows = info["paths"].as_array().ok_or("project rows")?;
     assert_eq!(rows.len(), 3, "{info}");
-    for (row, symbols) in rows.iter().zip([5, 7, 11]) {
+    for (row, (symbols, edges)) in rows.iter().zip([(5, 10), (7, 14), (48_210, 9_312)]) {
         assert_eq!(row["symbols"], symbols, "{info}");
-        assert_eq!(row["edges"], symbols * 2, "{info}");
+        assert_eq!(row["edges"], edges, "{info}");
+    }
+    for (row, (symbols, edges)) in rows.iter().zip([(48_222, 9_336), (7, 14), (48_210, 9_312)]) {
+        assert_eq!(row["total_symbols"], symbols, "{info}");
+        assert_eq!(row["total_edges"], edges, "{info}");
     }
     assert_eq!(
         rows[2]["syncing"], true,
@@ -358,7 +417,7 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
         "{table}"
     );
     assert!(
-        table.lines().any(|line| line.contains("|- beta")
+        table.lines().any(|line| line.contains("└── beta")
             && line.contains("48,210")
             && line.contains("9,312")),
         "the counts so far replace the published ones while the row indexes: {table}"
@@ -881,5 +940,75 @@ fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
     );
     assert_eq!(synced["warnings"][1]["kind"], "chunked", "{synced}");
     assert_eq!(synced["warnings"][1]["paths"][0], "GUIDE.md", "{synced}");
+    Ok(())
+}
+
+#[test]
+fn prune_keeps_only_the_checkouts_unless_told_a_count_and_covers_every_served_index() -> TestResult
+{
+    let workspace = registered_root()?;
+    let home = tempfile::tempdir()?;
+    let root = workspace.path();
+    git(root, &["init", "-q"])?;
+    for change in 0..3 {
+        std::fs::write(
+            root.join("change.rs"),
+            format!("pub fn change_{change}() {{}}\n"),
+        )?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", &format!("change {change}")])?;
+    }
+    // The extra keeps its own profiles only as its own repository: inside the root's, the
+    // root's configuration decides.
+    git(&root.join("beta"), &["init", "-q"])?;
+    let synced = rift(root, home.path(), &["index", "sync", "--max-revisions=3"])?;
+    assert!(synced.status.success(), "{synced:?}");
+
+    let kept = json(&rift(
+        root,
+        home.path(),
+        &["index", "prune", "--revisions=3", "--json"],
+    )?)?;
+    assert_eq!(kept["outcome"], "pruned", "{kept}");
+    assert_eq!(kept["revisions"], 0, "three kept of three: {kept}");
+
+    let pruned = rift(root, home.path(), &["index", "prune"])?;
+    assert!(pruned.status.success(), "{pruned:?}");
+    let stderr = String::from_utf8(pruned.stderr)?;
+    assert!(
+        stderr
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("🧹 Pruning indexed Git revisions")),
+        "the start line comes first: {stderr}"
+    );
+    assert!(stderr.contains("1 of 1 trimming"), "{stderr}");
+    let stdout = String::from_utf8(pruned.stdout)?;
+    assert!(
+        stdout.contains("Removed ") && !stdout.contains("Removed 0 "),
+        "the revisions behind the checkout go: {stdout}"
+    );
+    let again = json(&rift(root, home.path(), &["index", "prune", "--json"])?)?;
+    assert_eq!(again["revisions"], 0, "only the checkout is left: {again}");
+
+    let all = json(&rift(
+        root,
+        home.path(),
+        &["index", "prune", "--all", "--json"],
+    )?)?;
+    assert_eq!(all["command"], "index prune");
+    assert_eq!(all["outcome"], "pruned_all", "{all}");
+    assert_eq!(
+        synced_scopes(&all),
+        [
+            (None, None, "pruned"),
+            (None, Some("dev"), "pruned"),
+            (Some("alpha"), None, "pruned"),
+            (Some("beta"), None, "pruned"),
+            (Some("beta"), Some("dev"), "pruned"),
+        ],
+        "{all}"
+    );
+    assert_eq!(all["failed"], 0, "{all}");
     Ok(())
 }
