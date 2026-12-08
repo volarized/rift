@@ -11469,6 +11469,61 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// While the context read does not return, an edit to a project registry setting
+    /// rebuilds and publishes, and the held read is dropped: the setting is an input of
+    /// the context, so the context is read again for the rebuilt publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_registry_setting_edit_starts_a_new_dependency_context_read() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        fs::write(
+            root.join(".npmrc"),
+            "registry=https://registry.npmjs.org/\n",
+        )?;
+        let (mut context, _invalidations) = initial_preparation_context(root)?;
+        let reader = HeldContextReader::install(&mut context);
+        pending_complete_publication(&context).await?;
+
+        fs::write(
+            root.join(".npmrc"),
+            "registry=https://registry.example/releases/\n",
+        )?;
+        context
+            .validation
+            .observe_paths([ProjectPath::new(".npmrc")?])?;
+        let request = context.validation.take_pending();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            super::rebuild_workspace(&context, request, super::workspace_capture()),
+        )
+        .await
+        .map_err(|_| "the rebuild waited for the held dependency context read")??;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let rebuilt = Arc::clone(&context.published.read().await.current);
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while reader.reads.load(Ordering::Acquire) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| "no context read started for the rebuilt publication")?;
+        assert_eq!(
+            reader.cancelled_reads.load(Ordering::Acquire),
+            1,
+            "the read made before the edit is dropped"
+        );
+        reader.release();
+        let known = known_context_publication(&context).await?;
+        assert!(std::ptr::eq(
+            known.reads.workspace_index(),
+            rebuilt.reads.workspace_index()
+        ));
+        assert_eq!(reader.reads.load(Ordering::Acquire), 2);
+        Ok(())
+    }
+
     /// A supervisor that stops ends the context read through the read's own cancellation
     /// check, and nothing is published after the stop.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

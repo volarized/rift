@@ -3684,7 +3684,7 @@ pub(crate) mod tests {
     /// A rebuild of a pending snapshot awaits the same read as its base while no changed
     /// path is a context input and the set of languages in the index stays the same: a
     /// source edit or a further file of a present language keeps it. A manifest, a
-    /// lockfile, a first path of another language, the removal of a language's last path,
+    /// lockfile, a registry setting, a first path of another language, the removal of a language's last path,
     /// and a full rescan await a read of their own.
     #[test]
     fn a_pending_rebuild_keeps_the_awaited_read_while_no_context_input_moves() -> TestResult {
@@ -3707,11 +3707,13 @@ pub(crate) mod tests {
         let manifest: &[u8] =
             b"[package]\nname = \"beacon\"\nversion = \"1.0.1\"\n[lib]\npath = \"src/lib.rs\"\n";
         let lockfile: &[u8] = b"version = 4\n";
+        let registry: &[u8] = b"registry=https://registry.example/releases/\n";
         fs::write(directory.path().join("src/lib.rs"), edited)?;
         fs::write(directory.path().join("src/other.rs"), other)?;
         fs::write(directory.path().join("tool.py"), tool)?;
         fs::write(directory.path().join("Cargo.toml"), manifest)?;
         fs::write(directory.path().join("Cargo.lock"), lockfile)?;
+        fs::write(directory.path().join(".npmrc"), registry)?;
         let rebuilt = |before: &[(&str, &[u8])], after: &[(&str, &[u8])]| {
             pending.rebuilt(&rift_index::PathChanges::between(
                 &digests(before),
@@ -3742,6 +3744,12 @@ pub(crate) mod tests {
                 "a lockfile",
                 &[][..],
                 &[("Cargo.lock", lockfile)][..],
+                false,
+            ),
+            (
+                "a registry setting",
+                &[][..],
+                &[(".npmrc", registry)][..],
                 false,
             ),
             (
