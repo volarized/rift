@@ -118,19 +118,38 @@ pub(super) fn prepare(
                 std::sync::Arc::make_mut(anchors).extend(physical);
             }
             modules.insert((language.name.clone(), module), Some(path.to_owned()));
-            if metadata.exports.is_some() || script || private.contains(file.path) {
-                let names = if ambient_public {
-                    ambient.keys().cloned().collect()
-                } else {
-                    BTreeSet::new()
-                };
-                prepared.unreached_modules.insert(path.to_owned(), names);
-            } else if !ambient.is_empty() && !ambient_public {
-                prepared
-                    .withdrawn_ambient_roots
-                    .insert(path.to_owned(), ambient_roots(file));
-            }
+            let restricted = metadata.exports.is_some() || script || private.contains(file.path);
+            record_ambient_names(file, &ambient, restricted, ambient_public, prepared);
         }
+    }
+}
+
+/// Records which ambient names of a placed file stay public. A restricted file keeps them
+/// all when it is loaded and none otherwise; a deep-importable file no entry loads withdraws
+/// its ambient roots. Relative augmentations take their identities once every module is
+/// placed, so their names are taken from the syntax and follow the other ambient modules.
+fn record_ambient_names(
+    file: &SelectedFile<'_>,
+    ambient: &BTreeMap<String, SymbolFqdn>,
+    restricted: bool,
+    loaded: bool,
+    prepared: &mut PreparedModule,
+) {
+    let augmentations = super::relative_augmentations(file)
+        .map(|(symbol, _)| symbol.qualified_name.clone())
+        .collect::<BTreeSet<_>>();
+    let path = file.path.as_str().to_owned();
+    if restricted {
+        let names = if loaded {
+            ambient.keys().cloned().chain(augmentations).collect()
+        } else {
+            BTreeSet::new()
+        };
+        prepared.unreached_modules.insert(path, names);
+    } else if !(loaded || ambient.is_empty() && augmentations.is_empty()) {
+        prepared
+            .withdrawn_ambient_roots
+            .insert(path, ambient_roots(file));
     }
 }
 
@@ -530,7 +549,7 @@ fn module_specifiers<'a>(
 
 /// Whether a TypeScript file is no module: what it declares belongs to the global scope and
 /// to the ambient modules it names. A `.mts` or `.cts` source is always a module.
-fn is_script(file: &SelectedFile<'_>) -> bool {
+pub(super) fn is_script(file: &SelectedFile<'_>) -> bool {
     file.syntax.language().name == EcmaScriptLanguage::TypeScript.as_str()
         && ![".mts", ".cts"]
             .iter()

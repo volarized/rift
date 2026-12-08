@@ -2622,3 +2622,86 @@ fn documented_ambient_module_keeps_its_identity() {
         }
     }
 }
+
+#[test]
+fn relative_module_augmentations_take_the_identity_of_the_resolved_module() {
+    let found = anchors(
+        ShippedLanguage::TypeScript,
+        &[("package.json", TYPES)],
+        &[
+            (
+                "index.d.ts",
+                "export interface FastifyRequest { id: 1 }\nexport interface Y { base: 1 }",
+            ),
+            ("a/x.d.ts", "export interface Y { o: 1 }"),
+            ("b/x.d.ts", "export interface Y { o: 1 }"),
+            (
+                "a/one.d.ts",
+                "import '../index';\ndeclare module './x' { interface Y { p: 1 } }",
+            ),
+            (
+                "b/two.d.ts",
+                "import '../index';\ndeclare module \"./x\" { interface Y { q: 1 } }",
+            ),
+            (
+                "test/types/plugin.d.ts",
+                "import '../../index';\ndeclare module '../../index' { interface FastifyRequest { user: 1 } }",
+            ),
+            (
+                "c/three.d.ts",
+                "import '../index';\ndeclare module './missing' { interface Y { r: 1 } }",
+            ),
+        ],
+    );
+    let identity = |path: &str, name: &str| {
+        found
+            .get(path)
+            .and_then(|anchors| anchors.get(name))
+            .map(|identity| identity.as_str().to_owned())
+    };
+    let module = |path: &str| identity(path, ".").expect("resolved module");
+    assert_eq!(
+        identity("a/one.d.ts", "'./x'.Y"),
+        Some(format!("{}#Y", module("a/x.d.ts"))),
+        "{found:?}"
+    );
+    assert_eq!(
+        identity("b/two.d.ts", "\"./x\".Y.q"),
+        Some(format!("{}#Y/q", module("b/x.d.ts")))
+    );
+    assert_ne!(module("a/x.d.ts"), module("b/x.d.ts"));
+    assert_eq!(
+        identity("test/types/plugin.d.ts", "'../../index'.FastifyRequest"),
+        identity("index.d.ts", "FastifyRequest")
+    );
+    assert!(
+        found
+            .get("c/three.d.ts")
+            .is_none_or(|anchors| !anchors.keys().any(|name| name.starts_with("'./missing'"))),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_relative_ambient_module_in_a_script_augments_nothing() {
+    // In a script `declare module './x'` is no augmentation: TypeScript's
+    // `collectModuleReferences` takes one only from an external module (error 2436).
+    let found = anchors(
+        ShippedLanguage::TypeScript,
+        &[("package.json", TYPES)],
+        &[
+            ("index.d.ts", "export interface Y { base: 1 }"),
+            ("x.d.ts", "export interface Y { o: 1 }"),
+            (
+                "script.d.ts",
+                "declare module './x' { interface Y { s: 1 } }",
+            ),
+        ],
+    );
+    assert!(
+        found
+            .get("script.d.ts")
+            .is_none_or(|anchors| !anchors.keys().any(|name| name.starts_with("'./x'"))),
+        "{found:?}"
+    );
+}

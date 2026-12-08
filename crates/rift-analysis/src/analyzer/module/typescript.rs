@@ -147,7 +147,87 @@ fn prepare_with(
             }
         }
     );
+    prepare_relative_augmentations(input, &files, selected, &mut prepared);
     prepared
+}
+
+/// Names what relative module augmentations declare by the module each one augments.
+///
+/// TypeScript's checker resolves an augmentation's name from its containing file
+/// (`mergeModuleAugmentation` calls `resolveExternalModuleName` on `moduleAugmentation.name`).
+/// An augmentation whose module resolves to no file holding a module takes no identity.
+fn prepare_relative_augmentations(
+    input: &ModulePlacementInput<'_>,
+    files: &PackageFiles<'_>,
+    selected: &[SelectedFile<'_>],
+    prepared: &mut PreparedModule,
+) {
+    for file in selected {
+        if !EcmaScriptLanguage::TypeScript.matches(file.syntax.language().name.as_str())
+            || !selected_source_is_valid(files, file)
+        {
+            continue;
+        }
+        let augmentations = relative_augmentations(file)
+            .filter_map(|(symbol, name)| {
+                let target = files.relative_type_module(file.path, &name)?;
+                let module = prepared.anchors.get(target.as_str())?.get(".")?;
+                let module = SymbolFqdn::parse(module.as_str()).ok()?.path().clone();
+                Some((symbol.qualified_name.clone(), module))
+            })
+            .collect::<BTreeMap<_, _>>();
+        if augmentations.is_empty() {
+            continue;
+        }
+        let declared = declaration_anchors_in(input, file, None, &BTreeSet::new(), &augmentations)
+            .into_iter()
+            .filter(|(name, _)| {
+                augmentations.keys().any(|module| {
+                    name.strip_prefix(module.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
+            })
+            .collect::<Vec<_>>();
+        if !declared.is_empty() {
+            let anchors = prepared
+                .anchors
+                .entry(file.path.as_str().to_owned())
+                .or_default();
+            Arc::make_mut(anchors).extend(declared);
+        }
+    }
+}
+
+/// The top-level relative module augmentations of a file, `declare module './x'`, with their
+/// module names. As TypeScript's `collectModuleReferences` does, only an external module
+/// augments a module; in a script the declaration is a global ambient module, which may not
+/// name a relative module (error 2436).
+fn relative_augmentations<'file>(
+    file: &SelectedFile<'file>,
+) -> impl Iterator<Item = (&'file SyntaxSymbol, String)> {
+    let module = !internal_modules::is_script(file);
+    let (syntax, source) = (file.syntax, file.source);
+    syntax
+        .symbols()
+        .iter()
+        .filter(move |_| module)
+        .filter_map(move |symbol| {
+            declared_module_name(symbol, source)
+                .filter(|name| is_relative_module_name(name))
+                .map(|name| (symbol, name))
+        })
+}
+
+/// Whether a module name is resolved relative to its file, as TypeScript's
+/// `isExternalModuleNameRelative` decides: `pathIsRelative` or `isRootedDiskPath`.
+fn is_relative_module_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    matches!(name, "." | "..")
+        || ["./", "../", ".\\", "..\\"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || matches!(bytes.first(), Some(b'/' | b'\\'))
+        || (bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':'))
 }
 
 /// The package entries and observation passes have already claimed their selected files.
@@ -2059,6 +2139,18 @@ fn declaration_anchors_with_public(
     module: Option<&str>,
     public: &BTreeSet<String>,
 ) -> BTreeMap<String, SymbolFqdn> {
+    declaration_anchors_in(input, file, module, public, &BTreeMap::new())
+}
+
+/// The same, with the module each relative augmentation of the file resolves to, by the
+/// augmentation's qualified name. An unresolved relative augmentation takes no identity.
+fn declaration_anchors_in(
+    input: &ModulePlacementInput<'_>,
+    file: &SelectedFile<'_>,
+    module: Option<&str>,
+    public: &BTreeSet<String>,
+    augmentations: &BTreeMap<String, SymbolPath>,
+) -> BTreeMap<String, SymbolFqdn> {
     let syntax = file.syntax;
     let source = file.source;
     let module = module.map(|name| SymbolPath::module_specifier(name, Vec::new()));
@@ -2109,19 +2201,25 @@ fn declaration_anchors_with_public(
         if conflicting_assignment_name(&symbol.qualified_name, &conflicts) {
             continue;
         }
-        let literal = declared_module_name(symbol, source);
+        let literal = match declared_module_name(symbol, source) {
+            Some(name) if is_relative_module_name(&name) => {
+                let Some(path) = augmentations.get(&symbol.qualified_name) else {
+                    continue;
+                };
+                Some(path.clone())
+            }
+            Some(name) => Some(SymbolPath::module_specifier(&name, Vec::new())),
+            None => None,
+        };
+        let declares_module = literal.is_some();
         let parameter_scope = supplemental_parameter_scope(symbol);
-        let Some(mut path) = literal
-            .as_deref()
-            .map(|name| SymbolPath::module_specifier(name, Vec::new()))
-            .or_else(|| {
-                match &symbol.container {
-                    Some(container) => paths.get(container),
-                    None => module.as_ref(),
-                }
-                .cloned()
-            })
-        else {
+        let Some(mut path) = literal.or_else(|| {
+            match &symbol.container {
+                Some(container) => paths.get(container),
+                None => module.as_ref(),
+            }
+            .cloned()
+        }) else {
             continue;
         };
         if let Some(scope) = parameter_scope {
@@ -2129,7 +2227,7 @@ fn declaration_anchors_with_public(
         } else if symbol.qualified_name != defining_name(symbol) {
             continue;
         }
-        if literal.is_none() {
+        if !declares_module {
             path = path.child(symbol.name.clone());
         }
         let Ok(identity) = SymbolFqdn::new(input.namespace().clone(), syntax.language(), &path)
