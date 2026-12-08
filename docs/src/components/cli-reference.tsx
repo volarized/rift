@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import type { CliArgument, CliCommand, CliReference } from "@/components/cli-reference.generated";
 import reference from "../../public/cli.json";
 
@@ -28,7 +29,9 @@ export function CliEnvironment() {
               <td>
                 <code>{variable.name}</code>
               </td>
-              <td>{variable.effect}</td>
+              <td>
+                <InlineCode text={variable.effect} />
+              </td>
               <td>
                 {variable.commands.length === 0
                   ? "every command"
@@ -41,6 +44,21 @@ export function CliEnvironment() {
       <CliArguments arguments={document.global_arguments} />
     </>
   );
+}
+
+/**
+ * A description from the command tree, with each backtick span drawn as `<code>`. An
+ * unclosed backtick stays as text.
+ */
+function InlineCode({ text }: { text: string }) {
+  const parts = text.split("`");
+  const closed = parts.length % 2 === 1;
+  return parts.map((part, index) => {
+    const key = `${index}:${part}`;
+    if (index % 2 === 0) return <Fragment key={key}>{part}</Fragment>;
+    if (!closed && index === parts.length - 1) return <Fragment key={key}>{`\`${part}`}</Fragment>;
+    return <code key={key}>{part}</code>;
+  });
 }
 
 function argumentName(argument: CliArgument): string {
@@ -80,7 +98,9 @@ function CliArguments({ arguments: listed }: { arguments: CliArgument[] }) {
               ) : null}
             </td>
             <td>{argument.default ? <code>{argument.default}</code> : null}</td>
-            <td>{argument.help}</td>
+            <td>
+              <InlineCode text={argument.help} />
+            </td>
           </tr>
         ))}
       </tbody>
@@ -92,8 +112,14 @@ function CliArguments({ arguments: listed }: { arguments: CliArgument[] }) {
 export function CliCommandView({ command }: { command: CliCommand }) {
   return (
     <div>
-      <p>{command.about}</p>
-      {command.long_about ? <p>{command.long_about}</p> : null}
+      <p>
+        <InlineCode text={command.about} />
+      </p>
+      {command.long_about ? (
+        <p>
+          <InlineCode text={command.long_about} />
+        </p>
+      ) : null}
       <pre>
         <code>{command.usage}</code>
       </pre>

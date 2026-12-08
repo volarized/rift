@@ -12,6 +12,7 @@ import { buildTracers, strandShaders, traceShaders } from "./tracers";
 const UP = new THREE.Vector3(0, 1, 0);
 const ISOMETRIC_YAW = Math.PI / 4;
 const ISOMETRIC_LIFT = Math.sqrt(2 / 3);
+const ISOMETRIC_RECEDE = Math.sqrt(1 / 3);
 
 const DARK = { ruby: "#f04f38", stars: "#f2d8e3" };
 const LIGHT = { ruby: "#a51f15", stars: "#6e485e" };
@@ -223,6 +224,28 @@ function FlowScene({
     const projected = new THREE.Vector2((view * width) / Math.max(1, height), view);
     return buildSphereIntake(sphere.center, sphere.radius, compact, projected, sphereSlot.down);
   }, [sphere, compact, width, height, sphereSlot.down]);
+  // The sphere is fixed at the last stop and enters the view from above. The
+  // gathering starts once the fork that feeds it is on screen, so no part of
+  // the sphere shows without the lines that form it.
+  const gatherStart = useMemo(() => {
+    const top = viewHeight(width) * 0.46;
+    const course = new THREE.Vector2();
+    const latest = lastStop - 0.24;
+    for (let position = lastStop - 0.82; position < latest; position += 0.01) {
+      const section = Math.floor(position);
+      const lift = THREE.MathUtils.lerp(
+        stops[section].lift,
+        stops[Math.min(lastStop, section + 1)].lift,
+        position - section,
+      );
+      const rise =
+        (sphere.center.y - roadElevation(position) - lift) * ISOMETRIC_LIFT -
+        (sphere.center.z - road(position, course).y) * ISOMETRIC_RECEDE +
+        sphere.radius * 1.48;
+      if (rise <= top) return position;
+    }
+    return latest;
+  }, [lastStop, road, sphere, stops, width]);
   const tracers = useMemo(
     () => buildTracers(lastStop, road, heightAt, intake),
     [lastStop, road, heightAt, intake],
@@ -289,7 +312,7 @@ function FlowScene({
     const position = progress.current;
     const opening = 1 - THREE.MathUtils.smoothstep(position, 0, 0.75);
     uniforms.opacityGain.value = compact ? 1 + 0.55 * opening : 1;
-    const gathering = THREE.MathUtils.smoothstep(position, lastStop - 0.82, lastStop - 0.04);
+    const gathering = THREE.MathUtils.smoothstep(position, gatherStart, lastStop - 0.04);
     uniforms.animation.value.set(phase.current, gathering);
     const count = gathering > 0.34 ? tracers.finaleCount : tracers.count;
     if (routeFlow.current) routeFlow.current.count = count;
