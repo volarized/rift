@@ -4962,6 +4962,15 @@ impl RiftMcp {
     }
 }
 
+/// The fixture global API the `global_routing` suite serves packages from.
+#[cfg(test)]
+#[path = "../tests/global_api.rs"]
+#[allow(
+    dead_code,
+    reason = "the unit suite reads one package through the shared fixture"
+)]
+mod global_api;
+
 #[cfg(test)]
 mod tests {
     /// `initialize` describes the global index on a server whose `[search] default_scope`
@@ -9587,6 +9596,148 @@ done
         let after = read().await?;
         assert_eq!(pending(&after), 0, "{after:?}");
         assert_eq!(after.warnings.len(), other_warnings, "{after:?}");
+        Ok(())
+    }
+
+    /// The `[global]` table naming the fixture endpoint, then the configured `demo`
+    /// release the fixture collection holds.
+    fn package_configuration(endpoint: &str) -> String {
+        format!(
+            "[global]\nenabled = true\nendpoint = \"{endpoint}\"\nattempts = 1\n\
+             request_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n\n\
+             [[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\n\
+             name = \"demo\"\nversion = \"1.0.0\"\n"
+        )
+    }
+
+    /// A served workspace over the fixture global API whose dependency context is read
+    /// by `reader`, supervised once its files are prepared.
+    async fn package_server(
+        root: &std::path::Path,
+        endpoint: &str,
+        reader: crate::validation::DependencyContextReader,
+    ) -> TestResult<RiftMcp> {
+        fs::write(root.join("lib.rs"), "pub fn local_beacon() {}\n")?;
+        super::hermetic_workspace(root, &package_configuration(endpoint))?;
+        let mut assembled = RiftMcp::assemble(
+            super::absolute_root(root)?,
+            WorkspaceIndexLimits::default(),
+            None,
+            crate::identity::BuildCheckout::Unversioned,
+            unwatched,
+            LexicalLane::spawn,
+            None,
+        )
+        .await?;
+        assembled.context.context_reader = reader;
+        crate::validation::prepare_initial_workspace(&assembled.context).await?;
+        Ok(assembled.supervised().await)
+    }
+
+    /// The warnings of the one entry a package `symbols` read answers. Symbol entries keep
+    /// their warnings off the wire, for the server log, so the test reads them here.
+    async fn package_symbol_read(server: &RiftMcp) -> TestResult<Vec<ReadWarning>> {
+        use super::ReadAnswer as _;
+
+        let id = super::global_api::collected_identity(
+            super::global_api::SymbolFixture::Valid,
+            "beacon",
+        );
+        let params: rift_protocol::mcp_symbol::SymbolsParams =
+            serde_json::from_value(json!({"fqdn": id}))?;
+        let mut answer = server
+            .symbols(Parameters(params), rmcp::model::Extensions::new())
+            .await
+            .map_err(rmcp::ErrorData::from)?
+            .0;
+        let [entry] = answer.symbols.as_mut_slice() else {
+            return Err("one package symbol answers one entry".into());
+        };
+        Ok(entry.warnings_mut().clone())
+    }
+
+    /// A package `symbols` read through the fixture global API warns
+    /// `dependency_context_pending` while the context read is held, and not once the
+    /// context is published.
+    #[tokio::test]
+    async fn a_package_read_warns_while_the_dependency_context_is_pending() -> TestResult {
+        let fixture =
+            super::global_api::GlobalFixture::start(super::global_api::SymbolFixture::Valid)
+                .await?;
+        let directory = tempfile::tempdir()?;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let reader = crate::validation::workspace_context_reader();
+        let server = package_server(
+            directory.path(),
+            &fixture.endpoint,
+            Arc::new(move |root, policy, dependencies, cancelled| {
+                // Returns when the test releases it or drops the sender.
+                let _released = held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv();
+                reader(root, policy, dependencies, cancelled)
+            }),
+        )
+        .await?;
+
+        let during = package_symbol_read(&server).await;
+        drop(release);
+        let during = during?;
+        assert!(
+            during.contains(&ReadWarning::DependencyContextPending),
+            "{during:?}"
+        );
+
+        known_context_publication(&server).await?;
+        let after = package_symbol_read(&server).await?;
+        assert!(
+            !after.contains(&ReadWarning::DependencyContextPending),
+            "{after:?}"
+        );
+        Ok(())
+    }
+
+    /// After the context read fails, a package search through the fixture global API warns
+    /// `package_context_degraded` with resolver `context`.
+    #[tokio::test]
+    async fn a_package_search_after_a_failed_context_read_names_the_context() -> TestResult {
+        let fixture =
+            super::global_api::GlobalFixture::start(super::global_api::SymbolFixture::Valid)
+                .await?;
+        let directory = tempfile::tempdir()?;
+        let server = package_server(
+            directory.path(),
+            &fixture.endpoint,
+            Arc::new(|_, _, _, _| {
+                errors::server::read_unavailable()
+                    .operation("dependency context")
+                    .detail("the fixture reader fails")
+                    .fail()
+            }),
+        )
+        .await?;
+
+        known_context_publication(&server).await?;
+        let params = serde_json::from_value(json!({"query": "beacon", "scope": "global"}))?;
+        let warnings = server
+            .answered_search(Parameters(params))
+            .await
+            .map_err(rmcp::ErrorData::from)?
+            .0
+            .warnings;
+        assert!(
+            warnings.iter().any(|warning| matches!(
+                warning,
+                ReadWarning::PackageContextDegraded { resolver, .. } if resolver == "context"
+            )),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings.contains(&ReadWarning::DependencyContextPending),
+            "{warnings:?}"
+        );
         Ok(())
     }
 
