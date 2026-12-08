@@ -10,7 +10,9 @@ use rift_ranking::{
 };
 use rusqlite::{Connection, params, params_from_iter, types::Value};
 
-use crate::lexical::{LexicalDocumentRecord, LexicalRanking, repository_lexical_match};
+use crate::lexical::{
+    LexicalDocumentRecord, LexicalMatch, LexicalRanking, repository_lexical_match,
+};
 use crate::repository_generation::{RepositoryRead, RepositoryView};
 
 // Filtering a missing or replaced projection before the window would resurrect a parent.
@@ -141,6 +143,145 @@ impl RepositoryRead {
             }
             Ok(FileRowFrequencies::new(rows, counts))
         })
+    }
+}
+
+/// One lexical row that a retained commit generation holds and the served generation does not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryMatch {
+    lexical: LexicalMatch,
+    commit: String,
+}
+
+impl HistoryMatch {
+    /// The row as the newest retained commit generation that holds its identity stores it.
+    #[must_use]
+    pub const fn lexical(&self) -> &LexicalMatch {
+        &self.lexical
+    }
+
+    /// The Git commit id of the newest retained commit generation that holds the row.
+    #[must_use]
+    pub fn commit(&self) -> &str {
+        &self.commit
+    }
+}
+
+// Retained commit generations of the served generation's scope. A seed publishes commits
+// oldest first, so a larger id is a newer commit on the first-parent chain.
+const HISTORY: &str = ", retained AS MATERIALIZED (
+    SELECT g.id,g.git_commit FROM repo_commits c
+    JOIN repo_generations g ON g.id=c.generation
+    WHERE c.scope=(SELECT scope FROM repo_generations WHERE id=?1)
+), held AS MATERIALIZED (
+    SELECT p.lexical,p.path,max(p.generation) AS generation FROM repo_paths p
+    JOIN retained r ON r.id=p.generation
+    WHERE p.lexical IS NOT NULL AND p.lexical NOT IN (SELECT lexical FROM live)
+    GROUP BY p.lexical,p.path
+), current AS MATERIALIZED (
+    SELECT DISTINCT d.identity FROM live JOIN repo_lexical_documents d ON d.projection=live.lexical
+)";
+
+impl RepositoryRead {
+    /// Ranks rows that retained commit generations hold and this snapshot does not serve.
+    ///
+    /// Rows group by identity, and the row of the newest generation that published it
+    /// stands for the group. An identity this snapshot serves is left out. Each answer
+    /// names the newest retained commit whose tree still held that row.
+    ///
+    /// # Errors
+    /// Returns an error for an unreadable index or invalid full-text expression.
+    pub fn search_history(
+        &self,
+        query: &ParsedQuery,
+        phase: QueryPhase,
+        path: Option<&ProjectPath>,
+        limit: u32,
+    ) -> Result<Vec<HistoryMatch>, RiftError> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let weights = crate::lexical::rank_weights();
+        let mut sql = format!(
+            "{LIVE}{HISTORY}
+            SELECT d.id,held.path,d.identity,d.kind,d.byte_offset,d.byte_length,
+            bm25(repo_lexical_fts,{weights}) AS rank"
+        );
+        for field in SearchableField::ALL {
+            let isolated = crate::lexical::isolated_weights(field);
+            let _ = write!(sql, ",bm25(repo_lexical_fts,{isolated})");
+        }
+        // The newest holder precedes the next retained generation that replaces the path.
+        sql.push_str(
+            ",held.generation,(SELECT r.git_commit FROM retained r WHERE r.id>=held.generation
+                AND NOT EXISTS(SELECT 1 FROM repo_paths q JOIN retained n ON n.id=q.generation
+                    WHERE q.path=held.path AND q.generation>held.generation AND q.generation<=r.id)
+                ORDER BY r.id DESC LIMIT 1)
+            FROM repo_lexical_fts
+            CROSS JOIN repo_lexical_documents d
+            CROSS JOIN held
+            WHERE repo_lexical_fts MATCH ?2 AND d.id=repo_lexical_fts.rowid
+            AND held.lexical=d.projection AND (?3 IS NULL OR held.path=?3)
+            AND d.identity NOT IN (SELECT identity FROM current)",
+        );
+        let rows = self.read("search retained history rows", |db| {
+            let mut stmt = db.prepare_cached(&sql)?;
+            stmt.query_map(
+                params![
+                    self.generation(),
+                    query.render(phase),
+                    path.map(ProjectPath::as_str)
+                ],
+                |row| {
+                    let mut fields = FieldSet::EMPTY;
+                    for (index, field) in SearchableField::ALL.into_iter().enumerate() {
+                        if row.get::<_, f64>(7 + index)? != 0.0 {
+                            fields = fields.with(field);
+                        }
+                    }
+                    let column = 7 + SearchableField::ALL.len();
+                    Ok((
+                        Hit {
+                            record: metadata(row)?,
+                            rank: row.get(6)?,
+                            fields,
+                            members: 0,
+                        },
+                        row.get::<_, i64>(column)?,
+                        row.get::<_, String>(column + 1)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        let mut newest = HashMap::<String, (Hit, i64, String)>::new();
+        for (hit, generation, commit) in rows {
+            match newest.entry(hit.record.identity.clone()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert((hit, generation, commit));
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if generation > entry.get().1 {
+                        entry.insert((hit, generation, commit));
+                    }
+                }
+            }
+        }
+        let mut kept: Vec<_> = newest.into_values().collect();
+        kept.sort_unstable_by(|(a, ..), (b, ..)| {
+            a.rank
+                .total_cmp(&b.rank)
+                .then_with(|| a.record.identity.cmp(&b.record.identity))
+        });
+        kept.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        kept.into_iter()
+            .map(|(hit, _, commit)| {
+                Ok(HistoryMatch {
+                    lexical: repository_lexical_match(&hit.record, hit.rank, hit.fields)?,
+                    commit,
+                })
+            })
+            .collect()
     }
 }
 
