@@ -447,6 +447,16 @@ impl Default for WorkspaceIndexLimits {
     }
 }
 
+/// The documentation and notebooks of `previous` a build may reuse: none when `previous`
+/// holds pages alone, because its references were resolved against no declaration.
+fn reusable_documentation(
+    previous: Option<&WorkspaceIndex>,
+) -> Option<(&DocumentationCollection, &NotebookFiles)> {
+    previous
+        .filter(|index| index.documentation_phase == DocumentationPhase::Attached)
+        .map(|index| (&*index.documentation, &index.notebooks))
+}
+
 /// The documentation selection the `[documentation]` table `inclusion` carries compiles
 /// to, under the same `[source]` glob semantics every other index pattern matches with.
 fn documentation_selection(
@@ -3612,7 +3622,7 @@ impl WorkspaceIndex {
             &rift_analysis::documentation::DocumentationLimits::from_configuration(
                 text_inclusion.documentation(),
             )?,
-            previous.map(|index| (&*index.documentation, &index.notebooks)),
+            reusable_documentation(previous),
         )?;
         let documentation_declarations = declarations.into_filed();
         let lexical_projection_changes = previous.map_or_else(Vec::new, |prior| {
@@ -3815,8 +3825,12 @@ impl WorkspaceIndex {
             Some(&self.documentation_declarations),
         );
         check_cancelled(cancelled)?;
-        let (documentation, notebooks) =
-            self.rebuild_documentation(&files, &text_files, &declarations)?;
+        let (documentation, notebooks) = match self.documentation_phase {
+            DocumentationPhase::Pages => self.rebuild_pages(&files, &text_files, changes)?,
+            DocumentationPhase::Attached => {
+                self.rebuild_documentation(&files, &text_files, &declarations)?
+            }
+        };
         let documentation_declarations = declarations.into_filed();
         check_cancelled(cancelled)?;
         let lexical_projection_changes = self.projection_changes(&files, &raw_syntax, &frameworks);
@@ -3841,12 +3855,7 @@ impl WorkspaceIndex {
             lineage: self.lineage.clone(),
             read_proof,
             semantics: Arc::new(semantics),
-            // A partial publication keeps the pages its preparation read ahead until the
-            // complete publication replaces them, so a rebuild of one keeps them too.
-            documentation: match self.documentation_phase {
-                DocumentationPhase::Pages => Arc::clone(&self.documentation),
-                DocumentationPhase::Attached => documentation,
-            },
+            documentation,
             documentation_phase: self.documentation_phase,
             documentation_declarations,
             documentation_layer: OnceLock::new(),
@@ -3857,6 +3866,39 @@ impl WorkspaceIndex {
             notebooks,
             warnings,
         })
+    }
+
+    /// The pages of a rebuild of an index holding pages alone: the stored pages and their
+    /// notebooks while no changed path is a page, and otherwise the pages built again with
+    /// no declaration, so the rebuild still holds pages alone, of the files it read.
+    fn rebuild_pages(
+        &self,
+        files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
+        text: &BTreeMap<ProjectPath, Arc<TextSourceFile>>,
+        changes: &PathChanges,
+    ) -> Result<(Arc<DocumentationCollection>, NotebookFiles), RiftError> {
+        let selection = documentation_selection(&self.text_inclusion)?;
+        let is_page = |path: &ProjectPath| selection.format(path.as_str()).is_some();
+        if !changes.paths().any(is_page) {
+            return Ok((Arc::clone(&self.documentation), self.notebooks.clone()));
+        }
+        let pages: BTreeMap<ProjectPath, Arc<IndexedFile>> = files
+            .iter()
+            .filter(|(path, _)| is_page(path))
+            .map(|(path, file)| (path.clone(), Arc::clone(file)))
+            .collect();
+        let (documentation, notebooks) = crate::documentation::build(
+            &pages,
+            text,
+            crate::documentation::DeclarationInputs::Scanned(&[]),
+            &selection,
+            checked_chunk_bytes_max(self.text_inclusion.chunk_bytes_max()),
+            &rift_analysis::documentation::DocumentationLimits::from_configuration(
+                self.text_inclusion.documentation(),
+            )?,
+            None,
+        )?;
+        Ok((Arc::new(documentation), notebooks))
     }
 
     fn rebuild_documentation(
@@ -4104,7 +4146,7 @@ impl WorkspaceIndex {
             &rift_analysis::documentation::DocumentationLimits::from_configuration(
                 text_inclusion.documentation(),
             )?,
-            previous.map(|index| (&*index.documentation, &index.notebooks)),
+            reusable_documentation(previous),
         )?;
         let documentation_declarations = declarations.into_filed();
         let lexical_projection_changes = previous.map_or_else(Vec::new, |prior| {
