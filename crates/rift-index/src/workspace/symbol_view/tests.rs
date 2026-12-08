@@ -535,12 +535,7 @@ fn omission_records(drain: &mut rift_tracing::LogDrain) -> Vec<serde_json::Value
             .contains(&record.message())
         })
         .map(|record| {
-            let level = if record.message().starts_with("more files") {
-                "warn"
-            } else {
-                "info"
-            };
-            assert_eq!(record.level(), level, "{record:?}");
+            assert_eq!(record.level(), "info", "{record:?}");
             let mut fields: serde_json::Value =
                 serde_json::from_str(record.fields()).expect("fields");
             fields["message"] = serde_json::Value::from(record.message());

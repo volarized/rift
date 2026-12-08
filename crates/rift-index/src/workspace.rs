@@ -1387,7 +1387,7 @@ impl OmittedFileRecords {
             return;
         }
         let counted = self.counted;
-        rift_tracing::warn!(
+        rift_tracing::info!(
             component = "index",
             operation = "index.build",
             counted = counted,

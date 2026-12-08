@@ -719,8 +719,7 @@ fn compact_all_covers_every_served_index_and_keeps_going_past_a_failure() -> Tes
 
 /// A sync that leaves files out and splits a file into chunks keeps its warnings off the
 /// stage lines: after the last stage line each kind prints as one group with its count,
-/// five paths and the rest counted, and its hint, and only then the warn records the groups
-/// do not carry.
+/// five paths and the rest counted, and its hint, and each named file prints once.
 #[test]
 fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -788,23 +787,18 @@ fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
             .iter()
             .position(|line| line.contains("increase search.text.max_chunk"))
             .unwrap_or_else(|| panic!("chunked hint: {stderr}"));
-    // A warn record the groups do not carry still prints, held until they printed.
-    let first_record = lines
-        .iter()
-        .position(|line| line.contains("WARN"))
-        .unwrap_or_else(|| panic!("the build's count record prints: {stderr}"));
-    assert!(hint < first_record, "{stderr}");
-    assert!(
-        lines[first_record].contains("more files left out of the index or held unparsed"),
-        "{stderr}"
-    );
-    assert!(
-        lines
-            .iter()
-            .filter(|line| line.contains("WARN"))
-            .all(|line| line.contains("more files left out of the index or held unparsed")),
-        "the per-file records print no second time: {stderr}"
-    );
+    assert!(hint > chunked, "{stderr}");
+    // Each named file prints once: in its group, never again as a log record.
+    for path in [
+        "blob00.rs",
+        "blob01.rs",
+        "blob02.rs",
+        "blob03.rs",
+        "blob04.rs",
+        "GUIDE.md",
+    ] {
+        assert_eq!(stderr.matches(path).count(), 1, "{path}: {stderr}");
+    }
 
     let synced = json(&rift(
         root.path(),

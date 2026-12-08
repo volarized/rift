@@ -2148,7 +2148,8 @@ impl RiftMcp {
         let search_index = open_search_index(storage, lexical_index_limits(&search_configuration));
         let lexical = spawn_lexical(Arc::clone(&search_index), validation.cancellation.clone());
         lexical.request(lexical_write, Arc::clone(published));
-        let population = PopulationLane::spawn(validation.cancellation.clone());
+        let population =
+            PopulationLane::spawn(validation.cancellation.clone(), validation.serves_reads);
         if published.preparation.is_none() {
             population.request(Arc::clone(published));
         }

@@ -909,7 +909,7 @@ pub(crate) struct IndexValidation {
     paths_max: usize,
     /// Whether this validation serves reads. A one-shot sync serves none: it prepares no
     /// read and starts no dependency context read, whose probes nothing would wait for.
-    serves_reads: bool,
+    pub(crate) serves_reads: bool,
     initial_preparation: SyncMutex<Option<WorkspaceIndexPreparation>>,
 
     /// The current publication as event classification sees it: the inclusion policy
@@ -3157,10 +3157,15 @@ fn shared_workspace_candidate(
 }
 
 /// Reports the visible files `published` indexed in chunks, so an operator can exclude or
-/// raise the bound for them.
+/// raise the bound for them. A process that serves reads also counts, in one `warn`
+/// record, the files the publication left out, held unparsed, or indexed in chunks: the
+/// per-file records are `info`, and an index sync prints these files itself.
 ///
 /// The lexical set is not written here. The lexical lane commits it in publication order.
-pub(crate) fn populate_search(published: &PublishedWorkspace) {
+pub(crate) fn populate_search(published: &PublishedWorkspace, serves_reads: bool) {
+    if serves_reads {
+        count_warned_files(published);
+    }
     for (path, chunks) in published.reads.chunked_text_files() {
         rift_tracing::info!(
             component = "search",
@@ -3171,6 +3176,30 @@ pub(crate) fn populate_search(published: &PublishedWorkspace) {
             rift_protocol::lock::CHUNKED_FILE_HINT
         );
     }
+}
+
+/// Writes one `warn` record counting the files `published` warns about, by kind, or none
+/// when it warns about no file.
+fn count_warned_files(published: &PublishedWorkspace) {
+    let warnings = crate::index_management::sync_warnings(&published.reads);
+    if warnings.is_empty() {
+        return;
+    }
+    let count = |kind: rift_protocol::lock::SyncWarningKind| {
+        warnings
+            .iter()
+            .find(|warning| warning.kind == kind)
+            .map_or(0, |warning| warning.paths.len())
+    };
+    rift_tracing::warn!(
+        component = "index",
+        operation = "index.build",
+        left_out = count(rift_protocol::lock::SyncWarningKind::LeftOut),
+        held_unparsed = count(rift_protocol::lock::SyncWarningKind::HeldUnparsed),
+        chunked = count(rift_protocol::lock::SyncWarningKind::Chunked),
+        "files left out of the index, held unparsed, or indexed in chunks; a capture of \
+         rift_index=info,rift_mcp=info names each file"
+    );
 }
 
 /// How long the lane lets one lexical transaction run before it records the delay.
@@ -4413,7 +4442,7 @@ impl PopulationLane {
     ///
     /// The task ends when the server does. It races the same cancellation token the index
     /// supervisor runs under, which the last server clone's drop guard cancels.
-    pub(crate) fn spawn(cancellation: CancellationToken) -> Self {
+    pub(crate) fn spawn(cancellation: CancellationToken, serves_reads: bool) -> Self {
         let (publications, mut requests) = watch::channel::<Option<Arc<PublishedWorkspace>>>(None);
         tokio::spawn(async move {
             loop {
@@ -4428,7 +4457,7 @@ impl PopulationLane {
                 let Some(published) = requested else {
                     continue;
                 };
-                populate_search(&published);
+                populate_search(&published, serves_reads);
             }
         });
         Self {
@@ -14281,7 +14310,7 @@ pub(crate) mod tests {
             "the lexical lane must publish the declaration"
         );
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        super::populate_search(&published);
+        super::populate_search(&published, false);
         assert_eq!(index.tree_revision().await?.as_deref(), Some(revision));
         assert_eq!(ranked_at(&index, revision, "beacon", 8).await?, before);
         let records = drain.queued_records();

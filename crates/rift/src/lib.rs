@@ -276,8 +276,9 @@ pub async fn run_process() -> ExitCode {
     let retention_records = logs.map_or(0, |logs| logs.retention_records);
     let export = tracing_runtime.export();
     let readings = tracing_runtime.readings();
+    let held = style::HeldRecords::new(output);
     let ran = run(cli, output, drain, retention_records, export, readings).await;
-    style::release_held_records();
+    drop(held);
     let succeeded = match ran {
         Ok(outcome) => {
             if let Some(outcome) = outcome {
