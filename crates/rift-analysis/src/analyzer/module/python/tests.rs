@@ -222,6 +222,25 @@ fn symlink_setuptools_module_never_establishes_root() {
 const PACKAGES: &str = "[build-system]\nrequires=['setuptools==80.9.0']\nbuild-backend='setuptools.build_meta'\n[project]\nname='directory-selection'\nversion='1.0.0'\n[tool.setuptools]\npackages=['sample']\npy-modules=[]\n";
 
 #[test]
+fn setuptools_module_shadowing_listed_package_refuses_configuration() {
+    let metadata_path = ProjectPath::new("pyproject.toml").expect("path");
+    for package in ["sample", "sample.sub"] {
+        let text = PACKAGES
+            .replace("py-modules=[]", "py-modules=['sample']")
+            .replace("packages=['sample']", &format!("packages=['{package}']"));
+        assert!(
+            build_paths(
+                PackageSource::new(&metadata_path, &text),
+                &[],
+                SyntaxLimits::DEFAULT
+            )
+            .is_none(),
+            "a top-level module shadows the listed package {package}"
+        );
+    }
+}
+
+#[test]
 fn literal_setuptools_packages_and_modules_are_placed_together() {
     for prefix in ["", "nested/src/"] {
         let directory = tempfile::tempdir().expect("directory");

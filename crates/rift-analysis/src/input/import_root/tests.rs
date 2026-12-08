@@ -207,10 +207,15 @@ fn setuptools_lists_share_one_bounded_root() {
         )
         .is_err()
     );
-    let overlap =
-        PackageImportRoot::setuptools(None, vec!["sample".to_owned()], vec!["sample".to_owned()])
-            .expect("independent lists can share a name");
-    assert_eq!(overlap.setuptools_py_modules(), ["sample"]);
-    assert_eq!(overlap.setuptools_packages(), ["sample"]);
-    assert!(validate_roots(&[overlap]).is_ok());
+    for package in ["sample", "sample.sub"] {
+        assert!(
+            PackageImportRoot::setuptools(
+                None,
+                vec!["sample".to_owned()],
+                vec![package.to_owned()]
+            )
+            .is_err(),
+            "a top-level module shadows the listed package {package}"
+        );
+    }
 }

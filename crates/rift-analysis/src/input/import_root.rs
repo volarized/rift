@@ -108,6 +108,12 @@ impl PackageImportRoot {
         }
         let mut root = Self::new(prefix, py_modules, PackageImportRootOrigin::PyModules)?;
         let packages = Self::new(None, packages, PackageImportRootOrigin::Packages)?;
+        if packages.modules.iter().any(|package| {
+            let first = package.split('.').next().expect("validated package name");
+            root.modules.iter().any(|module| module == first)
+        }) {
+            return invalid();
+        }
         root.py_module_count = root.modules.len();
         root.modules.extend(packages.modules);
         root.origin = PackageImportRootOrigin::Setuptools;
@@ -120,7 +126,11 @@ impl PackageImportRoot {
         match self.origin {
             PackageImportRootOrigin::PyModules => &self.modules,
             PackageImportRootOrigin::Setuptools => &self.modules[..self.py_module_count],
-            _ => &[],
+            PackageImportRootOrigin::Wheel
+            | PackageImportRootOrigin::Packages
+            | PackageImportRootOrigin::Flit
+            | PackageImportRootOrigin::Pdm
+            | PackageImportRootOrigin::Runtime => &[],
         }
     }
 
@@ -128,7 +138,11 @@ impl PackageImportRoot {
         match self.origin {
             PackageImportRootOrigin::Packages => &self.modules,
             PackageImportRootOrigin::Setuptools => &self.modules[self.py_module_count..],
-            _ => &[],
+            PackageImportRootOrigin::Wheel
+            | PackageImportRootOrigin::PyModules
+            | PackageImportRootOrigin::Flit
+            | PackageImportRootOrigin::Pdm
+            | PackageImportRootOrigin::Runtime => &[],
         }
     }
 

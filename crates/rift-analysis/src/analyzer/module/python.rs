@@ -135,25 +135,30 @@ struct Selection {
     packages: Vec<String>,
 }
 
+enum SelectionWitnessKind {
+    File,
+    Directory,
+}
+
 impl Selection {
     fn import_root(&self, prefix: Option<ProjectPath>) -> Option<PackageImportRoot> {
         PackageImportRoot::setuptools(prefix, self.py_modules.clone(), self.packages.clone()).ok()
     }
 
     /// Paths whose observed kinds prove the selection under `root`.
-    fn witnesses(&self, root: &ProjectPath) -> Option<Vec<(ProjectPath, ArchiveMemberKind)>> {
+    fn witnesses(&self, root: &ProjectPath) -> Option<Vec<(ProjectPath, SelectionWitnessKind)>> {
         self.py_modules
             .iter()
             .map(|module| {
                 Some((
                     joined(root, &format!("{module}.py"))?,
-                    ArchiveMemberKind::File,
+                    SelectionWitnessKind::File,
                 ))
             })
             .chain(self.packages.iter().map(|package| {
                 Some((
                     joined(root, &package.replace('.', "/"))?,
-                    ArchiveMemberKind::Directory,
+                    SelectionWitnessKind::Directory,
                 ))
             }))
             .collect()
@@ -519,11 +524,10 @@ fn captured_modules(
     }
     for (path, kind) in selection.witnesses(&root)? {
         let proven = match kind {
-            ArchiveMemberKind::File => {
+            SelectionWitnessKind::File => {
                 regular(paths, &path) && files.iter().any(|file| file.path() == &path)
             }
-            ArchiveMemberKind::Directory => directory(paths, &path),
-            ArchiveMemberKind::Link => return None,
+            SelectionWitnessKind::Directory => directory(paths, &path),
         };
         if !proven {
             return None;
