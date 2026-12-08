@@ -1692,13 +1692,14 @@ async fn search_traversal_refused_at_the_request_deadline_keeps_the_engine() -> 
 }
 
 /// A `sh` engine serving call hierarchy over `lib.rs` that announces work at start and holds
-/// its answer to the first call hierarchy request for 2 s, past a 1 s
-/// `[languages.rust.lsp] request_timeout`, before it ends that work. Every later request is
-/// answered at once: `caller` is prepared at any position and calls `beacon`. Each start
-/// appends `start` to the file its first argument names.
+/// it until the file its second argument names exists: until then it answers no call
+/// hierarchy request, so each one waits past `[languages.rust.lsp] request_timeout`. The
+/// first call hierarchy request it reads once that file exists ends the work, and every
+/// request from then on is answered at once: `caller` is prepared at any position and calls
+/// `beacon`. Each start appends `start` to the file its first argument names.
 #[cfg(unix)]
 const LOADING_ENGINE: &str = r#"echo start >> "$1"
-prepared=0
+loading=1
 frame() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
 while IFS= read -r header; do
   IFS= read -r blank
@@ -1712,12 +1713,13 @@ while IFS= read -r header; do
       frame '{"jsonrpc":"2.0","method":"$/progress","params":{"token":"fake/analysis","value":{"kind":"begin","title":"analysis"}}}' ;;
     *'"method":"$/cancelRequest"'*) ;;
     *'"method":"textDocument/prepareCallHierarchy"'*)
-      prepared=$((prepared + 1))
-      if [ "$prepared" -eq 1 ]; then
-        sleep 2
-        frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}"
-        frame '{"jsonrpc":"2.0","method":"$/progress","params":{"token":"fake/analysis","value":{"kind":"end"}}}'
+      if [ "$loading" -eq 1 ] && [ ! -e "$2" ]; then
+        :
       else
+        if [ "$loading" -eq 1 ]; then
+          loading=0
+          frame '{"jsonrpc":"2.0","method":"$/progress","params":{"token":"fake/analysis","value":{"kind":"end"}}}'
+        fi
         frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":[{\"name\":\"caller\",\"kind\":12,\"uri\":\"$uri\",\"range\":{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":4,\"character\":1}},\"selectionRange\":{\"start\":{\"line\":2,\"character\":7},\"end\":{\"line\":2,\"character\":13}}}]}"
       fi ;;
     *'"method":"callHierarchy/outgoingCalls"'*)
@@ -1731,20 +1733,24 @@ done
 "#;
 
 /// A walk whose request waits past `request_timeout` on an engine that announced work keeps
-/// that engine: the first walk carries `engine_analysis_unavailable`, a later walk takes the
-/// engine's answer, and one engine process serves every walk.
+/// that engine: the walk made while the engine holds its work carries
+/// `engine_analysis_unavailable`, a walk after the engine ends that work takes its answer,
+/// and one engine process serves every walk.
 #[cfg(unix)]
 #[tokio::test]
 async fn search_traversal_waiting_on_announced_work_keeps_the_engine() -> TestResult {
     let engine = tempfile::tempdir()?;
     let script = engine.path().join("engine.sh");
     let log = engine.path().join("engine.log");
+    let loaded = engine.path().join("loaded");
     std::fs::write(&script, LOADING_ENGINE)?;
     let configuration = format!(
         "[server]\nreadiness_timeout = \"1500ms\"\n\n\
-         [languages.rust.lsp]\ncommand = [\"sh\", \"{}\", \"{}\"]\nrequest_timeout = \"1s\"\n",
+         [languages.rust.lsp]\ncommand = [\"sh\", \"{}\", \"{}\", \"{}\"]\n\
+         request_timeout = \"1s\"\n",
         script.display(),
-        log.display()
+        log.display(),
+        loaded.display()
     );
     let (_directory, client, _server_task) = served_workspace(
         &[
@@ -1768,11 +1774,16 @@ async fn search_traversal_waiting_on_announced_work_keeps_the_engine() -> TestRe
     );
     let (first, first_warnings) =
         ReadDiagnostics::observe(call_retrying_acceptance(&client, walk.clone())).await?;
+    let codes: Vec<&Value> = first_warnings
+        .iter()
+        .map(|warning| &warning["code"])
+        .collect();
     assert_eq!(
-        first_warnings[0]["code"],
-        json!("engine_analysis_unavailable"),
-        "{first}"
+        codes,
+        [&json!("engine_analysis_unavailable")],
+        "the walk made while the engine holds its work: warnings {first_warnings:?}, answer {first}"
     );
+    std::fs::write(&loaded, "")?;
     let mut answered = None;
     for _walk in 0..20 {
         let (structured, warnings) =

@@ -184,6 +184,13 @@ impl<'input> PackageFiles<'input> {
         self.unique_declaration(type_substitutions(runtime)?)
     }
 
+    /// The first captured TypeScript substitution for an export, even without runtime code.
+    pub(super) fn export_type_root(&self, runtime: &str) -> Option<ProjectPath> {
+        type_substitutions(runtime)?
+            .find(|path| self.presence(path) == Presence::File)
+            .and_then(|path| ProjectPath::new(path).ok())
+    }
+
     /// A written relative module confirms only one captured declaration path. A typed
     /// source or another possible declaration with captured file evidence takes precedence
     /// over this proof.
@@ -234,6 +241,32 @@ impl<'input> PackageFiles<'input> {
             .is_none()
             .then(|| ProjectPath::new(first).ok())
             .flatten()
+    }
+
+    /// A reference-path directive probes supported extensions when none is written.
+    pub(super) fn reference_path(
+        &self,
+        from: &ProjectPath,
+        reference: &str,
+    ) -> Option<ProjectPath> {
+        let folder = from
+            .as_str()
+            .rsplit_once('/')
+            .map_or("", |(folder, _)| folder);
+        let path = folder_path(folder, reference)?;
+        let extensions = if std::path::Path::new(&path).extension().is_none() {
+            TYPES_EXTENSIONS.as_slice()
+        } else {
+            &[]
+        };
+        std::iter::once(path.clone())
+            .chain(
+                extensions
+                    .iter()
+                    .map(|extension| format!("{path}{extension}")),
+            )
+            .find(|candidate| self.presence(candidate) == Presence::File)
+            .and_then(|path| ProjectPath::new(path).ok())
     }
 
     /// Resolves a captured runtime file at a written relative specifier. A `CommonJS`
@@ -342,18 +375,68 @@ impl<'input> PackageFiles<'input> {
                         .max_by_key(|(prefix, suffix, _, _)| (*prefix, *suffix))
                         .map(|(_, _, targets, matched)| (targets, matched))?
                 };
-                let candidates = targets
+                targets
                     .as_array()?
                     .iter()
                     .filter_map(serde_json::Value::as_str)
-                    .filter_map(|target| types_candidates(&target.replace('*', matched)))
-                    .flatten();
-                match self.first(candidates) {
-                    Entry::File(path) => Some(path),
-                    _ => None,
-                }
+                    .find_map(|target| {
+                        let candidates = types_candidates(&target.replace('*', matched))?;
+                        match self.first(candidates) {
+                            Entry::File(path) => Some(path),
+                            Entry::Absent | Entry::Unknown => None,
+                        }
+                    })
             })
             .collect()
+    }
+
+    /// Each versioned subpath can be imported even when exports is not consulted.
+    pub(super) fn versioned_type_roots(&self, metadata: &PackageMetadata) -> BTreeSet<ProjectPath> {
+        let mut requests = BTreeSet::new();
+        let mut roots = BTreeSet::new();
+        if let Some(versions) = metadata
+            .types_versions
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+        {
+            for mappings in versions.values().filter_map(serde_json::Value::as_object) {
+                for (key, targets) in mappings {
+                    if !key.contains('*') {
+                        requests.insert(key.clone());
+                        continue;
+                    }
+                    for target in targets
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(serde_json::Value::as_str)
+                    {
+                        let target = target.strip_prefix("./").unwrap_or(target);
+                        if !target.contains('*') {
+                            if let Some(candidates) = types_candidates(target)
+                                && let Entry::File(path) = self.first(candidates)
+                            {
+                                roots.insert(path);
+                                break;
+                            }
+                            continue;
+                        }
+                        for path in self.paths() {
+                            if let Some(capture) = super::target_pattern_match(target, path) {
+                                requests.insert(key.replace('*', capture));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        roots.extend(
+            requests
+                .into_iter()
+                .filter_map(|path| ProjectPath::new(path).ok())
+                .flat_map(|entry| self.versioned_types(metadata, &entry)),
+        );
+        roots
     }
 
     /// The TypeScript entry before compiler-version redirects.
@@ -403,7 +486,7 @@ pub(super) fn resolve(
     }
 }
 
-fn type_substitutions(path: &str) -> Option<impl Iterator<Item = String> + '_> {
+pub(super) fn type_substitutions(path: &str) -> Option<impl Iterator<Item = String> + '_> {
     let (stem, sources, declarations) = declared_extensions(path)?;
     Some(
         sources

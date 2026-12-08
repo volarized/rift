@@ -54,6 +54,27 @@ macro_rules! text_enum {
 }
 
 text_enum! {
+    /// Standard package export conditions used by ECMAScript resolution.
+    EcmaScriptPackageCondition, ecmascript_package_conditions_round_trip {
+        Types => "types",
+        Default => "default",
+        Node => "node",
+        Import => "import",
+        Require => "require",
+        ModuleSync => "module-sync",
+    }
+}
+
+text_enum! {
+    /// TypeScript triple-slash directive names and attributes.
+    EcmaScriptDirective, ecmascript_directives_round_trip {
+        Reference => "reference",
+        Path => "path",
+        Types => "types",
+    }
+}
+
+text_enum! {
     /// ECMAScript keywords and recognized language terms.
     EcmaScriptKeyword, ecmascript_keywords_round_trip {
         For => "for",

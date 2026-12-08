@@ -67,7 +67,32 @@ fn nested_conditions_preserve_json_order_and_branch_specific_declarations() {
         r#"{"types@>=5.7":"./new.d.ts","types":"./old.d.ts","default":"./index.js"}"#,
     )
     .expect("versioned metadata");
-    assert!(versioned.selected_target(true, &["import"]).is_none());
+    assert!(
+        versioned
+            .selected_target(
+                true,
+                &[super::PackageCondition::Standard(
+                    rift_syntax::EcmaScriptPackageCondition::Import
+                )]
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn types_version_conditions_preserve_the_qualifier() {
+    assert!(matches!(
+        super::PackageCondition::parse("types@>=5.7"),
+        super::PackageCondition::VersionedTypes(">=5.7")
+    ));
+    assert!(matches!(
+        super::PackageCondition::parse("types"),
+        super::PackageCondition::Standard(rift_syntax::EcmaScriptPackageCondition::Types)
+    ));
+    assert!(matches!(
+        super::PackageCondition::parse("types-custom"),
+        super::PackageCondition::Custom("types-custom")
+    ));
 }
 
 fn prepared(
