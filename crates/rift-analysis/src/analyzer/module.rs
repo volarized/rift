@@ -573,7 +573,7 @@ fn selected_python_script(
                 PackageImportRootOrigin::PyModules | PackageImportRootOrigin::Runtime
             ) && python_path_under_root(root, directory).is_some_and(|relative| {
                 relative.split('/').all(python_identifier_is_valid)
-                    && python_root_contains_module(root, &relative.replace('/', "."))
+                    && python_root_contains_directory(root, &relative.replace('/', "."))
             })
         })
 }
@@ -645,6 +645,13 @@ fn python_module_with_inventory(
             }
             *first = module;
         }
+        if root.origin() == PackageImportRootOrigin::Packages
+            && !parts.split_last().is_some_and(|(_, directory)| {
+                python_root_contains_directory(root, &directory.join("."))
+            })
+        {
+            continue;
+        }
         if parts
             .last()
             .is_some_and(|part| rift_syntax::PythonName::DunderInit.matches(part))
@@ -675,12 +682,27 @@ fn python_path_under_root<'path>(root: &PackageImportRoot, path: &'path str) -> 
 fn python_root_contains_module(root: &PackageImportRoot, spelling: &str) -> bool {
     root.origin() == PackageImportRootOrigin::Runtime
         || root.modules().iter().any(|module| {
+            let member = spelling
+                .strip_prefix(module.as_str())
+                .and_then(|tail| tail.strip_prefix('.'));
             spelling == module
-                || (root.origin() != PackageImportRootOrigin::PyModules
-                    && spelling
-                        .strip_prefix(module.as_str())
-                        .is_some_and(|tail| tail.starts_with('.')))
+                || match root.origin() {
+                    PackageImportRootOrigin::PyModules => false,
+                    PackageImportRootOrigin::Packages => {
+                        member.is_some_and(|member| !member.contains('.'))
+                    }
+                    _ => member.is_some(),
+                }
         })
+}
+
+/// A directory whose Python sources the root places: a literal package list places only the
+/// directories it names.
+fn python_root_contains_directory(root: &PackageImportRoot, spelling: &str) -> bool {
+    if root.origin() == PackageImportRootOrigin::Packages {
+        return root.modules().iter().any(|module| module == spelling);
+    }
+    python_root_contains_module(root, spelling)
 }
 
 /// Selected ordinary source under this import root makes the layout non-stub-only.
