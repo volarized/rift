@@ -47,15 +47,22 @@ uses `rift` as command and `["mcp"]` as arguments.
 
 ## Claude Code
 
-Run `rift install claude` from a codebase to write a Claude Code skill at `.claude/skills/rift/`
-teaching the agent to reach for Rift's tools. The skill is regenerated from the served tool
-surface, so its tool names track whatever this build serves. Rerun the command after an upgrade.
-Pass `--user` to install under the operator's home directory instead of the workspace, and
-`--remove` to delete what the command wrote. The command also adds the `rift` server entry to
-the workspace's `.mcp.json`.
+Run these from a codebase:
 
-For any other agent, `rift skill install --path <dir>` writes the same skill into `<dir>/rift/`,
-for example `--path .agents/skills`, and touches no agent settings.
+```sh
+rift install skill --agent claude
+rift install mcp --agent claude
+```
+
+`rift install skill` writes a skill at `.claude/skills/rift/` teaching the agent to reach for
+Rift's tools. The skill is generated from the served tool surface, so its tool names track whatever
+this build serves. Rerun it after an upgrade. `rift install mcp` creates or updates the `rift`
+server entry in the workspace's `.mcp.json` and keeps every other server. The Claude Code plugin
+ships both in one install, as [Usage](https://volar.sh/rift/docs/agentic-usage) describes.
+
+`--agent` also takes `codex`, `zed`, and `copilot`, comma-separated. Without `--agent`, the skill
+lands in `.agents/skills/rift/` and the entry in `.mcp.json`; `--path` names another skills folder
+or configuration file.
 
 ## Update
 

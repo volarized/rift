@@ -1,30 +1,25 @@
-//! Real-binary contract of `rift install claude`: writes the generated
-//! Claude Code skill, reruns idempotently, and `--remove` deletes it. The
-//! `--user` scope writes under an overridden `HOME` and never touches the
-//! workspace directory the command runs in.
+//! Real-binary contract of `rift install skill` and `rift install mcp`: the
+//! default locations, each agent's locations, `--path`, the create-or-update of
+//! the `rift` entry that keeps every other key, and refusals that write nothing.
 
 use crate::test_case;
 
 use std::error::Error;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
+
+use serde_json::{Value, json};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-/// A command running the compiled `rift` that carries the test's
-/// [`test_case::TEST_CASE_NAME_ATTRIBUTE`].
-fn rift_command() -> TestResult<Command> {
-    let mut command = Command::new(
+fn rift(root: &Path, arguments: &[&str]) -> TestResult<Output> {
+    let mut command = std::process::Command::new(
         std::env::var_os("CARGO_BIN_EXE_rift")
             .ok_or("test runner must provide CARGO_BIN_EXE_rift")?,
     );
     test_case::with_test_case_name(&mut command);
-    Ok(command)
-}
-
-fn rift(root: &Path, arguments: &[&str]) -> TestResult<Output> {
-    Ok(rift_command()?.args(arguments).current_dir(root).output()?)
+    Ok(command.args(arguments).current_dir(root).output()?)
 }
 
 fn require_success(output: &Output, what: &str) -> TestResult {
@@ -40,240 +35,607 @@ fn require_success(output: &Output, what: &str) -> TestResult {
     .into())
 }
 
+fn read_json(path: &Path) -> TestResult<Value> {
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+}
+
+fn generated() -> TestResult<rift_mcp::skill::GeneratedSkill> {
+    Ok(rift_mcp::skill::generate(
+        &rift_mcp::schema::tool_listing(),
+        rift_mcp::skill::SkillForm::Installed,
+    )?)
+}
+
+fn assert_skill(root: &Path) -> TestResult {
+    let generated = generated()?;
+    assert_eq!(
+        fs::read_to_string(root.join("SKILL.md"))?,
+        generated.skill_md,
+        "{} must carry the generated SKILL.md",
+        root.display()
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("references").join("tools.md"))?,
+        generated.tools_md
+    );
+    Ok(())
+}
+
+fn mcp_json_entry() -> Value {
+    json!({"type": "stdio", "command": "rift", "args": ["mcp"]})
+}
+
 #[test]
-fn install_writes_the_skill_and_reruns_idempotently() -> TestResult {
+fn install_skill_defaults_to_agents_skills_and_touches_nothing_else() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-
-    let installed = rift(root, &["install", "claude"])?;
-    require_success(&installed, "install claude")?;
-    let stdout = String::from_utf8(installed.stdout)?;
-    assert!(
-        stdout.contains("wrote the rift Claude Code skill"),
-        "{stdout:?}"
-    );
-
-    let entries = fs::read_dir(root.join(".claude"))?
+    let output = rift(root, &["install", "skill"])?;
+    require_success(&output, "install skill")?;
+    assert!(String::from_utf8(output.stdout)?.contains("wrote the rift skill to"));
+    assert_skill(&root.join(".agents/skills/rift"))?;
+    let entries: Vec<_> = fs::read_dir(root)?
         .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(entries, vec![std::ffi::OsString::from("skills")]);
-
-    let skill_root = root.join(".claude").join("skills").join("rift");
-    let skill_md = fs::read_to_string(skill_root.join("SKILL.md"))?;
-    assert!(skill_md.starts_with("---\nname: rift\n"), "{skill_md:?}");
-    let tools_md = fs::read_to_string(skill_root.join("references").join("tools.md"))?;
-    assert!(tools_md.starts_with("# Rift MCP tools"), "{tools_md:?}");
-
-    let rerun = rift(root, &["install", "claude"])?;
-    require_success(&rerun, "repeated install claude")?;
+        .collect::<Result<_, _>>()?;
     assert_eq!(
-        fs::read_to_string(skill_root.join("SKILL.md"))?,
-        skill_md,
-        "a rerun must write byte-identical content"
-    );
-    assert_eq!(
-        fs::read_to_string(skill_root.join("references").join("tools.md"))?,
-        tools_md
+        entries,
+        [".agents"],
+        "install skill writes no MCP configuration"
     );
     Ok(())
 }
 
 #[test]
-fn remove_deletes_the_generated_skill_directory() -> TestResult {
+fn install_skill_writes_each_agents_folder_once() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    require_success(
-        &rift(root, &["install", "claude"])?,
-        "install before remove",
+    let output = rift(
+        root,
+        &[
+            "--json",
+            "install",
+            "skill",
+            "--agent",
+            "claude,codex,zed,copilot,omnigent",
+        ],
     )?;
-    let skill_root = root.join(".claude").join("skills").join("rift");
-    assert!(skill_root.exists());
-
-    let removed = rift(root, &["install", "claude", "--remove"])?;
-    require_success(&removed, "install claude --remove")?;
-    assert!(
-        String::from_utf8_lossy(&removed.stdout).contains("removed the rift Claude Code skill")
-    );
-    assert!(!skill_root.exists());
-
-    let repeated = rift(root, &["install", "claude", "--remove"])?;
-    require_success(&repeated, "repeated remove")?;
-    Ok(())
-}
-
-#[test]
-fn user_scope_writes_under_the_overridden_home_and_never_touches_the_workspace() -> TestResult {
-    let workspace = tempfile::tempdir()?;
-    let home = tempfile::tempdir()?;
-
-    let output = rift_command()?
-        .args(["install", "claude", "--user"])
-        .current_dir(workspace.path())
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
-        .output()?;
-    require_success(&output, "install claude --user")?;
-
-    let user_skill_root = home.path().join(".claude").join("skills").join("rift");
-    assert!(user_skill_root.join("SKILL.md").exists());
-    assert!(
-        !workspace.path().join(".claude").exists(),
-        "a user-scope install must never touch the workspace"
-    );
-    assert!(
-        !workspace.path().join(".mcp.json").exists() && !home.path().join(".mcp.json").exists(),
-        "a user-scope install writes no .mcp.json"
+    require_success(&output, "install skill --agent")?;
+    for folder in [
+        ".claude/skills/rift",
+        ".agents/skills/rift",
+        ".github/skills/rift",
+    ] {
+        assert_skill(&root.join(folder))?;
+    }
+    let document: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        document["roots"],
+        json!([
+            ".claude/skills/rift",
+            ".agents/skills/rift",
+            ".github/skills/rift"
+        ]),
+        "codex, zed and omnigent share .agents/skills: {document}"
     );
     Ok(())
 }
 
 #[test]
-fn install_and_remove_preserve_existing_settings_bytes() -> TestResult {
+fn install_skill_path_writes_and_remove_deletes_only_the_rift_folder() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let claude = root.join(".claude");
-    fs::create_dir(&claude)?;
-    let settings = claude.join("settings.json");
-    let contents = "{ not json";
-    fs::write(&settings, contents)?;
+    let neighbor = root.join("skills").join("other");
+    fs::create_dir_all(&neighbor)?;
+    fs::write(neighbor.join("SKILL.md"), "other skill")?;
+    require_success(
+        &rift(root, &["install", "skill", "--path", "skills"])?,
+        "install skill --path",
+    )?;
+    assert_skill(&root.join("skills/rift"))?;
+    require_success(
+        &rift(root, &["install", "skill", "--path", "skills", "--remove"])?,
+        "install skill --remove",
+    )?;
+    assert!(!root.join("skills/rift").exists());
+    assert_eq!(
+        fs::read_to_string(neighbor.join("SKILL.md"))?,
+        "other skill"
+    );
+    Ok(())
+}
 
+#[test]
+fn install_refuses_agent_with_path() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
     for arguments in [
-        vec!["install", "claude"],
-        vec!["install", "claude", "--remove"],
+        &["install", "skill", "--agent", "claude", "--path", "skills"][..],
+        &["install", "mcp", "--agent", "claude", "--path", "a.json"][..],
     ] {
-        require_success(&rift(root, &arguments)?, "install claude")?;
-        assert_eq!(fs::read_to_string(&settings)?, contents);
+        let output = rift(root, arguments)?;
+        assert!(!output.status.success(), "{arguments:?} must be refused");
+    }
+    assert_eq!(fs::read_dir(root)?.count(), 0, "a refusal writes nothing");
+    Ok(())
+}
+
+#[test]
+fn install_mcp_defaults_to_mcp_json_and_is_idempotent() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let output = rift(root, &["install", "mcp"])?;
+    require_success(&output, "install mcp")?;
+    assert!(String::from_utf8(output.stdout)?.contains("wrote the rift MCP server entry to"));
+    let path = root.join(".mcp.json");
+    assert_eq!(
+        read_json(&path)?,
+        json!({"mcpServers": {"rift": mcp_json_entry()}})
+    );
+    let first = fs::read(&path)?;
+    let rerun = rift(root, &["install", "mcp"])?;
+    require_success(&rerun, "repeated install mcp")?;
+    assert!(String::from_utf8(rerun.stdout)?.contains("is current in"));
+    assert_eq!(
+        fs::read(&path)?,
+        first,
+        "a current entry leaves the file byte-identical"
+    );
+    Ok(())
+}
+
+#[test]
+fn install_mcp_updates_a_stale_entry_and_keeps_other_keys_in_order() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let path = root.join(".mcp.json");
+    fs::write(
+        &path,
+        r#"{"zeta": true, "mcpServers": {"docs": {"command": "docs"}, "rift": {"command": "old", "args": []}}, "alpha": 1}"#,
+    )?;
+    require_success(&rift(root, &["install", "mcp"])?, "install mcp")?;
+    let text = fs::read_to_string(&path)?;
+    let document: serde_json::Map<String, Value> = serde_json::from_str(&text)?;
+    assert_eq!(
+        document.keys().collect::<Vec<_>>(),
+        ["zeta", "mcpServers", "alpha"]
+    );
+    assert_eq!(
+        document["mcpServers"],
+        json!({"docs": {"command": "docs"}, "rift": mcp_json_entry()})
+    );
+    require_success(
+        &rift(root, &["install", "mcp", "--remove"])?,
+        "install mcp --remove",
+    )?;
+    assert_eq!(
+        read_json(&path)?,
+        json!({"zeta": true, "mcpServers": {"docs": {"command": "docs"}}, "alpha": 1})
+    );
+    Ok(())
+}
+
+#[test]
+fn install_mcp_writes_each_agents_configuration() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(root.join("config.yaml"), "name: agent\n")?;
+    fs::create_dir_all(root.join(".codex"))?;
+    fs::write(
+        root.join(".codex/config.toml"),
+        "# keep\nmodel = \"o3\"\n\n[mcp_servers.docs]\ncommand = \"docs\"\n",
+    )?;
+    let output = rift(
+        root,
+        &[
+            "--json",
+            "install",
+            "mcp",
+            "--agent",
+            "claude,codex,zed,copilot,omnigent",
+        ],
+    )?;
+    require_success(&output, "install mcp --agent")?;
+    let document: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        document["files"],
+        json!([
+            {"path": ".mcp.json", "action": "created"},
+            {"path": ".codex/config.toml", "action": "created"},
+            {"path": ".zed/settings.json", "action": "created"},
+            {"path": "tools/mcp/rift.yaml", "action": "created"},
+        ]),
+        "claude and copilot share .mcp.json: {document}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("tools/mcp/rift.yaml"))?,
+        "name: rift\ntransport: stdio\ncommand: rift\nargs:\n  - mcp\n"
+    );
+    assert_eq!(
+        read_json(&root.join(".mcp.json"))?,
+        json!({"mcpServers": {"rift": mcp_json_entry()}})
+    );
+    assert_eq!(
+        read_json(&root.join(".zed/settings.json"))?,
+        json!({"context_servers": {"rift": {"command": "rift", "args": ["mcp"], "env": {}}}})
+    );
+    let codex = fs::read_to_string(root.join(".codex/config.toml"))?;
+    assert!(
+        codex.starts_with("# keep\nmodel = \"o3\"\n\n[mcp_servers.docs]\ncommand = \"docs\"\n"),
+        "{codex}"
+    );
+    assert!(
+        codex.ends_with("[mcp_servers.rift]\ncommand = \"rift\"\nargs = [\"mcp\"]\n"),
+        "{codex}"
+    );
+    Ok(())
+}
+
+#[test]
+fn install_mcp_remove_deletes_only_omnigents_rift_server_file() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(root.join("config.yaml"), "name: agent\n")?;
+    let servers = root.join("tools/mcp");
+    fs::create_dir_all(&servers)?;
+    fs::write(servers.join("docs.yaml"), "name: docs\n")?;
+    fs::write(servers.join("rift.yaml"), "name: rift\ntransport: http\n")?;
+    let updated = rift(root, &["--json", "install", "mcp", "--agent", "omnigent"])?;
+    require_success(&updated, "install mcp --agent omnigent")?;
+    let document: Value = serde_json::from_slice(&updated.stdout)?;
+    assert_eq!(
+        document["files"],
+        json!([{"path": "tools/mcp/rift.yaml", "action": "updated"}])
+    );
+    let removed = rift(
+        root,
+        &[
+            "--json", "install", "mcp", "--agent", "omnigent", "--remove",
+        ],
+    )?;
+    require_success(&removed, "install mcp --agent omnigent --remove")?;
+    let document: Value = serde_json::from_slice(&removed.stdout)?;
+    assert_eq!(
+        document["files"],
+        json!([{"path": "tools/mcp/rift.yaml", "action": "removed"}])
+    );
+    assert!(!servers.join("rift.yaml").exists());
+    assert_eq!(
+        fs::read_to_string(servers.join("docs.yaml"))?,
+        "name: docs\n"
+    );
+    let absent = rift(
+        root,
+        &[
+            "--json", "install", "mcp", "--agent", "omnigent", "--remove",
+        ],
+    )?;
+    require_success(&absent, "a second --remove")?;
+    let document: Value = serde_json::from_slice(&absent.stdout)?;
+    assert_eq!(
+        document["files"],
+        json!([{"path": "tools/mcp/rift.yaml", "action": "absent"}])
+    );
+    Ok(())
+}
+
+#[test]
+fn install_mcp_omnigent_refuses_a_folder_without_its_agent_config() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let output = rift(root, &["install", "mcp", "--agent", "claude,omnigent"])?;
+    assert!(!output.status.success(), "no config.yaml must be refused");
+    assert!(
+        String::from_utf8(output.stderr)?.contains("install_mcp_agent_folder_missing"),
+        "the refusal names its code"
+    );
+    assert!(!root.join("tools").exists());
+    assert!(!root.join(".mcp.json").exists(), "no target is written");
+    require_success(
+        &rift(root, &["install", "mcp", "--agent", "omnigent", "--remove"])?,
+        "--remove needs no agent folder",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn install_mcp_omnigent_refuses_a_file_naming_another_server() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(root.join("config.yaml"), "name: agent\n")?;
+    fs::create_dir_all(root.join("tools/mcp"))?;
+    let foreign = "name: github\ntransport: http\nurl: https://example.com/mcp\n";
+    fs::write(root.join("tools/mcp/rift.yaml"), foreign)?;
+    for remove in [false, true] {
+        let mut arguments = vec!["install", "mcp", "--agent", "omnigent"];
+        if remove {
+            arguments.push("--remove");
+        }
+        let output = rift(root, &arguments)?;
+        assert!(!output.status.success(), "remove {remove}: must be refused");
+        assert!(
+            String::from_utf8(output.stderr)?.contains("install_mcp_unparsable"),
+            "remove {remove}: the refusal names its code"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("tools/mcp/rift.yaml"))?,
+            foreign
+        );
     }
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
-fn install_creates_a_project_mcp_json_with_the_rift_entry() -> TestResult {
+fn install_mcp_omnigent_refuses_a_link_to_another_file() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    require_success(&rift(root, &["install", "claude"])?, "install claude")?;
-
-    let config: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(root.join(".mcp.json"))?)?;
-    assert_eq!(
-        config,
-        serde_json::json!({"mcpServers": {"rift": {"command": "rift", "args": ["mcp"]}}})
-    );
+    fs::write(root.join("config.yaml"), "name: agent\n")?;
+    fs::write(root.join("README.md"), "# Read me\n")?;
+    fs::create_dir_all(root.join("tools/mcp"))?;
+    std::os::unix::fs::symlink("../../README.md", root.join("tools/mcp/rift.yaml"))?;
+    for remove in [false, true] {
+        let mut arguments = vec!["install", "mcp", "--agent", "omnigent"];
+        if remove {
+            arguments.push("--remove");
+        }
+        let output = rift(root, &arguments)?;
+        assert!(!output.status.success(), "remove {remove}: must be refused");
+        assert_eq!(fs::read_to_string(root.join("README.md"))?, "# Read me\n");
+        assert!(fs::symlink_metadata(root.join("tools/mcp/rift.yaml"))?.is_symlink());
+    }
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
-fn install_merges_into_an_existing_mcp_json_and_keeps_other_servers() -> TestResult {
+fn install_mcp_omnigent_remove_deletes_a_link_and_keeps_its_target() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let path = root.join(".mcp.json");
-    fs::write(
-        &path,
-        r#"{"mcpServers": {"docs": {"command": "docs", "args": ["serve"]}}}"#,
-    )?;
-    require_success(&rift(root, &["install", "claude"])?, "install claude")?;
-
-    let config: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
-    assert_eq!(
-        config["mcpServers"]["docs"],
-        serde_json::json!({"command": "docs", "args": ["serve"]})
-    );
-    assert_eq!(
-        config["mcpServers"]["rift"],
-        serde_json::json!({"command": "rift", "args": ["mcp"]})
-    );
-    Ok(())
-}
-
-#[test]
-fn install_rerun_leaves_mcp_json_byte_identical() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    require_success(&rift(root, &["install", "claude"])?, "install claude")?;
-    let path = root.join(".mcp.json");
-    let first = fs::read_to_string(&path)?;
-
-    require_success(&rift(root, &["install", "claude"])?, "repeated install")?;
-    assert_eq!(first, fs::read_to_string(&path)?);
-    Ok(())
-}
-
-#[test]
-fn remove_strips_only_the_rift_entry_from_mcp_json() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    let path = root.join(".mcp.json");
-    fs::write(&path, r#"{"mcpServers": {"docs": {"command": "docs"}}}"#)?;
-    require_success(&rift(root, &["install", "claude"])?, "install claude")?;
+    let entry = "name: rift\ntransport: stdio\ncommand: rift\nargs:\n  - mcp\n";
+    fs::write(root.join("shared.yaml"), entry)?;
+    fs::create_dir_all(root.join("tools/mcp"))?;
+    std::os::unix::fs::symlink("../../shared.yaml", root.join("tools/mcp/rift.yaml"))?;
     require_success(
-        &rift(root, &["install", "claude", "--remove"])?,
-        "install claude --remove",
+        &rift(root, &["install", "mcp", "--agent", "omnigent", "--remove"])?,
+        "install mcp --agent omnigent --remove",
     )?;
+    assert!(fs::symlink_metadata(root.join("tools/mcp/rift.yaml")).is_err());
+    assert_eq!(fs::read_to_string(root.join("shared.yaml"))?, entry);
+    Ok(())
+}
 
-    let config: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+#[test]
+fn install_mcp_path_follows_the_extension() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    require_success(
+        &rift(root, &["install", "mcp", "--path", "conf/servers.json"])?,
+        "install mcp --path json",
+    )?;
     assert_eq!(
-        config,
-        serde_json::json!({"mcpServers": {"docs": {"command": "docs"}}})
+        read_json(&root.join("conf/servers.json"))?,
+        json!({"mcpServers": {"rift": mcp_json_entry()}})
+    );
+    require_success(
+        &rift(root, &["install", "mcp", "--path", "codex.toml"])?,
+        "install mcp --path toml",
+    )?;
+    assert_eq!(
+        fs::read_to_string(root.join("codex.toml"))?,
+        "[mcp_servers.rift]\ncommand = \"rift\"\nargs = [\"mcp\"]\n"
+    );
+    let refused = rift(root, &["--json", "install", "mcp", "--path", "servers.ini"])?;
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8(refused.stderr)?.contains("install_mcp_path_unsupported"),
+        "an unsupported extension is refused by code"
+    );
+    assert!(!root.join("servers.ini").exists());
+    require_success(
+        &rift(
+            root,
+            &["install", "mcp", "--path", "agent/tools/mcp/rift.yaml"],
+        )?,
+        "install mcp --path yaml",
+    )?;
+    assert_eq!(
+        fs::read_to_string(root.join("agent/tools/mcp/rift.yaml"))?,
+        "name: rift\ntransport: stdio\ncommand: rift\nargs:\n  - mcp\n"
     );
     Ok(())
 }
 
 #[test]
-fn malformed_mcp_json_is_refused_and_leaves_every_file_untouched() -> TestResult {
+fn install_mcp_refuses_malformed_json_without_writing_any_file() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let path = root.join(".mcp.json");
-    fs::write(&path, b"{ not json")?;
-
-    let output = rift(root, &["install", "claude"])?;
+    let malformed = "{\"mcpServers\": ";
+    fs::write(root.join(".mcp.json"), malformed)?;
+    let output = rift(
+        root,
+        &["--json", "install", "mcp", "--agent", "codex,claude"],
+    )?;
     assert!(
         !output.status.success(),
-        "a malformed .mcp.json must refuse"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains(".mcp.json"), "{stderr}");
-    assert_eq!(
-        fs::read_to_string(&path)?,
-        "{ not json",
-        "the file must never be overwritten"
+        "malformed .mcp.json must be refused"
     );
     assert!(
-        !root.join(".claude").exists(),
-        "a refused install must write no skill"
+        String::from_utf8(output.stderr)?.contains("install_mcp_unparsable"),
+        "the refusal names its code"
+    );
+    assert_eq!(fs::read_to_string(root.join(".mcp.json"))?, malformed);
+    assert!(
+        !root.join(".codex").exists(),
+        "every target is planned before any is written"
     );
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
-fn install_keeps_the_key_order_of_an_existing_mcp_json() -> TestResult {
+fn install_mcp_writes_through_a_symlinked_configuration() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir_all(root.join("shared"))?;
+    fs::write(root.join("shared/mcp.json"), r#"{"mcpServers": {}}"#)?;
+    std::os::unix::fs::symlink("shared/mcp.json", root.join(".mcp.json"))?;
+    fs::write(root.join("shared/config.toml"), "model = \"o3\"\n")?;
+    fs::create_dir_all(root.join(".codex"))?;
+    std::os::unix::fs::symlink("../shared/config.toml", root.join(".codex/config.toml"))?;
+
+    require_success(
+        &rift(root, &["install", "mcp", "--agent", "claude,codex"])?,
+        "install mcp through symlinks",
+    )?;
+
+    for link in [".mcp.json", ".codex/config.toml"] {
+        assert!(
+            fs::symlink_metadata(root.join(link))?.is_symlink(),
+            "{link} must stay a symlink"
+        );
+    }
+    assert_eq!(
+        read_json(&root.join("shared/mcp.json"))?,
+        json!({"mcpServers": {"rift": mcp_json_entry()}})
+    );
+    assert!(
+        fs::read_to_string(root.join("shared/config.toml"))?
+            .ends_with("[mcp_servers.rift]\ncommand = \"rift\"\nargs = [\"mcp\"]\n")
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn install_mcp_refuses_a_link_outside_the_workspace_and_writes_nothing() -> TestResult {
+    let outside = tempfile::tempdir()?;
+    let config = outside.path().join("config.json");
+    let original = "{\"mcpServers\": {\"docs\": {\"command\": \"docs\"}}}\n";
+    fs::write(&config, original)?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir_all(root.join(".zed"))?;
+    std::os::unix::fs::symlink(&config, root.join(".zed/settings.json"))?;
+
+    let output = rift(root, &["--json", "install", "mcp", "--agent", "claude,zed"])?;
+    assert!(
+        !output.status.success(),
+        "a link outside the workspace must be refused"
+    );
+    assert!(
+        String::from_utf8(output.stderr)?.contains("install_link_outside"),
+        "the refusal names its code"
+    );
+    assert_eq!(
+        fs::read_to_string(&config)?,
+        original,
+        "the outside file is untouched"
+    );
+    assert!(!root.join(".mcp.json").exists(), "no target is written");
+
+    let skills = outside.path().join("skills");
+    fs::create_dir_all(&skills)?;
+    std::os::unix::fs::symlink(&skills, root.join(".agents"))?;
+    let output = rift(root, &["install", "skill"])?;
+    assert!(
+        !output.status.success(),
+        "a skills link outside the workspace must be refused"
+    );
+    assert_eq!(fs::read_dir(&skills)?.count(), 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn install_mcp_refuses_a_dangling_link_before_writing_any_target() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir_all(root.join(".codex"))?;
+    std::os::unix::fs::symlink("missing/config.toml", root.join(".codex/config.toml"))?;
+    let output = rift(root, &["install", "mcp", "--agent", "claude,codex"])?;
+    assert!(!output.status.success(), "a dangling link must be refused");
+    assert!(!root.join(".mcp.json").exists(), "no target is written");
+    assert!(!root.join(".codex/missing").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn install_mcp_keeps_the_permissions_of_a_rewritten_file() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let path = root.join(".mcp.json");
-    fs::write(
-        &path,
-        r#"{"zeta": 1, "mcpServers": {"zulu": {}, "alpha": {}}, "beta": 2}"#,
-    )?;
-    require_success(&rift(root, &["install", "claude"])?, "install claude")?;
+    fs::write(&path, "{}")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+    require_success(&rift(root, &["install", "mcp"])?, "install mcp")?;
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o640);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    fs::write(&path, "{\"mcpServers\": {\"rift\": {}}}")?;
+    require_success(&rift(root, &["install", "mcp"])?, "install mcp update")?;
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    Ok(())
+}
 
-    let text = fs::read_to_string(&path)?;
-    let order = [
-        "\"zeta\"",
-        "\"mcpServers\"",
-        "\"zulu\"",
-        "\"alpha\"",
-        "\"rift\"",
-        "\"beta\"",
-    ];
-    let positions: Vec<usize> = order
-        .iter()
-        .map(|key| {
-            text.find(key)
-                .ok_or_else(|| format!("{key} missing in {text}"))
-        })
-        .collect::<Result<_, _>>()?;
+#[cfg(unix)]
+#[test]
+fn install_skill_refuses_a_link_below_the_rift_folder_and_writes_nothing() -> TestResult {
+    let outside = tempfile::tempdir()?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let skill = root.join(".agents/skills/rift");
+    fs::create_dir_all(&skill)?;
+    std::os::unix::fs::symlink(outside.path(), skill.join("references"))?;
+
+    let output = rift(root, &["--json", "install", "skill"])?;
     assert!(
-        positions.windows(2).all(|pair| pair[0] < pair[1]),
-        "keys must keep their written order: {text}"
+        !output.status.success(),
+        "a references link outside must be refused"
+    );
+    assert!(
+        String::from_utf8(output.stderr)?.contains("install_link_outside"),
+        "the refusal names its code"
+    );
+    assert_eq!(
+        fs::read_dir(outside.path())?.count(),
+        0,
+        "the outside folder stays empty"
+    );
+    assert!(!skill.join("SKILL.md").exists(), "nothing is written");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn install_skill_remove_deletes_a_rift_link_that_points_outside_or_dangles() -> TestResult {
+    let outside = tempfile::tempdir()?;
+    fs::write(outside.path().join("SKILL.md"), "outside")?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let skills = root.join(".agents/skills");
+    fs::create_dir_all(&skills)?;
+    std::os::unix::fs::symlink(outside.path(), skills.join("rift"))?;
+    require_success(
+        &rift(root, &["install", "skill", "--remove"])?,
+        "install skill --remove through an outside link",
+    )?;
+    assert!(
+        fs::symlink_metadata(skills.join("rift")).is_err(),
+        "the link is gone"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.path().join("SKILL.md"))?,
+        "outside"
+    );
+
+    std::os::unix::fs::symlink("missing", skills.join("rift"))?;
+    require_success(
+        &rift(root, &["install", "skill", "--remove"])?,
+        "install skill --remove of a dangling link",
+    )?;
+    assert!(
+        fs::symlink_metadata(skills.join("rift")).is_err(),
+        "the dangling link is gone"
     );
     Ok(())
 }

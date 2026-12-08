@@ -745,7 +745,7 @@ fn append_pending(
                 };
                 let mut command = command(&item.language, target, &selected.lsp());
                 if let Some(directory) = directory {
-                    command = format!("cd {} && {command}", quote(&directory.to_string_lossy()));
+                    command = format!("{command} --path {}", quote(&directory.to_string_lossy()));
                 }
                 selected.status(command, scope)
             }
@@ -863,7 +863,7 @@ struct Pending {
 enum Outcome {
     /// A status that carries no command.
     Decided(LspRecommendationStatus),
-    /// A selection; `directory` is the registered project a `cd` enters first.
+    /// A selection; `directory` is the registered project the command writes to.
     Selected {
         selected: Selection,
         scope: SearchScope,
@@ -900,9 +900,16 @@ fn command(language: &str, target: Target<'_>, lsp: &str) -> String {
     format!("rift config set {} {}", quote(&property), quote(&value))
 }
 
-/// A TOML basic string; JSON string escapes are valid TOML escapes.
+/// Prefer a TOML literal string so ordinary values survive PowerShell's native argument
+/// passing. Otherwise use a basic string, escaping DEL as well as JSON control characters.
 fn toml_string(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| unreachable!("strings always serialize"))
+    if !value.contains('\'') && !value.chars().any(char::is_control) {
+        format!("'{value}'")
+    } else {
+        serde_json::to_string(value)
+            .unwrap_or_else(|_| unreachable!("strings always serialize"))
+            .replace('\u{7f}', "\\u007F")
+    }
 }
 
 fn profile_name(root: &str, registrations: &mut BTreeMap<String, String>) -> String {
@@ -945,7 +952,7 @@ fn quote(value: &str) -> String {
     if cfg!(windows) {
         powershell_quote(value)
     } else {
-        format!("'{}'", value.replace('\'', "'\"'\"'"))
+        format!("'{}'", value.replace('\'', "'\\''"))
     }
 }
 
@@ -967,6 +974,86 @@ fn powershell_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_recommendation_toml_strings_prefer_literals_and_escape_when_needed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for value in ["", "ty", r"C:\workspace root", "a\"b"] {
+            assert_eq!(toml_string(value), format!("'{value}'"));
+        }
+        for value in [
+            "argument's value",
+            "line\nbreak",
+            "tab\there",
+            "\0",
+            "\u{7f}",
+        ] {
+            let parsed = toml_string(value).parse::<toml_edit::Value>()?;
+            assert_eq!(parsed.as_str(), Some(value));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_recommendation_commands_avoid_double_quotes_for_primary_and_extra_projects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        for directory in [None, Some(root.path().join("extra workspace"))] {
+            let selections = [
+                Selection::Installed {
+                    manager: LspPackageManager::Bun,
+                    program: "typescript-language-server".to_owned(),
+                },
+                Selection::Missing {
+                    manager: LspPackageManager::Npm,
+                    program: "typescript-language-server".to_owned(),
+                    install: "npm install --save-dev typescript-language-server".to_owned(),
+                },
+                Selection::Command {
+                    program: "jdtls".to_owned(),
+                    arguments: vec!["--stdio".to_owned(), r"C:\workspace root".to_owned()],
+                },
+                Selection::Embedded(EmbeddedEngine::Ty),
+            ];
+            let pending = selections
+                .into_iter()
+                .map(|selected| {
+                    assert!(!powershell_quote(&selected.lsp()).contains('"'));
+                    Pending {
+                        language: "python".to_owned(),
+                        relative: ".".to_owned(),
+                        origin: "main.py".to_owned(),
+                        outcome: Outcome::Selected {
+                            selected,
+                            scope: SearchScope::Local,
+                            directory: directory.clone(),
+                        },
+                    }
+                })
+                .collect();
+            let mut batch = LspRecommendationBatch {
+                items: Vec::new(),
+                truncated: false,
+            };
+            append_pending(
+                pending,
+                &BTreeMap::new(),
+                &mut batch,
+                RecommendationSelection::Complete,
+                root.path(),
+            )?;
+            assert_eq!(batch.items.len(), 4);
+            for item in batch.items {
+                for step in item.status.steps() {
+                    assert!(!step.contains('"'), "{step}");
+                    if step.starts_with("rift config set") {
+                        assert_eq!(step.contains("--path"), directory.is_some(), "{step}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn recommendation_inputs_refuse_overlapping_profile_roots()
@@ -1397,7 +1484,16 @@ mod tests {
         let steps: Vec<_> = complete
             .items
             .iter()
-            .map(|item| (item.root.as_str(), item.status.steps()))
+            .map(|item| {
+                (
+                    item.root.as_str(),
+                    item.status
+                        .steps()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                )
+            })
             .collect();
         assert_eq!(
             steps,
@@ -1405,22 +1501,22 @@ mod tests {
                 (
                     ".",
                     vec![
-                        "rustup component add rust-analyzer",
-                        "rift config set 'languages.rust.lsp' '{ package_manager = \"cargo\" }'",
+                        "rustup component add rust-analyzer".to_owned(),
+                        format!("rift config set {} {}", quote("languages.rust.lsp"), quote("{ package_manager = 'cargo' }")),
                     ]
                 ),
                 (
                     ".",
                     vec![
-                        "npm install --ignore-scripts --save-dev typescript-language-server typescript",
-                        "rift config set 'languages.typescript.lsp' '{ package_manager = \"npm\" }'",
+                        "npm install --ignore-scripts --save-dev typescript-language-server typescript".to_owned(),
+                        format!("rift config set {} {}", quote("languages.typescript.lsp"), quote("{ package_manager = 'npm' }")),
                     ]
                 ),
                 (
                     "docs",
                     vec![
-                        "bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript",
-                        "rift config set 'profiles.docs' '{ root = \"docs\", languages = { \"typescript\" = { lsp = { package_manager = \"bun\" } } } }'",
+                        "bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript".to_owned(),
+                        format!("rift config set {} {}", quote("profiles.docs"), quote("{ root = 'docs', languages = { 'typescript' = { lsp = { package_manager = 'bun' } } } }")),
                     ]
                 ),
             ]
@@ -1506,7 +1602,16 @@ mod tests {
         let steps: Vec<_> = batch
             .items
             .iter()
-            .map(|item| (item.root.as_str(), item.status.steps()))
+            .map(|item| {
+                (
+                    item.root.as_str(),
+                    item.status
+                        .steps()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                )
+            })
             .collect();
         assert_eq!(
             steps,
@@ -1514,15 +1619,26 @@ mod tests {
                 (
                     ".",
                     vec![
-                        "rustup component add rust-analyzer",
-                        "rift config set 'languages.rust.lsp' '{ package_manager = \"cargo\" }'",
+                        "rustup component add rust-analyzer".to_owned(),
+                        format!(
+                            "rift config set {} {}",
+                            quote("languages.rust.lsp"),
+                            quote("{ package_manager = 'cargo' }")
+                        ),
                     ]
                 ),
                 (
                     "tools",
                     vec![
-                        "rustup component add --toolchain 'nightly-2026-10-20' rust-analyzer",
-                        "rift config set 'profiles.tools' '{ root = \"tools\", languages = { \"rust\" = { lsp = { package_manager = \"cargo\" } } } }'",
+                        "rustup component add --toolchain 'nightly-2026-10-20' rust-analyzer"
+                            .to_owned(),
+                        format!(
+                            "rift config set {} {}",
+                            quote("profiles.tools"),
+                            quote(
+                                "{ root = 'tools', languages = { 'rust' = { lsp = { package_manager = 'cargo' } } } }"
+                            )
+                        ),
                     ]
                 ),
             ]
@@ -1552,8 +1668,11 @@ mod tests {
             batch.items[0].status,
             LspRecommendationStatus::Embedded {
                 engine: EmbeddedEngine::Ty,
-                command: "rift config set 'languages.python.lsp' '{ embedded = \"ty\" }'"
-                    .to_owned(),
+                command: format!(
+                    "rift config set {} {}",
+                    quote("languages.python.lsp"),
+                    quote("{ embedded = 'ty' }")
+                ),
                 scope: SearchScope::Local,
             }
         );
@@ -1655,9 +1774,15 @@ mod tests {
             assert_eq!(item.language, server.language_id());
             assert_eq!(program, server.program());
             assert_eq!(scope, SearchScope::Local);
-            assert!(command.contains(&toml_string(&program)), "{command}");
+            assert!(
+                command.contains(&toml_string(&program).replace('\'', "'\\''")),
+                "{command}"
+            );
             for argument in server.arguments(&path).expect("workspace path is text") {
-                assert!(command.contains(&toml_string(&argument)), "{command}");
+                assert!(
+                    command.contains(&toml_string(&argument).replace('\'', "'\\''")),
+                    "{command}"
+                );
             }
         }
         Ok(())
@@ -1678,20 +1803,34 @@ mod tests {
                     root: "docs",
                     languages: &[
                         ("typescript:tsx".to_owned(), lsp.clone()),
-                        ("python".to_owned(), "{ embedded = \"ty\" }".to_owned()),
+                        ("python".to_owned(), "{ embedded = 'ty' }".to_owned()),
                     ],
                 },
                 &lsp
             ),
-            "rift config set 'profiles.docs' '{ root = \"docs\", languages = { \"typescript:tsx\" = { lsp = { package_manager = \"bun\" } }, \"python\" = { lsp = { embedded = \"ty\" } } } }'"
+            format!(
+                "rift config set {} {}",
+                quote("profiles.docs"),
+                quote(
+                    "{ root = 'docs', languages = { 'typescript:tsx' = { lsp = { package_manager = 'bun' } }, 'python' = { lsp = { embedded = 'ty' } } } }"
+                )
+            )
         );
         assert_eq!(
             command("rust", Target::Profile { name: "docs" }, &lsp),
-            "rift config set 'profiles.docs.languages.rust.lsp' '{ package_manager = \"bun\" }'"
+            format!(
+                "rift config set {} {}",
+                quote("profiles.docs.languages.rust.lsp"),
+                quote("{ package_manager = 'bun' }")
+            )
         );
         assert_eq!(
             command("rust", Target::Project, &lsp),
-            "rift config set 'languages.rust.lsp' '{ package_manager = \"bun\" }'"
+            format!(
+                "rift config set {} {}",
+                quote("languages.rust.lsp"),
+                quote("{ package_manager = 'bun' }")
+            )
         );
     }
 

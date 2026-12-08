@@ -4,7 +4,7 @@ description: Commands of the rift executable and their arguments.
 ---
 
 `rift` uses the current directory for commands that read or change a workspace.
-`rift install claude --user` writes to the user scope, and `rift update` replaces the installed
+`rift config set --user` writes to the user scope, and `rift update` replaces the installed
 executable when a newer release is available. The reference comes from the command tree.
 
 ## Environment
@@ -90,13 +90,13 @@ Each server writes its registration under `~/.rift/servers/` when it starts.
 
 ## rift install
 
-<CliCommand path="install" />
+### rift install skill
 
-## rift skill
+<CliCommand path="install skill" />
 
-### rift skill install
+### rift install mcp
 
-<CliCommand path="skill install" />
+<CliCommand path="install mcp" />
 
 ## rift update
 

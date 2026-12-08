@@ -2,12 +2,12 @@
 
 use std::time::Duration;
 
-use rift_tracing::TracingRuntime;
+use rift_tracing::{StderrAudience, TracingRuntime};
 
 #[tokio::test]
 async fn installed_runtime_delivers_independent_publications_and_closes_after_shutdown()
 -> Result<(), Box<dyn std::error::Error>> {
-    let (runtime, persistence) = TracingRuntime::builder()
+    let (runtime, persistence) = TracingRuntime::builder(StderrAudience::ServerLog)
         .capture(&format!("{}=info", module_path!()))
         .queue_records(2)
         .install()?;

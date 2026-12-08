@@ -1,76 +1,12 @@
-//! `rift skill install` writes and removes the Rift skill in any agent's skills
-//! folder. The writer below is the only one: `rift install claude` writes its
-//! Claude Code skill through it too.
-//!
-//! The skill comes from [`rift_mcp::skill::generate`]; each file lands atomically.
+//! The Rift skill writer `rift install skill` uses: the skill comes from
+//! [`rift_mcp::skill::generate`], and each file lands atomically.
 
 use std::fs;
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use clap::Subcommand;
 use rift_error::{RiftError, errors};
-use rift_mcp::skill::{SKILL_NAME, SkillForm, TOOLS_REFERENCE_FILE};
-
-use crate::style::{Glyph, OutputStyle, Report, StatusLine};
-
-#[derive(Debug, Subcommand)]
-pub(super) enum SkillCommand {
-    /// Write the Rift skill into the rift folder below an agent's skills folder.
-    Install {
-        /// The agent's skills folder, such as .agents/skills or .github/skills.
-        #[arg(long, value_name = "DIR")]
-        path: PathBuf,
-        /// Delete the rift folder below the path instead of writing it.
-        #[arg(long)]
-        remove: bool,
-    },
-}
-
-/// `rift skill install --json`: what a completed skill write or removal produces.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub(crate) enum SkillInstallOutcome {
-    /// The skill was generated and written.
-    Written { root: PathBuf },
-    /// The skill folder was removed.
-    Removed { root: PathBuf },
-}
-
-impl Report for SkillInstallOutcome {
-    fn lines(&self, _style: OutputStyle) -> Vec<StatusLine> {
-        vec![match self {
-            Self::Written { root } => StatusLine::new(Glyph::Write)
-                .text("wrote the rift skill to ")
-                .value(root.display().to_string()),
-            Self::Removed { root } => StatusLine::new(Glyph::Clean)
-                .text("removed the rift skill from ")
-                .value(root.display().to_string()),
-        }]
-    }
-
-    fn json(&self) -> serde_json::Value {
-        serde_json::to_value(self).unwrap_or_default()
-    }
-}
-
-/// Runs one `rift skill` command against the given skills folder.
-///
-/// # Errors
-///
-/// Returns [`RiftError`] when the served tool surface no longer carries a tool
-/// the decision table names, or the skill could not be written or removed.
-pub(super) fn run(command: SkillCommand) -> Result<SkillInstallOutcome, RiftError> {
-    let SkillCommand::Install { path, remove } = command;
-    let root = path.join(SKILL_NAME);
-    if remove {
-        remove_skill(&root)?;
-        Ok(SkillInstallOutcome::Removed { root })
-    } else {
-        write_skill(&root)?;
-        Ok(SkillInstallOutcome::Written { root })
-    }
-}
+use rift_mcp::skill::{SkillForm, TOOLS_REFERENCE_FILE};
 
 /// Generates the skill from the served tool surface and writes it under
 /// `skill_root`, replacing whatever was there. Each file lands through a
@@ -80,7 +16,7 @@ pub(super) fn run(command: SkillCommand) -> Result<SkillInstallOutcome, RiftErro
 pub(super) fn write_skill(skill_root: &Path) -> Result<(), RiftError> {
     let tools = rift_mcp::schema::tool_listing();
     let generated = rift_mcp::skill::generate(&tools, SkillForm::Installed).map_err(|missing| {
-        errors::cli::install_template_missing_tool()
+        errors::cli::install_skill_template_missing_tool()
             .tool(missing.name)
             .error()
     })?;
@@ -102,7 +38,7 @@ pub(super) fn remove_skill(skill_root: &Path) -> Result<(), RiftError> {
     match fs::remove_dir_all(skill_root) {
         Ok(()) => Ok(()),
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => errors::cli::install_remove_failed()
+        Err(source) => errors::cli::install_skill_remove_failed()
             .path(skill_root)
             .source(source)
             .fail(),
@@ -121,6 +57,13 @@ pub(super) fn write_atomic(path: &Path, content: &str) -> Result<(), RiftError> 
     };
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(failed)?;
+    // A replaced file keeps its permissions; the temp file starts owner-only.
+    if let Ok(metadata) = fs::metadata(path) {
+        staged
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(failed)?;
+    }
     staged.write_all(content.as_bytes()).map_err(failed)?;
     staged.as_file().sync_all().map_err(failed)?;
     staged.persist(path).map_err(|error| failed(error.error))?;
@@ -133,8 +76,7 @@ mod tests {
 
     use rift_mcp::skill::{SKILL_NAME, SkillForm, TOOLS_REFERENCE_FILE, generate};
 
-    use super::{SkillInstallOutcome, remove_skill, write_skill};
-    use crate::style::{OutputStyle, Report as _};
+    use super::{remove_skill, write_skill};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -188,38 +130,5 @@ mod tests {
             "the write must land through the symlink, in the real directory"
         );
         Ok(())
-    }
-
-    #[test]
-    fn skill_install_outcomes_print_their_glyph_lines_and_json() {
-        let render = |outcome: &SkillInstallOutcome| -> Vec<String> {
-            outcome
-                .lines(OutputStyle::plain())
-                .iter()
-                .map(|line| line.render(OutputStyle::plain()))
-                .collect()
-        };
-        let written = SkillInstallOutcome::Written {
-            root: ".agents/skills/rift".into(),
-        };
-        assert_eq!(
-            render(&written),
-            ["✨ wrote the rift skill to .agents/skills/rift"]
-        );
-        assert_eq!(
-            written.json(),
-            serde_json::json!({"outcome": "written", "root": ".agents/skills/rift"})
-        );
-        let removed = SkillInstallOutcome::Removed {
-            root: ".agents/skills/rift".into(),
-        };
-        assert_eq!(
-            render(&removed),
-            ["🧹 removed the rift skill from .agents/skills/rift"]
-        );
-        assert_eq!(
-            removed.json(),
-            serde_json::json!({"outcome": "removed", "root": ".agents/skills/rift"})
-        );
     }
 }
