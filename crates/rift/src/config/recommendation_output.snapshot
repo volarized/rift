@@ -1,0 +1,31 @@
+🔍 10 language servers recommended for /work/project
+
+LANGUAGE        ROOT  ORIGIN                                            SERVER                      STATE
+javascript      zeta  zeta/src/deeply/nested/project/compone…index.tsx  typescript-language-server  missing
+java            zeta  zeta/src/deeply/nested/project/compone…index.tsx                              overlapping
+typescript      zeta  zeta/src/deeply/nested/project/compone…index.tsx  typescript-language-server  missing
+typescript:tsx  zeta  zeta/src/deeply/nested/project/compone…index.tsx  typescript-language-server  missing
+python          zeta  zeta/src/deeply/nested/project/compone…index.tsx  ty                          embedded
+javascript      app   app/src/deeply/nested/project/componen…index.tsx  typescript-language-server  missing
+java            app   app/src/deeply/nested/project/componen…index.tsx  jdtls                       unavailable
+typescript      app   app/src/deeply/nested/project/componen…index.tsx  typescript-language-server  missing
+typescript:tsx  app   app/src/deeply/nested/project/componen…index.tsx  typescript-language-server  missing
+python          app   app/src/deeply/nested/project/componen…index.tsx  ty                          embedded
+
+💡 Config recommendations:
+javascript:
+    npm install --ignore-scripts --prefix 'app' --save-dev typescript-language-server typescript
+    npm install --ignore-scripts --prefix 'zeta' --save-dev typescript-language-server typescript
+    rift config set 'languages.javascript.lsp' '{ package_manager = '\''npm'\'' }' --path '/work/project/app'
+    rift config set 'languages.javascript.lsp' '{ package_manager = '\''npm'\'' }' --path '/work/project/zeta'
+java:
+    🚨 executable unavailable: jdtls; install it for this project and rerun rift config recommend
+    🚨 profile roots overlap; use separate project folders before applying a recommendation
+typescript:
+    rift config set 'languages.typescript.lsp' '{ package_manager = '\''npm'\'' }' --path '/work/project/app'
+    rift config set 'languages.typescript:tsx.lsp' '{ package_manager = '\''npm'\'' }' --path '/work/project/app'
+    rift config set 'languages.typescript.lsp' '{ package_manager = '\''npm'\'' }' --path '/work/project/zeta'
+    rift config set 'languages.typescript:tsx.lsp' '{ package_manager = '\''npm'\'' }' --path '/work/project/zeta'
+python:
+    rift config set 'languages.python.lsp' '{ embedded = '\''ty'\'' }' --path '/work/project/app'
+    rift config set 'languages.python.lsp' '{ embedded = '\''ty'\'' }' --path '/work/project/zeta'
