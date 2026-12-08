@@ -29,7 +29,15 @@ fn fixture() -> recommendations::Recommendations {
                     command: format!(
                         "rift config set 'languages.python.lsp' '{{ embedded = '\\''ty'\\'' }}' --path '/work/project/{root}'"
                     ),
-                    scope: SearchScope::Local,
+                    scope: if root == "app" {
+                        SearchScope::ProfileLocal {
+                            name: "docs".to_owned(),
+                        }
+                    } else {
+                        SearchScope::NamedLocal {
+                            name: "workspace".to_owned(),
+                        }
+                    },
                 },
                 _ => LspRecommendationStatus::Missing {
                     program: "typescript-language-server".to_owned(),
@@ -37,7 +45,15 @@ fn fixture() -> recommendations::Recommendations {
                         "npm install --ignore-scripts --prefix '{root}' --save-dev typescript-language-server typescript"
                     ),
                     command,
-                    scope: SearchScope::Local,
+                    scope: if root == "app" {
+                        SearchScope::ProfileLocal {
+                            name: "docs".to_owned(),
+                        }
+                    } else {
+                        SearchScope::NamedLocal {
+                            name: "workspace".to_owned(),
+                        }
+                    },
                 },
             };
             items.push(LspRecommendation {

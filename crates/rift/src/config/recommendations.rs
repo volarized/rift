@@ -111,6 +111,17 @@ mod tests {
         }
     }
 
+    /// Compare complete table rows independently of the column padding.
+    fn table_rows(output: &str) -> Vec<String> {
+        output
+            .lines()
+            .skip_while(|line| !line.starts_with("LANGUAGE"))
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    }
+
     fn identities(recommendations: &Recommendations) -> Vec<(&str, &str)> {
         let mut identities: Vec<_> = recommendations
             .items
@@ -235,7 +246,15 @@ mod tests {
         }
         assert!(markers.iter().all(|marker| !marker.exists()));
         let configured = recommend(root.path())?.text()?;
-        assert!(configured.contains("configured"), "{configured}");
+        assert_eq!(
+            table_rows(&configured),
+            [
+                "python . main.py configured",
+                "typescript . main.ts configured",
+                "typescript docs docs/page.ts configured",
+                "typescript docs space docs space/page.ts configured",
+            ]
+        );
         assert!(!configured.contains("rift config set"), "{configured}");
         Ok(())
     }
@@ -270,6 +289,10 @@ mod tests {
             configured.items[0].status,
             LspRecommendationStatus::Configured
         ));
+        assert_eq!(
+            table_rows(&configured.text()?),
+            ["typescript . main.ts configured"]
+        );
         Ok(())
     }
 
@@ -328,7 +351,7 @@ mod tests {
                 .expect("commands")
                 .1,
             format!(
-                "typescript:\n    server: typescript-language-server (roots: ., docs)\n    npm install --ignore-scripts --save-dev typescript-language-server typescript\n    bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript\n    {primary}\n    {profile}\n"
+                "typescript:\n    server: typescript-language-server (roots: ., docs)\n    npm install --ignore-scripts --save-dev typescript-language-server typescript\n    bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript\n    {primary}\n    {profile}\n    scope: local:docs (primary source excludes this project folder)\n"
             )
         );
         for command in output
@@ -391,6 +414,10 @@ mod tests {
             ("rust", ".", "crates/app/lib.rs")
         );
         assert!(matches!(item.status, LspRecommendationStatus::Configured));
+        assert_eq!(
+            table_rows(&output.text()?),
+            ["rust . crates/app/lib.rs configured"]
+        );
         Ok(())
     }
 
@@ -433,7 +460,7 @@ mod tests {
             "[languages.rust]\nlsp.command = 'selected-server'\n",
         )?;
         let output = recommend(root.path())?.text()?;
-        assert!(output.contains("configured"));
+        assert_eq!(table_rows(&output), ["rust . main.rs configured"]);
         assert!(!output.contains("rift config set"));
         Ok(())
     }
@@ -565,7 +592,7 @@ mod tests {
         };
         assert_eq!(lsp.embedded, Some(EmbeddedEngine::Ty));
         let configured = recommend(root.path())?.text()?;
-        assert!(configured.contains("configured"), "{configured}");
+        assert_eq!(table_rows(&configured), ["python . main.py configured"]);
         assert!(
             crate::Cli::try_parse_from([
                 "rift",
@@ -689,6 +716,16 @@ mod tests {
             assert!(recommendations.items.iter().any(|item| matches!(&item.status, LspRecommendationStatus::Available { scope, .. } if scope == &expected)));
         }
         let output = recommendations.text()?;
+        assert_eq!(
+            output
+                .lines()
+                .filter(|line| line.trim_start().starts_with("scope:"))
+                .collect::<Vec<_>>(),
+            [
+                "    scope: local@docs",
+                "    scope: local:docs (primary source excludes this project folder)",
+            ]
+        );
         let command = output
             .lines()
             .map(str::trim)

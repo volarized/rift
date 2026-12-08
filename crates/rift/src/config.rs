@@ -351,7 +351,36 @@ fn grouped_recommendation_lines(
                 listed_above.into_iter().collect::<Vec<_>>().join(", ")
             )));
         }
+        lines.extend(recommendation_scope_lines(&members));
         lines.extend(recommendation_warning_lines(&members, style));
+    }
+    lines
+}
+
+/// Retain scope guidance in each group, including groups with shared commands.
+fn recommendation_scope_lines(members: &[&LspRecommendation]) -> Vec<StatusLine> {
+    use rift_protocol::read::SearchScope;
+
+    let mut lines = Vec::new();
+    let mut seen = BTreeSet::new();
+    for member in members {
+        let (LspRecommendationStatus::Missing { scope, .. }
+        | LspRecommendationStatus::Available { scope, .. }
+        | LspRecommendationStatus::Embedded { scope, .. }) = &member.status
+        else {
+            continue;
+        };
+        if !seen.insert(scope) {
+            continue;
+        }
+        let guidance = match scope {
+            SearchScope::ProfileLocal { name } => {
+                format!("local:{name} (primary source excludes this project folder)")
+            }
+            SearchScope::NamedLocal { name } => format!("local@{name}"),
+            _ => continue,
+        };
+        lines.push(StatusLine::bare().plain(format!("    scope: {guidance}")));
     }
     lines
 }
