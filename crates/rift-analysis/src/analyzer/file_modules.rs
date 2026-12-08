@@ -80,36 +80,50 @@ impl Records {
         )
     }
 
-    /// Documentation sites can precede every declaration and belong to the file module.
+    /// Reads only the selected units' module adjacency; declaration edges are already retained.
     fn retain_javascript_documented_types(
         &mut self,
         analyzed: &[AnalyzedFile],
         semantics: &WorkspaceSemantics,
-        edge_limit: usize,
+        limit: usize,
     ) {
-        let units = analyzed
-            .iter()
-            .filter(|file| file.file.syntax().language().name == "javascript")
-            .map(|file| file.placement.unit())
-            .collect::<BTreeSet<_>>();
         let objects = self
             .objects
             .iter()
-            .filter_map(|object| object.fqdn.as_ref().map(|id| id.as_str().to_owned()))
+            .filter_map(|row| row.fqdn.as_ref())
             .collect::<BTreeSet<_>>();
-        for edge in semantics.edges().edges().filter(|edge| {
-            edge.kind() == EdgeKind::HasType
-                && units.contains(edge.occurrence().unit())
-                && objects.contains(edge.from().as_str())
-        }) {
+        let references = analyzed
+            .iter()
+            .filter(|file| {
+                rift_syntax::EcmaScriptLanguage::parse(&file.file.syntax().language().name)
+                    == Some(rift_syntax::EcmaScriptLanguage::JavaScript)
+            })
+            .filter_map(|file| Some((file, semantics.edges().edge_module(file.placement.unit())?)))
+            .filter(|(_, module)| objects.contains(module))
+            .flat_map(|(file, module)| {
+                semantics
+                    .edges()
+                    .outgoing(module)
+                    .iter()
+                    .filter(move |edge| {
+                        edge.kind() == EdgeKind::HasType
+                            && edge.occurrence().unit() == file.placement.unit()
+                    })
+            })
+            .collect::<Vec<_>>();
+        let key = |row: &rift_protocol::index::StoredEdge| {
+            serde_json::to_string(row).expect("stored edge JSON")
+        };
+        let mut written = self.edges.iter().map(key).collect::<BTreeSet<_>>();
+        for edge in references {
             let row = edge.to_protocol();
-            if self.edges.contains(&row) {
+            if !written.insert(key(&row)) {
                 continue;
             }
-            if self.edges.len() >= edge_limit {
+            if self.edges.len() >= limit {
                 self.warn(truncation(
                     "edges",
-                    u64::try_from(edge_limit).unwrap_or(u64::MAX),
+                    u64::try_from(limit).unwrap_or(u64::MAX),
                 ));
                 return;
             }

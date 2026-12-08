@@ -970,7 +970,13 @@ impl<'source> Index<'source> {
             return None;
         }
         // A type a documentation comment imports names no value.
-        let value = |kind| !matches!(kind, StaticBindingKind::JavaScriptTypeImport { .. });
+        let value = |kind| {
+            !matches!(
+                kind,
+                StaticBindingKind::JavaScriptTypeImport { .. }
+                    | StaticBindingKind::JavaScriptTypeDeclaration
+            )
+        };
         let Binding::Found(binding) = file.binding(head, position, value, work) else {
             return None;
         };
@@ -1015,6 +1021,9 @@ impl<'source> Index<'source> {
             }
             _ => return None,
         };
+        if import.1.is_none() && tail.is_empty() {
+            return None;
+        }
         if !dependency_specifier(specifier) || specifier.ends_with('/') {
             return None;
         }

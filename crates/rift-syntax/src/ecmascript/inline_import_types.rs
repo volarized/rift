@@ -64,21 +64,29 @@ pub(crate) fn check(
     Ok(checked)
 }
 
+/// Creates the parser shared by all documentation types in one file visit.
+pub(crate) fn documented_type_parser() -> Result<Parser, RiftError> {
+    parser_for_ranges(&crate::TypeScriptDialect::TypeScript.grammar(), &[])
+}
+
 /// Parses a documentation type with the same byte-preserving import substitution
 /// used for TypeScript inline import qualifiers. Ranges refer to `text`.
-pub(crate) fn parse_documented_type(text: &str) -> Option<(Tree, Vec<(ByteRange, ByteRange)>)> {
-    let grammar = crate::TypeScriptDialect::TypeScript.grammar();
-    let mut parser = parser_for_ranges(&grammar, &[]).ok()?;
-    let original = parser.parse(text, None)?;
-    let root = original.root_node();
-    let mut imports = candidates(text, text.len(), |_| true)?;
-    imports.retain(|candidate| original_tokens(root, candidate));
-    if imports.is_empty() {
-        return Some((original, Vec::new()));
-    }
-    let comparison = mask_candidates(text, &imports);
+pub(crate) fn parse_documented_type(
+    parser: &mut Parser,
+    text: &str,
+) -> Option<(Tree, Vec<(ByteRange, ByteRange)>)> {
+    let imports = candidates(text, text.len(), |_| true)?;
+    let mut comparison = mask_candidates(text, &imports);
+    // JSDoc's nullable, non-nullable, optional and variadic wrappers carry their
+    // inner type. Preserve offsets while removing wrappers around the whole type.
+    let start = "type _ = ".len();
+    let end = comparison.len().checked_sub(1)?;
+    normalize_documented_type(&mut comparison[start..end]);
     let tree = parser.parse(&comparison, None)?;
     let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
     let imports = imports
         .into_iter()
         .filter_map(|candidate| {
@@ -86,7 +94,6 @@ pub(crate) fn parse_documented_type(text: &str) -> Option<(Tree, Vec<(ByteRange,
                 root.named_descendant_for_byte_range(candidate.qualifier, candidate.qualifier + 1)?;
             if qualifier.start_byte() != candidate.qualifier
                 || !EcmaScriptNodeKind::TypeIdentifier.matches(qualifier.kind())
-                || qualifier.has_error()
             {
                 return None;
             }
@@ -100,6 +107,34 @@ pub(crate) fn parse_documented_type(text: &str) -> Option<(Tree, Vec<(ByteRange,
         })
         .collect();
     Some((tree, imports))
+}
+
+fn normalize_documented_type(bytes: &mut [u8]) {
+    let mut start = 0;
+    let mut end = bytes.len();
+    loop {
+        while start < end && bytes[start].is_ascii_whitespace() {
+            start += 1;
+        }
+        while end > start && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if start == end {
+            break;
+        }
+        if matches!(bytes[start], b'?' | b'!') {
+            bytes[start] = b' ';
+            start += 1;
+        } else if bytes[start..end].starts_with(b"...") {
+            bytes[start..start + 3].fill(b' ');
+            start += 3;
+        } else if matches!(bytes[end - 1], b'=' | b'?' | b'!') {
+            bytes[end - 1] = b' ';
+            end -= 1;
+        } else {
+            break;
+        }
+    }
 }
 
 fn mask_candidates(text: &str, candidates: &[Candidate]) -> Vec<u8> {

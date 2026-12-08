@@ -1859,7 +1859,11 @@ fn js_binding_for_use<'source>(
             }
             // A type a documentation comment imports names no value.
             if role != rift_core::ReferenceRole::Type
-                && matches!(binding.kind, StaticBindingKind::JavaScriptTypeImport { .. })
+                && matches!(
+                    binding.kind,
+                    StaticBindingKind::JavaScriptTypeImport { .. }
+                        | StaticBindingKind::JavaScriptTypeDeclaration
+                )
             {
                 return false;
             }

@@ -88,7 +88,7 @@ mod commonjs;
 pub(crate) use commonjs::commonjs_class_export_initializations;
 mod conditional_type_members;
 mod inline_import_types;
-pub(crate) use inline_import_types::parse_documented_type;
+pub(crate) use inline_import_types::{documented_type_parser, parse_documented_type};
 mod members;
 mod overload_parameters;
 mod property_selectors;

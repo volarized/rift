@@ -20,9 +20,10 @@ use crate::extract::Visited;
 const TAGS_MAX: usize = 64;
 
 /// The documentation comment last seen, waiting for the function written after it.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(in crate::static_analysis) struct Documentation {
     pending: Option<ByteRange>,
+    parser: Option<tree_sitter::Parser>,
 }
 
 /// One tag that types a value: the tag's kind, the named type and the written name.
@@ -30,6 +31,7 @@ struct Tag<'text> {
     kind: &'text str,
     written: Option<ByteRange>,
     name: Option<&'text str>,
+    name_after: u64,
 }
 
 impl Kinds {
@@ -53,41 +55,65 @@ impl Kinds {
             return Ok(());
         };
         documentation.pending = Some(range);
+        let program = visited
+            .parent()
+            .map(Visited::syntax_element)
+            .filter(|parent| parent.kind_id() == self.scopes[0]);
+        for tag in tags(text, range.start) {
+            let scope = match EcmaScriptDocTag::parse(tag.kind) {
+                Some(EcmaScriptDocTag::Template) => Some(range),
+                Some(EcmaScriptDocTag::Typedef | EcmaScriptDocTag::Callback) => {
+                    program.map(byte_range).transpose()?
+                }
+                _ => None,
+            };
+            if let Some(scope) = scope {
+                for name in tag
+                    .name
+                    .into_iter()
+                    .flat_map(|names| names.split(','))
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                {
+                    if let Some(name) = name_range(source, range, name, tag.name_after) {
+                        facts.bindings.push(super::super::StaticBinding {
+                            name,
+                            scope,
+                            available_from: scope.start,
+                            kind: if tag.kind == EcmaScriptDocTag::Typedef.as_str() {
+                                tag.written
+                                    .and_then(|written| type_import(source, written))
+                                    .map_or(
+                                        StaticBindingKind::JavaScriptTypeDeclaration,
+                                        |(module, export)| {
+                                            StaticBindingKind::JavaScriptTypeImport {
+                                                module,
+                                                export,
+                                            }
+                                        },
+                                    )
+                            } else {
+                                StaticBindingKind::JavaScriptTypeDeclaration
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        if documentation.parser.is_none() {
+            documentation.parser = Some(crate::ecmascript::documented_type_parser()?);
+        }
         for tag in tags(text, range.start) {
             if EcmaScriptDocTag::parse(tag.kind).is_some()
                 && let Some(written) = tag.written
             {
-                record_type_references(source, written, facts)?;
+                record_type_references(
+                    source,
+                    written,
+                    documentation.parser.as_mut().expect("documentation parser"),
+                    facts,
+                )?;
             }
-        }
-        // A type import declared at the top level is visible in the whole module.
-        let Some(program) = visited
-            .parent()
-            .map(Visited::syntax_element)
-            .filter(|parent| parent.kind_id() == self.scopes[0])
-        else {
-            return Ok(());
-        };
-        for tag in
-            tags(text, range.start).filter(|tag| tag.kind == EcmaScriptDocTag::Typedef.as_str())
-        {
-            let Some((module, export)) =
-                tag.written.and_then(|written| type_import(source, written))
-            else {
-                continue;
-            };
-            let Some(alias) = tag
-                .name
-                .and_then(|name| name_range(source, range, name, written_end(&tag)))
-            else {
-                continue;
-            };
-            facts.bindings.push(super::super::StaticBinding {
-                name: alias,
-                scope: byte_range(program)?,
-                available_from: byte_range(program)?.start,
-                kind: StaticBindingKind::JavaScriptTypeImport { module, export },
-            });
         }
         Ok(())
     }
@@ -255,6 +281,7 @@ impl Kinds {
 fn record_type_references(
     source: &str,
     written: ByteRange,
+    parser: &mut tree_sitter::Parser,
     facts: &mut StaticFactsParts,
 ) -> Result<(), RiftError> {
     const PREFIX: &str = "type _ = ";
@@ -262,9 +289,11 @@ fn record_type_references(
         return Ok(());
     };
     let comparison = format!("{PREFIX}{text};");
-    let Some((tree, imports)) = crate::ecmascript::parse_documented_type(&comparison) else {
+    let Some((tree, imports)) = crate::ecmascript::parse_documented_type(parser, &comparison)
+    else {
         return Ok(());
     };
+    facts.javascript_documented_types.push(written);
     let original_range = |range: ByteRange| -> Option<ByteRange> {
         let start = range.start.checked_sub(u64::try_from(PREFIX.len()).ok()?)?;
         let end = range.end.checked_sub(u64::try_from(PREFIX.len()).ok()?)?;
@@ -390,10 +419,6 @@ fn range_text(source: &str, range: ByteRange) -> Option<&str> {
     source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
 }
 
-fn written_end(tag: &Tag<'_>) -> u64 {
-    tag.written.map_or(0, |written| written.end)
-}
-
 /// The range of `name` written after `after` inside the comment.
 fn name_range(source: &str, comment: ByteRange, name: &str, after: u64) -> Option<ByteRange> {
     let from = usize::try_from(after.max(comment.start)).ok()?;
@@ -421,7 +446,20 @@ fn tags(text: &str, start: u64) -> impl Iterator<Item = Tag<'_>> {
             let after_tag = &rest[tag_length..];
             let open = after_tag.len() - after_tag.trim_start().len();
             if !after_tag[open..].starts_with('{') {
-                return None;
+                if !matches!(
+                    EcmaScriptDocTag::parse(tag),
+                    Some(EcmaScriptDocTag::Template | EcmaScriptDocTag::Callback)
+                ) {
+                    return None;
+                }
+                let after = after_tag.trim_start();
+                let length = declaration_names_length(after);
+                return Some(Tag {
+                    kind: tag,
+                    written: None,
+                    name_after: start.checked_add(u64::try_from(at + 1 + tag_length).ok()?)?,
+                    name: Some(&after[..length]).filter(|name| !name.is_empty()),
+                });
             }
             let body_start = at + 1 + tag_length + open + 1;
             let mut depth = 1_u32;
@@ -461,8 +499,32 @@ fn tags(text: &str, start: u64) -> impl Iterator<Item = Tag<'_>> {
                 kind: tag,
                 written,
                 name,
+                name_after: start.checked_add(u64::try_from(close + 1).ok()?)?,
             })
         })
+}
+
+/// The comma-separated names of a template declaration, allowing spaces after commas.
+fn declaration_names_length(text: &str) -> usize {
+    let mut end = 0;
+    loop {
+        let rest = &text[end..];
+        let leading = rest.len() - rest.trim_start().len();
+        let name = &rest[leading..];
+        let length = name
+            .find(|c: char| !(c.is_alphanumeric() || "_$".contains(c)))
+            .unwrap_or(name.len());
+        if length == 0 {
+            return end;
+        }
+        end += leading + length;
+        let rest = &text[end..];
+        let leading = rest.len() - rest.trim_start().len();
+        if !rest[leading..].starts_with(',') {
+            return end;
+        }
+        end += leading + 1;
+    }
 }
 
 /// The single named type a written type states: one name, possibly in parentheses, with

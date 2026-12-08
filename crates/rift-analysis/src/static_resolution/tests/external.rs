@@ -822,3 +822,21 @@ fn javascript_jsdoc_import_types_name_external_exports() {
         BTreeSet::from(["rift://symbol/npm/x/~/javascript/x#T"])
     );
 }
+
+#[test]
+fn javascript_jsdoc_required_alias_uses_property_and_namespace_names_no_type() {
+    let source = "const { Thing: Alias } = require('x');\nconst ns = require('x');\n/** @param {Alias} value */\nexports.use = function(value) {};\n/** @type {ns} */\nexports.value = undefined;\n";
+    let result = resolution(
+        "javascript",
+        &[("main.cjs", source)],
+        &[(
+            "package.json",
+            r#"{"name":"app","dependencies":{"x":"1.0.0"}}"#,
+        )],
+        WORK_MAX,
+    );
+    assert_eq!(
+        targets(&result, ReferenceRole::Type),
+        BTreeSet::from(["rift://symbol/npm/x/~/javascript/x#Thing"])
+    );
+}

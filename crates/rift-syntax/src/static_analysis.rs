@@ -305,6 +305,8 @@ pub enum StaticBindingKind {
     Shadow,
     /// An inference name visible in the true branch of its conditional type.
     TypeScriptInference,
+    /// A template, typedef or callback name declared in JavaScript documentation.
+    JavaScriptTypeDeclaration,
     /// Statically named ESM import.
     JavaScriptImport {
         /// Unquoted module specifier.
@@ -620,6 +622,9 @@ pub struct StaticFactsParts {
     pub commonjs_expression_export: bool,
     /// Value accesses and type references.
     pub references: Vec<StaticReference>,
+    /// Type expressions written inside JavaScript documentation comments.
+    #[serde(default)]
+    pub javascript_documented_types: Vec<ByteRange>,
     /// Receiver and property spans for member expressions.
     pub members: Vec<StaticMember>,
     /// Callable member aliases established from assignment chains.
@@ -863,6 +868,19 @@ impl StaticFacts {
     #[must_use]
     pub fn references(&self) -> &[StaticReference] {
         &self.0.references
+    }
+
+    /// Whether a reference was written in a JavaScript documentation type expression.
+    #[must_use]
+    pub fn is_javascript_documented_type(&self, range: ByteRange) -> bool {
+        let at = self
+            .0
+            .javascript_documented_types
+            .partition_point(|written| written.end <= range.start);
+        self.0
+            .javascript_documented_types
+            .get(at)
+            .is_some_and(|written| written.start <= range.start && range.end <= written.end)
     }
 
     /// The boundary between established Rust reference rows and bare local reads.
@@ -1400,12 +1418,30 @@ impl StaticFacts {
         )
     }
 
+    fn retained_reference_bytes(&self) -> usize {
+        vector_capacity(&self.0.references)
+            .saturating_add(vector_capacity(&self.0.javascript_documented_types))
+    }
+
+    fn documented_types_valid(&self, valid: impl Fn(ByteRange) -> bool) -> bool {
+        self.0
+            .javascript_documented_types
+            .iter()
+            .copied()
+            .all(valid)
+            && self
+                .0
+                .javascript_documented_types
+                .windows(2)
+                .all(|pair| pair[0].end <= pair[1].start)
+    }
+
     pub(crate) fn retained_bytes(&self) -> usize {
         [
             self.commonjs_export()
                 .map_or(0, |export| vector_capacity(&export.initialized)),
             vector_capacity(&self.0.typescript_module_imports),
-            vector_capacity(&self.0.references),
+            self.retained_reference_bytes(),
             vector_capacity(&self.0.members),
             vector_capacity(&self.0.member_aliases),
             vector_capacity(&self.0.declared_types),
@@ -1509,6 +1545,7 @@ impl StaticFacts {
                 .map_or(0, |export| export.initialized.len()),
             self.typescript_module_imports().len(),
             self.references().len(),
+            self.0.javascript_documented_types.len(),
             self.members().len(),
             self.member_aliases().len(),
             self.declared_types().len(),
@@ -1918,6 +1955,7 @@ impl StaticFacts {
             && self.python_initializers_valid(valid, limits);
         if !(edges
             && references
+            && self.documented_types_valid(valid)
             && declared_types
             && functions
             && calls
@@ -2097,6 +2135,7 @@ impl StaticBinding {
             StaticBindingKind::Local
             | StaticBindingKind::Shadow
             | StaticBindingKind::TypeScriptInference
+            | StaticBindingKind::JavaScriptTypeDeclaration
             | StaticBindingKind::PythonNone
             | StaticBindingKind::PythonEmptyList
             | StaticBindingKind::PythonGlobal

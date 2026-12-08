@@ -130,6 +130,8 @@ text_enum! {
         Constructor => "constructor",
         FunctionType => "Function",
         ArrayType => "Array",
+        Promise => "Promise",
+        Error => "Error",
         ReadonlyArray => "ReadonlyArray",
         Partial => "Partial",
         Readonly => "Readonly",
@@ -323,6 +325,8 @@ text_enum! {
     /// `JSDoc` tags interpreted by static resolution.
     EcmaScriptDocTag, ecmascript_doc_tags_round_trip {
         Typedef => "typedef",
+        Template => "template",
+        Callback => "callback",
         Type => "type",
         Param => "param",
         Arg => "arg",

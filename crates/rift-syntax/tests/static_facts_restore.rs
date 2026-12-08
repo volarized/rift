@@ -775,3 +775,29 @@ fn javascript_jsdoc_type_reference_sites_restore() {
         ["Input", "Output", "Value", "First", "Second", "T", "Local"]
     );
 }
+
+#[test]
+fn javascript_jsdoc_wrappers_and_declarations_restore() {
+    let text = "/** @template T @param {T} x */\nfunction identity(x) {}\n/** @typedef {{ value: string }} Foo */\n/** @callback Handler */\n/** @param {Foo} x @param {Handler} h @param {string=} s @param {?Thing} t @param {...Thing} rest @param {!Thing} n @param {Broken<} bad */\nfunction use(x,h,s,t,rest,n,bad) {}";
+    let document = restored(ShippedLanguage::JavaScript, text);
+    let facts = statics(&document);
+    let names = facts
+        .bindings()
+        .iter()
+        .filter(|binding| binding.kind == StaticBindingKind::JavaScriptTypeDeclaration)
+        .map(|binding| spelled(text, binding.name))
+        .collect::<Vec<_>>();
+    for name in ["T", "Foo", "Handler"] {
+        assert!(names.contains(&name), "{names:?}");
+    }
+    let references = facts
+        .references()
+        .iter()
+        .filter(|reference| reference.role == rift_core::ReferenceRole::Type)
+        .map(|reference| spelled(text, reference.target))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        references,
+        ["T", "Foo", "Handler", "Thing", "Thing", "Thing"]
+    );
+}
