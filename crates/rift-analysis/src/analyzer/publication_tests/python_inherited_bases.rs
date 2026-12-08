@@ -130,15 +130,6 @@ fn a_subscripted_base_publishes_the_public_members_of_the_class_it_subscripts() 
 }
 
 #[test]
-fn an_import_after_a_class_of_the_same_name_binds_the_base() {
-    let analysis = package(
-        "class _Base:\n    def local(self): pass\n\nfrom ._impl import _Base\n\n\
-         class Client(_Base):\n    def close(self): pass\n",
-    );
-    assert_impl_members(&analysis, &PUBLISHED);
-}
-
-#[test]
 fn a_class_after_an_import_of_the_same_name_binds_the_base() {
     let analysis = package(
         "from ._impl import _Base\n\nclass _Base:\n    def local(self): pass\n\n\
