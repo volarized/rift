@@ -3832,7 +3832,7 @@ impl ExportRule {
 
 /// What decides whether a Python declaration is public: its enclosing definitions, the
 /// names the module lists, and the private classes a public class inherits from.
-struct PythonExports<'facts> {
+pub(crate) struct PythonExports<'facts> {
     scopes: crate::EnclosingDefinitions<&'facts SyntaxSymbol>,
     /// The names `__all__` lists, when the module states them.
     listed: Option<BTreeSet<&'facts str>>,
@@ -3842,7 +3842,7 @@ struct PythonExports<'facts> {
 }
 
 impl<'facts> PythonExports<'facts> {
-    fn new(source: &'facts str, facts: &'facts SyntaxFacts) -> Self {
+    pub(crate) fn new(source: &'facts str, facts: &'facts SyntaxFacts) -> Self {
         let mut exports = Self {
             scopes: crate::EnclosingDefinitions::new(
                 facts
@@ -3870,48 +3870,20 @@ impl<'facts> PythonExports<'facts> {
     /// class in turn, joins the set; its members keep their defining class as owner.
     ///
     /// A base resolves as a bare name in the scope that evaluates the class header: the
-    /// scope holding the subclass, then the module. A base another module defines stays
-    /// unresolved here.
+    /// scope holding the subclass, then the module. A base another module defines is
+    /// resolved through the package's imports by `module::python::inherited`.
     fn inherited_bases(
         &self,
         source: &'facts str,
         facts: &'facts SyntaxFacts,
     ) -> BTreeSet<&'facts str> {
-        let classes = facts
-            .symbols()
-            .iter()
-            .filter(|symbol| symbol.kinds.contains(&SymbolKind::Extensible))
-            .collect::<Vec<_>>();
-        let by_scope = classes
-            .iter()
-            .map(|class| ((class.container.as_deref(), class.name.as_str()), *class))
-            .collect::<BTreeMap<_, _>>();
-        let by_header = classes
-            .iter()
-            .filter_map(|class| Some((class.name_range?, *class)))
-            .collect::<BTreeMap<_, _>>();
+        let classes = python_classes(facts);
         let mut bases = BTreeMap::<&str, Vec<&SyntaxSymbol>>::new();
-        for edge in facts
-            .static_facts()
-            .into_iter()
-            .flat_map(rift_syntax::StaticFacts::heritage_edges)
-            .filter(|edge| edge.kind == EdgeKind::Extends)
-        {
-            let Some(class) = by_header.get(&edge.from) else {
+        for (class, name) in python_class_bases(source, facts) {
+            if !is_python_identifier(name) {
                 continue;
-            };
-            let Some(name) = usize::try_from(edge.target.start)
-                .ok()
-                .zip(usize::try_from(edge.target.end).ok())
-                .and_then(|(start, end)| source.get(start..end))
-                .filter(|name| is_python_identifier(name))
-            else {
-                continue;
-            };
-            let base = by_scope
-                .get(&(class.container.as_deref(), name))
-                .or_else(|| by_scope.get(&(None, name)));
-            if let Some(base) = base {
+            }
+            if let Some(base) = python_scoped_class(&classes, class, name) {
                 bases
                     .entry(class.qualified_name.as_str())
                     .or_default()
@@ -3920,7 +3892,7 @@ impl<'facts> PythonExports<'facts> {
         }
         let mut inherited = BTreeSet::new();
         let mut pending = classes
-            .iter()
+            .values()
             .copied()
             .filter(|class| self.is_public(class))
             .collect::<Vec<_>>();
@@ -3954,11 +3926,35 @@ impl<'facts> PythonExports<'facts> {
             .collect()
     }
 
+    /// Joins the private classes of this module that a public class of another module
+    /// inherits from.
+    pub(crate) fn inherit(&mut self, classes: impl IntoIterator<Item = &'facts str>) {
+        self.inherited.extend(classes);
+    }
+
+    /// Qualified names of the public declarations of the module. Name-keyed visibility
+    /// holds for every physical declaration that shares the name.
+    pub(crate) fn public_names(&self, facts: &SyntaxFacts) -> BTreeSet<String> {
+        let mut visibility = BTreeMap::new();
+        for symbol in facts.symbols() {
+            let visible = self.is_public(symbol);
+            visibility
+                .entry(symbol.qualified_name.as_str())
+                .and_modify(|previous| *previous &= visible)
+                .or_insert(visible);
+        }
+        visibility
+            .into_iter()
+            .filter(|(_, visible)| *visible)
+            .map(|(name, _)| name.to_owned())
+            .collect()
+    }
+
     /// A declaration is public when its own name and each container around it are public, or
     /// when its name is public up to a class a public class inherits from. A method that
     /// assigns an attribute of its class holds the assignment without containing the
     /// attribute.
-    fn is_public(&self, symbol: &SyntaxSymbol) -> bool {
+    pub(crate) fn is_public(&self, symbol: &SyntaxSymbol) -> bool {
         let Some(containing) = self
             .scopes
             .containing(symbol.item_range.start, symbol.item_range.end)
@@ -4008,8 +4004,56 @@ impl<'facts> PythonExports<'facts> {
     }
 }
 
+/// The classes of a Python module, keyed by the scope holding each and its name.
+pub(crate) fn python_classes(facts: &SyntaxFacts) -> BTreeMap<(Option<&str>, &str), &SyntaxSymbol> {
+    facts
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.kinds.contains(&SymbolKind::Extensible))
+        .map(|class| ((class.container.as_deref(), class.name.as_str()), class))
+        .collect()
+}
+
+/// The class a bare base name of `class` names in its module: the scope that evaluates the
+/// class header, the one holding the subclass, then the module.
+pub(crate) fn python_scoped_class<'facts>(
+    classes: &BTreeMap<(Option<&str>, &str), &'facts SyntaxSymbol>,
+    class: &SyntaxSymbol,
+    name: &str,
+) -> Option<&'facts SyntaxSymbol> {
+    classes
+        .get(&(class.container.as_deref(), name))
+        .or_else(|| classes.get(&(None, name)))
+        .copied()
+}
+
+/// Each class of a Python module with each base its header lists, as written.
+pub(crate) fn python_class_bases<'facts>(
+    source: &'facts str,
+    facts: &'facts SyntaxFacts,
+) -> Vec<(&'facts SyntaxSymbol, &'facts str)> {
+    let by_header = facts
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.kinds.contains(&SymbolKind::Extensible))
+        .filter_map(|class| Some((class.name_range?, class)))
+        .collect::<BTreeMap<_, _>>();
+    facts
+        .static_facts()
+        .into_iter()
+        .flat_map(rift_syntax::StaticFacts::heritage_edges)
+        .filter(|edge| edge.kind == EdgeKind::Extends)
+        .filter_map(|edge| {
+            let class = by_header.get(&edge.from)?;
+            let start = usize::try_from(edge.target.start).ok()?;
+            let end = usize::try_from(edge.target.end).ok()?;
+            Some((*class, source.get(start..end)?))
+        })
+        .collect()
+}
+
 /// Whether `text` is one Python name, not an attribute path, call, or subscript.
-fn is_python_identifier(text: &str) -> bool {
+pub(crate) fn is_python_identifier(text: &str) -> bool {
     let mut chars = text.chars();
     chars
         .next()

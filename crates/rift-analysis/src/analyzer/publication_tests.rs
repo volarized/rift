@@ -25,6 +25,7 @@ mod mixed_shorthand;
 mod module_imports;
 mod namespace_var_scope;
 mod overload_parameters;
+mod python_inherited_bases;
 mod returned_callables;
 mod rust_attributes;
 mod rust_guard;

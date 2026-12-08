@@ -224,13 +224,16 @@ pub(in crate::analyzer::module) fn prepare(
 ) {
     let mut modules = BTreeMap::new();
     let mut imports = Vec::new();
+    let mut established = BTreeMap::new();
     for file in selected {
         let Some(module) = established_module(file, captured, prepared) else {
             continue;
         };
         imports.extend(requests(file, &module, &mut prepared.unresolved_exports));
+        established.insert(file.path.as_str(), module.clone());
         modules.insert(module, file.path.as_str());
     }
+    super::inherited::publish(selected, &established, prepared);
     let reexported = imports
         .iter()
         .map(|request| {
