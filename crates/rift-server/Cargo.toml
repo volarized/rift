@@ -67,6 +67,7 @@ rusqlite.workspace = true
 schemars.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+toml_edit.workspace = true
 
 [[test]]
 name = "it"

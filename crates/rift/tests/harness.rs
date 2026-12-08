@@ -18,10 +18,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rift_protocol::error::{ErrorCode, RetryDirective};
+use rmcp::ServiceExt as _;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ReadResourceResult, ResourceContents};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
-use rmcp::{ServiceExt as _, transport::child_process::TokioChildProcessBuilder};
 use serde_json::json;
 
 use crate::test_case::with_test_case_name;
@@ -1502,11 +1502,6 @@ fn base_command(root: &Path, arguments: &[&str]) -> tokio::process::Command {
     tokio::process::Command::from(command)
 }
 
-/// The `rift mcp` child command for one fixture workspace.
-fn proxy_command(root: &Path, arguments: &[&str]) -> TokioChildProcessBuilder {
-    TokioChildProcess::builder(base_command(root, arguments))
-}
-
 /// One connected `rift mcp` child whose stderr is relayed onto the test's own.
 pub(crate) async fn proxy_client(root: &Path) -> TestResult<RunningService<RoleClient, ()>> {
     proxy_client_with(root, &["--output", "all"]).await
@@ -1539,8 +1534,26 @@ async fn relayed_proxy_client_with(
     root: &Path,
     arguments: &[&str],
 ) -> TestResult<(RunningService<RoleClient, ()>, RelayedStderr)> {
+    relayed_proxy(base_command(root, arguments), arguments).await
+}
+
+/// [`relayed_proxy_client`] with `RUST_LOG` removed, as an MCP client starts `rift mcp`.
+pub(crate) async fn relayed_proxy_client_without_rust_log(
+    root: &Path,
+) -> TestResult<(RunningService<RoleClient, ()>, RelayedStderr)> {
+    let arguments = ["--output", "all"];
+    let mut command = base_command(root, &arguments);
+    command.env_remove("RUST_LOG");
+    relayed_proxy(command, &arguments).await
+}
+
+/// Spawns `command`, a `rift mcp` child started with `arguments`, and relays its stderr.
+async fn relayed_proxy(
+    command: tokio::process::Command,
+    arguments: &[&str],
+) -> TestResult<(RunningService<RoleClient, ()>, RelayedStderr)> {
     let (reader, writer) = std::io::pipe()?;
-    let (transport, _stderr) = proxy_command(root, arguments).stderr(writer).spawn()?;
+    let (transport, _stderr) = TokioChildProcess::builder(command).stderr(writer).spawn()?;
     let copy = transport.id().and_then(|pid| {
         register_process(
             pid,

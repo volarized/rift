@@ -134,10 +134,7 @@ fn environment() -> Vec<CliEnvironmentVariable> {
         (
             "HOME",
             "the home folder `--user` writes below; `USERPROFILE` on Windows",
-            vec![
-                vec!["config".to_owned(), "set".to_owned()],
-                vec!["install".to_owned()],
-            ],
+            vec![vec!["config".to_owned(), "set".to_owned()]],
         ),
     ]
     .into_iter()
@@ -164,8 +161,8 @@ fn outcome_schema(path: &[String]) -> Result<Option<schemars::Schema>, rift_erro
         ["server", "list"] => Some(schemars::schema_for!(crate::server::ListDocument<'static>)),
         ["server", _] => Some(schemars::schema_for!(crate::server::ServerOutcome)),
         ["update"] => Some(schemars::schema_for!(crate::update::UpdateDocument)),
-        ["install"] => Some(schemars::schema_for!(crate::install::InstallDocument)),
-        ["skill", "install"] => Some(schemars::schema_for!(crate::skill::SkillInstallOutcome)),
+        ["install", "skill"] => Some(schemars::schema_for!(crate::install::SkillOutcome)),
+        ["install", "mcp"] => Some(schemars::schema_for!(crate::install::McpOutcome)),
         _ => None,
     };
     schema
