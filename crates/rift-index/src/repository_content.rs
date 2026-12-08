@@ -333,8 +333,6 @@ impl RepositoryContent {
     }
 }
 
-/// Whether rows of another analyzer revision remain: syntax facts it saved, or a generation
-/// whose scope `analyzer` did not register.
 /// Creates the store's tables and indexes where they are missing.
 fn create_schema(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
@@ -365,6 +363,8 @@ fn holds_schema(db: &Connection) -> rusqlite::Result<bool> {
     Ok(schema_objects(&expected)?.is_subset(&schema_objects(db)?))
 }
 
+/// Whether rows of another analyzer revision remain: syntax facts it saved, or a generation
+/// whose scope `analyzer` did not register.
 fn foreign_rows(db: &Connection, analyzer: &AnalyzerDigest) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM source_syntax WHERE analyzer<?1)
