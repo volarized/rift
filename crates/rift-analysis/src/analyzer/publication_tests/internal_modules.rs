@@ -837,6 +837,47 @@ fn javascript_exports_null_subpaths_are_resolved_exclusions() {
 }
 
 #[test]
+fn typescript_exports_patterns_map_runtime_targets_to_declarations() {
+    for (runtime, declaration, target) in [
+        ("dist/a.js", "dist/a.d.ts", "./dist/*.js"),
+        ("dist/a.mjs", "dist/a.d.mts", "./dist/*.mjs"),
+        ("dist/a.cjs", "dist/a.d.cts", "./dist/*.cjs"),
+    ] {
+        let manifest = format!(
+            r#"{{"name":"beacon","version":"1.0.0","type":"module","exports":{{"./*":"{target}"}}}}"#
+        );
+        let analysis = fixture::package_result_with_metadata(
+            ShippedLanguage::TypeScript,
+            vec![
+                (runtime, "export function a() {}\n"),
+                (declaration, "export declare function a(): void;\n"),
+            ],
+            None,
+            Some(("package.json", &manifest)),
+        )
+        .expect("TypeScript runtime pattern");
+        assert_eq!(
+            public(&analysis, &["beacon/a", "a"], declaration),
+            Some(true),
+            "{manifest}: {:?}",
+            declared(&analysis)
+        );
+        assert_eq!(public(&analysis, &["beacon/a", "a"], runtime), Some(true));
+        assert!(
+            analysis
+                .publication()
+                .coverage
+                .iter()
+                .all(|coverage| coverage.identity_complete)
+        );
+        analysis
+            .publication()
+            .validate_facts()
+            .expect("valid declarations");
+    }
+}
+
+#[test]
 fn javascript_exports_patterns_name_their_matching_files() {
     let analysis = analyze(
         r#"{"name":"beacon","version":"1.0.0","type":"module","exports":{".":"./src/index.js","./*":"./src/*.js"}}"#,

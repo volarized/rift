@@ -733,7 +733,8 @@ fn entry_modules(
     language: &str,
     has_files: bool,
 ) -> (BTreeMap<ProjectPath, Option<String>>, bool) {
-    let mut declaration_root = (language == "typescript")
+    let mut declaration_root = EcmaScriptLanguage::TypeScript
+        .matches(language)
         .then(|| metadata.exports.as_ref()?.direct_root()?.strip_prefix("./"))
         .flatten()
         .and_then(|runtime| files.runtime_declaration(runtime));
@@ -746,18 +747,30 @@ fn entry_modules(
             Entry::Absent => (BTreeMap::new(), false),
         };
     };
+    let mut pattern_entries = exports
+        .0
+        .iter()
+        .filter(|(key, _)| key.contains('*'))
+        .map(|(key, target)| {
+            (
+                key.as_str(),
+                pattern_candidates(files, export_map, &metadata.name, key, target, language),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
     let mut candidates = BTreeMap::<ProjectPath, Vec<EntryCandidate>>::new();
-    let mut declaration_subpaths = if language == "typescript" {
-        runtime_subpath_declarations(files, exports)
+    let mut declaration_subpaths = if EcmaScriptLanguage::TypeScript.matches(language) {
+        runtime_subpath_declarations(files, export_map, &pattern_entries)
     } else {
         BTreeMap::new()
     };
     let mut unresolved = false;
     for (key, target) in &exports.0 {
         if key.contains('*') {
-            match pattern_candidates(files, export_map, &metadata.name, key, target, language) {
+            match pattern_entries.remove(key.as_str()).flatten() {
                 Some(entries) => {
                     for (path, entry) in entries {
+                        let path = declaration_subpaths.remove(&entry.key).unwrap_or(path);
                         candidates.entry(path).or_default().push(entry);
                     }
                 }
@@ -880,36 +893,64 @@ fn target_pattern_match<'path>(pattern: &str, path: &'path str) -> Option<&'path
 }
 
 /// A direct runtime subpath can seed a declaration only when no other route claims it.
-fn runtime_subpath_declarations<'exports>(
+fn runtime_subpath_declarations(
     files: &PackageFiles<'_>,
-    exports: &'exports OrderedConditions,
-) -> BTreeMap<&'exports str, ProjectPath> {
+    exports: &Exports,
+    pattern_entries: &BTreeMap<&str, Option<BTreeMap<ProjectPath, EntryCandidate>>>,
+) -> BTreeMap<String, ProjectPath> {
+    let Exports::Subpaths(subpaths) = exports else {
+        return BTreeMap::new();
+    };
     let mut explicit = BTreeSet::new();
     let mut inferred = BTreeMap::new();
-    for (key, target) in &exports.0 {
-        if key != "." && !key.strip_prefix("./").is_some_and(export_subpath_is_valid) {
-            continue;
-        }
-        let Some(path) = target
-            .target("typescript")
-            .and_then(|path| path.strip_prefix("./"))
-            .filter(|path| export_subpath_is_valid(path))
-        else {
-            continue;
+    for (key, target) in &subpaths.0 {
+        let pattern = key.contains('*');
+        let paths = if pattern {
+            pattern_entries
+                .get(key.as_str())
+                .and_then(Option::as_ref)
+                .into_iter()
+                .flatten()
+                .map(|(path, entry)| (entry.key.clone(), path.clone()))
+                .collect::<Vec<_>>()
+        } else {
+            if key != "." && !key.strip_prefix("./").is_some_and(export_subpath_is_valid) {
+                continue;
+            }
+            let Some(path) = target
+                .target(EcmaScriptLanguage::TypeScript.as_str())
+                .and_then(|path| path.strip_prefix("./"))
+                .filter(|path| export_subpath_is_valid(path))
+                .and_then(|path| ProjectPath::new(path).ok())
+            else {
+                continue;
+            };
+            vec![(key.clone(), path)]
         };
-        if crate::static_resolution::is_declaration_file(path) {
-            explicit.insert(path);
-        } else if let Some(declaration) = files.runtime_declaration(path) {
-            let candidate = key != "." && matches!(target, ExportTarget::Direct(_));
-            inferred
-                .entry(declaration)
-                .and_modify(|prior| *prior = None)
-                .or_insert(candidate.then_some(key.as_str()));
+        for (key, path) in paths {
+            if crate::static_resolution::is_declaration_file(path.as_str()) {
+                explicit.insert(path);
+            } else if let Some(declaration) = files.runtime_declaration(path.as_str()) {
+                let candidate =
+                    (key != "." && matches!(target, ExportTarget::Direct(_))).then_some(key);
+                inferred
+                    .entry(declaration)
+                    .and_modify(|(prior_pattern, prior)| {
+                        if *prior_pattern == pattern {
+                            *prior = None;
+                        } else if *prior_pattern {
+                            // Authored routes keep priority over expanded pattern aliases.
+                            *prior_pattern = false;
+                            prior.clone_from(&candidate);
+                        }
+                    })
+                    .or_insert((pattern, candidate));
+            }
         }
     }
     inferred
         .into_iter()
-        .filter_map(|(path, key)| (!explicit.contains(path.as_str())).then_some((key?, path)))
+        .filter_map(|(path, (_, key))| (!explicit.contains(&path)).then_some((key?, path)))
         .collect()
 }
 
