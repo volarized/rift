@@ -11707,6 +11707,26 @@ pub(crate) mod tests {
         .await
     }
 
+    /// After the context is known, an edit to an index-owned `rift.toml` table leaves the
+    /// rebuild nothing to share: the whole build publishes while the context read it
+    /// awaits is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_build_with_nothing_to_share_after_the_known_context_publishes_under_a_held_read()
+    -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        a_change_after_the_known_context_publishes_under_a_held_read(root, "beacon", |validation| {
+            fs::write(
+                root.join("rift.toml"),
+                "[dependencies]\nresolution = \"static\"\n",
+            )?;
+            validation.observe_whole_workspace()?;
+            Ok(())
+        })
+        .await
+    }
+
     /// A supervisor that stops ends the context read through the read's own cancellation
     /// check, and nothing is published after the stop.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

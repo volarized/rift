@@ -192,7 +192,10 @@ impl ReadService {
         Self::build_with_owner(build, rift_protocol::identity::SymbolNamespace::Local)
     }
 
-    /// Builds a current-tree snapshot under one fixed local owner.
+    /// Builds a current-tree snapshot under one fixed local owner, then reads its
+    /// dependency context as the context reader of a served workspace does and shares
+    /// the built index with it. A served workspace builds with
+    /// [`Self::build_awaiting_context`] and reads the context off the build path.
     ///
     /// # Errors
     /// Returns [`RiftError`] for invalid owner, configuration, root, bounds, or cancellation.
@@ -200,7 +203,15 @@ impl ReadService {
         build: ReadServiceBuild<'_>,
         owner: rift_protocol::identity::SymbolNamespace,
     ) -> Result<Self, RiftError> {
-        Self::built(build, owner, true)
+        let (root, cancelled) = (build.root, build.cancelled);
+        let awaiting = Self::built(build, owner)?;
+        let context = Self::dependency_context_for_policy(
+            root,
+            awaiting.filesystem_policy("read the dependency context")?,
+            &awaiting.dependency_configuration,
+            cancelled,
+        )?;
+        Ok(awaiting.with_dependency_context(Arc::new(context)))
     }
 
     /// Builds one current-tree snapshot that awaits its dependency context: no manifest
@@ -213,19 +224,15 @@ impl ReadService {
     /// Returns [`RiftError`] when configuration or root cannot be indexed within bounds,
     /// or when indexing is cancelled.
     pub fn build_awaiting_context(build: ReadServiceBuild<'_>) -> Result<Self, RiftError> {
-        Self::built(
-            build,
-            rift_protocol::identity::SymbolNamespace::Local,
-            false,
-        )
+        Self::built(build, rift_protocol::identity::SymbolNamespace::Local)
     }
 
-    /// Builds a current-tree snapshot, reading its dependency context when
-    /// `reads_context`, and awaiting it with the empty one otherwise.
+    /// Builds a current-tree snapshot that awaits its dependency context with the empty
+    /// one. No build reads a context: [`Self::dependency_context_for_policy`] is the one
+    /// read, and [`Self::with_dependency_context`] shares the index with its answer.
     fn built(
         build: ReadServiceBuild<'_>,
         owner: rift_protocol::identity::SymbolNamespace,
-        reads_context: bool,
     ) -> Result<Self, RiftError> {
         let ReadServiceBuild {
             root,
@@ -272,15 +279,6 @@ impl ReadService {
                 span.record("outcome", "error");
             })?;
             let revisions = captured_revisions(&index);
-            let (context, awaited_context) = if reads_context {
-                let context = resolved_context(root, &source_policy, &dependencies, cancelled)?;
-                (Arc::new(context), None)
-            } else {
-                (
-                    Arc::new(DependencyContext::default()),
-                    Some(AwaitedContextRead::fresh()),
-                )
-            };
             span.record("files_count", index.file_count());
             span.record("text_files_count", index.text_file_count());
             span.record("left_out_count", index.left_out_file_count());
@@ -292,8 +290,8 @@ impl ReadService {
                 revision: None,
                 history,
                 source_policy: Some(Arc::new(source_policy)),
-                context,
-                awaited_context,
+                context: Arc::new(DependencyContext::default()),
+                awaited_context: Some(AwaitedContextRead::fresh()),
                 dependency_configuration: dependencies,
                 stored_history: OnceLock::new(),
             })
@@ -626,8 +624,8 @@ impl ReadService {
     ///
     /// The source policy is compiled again, so a rewritten ignore file decides what is
     /// visible. The snapshot awaits a new read of the dependency context, which runs off
-    /// this path, and serves the context it holds meanwhile. The language entries, bounds, text selection, history, and
-    /// dependency configuration carry over, which is why a caller rescans only while the
+    /// this path, and serves the context it holds meanwhile. The language entries, bounds,
+    /// text selection, history, and dependency configuration carry over, which is why a caller rescans only while the
     /// index-owned configuration is unchanged.
     ///
     /// # Errors
@@ -824,10 +822,11 @@ impl ReadService {
     }
 
     /// Whether the dependency context listed a project environment, so
-    /// [`Self::project_environment_moved`] has one to observe.
+    /// [`Self::project_environment_moved`] has one to observe. A snapshot that awaits
+    /// its context observes none: the read under way lists the environment.
     #[must_use]
     pub fn observes_project_environment(&self) -> bool {
-        self.context.observes_project_environment()
+        self.awaited_context.is_none() && self.context.observes_project_environment()
     }
 
     /// Whether a project environment the dependency context listed lists differently now:
@@ -837,8 +836,7 @@ impl ReadService {
     /// does a snapshot that awaits its context: the read under way lists the environment.
     #[must_use]
     pub fn project_environment_moved(&self) -> bool {
-        self.awaited_context.is_none()
-            && self.context.observes_project_environment()
+        self.observes_project_environment()
             && self.context.project_environment_moved(
                 &mut crate::dependency::FilesystemInputs::new(
                     crate::dependency::ResolutionPolicy::from(&self.dependency_configuration),
