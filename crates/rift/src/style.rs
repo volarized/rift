@@ -634,6 +634,9 @@ pub(crate) trait Report {
     fn json(&self) -> serde_json::Value;
 }
 
+/// Whether the last stderr write was a command start line that progress can replace.
+static START_LINE: AtomicBool = AtomicBool::new(false);
+
 /// Writes rendered lines to stdout and stderr, each with its own style.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Output {
@@ -700,7 +703,8 @@ impl Output {
         }
     }
 
-    /// Prints a command's start line before its first I/O operation.
+    /// Prints a command's start line before its first I/O operation. The first in-place
+    /// progress frame replaces this row on a terminal.
     pub(crate) fn start_line(&self, line: &StatusLine) {
         if self.stderr.format != Format::Human || self.stderr.verbosity == Verbosity::Quiet {
             return;
@@ -712,8 +716,20 @@ impl Output {
         };
         self.write_text(
             Stream::Stderr,
-            &format!("{prefix}{}\n", line.render(self.stderr)),
+            &format!("{prefix}{}\n", self.start_text(line)),
         );
+        START_LINE.store(self.stderr.redraw, Ordering::Relaxed);
+    }
+
+    /// Keeps the start line on the one terminal row its progress frame will replace.
+    fn start_text(&self, line: &StatusLine) -> String {
+        let rendered = line.render(self.stderr);
+        match self.stderr.width.filter(|_| self.stderr.redraw) {
+            Some(width) => {
+                console::truncate_str(&rendered, width.saturating_sub(1), "").into_owned()
+            }
+            None => rendered,
+        }
     }
 
     /// Draws `line` with a spinner after it on stderr until the returned [`Spinner`] drops,
@@ -732,6 +748,7 @@ impl Output {
 
     /// Writes `text` to `stream` as is; ANSI bytes are stripped when color is off.
     pub(crate) fn write_text(&self, stream: Stream, text: &str) {
+        START_LINE.store(false, Ordering::Relaxed);
         let choice = if self.style(stream).color {
             anstream::ColorChoice::Always
         } else {
@@ -876,7 +893,10 @@ impl io::Write for RecordStderr {
                     held.2 = held.2.saturating_add(1);
                 }
             }
-            Some((None, BlockRecords::Suspend)) | None => io::stderr().write_all(bytes)?,
+            Some((None, BlockRecords::Suspend)) | None => {
+                START_LINE.store(false, Ordering::Relaxed);
+                io::stderr().write_all(bytes)?;
+            }
         }
         Ok(bytes.len())
     }
@@ -888,8 +908,16 @@ impl io::Write for RecordStderr {
 
 /// The draw target of status lines on stderr, refreshed at most 20 times a second.
 pub(crate) fn status_target() -> ProgressDrawTarget {
+    status_target_on(
+        console::Term::buffered_stderr(),
+        START_LINE.swap(false, Ordering::Relaxed),
+    )
+}
+
+/// Hands the command's start row to its first in-place progress renderer.
+fn status_target_on(terminal: impl TermLike + 'static, replace_start: bool) -> ProgressDrawTarget {
     ProgressDrawTarget::term_like_with_hz(
-        Box::new(StatusTerminal::new(console::Term::buffered_stderr())),
+        Box::new(StatusTerminal::with_start_line(terminal, replace_start)),
         20,
     )
 }
@@ -916,6 +944,8 @@ pub(crate) struct StatusTerminal<T: TermLike> {
     row: Mutex<StatusRow>,
     /// Whether the cursor stands after text on a line not yet ended.
     open: AtomicBool,
+    /// Whether the first frame replaces the command's start row.
+    replace_start: AtomicBool,
 }
 
 /// Where the cursor of a [`StatusTerminal`] stands in the frame indicatif is drawing.
@@ -930,16 +960,27 @@ enum StatusRow {
 }
 
 impl<T: TermLike> StatusTerminal<T> {
+    #[cfg(test)]
     pub(crate) fn new(inner: T) -> Self {
+        Self::with_start_line(inner, false)
+    }
+
+    fn with_start_line(inner: T, replace_start: bool) -> Self {
         Self {
             inner,
             row: Mutex::new(StatusRow::Placed),
             open: AtomicBool::new(false),
+            replace_start: AtomicBool::new(replace_start),
         }
     }
 
-    fn place(&self) {
+    fn place(&self) -> io::Result<()> {
+        if self.replace_start.swap(false, Ordering::Relaxed) {
+            self.inner.move_cursor_up(1)?;
+            self.inner.clear_line()?;
+        }
         *self.row.lock().unwrap_or_else(PoisonError::into_inner) = StatusRow::Placed;
+        Ok(())
     }
 }
 
@@ -953,12 +994,12 @@ impl<T: TermLike> TermLike for StatusTerminal<T> {
     }
 
     fn move_cursor_up(&self, n: usize) -> io::Result<()> {
-        self.place();
+        self.place()?;
         self.inner.move_cursor_up(n)
     }
 
     fn move_cursor_down(&self, n: usize) -> io::Result<()> {
-        self.place();
+        self.place()?;
         self.inner.move_cursor_down(n)
     }
 
@@ -971,14 +1012,14 @@ impl<T: TermLike> TermLike for StatusTerminal<T> {
     }
 
     fn write_line(&self, s: &str) -> io::Result<()> {
-        self.place();
+        self.place()?;
         self.open.store(false, Ordering::Relaxed);
         self.inner.write_line(s)
     }
 
     fn write_str(&self, s: &str) -> io::Result<()> {
         if s == "\r" {
-            self.place();
+            self.place()?;
             return self.inner.write_str(s);
         }
         let mut row = self.row.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1002,13 +1043,13 @@ impl<T: TermLike> TermLike for StatusTerminal<T> {
     }
 
     fn clear_line(&self) -> io::Result<()> {
-        self.place();
+        self.place()?;
         self.open.store(false, Ordering::Relaxed);
         self.inner.clear_line()
     }
 
     fn flush(&self) -> io::Result<()> {
-        self.place();
+        *self.row.lock().unwrap_or_else(PoisonError::into_inner) = StatusRow::Placed;
         self.inner.flush()
     }
 }
@@ -1755,7 +1796,9 @@ mod status_terminal_tests {
     use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, TermLike};
     use unicode_width::UnicodeWidthChar as _;
 
-    use super::{StatusTerminal, finished_style, running_style};
+    use super::{
+        Output, OutputStyle, StatusTerminal, finished_style, running_style, status_target_on,
+    };
 
     /// A screen of cells that wraps at its own width, as a terminal does, while telling
     /// indicatif the width it `reports`.
@@ -1959,6 +2002,64 @@ mod status_terminal_tests {
         bars[2].finish_with_message("🔍 history analyzed  9 Git revisions");
         draw(&bars[2]);
         frames
+    }
+
+    /// Update and server start hand their first row to their running stage.
+    #[test]
+    fn command_progress_replaces_the_start_row() {
+        use crate::{
+            CliCommand,
+            server::{AuthMode, ServerCommand},
+        };
+
+        for command in [
+            CliCommand::Update,
+            CliCommand::Server {
+                command: ServerCommand::Start {
+                    foreground: false,
+                    repository: false,
+                    auth: AuthMode::Token,
+                },
+            },
+        ] {
+            for (width, eager) in [(120, false), (40, false), (40, true)] {
+                let screen = Screen::new(usize::from(width), width, eager);
+                let output = Output {
+                    stderr: OutputStyle {
+                        redraw: true,
+                        width: Some(usize::from(width)),
+                        ..OutputStyle::plain()
+                    },
+                    ..Output::plain()
+                };
+                let line = command.start_line();
+                let message = line.render(output.stderr);
+                screen
+                    .write_line(&output.start_text(&line))
+                    .expect("start line written");
+                assert_eq!(screen.lines().len(), 1, "{:?}", screen.lines());
+                let bar =
+                    ProgressBar::with_draw_target(None, status_target_on(screen.clone(), true))
+                        .with_style(running_style().tick_strings(&["*", "+"]))
+                        .with_message(message.clone());
+                for _ in 0..3 {
+                    bar.tick();
+                    bar.force_draw();
+                    assert_eq!(screen.lines().len(), 1, "{:?}", screen.lines());
+                    if width == 120 {
+                        assert!(
+                            screen.lines()[0].ends_with(&message),
+                            "{:?}",
+                            screen.lines()
+                        );
+                    }
+                }
+                bar.set_style(finished_style());
+                bar.finish_with_message("finished");
+                bar.force_draw();
+                assert_eq!(screen.lines(), ["finished"]);
+            }
+        }
     }
 
     #[test]

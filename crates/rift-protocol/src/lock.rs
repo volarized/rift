@@ -286,18 +286,6 @@ impl IndexCompactStep {
         Self::Checkpoint,
     ];
 
-    /// The completed table count, or the action's position among [`Self::ALL`] from 1.
-    #[must_use]
-    pub fn number(self) -> usize {
-        if let Self::Tables { done, .. } = self {
-            return done;
-        }
-        Self::ALL
-            .iter()
-            .position(|step| *step == self)
-            .map_or(Self::ALL.len(), |index| index + 1)
-    }
-
     /// What the step does, as a progress line reads it.
     #[must_use]
     pub const fn action(self) -> &'static str {

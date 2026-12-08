@@ -818,8 +818,8 @@ async fn prune_index(
     })
 }
 
-/// The start line of a long index command and its step under it: a bar reading `N of X`
-/// and the step's action, redrawn in place on a terminal, or one timestamped line per step
+/// The steps of a long index command: a bar reading `N of X` and the step's action,
+/// redrawn over the start line on a terminal, or one timestamped line per step
 /// where it cannot redraw. Nothing under `--quiet` or `--json`. While it shows, stderr
 /// records route around it as around a sync's stage lines.
 struct StepProgress {
@@ -828,7 +828,7 @@ struct StepProgress {
     shown: Mutex<Option<StepState>>,
 }
 
-/// The counted work or action currently drawn under the start line.
+/// The counted work or action currently drawn.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StepState {
     Count { number: usize, total: usize },
@@ -836,7 +836,7 @@ enum StepState {
 }
 
 impl StepProgress {
-    /// Opens the steps under the command's start line.
+    /// Opens the steps on the command's start row.
     fn new(output: Output) -> Self {
         let shows =
             output.stderr.format == Format::Human && output.stderr.verbosity != Verbosity::Quiet;
@@ -890,8 +890,7 @@ impl StepProgress {
                 bar.set_message(step.action());
             }
             None if self.shows() => {
-                self.output
-                    .start_line(&StatusLine::new(Glyph::Clean).text(step.action()));
+                self.print_step(&StatusLine::new(Glyph::Clean).text(step.action()));
             }
             None => {}
         }
@@ -921,13 +920,18 @@ impl StepProgress {
                     .value(format!("{number} of {total}"))
                     .text(" ")
                     .text(action.to_owned());
-                self.output.write_text(
-                    Stream::Stderr,
-                    &format!("{}{}\n", log_prefix(), line.render(self.output.stderr)),
-                );
+                self.print_step(&line);
             }
             None => {}
         }
+    }
+
+    /// Prints one step where stderr cannot redraw.
+    fn print_step(&self, line: &StatusLine) {
+        self.output.write_text(
+            Stream::Stderr,
+            &format!("{}{}\n", log_prefix(), line.render(self.output.stderr)),
+        );
     }
 
     /// Clears the bar; the outcome lines follow.
