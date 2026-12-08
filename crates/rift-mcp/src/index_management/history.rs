@@ -85,16 +85,21 @@ pub(super) fn prune(
         Err(error) => return Err(error),
     };
     let roots = workspace_roots(&repository)?;
-    // Without a count, every worktree's checked-out commit is the whole retained set.
-    let checkouts: BTreeSet<String> = roots
-        .iter()
-        .filter_map(|root| {
-            Repository::open(root)
-                .and_then(|worktree| worktree.resolve("HEAD"))
-                .ok()
-                .map(|head| head.commit_id())
-        })
-        .collect();
+    // Every worktree's checked-out commit stays, with or without a count. A worktree whose
+    // HEAD cannot be read refuses the prune rather than lose its revisions; an unborn branch
+    // has nothing checked out yet. Live worktrees whose folder is gone still name theirs.
+    let mut checkouts = BTreeSet::new();
+    for root in &roots {
+        if let Some(head) = Repository::open(root)?.checked_out()? {
+            checkouts.insert(head.commit_id());
+        }
+    }
+    checkouts.extend(
+        repository
+            .live_heads()?
+            .iter()
+            .map(rift_history::ResolvedRevision::commit_id),
+    );
     let mut selected = BTreeSet::new();
     let mut pruned = super::Pruned::default();
     let total = roots.len();
@@ -116,17 +121,21 @@ pub(super) fn prune(
         {
             continue;
         }
-        let keep = match revisions {
-            Some(revisions) => {
-                let mut history = configuration.history_configuration();
-                history.max_revisions = revisions;
-                analysis(&root, &configuration, &history)?
-                    .plan(&HashMap::new())?
-                    .keep()
-                    .clone()
-            }
-            None => checkouts.clone(),
-        };
+        let mut keep = checkouts.clone();
+        if let Some(revisions) = revisions {
+            // One plan covers the default branch and every live worktree, so it serves every
+            // worktree sharing this store. Its first `revisions` commits in selection order,
+            // the default branch's newest first and then each worktree's changes, stay.
+            let mut history = configuration.history_configuration();
+            history.max_revisions = revisions;
+            let plan = analysis(&root, &configuration, &history)?.plan(&HashMap::new())?;
+            keep.extend(
+                plan.pending()
+                    .iter()
+                    .take(usize::try_from(revisions).unwrap_or(usize::MAX))
+                    .map(|pending| pending.revision().commit_id()),
+            );
+        }
         let store = HistoryStore::open(&location)?;
         let mut writer = filler(&store, "prune index history")?;
         let before = store_bytes();

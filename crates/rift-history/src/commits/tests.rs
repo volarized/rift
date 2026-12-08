@@ -694,3 +694,30 @@ fn heads_list_every_live_worktree_git_would_not_prune() {
     assert_eq!(common(&repository), common(&main));
     assert!(common(&main).ends_with(".git"));
 }
+
+#[test]
+fn the_checked_out_commit_is_none_on_an_unborn_branch_and_refused_when_unreadable() {
+    let unborn = tempfile::tempdir().expect("temp dir");
+    init(unborn.path());
+    let repository = Repository::open(unborn.path()).expect("repository");
+    assert_eq!(repository.checked_out().expect("unborn head"), None);
+
+    let directory = three_commits();
+    let root = directory.path();
+    let repository = Repository::open(root).expect("repository");
+    let head = head_of(&repository);
+    assert_eq!(repository.checked_out().expect("head"), Some(head));
+    drop(repository);
+
+    // A detached HEAD naming a commit the repository lacks has nothing to read.
+    fs::write(
+        root.join(".git/HEAD"),
+        "0123456789012345678901234567890123456789\n",
+    )
+    .expect("dangling head");
+    let repository = Repository::open(root).expect("repository");
+    let error = repository
+        .checked_out()
+        .expect_err("a dangling head is unreadable");
+    assert_eq!(error.slug(), errors::history::storage::SLUG);
+}

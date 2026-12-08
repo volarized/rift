@@ -178,7 +178,7 @@ async fn sync_analyzes_at_most_max_revisions_in_total_across_live_worktrees() ->
 }
 
 #[test]
-fn pruning_keeps_each_worktrees_window_in_the_shared_store_and_unrelated_files() -> TestResult {
+fn pruning_keeps_the_count_in_total_and_every_checkout_in_the_shared_store() -> TestResult {
     // A prune reads its sizes from the process's readings, which `rift index prune` installs.
     let (_runtime, _drain) =
         rift_tracing::TracingRuntime::builder(rift_tracing::StderrAudience::ServerLog)
@@ -199,10 +199,18 @@ fn pruning_keeps_each_worktrees_window_in_the_shared_store_and_unrelated_files()
             worktree.to_str().expect("fixture path"),
         ],
     );
-    fs::write(worktree.join("linked.rs"), "pub fn linked() {}\n")?;
-    commit_all(&worktree, "linked change");
+    for change in 0..2 {
+        fs::write(
+            worktree.join("linked.rs"),
+            format!("pub fn linked() -> u8 {{ {change} }}\n"),
+        )?;
+        commit_all(&worktree, &format!("linked change {change}"));
+    }
     let default = rift_history::Repository::open(&root)?
         .resolve("HEAD")?
+        .commit_id();
+    let previous = rift_history::Repository::open(&root)?
+        .resolve("HEAD~1")?
         .commit_id();
     let side = rift_history::Repository::open(&worktree)?
         .resolve("HEAD")?
@@ -235,7 +243,8 @@ fn pruning_keeps_each_worktrees_window_in_the_shared_store_and_unrelated_files()
         );
     }
 
-    let pruned = prune(&root, Some(1), &|_, _| {})?;
+    // Two in total: the default branch's newest two, and the linked checkout beside them.
+    let pruned = prune(&root, Some(2), &|_, _| {})?;
 
     assert_eq!(pruned.revisions, 3);
     assert!(
@@ -247,10 +256,94 @@ fn pruning_keeps_each_worktrees_window_in_the_shared_store_and_unrelated_files()
         "{pruned:?}"
     );
     let retained = held(&shared)?;
-    assert_eq!(retained.len(), 2);
-    assert!(retained.contains_key(&default));
-    assert!(retained.contains_key(&side));
+    assert_eq!(
+        retained
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [default, previous, side].into_iter().collect()
+    );
     assert_eq!(fs::read(worktree_state.join("operator-file"))?, b"keep");
+    Ok(())
+}
+
+/// A project with a linked worktree checked out at the commit before the default
+/// branch's head, its three newest default-branch commits synced into the shared store.
+fn older_checkout(
+    directory: &Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf, StoreLocation), Box<dyn std::error::Error>> {
+    let root = directory.join("project");
+    let worktree = directory.join("older");
+    fs::create_dir(&root)?;
+    fixture(&root)?;
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            worktree.to_str().expect("fixture path"),
+            "HEAD~1",
+        ],
+    );
+    let configuration = ConfigurationState::accept(&root);
+    history::sync(
+        &root,
+        &configuration,
+        SyncMode::Initial,
+        3,
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
+    let shared =
+        StoreLocation::repository(&root.join(".git"), &history::store_revision(&configuration));
+    assert_eq!(held(&shared)?.len(), 3);
+    Ok((root, worktree, shared))
+}
+
+#[test]
+fn pruning_without_a_count_keeps_every_worktrees_checkout_and_removes_the_rest() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, worktree, shared) = older_checkout(directory.path())?;
+    let head = |at: &Path| -> Result<String, rift_error::RiftError> {
+        Ok(rift_history::Repository::open(at)?
+            .resolve("HEAD")?
+            .commit_id())
+    };
+    let checkouts: std::collections::BTreeSet<_> =
+        [head(&root)?, head(&worktree)?].into_iter().collect();
+    assert_eq!(
+        checkouts.len(),
+        2,
+        "the linked worktree sits on an older commit"
+    );
+
+    let pruned = prune(&root, None, &|_, _| {})?;
+
+    assert_eq!(pruned.revisions, 1);
+    assert_eq!(
+        held(&shared)?
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        checkouts
+    );
+    Ok(())
+}
+
+#[test]
+fn pruning_refuses_a_worktree_whose_checkout_cannot_be_read_and_keeps_the_store() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, _worktree, shared) = older_checkout(directory.path())?;
+    // The linked worktree's HEAD names a commit the repository lacks.
+    fs::write(
+        root.join(".git/worktrees/older/HEAD"),
+        "0123456789012345678901234567890123456789\n",
+    )?;
+
+    let error = prune(&root, None, &|_, _| {}).expect_err("an unreadable checkout refuses");
+
+    assert_eq!(error.slug(), rift_error::errors::history::storage::SLUG);
+    assert_eq!(held(&shared)?.len(), 3);
     Ok(())
 }
 

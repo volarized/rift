@@ -31,7 +31,11 @@ use each::{EntryResult, IndexEntry, IndexOperation};
 const SYNC_REVISIONS_DEFAULT: u64 = 3;
 
 /// What `--max-revisions` of sync and `--revisions` of prune count, in one wording.
-const REVISIONS_HELP: &str = "Most Git revisions kept in total across the default branch or release window and every worktree";
+macro_rules! revisions_help {
+    () => {
+        "Most Git revisions kept in total across the default branch or release window and every worktree"
+    };
+}
 
 /// Which indexes an index command acts on: the current project's own by default.
 #[derive(Clone, Copy, Debug, clap::Args)]
@@ -54,7 +58,7 @@ pub(super) enum IndexCommand {
         full: bool,
         #[arg(
             long,
-            help = REVISIONS_HELP,
+            help = revisions_help!(),
             default_value_t = SYNC_REVISIONS_DEFAULT,
             value_name = "N",
             value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX)
@@ -67,13 +71,13 @@ pub(super) enum IndexCommand {
         selection: IndexSelection,
     },
     /// Remove indexed Git revisions of the repository and its worktrees: every revision but
-    /// the checked-out ones, or those outside `--revisions`.
+    /// the checked-out ones, and those within `--revisions` when given.
     Prune {
         #[command(flatten)]
         selection: IndexSelection,
         #[arg(
             long,
-            help = REVISIONS_HELP,
+            help = concat!(revisions_help!(), ", besides each worktree's checked-out commit"),
             value_name = "N",
             value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX)
         )]

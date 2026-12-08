@@ -234,6 +234,30 @@ impl Repository {
         })
     }
 
+    /// The commit this worktree's `HEAD` has checked out, or `None` on an unborn branch,
+    /// which has nothing checked out yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when `HEAD` or the commit it names cannot be read.
+    pub fn checked_out(&self) -> Result<Option<ResolvedRevision>, RiftError> {
+        let result = || -> gix::Result<_> {
+            let mut head = self.inner.head()?;
+            if head.is_unborn() {
+                return Ok(None);
+            }
+            Ok(Some(ResolvedRevision {
+                commit: head.peel_to_commit()?.id,
+            }))
+        };
+        result().map_err(|error| {
+            errors::history::storage()
+                .operation("resolve the checked-out commit")
+                .detail(&error)
+                .error()
+        })
+    }
+
     /// The `HEAD` commit of every live worktree, this workspace's own first,
     /// each once: the main worktree, and each linked worktree whose folder
     /// still exists or which is locked - the set `git worktree list` gives
