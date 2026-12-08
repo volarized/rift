@@ -183,10 +183,11 @@ fn entry_imported_modules(
         if !reached.insert(path) {
             continue;
         }
-        pending.extend(
-            reference_paths(file)
-                .filter_map(|reference| files.reference_path(file.path, reference)),
-        );
+        pending.extend(references(file).filter_map(|(kind, reference)| match kind {
+            EcmaScriptDirective::Path => files.reference_path(file.path, reference),
+            EcmaScriptDirective::Types => files.relative_declaration(file.path, reference),
+            EcmaScriptDirective::Reference => None,
+        }));
         pending.extend(module_specifiers(file).filter_map(|range| {
             let specifier = observations::literal_module_name(file.source, range)?;
             files.relative_type_module(file.path, &specifier)
@@ -205,7 +206,7 @@ fn export_roots(files: &PackageFiles<'_>, exports: &Exports) -> BTreeSet<Project
         if let Ok(path) = ProjectPath::new(path) {
             roots.insert(path);
         }
-        roots.extend(files.runtime_declaration(path));
+        roots.extend(files.export_type_root(path));
     };
     let Exports::Subpaths(routes) = exports else {
         if let Exports::Direct(path) = exports
@@ -233,8 +234,18 @@ fn export_roots(files: &PackageFiles<'_>, exports: &Exports) -> BTreeSet<Project
                     if !relative.contains('*') {
                         add(relative);
                     } else if key.contains('*') && relative.contains('*') {
+                        let patterns = std::iter::once(relative.to_owned())
+                            .chain(
+                                super::entry::type_substitutions(relative)
+                                    .into_iter()
+                                    .flatten(),
+                            )
+                            .collect::<Vec<_>>();
                         for path in files.paths() {
-                            let Some(capture) = super::target_pattern_match(relative, path) else {
+                            let Some(capture) = patterns
+                                .iter()
+                                .find_map(|pattern| super::target_pattern_match(pattern, path))
+                            else {
                                 continue;
                             };
                             let subpath = key.replace('*', capture);
@@ -242,7 +253,7 @@ fn export_roots(files: &PackageFiles<'_>, exports: &Exports) -> BTreeSet<Project
                                 .subpath_claim(&subpath)
                                 .is_some_and(|(claimed, _)| std::ptr::eq(claimed, target))
                             {
-                                add(path);
+                                add(&relative.replace('*', capture));
                             }
                         }
                     }
@@ -259,7 +270,9 @@ fn export_roots(files: &PackageFiles<'_>, exports: &Exports) -> BTreeSet<Project
 }
 
 /// TypeScript processes directives only in the leading comment section of a file.
-fn reference_paths<'a>(file: &'a SelectedFile<'_>) -> impl Iterator<Item = &'a str> {
+fn references<'a>(
+    file: &'a SelectedFile<'_>,
+) -> impl Iterator<Item = (EcmaScriptDirective, &'a str)> {
     let mut leading = file.source.trim_start_matches('\u{feff}');
     std::iter::from_fn(move || {
         loop {
@@ -267,7 +280,7 @@ fn reference_paths<'a>(file: &'a SelectedFile<'_>) -> impl Iterator<Item = &'a s
             if leading.starts_with("//") {
                 let (comment, rest) = leading.split_once('\n').unwrap_or((leading, ""));
                 leading = rest;
-                if let Some(path) = reference_path(comment) {
+                if let Some(path) = reference(comment) {
                     return Some(path);
                 }
             } else {
@@ -279,7 +292,7 @@ fn reference_paths<'a>(file: &'a SelectedFile<'_>) -> impl Iterator<Item = &'a s
     })
 }
 
-fn reference_path(comment: &str) -> Option<&str> {
+fn reference(comment: &str) -> Option<(EcmaScriptDirective, &str)> {
     let directive = comment.strip_prefix("///")?.trim().strip_prefix('<')?;
     let attributes = directive.strip_prefix(EcmaScriptDirective::Reference.as_str())?;
     if !attributes.starts_with(char::is_whitespace) {
@@ -295,7 +308,10 @@ fn reference_path(comment: &str) -> Option<&str> {
             .next()
             .filter(|quote| matches!(quote, '\'' | '"'))?;
         let (value, rest) = value.get(1..)?.split_once(quote)?;
-        if EcmaScriptDirective::Path.matches(name.trim()) && path.replace(value).is_some() {
+        if let Some(kind @ (EcmaScriptDirective::Path | EcmaScriptDirective::Types)) =
+            EcmaScriptDirective::parse(name.trim())
+            && path.replace((kind, value)).is_some()
+        {
             return None;
         }
         if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {

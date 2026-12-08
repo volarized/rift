@@ -62,7 +62,6 @@ text_enum! {
         Import => "import",
         Require => "require",
         ModuleSync => "module-sync",
-        VersionedTypes => "types@",
     }
 }
 
@@ -71,6 +70,7 @@ text_enum! {
     EcmaScriptDirective, ecmascript_directives_round_trip {
         Reference => "reference",
         Path => "path",
+        Types => "types",
     }
 }
 

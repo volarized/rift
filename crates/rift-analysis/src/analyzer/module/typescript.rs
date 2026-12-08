@@ -1368,12 +1368,16 @@ impl PackageImports {
             let Some(name) = key.strip_prefix('#') else {
                 continue;
             };
-            let targets = ["javascript", "typescript"].map(|language| {
+            let targets = [
+                EcmaScriptLanguage::JavaScript,
+                EcmaScriptLanguage::TypeScript,
+            ]
+            .map(|language| {
                 [Loader::Module, Loader::CommonJs].map(|loader| {
                     target
                         .selected_target(
-                            language == "typescript",
-                            consumer_conditions(language, loader),
+                            language == EcmaScriptLanguage::TypeScript,
+                            consumer_conditions(language.as_str(), loader),
                         )
                         .map(str::to_owned)
                 })
@@ -1607,18 +1611,36 @@ impl Exports {
             Self::Direct(_) => None,
             Self::Subpaths(paths) => {
                 let target = &paths.0.iter().find(|(subpath, _)| subpath == &key)?.1;
+                let conditions = conditions
+                    .iter()
+                    .map(|name| PackageCondition::parse(name))
+                    .collect::<Vec<_>>();
                 target
-                    .selected_target(true, conditions)
-                    .zip(target.selected_target(false, conditions))
+                    .selected_target(true, &conditions)
+                    .zip(target.selected_target(false, &conditions))
             }
         }
     }
 }
 
-/// The condition naming declared types, which a TypeScript consumer alone selects.
-const TYPES_CONDITION: &str = EcmaScriptPackageCondition::Types.as_str();
-/// The condition every consumer selects.
-const DEFAULT_CONDITION: &str = EcmaScriptPackageCondition::Default.as_str();
+/// A condition name is either standard, compiler-version-qualified, or custom.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackageCondition<'a> {
+    Standard(EcmaScriptPackageCondition),
+    VersionedTypes(&'a str),
+    Custom(&'a str),
+}
+
+impl<'a> PackageCondition<'a> {
+    fn parse(name: &'a str) -> Self {
+        if let Some(version) = name.strip_prefix("types@") {
+            Self::VersionedTypes(version)
+        } else {
+            EcmaScriptPackageCondition::parse(name).map_or(Self::Custom(name), Self::Standard)
+        }
+    }
+}
+
 /// How a static consumer loads a module. Node matches exactly one of `import` and `require`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Loader {
@@ -1628,42 +1650,18 @@ enum Loader {
 
 /// The conditions a consumer of `language` matches beside `types` and `default`. Custom,
 /// community and bundler conditions match none: no static consumer enables them.
-fn consumer_conditions(language: &str, loader: Loader) -> &'static [&'static str] {
-    match (language, loader) {
-        ("typescript", Loader::Module) => {
-            const {
-                &[
-                    EcmaScriptPackageCondition::Node.as_str(),
-                    EcmaScriptPackageCondition::Import.as_str(),
-                ]
-            }
+fn consumer_conditions(language: &str, loader: Loader) -> &'static [PackageCondition<'static>] {
+    use EcmaScriptPackageCondition::{Import, ModuleSync, Node, Require};
+    use PackageCondition::Standard;
+    match (EcmaScriptLanguage::parse(language), loader) {
+        (Some(EcmaScriptLanguage::TypeScript), Loader::Module) => {
+            &[Standard(Node), Standard(Import)]
         }
-        ("typescript", Loader::CommonJs) => {
-            const {
-                &[
-                    EcmaScriptPackageCondition::Node.as_str(),
-                    EcmaScriptPackageCondition::Require.as_str(),
-                ]
-            }
+        (Some(EcmaScriptLanguage::TypeScript), Loader::CommonJs) => {
+            &[Standard(Node), Standard(Require)]
         }
-        (_, Loader::Module) => {
-            const {
-                &[
-                    EcmaScriptPackageCondition::Node.as_str(),
-                    EcmaScriptPackageCondition::Import.as_str(),
-                    EcmaScriptPackageCondition::ModuleSync.as_str(),
-                ]
-            }
-        }
-        (_, Loader::CommonJs) => {
-            const {
-                &[
-                    EcmaScriptPackageCondition::Node.as_str(),
-                    EcmaScriptPackageCondition::Require.as_str(),
-                    EcmaScriptPackageCondition::ModuleSync.as_str(),
-                ]
-            }
-        }
+        (_, Loader::Module) => &[Standard(Node), Standard(Import), Standard(ModuleSync)],
+        (_, Loader::CommonJs) => &[Standard(Node), Standard(Require), Standard(ModuleSync)],
     }
 }
 
@@ -1716,7 +1714,7 @@ impl ExportTarget {
     fn target(&self, language: &str) -> Option<&str> {
         for loader in [Loader::Module, Loader::CommonJs] {
             match self.select(
-                language == "typescript",
+                EcmaScriptLanguage::TypeScript.matches(language),
                 consumer_conditions(language, loader),
                 false,
             ) {
@@ -1745,7 +1743,7 @@ impl ExportTarget {
 
     /// Node skips null and unmatched array elements, but a matched null condition
     /// decides its object. Keep this separate from conservative identity selection.
-    fn node_target(&self, selected: &[&str]) -> SelectedTarget<'_> {
+    fn node_target(&self, selected: &[PackageCondition<'_>]) -> SelectedTarget<'_> {
         match self {
             Self::Direct(path) => SelectedTarget::Path {
                 path,
@@ -1769,7 +1767,10 @@ impl ExportTarget {
             }
             Self::Conditions(conditions) => {
                 for (name, target) in &conditions.0 {
-                    if name == DEFAULT_CONDITION || selected.contains(&name.as_str()) {
+                    let condition = PackageCondition::parse(name);
+                    if condition == PackageCondition::Standard(EcmaScriptPackageCondition::Default)
+                        || selected.contains(&condition)
+                    {
                         match target.node_target(selected) {
                             SelectedTarget::Unmatched => {}
                             found => return found,
@@ -1781,7 +1782,7 @@ impl ExportTarget {
         }
     }
 
-    fn typescript_excludes_all(&self, selected: &[&str]) -> bool {
+    fn typescript_excludes_all(&self, selected: &[PackageCondition<'_>]) -> bool {
         match self {
             Self::Unresolved(UnresolvedTarget::Excluded) => true,
             Self::Direct(_) | Self::Unresolved(UnresolvedTarget::List) => false,
@@ -1791,12 +1792,16 @@ impl ExportTarget {
             Self::Conditions(conditions) => {
                 let mut matched = false;
                 for (name, target) in &conditions.0 {
-                    if name.starts_with(EcmaScriptPackageCondition::VersionedTypes.as_str()) {
+                    let condition = PackageCondition::parse(name);
+                    if matches!(condition, PackageCondition::VersionedTypes(_)) {
                         return false;
                     }
-                    if name == DEFAULT_CONDITION
-                        || name == TYPES_CONDITION
-                        || selected.contains(&name.as_str())
+                    if matches!(
+                        condition,
+                        PackageCondition::Standard(
+                            EcmaScriptPackageCondition::Default | EcmaScriptPackageCondition::Types
+                        )
+                    ) || selected.contains(&condition)
                     {
                         matched = true;
                         if !target.typescript_excludes_all(selected) {
@@ -1821,8 +1826,11 @@ impl ExportTarget {
                 .is_some_and(|target| target.is_unconditional(language)),
             Self::Conditions(conditions) => {
                 conditions.0.first().is_some_and(|(condition, target)| {
-                    (condition == DEFAULT_CONDITION
-                        || (condition == TYPES_CONDITION && language == "typescript"))
+                    let condition = PackageCondition::parse(condition);
+                    (condition == PackageCondition::Standard(EcmaScriptPackageCondition::Default)
+                        || (condition
+                            == PackageCondition::Standard(EcmaScriptPackageCondition::Types)
+                            && EcmaScriptLanguage::TypeScript.matches(language)))
                         && target.is_unconditional(language)
                 })
             }
@@ -1839,7 +1847,11 @@ impl ExportTarget {
         let mut unmatched = true;
         for loader in [Loader::Module, Loader::CommonJs] {
             let conditions = consumer_conditions(language, loader);
-            match self.select(language == "typescript", conditions, false) {
+            match self.select(
+                EcmaScriptLanguage::TypeScript.matches(language),
+                conditions,
+                false,
+            ) {
                 SelectedTarget::Unmatched => continue,
                 SelectedTarget::Excluded => {}
                 SelectedTarget::Path { path, .. } if is_file(path) => {}
@@ -1864,7 +1876,7 @@ impl ExportTarget {
         false
     }
 
-    fn selected_target(&self, types: bool, selected: &[&str]) -> Option<&str> {
+    fn selected_target(&self, types: bool, selected: &[PackageCondition<'_>]) -> Option<&str> {
         match self.select(types, selected, false) {
             SelectedTarget::Path { path, .. } => Some(path),
             SelectedTarget::Excluded
@@ -1875,7 +1887,12 @@ impl ExportTarget {
     }
 
     /// The JSON reader that captured the metadata refuses nesting past its recursion limit.
-    fn select(&self, types: bool, selected: &[&str], declared: bool) -> SelectedTarget<'_> {
+    fn select(
+        &self,
+        types: bool,
+        selected: &[PackageCondition<'_>],
+        declared: bool,
+    ) -> SelectedTarget<'_> {
         let conditions = match self {
             Self::Direct(path) => return SelectedTarget::Path { path, declared },
             Self::Unresolved(UnresolvedTarget::Excluded) => return SelectedTarget::Excluded,
@@ -1887,19 +1904,26 @@ impl ExportTarget {
         };
         for (name, target) in &conditions.0 {
             // A compiler version decides this selector, and no version is captured.
-            if name.starts_with(EcmaScriptPackageCondition::VersionedTypes.as_str()) {
+            let condition = PackageCondition::parse(name);
+            if matches!(condition, PackageCondition::VersionedTypes(_)) {
                 if types {
                     return SelectedTarget::Refused;
                 }
                 continue;
             }
-            if name != DEFAULT_CONDITION
-                && !(types && name == TYPES_CONDITION)
-                && !selected.contains(&name.as_str())
+            if condition != PackageCondition::Standard(EcmaScriptPackageCondition::Default)
+                && !(types
+                    && condition == PackageCondition::Standard(EcmaScriptPackageCondition::Types))
+                && !selected.contains(&condition)
             {
                 continue;
             }
-            match target.select(types, selected, declared || name == TYPES_CONDITION) {
+            match target.select(
+                types,
+                selected,
+                declared
+                    || condition == PackageCondition::Standard(EcmaScriptPackageCondition::Types),
+            ) {
                 SelectedTarget::Unmatched => {}
                 found => return found,
             }
@@ -1915,7 +1939,7 @@ impl ExportTarget {
     fn select_alternative<'metadata>(
         targets: &'metadata [Self],
         types: bool,
-        selected: &[&str],
+        selected: &[PackageCondition<'_>],
         declared: bool,
     ) -> SelectedTarget<'metadata> {
         if targets.is_empty() {
@@ -1960,7 +1984,10 @@ impl ExportTarget {
                     conditions
                         .0
                         .iter()
-                        .filter(|(name, _)| name != TYPES_CONDITION)
+                        .filter(|(name, _)| {
+                            PackageCondition::parse(name)
+                                != PackageCondition::Standard(EcmaScriptPackageCondition::Types)
+                        })
                         .map(|(_, target)| target),
                 ),
                 Self::Alternatives(targets) => pending.extend(targets),

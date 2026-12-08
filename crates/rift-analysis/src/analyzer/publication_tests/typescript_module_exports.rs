@@ -887,6 +887,154 @@ fn augmentation_1715_reference_paths_are_edges() {
 }
 
 #[test]
+fn augmentation_1715_relative_reference_types_are_edges() {
+    for (reference, path) in [
+        ("./globals", "entry/globals.d.ts"),
+        ("./globals", "entry/globals/index.d.ts"),
+        ("./globals.d.ts", "entry/globals.d.ts"),
+        ("./globals.js", "entry/globals.d.ts"),
+        ("../globals", "globals.d.ts"),
+    ] {
+        let directive = format!("/// <reference types=\"{reference}\" />\n");
+        let found = analyze(
+            r#"{"name":"beacon","version":"1.0.0","exports":"./entry/index.d.ts"}"#,
+            &[
+                ("entry/index.d.ts", &directive),
+                (
+                    path,
+                    "export {}; declare module 'beacon/sub' { interface X {} }",
+                ),
+            ],
+        );
+        assert_eq!(
+            public(&found, &["beacon/sub", "X"], path),
+            Some(true),
+            "{reference} -> {path}"
+        );
+    }
+}
+
+#[test]
+fn augmentation_1715_bare_reference_types_are_not_relative() {
+    let found = analyze(
+        r#"{"name":"beacon","version":"1.0.0","exports":"./index.d.ts"}"#,
+        &[
+            ("index.d.ts", "/// <reference types=\"globals\" />\n"),
+            (
+                "globals.d.ts",
+                "export {}; declare module 'beacon/sub' { interface X {} }",
+            ),
+        ],
+    );
+    assert_eq!(
+        public(&found, &["beacon/sub", "X"], "globals.d.ts"),
+        Some(false)
+    );
+}
+
+#[test]
+fn augmentation_1715_extensionless_reference_path_is_an_edge() {
+    let found = analyze(
+        r#"{"name":"beacon","version":"1.0.0","exports":"./index.d.ts"}"#,
+        &[
+            ("index.d.ts", "/// <reference path=\"globals\" />\n"),
+            (
+                "globals.d.ts",
+                "export {}; declare module 'beacon/sub' { interface X {} }",
+            ),
+        ],
+    );
+    assert_eq!(
+        public(&found, &["beacon/sub", "X"], "globals.d.ts"),
+        Some(true)
+    );
+}
+
+#[test]
+fn augmentation_1715_types_only_export_substitution_is_a_root() {
+    for (runtime, declaration) in [
+        ("index.js", "index.d.ts"),
+        ("index.mjs", "index.d.mts"),
+        ("index.cjs", "index.d.cts"),
+    ] {
+        for exports in [
+            format!(r#"{{".":{{"import":"./{runtime}"}}}}"#),
+            format!(r#"{{"./*":{{"import":"./dist/*{}"}}}}"#, &runtime[5..]),
+        ] {
+            let path = if exports.contains("dist/") {
+                format!("dist/{declaration}")
+            } else {
+                declaration.to_owned()
+            };
+            let manifest = format!(r#"{{"name":"beacon","version":"1.0.0","exports":{exports}}}"#);
+            let found = analyze(
+                &manifest,
+                &[(
+                    &path,
+                    "export {}; declare module 'beacon/sub' { interface X {} }",
+                )],
+            );
+            assert_eq!(
+                public(&found, &["beacon/sub", "X"], &path),
+                Some(true),
+                "{manifest}"
+            );
+        }
+    }
+}
+
+#[test]
+fn augmentation_1715_export_substitution_uses_extension_order() {
+    let found = analyze(
+        r#"{"name":"beacon","version":"1.0.0","exports":{".":{"import":"./entry.js"}}}"#,
+        &[
+            (
+                "entry.ts",
+                "export {}; declare module 'beacon/sub' { interface First {} }",
+            ),
+            (
+                "entry.tsx",
+                "export {}; declare module 'beacon/sub' { interface Second {} }",
+            ),
+            (
+                "entry.d.ts",
+                "export {}; declare module 'beacon/sub' { interface Third {} }",
+            ),
+        ],
+    );
+    assert_eq!(
+        public(&found, &["beacon/sub", "First"], "entry.ts"),
+        Some(true)
+    );
+    assert_eq!(
+        public(&found, &["beacon/sub", "Second"], "entry.tsx"),
+        Some(false)
+    );
+    assert_eq!(
+        public(&found, &["beacon/sub", "Third"], "entry.d.ts"),
+        Some(false)
+    );
+}
+
+#[test]
+fn augmentation_1715_types_versions_missing_target_tries_later_pattern() {
+    let found = analyze(
+        r#"{"name":"beacon","version":"1.0.0","exports":"./modern.d.ts","typesVersions":{"*":{"feature/*":["missing.d.ts","legacy/*.d.ts"]}}}"#,
+        &[
+            ("modern.d.ts", "export {};"),
+            (
+                "legacy/sub.d.ts",
+                "export {}; declare module 'beacon/sub' { interface X {} }",
+            ),
+        ],
+    );
+    assert_eq!(
+        public(&found, &["beacon/sub", "X"], "legacy/sub.d.ts"),
+        Some(true)
+    );
+}
+
+#[test]
 fn augmentation_1715_reference_paths_require_leading_comments() {
     for source in [
         "export {};\n/// <reference path=\"augmentation.d.ts\" />\n",
