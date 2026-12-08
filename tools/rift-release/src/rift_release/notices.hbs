@@ -1,0 +1,16 @@
+# Third-party notices
+
+The Rift executable includes the crates listed below. Each section gives one license text and
+the crates distributed under it, with the repository where their source is available.
+{{#each licenses}}
+
+## {{name}}
+
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}{{#if crate.repository}}: {{crate.repository}}{{/if}}
+{{/each}}
+
+````text
+{{{text}}}
+````
+{{/each}}

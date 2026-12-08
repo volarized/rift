@@ -2,7 +2,7 @@
 name = "rift-release"
 version = "0.0.1"
 description = "Rift release validation and packaging tools"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "MIT"
 dependencies = ["typer>=0.20.0,<1"]
 
