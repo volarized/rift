@@ -357,9 +357,26 @@ impl DatabaseThread {
             self.queue_refused.store(false, Ordering::Relaxed);
         }
         sent.map_err(|_| worker_error("SQLite worker stopped before accepting operation"))?;
-        response
-            .await
-            .map_err(|_| worker_error("SQLite worker stopped before returning operation"))?
+        self.reply(response).await
+    }
+
+    /// Waits for the reply to a command the queue accepted, or for the worker to stop.
+    ///
+    /// A command whose queue slot was taken just before the worker stopped can land in the
+    /// queue after the worker dropped its pending commands. Its reply sender then stays in
+    /// the closed queue for as long as any sender of the queue lives, so the reply alone
+    /// would never answer. The wait therefore also ends when the queue closes, and a reply
+    /// the worker sent before it stopped still wins.
+    async fn reply<Output>(
+        &self,
+        mut response: oneshot::Receiver<Result<Output, toasty_core::Error>>,
+    ) -> Result<Output, toasty_core::Error> {
+        let stopped = || worker_error("SQLite worker stopped before returning operation");
+        tokio::select! {
+            biased;
+            reply = &mut response => reply.map_err(|_| stopped())?,
+            () = self.sender.closed() => response.try_recv().map_err(|_| stopped())?,
+        }
     }
 
     /// Reports `sqlite.queue.length`, the commands sent to the worker and not yet received,
@@ -1447,6 +1464,55 @@ mod tests {
             error.to_string().contains("test SQLite worker panic"),
             "shutdown error must preserve worker panic payload: {error}"
         );
+    }
+
+    /// A command whose queue slot was taken before the worker stopped lands in the closed
+    /// queue after the worker dropped its pending commands, and its reply sender stays there
+    /// while the actor lives. The wait for that reply ends once the worker stopped.
+    #[tokio::test]
+    async fn a_reply_wait_ends_when_the_worker_stops_after_the_command_took_its_slot() {
+        let directory = tempfile::tempdir().expect("fixture directory must open");
+        let (exited, has_exited) = oneshot::channel();
+        let actor = DatabaseThread::spawn(
+            DatabaseName::Index,
+            Arc::new(Sqlite::open(directory.path().join("db"))),
+            2,
+            Duration::from_secs(1),
+            Some(Arc::new(ExitSignal(Some(exited)))),
+        )
+        .await
+        .expect("SQLite worker must start");
+        let (holding, release) = actor
+            .hold_for_test()
+            .await
+            .expect("hold command must queue");
+        holding.await.expect("worker must hold");
+        actor
+            .sender
+            .send(Command::Panic)
+            .await
+            .expect("panic command must queue behind the hold");
+        let slot = actor
+            .sender
+            .reserve()
+            .await
+            .expect("the last queue slot must open");
+        release.send(()).expect("worker must resume");
+        has_exited
+            .await
+            .expect("panicked worker must drop its owner");
+        let (reply, response) = oneshot::channel();
+        slot.send(Command::Open {
+            context: ConnectContext::default(),
+            reply,
+        });
+
+        let answer = tokio::time::timeout(Duration::from_secs(10), actor.reply(response))
+            .await
+            .expect("the reply wait must end once the worker stopped");
+
+        let error = answer.expect_err("a stopped worker returns no connection");
+        assert!(std::error::Error::source(&error).is_some());
     }
 
     /// Sends on the held channel when the worker thread drops it as it ends.
