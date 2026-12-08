@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{AssembleOptions, BlockingExecutor, RiftMcp, absolute_root};
 use crate::index_management::{
-    IndexCounts, IndexProgress, SyncMode, SyncResult, accept_revisions, unavailable,
+    IndexCounts, IndexProgress, SyncMode, SyncResult, SyncWarning, accept_revisions, sync_warnings,
+    unavailable,
 };
 use crate::validation::{
     IndexState, LexicalCommitState, LexicalLane, LexicalWrite, PublishedWorkspace,
@@ -86,7 +87,7 @@ pub(crate) async fn sync_workspace(
     mode: SyncMode,
     max_revisions: u64,
     progress: &(impl Fn(IndexProgress) + Sync),
-) -> Result<(IndexCounts, u64), RiftError> {
+) -> Result<(IndexCounts, u64, Vec<SyncWarning>), RiftError> {
     let mut assembled = RiftMcp::assemble_with_executor(
         absolute_root(root)?,
         WorkspaceIndexLimits::default(),
@@ -138,7 +139,11 @@ pub(crate) async fn sync_workspace(
         &report,
     )
     .await?;
-    Ok((IndexCounts::capture(&published.reads), pages))
+    Ok((
+        IndexCounts::capture(&published.reads),
+        pages,
+        sync_warnings(&published.reads),
+    ))
 }
 
 impl RiftMcp {
@@ -199,6 +204,7 @@ impl RiftMcp {
             counts: IndexCounts::capture(&published.reads),
             revisions_written: revisions?,
             pages,
+            warnings: sync_warnings(&published.reads),
         })
     }
 

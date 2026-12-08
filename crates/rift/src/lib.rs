@@ -157,6 +157,9 @@ impl Cli {
                         },
                 },
             ) => StderrAudience::ServerLog,
+            Some(CliCommand::Index {
+                command: index::IndexCommand::Sync { .. },
+            }) => StderrAudience::StatusBlock,
             _ => StderrAudience::Command,
         }
     }
@@ -259,7 +262,8 @@ pub async fn run_process() -> ExitCode {
     let logs = serves.then(|| rift_mcp::logs_configuration(&logs_root(&cli, Path::new("."))));
     let mut tracing_builder = tracing_builder(serves, cli.stderr_audience(), logs.as_ref())
         .stderr_color(output.stderr.color)
-        .stderr_verbose(cli.verbose);
+        .stderr_verbose(cli.verbose)
+        .stderr_writer(style::RecordStderr::new);
     if cli.reads_counters() {
         tracing_builder = tracing_builder.readings();
     }

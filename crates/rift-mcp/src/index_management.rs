@@ -165,6 +165,74 @@ impl IndexCounts {
     }
 }
 
+/// What one sync warns about a file it read.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncWarningKind {
+    /// The file answers no read: it breached a bound, is not UTF-8, or holds a NUL byte.
+    LeftOut,
+    /// The file is held as text its syntax provider did not parse.
+    HeldUnparsed,
+    /// The file exceeds `search.text.max_chunk` and was indexed in chunks.
+    Chunked,
+}
+
+impl SyncWarningKind {
+    /// What an operator does about a file of this kind; the log record of a chunked file
+    /// carries the same advice.
+    #[must_use]
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::LeftOut => {
+                "exclude the files in [source], or raise the bound that left them out, to index \
+                 them"
+            }
+            Self::HeldUnparsed => {
+                "the files answer text search alone; raise [providers.syntax] max_file to parse them"
+            }
+            Self::Chunked => crate::validation::CHUNKED_FILE_HINT,
+        }
+    }
+}
+
+/// The files one sync warns about under one kind, in project-path order.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub struct SyncWarning {
+    /// What the sync warns about these files.
+    pub kind: SyncWarningKind,
+    /// Project-relative paths of the files.
+    pub paths: Vec<String>,
+}
+
+/// The warnings a publication holds about the files it read, one entry per kind that
+/// names at least one file.
+pub(crate) fn sync_warnings(reads: &rift_server::ReadService) -> Vec<SyncWarning> {
+    let mut grouped = std::collections::BTreeMap::<SyncWarningKind, Vec<String>>::new();
+    for warning in reads.workspace_index().warnings() {
+        let kind = if warning.holds_text() {
+            SyncWarningKind::HeldUnparsed
+        } else {
+            SyncWarningKind::LeftOut
+        };
+        grouped
+            .entry(kind)
+            .or_default()
+            .push(warning.path().as_str().to_owned());
+    }
+    for (path, _) in reads.chunked_text_files() {
+        grouped
+            .entry(SyncWarningKind::Chunked)
+            .or_default()
+            .push(path.as_str().to_owned());
+    }
+    grouped
+        .into_iter()
+        .map(|(kind, paths)| SyncWarning { kind, paths })
+        .collect()
+}
+
 /// What a completed sync published.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncResult {
@@ -174,6 +242,8 @@ pub struct SyncResult {
     pub revisions_written: usize,
     /// Documentation pages the publication holds.
     pub pages: u64,
+    /// The files the publication left out, held unparsed, or split into chunks.
+    pub warnings: Vec<SyncWarning>,
 }
 
 /// Builds the workspace index and analyzes the selected Git revisions in one pass.
@@ -235,7 +305,7 @@ pub async fn sync(
     let index_shutdown = storage.database().shutdown(deadline).await;
     let logs_shutdown = crate::http::close_logs(Some(&*storage.logs()), deadline).await;
     drop(storage);
-    let (counts, pages) = counts?;
+    let (counts, pages, warnings) = counts?;
     index_shutdown.and(logs_shutdown)?;
     let revisions_written =
         revisions_written.map_err(|error| unavailable("sync index history", error))??;
@@ -244,6 +314,7 @@ pub async fn sync(
         counts,
         revisions_written,
         pages,
+        warnings,
     })
 }
 

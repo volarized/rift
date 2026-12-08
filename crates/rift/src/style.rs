@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use anstyle::{AnsiColor, Style};
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle, TermLike};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle, TermLike};
 
 /// Redraw interval of a spinner standing for a running stage.
 pub(crate) const SPINNER_TICK: std::time::Duration = std::time::Duration::from_millis(80);
@@ -745,6 +745,52 @@ pub(crate) fn running_style() -> ProgressStyle {
 /// The style of a finished status line: the message alone, cut to the width.
 pub(crate) fn finished_style() -> ProgressStyle {
     ProgressStyle::with_template("{wide_msg}").unwrap_or_else(|_| ProgressStyle::default_spinner())
+}
+
+/// The status block drawn on stderr now, if any: stderr records print through its
+/// [`MultiProgress::suspend`] so they land above the block instead of inside it.
+static STATUS_BLOCK: Mutex<Option<MultiProgress>> = Mutex::new(None);
+
+/// Routes stderr records around `block` until [`end_status_block`].
+pub(crate) fn begin_status_block(block: &MultiProgress) {
+    *STATUS_BLOCK.lock().unwrap_or_else(PoisonError::into_inner) = Some(block.clone());
+}
+
+/// Writes stderr records straight to the stream again and lets the block's terminal drop.
+pub(crate) fn end_status_block() {
+    STATUS_BLOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+}
+
+/// The process's standard error for log records: each record, written with one
+/// `write_all`, clears the drawn status block, prints, and redraws the block below it.
+pub(crate) struct RecordStderr;
+
+impl RecordStderr {
+    /// The writer the tracing runtime takes once per record.
+    pub(crate) const fn new() -> Self {
+        Self
+    }
+}
+
+impl io::Write for RecordStderr {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let block = STATUS_BLOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match block {
+            Some(block) => block.suspend(|| io::stderr().write_all(bytes))?,
+            None => io::stderr().write_all(bytes)?,
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stderr().flush()
+    }
 }
 
 /// The draw target of status lines on stderr, refreshed at most 20 times a second.

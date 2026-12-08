@@ -716,3 +716,94 @@ fn compact_all_covers_every_served_index_and_keeps_going_past_a_failure() -> Tes
     );
     Ok(())
 }
+
+/// A sync that leaves files out and splits a file into chunks keeps its warnings off the
+/// stage lines: no raw log record prints, and after the last stage line each kind prints
+/// as one group with its count, five paths and the rest counted, and its hint.
+#[test]
+fn sync_warnings_print_below_the_stage_lines_grouped_by_kind() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    git(root.path(), &["init", "-q"])?;
+    std::fs::write(
+        root.path().join("rift.toml"),
+        "[search.text]\nmax_chunk = \"1kb\"\n",
+    )?;
+    std::fs::write(root.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+    for number in 0..7 {
+        std::fs::write(
+            root.path().join(format!("blob{number}.rs")),
+            b"pub fn held() {}\n\0\0\0\n",
+        )?;
+    }
+    std::fs::write(
+        root.path().join("GUIDE.md"),
+        "Lights the beacon before the caller runs.\n".repeat(200),
+    )?;
+    git(root.path(), &["add", "."])?;
+    git(root.path(), &["commit", "-qm", "add source"])?;
+
+    let piped = rift(root.path(), home.path(), &["index", "sync"])?;
+    assert!(piped.status.success(), "{piped:?}");
+    let stderr = String::from_utf8(piped.stderr)?;
+    assert!(
+        !stderr.contains("WARN"),
+        "no raw log record reaches the terminal: {stderr}"
+    );
+    let lines: Vec<&str> = stderr.lines().collect();
+    let last_stage = lines
+        .iter()
+        .rposition(|line| line.starts_with("[rift]["))
+        .expect("stage lines print");
+    let left_out = lines
+        .iter()
+        .position(|line| line.contains("7 files left out of the index"))
+        .unwrap_or_else(|| panic!("left-out group: {stderr}"));
+    let chunked = lines
+        .iter()
+        .position(|line| line.contains("1 file past search.text.max_chunk"))
+        .unwrap_or_else(|| panic!("chunked group: {stderr}"));
+    assert!(last_stage < left_out && left_out < chunked, "{stderr}");
+    let group = &lines[left_out + 1..chunked];
+    assert_eq!(
+        group.iter().filter(|line| line.contains("blob")).count(),
+        5,
+        "{stderr}"
+    );
+    assert!(
+        group.iter().any(|line| line.contains("and 2 more")),
+        "{stderr}"
+    );
+    assert!(
+        group
+            .iter()
+            .any(|line| line.contains("exclude the files in [source]"))
+    );
+    assert!(
+        lines[chunked + 1..]
+            .iter()
+            .any(|line| line.contains("GUIDE.md")),
+        "{stderr}"
+    );
+    assert!(
+        lines[chunked + 1..]
+            .iter()
+            .any(|line| line.contains("increase search.text.max_chunk")),
+        "{stderr}"
+    );
+
+    let synced = json(&rift(
+        root.path(),
+        home.path(),
+        &["index", "sync", "--json"],
+    )?)?;
+    assert_eq!(synced["warnings"][0]["kind"], "left_out", "{synced}");
+    assert_eq!(
+        synced["warnings"][0]["paths"].as_array().map(Vec::len),
+        Some(7),
+        "{synced}"
+    );
+    assert_eq!(synced["warnings"][1]["kind"], "chunked", "{synced}");
+    assert_eq!(synced["warnings"][1]["paths"][0], "GUIDE.md", "{synced}");
+    Ok(())
+}

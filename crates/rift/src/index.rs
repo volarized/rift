@@ -5,9 +5,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use indicatif::{MultiProgress, ProgressBar};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rift_error::{RiftError, errors};
-use rift_mcp::index_management::{self, IndexInfo, IndexProgress, SyncMode};
+use rift_mcp::index_management::{
+    self, IndexInfo, IndexProgress, SyncMode, SyncWarning, SyncWarningKind,
+};
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_protocol::lock::{
     IndexCompactStep, IndexJobState, IndexPhase, IndexSyncMode, IndexSyncRequest, IndexSyncStatus,
@@ -17,7 +19,8 @@ use rift_tracing::Readings;
 
 use crate::style::{
     Format, Glyph, Output, OutputStyle, Report, Role, SPINNER_TICK, StatusLine, Stream, Table,
-    Verbosity, finished_style, log_prefix, running_style, size, status_target, thousands,
+    Verbosity, begin_status_block, end_status_block, finished_style, log_prefix, running_style,
+    size, status_target, thousands,
 };
 
 mod each;
@@ -94,6 +97,9 @@ pub(super) enum IndexOutcome {
         edges: u64,
         pages: u64,
         revisions: u64,
+        /// The files the sync left out, held unparsed, or split into chunks, by kind.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<SyncWarning>,
         #[serde(skip)]
         elapsed: Duration,
     },
@@ -234,6 +240,9 @@ pub(super) enum SyncOutcome {
         edges: u64,
         pages: u64,
         revisions: u64,
+        /// The files the sync left out, held unparsed, or split into chunks, by kind.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<SyncWarning>,
         #[serde(skip)]
         elapsed: Duration,
     },
@@ -252,12 +261,14 @@ impl From<SyncOutcome> for IndexOutcome {
                 edges,
                 pages,
                 revisions,
+                warnings,
                 elapsed,
             } => Self::Synced {
                 symbols,
                 edges,
                 pages,
                 revisions,
+                warnings,
                 elapsed,
             },
             SyncOutcome::Launched { pid, served } => Self::Launched { pid, served },
@@ -530,11 +541,14 @@ async fn sync_index(
     let result = result.map_err(|error| served_refusal(root, error))?;
     let revisions = u64::try_from(result.revisions_written).unwrap_or(u64::MAX);
     let pages = progress.finish();
+    drop(progress);
+    warn(output, &result.warnings);
     Ok(SyncOutcome::Synced {
         symbols: result.counts.symbols,
         edges: result.counts.edges,
         pages,
         revisions,
+        warnings: result.warnings,
         elapsed: started.elapsed(),
     })
 }
@@ -837,6 +851,7 @@ async fn served_sync(
         edges: ended.edges,
         pages,
         revisions: ended.revisions,
+        warnings: Vec::new(),
         elapsed: started.elapsed(),
     })
 }
@@ -1008,6 +1023,7 @@ impl SyncProgress {
         ];
         let drawn = (shows && output.stderr.redraw).then(|| {
             let terminal = MultiProgress::with_draw_target(status_target());
+            begin_status_block(&terminal);
             let bars = Stage::ALL.map(|stage| {
                 let bar = terminal.add(
                     ProgressBar::new_spinner()
@@ -1141,6 +1157,65 @@ impl SyncProgress {
         self.advance(Stage::History, StageState::Finished);
         self.counts().pages
     }
+}
+
+impl Drop for SyncProgress {
+    /// Hands stderr records back to the plain stream, so the block's own terminal drops
+    /// with it and ends its last line.
+    fn drop(&mut self) {
+        if self.drawn.is_some() {
+            end_status_block();
+        }
+    }
+}
+
+/// Prints `warnings` on stderr below the ended block, one group per kind, where the stage
+/// lines print.
+fn warn(output: &Output, warnings: &[SyncWarning]) {
+    let shows =
+        output.stderr.format == Format::Human && output.stderr.verbosity != Verbosity::Quiet;
+    if shows && !warnings.is_empty() {
+        output.write(Stream::Stderr, &warning_lines(warnings));
+    }
+}
+
+/// Paths one warning group names before it counts the rest.
+const WARNED_PATHS_MAX: usize = 5;
+
+/// The lines of `warnings`: per kind, a count, up to [`WARNED_PATHS_MAX`] paths and a count
+/// of the rest, then the kind's hint.
+fn warning_lines(warnings: &[SyncWarning]) -> Vec<StatusLine> {
+    let mut lines = Vec::new();
+    for warning in warnings {
+        let count = u64::try_from(warning.paths.len()).unwrap_or(u64::MAX);
+        let (one, many) = match warning.kind {
+            SyncWarningKind::LeftOut => {
+                ("file left out of the index", "files left out of the index")
+            }
+            SyncWarningKind::HeldUnparsed => (
+                "file held unparsed in the index",
+                "files held unparsed in the index",
+            ),
+            SyncWarningKind::Chunked => (
+                "file past search.text.max_chunk, indexed in chunks",
+                "files past search.text.max_chunk, indexed in chunks",
+            ),
+        };
+        lines.push(StatusLine::new(Glyph::Warn).value(counted(count, one, many)));
+        for path in warning.paths.iter().take(WARNED_PATHS_MAX) {
+            lines.push(StatusLine::bare().plain("   ").value(path.clone()));
+        }
+        let rest = warning.paths.len().saturating_sub(WARNED_PATHS_MAX);
+        if rest > 0 {
+            lines.push(
+                StatusLine::bare()
+                    .plain("   ")
+                    .styled(Role::Muted, format!("and {} more", thousands(rest as u64))),
+            );
+        }
+        lines.push(StatusLine::new(Glyph::Hint).text(warning.kind.hint()));
+    }
+    lines
 }
 
 /// A count and its noun, singular for one.
@@ -1781,6 +1856,7 @@ mod tests {
             edges: 40_112,
             pages: 212,
             revisions: 1,
+            warnings: Vec::new(),
             elapsed: std::time::Duration::from_millis(12_400),
         };
         assert_eq!(
