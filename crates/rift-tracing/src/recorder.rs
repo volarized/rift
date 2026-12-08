@@ -68,6 +68,8 @@ static TEST_METERS: OnceLock<()> = OnceLock::new();
 static TEST_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static TEST_SHUTDOWN_HOOK: OnceLock<bool> = OnceLock::new();
 const TEST_EXPORTS_MAX: usize = 512;
+/// A hang guard for test exports, independent of the application's exit budget.
+pub(crate) const TEST_EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 static UNSCOPED_EXPORT_SHUTDOWN_SUCCEEDED: AtomicBool = AtomicBool::new(false);
 
@@ -197,7 +199,7 @@ fn shutdown_test_exports() -> Result<(), ExportShutdownError> {
     }
     // libtest's process-exit hook is synchronous; all exporter work remains async.
     runtime.block_on(async move {
-        let deadline = tokio::time::Instant::now() + crate::OTLP_SHUTDOWN_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + TEST_EXPORT_TIMEOUT;
         let mut tasks = tokio::task::JoinSet::new();
         for export in exports {
             tasks.spawn(async move { export.shutdown(deadline).await });

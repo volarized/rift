@@ -874,17 +874,15 @@ def reuse_archive(
     if not cargo_metadata.is_file() or not binaries_metadata.is_file():
         raise ValueError("Nextest archive metadata is missing after discovery")
     if llvm_cov:
-        from rift_dev.suites import parse_coverage_environment
+        from rift_dev.suites import coverage_isolation, parse_coverage_environment
 
+        isolation = coverage_isolation(directory)
         coverage = (
             CargoCommand("llvm-cov", "show-env", "--sh")
             .with_environment(command.environment() or os.environ)
-            .with_env(CARGO_TARGET_DIR=str(directory))
+            .with_env(**isolation)
         )
-        command.with_env(
-            **parse_coverage_environment(coverage.output()),
-            CARGO_TARGET_DIR=str(directory),
-        )
+        command.with_env(**(parse_coverage_environment(coverage.output()) | isolation))
     command.arguments = ["nextest", "run", *retained]
     append_options(
         command,
@@ -908,17 +906,20 @@ def prepare(command: Command, directory: Path) -> tuple[dict[str, Outcome], Path
     if source.get("OTEL_SDK_DISABLED", "").lower() == "true":
         raise ValueError("appliance collection requires OTEL_SDK_DISABLED=false")
     llvm_cov = command.arguments[:2] == ["llvm-cov", "nextest"]
+    # Lazy: `suites` imports this module.
+    from rift_dev.suites import (
+        coverage_directory,
+        coverage_isolation,
+        parse_coverage_environment,
+    )
+
     archived = any(a.partition("=")[0] == "--archive-file" for a in listing)
     archive_directory: Path | None = None
     if archived:
         # Discovery and execution use the same extracted archive. Coverage keeps
         # its configured directory; plain Nextest keeps this invocation's archive.
         target = (
-            source.get(
-                "CARGO_LLVM_COV_TARGET_DIR", str(REPOSITORY / "target/llvm-cov-target")
-            )
-            if llvm_cov
-            else str(directory / "archive")
+            str(coverage_directory(source)) if llvm_cov else str(directory / "archive")
         )
         retained: list[str] = []
         index = 0
@@ -943,26 +944,20 @@ def prepare(command: Command, directory: Path) -> tuple[dict[str, Outcome], Path
             archive_directory = command.directory / archive_directory
         archive_directory.mkdir(parents=True, exist_ok=True)
         if llvm_cov:
-            command.with_env(CARGO_LLVM_COV_TARGET_DIR=str(archive_directory))
+            command.with_env(**coverage_isolation(archive_directory))
         arguments = retained
         command.arguments = [*command.arguments[:2], *arguments]
         listing = list_arguments(arguments)
     if llvm_cov and not archived:
         # show-env is cargo-llvm-cov's supported custom-workflow interface. One
         # instrumented build supplies discovery, execution, and the later report.
-        from rift_dev.suites import parse_coverage_environment
-
-        target = source.get(
-            "CARGO_LLVM_COV_TARGET_DIR", str(REPOSITORY / "target/llvm-cov-target")
-        )
+        isolation = coverage_isolation(coverage_directory(source))
         coverage = (
             CargoCommand("llvm-cov", "show-env", "--sh")
             .with_environment(source)
-            .with_env(CARGO_TARGET_DIR=target)
+            .with_env(**isolation)
         )
-        command.with_env(
-            **parse_coverage_environment(coverage.output()), CARGO_TARGET_DIR=target
-        )
+        command.with_env(**(parse_coverage_environment(coverage.output()) | isolation))
         command.arguments = [
             "nextest",
             "run",

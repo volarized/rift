@@ -443,21 +443,29 @@ fn unscoped_child_status(
 
 fn unscoped_child(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
     let status = unscoped_child_status(mode)?;
-    // XFAIL: https://github.com/volarized/rift/issues/585
-    // The original Windows arm64 plain-child 101 had no retained child stderr.
-    if cfg!(all(windows, target_arch = "aarch64")) && mode == "plain" && status.code() == Some(101)
-    {
-        eprintln!(
-            "XFAIL https://github.com/volarized/rift/issues/585: child mode {mode} exited with {status}; child stderr is retained"
-        );
-    } else {
-        assert!(status.success(), "child mode {mode} exited with {status}");
-    }
+    assert!(status.success(), "child mode {mode} exited with {status}");
     Ok(())
 }
 
 #[test]
 fn a_test_with_no_recorder_exports_from_sync_async_and_unwinding_contexts() -> TestResult {
+    if crate::test_collector::run(
+        "recorder::tests::a_test_with_no_recorder_exports_from_sync_async_and_unwinding_contexts",
+        &[
+            "/v1/logs",
+            "/v1/traces",
+            "/v1/metrics",
+            "plain.thread",
+            "current-thread",
+            "multi-thread",
+            "unwind",
+            "scoped.before",
+            "scoped.after",
+            "no-shutdown",
+        ],
+    ) {
+        return Ok(());
+    }
     for mode in [
         "plain",
         "current-thread",

@@ -7,12 +7,20 @@ use std::time::Duration;
 
 use rift_tracing::{StderrAudience, TracingRuntime};
 
+mod support;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// The second install returns [`rift_tracing::InstallError`] instead of panicking, and
 /// the first installation keeps receiving every record.
 #[test]
 fn a_second_install_is_refused_and_the_first_keeps_its_records() -> TestResult {
+    if support::run(
+        "a_second_install_is_refused_and_the_first_keeps_its_records",
+        &["recorded after the refused install"],
+    ) {
+        return Ok(());
+    }
     let (first, drain) = TracingRuntime::builder(StderrAudience::ServerLog)
         .capture("trace")
         .stall_delay(Duration::from_secs(1))
@@ -65,21 +73,7 @@ fn a_second_install_is_refused_and_the_first_keeps_its_records() -> TestResult {
     let shutdown = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(first.shutdown());
-    // XFAIL: https://github.com/volarized/rift/issues/585
-    // Keep the recorded platform, error, and stop-stage fields together.
-    if cfg!(all(windows, target_arch = "aarch64"))
-        && matches!(shutdown, Err(rift_tracing::ExportShutdownError::TimedOut))
-        && drain.queued_records().iter().any(|record| {
-            record.message() == "stop stage ended"
-                && record.fields().contains("\"stage\":\"otlp export\"")
-                && record.fields().contains("\"outcome\":\"timeout\"")
-                && record.fields().contains("\"remaining\":\"0ns\"")
-        })
-    {
-        eprintln!("XFAIL https://github.com/volarized/rift/issues/585: {shutdown:?}");
-    } else {
-        shutdown?;
-    }
+        .block_on(first.shutdown_for_test());
+    shutdown?;
     Ok(())
 }
