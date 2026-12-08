@@ -464,11 +464,15 @@ fn info_reads_the_project_that_holds_the_current_folder() -> TestResult {
         rows(&root.join("sub"), &["index", "info", "--json"])?,
         current
     );
-    let all = rows(
+    let projects = rows(
         &root.join("sub"),
         &["index", "info", "--projects", "--json"],
     )?;
-    assert_eq!(all.first(), Some(&(path(&root), None, Some(5))), "{all:?}");
+    assert_eq!(
+        projects.first(),
+        Some(&(path(&root), None, Some(5))),
+        "{projects:?}"
+    );
     assert_eq!(
         rows(&alpha.join("inner"), &["index", "info", "--json"])?,
         [(path(&alpha), None, Some(7))]
@@ -604,15 +608,15 @@ fn sync_projects_covers_every_registered_project_and_profile_and_sums_them() -> 
         "the root alone syncs"
     );
 
-    let all = json(&rift(
+    let projects = json(&rift(
         root,
         home.path(),
         &["index", "sync", "--projects", "--json"],
     )?)?;
-    assert_eq!(all["command"], "index sync");
-    assert_eq!(all["outcome"], "synced_all", "{all}");
+    assert_eq!(projects["command"], "index sync");
+    assert_eq!(projects["outcome"], "synced_projects", "{projects}");
     assert_eq!(
-        synced_scopes(&all),
+        synced_scopes(&projects),
         [
             (None, None, "synced"),
             (None, Some("dev"), "synced"),
@@ -620,19 +624,26 @@ fn sync_projects_covers_every_registered_project_and_profile_and_sums_them() -> 
             (Some("beta"), None, "synced"),
             (Some("beta"), Some("dev"), "synced"),
         ],
-        "{all}"
+        "{projects}"
     );
     for total in ["symbols", "edges", "pages", "revisions"] {
-        let summed: u64 = all["indexes"]
+        let summed: u64 = projects["indexes"]
             .as_array()
             .ok_or("indexes")?
             .iter()
             .map(|index| index[total].as_u64().unwrap_or_default())
             .sum();
-        assert_eq!(all[total].as_u64(), Some(summed), "{total}: {all}");
+        assert_eq!(
+            projects[total].as_u64(),
+            Some(summed),
+            "{total}: {projects}"
+        );
     }
-    assert!(all["symbols"].as_u64().unwrap_or_default() >= 10, "{all}");
-    assert_eq!(all["failed"], 0, "{all}");
+    assert!(
+        projects["symbols"].as_u64().unwrap_or_default() >= 10,
+        "{projects}"
+    );
+    assert_eq!(projects["failed"], 0, "{projects}");
 
     let piped = rift(root, home.path(), &["index", "sync", "--projects"])?;
     assert!(piped.status.success(), "{piped:?}");
@@ -747,13 +758,13 @@ fn compact_projects_covers_every_served_index_and_keeps_going_past_a_failure() -
     let own = json(&rift(root, home.path(), &["index", "compact", "--json"])?)?;
     assert_eq!(own["outcome"], "compacted", "{own}");
 
-    let all = json(&rift(
+    let projects = json(&rift(
         root,
         home.path(),
         &["index", "compact", "--projects", "--json"],
     )?)?;
-    assert_eq!(all["command"], "index compact");
-    assert_eq!(all["outcome"], "compacted_all", "{all}");
+    assert_eq!(projects["command"], "index compact");
+    assert_eq!(projects["outcome"], "compacted_projects", "{projects}");
     let compacted = [
         (None, None, "compacted"),
         (None, Some("dev"), "compacted"),
@@ -761,14 +772,18 @@ fn compact_projects_covers_every_served_index_and_keeps_going_past_a_failure() -
         (Some("beta"), None, "compacted"),
         (Some("beta"), Some("dev"), "compacted"),
     ];
-    assert_eq!(synced_scopes(&all), compacted, "{all}");
-    let before: u64 = all["indexes"]
+    assert_eq!(synced_scopes(&projects), compacted, "{projects}");
+    let before: u64 = projects["indexes"]
         .as_array()
         .ok_or("indexes")?
         .iter()
         .map(|index| index["bytes_before"].as_u64().unwrap_or_default())
         .sum();
-    assert_eq!(all["bytes_before"].as_u64(), Some(before), "{all}");
+    assert_eq!(
+        projects["bytes_before"].as_u64(),
+        Some(before),
+        "{projects}"
+    );
 
     std::fs::remove_dir_all(root.join("alpha").join(".rift"))?;
     std::fs::write(root.join("alpha").join(".rift"), "not a folder")?;

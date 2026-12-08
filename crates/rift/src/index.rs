@@ -142,9 +142,9 @@ pub(super) enum IndexOutcome {
     /// Sizes, totals, and sync status of the listed project folders' indexes.
     Info(InfoReport),
     /// A sync of the current project and every index it serves, one entry per index.
-    SyncedAll(SyncReport),
+    SyncedProjects(SyncReport),
     /// A compaction of the current project and every index it serves, one entry per index.
-    CompactedAll(CompactReport),
+    CompactedProjects(CompactReport),
     /// A prune of the current project and every index it serves, one entry per index.
     PrunedAll(PruneReport),
 }
@@ -578,9 +578,9 @@ pub(super) async fn run(
                     .map(IndexOutcome::from);
             }
             if background {
-                return launch_all(mode, max_revisions).await;
+                return launch_projects(mode, max_revisions).await;
             }
-            sync_all(mode, max_revisions, output, readings).await
+            sync_projects(mode, max_revisions, output, readings).await
         }
         IndexCommand::Prune { all, revisions } => {
             if !all {
@@ -615,7 +615,7 @@ pub(super) async fn run(
             })
             .await?;
             let failure = each::incomplete(IndexOperation::Compact, &entries);
-            let outcome = IndexOutcome::CompactedAll(CompactReport::read(entries));
+            let outcome = IndexOutcome::CompactedProjects(CompactReport::read(entries));
             if let Some(failure) = failure {
                 output.report(IndexOperation::Compact.command(), &outcome);
                 return Err(failure);
@@ -686,7 +686,7 @@ async fn sync_index(
 /// Syncs the current project and every index it serves, one after another so one sync
 /// holds memory at a time. A failed index leaves the others to sync; the outcome is
 /// printed whole before the error that names each failed index.
-async fn sync_all(
+async fn sync_projects(
     mode: SyncMode,
     max_revisions: u64,
     output: &Output,
@@ -706,7 +706,7 @@ async fn sync_all(
     })
     .await?;
     let failure = each::incomplete(IndexOperation::Sync, &entries);
-    let outcome = IndexOutcome::SyncedAll(SyncReport::read(entries, started.elapsed()));
+    let outcome = IndexOutcome::SyncedProjects(SyncReport::read(entries, started.elapsed()));
     if let Some(failure) = failure {
         output.report(IndexOperation::Sync.command(), &outcome);
         return Err(failure);
@@ -716,7 +716,7 @@ async fn sync_all(
 
 /// Starts one detached process that runs `rift index sync --projects`, so the indexes sync one
 /// after another rather than all at once.
-async fn launch_all(mode: SyncMode, max_revisions: u64) -> Result<IndexOutcome, RiftError> {
+async fn launch_projects(mode: SyncMode, max_revisions: u64) -> Result<IndexOutcome, RiftError> {
     let root = project_root(Path::new("."));
     super::update::run_blocking(move || {
         index_management::spawn_sync(&root, mode, max_revisions, true)
@@ -1534,8 +1534,8 @@ impl Report for IndexOutcome {
                 vec![reclaimed(line, *bytes_before, *bytes_after)]
             }
             Self::Info(info) => info_lines(info, style),
-            Self::SyncedAll(report) => report.lines(),
-            Self::CompactedAll(report) => report.lines(),
+            Self::SyncedProjects(report) => report.lines(),
+            Self::CompactedProjects(report) => report.lines(),
             Self::PrunedAll(report) => report.lines(),
         }
     }
@@ -1567,8 +1567,8 @@ impl Report for IndexOutcome {
                 detail("bytes before", *bytes_before),
                 detail("bytes after ", *bytes_after),
             ],
-            Self::SyncedAll(report) => vec![detail("documentation pages", report.pages)],
-            Self::CompactedAll(report) => vec![
+            Self::SyncedProjects(report) => vec![detail("documentation pages", report.pages)],
+            Self::CompactedProjects(report) => vec![
                 detail("bytes before", report.bytes_before),
                 detail("bytes after ", report.bytes_after),
             ],
