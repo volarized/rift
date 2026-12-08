@@ -133,6 +133,93 @@ refused, and no target is written. `--remove` deletes only the `rift` entry.
 - a `.toml` file - the Codex `mcp_servers` shape
 - a `.yaml` file - an Omnigent server file
 
+The `rift` entry each shape receives:
+
+<Tabs items={["mcpServers", "Codex", "Zed", "OpenCode", "Omnigent"]}>
+
+<Tab value="mcpServers">
+
+`.mcp.json` for Claude Code and Copilot. VS Code reads `"type": "stdio"` to pick the transport:
+
+```json
+{
+  "mcpServers": {
+    "rift": {
+      "type": "stdio",
+      "command": "rift",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+</Tab>
+
+<Tab value="Codex">
+
+`.codex/config.toml`. The command keeps the file's other tables and its comments:
+
+```toml
+[mcp_servers.rift]
+command = "rift"
+args = ["mcp"]
+```
+
+</Tab>
+
+<Tab value="Zed">
+
+`.zed/settings.json`:
+
+```json
+{
+  "context_servers": {
+    "rift": {
+      "command": "rift",
+      "args": ["mcp"],
+      "env": {}
+    }
+  }
+}
+```
+
+</Tab>
+
+<Tab value="OpenCode">
+
+`opencode.json`:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "rift": {
+        "type": "local",
+        "command": ["rift", "mcp"]
+      }
+    }
+  }
+}
+```
+
+</Tab>
+
+<Tab value="Omnigent">
+
+`tools/mcp/rift.yaml`, the whole file:
+
+```yaml
+name: rift
+transport: stdio
+command: rift
+args:
+  - mcp
+```
+
+</Tab>
+
+</Tabs>
+
 The Zed and OpenCode configurations accept comments and trailing commas. The command reads them and
 writes the file back as plain JSON, so it does not keep the comments.
 
