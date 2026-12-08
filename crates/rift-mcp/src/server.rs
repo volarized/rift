@@ -1177,10 +1177,10 @@ fn bounded_detail(mut detail: String, bytes_max: usize) -> String {
     detail
 }
 
-/// Whether one search request reads the rows kept commits hold.
+/// Whether one search request reads the rows retained revisions hold.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HistoryRead {
-    /// The request reads kept commits after the served tree.
+    /// The request reads retained revisions after the served tree.
     Kept,
     /// The request reads the served tree alone.
     Skipped,
@@ -1201,7 +1201,7 @@ struct PhasedRanking {
     /// The document frequencies a body match scores declarations with, read beside the
     /// ranking; absent for a query carrying no term.
     file_rows: Option<FileRowFrequencies>,
-    /// Rows kept commits hold and the served tree does not, best first; empty when the
+    /// Rows retained revisions hold and the served tree does not, best first; empty when the
     /// request reads no history.
     history: Vec<rift_index::repository_generation::HistoryMatch>,
 }
@@ -3268,7 +3268,7 @@ impl RiftMcp {
                 let path = path.cloned();
                 let limit = self.fetch_limit().min(index.lexical_limits().matches_max());
                 Box::pin(self.blocking.run("repository history query", move || {
-                    // Each declaration's line and text come from the file its kept commit
+                    // Each declaration's line and text come from the file its retained revision
                     // held, read in the same snapshot.
                     view.search_history(&asked, QueryPhase::Precise, path.as_ref(), limit)?
                         .into_iter()
@@ -9229,8 +9229,8 @@ done
         .0)
     }
 
-    /// A served project whose second kept commit removed `beacon_vanished`, indexed with both
-    /// commits kept, and the id of the first commit.
+    /// A served project whose second retained revision removed `beacon_vanished`, indexed with both
+    /// revisions retained, and the id of the first commit.
     async fn removed_beacon_server(
         root: &std::path::Path,
     ) -> TestResult<(super::AssembledServer, String)> {
@@ -9269,8 +9269,8 @@ done
         Ok((assembled, base))
     }
 
-    /// A declaration a later kept commit removed answers after every current hit, marked by
-    /// the kept commit that last held it, with the line and source of that commit's file.
+    /// A declaration a later retained revision removed answers after every current hit, marked by
+    /// the retained revision that last held it, with the line and source of that commit's file.
     #[tokio::test]
     async fn a_removed_declaration_answers_after_current_hits_with_its_last_revision() -> TestResult
     {

@@ -78,6 +78,30 @@ pub struct StoreAnswer {
     pattern_bounds: PatternBounds,
     pattern_candidates: Option<PatternCandidates>,
     history: Vec<HistoryMatch>,
+    history_index: BTreeMap<DocumentIdentity, usize>,
+}
+
+/// The rows retained revisions hold and the served tree does not, looked up by identity.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HistoryRows<'a> {
+    rows: &'a [HistoryMatch],
+    by_identity: &'a BTreeMap<DocumentIdentity, usize>,
+}
+
+impl<'a> HistoryRows<'a> {
+    /// No rows, for a request that reads no history.
+    #[cfg(test)]
+    pub(crate) const EMPTY: HistoryRows<'static> = HistoryRows {
+        rows: &[],
+        by_identity: &BTreeMap::new(),
+    };
+
+    /// The row `identity` names, when the store read one.
+    fn get(self, identity: &DocumentIdentity) -> Option<&'a HistoryMatch> {
+        self.by_identity
+            .get(identity)
+            .and_then(|position| self.rows.get(*position))
+    }
 }
 
 impl StoreAnswer {
@@ -96,6 +120,7 @@ impl StoreAnswer {
             pattern_bounds: PatternBounds::default(),
             pattern_candidates: None,
             history: Vec::new(),
+            history_index: BTreeMap::new(),
         }
     }
 
@@ -120,6 +145,7 @@ impl StoreAnswer {
             pattern_bounds: PatternBounds::default(),
             pattern_candidates: None,
             history: Vec::new(),
+            history_index: BTreeMap::new(),
         }
     }
 
@@ -135,6 +161,7 @@ impl StoreAnswer {
             pattern_bounds: PatternBounds::default(),
             pattern_candidates: None,
             history: Vec::new(),
+            history_index: BTreeMap::new(),
         }
     }
 
@@ -163,18 +190,25 @@ impl StoreAnswer {
         self.file_rows.as_ref()
     }
 
-    /// The same answer, carrying the rows kept commits hold and the served tree does not,
+    /// The same answer, carrying the rows retained revisions hold and the served tree does not,
     /// best first. They rank after every row of the served tree.
     #[must_use]
     pub fn with_history(mut self, history: Vec<HistoryMatch>) -> Self {
+        self.history_index = history
+            .iter()
+            .enumerate()
+            .map(|(position, matched)| (matched.lexical().identity().clone(), position))
+            .collect();
         self.history = history;
         self
     }
 
-    /// The rows kept commits hold and the served tree does not, best first.
-    #[must_use]
-    pub fn history(&self) -> &[HistoryMatch] {
-        &self.history
+    /// The rows retained revisions hold and the served tree does not, best first.
+    pub(crate) fn history(&self) -> HistoryRows<'_> {
+        HistoryRows {
+            rows: &self.history,
+            by_identity: &self.history_index,
+        }
     }
 
     /// The history rows as one ranking input, or nothing when the store read none.
@@ -1120,8 +1154,8 @@ struct CandidateScreen<'a> {
     target: SearchParamsTarget,
     resolution: Resolution<'a>,
     documentation: Option<&'a SearchDocumentation<'a>>,
-    /// Rows kept commits hold and the served tree does not.
-    history: &'a [HistoryMatch],
+    /// Rows retained revisions hold and the served tree does not.
+    history: HistoryRows<'a>,
     /// Body matching for this request, when a file row can answer through the
     /// declarations inside it.
     body: Option<&'a BodyMatching<'a>>,
@@ -1194,8 +1228,8 @@ impl CandidateScreen<'_> {
                     resolved.reaches(self.index, self.matcher, self.root)
                         && (resolved.answers(self.target) || carries_body_matches)
                 }
-                // A row only kept commits hold answers as the symbol it declared.
-                None => history_match(self.history, identity).is_some_and(|matched| {
+                // A row only retained revisions hold answers as the symbol it declared.
+                None => self.history.get(identity).is_some_and(|matched| {
                     matched.declaration().is_some()
                         && matches!(
                             self.target,
@@ -1225,7 +1259,7 @@ impl CandidateScreen<'_> {
 fn resolve_ranked_hits(
     index: &WorkspaceIndex,
     criteria: SearchCriteria<'_>,
-    (resolution, history): (Resolution<'_>, &[HistoryMatch]),
+    (resolution, history): (Resolution<'_>, HistoryRows<'_>),
     documentation: Option<&SearchDocumentation<'_>>,
     ranked: &RankedCandidates,
     results: &mut Vec<SearchHit>,
@@ -1242,7 +1276,8 @@ fn resolve_ranked_hits(
             continue;
         }
         let Some(resolved) = resolve_candidate(index, resolution, candidate.identity())? else {
-            if let Some(hit) = history_match(history, candidate.identity())
+            if let Some(hit) = history
+                .get(candidate.identity())
                 .map(|matched| history_hit(matched, candidate, criteria.payloads))
                 .transpose()?
                 .flatten()
@@ -1271,32 +1306,23 @@ fn resolve_ranked_hits(
 }
 
 impl CandidateScreen<'_> {
-    /// The hit of a row only kept commits hold, when `candidate` names one this request
+    /// The hit of a row only retained revisions hold, when `candidate` names one this request
     /// read and that row declares a symbol.
     fn history_hit(
         &self,
         candidate: &FusedCandidate,
         payloads: HitPayloads,
     ) -> Result<Option<SearchHit>, RiftError> {
-        history_match(self.history, candidate.identity())
+        self.history
+            .get(candidate.identity())
             .map(|matched| history_hit(matched, candidate, payloads))
             .transpose()
             .map(Option::flatten)
     }
 }
 
-/// The kept commit row `identity` names, when the store read one.
-fn history_match<'a>(
-    history: &'a [HistoryMatch],
-    identity: &DocumentIdentity,
-) -> Option<&'a HistoryMatch> {
-    history
-        .iter()
-        .find(|matched| matched.lexical().identity() == identity)
-}
-
-/// The hit of a symbol only kept commits hold: its declaration as the row stored it, and
-/// the newest kept commit whose tree held it, and its line and text in that commit's
+/// The hit of a symbol only retained revisions hold: its declaration as the row stored it, and
+/// the newest retained revision whose tree held it, and its line and text in that commit's
 /// file. `None` for a row that names no declaration.
 fn history_hit(
     matched: &HistoryMatch,
@@ -1478,7 +1504,7 @@ impl ResolvedCandidate<'_> {
 /// candidate with no matched column answers [`MatchedField::Ranked`] instead.
 #[must_use]
 pub fn matched_fields(candidate: &FusedCandidate) -> Vec<MatchedField> {
-    // A candidate only kept commits returned matched through history alone.
+    // A candidate only retained revisions returned matched through history alone.
     if candidate.presence() == rift_ranking::Presence::History {
         return vec![MatchedField::History];
     }
@@ -1653,7 +1679,7 @@ fn populate_symbol_lines(
             // A package declaration a walk reached carries its unit and no local bytes.
             let local_symbol =
                 matches!(hit.hit, SearchHitTarget::Symbol { .. }) && hit.unit.is_none();
-            // A hit only kept commits hold carries the line its commit's file gave it.
+            // A hit only retained revisions hold carries the line its commit's file gave it.
             if hit.line.is_some() || !local_symbol || hit.last_revision.is_some() {
                 continue;
             }
@@ -2082,7 +2108,7 @@ mod tests {
             target: criteria.target,
             resolution,
             documentation: None,
-            history: &[],
+            history: super::HistoryRows::EMPTY,
             body: None,
         };
         let ranked = fuse(
@@ -2095,7 +2121,7 @@ mod tests {
         super::resolve_ranked_hits(
             index,
             criteria,
-            (resolution, &[]),
+            (resolution, super::HistoryRows::EMPTY),
             None,
             &ranked,
             &mut results,

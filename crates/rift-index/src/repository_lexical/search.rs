@@ -198,7 +198,7 @@ pub struct HistoryMatch {
     held: Option<HeldDeclaration>,
 }
 
-/// Where a declaration sat in the file its kept commit held, and its text there.
+/// Where a declaration sat in the file its retained revision held, and its text there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldDeclaration {
     line: u64,
@@ -242,7 +242,7 @@ impl HistoryMatch {
         self
     }
 
-    /// The declaration's line and text in the file its kept commit held, once read.
+    /// The declaration's line and text in the file its retained revision held, once read.
     #[must_use]
     pub const fn held(&self) -> Option<&HeldDeclaration> {
         self.held.as_ref()
@@ -336,7 +336,7 @@ impl RepositoryRead {
             CROSS JOIN repo_lexical_documents d
             CROSS JOIN held
             WHERE repo_lexical_fts MATCH ?2 AND d.id=repo_lexical_fts.rowid
-            AND held.lexical=d.projection
+            AND held.lexical=d.projection AND d.language IS NOT NULL
             AND d.identity NOT IN (SELECT identity FROM current)",
         );
         let rows = self.read("search retained history rows", |db| {
@@ -424,7 +424,7 @@ fn stored_declaration(
     let Some(language) = row.get::<_, Option<String>>(first)? else {
         return Ok(None);
     };
-    let language = serde_json::from_str(&language).map_err(|error| {
+    let language = rift_core::Language::from_identity_segment(&language).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(
             first,
             rusqlite::types::Type::Text,

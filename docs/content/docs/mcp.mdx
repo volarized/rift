@@ -78,12 +78,12 @@ Project `:source` or `:score` when needed. Use outer `ORDER BY`, `LIMIT`, and `O
 to order and select the rows. The service's `:max_results` and `:page` select a producer page
 before SPARQL evaluates filters, joins, and aggregates.
 
-Search also reads the commits the index keeps, set by `rift index --max-revisions`. A
-declaration those commits hold and the current files no longer hold comes after every current
-hit. Its row shows `last revision` with the newest kept commit that held it, and the path,
-line, and source from that commit. These hits answer the `local` scope only, follow `:paths`,
-and never answer a request with `:rev`. Set `history_weight = 0.0` under `[search.ranking]` to
-leave them out.
+Search also reads the retained revisions. Set how many with
+`rift index sync --max-revisions`. A declaration that a retained revision holds and the
+current files do not comes after every current hit. Its row shows `last revision` with the
+newest retained revision that held it. The path, line, and source come from that revision.
+These hits answer the `local` scope only and follow `:paths`. A request with `:rev` gets none.
+To leave them out, set `history_weight = 0.0` under `[search.ranking]`.
 
 ### Regex search [#search-pattern]
 

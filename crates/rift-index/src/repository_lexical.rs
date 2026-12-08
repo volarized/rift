@@ -123,10 +123,7 @@ impl<'db> ProjectionWriter<'db> {
                 return Err(invalid_path());
             }
             let declaration = row.declaration.as_ref();
-            let language = declaration
-                .map(|declaration| serde_json::to_string(&declaration.language))
-                .transpose()
-                .map_err(invalid_payload)?;
+            let language = declaration.map(|declaration| declaration.language.identity_segment());
             self.document.execute(params![
                 projection,
                 rec.identity,

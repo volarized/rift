@@ -236,7 +236,7 @@ fn projected_inputs(
             } else {
                 match resolve_candidate(screen.index, screen.resolution, candidate.identity())? {
                     Some(resolved) => resolved.into_hit(criteria, candidate)?,
-                    // A row only kept commits hold answers as the symbol it declared.
+                    // A row only retained revisions hold answers as the symbol it declared.
                     None => match screen.history_hit(candidate, criteria.payloads)? {
                         Some(hit) => hit,
                         None => continue,

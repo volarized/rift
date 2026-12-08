@@ -610,7 +610,44 @@ fn history_reads_rows_retained_commits_hold_and_the_served_tree_does_not() -> Te
         .repository_view(&SymbolNamespace::Local, "history")?
         .expect("repository");
     let (a, b) = (ProjectPath::new("a.rs")?, ProjectPath::new("b.rs")?);
-    let encode = |records: &[LexicalDocumentRecord]| serde_json::to_vec(records);
+    // History answers symbols alone, so each row carries the facts of its declaration.
+    let encode = |records: &[LexicalDocumentRecord]| {
+        let rows = records
+            .iter()
+            .map(|record| {
+                let start = record
+                    .byte_offset
+                    .and_then(|offset| u64::try_from(offset).ok())
+                    .unwrap_or(0);
+                crate::lexical::RepositoryLexicalRecord {
+                    record: LexicalDocumentRecord {
+                        identity: record.identity.clone(),
+                        path: record.path.clone(),
+                        kind: record.kind.clone(),
+                        digest: record.digest.clone(),
+                        byte_length: record.byte_length,
+                        byte_offset: record.byte_offset,
+                        name: record.name.clone(),
+                        qualified_name: record.name.clone(),
+                        identifier_terms: None,
+                        signature: None,
+                        documentation: None,
+                        file_content: None,
+                    },
+                    declaration: Some(crate::lexical::RepositoryDeclaration {
+                        language: rift_core::Language {
+                            name: "rust".to_owned(),
+                            dialect: None,
+                        },
+                        exact_kind: rift_core::ExactKind("function".to_owned()),
+                        start,
+                        end: start + 8,
+                    }),
+                }
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_vec(&rows)
+    };
     let a1 = encode(&[
         declaration("a.rs", "sym/a/beacon", "signal older", 0),
         declaration("a.rs", "sym/a/kept", "steady before", 10),

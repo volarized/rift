@@ -21,7 +21,7 @@ use crate::output::text::{TextError, TextWriter};
 const MESSAGE_TRUNCATED: &str = "message truncated";
 /// Heading of a documentation hit whose block has none.
 const DOCUMENTATION_HEADING: &str = "documentation";
-/// Label of the newest kept commit that held a hit the served tree no longer holds.
+/// Label of the newest retained revision that held a hit the served tree no longer holds.
 const LAST_REVISION: &str = "last revision";
 /// Levels that indent a path under `paths:`.
 const PATH_INDENT: usize = 1;
