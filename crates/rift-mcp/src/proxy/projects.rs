@@ -166,6 +166,15 @@ impl Registrations {
         self.roots.get(name).map(PathBuf::as_path)
     }
 
+    /// How this workspace names the registered project `name`'s files; `None` for a profile.
+    pub(super) fn naming(&self, name: &str) -> Option<ProjectNaming> {
+        Some(ProjectNaming {
+            workspace: self.primary.clone()?,
+            written: self.written.get(name)?.clone(),
+            root: self.roots.get(name)?.clone(),
+        })
+    }
+
     pub(super) fn names(&self) -> impl Iterator<Item = &str> {
         self.roots.keys().map(String::as_str)
     }
@@ -213,6 +222,33 @@ impl Registrations {
             })
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+/// One registered project as the workspace sees it: the workspace root, the project folder as
+/// its registration writes it, and the project's canonical root.
+///
+/// The project's own server is one process per root, shared by every workspace that registers
+/// that root, so it names its refused `rift.toml` relative to the project. The proxy names it
+/// as this workspace does.
+#[derive(Debug)]
+pub(super) struct ProjectNaming {
+    workspace: PathBuf,
+    written: String,
+    root: PathBuf,
+}
+
+impl ProjectNaming {
+    /// The project's current configuration refusal with its file named as the workspace sees
+    /// it, when it has the registered `identity` the project's server refused with; `None`
+    /// when the configuration is accepted or refused otherwise.
+    pub(super) fn refusal(&self, identity: &str) -> Option<RiftError> {
+        let origin = rift_server::ProjectOrigin {
+            workspace: &self.workspace,
+            written: &self.written,
+        };
+        let error = rift_server::load_configuration_within(origin, &self.root).err()?;
+        (error.slug().as_str() == identity).then_some(error)
     }
 }
 

@@ -18,7 +18,7 @@ pub(crate) use render::Render;
 use render::text_of;
 use text::TextError;
 
-pub(crate) use failure::ToolFailure;
+pub(crate) use failure::{ToolFailure, completed_failure};
 pub use policy::OutputPolicy;
 pub(crate) use render::{INDEXING_MESSAGE, QueryDisplay, QueryOutput};
 pub(crate) use warnings::{log_warnings, record_warnings};

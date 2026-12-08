@@ -238,6 +238,9 @@ struct RiftProxy {
     /// Named roots retained for this connection, including reconnects.
     registrations: Arc<projects::Registrations>,
     backends: Arc<BTreeMap<String, RiftProxy>>,
+    /// The registered project this proxy forwards to, as the client's workspace names it;
+    /// `None` for the primary project and a profile.
+    project: Option<Arc<projects::ProjectNaming>>,
     candidate_views: Arc<candidates::CandidateViews>,
     query_routes: Arc<query::QueryRoutes>,
 }
@@ -366,6 +369,7 @@ impl RiftProxy {
                     forward_budget(server),
                 );
                 backend.accepted_root = Some(Arc::from(root));
+                backend.project = registrations.naming(name).map(Arc::new);
                 (name.to_owned(), backend)
             })
             .collect();
@@ -400,6 +404,7 @@ impl RiftProxy {
             output,
             registrations: Arc::new(projects::Registrations::default()),
             backends: Arc::new(BTreeMap::new()),
+            project: None,
             candidate_views: Arc::new(candidates::CandidateViews::default()),
             query_routes: Arc::new(query::QueryRoutes::default()),
         }
@@ -636,7 +641,7 @@ impl RiftProxy {
     ) -> Result<Result<Value, ErrorData>, RiftError> {
         let (peer, generation) = self.leased_peer(None).await?;
         let failure = match self.answered(&peer, request.clone()).await? {
-            Ok(result) => return answered_as(result, answer).map(Ok),
+            Ok(result) => return answered_as(self.named(result), answer).map(Ok),
             Err(error) if transport_failed(&error) => error,
             Err(error) => return forwarded_error(error).map(Err),
         };
@@ -647,8 +652,34 @@ impl RiftProxy {
         );
         let (peer, _generation) = self.leased_peer(Some(generation)).await?;
         match self.answered(&peer, request).await? {
-            Ok(result) => answered_as(result, answer).map(Ok),
+            Ok(result) => answered_as(self.named(result), answer).map(Ok),
             Err(error) => forwarded_error(error).map(Err),
+        }
+    }
+
+    /// `result`, with a registered project's configuration refusal naming its file as the
+    /// client's workspace does: the project's server names it relative to the project.
+    fn named(&self, result: ServerResult) -> ServerResult {
+        use rmcp::handler::server::tool::IntoCallToolResult as _;
+        let (Some(project), ServerResult::CallToolResult(answer)) = (&self.project, &result) else {
+            return result;
+        };
+        let Some((error, identity)) = crate::output::completed_failure(answer) else {
+            return result;
+        };
+        if error.code != wire::ErrorCode::ConfigurationInvalid {
+            return result;
+        }
+        let Some(refusal) = project.refusal(&identity) else {
+            return result;
+        };
+        match refusal
+            .mcp()
+            .tool_failure(error.phase)
+            .into_call_tool_result()
+        {
+            Ok(CallToolResponse::Complete(named)) => ServerResult::CallToolResult(named),
+            _ => result,
         }
     }
 
@@ -4131,6 +4162,87 @@ mod tests {
             }
         }
         root_serving.cancel().await?;
+        project_serving.cancel().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_registered_project_scope_names_its_refused_file_as_the_registration_writes_it()
+    -> TestResult {
+        use rmcp::ServiceExt as _;
+        let primary = tempfile::tempdir()?;
+        let app = primary.path().join("app");
+        std::fs::create_dir_all(app.join(".git"))?;
+        std::fs::write(
+            app.join("index.ts"),
+            "export function known() { return 1; }\n",
+        )?;
+        std::fs::write(app.join("rift.toml"), "[search]\nresults = false\n")?;
+        let mut saved = rift_protocol::configuration::ProjectsConfiguration::default();
+        saved.insert("app".to_owned(), "app".to_owned());
+        let registrations =
+            super::projects::Registrations::accept(primary.path(), &saved, &[], None)?;
+        let proxy = RiftProxy::with_configuration(
+            primary.path(),
+            test_identity(),
+            OutputPolicy::All,
+            &rift_protocol::configuration::ServerConfiguration::default(),
+            registrations,
+        );
+        let server = crate::server::RiftMcp::build_settled(
+            &app,
+            rift_index::WorkspaceIndexLimits::default(),
+        )
+        .await?;
+        let (project_half, project_client) = tokio::io::duplex(64 * 1024);
+        let (project_serving, project_running) = tokio::join!(
+            Box::pin(server.serve(project_half)),
+            Box::pin(().serve(project_client))
+        );
+        let project_serving = project_serving?;
+        proxy
+            .backends
+            .get("app")
+            .ok_or("registered backend")?
+            .upstream
+            .lock()
+            .await
+            .connected = Some(Upstream {
+            running: project_running?,
+            generation: 0,
+        });
+        let request =
+            CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(json!({
+                "fqdn": "rift://symbol/local@app/~/typescript/@file/index.ts#known"
+            }))?);
+        // The file as connected, then edited to refuse another key after the client connected.
+        for (document, location) in [
+            ("[search]\nresults = false\n", "app/rift.toml:2:11"),
+            (
+                "[search]\n\n[server]\nunknown_key = 1\n",
+                "app/rift.toml:4:1",
+            ),
+        ] {
+            std::fs::write(app.join("rift.toml"), document)?;
+            let CallToolResponse::Complete(answer) =
+                proxy.routed_read(&request).await?.ok_or("routed read")??
+            else {
+                return Err("complete project answer".into());
+            };
+            assert_eq!(answer.is_error, Some(true), "{answer:?}");
+            let text = answer
+                .content
+                .iter()
+                .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+                .collect::<String>();
+            assert!(text.contains(&format!("location {location}")), "{text}");
+            let error = &answer.meta.as_ref().ok_or("error metadata")?.0["rift/error"];
+            let message = error["message"].as_str().ok_or("error message")?;
+            assert!(
+                message.contains(&format!("location {location}")),
+                "{message}"
+            );
+        }
         project_serving.cancel().await?;
         Ok(())
     }
