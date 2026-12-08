@@ -64,8 +64,8 @@ error_namespace! {
     }
 
     install_mcp_path_unsupported {
-        message = "`rift install mcp --path` takes a `.json`, `.toml`, or `.yaml` file: {path}",
-        action = "name a `.json` file for the `mcpServers` shape, a `.toml` file for the Codex `mcp_servers` shape, or a `.yaml` file for an Omnigent server file",
+        message = "`rift install mcp --path` takes a `.json`, `opencode.jsonc`, `.toml`, or `.yaml` file: {path}",
+        action = "name a `.json` file for the `mcpServers` shape, `opencode.json` or `opencode.jsonc` for the OpenCode `mcp.servers` shape, a `.toml` file for the Codex `mcp_servers` shape, or a `.yaml` file for an Omnigent server file",
         fields = {
             path: required(path),
         },

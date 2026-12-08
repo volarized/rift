@@ -95,7 +95,7 @@ fn install_skill_writes_each_agents_folder_once() -> TestResult {
             "install",
             "skill",
             "--agent",
-            "claude,codex,zed,copilot,omnigent",
+            "claude,codex,zed,copilot,omnigent,opencode",
         ],
     )?;
     require_success(&output, "install skill --agent")?;
@@ -103,6 +103,7 @@ fn install_skill_writes_each_agents_folder_once() -> TestResult {
         ".claude/skills/rift",
         ".agents/skills/rift",
         ".github/skills/rift",
+        ".opencode/skills/rift",
     ] {
         assert_skill(&root.join(folder))?;
     }
@@ -112,7 +113,8 @@ fn install_skill_writes_each_agents_folder_once() -> TestResult {
         json!([
             ".claude/skills/rift",
             ".agents/skills/rift",
-            ".github/skills/rift"
+            ".github/skills/rift",
+            ".opencode/skills/rift"
         ]),
         "codex, zed and omnigent share .agents/skills: {document}"
     );
@@ -223,6 +225,10 @@ fn install_mcp_writes_each_agents_configuration() -> TestResult {
         root.join(".codex/config.toml"),
         "# keep\nmodel = \"o3\"\n\n[mcp_servers.docs]\ncommand = \"docs\"\n",
     )?;
+    fs::write(
+        root.join("opencode.json"),
+        "{\"$schema\": \"https://opencode.ai/config.json\", \"mcp\": {\"servers\": {\"rift\": {\"type\": \"remote\"}}}}",
+    )?;
     let output = rift(
         root,
         &[
@@ -230,7 +236,7 @@ fn install_mcp_writes_each_agents_configuration() -> TestResult {
             "install",
             "mcp",
             "--agent",
-            "claude,codex,zed,copilot,omnigent",
+            "claude,codex,zed,copilot,omnigent,opencode",
         ],
     )?;
     require_success(&output, "install mcp --agent")?;
@@ -242,6 +248,7 @@ fn install_mcp_writes_each_agents_configuration() -> TestResult {
             {"path": ".codex/config.toml", "action": "created"},
             {"path": ".zed/settings.json", "action": "created"},
             {"path": "tools/mcp/rift.yaml", "action": "created"},
+            {"path": "opencode.json", "action": "updated"},
         ]),
         "claude and copilot share .mcp.json: {document}"
     );
@@ -257,6 +264,10 @@ fn install_mcp_writes_each_agents_configuration() -> TestResult {
         read_json(&root.join(".zed/settings.json"))?,
         json!({"context_servers": {"rift": {"command": "rift", "args": ["mcp"], "env": {}}}})
     );
+    assert_eq!(
+        read_json(&root.join("opencode.json"))?,
+        json!({"$schema": "https://opencode.ai/config.json", "mcp": {"servers": {"rift": {"type": "local", "command": ["rift", "mcp"]}}}})
+    );
     let codex = fs::read_to_string(root.join(".codex/config.toml"))?;
     assert!(
         codex.starts_with("# keep\nmodel = \"o3\"\n\n[mcp_servers.docs]\ncommand = \"docs\"\n"),
@@ -265,6 +276,43 @@ fn install_mcp_writes_each_agents_configuration() -> TestResult {
     assert!(
         codex.ends_with("[mcp_servers.rift]\ncommand = \"rift\"\nargs = [\"mcp\"]\n"),
         "{codex}"
+    );
+    Ok(())
+}
+
+#[test]
+fn install_opencode_writes_and_removes_only_its_entries() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("opencode.json"),
+        "{\n  // keep the model\n  \"model\": \"m\",\n  \"mcp\": {\"servers\": {\"docs\": {\"type\": \"local\", \"command\": [\"docs\"]}}},\n}\n",
+    )?;
+    for command in ["skill", "mcp"] {
+        require_success(
+            &rift(root, &["install", command, "--agent", "opencode"])?,
+            "install --agent opencode",
+        )?;
+    }
+    assert_skill(&root.join(".opencode/skills/rift"))?;
+    let docs = json!({"type": "local", "command": ["docs"]});
+    assert_eq!(
+        read_json(&root.join("opencode.json"))?,
+        json!({"model": "m", "mcp": {"servers": {"docs": docs, "rift": {"type": "local", "command": ["rift", "mcp"]}}}})
+    );
+    for command in ["skill", "mcp"] {
+        require_success(
+            &rift(
+                root,
+                &["install", command, "--agent", "opencode", "--remove"],
+            )?,
+            "install --agent opencode --remove",
+        )?;
+    }
+    assert!(!root.join(".opencode/skills/rift").exists());
+    assert_eq!(
+        read_json(&root.join("opencode.json"))?,
+        json!({"model": "m", "mcp": {"servers": {"docs": docs}}})
     );
     Ok(())
 }
@@ -422,6 +470,14 @@ fn install_mcp_path_follows_the_extension() -> TestResult {
     assert_eq!(
         fs::read_to_string(root.join("codex.toml"))?,
         "[mcp_servers.rift]\ncommand = \"rift\"\nargs = [\"mcp\"]\n"
+    );
+    require_success(
+        &rift(root, &["install", "mcp", "--path", "conf/opencode.jsonc"])?,
+        "install mcp --path opencode.jsonc",
+    )?;
+    assert_eq!(
+        read_json(&root.join("conf/opencode.jsonc"))?,
+        json!({"mcp": {"servers": {"rift": {"type": "local", "command": ["rift", "mcp"]}}}})
     );
     let refused = rift(root, &["--json", "install", "mcp", "--path", "servers.ini"])?;
     assert!(!refused.status.success());

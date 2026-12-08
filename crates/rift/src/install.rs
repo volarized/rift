@@ -39,7 +39,7 @@ pub(super) enum InstallCommand {
         /// Agents whose MCP configuration receives the entry, comma-separated.
         #[arg(long, value_enum, value_delimiter = ',', conflicts_with = "path")]
         agent: Vec<Agent>,
-        /// A `.json` (`mcpServers`), `.toml` (`mcp_servers`), or `.yaml` (Omnigent server) file.
+        /// A `.json` (`mcpServers`), `opencode.json` (`mcp.servers`), `.toml` (`mcp_servers`), or `.yaml` (Omnigent server) file.
         #[arg(long, value_name = "FILE")]
         path: Option<PathBuf>,
         /// Delete the `rift` entry instead of writing it.
@@ -58,6 +58,7 @@ pub(super) enum Agent {
     Zed,
     Copilot,
     Omnigent,
+    Opencode,
 }
 
 /// Where an agent reads the skill and its MCP servers in a project.
@@ -98,12 +99,21 @@ impl Agent {
                 mcp: OMNIGENT_SERVER_FILE,
                 format: McpFormat::OmnigentYaml,
             },
+            Self::Opencode => AgentLocations {
+                skills: ".opencode/skills",
+                mcp: OPENCODE_CONFIG_FILE,
+                format: McpFormat::Json(JsonShape::OpenCode),
+            },
         }
     }
 }
 
 /// Omnigent's server file for the `rift` entry, below its agent folder.
 const OMNIGENT_SERVER_FILE: &str = "tools/mcp/rift.yaml";
+/// The project configuration file of the `opencode` agent.
+const OPENCODE_CONFIG_FILE: &str = "opencode.json";
+/// The stem `--path` reads as an `opencode` configuration, `opencode.json` or `opencode.jsonc`.
+const OPENCODE_CONFIG_STEM: &str = "opencode";
 /// The file that makes a folder an Omnigent agent folder.
 const OMNIGENT_AGENT_CONFIG: &str = "config.yaml";
 
@@ -133,8 +143,8 @@ impl Change {
     }
 }
 
-/// The JSON configurations: the key that holds the servers, the `rift` entry's
-/// extra members, and whether the file may carry comments.
+/// The JSON configurations: the key path that holds the servers, the `rift`
+/// entry's extra members, and whether the file may carry comments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JsonShape {
     /// Servers under `mcpServers`: `.mcp.json` for Claude Code and Copilot.
@@ -142,13 +152,27 @@ enum JsonShape {
     /// Servers under `context_servers`: Zed's settings, which accept comments
     /// and trailing commas.
     ZedSettings,
+    /// Servers under `mcp.servers`: `opencode.json` for the `opencode` agent, which accepts
+    /// comments and trailing commas.
+    OpenCode,
 }
 
 impl JsonShape {
-    const fn container(self) -> &'static str {
+    /// The keys from the document's top level down to the servers object.
+    const fn container(self) -> &'static [&'static str] {
+        match self {
+            Self::McpServers => &["mcpServers"],
+            Self::ZedSettings => &["context_servers"],
+            Self::OpenCode => &["mcp", "servers"],
+        }
+    }
+
+    /// The servers key as refusals name it.
+    const fn container_name(self) -> &'static str {
         match self {
             Self::McpServers => "mcpServers",
             Self::ZedSettings => "context_servers",
+            Self::OpenCode => "mcp.servers",
         }
     }
 
@@ -159,17 +183,23 @@ impl JsonShape {
                 json!({"type": "stdio", "command": ENTRY_COMMAND, "args": ENTRY_ARGS})
             }
             Self::ZedSettings => json!({"command": ENTRY_COMMAND, "args": ENTRY_ARGS, "env": {}}),
+            Self::OpenCode => {
+                let mut command = vec![ENTRY_COMMAND];
+                command.extend(ENTRY_ARGS);
+                json!({"type": "local", "command": command})
+            }
         }
     }
 
-    /// Parses `text`, reading Zed's comments and trailing commas.
+    /// Parses `text`, reading the comments and trailing commas the Zed and
+    /// `opencode` shapes accept.
     fn parse(self, text: &str) -> Result<Value, MergeError> {
         if text.trim().is_empty() {
             return Ok(json!({}));
         }
         Ok(match self {
             Self::McpServers => serde_json::from_str(text)?,
-            Self::ZedSettings => serde_json::from_str(&strip_jsonc(text)?)?,
+            Self::ZedSettings | Self::OpenCode => serde_json::from_str(&strip_jsonc(text)?)?,
         })
     }
 
@@ -178,27 +208,12 @@ impl JsonShape {
         let Value::Object(root) = &mut config else {
             return Err(Box::new(McpShape::RootNotObject));
         };
-        let container = self.container();
         let action = match change {
-            Change::Remove => match root.get_mut(container) {
-                None => McpAction::Absent,
-                Some(Value::Object(servers)) => {
-                    if servers.remove(MCP_SERVER).is_none() {
-                        McpAction::Absent
-                    } else {
-                        if servers.is_empty() {
-                            root.remove(container);
-                        }
-                        McpAction::Removed
-                    }
-                }
-                Some(_) => return Err(Box::new(McpShape::ServersNotTable(container))),
-            },
+            Change::Remove => remove_entry(root, self.container())
+                .ok_or(McpShape::ServersNotTable(self.container_name()))?,
             Change::Write => {
-                let Value::Object(servers) = root.entry(container).or_insert_with(|| json!({}))
-                else {
-                    return Err(Box::new(McpShape::ServersNotTable(container)));
-                };
+                let servers = servers_for_write(root, self.container())
+                    .ok_or(McpShape::ServersNotTable(self.container_name()))?;
                 let entry = self.entry();
                 let action = match servers.get(MCP_SERVER) {
                     None => McpAction::Created,
@@ -213,6 +228,46 @@ impl JsonShape {
         rendered.push('\n');
         Ok(Merged { rendered, action })
     }
+}
+
+/// The servers object at `path` below `object`, creating each missing level.
+/// `None` when a level exists and is not an object.
+fn servers_for_write<'a>(
+    object: &'a mut serde_json::Map<String, Value>,
+    path: &[&str],
+) -> Option<&'a mut serde_json::Map<String, Value>> {
+    let Some((key, rest)) = path.split_first() else {
+        return Some(object);
+    };
+    match object.entry((*key).to_owned()).or_insert_with(|| json!({})) {
+        Value::Object(child) => servers_for_write(child, rest),
+        _ => None,
+    }
+}
+
+/// Removes the `rift` entry from the servers object at `path` below `object`,
+/// then each level the removal left empty. `None` when a level exists and is
+/// not an object.
+fn remove_entry(object: &mut serde_json::Map<String, Value>, path: &[&str]) -> Option<McpAction> {
+    let Some((key, rest)) = path.split_first() else {
+        return Some(if object.remove(MCP_SERVER).is_some() {
+            McpAction::Removed
+        } else {
+            McpAction::Absent
+        });
+    };
+    let action = match object.get_mut(*key) {
+        None => return Some(McpAction::Absent),
+        Some(Value::Object(child)) => {
+            let action = remove_entry(child, rest)?;
+            if action == McpAction::Removed && child.is_empty() {
+                object.remove(*key);
+            }
+            action
+        }
+        Some(_) => return None,
+    };
+    Some(action)
 }
 
 /// `text` without `//` and `/* */` comments and without trailing commas before
@@ -320,6 +375,13 @@ impl McpFormat {
     /// The format `--path` names by its extension.
     fn of_path(path: &Path) -> Result<Self, RiftError> {
         match path.extension().and_then(|extension| extension.to_str()) {
+            Some("json" | "jsonc")
+                if path
+                    .file_stem()
+                    .is_some_and(|stem| stem == OPENCODE_CONFIG_STEM) =>
+            {
+                Ok(Self::Json(JsonShape::OpenCode))
+            }
             Some("json") => Ok(Self::Json(JsonShape::McpServers)),
             Some("toml") => Ok(Self::CodexToml),
             Some("yaml") => Ok(Self::OmnigentYaml),
@@ -911,6 +973,7 @@ mod tests {
 
     const MCP_SERVERS: McpFormat = McpFormat::Json(JsonShape::McpServers);
     const ZED: McpFormat = McpFormat::Json(JsonShape::ZedSettings);
+    const OPENCODE: McpFormat = McpFormat::Json(JsonShape::OpenCode);
 
     fn json_merge(format: McpFormat, text: &str, change: Change) -> TestResult<(Value, McpAction)> {
         let merged = format.merge(text, change)?;
@@ -998,6 +1061,63 @@ mod tests {
         assert_eq!(merged["theme"], "One // Dark");
         assert_eq!(merged["list"], json!([1, 2]));
         Ok(())
+    }
+
+    #[test]
+    fn opencode_merge_writes_below_mcp_servers_and_keeps_other_keys() -> TestResult {
+        let entry = json!({"type": "local", "command": ["rift", "mcp"]});
+        let (created, action) = json_merge(OPENCODE, "", Change::Write)?;
+        assert_eq!(action, McpAction::Created);
+        assert_eq!(created, json!({"mcp": {"servers": {"rift": entry}}}));
+
+        let existing = "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  // model\n  \"model\": \"m\",\n  \"mcp\": {\"timeout\": {\"catalog\": 1}, \"servers\": {\"docs\": {\"type\": \"local\", \"command\": [\"docs\"]}, \"rift\": {\"type\": \"local\", \"command\": [\"old\"]},},},\n}\n";
+        let merged = OPENCODE.merge(existing, Change::Write)?;
+        assert_eq!(merged.action, McpAction::Updated);
+        let document: Value = serde_json::from_str(&merged.rendered)?;
+        assert_eq!(document["mcp"]["servers"]["rift"], entry);
+        assert_eq!(document["mcp"]["timeout"], json!({"catalog": 1}));
+        let keys: Vec<&String> = document
+            .as_object()
+            .map(|root| root.keys().collect())
+            .unwrap_or_default();
+        assert_eq!(keys, ["$schema", "model", "mcp"]);
+        let rerun = OPENCODE.merge(&merged.rendered, Change::Write)?;
+        assert_eq!(rerun.action, McpAction::Unchanged);
+
+        let (stripped, action) = json_merge(OPENCODE, &merged.rendered, Change::Remove)?;
+        assert_eq!(action, McpAction::Removed);
+        assert_eq!(
+            stripped["mcp"],
+            json!({"timeout": {"catalog": 1}, "servers": {"docs": {"type": "local", "command": ["docs"]}}})
+        );
+        let (emptied, _) = json_merge(
+            OPENCODE,
+            r#"{"model": "m", "mcp": {"servers": {"rift": {}}}}"#,
+            Change::Remove,
+        )?;
+        assert_eq!(
+            emptied,
+            json!({"model": "m"}),
+            "levels the removal empties go too"
+        );
+        let (_, action) = json_merge(OPENCODE, r#"{"mcp": {}}"#, Change::Remove)?;
+        assert_eq!(action, McpAction::Absent);
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_merge_refuses_a_servers_key_that_is_not_an_object() {
+        for document in [r#"{"mcp": []}"#, r#"{"mcp": {"servers": 1}}"#] {
+            for change in [Change::Write, Change::Remove] {
+                let refused = OPENCODE.merge(document, change).err();
+                assert_eq!(
+                    refused.map(|error| error.to_string()),
+                    Some("the `mcp.servers` key is not an object".to_owned()),
+                    "{document}"
+                );
+            }
+        }
+        assert!(OPENCODE.merge("{\"mcp\": /* open", Change::Write).is_err());
     }
 
     #[test]
@@ -1133,6 +1253,14 @@ mod tests {
             McpFormat::of_path(Path::new("a/mcp.json")).ok(),
             Some(MCP_SERVERS)
         );
+        for opencode in ["opencode.json", "conf/opencode.jsonc"] {
+            assert_eq!(
+                McpFormat::of_path(Path::new(opencode)).ok(),
+                Some(OPENCODE),
+                "{opencode}"
+            );
+        }
+        assert!(McpFormat::of_path(Path::new("mcp.jsonc")).is_err());
         assert_eq!(
             McpFormat::of_path(Path::new("config.toml")).ok(),
             Some(McpFormat::CodexToml)
