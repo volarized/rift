@@ -808,6 +808,7 @@ fn javascript_jsdoc_closure_types_keep_original_reference_ranges() {
         ("Object.<string, Foo>", vec!["Object", "Foo"]),
         ("Array.<Foo>", vec!["Array", "Foo"]),
         ("function(Foo): Bar", vec!["Foo", "Bar"]),
+        ("function(...function(Foo): Bar)", vec!["Foo", "Bar"]),
         ("function(Foo, Bar): Baz", vec!["Foo", "Bar", "Baz"]),
         ("Array.<function(Foo): Bar>", vec!["Array", "Foo", "Bar"]),
         (
@@ -819,15 +820,19 @@ fn javascript_jsdoc_closure_types_keep_original_reference_ranges() {
             vec!["Object", "Foo"],
         ),
     ] {
-        let text = format!("// é\n/** @type {{{written}}} */ let value;");
-        let document = restored(ShippedLanguage::JavaScript, &text);
-        let references = statics(&document)
-            .references()
-            .iter()
-            .filter(|reference| reference.role == rift_core::ReferenceRole::Type)
-            .map(|reference| spelled(&text, reference.target))
-            .collect::<Vec<_>>();
-        assert_eq!(references, expected, "{written}");
+        for text in [
+            format!("// é\n/** @param {{{written}}} f */ function use(f) {{}}"),
+            format!("// é\n/** @type {{{written}}} */ let value;"),
+        ] {
+            let document = restored(ShippedLanguage::JavaScript, &text);
+            let references = statics(&document)
+                .references()
+                .iter()
+                .filter(|reference| reference.role == rift_core::ReferenceRole::Type)
+                .map(|reference| spelled(&text, reference.target))
+                .collect::<Vec<_>>();
+            assert_eq!(references, expected, "{text}");
+        }
     }
 }
 

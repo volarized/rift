@@ -164,6 +164,10 @@ fn normalize_closure_types(bytes: &mut [u8]) {
                 bytes[at] = b' ';
                 at += 1;
             }
+            b'.' if bytes.get(at + 1) == Some(&b'.') && bytes.get(at + 2) == Some(&b'.') => {
+                type_start = true;
+                at += 3;
+            }
             b'{' | b'[' | b'<' => {
                 let delimiter = match bytes[at] {
                     b'{' => TypeDelimiter::Object,
@@ -224,9 +228,7 @@ fn normalize_closure_types(bytes: &mut [u8]) {
                 }
                 if type_start
                     && std::str::from_utf8(&bytes[start..at])
-                        .ok()
-                        .and_then(EcmaScriptKeyword::parse)
-                        == Some(EcmaScriptKeyword::Function)
+                        .is_ok_and(|word| EcmaScriptKeyword::Function.matches(word))
                 {
                     let mut open = at;
                     while bytes.get(open).is_some_and(u8::is_ascii_whitespace) {
