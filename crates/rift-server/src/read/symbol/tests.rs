@@ -855,3 +855,42 @@ fn a_rust_miss_in_a_package_whose_library_root_is_absent_stays_unavailable() -> 
     let service = build(directory.path())?;
     assert_insufficient(&service, "rift://symbol/local/~/rust/ghost#present")
 }
+
+// Cargo infers a library from a root that exists on disk, captured or not. A gitignored
+// inferred root still makes a library no walk covers; a binary-only package whose inferred
+// root is verified absent has none, and stays closed.
+#[test]
+fn a_rust_miss_in_a_package_whose_inferred_library_root_is_ignored_stays_unavailable() -> TestResult
+{
+    let directory = tempfile::tempdir()?;
+    rust_package(directory.path(), "pub mod config;\n")?;
+    let write = |path: &str, text: &str| -> TestResult {
+        let path = directory.path().join(path);
+        std::fs::create_dir_all(path.parent().ok_or("parent")?)?;
+        std::fs::write(path, text)?;
+        Ok(())
+    };
+    write(
+        "hidden/Cargo.toml",
+        "[package]\nname = 'hidden'\nversion = '0.1.0'\nedition = '2024'\n",
+    )?;
+    write("hidden/.gitignore", "src/lib.rs\n")?;
+    write("hidden/src/lib.rs", "pub mod item;\n")?;
+    write("hidden/src/item.rs", "pub fn present() {}\n")?;
+    write(
+        "binary/Cargo.toml",
+        "[package]\nname = 'binary'\nversion = '0.1.0'\nedition = '2024'\n",
+    )?;
+    write("binary/src/main.rs", "fn main() {}\n")?;
+    write("binary/src/extra.rs", "pub fn extra() {}\n")?;
+    let service = build(directory.path())?;
+    assert_insufficient(&service, "rift://symbol/local/~/rust/hidden/item#absent")?;
+    assert_insufficient(&service, "rift://symbol/local/~/rust/hidden#absent")?;
+    let params = request(SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#main")?);
+    let result = service.exact_symbol(&params, true)?;
+    assert!(
+        matches!(result, ExactSymbolResult::Missing { .. }),
+        "a binary-only package leaves other misses definite: {result:?}"
+    );
+    Ok(())
+}

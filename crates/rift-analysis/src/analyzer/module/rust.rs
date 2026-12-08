@@ -6,6 +6,7 @@ use rift_core::{FileDigest, ProjectPath};
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_protocol::read::Language;
+use rift_protocol::read::ProjectPath as ObservationPath;
 use rift_syntax::{
     RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind, ShippedLanguage, SyntaxFacts,
     SyntaxLimits,
@@ -689,28 +690,31 @@ fn package_directories(
         if source.text().len() > input.syntax().source_bytes_max() {
             continue;
         }
-        let Ok(metadata) = toml::from_str::<toml::Table>(source.text()) else {
+        let Ok(metadata) = toml::from_str::<RuntimeCargoMetadata>(source.text()) else {
             continue;
         };
-        if metadata
-            .get("package")
-            .and_then(toml::Value::as_table)
-            .is_none()
-        {
+        if metadata.package.is_none() {
             continue;
         }
         packages.insert(parent.to_owned());
-        // Cargo infers a library only from a root that exists; a `[lib]` table declares one
-        // whether or not its root was captured.
-        let declared = |root: &str| {
-            metadata.contains_key("lib")
-                || captured
-                    .get_or_init(|| original_sources(input))
-                    .contains_key(root)
+        let Some((_, name, Some(root))) = library_target(parent, &metadata) else {
+            continue;
         };
-        if let Some((_, name, Some(root))) = cargo_library_target(parent, source.text())
-            && declared(&root)
-        {
+        // A `[lib]` table declares a library whether or not its root was captured. Cargo
+        // infers one only from a root that exists: a captured root, or a root the observed
+        // build paths report as a file. Without observations the capture is the whole
+        // release, so an uncaptured root is absent; an unobserved root may exist.
+        let exists = metadata.lib.is_some()
+            || captured
+                .get_or_init(|| original_sources(input))
+                .contains_key(root.as_str())
+            || input.build_paths().is_some_and(|observed| {
+                !matches!(
+                    observed.get(&ObservationPath(root.clone())),
+                    Some(None | Some(crate::ArchiveMemberKind::Directory))
+                )
+            });
+        if exists {
             crates.insert(parent.to_owned(), name);
         }
     }
@@ -1420,17 +1424,56 @@ pub(crate) fn cargo_library_target(
     manifest: &str,
 ) -> Option<(String, String, Option<String>)> {
     let metadata = toml::from_str::<RuntimeCargoMetadata>(manifest).ok()?;
-    let package = metadata.package?;
+    library_target(directory, &metadata)
+}
+
+/// The package name, library crate name, and library root path a parsed manifest in
+/// `directory` declares.
+fn library_target(
+    directory: &str,
+    metadata: &RuntimeCargoMetadata,
+) -> Option<(String, String, Option<String>)> {
+    let package = metadata.package.as_ref()?;
     let enabled = package.autolib != Some(false) || metadata.lib.is_some();
-    let library = metadata.lib.unwrap_or_default();
-    let name = crate_name(package.name.clone(), library.name);
+    let library = metadata.lib.as_ref();
+    let name = crate_name(
+        package.name.clone(),
+        library.and_then(|library| library.name.clone()),
+    );
     if !crate_name_is_valid(&name) {
         return None;
     }
     let path = enabled
-        .then(|| library.path.as_deref().unwrap_or("src/lib.rs"))
+        .then(|| {
+            library
+                .and_then(|library| library.path.as_deref())
+                .unwrap_or("src/lib.rs")
+        })
         .and_then(|path| target_path(directory, path));
-    Some((package.name, name, path))
+    Some((package.name.clone(), name, path))
+}
+
+/// Requests the inferred library root of a Cargo package manifest, so its existence is
+/// observed rather than read from selected-file absence.
+pub(super) fn build_paths(
+    metadata: crate::PackageSource<'_>,
+    source_bytes_max: usize,
+) -> Option<Vec<ObservationPath>> {
+    let manifest = metadata.path().as_str();
+    let parent = if manifest == "Cargo.toml" {
+        ""
+    } else {
+        manifest.strip_suffix("/Cargo.toml")?
+    };
+    if metadata.text().len() > source_bytes_max {
+        return None;
+    }
+    let parsed = toml::from_str::<RuntimeCargoMetadata>(metadata.text()).ok()?;
+    if parsed.lib.is_some() {
+        return None;
+    }
+    let (_, _, root) = library_target(parent, &parsed)?;
+    Some(vec![ObservationPath(root?)])
 }
 
 fn source_identifier(name: &str) -> Option<String> {
