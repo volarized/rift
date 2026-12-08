@@ -12,7 +12,6 @@ use toasty_core::driver::{
     Capability, ConnectContext, Connection as DriverConnection, Driver, ExecResponse,
 };
 use toasty_core::schema::db::{AppliedMigration, Migration};
-use toasty_core::schema::diff;
 use toasty_driver_sqlite::Sqlite;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::{Instant, interval, timeout_at};
@@ -569,10 +568,6 @@ impl Driver for SqliteThreadDriver {
 
     fn max_connections(&self) -> Option<usize> {
         self.driver.max_connections()
-    }
-
-    fn generate_migration(&self, schema_diff: &diff::Schema<'_>) -> Migration {
-        self.driver.generate_migration(schema_diff)
     }
 
     async fn reset_db(&self) -> Result<(), toasty_core::Error> {

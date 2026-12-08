@@ -1565,8 +1565,8 @@ mod tests {
     }
 
     /// Two aliases that name each other through no container are invalid, and each is
-    /// reported. The vendored `ty_python_semantic` reduces the nesting of an alias cycle
-    /// that has not converged (`vendor/ty_python_semantic/ORIGIN.md`); that reduction
+    /// reported. The pinned `ty_python_semantic` reduces the nesting of an alias cycle
+    /// that has not converged (a patch on the `volarized/ruff` fork); that reduction
     /// drops a bare cycle marker from a union, so it must leave these values alone.
     #[test]
     fn test_the_diagnostic_pull_reports_both_aliases_of_an_unguarded_cycle() {

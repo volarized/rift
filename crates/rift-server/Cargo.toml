@@ -50,7 +50,7 @@ ty_ide.workspace = true
 ruff_db.workspace = true
 ruff_notebook.workspace = true
 ruff_text_size.workspace = true
-ty_site_packages = { git = "https://github.com/astral-sh/ruff", rev = "fde7c6debc8ab1507d1e2bd74e5d8d8c394acef1" }
+ty_site_packages.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

@@ -25,6 +25,9 @@ env:
   OTEL_SDK_DISABLED: "false"
 
 jobs:
+  notices:
+    uses: ./.github/workflows/notices.yml
+
   # The runners, the toolchain, the flags, and the build command are those of
   # `rift-release`'s `build` job: the cache key of a crate holds its compiler
   # flags and paths, so a difference here fills entries no tag reads.
@@ -32,6 +35,7 @@ jobs:
   # one step, which hands it to the cache server alone. Each native archive
   # check reads the binary's version and packages it with the release tool.
   build:
+    needs: notices
     strategy:
       fail-fast: false
       matrix:
@@ -102,6 +106,10 @@ jobs:
       - name: Report the build cache
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --show-stats
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: third-party-notices
+          path: notices
       - name: Verify release archive bounds
         env:
           RIFT_TARGET: ${{ matrix.target }}
@@ -112,4 +120,5 @@ jobs:
           wc -c "$RIFT_BINARY"
           uv run --locked --project tools/rift-release rift-release package \
             --tag "v${version#rift }" --binary "$RIFT_BINARY" \
+            --notices notices/THIRD_PARTY_NOTICES.md \
             --output "$RUNNER_TEMP/rift-release-package"

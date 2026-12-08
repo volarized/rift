@@ -376,10 +376,7 @@ mod tests {
                 "docs/public/**",
                 "plugins/claude/skills/**",
                 "dev/**",
-                "docs/**",
-                "vendor/ty_ide/**",
-                "vendor/ty_project/**",
-                "vendor/ty_python_semantic/**"
+                "docs/**"
             ]
         );
         assert!(configuration.source.respect_gitignore);
