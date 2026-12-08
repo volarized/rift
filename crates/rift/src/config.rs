@@ -4,6 +4,11 @@ mod editing;
 mod property;
 mod recommendations;
 
+#[cfg(test)]
+#[path = "config/recommendation_output_tests.rs"]
+mod recommendation_output_tests;
+
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -17,7 +22,7 @@ use rift_protocol::configuration::{CONFIGURATION_FILE_BYTES_MAX, WorkspaceConfig
 use rift_server::{LspRecommendation, LspRecommendationStatus};
 use toml_edit::{Document, DocumentMut, Item, Value};
 
-use crate::style::{Glyph, OutputStyle, Report, Role, StatusLine, Table};
+use crate::style::{Glyph, OutputStyle, Report, Role, StatusLine, Table, Verbosity};
 
 #[derive(Debug, Subcommand)]
 pub(super) enum ConfigCommand {
@@ -31,7 +36,8 @@ pub(super) enum ConfigCommand {
         /// Write ~/.rift/config.toml; its telemetry properties apply to every project.
         #[arg(long)]
         user: bool,
-        /// Write the configuration in this project folder instead of the current directory.
+        /// Write the configuration in this project folder instead of the current directory. A
+        /// relative folder resolves against the current directory, `..` included.
         #[arg(long, value_name = "DIR", conflicts_with = "user")]
         path: Option<PathBuf>,
     },
@@ -54,18 +60,12 @@ impl Report for ConfigOutcome {
                     .text("configuration written: ")
                     .value(path.display().to_string()),
             ],
-            Self::Recommendations(recommendations) => {
-                if style.terminal || style.color {
-                    recommendation_lines(recommendations)
-                } else {
-                    recommendations
-                        .blocks
-                        .lines()
-                        .map(|line| StatusLine::bare().plain(line))
-                        .collect()
-                }
-            }
+            Self::Recommendations(recommendations) => recommendation_lines(recommendations, style),
         }
+    }
+
+    fn quiet_lines(&self, style: OutputStyle) -> Vec<StatusLine> {
+        self.lines(style)
     }
 
     fn json(&self) -> serde_json::Value {
@@ -107,11 +107,11 @@ pub(crate) enum RecommendationState {
     Overlapping,
     /// No installed supported executable was found, and Rift knows no install command.
     Unavailable,
-    /// No installed executable; the command that installs it and the command that selects it.
+    /// No installed executable; the command that installs it and the commands that select it.
     Missing,
-    /// An installed executable, and the command that selects it.
+    /// An installed executable, and the commands that select it.
     Available,
-    /// An engine this build serves in process, and the command that selects it.
+    /// An engine this build serves in process, and the commands that select it.
     Embedded,
 }
 
@@ -124,28 +124,24 @@ pub(crate) struct RecommendationDocument {
     state: RecommendationState,
     /// The executable or embedded engine; empty for `configured` and `overlapping`.
     server: String,
-    /// The command that installs a missing server, run before `command`.
+    /// The command that installs a missing server, run before `commands`.
     install: Option<String>,
-    /// The `rift config set` command that applies the recommendation.
-    command: Option<String>,
+    /// The `rift config set` commands, one per property, that apply the recommendation, in
+    /// order. Empty when nothing is to change.
+    commands: Vec<String>,
 }
 
 impl RecommendationDocument {
     fn of(recommendation: &LspRecommendation) -> Self {
         let (state, server) = recommendation_state(&recommendation.status);
-        let (install, command) = match recommendation.status.steps().as_slice() {
-            [command] => (None, Some((*command).to_owned())),
-            [install, command] => (Some((*install).to_owned()), Some((*command).to_owned())),
-            _ => (None, None),
-        };
         Self {
             language: recommendation.language.clone(),
             root: recommendation.root.clone(),
             origin: recommendation.origin.clone(),
             state,
             server,
-            install,
-            command,
+            install: recommendation.status.install().map(str::to_owned),
+            commands: recommendation.status.commands().to_vec(),
         }
     }
 }
@@ -186,8 +182,11 @@ fn recommendation_state(status: &LspRecommendationStatus) -> (RecommendationStat
     }
 }
 
-/// The heading, the table, and one line per language a terminal reads.
-fn recommendation_lines(recommendations: &recommendations::Recommendations) -> Vec<StatusLine> {
+/// One grouped layout for terminals, pipes, and quiet output.
+fn recommendation_lines(
+    recommendations: &recommendations::Recommendations,
+    style: OutputStyle,
+) -> Vec<StatusLine> {
     let root = recommendations.root.display().to_string();
     if recommendations.items.is_empty() {
         return vec![
@@ -206,6 +205,14 @@ fn recommendation_lines(recommendations: &recommendations::Recommendations) -> V
             .value(root),
         StatusLine::bare(),
     ];
+    if style.verbosity == Verbosity::Quiet {
+        let grouped = grouped_recommendation_lines(&recommendations.items, style);
+        if grouped.is_empty() {
+            lines.truncate(1);
+            return lines;
+        }
+        return grouped;
+    }
     let mut table = Table::new(&[
         ("LANGUAGE", false),
         ("ROOT", false),
@@ -226,41 +233,220 @@ fn recommendation_lines(recommendations: &recommendations::Recommendations) -> V
         table.row(vec![
             (recommendation.language.clone(), None),
             (recommendation.root.clone(), None),
-            (recommendation.origin.clone(), None),
+            (recommendation_origin(&recommendation.origin), None),
             (server, None),
             (state.name().to_owned(), role),
         ]);
     }
     lines.extend(table.lines());
     lines.push(StatusLine::bare());
-    for recommendation in &recommendations.items {
-        let language = format!("{}: ", recommendation.language);
-        match &recommendation.status {
-            status @ (LspRecommendationStatus::Available { .. }
-            | LspRecommendationStatus::Embedded { .. }
-            | LspRecommendationStatus::Missing { .. }) => {
-                for step in status.steps() {
-                    lines.push(
-                        StatusLine::new(Glyph::Hint)
-                            .text(language.clone())
-                            .command(step),
-                    );
+    lines.extend(grouped_recommendation_lines(&recommendations.items, style));
+    lines
+}
+
+/// Keep the table bounded while retaining the path's start and file name where they fit.
+fn recommendation_origin(origin: &str) -> String {
+    use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+
+    const MAX_WIDTH: usize = 48;
+    if origin.width() <= MAX_WIDTH {
+        return origin.to_owned();
+    }
+    let filename = origin.rsplit('/').next().unwrap_or(origin);
+    // Reserve a useful path prefix even when the file name itself is very long.
+    let suffix_budget = filename.width().min(MAX_WIDTH - 9);
+    let mut suffix_start = origin.len();
+    let mut suffix_width = 0;
+    for (index, character) in origin.char_indices().rev() {
+        let width = character.width().unwrap_or(0);
+        if suffix_width + width > suffix_budget {
+            break;
+        }
+        suffix_start = index;
+        suffix_width += width;
+    }
+    let prefix_budget = MAX_WIDTH - suffix_width - 1;
+    let mut prefix_end = 0;
+    let mut prefix_width = 0;
+    for (index, character) in origin.char_indices() {
+        let width = character.width().unwrap_or(0);
+        if prefix_width + width > prefix_budget {
+            break;
+        }
+        prefix_end = index + character.len_utf8();
+        prefix_width += width;
+    }
+    format!("{}…{}", &origin[..prefix_end], &origin[suffix_start..])
+}
+
+/// First table appearance selects group order and ownership of shared commands.
+fn grouped_recommendation_lines(
+    items: &[LspRecommendation],
+    style: OutputStyle,
+) -> Vec<StatusLine> {
+    use rift_protocol::read::Language;
+
+    let mut groups: Vec<(String, Vec<&LspRecommendation>)> = Vec::new();
+    for item in items {
+        if matches!(item.status, LspRecommendationStatus::Configured) {
+            continue;
+        }
+        let language = Language::from_identity_segment(&item.language)
+            .map_or_else(|_| item.language.clone(), |language| language.name);
+        if let Some((_, members)) = groups.iter_mut().find(|(name, _)| *name == language) {
+            members.push(item);
+        } else {
+            groups.push((language, vec![item]));
+        }
+    }
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![StatusLine::new(Glyph::Hint).text("Config recommendations:")];
+    let mut seen = BTreeSet::new();
+    for (language, mut members) in groups {
+        members.sort_by(|left, right| left.root.cmp(&right.root));
+        lines.push(StatusLine::bare().value(format!("{language}:")));
+        lines.extend(recommendation_server_lines(&members));
+        let previous_groups = seen.clone();
+        let mut installs_above = BTreeSet::new();
+        // Install every root's server before selecting any engine in this language.
+        for member in &members {
+            if let LspRecommendationStatus::Missing { install, .. } = &member.status {
+                if seen.insert(install.as_str()) {
+                    lines.push(StatusLine::bare().plain("    ").command(install));
+                } else if previous_groups.contains(install.as_str()) {
+                    installs_above.insert(member.root.as_str());
                 }
             }
-            LspRecommendationStatus::Unavailable { program } => {
-                lines.push(StatusLine::new(Glyph::Warn).text(format!(
-                    "{language}executable unavailable: {program}; install it for this project and \
-                     rerun rift config recommend"
-                )));
-            }
-            LspRecommendationStatus::Overlapping => {
-                lines.push(StatusLine::new(Glyph::Warn).text(format!(
-                    "{language}profile roots overlap; use separate project folders before \
-                     applying a recommendation"
-                )));
-            }
-            LspRecommendationStatus::Configured => {}
         }
+        if !installs_above.is_empty() {
+            lines.push(StatusLine::bare().plain(format!(
+                "    install command listed above (roots: {})",
+                installs_above.into_iter().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        let mut listed_above = BTreeSet::new();
+        for member in &members {
+            for command in member.status.commands() {
+                if seen.insert(command.as_str()) {
+                    lines.push(StatusLine::bare().plain("    ").command(command));
+                } else if previous_groups.contains(command.as_str()) {
+                    listed_above.insert(member.root.as_str());
+                }
+            }
+        }
+        if !listed_above.is_empty() {
+            lines.push(StatusLine::bare().plain(format!(
+                "    command listed above (roots: {})",
+                listed_above.into_iter().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        lines.extend(recommendation_scope_lines(&members));
+        lines.extend(recommendation_warning_lines(&members, style));
+    }
+    lines
+}
+
+/// Retain each scope's affected roots, including groups with shared commands.
+fn recommendation_scope_lines(members: &[&LspRecommendation]) -> Vec<StatusLine> {
+    use rift_protocol::read::SearchScope;
+
+    let mut lines = Vec::new();
+    let mut scopes: Vec<(&SearchScope, Vec<&str>)> = Vec::new();
+    for member in members {
+        let (LspRecommendationStatus::Missing { scope, .. }
+        | LspRecommendationStatus::Available { scope, .. }
+        | LspRecommendationStatus::Embedded { scope, .. }) = &member.status
+        else {
+            continue;
+        };
+        if let Some((_, roots)) = scopes.iter_mut().find(|(value, _)| *value == scope) {
+            if !roots.contains(&member.root.as_str()) {
+                roots.push(&member.root);
+            }
+        } else {
+            scopes.push((scope, vec![&member.root]));
+        }
+    }
+    for (scope, roots) in scopes {
+        let roots = roots.join(", ");
+        let guidance = match scope {
+            SearchScope::ProfileLocal { name } => {
+                format!(
+                    "local:{name} (primary source excludes this project folder; roots: {roots})"
+                )
+            }
+            SearchScope::NamedLocal { name } => format!("local@{name} (roots: {roots})"),
+            _ => continue,
+        };
+        lines.push(StatusLine::bare().plain(format!("    scope: {guidance}")));
+    }
+    lines
+}
+
+/// Keep a server visible even when another language owns its shared command.
+fn recommendation_server_lines(members: &[&LspRecommendation]) -> Vec<StatusLine> {
+    let mut lines = Vec::new();
+    let mut servers: Vec<(String, Vec<&str>)> = Vec::new();
+    for member in members {
+        let (_, server) = recommendation_state(&member.status);
+        if server.is_empty() {
+            continue;
+        }
+        if let Some((_, roots)) = servers.iter_mut().find(|(name, _)| *name == server) {
+            if !roots.contains(&member.root.as_str()) {
+                roots.push(&member.root);
+            }
+        } else {
+            servers.push((server, vec![&member.root]));
+        }
+    }
+    for (server, roots) in servers {
+        lines.push(StatusLine::bare().plain(format!(
+            "    server: {server} (roots: {})",
+            roots.join(", ")
+        )));
+    }
+    lines
+}
+
+/// One warning per message, retaining every root affected by it.
+fn recommendation_warning_lines(
+    members: &[&LspRecommendation],
+    style: OutputStyle,
+) -> Vec<StatusLine> {
+    let mut lines = Vec::new();
+    let mut warnings: Vec<(String, Vec<&str>)> = Vec::new();
+    for member in members {
+        let message = match &member.status {
+            LspRecommendationStatus::Unavailable { program } => format!(
+                "executable unavailable: {program}; install it for this project and \
+                 rerun rift config recommend"
+            ),
+            LspRecommendationStatus::Overlapping => "profile roots overlap; use separate \
+                project folders before applying a recommendation"
+                .to_owned(),
+            _ => continue,
+        };
+        if let Some((_, roots)) = warnings.iter_mut().find(|(text, _)| *text == message) {
+            if !roots.contains(&member.root.as_str()) {
+                roots.push(&member.root);
+            }
+        } else {
+            warnings.push((message, vec![&member.root]));
+        }
+    }
+    for (message, roots) in warnings {
+        let glyph = if style.glyphs {
+            Glyph::Warn.emoji().to_string()
+        } else {
+            format!("[{}]", Glyph::Warn.name())
+        };
+        lines.push(StatusLine::bare().plain(format!("    {glyph} ")).styled(
+            Role::Warning,
+            format!("{message} (roots: {})", roots.join(", ")),
+        ));
     }
     lines
 }
@@ -282,7 +468,7 @@ pub(super) fn run(
     else {
         unreachable!("recommendation commands return before configuration writes")
     };
-    let project = folder.as_ref().map(|folder| root.join(folder));
+    let project = folder.as_deref().map(|folder| project_folder(root, folder));
     if let Some(project) = &project
         && !project.is_dir()
     {
@@ -313,6 +499,11 @@ pub(super) fn run(
     };
     set(&path, &keys, value, target)?;
     Ok(ConfigOutcome::Written(path))
+}
+
+/// The `--path` folder below `root`, without the `.` parts the two paths carry inside.
+fn project_folder(root: &Path, folder: &Path) -> PathBuf {
+    root.join(folder).components().collect()
 }
 
 /// How a refusal names the project file `rift config set` writes: below the `--path` folder as
@@ -580,6 +771,16 @@ mod tests {
             Some("sub/rift.toml:1:9")
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_project_folder_below_the_current_folder_names_the_written_file_once() {
+        let file =
+            project_folder(Path::new("."), Path::new("./a/./b")).join(WORKSPACE_CONFIGURATION_FILE);
+        let expected: PathBuf = [".", "a", "b", WORKSPACE_CONFIGURATION_FILE]
+            .iter()
+            .collect();
+        assert_eq!(file, expected);
     }
 
     #[test]

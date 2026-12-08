@@ -67,6 +67,7 @@ use crate::validation::ConfigurationState;
 
 mod candidates;
 mod identity;
+pub(crate) use identity::backend_owner;
 mod query;
 pub(crate) use candidates::normalized_params;
 mod http_client;

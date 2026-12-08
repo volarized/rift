@@ -331,13 +331,24 @@ pub struct Pruned {
     pub free_bytes: u64,
 }
 
-/// Removes stored Git revisions outside the requested windows.
+/// Removes stored Git revisions of the repository at `root` and its worktrees. Every
+/// worktree's checked-out commit stays; with `revisions`, so do that many in total of the
+/// commits a sync selects, the default branch's newest first and then each worktree's
+/// changes. Reports `progress` as each worktree's history store is visited, counted out of
+/// the worktrees. A project outside Git prunes nothing.
 ///
 /// # Errors
-/// Reports a refused repository or configuration, a held history writer, or a failed trim.
-pub fn prune(root: &Path, revisions: u64) -> Result<Pruned, RiftError> {
-    accept_revisions(revisions)?;
-    history::prune(root, revisions)
+/// Reports a refused repository or configuration, a worktree whose checked-out commit
+/// cannot be read, a held history writer, or a failed trim.
+pub fn prune(
+    root: &Path,
+    revisions: Option<u64>,
+    progress: &dyn Fn(usize, usize),
+) -> Result<Pruned, RiftError> {
+    if let Some(revisions) = revisions {
+        accept_revisions(revisions)?;
+    }
+    history::prune(root, revisions, progress)
 }
 
 /// Compacts the repository index of a Git workspace, or merges an unversioned workspace's

@@ -1861,11 +1861,11 @@ fn hit_location(
 fn map_recommendation(
     recommendation: crate::LspRecommendation,
 ) -> Option<rift_protocol::map::MapRecommendation> {
-    let (install, command) = match recommendation.status.steps().as_slice() {
-        [command] => (None, (*command).to_owned()),
-        [install, command] => (Some((*install).to_owned()), (*command).to_owned()),
-        _ => return None,
-    };
+    let install = recommendation.status.install().map(str::to_owned);
+    let commands = recommendation.status.commands().to_vec();
+    if commands.is_empty() {
+        return None;
+    }
     if recommendation.root != "." && CoreProjectPath::new(recommendation.root.as_str()).is_err() {
         return None;
     }
@@ -1873,7 +1873,7 @@ fn map_recommendation(
         language: Language::from_identity_segment(&recommendation.language).ok()?,
         root: recommendation.root,
         install,
-        command,
+        commands,
     })
 }
 
@@ -5752,15 +5752,18 @@ pub(crate) mod tests {
         check_case_only_rename(&root, &global_config, &source, &mut previous, &mut last)
     }
 
-    /// A missing server becomes a map entry with its install step before the command that
-    /// selects it; an installed one carries the command alone, and a decided status none.
+    /// A missing server becomes a map entry with its install step before the commands that
+    /// select it; an installed one carries the commands alone, and a decided status none.
     #[test]
     fn test_map_recommendation_keeps_install_before_command() {
         use crate::{LspRecommendation, LspRecommendationStatus};
         use rift_protocol::map::MapRecommendation;
 
-        let install = "npm install --ignore-scripts --prefix 'docs' --save-dev typescript-language-server typescript";
-        let command = "rift config set 'profiles.docs' '{ root = \"docs\", languages = { \"typescript\" = { lsp = { package_manager = \"npm\" } } } }'";
+        let install = "npm install --ignore-scripts --prefix docs --save-dev typescript-language-server typescript";
+        let commands = vec![
+            "rift config set profiles.docs.root docs".to_owned(),
+            "rift config set profiles.docs.languages.typescript.lsp.package_manager npm".to_owned(),
+        ];
         let recommendation = |status| LspRecommendation {
             language: "typescript".to_owned(),
             root: "docs".to_owned(),
@@ -5775,27 +5778,27 @@ pub(crate) mod tests {
             super::map_recommendation(recommendation(LspRecommendationStatus::Missing {
                 program: "typescript-language-server".to_owned(),
                 install: install.to_owned(),
-                command: command.to_owned(),
+                commands: commands.clone(),
                 scope: scope.clone(),
             })),
             Some(MapRecommendation {
                 language: typescript.clone(),
                 root: "docs".to_owned(),
                 install: Some(install.to_owned()),
-                command: command.to_owned(),
+                commands: commands.clone(),
             })
         );
         assert_eq!(
             super::map_recommendation(recommendation(LspRecommendationStatus::Available {
                 program: "node_modules/.bin/typescript-language-server".to_owned(),
-                command: command.to_owned(),
+                commands: commands.clone(),
                 scope,
             })),
             Some(MapRecommendation {
                 language: typescript,
                 root: "docs".to_owned(),
                 install: None,
-                command: command.to_owned(),
+                commands,
             })
         );
         assert_eq!(

@@ -1,0 +1,48 @@
+🔍 11 language servers recommended for /work/project
+
+LANGUAGE        ROOT  ORIGIN                                            SERVER                      STATE
+javascript      zeta  zeta/src/deeply/nested/project/compone…index.tsx  typescript-language-server  missing
+java            zeta  zeta/src/deeply/nested/project/compone…index.tsx                              overlapping
+typescript      zeta  zeta/src/deeply/nested/project/compone…index.tsx  typescript-language-server  missing
+typescript:tsx  zeta  zeta/src/deeply/nested/project/compone…index.tsx  typescript-language-server  missing
+python          zeta  zeta/src/deeply/nested/project/compone…index.tsx  ty                          embedded
+javascript      app   app/src/deeply/nested/project/componen…index.tsx  typescript-language-server  missing
+java            app   app/src/deeply/nested/project/componen…index.tsx  jdtls                       unavailable
+typescript      app   app/src/deeply/nested/project/componen…index.tsx  typescript-language-server  missing
+typescript:tsx  app   app/src/deeply/nested/project/componen…index.tsx  typescript-language-server  missing
+python          app   app/src/deeply/nested/project/componen…index.tsx  ty                          embedded
+ruby            zeta  zeta/src/deeply/nested/project/compone…index.tsx  typescript-language-server  missing
+
+💡 Config recommendations:
+javascript:
+    server: typescript-language-server (roots: app, zeta)
+    npm install --ignore-scripts --prefix app --save-dev typescript-language-server typescript
+    npm install --ignore-scripts --prefix zeta --save-dev typescript-language-server typescript
+    rift config set languages.javascript.lsp.package_manager npm --path app
+    rift config set languages.javascript.lsp.package_manager npm --path zeta
+    scope: local:docs (primary source excludes this project folder; roots: app)
+    scope: local@workspace (roots: zeta)
+java:
+    server: jdtls (roots: app)
+    🚨 executable unavailable: jdtls; install it for this project and rerun rift config recommend (roots: app)
+    🚨 profile roots overlap; use separate project folders before applying a recommendation (roots: zeta)
+typescript:
+    server: typescript-language-server (roots: app, zeta)
+    install command listed above (roots: app, zeta)
+    rift config set languages.typescript.lsp.package_manager npm --path app
+    rift config set languages.typescript:tsx.lsp.package_manager npm --path app
+    rift config set languages.typescript.lsp.package_manager npm --path zeta
+    rift config set languages.typescript:tsx.lsp.package_manager npm --path zeta
+    scope: local:docs (primary source excludes this project folder; roots: app)
+    scope: local@workspace (roots: zeta)
+python:
+    server: ty (roots: app, zeta)
+    rift config set languages.python.lsp.embedded ty --path app
+    rift config set languages.python.lsp.embedded ty --path zeta
+    scope: local:docs (primary source excludes this project folder; roots: app)
+    scope: local@workspace (roots: zeta)
+ruby:
+    server: typescript-language-server (roots: zeta)
+    install command listed above (roots: zeta)
+    command listed above (roots: zeta)
+    scope: local@workspace (roots: zeta)

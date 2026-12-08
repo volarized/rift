@@ -111,3 +111,60 @@ fn a_json_outcome_names_its_command() -> TestResult {
     assert!(document["outcome"].is_string(), "{stdout}");
     Ok(())
 }
+
+/// Quiet must retain every command group after the global report policy runs.
+#[test]
+fn recommendation_pipe_color_and_quiet_share_one_command_layout() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let docs = root.path().join("docs");
+    std::fs::create_dir(&docs)?;
+    std::fs::write(docs.join("package.json"), "{}")?;
+    std::fs::write(docs.join("page.ts"), "export const page = 1;")?;
+    std::fs::write(docs.join("pyproject.toml"), "")?;
+    std::fs::write(docs.join("main.py"), "answer = 1\n")?;
+    let plain = rift(root.path(), &["config", "recommend", "--color", "never"])?;
+    assert!(plain.status.success(), "{plain:?}");
+    let plain = String::from_utf8(plain.stdout)?;
+    let colored = rift(root.path(), &["config", "recommend", "--color", "always"])?;
+    assert!(colored.status.success(), "{colored:?}");
+    let colored = String::from_utf8(colored.stdout)?;
+    assert_eq!(console::strip_ansi_codes(&colored), plain);
+    let grouped = plain
+        .split_once("💡 Config recommendations:")
+        .ok_or("recommendation groups missing")?
+        .1;
+    assert_eq!(
+        grouped
+            .lines()
+            .filter(|line| line.trim_start().starts_with("scope:"))
+            .collect::<Vec<_>>(),
+        [
+            "    scope: local:docs (primary source excludes this project folder; roots: docs)",
+            "    scope: local:docs (primary source excludes this project folder; roots: docs)",
+        ]
+    );
+    let quiet = rift(
+        root.path(),
+        &["config", "recommend", "--quiet", "--color", "never"],
+    )?;
+    assert!(quiet.status.success(), "{quiet:?}");
+    assert_eq!(
+        String::from_utf8(quiet.stdout)?,
+        format!("💡 Config recommendations:{grouped}")
+    );
+    let commands: Vec<_> = plain
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("rift config set "))
+        .collect();
+    assert_eq!(commands.len(), 3, "{plain}");
+    assert_eq!(
+        commands[0], "rift config set profiles.docs.root docs",
+        "{plain}"
+    );
+    assert!(
+        plain.contains("command listed above (roots: docs)"),
+        "{plain}"
+    );
+    Ok(())
+}

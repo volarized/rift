@@ -234,6 +234,54 @@ impl Repository {
         })
     }
 
+    /// The commit every live worktree has checked out, this workspace's own first, each
+    /// once: the same worktrees as [`Self::live_heads`], read strictly. A worktree on an
+    /// unborn branch has nothing checked out and adds none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the worktrees cannot be listed, or a live worktree, its
+    /// `HEAD`, or the commit `HEAD` names cannot be read.
+    pub fn checkouts(&self) -> Result<Vec<ResolvedRevision>, RiftError> {
+        let mut heads: Vec<ResolvedRevision> = Vec::new();
+        let mut push = |head: Option<ResolvedRevision>| {
+            if let Some(head) = head
+                && !heads.contains(&head)
+            {
+                heads.push(head);
+            }
+        };
+        push(checked_out(&self.inner)?);
+        let main = self
+            .inner
+            .main_repo()
+            .map_err(|error| storage("open the main worktree", &error))?;
+        if !main.is_bare() {
+            push(checked_out(&main)?);
+        }
+        let linked = self
+            .inner
+            .worktrees()
+            .map_err(|error| storage("list worktrees", &error))?;
+        for proxy in linked {
+            // Git prunes an unlocked worktree whose folder or folder record is gone.
+            let live = proxy.is_locked()
+                || (proxy.git_dir().join("gitdir").exists()
+                    && proxy
+                        .base()
+                        .map_err(|error| storage("read a worktree's folder", &error))?
+                        .exists());
+            if !live {
+                continue;
+            }
+            let repository = proxy
+                .into_repo_with_possibly_inaccessible_worktree()
+                .map_err(|error| storage("open a linked worktree", &error))?;
+            push(checked_out(&repository)?);
+        }
+        Ok(heads)
+    }
+
     /// The `HEAD` commit of every live worktree, this workspace's own first,
     /// each once: the main worktree, and each linked worktree whose folder
     /// still exists or which is locked - the set `git worktree list` gives
@@ -585,6 +633,28 @@ fn reference_commit(
             })
         })
         .transpose()
+}
+
+/// The commit `repository`'s `HEAD` has checked out, or `None` on an unborn branch.
+fn checked_out(repository: &gix::Repository) -> Result<Option<ResolvedRevision>, RiftError> {
+    let result = || -> gix::Result<_> {
+        let mut head = repository.head()?;
+        if head.is_unborn() {
+            return Ok(None);
+        }
+        Ok(Some(ResolvedRevision {
+            commit: head.peel_to_commit()?.id,
+        }))
+    };
+    result().map_err(|error| storage("resolve the checked-out commit", &error))
+}
+
+/// The storage refusal of `operation`, failed for `detail`.
+fn storage(operation: &'static str, detail: &dyn std::fmt::Display) -> RiftError {
+    errors::history::storage()
+        .operation(operation)
+        .detail(detail)
+        .error()
 }
 
 /// The commit `repository`'s `HEAD` names; `None` for an unborn branch or a

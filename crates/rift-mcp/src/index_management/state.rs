@@ -39,6 +39,8 @@ pub struct WorkspaceIndexInfo {
     pub syncing: bool,
     /// The registration name of a project or profile the current project serves.
     pub name: Option<String>,
+    /// The project or profile kind identified by its accepted registration.
+    pub namespace: SymbolNamespace,
 }
 
 /// Most entries one walk of a state folder reads.
@@ -152,6 +154,10 @@ fn workspace_row(
         },
         syncing: sync_running(&directory)?,
         root,
+        namespace: name
+            .as_deref()
+            .and_then(crate::proxy::backend_owner)
+            .unwrap_or(SymbolNamespace::Local),
         name,
     })
 }

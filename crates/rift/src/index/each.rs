@@ -12,6 +12,7 @@ use crate::style::{Format, Glyph, Output, StatusLine, Stream, Verbosity, log_pre
 pub(super) enum IndexOperation {
     Sync,
     Compact,
+    Prune,
 }
 
 impl IndexOperation {
@@ -20,6 +21,7 @@ impl IndexOperation {
         match self {
             Self::Sync => "sync",
             Self::Compact => "compaction",
+            Self::Prune => "prune",
         }
     }
 
@@ -28,6 +30,7 @@ impl IndexOperation {
         match self {
             Self::Sync => "index sync",
             Self::Compact => "index compact",
+            Self::Prune => "index prune",
         }
     }
 }
