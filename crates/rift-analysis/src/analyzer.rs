@@ -3830,17 +3830,20 @@ impl ExportRule {
     }
 }
 
-/// What decides whether a Python declaration is public: its enclosing definitions and the
-/// names the module lists.
+/// What decides whether a Python declaration is public: its enclosing definitions, the
+/// names the module lists, and the private classes a public class inherits from.
 struct PythonExports<'facts> {
     scopes: crate::EnclosingDefinitions<&'facts SyntaxSymbol>,
     /// The names `__all__` lists, when the module states them.
     listed: Option<BTreeSet<&'facts str>>,
+    /// Qualified names of the private classes of this module that a public class of it
+    /// inherits from, directly or through other such classes.
+    inherited: BTreeSet<&'facts str>,
 }
 
 impl<'facts> PythonExports<'facts> {
     fn new(source: &'facts str, facts: &'facts SyntaxFacts) -> Self {
-        Self {
+        let mut exports = Self {
             scopes: crate::EnclosingDefinitions::new(
                 facts
                     .symbols()
@@ -3849,7 +3852,83 @@ impl<'facts> PythonExports<'facts> {
                     .map(|symbol| (symbol.item_range.start, symbol.item_range.end, symbol)),
             ),
             listed: Self::listed(source, facts),
+            inherited: BTreeSet::new(),
+        };
+        exports.inherited = exports.inherited_bases(source, facts);
+        exports
+    }
+
+    /// The private classes whose members a public class of the module reaches by attribute
+    /// lookup.
+    ///
+    /// Python privacy is a naming convention on the accessed name (PEP 8,
+    /// `_single_leading_underscore`): pyright's `Checker._conditionallyReportPrivateUsage`
+    /// reports an access only when the accessed name itself passes
+    /// `isPrivateOrProtectedName`, never because the class that defines it is private.
+    /// Attribute lookup follows the MRO, so `Client().run` reaches `_Base.run` through the
+    /// public name `run`. Each class a public class lists as a base, and each base of such a
+    /// class in turn, joins the set; its members keep their defining class as owner.
+    ///
+    /// A base resolves as a bare name in the scope that evaluates the class header: the
+    /// scope holding the subclass, then the module. A base another module defines stays
+    /// unresolved here.
+    fn inherited_bases(
+        &self,
+        source: &'facts str,
+        facts: &'facts SyntaxFacts,
+    ) -> BTreeSet<&'facts str> {
+        let classes = facts
+            .symbols()
+            .iter()
+            .filter(|symbol| symbol.kinds.contains(&SymbolKind::Extensible))
+            .collect::<Vec<_>>();
+        let by_scope = classes
+            .iter()
+            .map(|class| ((class.container.as_deref(), class.name.as_str()), *class))
+            .collect::<BTreeMap<_, _>>();
+        let by_header = classes
+            .iter()
+            .filter_map(|class| Some((class.name_range?, *class)))
+            .collect::<BTreeMap<_, _>>();
+        let mut bases = BTreeMap::<&str, Vec<&SyntaxSymbol>>::new();
+        for edge in facts
+            .static_facts()
+            .into_iter()
+            .flat_map(rift_syntax::StaticFacts::heritage_edges)
+            .filter(|edge| edge.kind == EdgeKind::Extends)
+        {
+            let Some(class) = by_header.get(&edge.from) else {
+                continue;
+            };
+            let Some(name) = usize::try_from(edge.target.start)
+                .ok()
+                .zip(usize::try_from(edge.target.end).ok())
+                .and_then(|(start, end)| source.get(start..end))
+                .filter(|name| is_python_identifier(name))
+            else {
+                continue;
+            };
+            let base = by_scope
+                .get(&(class.container.as_deref(), name))
+                .or_else(|| by_scope.get(&(None, name)));
+            if let Some(base) = base {
+                bases.entry(class.qualified_name.as_str()).or_default().push(base);
+            }
         }
+        let mut inherited = BTreeSet::new();
+        let mut pending = classes
+            .iter()
+            .copied()
+            .filter(|class| self.is_public(class))
+            .collect::<Vec<_>>();
+        while let Some(class) = pending.pop() {
+            for base in bases.get(class.qualified_name.as_str()).into_iter().flatten() {
+                if !self.is_public(base) && inherited.insert(base.qualified_name.as_str()) {
+                    pending.push(base);
+                }
+            }
+        }
+        inherited
     }
 
     /// A binding without a module source belongs to `__all__`: the first names the list, the
@@ -3868,9 +3947,10 @@ impl<'facts> PythonExports<'facts> {
             .collect()
     }
 
-    /// A declaration is public when its own name and each container around it are public. A
-    /// method that assigns an attribute of its class holds the assignment without containing
-    /// the attribute.
+    /// A declaration is public when its own name and each container around it are public, or
+    /// when its name is public up to a class a public class inherits from. A method that
+    /// assigns an attribute of its class holds the assignment without containing the
+    /// attribute.
     fn is_public(&self, symbol: &SyntaxSymbol) -> bool {
         let Some(containing) = self
             .scopes
@@ -3885,6 +3965,9 @@ impl<'facts> PythonExports<'facts> {
             }
             if current.container.as_deref() == Some(owner.qualified_name.as_str()) {
                 current = owner;
+                if self.inherited.contains(owner.qualified_name.as_str()) {
+                    return true;
+                }
             }
         }
         self.is_name_public(current, None)
@@ -3916,6 +3999,15 @@ impl<'facts> PythonExports<'facts> {
                     && Some(owner.qualified_name.as_str()) == symbol.container.as_deref()
             })
     }
+}
+
+/// Whether `text` is one Python name, not an attribute path, call, or subscript.
+fn is_python_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_alphabetic())
+        && chars.all(|next| next == '_' || next.is_alphanumeric())
 }
 
 /// What decides whether a TypeScript declaration is public.
@@ -4880,6 +4972,64 @@ class _Private:
                 "{name}"
             );
             assert_eq!(held.is_public(name), public, "{name}");
+        }
+    }
+
+    /// Python privacy is a convention on the accessed name, and attribute lookup follows the
+    /// MRO: `Client().run` reaches `_Base.run` by the public name `run`, so the member is
+    /// public at its defining class while `_Base` itself stays private. A chain through
+    /// `_Middle` exposes its members the same way, a member whose own name is private stays
+    /// private, and a private class no public class extends keeps its members private.
+    #[test]
+    fn test_members_a_public_python_class_inherits_from_a_private_base_are_public() {
+        let source = r"class _Base:
+    def run(self): pass
+    def _helper(self): pass
+    def __enter__(self): return self
+
+class _Middle(_Base):
+    def step(self): pass
+
+class Client(_Middle):
+    def close(self): pass
+
+class Direct(_Base):
+    pass
+
+class _Alone:
+    def hidden(self): pass
+
+class _Hidden(_Alone):
+    pass
+";
+        let analysis = package_analysis(ShippedLanguage::Python, vec![("mod.py", source)]);
+        let held = &analysis.files()[0];
+        let symbols = held.file().syntax().symbols();
+        for (name, public) in [
+            ("_Base", false),
+            ("_Base.run", true),
+            ("_Base._helper", false),
+            ("_Base.__enter__", true),
+            ("_Middle", false),
+            ("_Middle.step", true),
+            ("Client", true),
+            ("Client.close", true),
+            ("Direct", true),
+            ("_Alone", false),
+            ("_Alone.hidden", false),
+            ("_Hidden", false),
+        ] {
+            assert!(
+                symbols.iter().any(|symbol| symbol.qualified_name == name),
+                "{name}"
+            );
+            assert_eq!(held.is_public(name), public, "{name}");
+        }
+        for absent in ["Client.run", "Client.step", "Direct.run"] {
+            assert!(
+                symbols.iter().all(|symbol| symbol.qualified_name != absent),
+                "{absent}"
+            );
         }
     }
 
