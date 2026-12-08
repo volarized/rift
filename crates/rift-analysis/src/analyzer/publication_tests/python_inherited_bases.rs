@@ -113,3 +113,42 @@ fn a_private_base_only_a_private_class_extends_keeps_its_members_private() {
     let analysis = package("from ._impl import _Base\n\nclass _Hidden(_Base):\n    pass\n");
     assert_impl_members(&analysis, &[("_Base.run", false), ("_Base._helper", false)]);
 }
+
+#[test]
+fn a_base_reached_through_an_imported_module_path_publishes_its_public_members() {
+    let analysis =
+        package("import pkg._impl\n\nclass Client(pkg._impl._Base):\n    def close(self): pass\n");
+    assert_impl_members(&analysis, &PUBLISHED);
+}
+
+#[test]
+fn a_subscripted_base_publishes_the_public_members_of_the_class_it_subscripts() {
+    let analysis = package(
+        "from ._impl import _Base\n\nclass Client(_Base[dict[str, int]]):\n    def close(self): pass\n",
+    );
+    assert_impl_members(&analysis, &PUBLISHED);
+}
+
+#[test]
+fn an_import_after_a_class_of_the_same_name_binds_the_base() {
+    let analysis = package(
+        "class _Base:\n    def local(self): pass\n\nfrom ._impl import _Base\n\n\
+         class Client(_Base):\n    def close(self): pass\n",
+    );
+    assert_impl_members(&analysis, &PUBLISHED);
+}
+
+#[test]
+fn a_class_after_an_import_of_the_same_name_binds_the_base() {
+    let analysis = package(
+        "from ._impl import _Base\n\nclass _Base:\n    def local(self): pass\n\n\
+         class Client(_Base):\n    def close(self): pass\n",
+    );
+    assert_impl_members(&analysis, &[("_Base.run", false), ("_Base._helper", false)]);
+    let held = analysis
+        .files()
+        .iter()
+        .find(|held| held.file().path().as_str() == "pkg/client.py")
+        .expect("the public module");
+    assert!(held.is_public("_Base.local"));
+}

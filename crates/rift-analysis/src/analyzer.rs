@@ -4016,7 +4016,7 @@ pub(crate) fn python_classes(facts: &SyntaxFacts) -> BTreeMap<(Option<&str>, &st
 
 /// The class a bare base name of `class` names in its module: the scope that evaluates the
 /// class header, the one holding the subclass, then the module.
-pub(crate) fn python_scoped_class<'facts>(
+fn python_scoped_class<'facts>(
     classes: &BTreeMap<(Option<&str>, &str), &'facts SyntaxSymbol>,
     class: &SyntaxSymbol,
     name: &str,
@@ -4027,7 +4027,9 @@ pub(crate) fn python_scoped_class<'facts>(
         .copied()
 }
 
-/// Each class of a Python module with each base its header lists, as written.
+/// Each class of a Python module with each base its header lists, as written. A subscripted
+/// base such as `_Base[int]` names the class it subscripts: the subscript parameterizes the
+/// base without changing which class it is.
 pub(crate) fn python_class_bases<'facts>(
     source: &'facts str,
     facts: &'facts SyntaxFacts,
@@ -4047,9 +4049,32 @@ pub(crate) fn python_class_bases<'facts>(
             let class = by_header.get(&edge.from)?;
             let start = usize::try_from(edge.target.start).ok()?;
             let end = usize::try_from(edge.target.end).ok()?;
-            Some((*class, source.get(start..end)?))
+            Some((*class, subscripted_value(source.get(start..end)?)))
         })
         .collect()
+}
+
+/// The value a trailing subscript reads, `_Base` for `_Base[int]`, or `text` itself when no
+/// subscript ends it.
+fn subscripted_value(text: &str) -> &str {
+    let text = text.trim();
+    if !text.ends_with(']') {
+        return text;
+    }
+    let mut depth = 0_usize;
+    for (at, character) in text.char_indices().rev() {
+        match character {
+            ']' => depth += 1,
+            '[' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return text[..at].trim_end();
+                }
+            }
+            _ => {}
+        }
+    }
+    text
 }
 
 /// Whether `text` is one Python name, not an attribute path, call, or subscript.

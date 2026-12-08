@@ -15,10 +15,8 @@ use rift_protocol::index::python_identifier_is_valid;
 use rift_syntax::{StaticBindingKind, SyntaxFacts, SyntaxSymbol};
 
 use super::super::{PreparedModule, SelectedFile};
-use super::exports::python_import_target;
-use crate::analyzer::{
-    PythonExports, is_python_identifier, python_class_bases, python_classes, python_scoped_class,
-};
+use super::exports::{is_package_file, python_import_target};
+use crate::analyzer::{PythonExports, is_python_identifier, python_class_bases, python_classes};
 
 /// What a module-level name binds after its import is followed.
 enum Bound<'source> {
@@ -39,18 +37,15 @@ struct Module<'source> {
     source: &'source str,
     facts: &'source SyntaxFacts,
     classes: BTreeMap<(Option<&'source str>, &'source str), &'source SyntaxSymbol>,
-    imports: BTreeMap<&'source str, Import>,
+    /// Each module-level import with the position where it binds its name; a later import
+    /// of a name replaces an earlier one.
+    imports: BTreeMap<&'source str, (u64, Import)>,
 }
 
 impl<'source> Module<'source> {
     fn new(file: &SelectedFile<'source>, module: &[String]) -> Self {
         let source = file.source;
-        let is_package = file
-            .path
-            .as_str()
-            .rsplit('/')
-            .next()
-            .is_some_and(|name| matches!(name, "__init__.py" | "__init__.pyi"));
+        let is_package = is_package_file(file.path.as_str());
         let spelled = |range: rift_syntax::ByteRange| {
             source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
         };
@@ -96,7 +91,7 @@ impl<'source> Module<'source> {
                 }
                 _ => continue,
             };
-            imports.insert(name, import);
+            imports.insert(name, (binding.available_from, import));
         }
         Self {
             path: file.path.as_str(),
@@ -110,21 +105,20 @@ impl<'source> Module<'source> {
 
 struct Package<'source> {
     modules: BTreeMap<Vec<String>, Module<'source>>,
+    /// The package's import count: each lookup step follows one import, so a chain ends
+    /// within it, cycles included.
+    steps: usize,
 }
 
 impl<'source> Package<'source> {
     /// What `name` binds in `module`, following each import to the module that defines it.
-    /// A name the module defines or imports comes first; a submodule answers otherwise, as
-    /// `from package import name` falls back to `package.name`. Each step follows one
-    /// import, so a chain ends within the package's import count, cycles included.
+    /// The module namespace holds the binding that ran last, so of a class definition and
+    /// an import of the same name the later one answers, as pyright takes the last
+    /// declaration. A submodule answers a name the module neither defines nor imports, as
+    /// `from package import name` falls back to `package.name`.
     fn lookup(&self, module: &[String], name: &str) -> Option<Bound<'source>> {
         let mut target = (module.to_vec(), name.to_owned());
-        let steps = self
-            .modules
-            .values()
-            .map(|module| module.imports.len())
-            .sum::<usize>();
-        for _ in 0..=steps {
+        for _ in 0..=self.steps {
             let (module, name) = &target;
             let submodule = || {
                 let mut path = module.clone();
@@ -136,13 +130,18 @@ impl<'source> Package<'source> {
             let Some(defining) = self.modules.get(module) else {
                 return submodule();
             };
-            if let Some(class) = defining.classes.get(&(None, name.as_str())) {
-                return Some(Bound::Class(defining.path, class));
-            }
-            match defining.imports.get(name.as_str()) {
-                Some(Import::Module(path)) => return Some(Bound::Module(path.clone())),
-                Some(Import::Name(path, export)) => target = (path.clone(), export.clone()),
-                None => return submodule(),
+            let class = defining.classes.get(&(None, name.as_str()));
+            let import = defining.imports.get(name.as_str());
+            match (class, import) {
+                (Some(class), Some((bound, _))) if class.item_range.start > *bound => {
+                    return Some(Bound::Class(defining.path, class));
+                }
+                (Some(class), None) => return Some(Bound::Class(defining.path, class)),
+                (_, Some((_, Import::Module(path)))) => return Some(Bound::Module(path.clone())),
+                (_, Some((_, Import::Name(path, export)))) => {
+                    target = (path.clone(), export.clone());
+                }
+                (None, None) => return submodule(),
             }
         }
         None
@@ -162,7 +161,13 @@ impl<'source> Package<'source> {
         if !is_python_identifier(first) {
             return None;
         }
-        let mut bound = match python_scoped_class(&defining.classes, class, first) {
+        // A class nested in another definition reads that scope first; the module
+        // namespace answers otherwise.
+        let mut bound = match class
+            .container
+            .as_deref()
+            .and_then(|scope| defining.classes.get(&(Some(scope), first)))
+        {
             Some(local) => Bound::Class(defining.path, local),
             None => self.lookup(module, first)?,
         };
@@ -189,15 +194,15 @@ pub(super) fn publish(
     established: &BTreeMap<&str, Vec<String>>,
     prepared: &mut PreparedModule,
 ) {
-    let package = Package {
-        modules: selected
-            .iter()
-            .filter_map(|file| {
-                let module = established.get(file.path.as_str())?;
-                Some((module.clone(), Module::new(file, module)))
-            })
-            .collect(),
-    };
+    let modules = selected
+        .iter()
+        .filter_map(|file| {
+            let module = established.get(file.path.as_str())?;
+            Some((module.clone(), Module::new(file, module)))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let steps = modules.values().map(|module| module.imports.len()).sum();
+    let package = Package { modules, steps };
     let module_of = package
         .modules
         .iter()
