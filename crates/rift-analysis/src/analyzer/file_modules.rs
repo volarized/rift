@@ -111,13 +111,14 @@ impl Records {
                     })
             })
             .collect::<Vec<_>>();
-        let key = |row: &rift_protocol::index::StoredEdge| {
-            serde_json::to_string(row).expect("stored edge JSON")
-        };
-        let mut written = self.edges.iter().map(key).collect::<BTreeSet<_>>();
+        let mut written = self
+            .edges
+            .iter()
+            .map(documented_type_edge_key)
+            .collect::<BTreeSet<_>>();
         for edge in references {
             let row = edge.to_protocol();
-            if !written.insert(key(&row)) {
+            if !written.insert(documented_type_edge_key(&row)) {
                 continue;
             }
             if self.edges.len() >= limit {
@@ -1118,4 +1119,58 @@ fn commonjs_module_source_units(semantics: &WorkspaceSemantics) -> BTreeSet<&Cor
         })
         .map(|edge| edge.occurrence().unit())
         .collect()
+}
+
+/// The identity used when retaining a documentation type edge already read by a provider.
+fn documented_type_edge_key(
+    row: &rift_protocol::index::StoredEdge,
+) -> (
+    SymbolFqdn,
+    SymbolFqdn,
+    rift_protocol::read::ExactKind,
+    Option<rift_protocol::read::SourceUnitSpan>,
+) {
+    (
+        row.from.clone(),
+        row.to.clone(),
+        row.kind.clone(),
+        row.occurrence.clone(),
+    )
+}
+
+#[cfg(test)]
+mod documented_type_tests {
+    use super::*;
+    use rift_protocol::read::{EdgeDerivation, EdgeProvider};
+
+    #[test]
+    fn documented_type_edge_identity_joins_provider_metadata() {
+        let first: rift_protocol::index::StoredEdge = serde_json::from_value(serde_json::json!({
+            "from": "rift://symbol/local/~/javascript/@file/main.js",
+            "to": "rift://symbol/npm/x/~/javascript/x#Foo",
+            "kind": "has_type", "kinds": ["has_type"],
+            "occurrence": {"unit": "rift://source/project/main.js", "range": {"start": 10, "end": 13}},
+            "provider": "static", "derivation": "resolution"
+        })).expect("type edge");
+        let mut second = first.clone();
+        second.provider = EdgeProvider::Lsp;
+        second.derivation = EdgeDerivation::Heuristic;
+        second.confidence = Some(0.5);
+        assert_eq!(
+            documented_type_edge_key(&first),
+            documented_type_edge_key(&second)
+        );
+        let mut written = BTreeSet::from([documented_type_edge_key(&first)]);
+        written.insert(documented_type_edge_key(&second));
+        assert_eq!(written.len(), 1);
+        second.occurrence.as_mut().expect("site").range.start += 1;
+        written.insert(documented_type_edge_key(&second));
+        second.to = first.from.clone();
+        written.insert(documented_type_edge_key(&second));
+        second.from = first.to.clone();
+        written.insert(documented_type_edge_key(&second));
+        second.kind = rift_protocol::read::ExactKind("reads".to_owned());
+        written.insert(documented_type_edge_key(&second));
+        assert_eq!(written.len(), 5);
+    }
 }

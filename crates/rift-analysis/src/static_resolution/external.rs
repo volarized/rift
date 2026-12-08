@@ -1011,6 +1011,7 @@ impl<'source> Index<'source> {
             return None;
         }
         let import @ (specifier, _) = match binding.kind {
+            StaticBindingKind::JavaScriptTypeDeclaration if tail.is_empty() => return Some(()),
             StaticBindingKind::JavaScriptTypeImport { module, export } => {
                 (file.text(module)?, Some(file.text(export)?))
             }

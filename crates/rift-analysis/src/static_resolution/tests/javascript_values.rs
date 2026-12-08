@@ -523,7 +523,7 @@ fn commonjs_required_nested_members_resolve_no_literal_property() {
 }
 
 #[test]
-fn javascript_jsdoc_declarations_bind_and_lib_types_match_typescript() {
+fn javascript_jsdoc_declarations_bind_in_their_declaration_scope() {
     let source = "/** @template T @param {T} x */\nfunction identity(x) {}\n/** @typedef {{ value: string }} Foo */\n/** @callback Handler */\n/** @param {Foo} x @param {Handler} h */\nfunction use(x,h) {}";
     let result = resolution("javascript", &[("main.js", source)], &[], WORK_MAX);
     assert_eq!(
@@ -545,7 +545,7 @@ fn javascript_jsdoc_declarations_bind_and_lib_types_match_typescript() {
         "javascript",
         &[(
             "main.js",
-            "/** @template T @param {T} x */\nfunction identity(x) {}\n/** @param {T} x */\nfunction outside(x) {}",
+            "/** @template T @param {T} x */\nfunction identity(x) { /** @param {T} value */ function inside(value) {} }\n/** @param {T} x */\nfunction outside(x) {}",
         )],
         &[],
         WORK_MAX,
@@ -554,27 +554,27 @@ fn javascript_jsdoc_declarations_bind_and_lib_types_match_typescript() {
         scoped.omitted.get(&rift_protocol::read::EdgeKind::HasType),
         Some(&1)
     );
-    let js = resolution(
-        "javascript",
-        &[(
-            "main.js",
-            "/** @param {Object} a @param {Array<string>} b @param {Promise<string>} c @param {Error} d */\nfunction use(a,b,c,d) {}",
-        )],
-        &[],
-        WORK_MAX,
-    );
-    let ts = resolution(
-        "typescript",
-        &[(
-            "main.ts",
-            "function use(a: Object, b: Array<string>, c: Promise<string>, d: Error) {}",
-        )],
-        &[],
-        WORK_MAX,
-    );
+    for source in [
+        "/** @template [T=object] */ class Cache { /** @param {T} initial */ constructor(initial) {} }",
+        "/** @template T */ class Cache { /** @param {T} initial */ constructor(initial) {} /** @returns {T} */ get() {} }",
+        "/** @template T */ const identity = function(x) { /** @type {T} */ let inner; };",
+    ] {
+        let result = resolution("javascript", &[("main.js", source)], &[], WORK_MAX);
+        assert_eq!(result.unresolved_sites, 0, "{source}");
+        assert_eq!(
+            result.omitted.get(&rift_protocol::read::EdgeKind::HasType),
+            None,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn javascript_jsdoc_unbound_type_names_are_counted() {
+    let source = "/** @param {Object} a @param {Array<string>} b @param {Promise<string>} c @param {Error} d @param {Map<string, Date>} e */ function use(a,b,c,d,e) {}";
+    let result = resolution("javascript", &[("main.js", source)], &[], WORK_MAX);
     assert_eq!(
-        js.omitted.get(&rift_protocol::read::EdgeKind::HasType),
-        ts.omitted.get(&rift_protocol::read::EdgeKind::HasType)
+        result.omitted.get(&rift_protocol::read::EdgeKind::HasType),
+        Some(&6)
     );
-    assert_eq!(js.unresolved_sites, ts.unresolved_sites);
 }

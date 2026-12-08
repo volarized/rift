@@ -76,25 +76,6 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         let language = file.document.facts.language().name.as_str();
-        if rift_syntax::EcmaScriptLanguage::parse(language).is_some()
-            && reference.role == ReferenceRole::Type
-            && file
-                .text(reference.target)
-                .is_some_and(Self::javascript_lib_type)
-            && file.text(reference.target).is_some_and(|name| {
-                matches!(
-                    file.binding(
-                        name.split('.').next().unwrap_or_default(),
-                        reference.target.start,
-                        |_| true,
-                        work
-                    ),
-                    Binding::Missing
-                )
-            })
-        {
-            return;
-        }
         let occurrence = (language != "rust" && reference.role != ReferenceRole::Type)
             .then(|| self.external_type(file, reference.target, work))
             .flatten()
@@ -138,20 +119,6 @@ impl<'source> Index<'source> {
             // after `const plain = 1`.
             result.record_unit_omission(file.document.placement.unit(), role_kind(reference.role));
         }
-    }
-
-    /// These lib declarations have the same treatment in TypeScript and `JSDoc`.
-    fn javascript_lib_type(name: &str) -> bool {
-        use rift_syntax::EcmaScriptWellKnownName;
-        matches!(
-            EcmaScriptWellKnownName::parse(name),
-            Some(
-                EcmaScriptWellKnownName::Object
-                    | EcmaScriptWellKnownName::ArrayType
-                    | EcmaScriptWellKnownName::Promise
-                    | EcmaScriptWellKnownName::Error
-            )
-        )
     }
 
     /// Whether the name an unresolved reference starts with binds a declaration of the
