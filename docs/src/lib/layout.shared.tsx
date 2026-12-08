@@ -14,14 +14,15 @@ type ThemeSwitch = NonNullable<BaseLayoutProps["themeSwitch"]>;
 const globalLink: LinkItems[number] = { text: "Global", url: "/global", active: "nested-url" };
 
 /**
- * Link items of the docs layout.
+ * Link items of the docs layout: none.
  *
  * DocsLayout lists link items in the sidebar above the page tree, and takes the same set as
  * the home mobile menu (`on: "menu" | "all"`), so `on` cannot drop an item from the sidebar
- * alone. Install and Docs repeat page tree entries there; only the link that leaves the docs
- * stays.
+ * alone. Install and Docs repeat page tree entries there. Global leaves the docs, so the
+ * `[Global](/global)` link entry in `content/docs/meta.json` lists it after the page tree, as
+ * the last sidebar item.
  */
-export const docsLinks: LinkItems = [globalLink];
+export const docsLinks: LinkItems = [];
 
 /**
  * Replaces fumadocs' built-in switch with the animate-ui one, which wipes the new theme across

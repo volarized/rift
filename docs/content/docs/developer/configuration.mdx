@@ -36,7 +36,9 @@ its members joined by `_` and uppercased. `[providers.syntax] max_syntax_element
 `RIFT_SERVER_PORT_RANGE_MIN`:
 
 ```sh
-RIFT_PROVIDERS_SYNTAX_MAX_SYNTAX_ELEMENTS=5000000 RIFT_PROVIDERS_SYNTAX_MAX_FILE=16mb rift server start
+RIFT_PROVIDERS_SYNTAX_MAX_SYNTAX_ELEMENTS=5000000 \
+RIFT_PROVIDERS_SYNTAX_MAX_FILE=16mb \
+  rift server start
 ```
 
 - a variable's value replaces the file's value for its key. A key no variable names keeps the
@@ -334,7 +336,9 @@ as `RIFT_DOCUMENTATION_MAX_FILE` and `RIFT_DOCUMENTATION_MAX_SYNTAX_ELEMENTS`, u
 next server start:
 
 ```sh
-RIFT_DOCUMENTATION_MAX_FILE=16mb RIFT_DOCUMENTATION_MAX_SYNTAX_ELEMENTS=5000000 rift server start
+RIFT_DOCUMENTATION_MAX_FILE=16mb \
+RIFT_DOCUMENTATION_MAX_SYNTAX_ELEMENTS=5000000 \
+  rift server start
 ```
 
 ## Dependencies

@@ -86,4 +86,34 @@ rift configure mcp --agent opencode
 
 </Tab>
 
+<Tab value="Other">
+
+For an agent without a preset, point `--path` at its own locations:
+
+```sh
+rift configure skill --path <DIR>
+rift configure mcp --path <FILE>
+```
+
+- `<DIR>` is a skills folder; the skill lands in its `rift` folder.
+- `<FILE>` is a `.json` file (`mcpServers`), `opencode.json` (`mcp.servers`), a `.toml` file (`mcp_servers`), or a `.yaml` Omnigent server file.
+- `--path` replaces `--agent`; the two conflict. Without either, the commands write `.agents/skills` and `.mcp.json`.
+
+</Tab>
+
 </AgentTabs>
+
+## Use
+
+1. Run [`rift config recommend`](/docs/cli#rift-config-recommend) from the project directory.
+   It reads the visible project files and prints one block per detected language: an install
+   command when the language server is missing and Rift knows one, then the `rift config set`
+   command that selects the server. It leaves `rift.toml` unchanged.
+2. Apply the proposed configuration blocks: run the printed commands, or set the same properties
+   in `rift.toml` (see [LSP recommendations](/docs/developer/configuration#lsp-recommendations)).
+   Read each install command before you run it.
+3. Ask the agent to use Rift, for example:
+
+   ```text
+   show me the authentication flow using rift via mcp
+   ```

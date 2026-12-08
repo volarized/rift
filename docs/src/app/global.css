@@ -239,6 +239,14 @@
   }
 }
 
+/* On wide screens the docs grid centers its columns by splitting the free width
+ * in two, which leaves a half pixel when that width is odd. The sidebar aligns
+ * its content to its end edge, so the half pixel would offset every item and
+ * footer icon; rounding the sidebar width down keeps them on whole pixels. */
+#nd-sidebar {
+  width: round(down, 100%, 1px);
+}
+
 /* Fumadocs supplies different search sizes for the header and sidebar. */
 [data-search],
 [data-search-full] {
