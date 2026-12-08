@@ -302,8 +302,7 @@ export const strandShaders = {
       float lengthOnShell = readPath(approachSamples).w;
       float seed = traceAppearance.y;
       float trail = min(lengthOnShell, mix(0.54, 2.15, seed * seed));
-      // The strokes start once the feed is in view above the sphere.
-      float formed = smoothstep(0.56, 0.98, animation.y);
+      float formed = smoothstep(0.12, 0.98, animation.y);
       float head = min(distance, lengthOnShell);
       float tail = max(0.0, distance - trail * formed);
       if (head <= tail) {
