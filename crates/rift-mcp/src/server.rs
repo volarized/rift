@@ -6277,6 +6277,66 @@ done
     }
 
     #[tokio::test]
+    async fn fresh_search_symbols_waits_for_each_external_publication() -> TestResult {
+        let (directory, assembled) = unsupervised_fixture().await?;
+        let server = &assembled.server;
+        let created = directory.path().join("external.rs");
+        let renamed = directory.path().join("renamed.rs");
+        for (step, (name, expected_path)) in [
+            ("external_created", Some("external.rs")),
+            ("external_modified", Some("external.rs")),
+            ("external_modified", Some("renamed.rs")),
+            ("external_modified", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match step {
+                0 => fs::write(&created, "pub fn external_created() {}\n")?,
+                1 => fs::write(&created, "pub fn external_modified() {}\n")?,
+                2 => fs::rename(&created, &renamed)?,
+                3 => fs::remove_file(&renamed)?,
+                _ => unreachable!(),
+            }
+            let epoch = server.validation.observe_whole_workspace()?;
+            // A recorded failure makes every single read answer stale immediately,
+            // until the test publishes the change itself.
+            record_failure_at(server, epoch).await?;
+            let stale = search_symbols(server, name).await?;
+            stale_index_of(&stale.warnings)?;
+
+            let mut waiting = Box::pin(fresh_search_symbols(server, name));
+            assert!(
+                tokio::time::timeout(UNWAITED_READ_MAX, waiting.as_mut())
+                    .await
+                    .is_err(),
+                "step {step}: a stale answer must wait for the covering publication"
+            );
+            assert_eq!(
+                rebuild_workspace(
+                    &assembled.context,
+                    server.validation.take_pending(),
+                    workspace_capture(),
+                )
+                .await?,
+                RebuildOutcome::Published
+            );
+            let fresh = tokio::time::timeout(UNWAITED_READ_MAX, waiting).await??;
+            assert!(stale_index_of(&fresh.warnings).is_err(), "{fresh:?}");
+            let paths: Vec<_> = fresh
+                .results
+                .iter()
+                .map(|hit| hit.path.as_ref().map(|path| path.0.as_str()))
+                .collect();
+            assert_eq!(
+                paths,
+                expected_path.into_iter().map(Some).collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn external_create_modify_rename_and_delete_stay_current() -> TestResult {
         let (directory, server) = fixture().await?;
         let created = directory.path().join("external.rs");
@@ -6448,8 +6508,8 @@ done
     }
 
     /// The watcher here watches no path, so every observation comes from a read's own
-    /// capture: a read after a `.gitignore` write answers from the ignore files on disk
-    /// however late the watcher reports that write.
+    /// capture: reads after a `.gitignore` write wait for a fresh answer from the ignore
+    /// files on disk however late the watcher reports that write.
     #[tokio::test]
     async fn ignore_file_changes_reach_a_read_without_a_watcher_event() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -6481,7 +6541,7 @@ done
         );
 
         fs::write(directory.path().join(".gitignore"), "policy.rs\n")?;
-        let hidden = search_symbols(&server, "policy_hidden").await?;
+        let hidden = fresh_search_symbols(&server, "policy_hidden").await?;
         assert!(
             hidden.results.is_empty(),
             "a read after the ignore file hid policy.rs must not answer from it: {hidden:?}"
@@ -6496,7 +6556,7 @@ done
         );
 
         fs::remove_file(directory.path().join(".gitignore"))?;
-        let shown = search_symbols(&server, "policy_hidden").await?;
+        let shown = fresh_search_symbols(&server, "policy_hidden").await?;
         assert_eq!(
             shown.results.len(),
             1,
