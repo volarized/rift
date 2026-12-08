@@ -2300,7 +2300,14 @@ fn test_imports_of_a_directory_specifier_name_its_index_module() {
         module_manifest(),
     );
     assert_eq!(call_count(&index, "text.ts#text", "stream.ts#stream"), 2);
-    assert!(has_edge(&index, EdgeKind::Imports, "text.ts", "index.ts"));
+    // index.ts is the package's types entry: TypeScript's `loadNodeModuleFromDirectoryWorker`
+    // falls back to the package index when the manifest names no package file.
+    assert!(has_edge(
+        &index,
+        EdgeKind::Imports,
+        "text.ts",
+        "/typescript/fixture"
+    ));
 }
 
 #[test]
