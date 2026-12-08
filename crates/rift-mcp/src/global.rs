@@ -2835,6 +2835,24 @@ mod tests {
         );
     }
 
+    /// A package read over a context whose read failed warns `package_context_degraded`
+    /// with resolver `context` and the failure as its reason.
+    #[test]
+    fn route_warnings_name_a_failed_context_read() {
+        let reason = "the dependency context could not be read: the fixture reader fails";
+        let context = Arc::new(DependencyContext::unavailable(reason.to_owned()));
+        let route =
+            GlobalRoute::unanswered(&context, RouteState::Disabled, Arc::new(Mutex::new(None)));
+
+        assert_eq!(
+            route.warnings()[1..],
+            [rift_protocol::read::ReadWarning::PackageContextDegraded {
+                resolver: "context".to_owned(),
+                reason: reason.to_owned(),
+            }]
+        );
+    }
+
     /// A read that asked the global API for no package facts of its own carries the service
     /// state alone: none of the context's own warnings.
     #[test]

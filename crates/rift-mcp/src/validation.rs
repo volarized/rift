@@ -11475,6 +11475,44 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The twin that publishes the known context takes the complete startup capture the
+    /// pending publication still offered, so the first request after the context reuses
+    /// it; the pending publication offers it no more.
+    #[tokio::test]
+    async fn the_context_twin_carries_the_prepared_read_capture() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        let (mut context, _invalidations) = initial_preparation_context(root)?;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        context.context_reader = Arc::new(move |_, _, _, _| {
+            let _released = held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+            Ok(rift_dependency::DependencyContext::default())
+        });
+        let pending = pending_complete_publication(&context).await?;
+        let capture = Arc::new(rift_index::LastCapture::default());
+        *pending
+            .prepared_read_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((pending.epoch, Arc::clone(&capture)));
+
+        let twin = pending
+            .with_dependency_context(Arc::new(rift_dependency::DependencyContext::default()));
+        drop(release);
+        let (epoch, carried) = twin
+            .take_prepared_read_capture()
+            .ok_or("the twin offers the prepared capture")?;
+        assert_eq!(epoch, pending.epoch);
+        assert!(Arc::ptr_eq(&carried, &capture));
+        assert!(pending.take_prepared_read_capture().is_none());
+        Ok(())
+    }
+
     fn complete_initial_batch(
         context: &super::IndexSupervisorContext,
         initial: super::InitialWorkspacePreparation,
