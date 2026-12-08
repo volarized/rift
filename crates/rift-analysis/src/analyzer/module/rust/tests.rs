@@ -5627,3 +5627,94 @@ fn transparent_item_macros_accept_hidden_documentation_and_refuse_comment_prefix
         );
     }
 }
+
+#[test]
+fn module_scope_tracks_nested_use_groups_and_relative_heads() {
+    let path = ProjectPath::new("src/lib.rs").expect("Rust source path");
+    let text = r"
+        use self::outer::{self as Renamed, Item as Root};
+        use ::outer::Item as GlobalRoot;
+        use super::Item as PastRoot;
+        impl GlobalRoot { fn root() {} }
+        mod outer {
+            pub struct Item;
+            use self::inner::{self as Nested, Item as Child};
+            use ::inner::{Item as GlobalChild};
+            impl GlobalChild { fn child() {} }
+            mod inner {
+                pub struct Item;
+                use super::{Item as Parent, self as ParentModule};
+                use self::Item as Local;
+                use crate::outer::Item as CrateRoot;
+                use super::super::super::Item as PastNestedRoot;
+                fn block() { use super::Item as Block; }
+            }
+        }
+    ";
+    let syntax = RustSyntaxProvider::default()
+        .analyze(
+            SyntaxSource { path: &path, text },
+            rift_syntax::SyntaxLimits::default(),
+        )
+        .expect("Rust syntax")
+        .into_facts();
+    let file = super::super::SelectedFile {
+        path: &path,
+        source: text,
+        syntax: &syntax,
+    };
+    let anchors = anchors(&[("Cargo.toml", MANIFEST)], path.as_str(), text);
+    let namespace = vec!["crate_root".to_owned()];
+    let scope = super::module_scope::ModuleScope::new(&file, &namespace, &anchors);
+    let mut imports = Vec::new();
+    for imported in syntax.static_facts().expect("Rust facts").rust_uses() {
+        let name = scope.name(text, imported).expect("bound name");
+        let Some(module) = scope.module_of(imported.scope) else {
+            assert_eq!(name, "Block");
+            continue;
+        };
+        let segments =
+            super::module_scope::import_segments(&file, &imported.path).expect("use path");
+        assert_eq!(
+            segments.global,
+            matches!(name.as_str(), "GlobalRoot" | "GlobalChild")
+        );
+        // Reexports keep their existing interpretation of global paths.
+        let target = super::requested_path(module, &segments.segments).map(|path| path.join("::"));
+        imports.push((module.join("::"), name, target));
+    }
+    let imports = imports
+        .iter()
+        .map(|(module, name, target)| (module.as_str(), name.as_str(), target.as_deref()))
+        .collect::<Vec<_>>();
+    let outer = "crate_root::outer";
+    let inner = "crate_root::outer::inner";
+    assert_eq!(
+        imports,
+        [
+            ("crate_root", "Root", Some("crate_root::outer::Item")),
+            ("crate_root", "Renamed", Some(outer)),
+            ("crate_root", "GlobalRoot", Some("crate_root::outer::Item")),
+            ("crate_root", "PastRoot", None),
+            (outer, "Child", Some("crate_root::outer::inner::Item")),
+            (outer, "Nested", Some(inner)),
+            (outer, "GlobalChild", Some("crate_root::outer::inner::Item")),
+            (inner, "ParentModule", Some(outer)),
+            (inner, "Parent", Some("crate_root::outer::Item")),
+            (inner, "Local", Some("crate_root::outer::inner::Item")),
+            (inner, "CrateRoot", Some("crate_root::outer::Item")),
+            (inner, "PastNestedRoot", None),
+        ]
+    );
+    // A global import must not give an implementation a same-named local type's identity.
+    let found = placed(&[(path.as_str(), text)]);
+    for (name, expected) in [
+        ("GlobalRoot::root", "GlobalRoot/root"),
+        ("outer::GlobalChild::child", "outer/GlobalChild/child"),
+    ] {
+        assert_eq!(
+            found[&(path.as_str().to_owned(), name.to_owned())],
+            expected
+        );
+    }
+}

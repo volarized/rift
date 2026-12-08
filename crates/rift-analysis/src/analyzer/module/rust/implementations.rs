@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::{SymbolFqdn, SymbolPath};
 use rift_protocol::read::SymbolKind;
-use rift_syntax::{
-    ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticFacts, SyntaxSymbol,
-};
+use rift_syntax::{ByteRange, RustSymbolKind, StaticBindingKind, StaticFacts, SyntaxSymbol};
 
 use super::super::{Anchors, SelectedFile};
-use super::{Modules, macros, source_identifier};
+use super::{
+    Modules, macros,
+    module_scope::{ModuleScope, import_segments, module_items},
+    requested_path,
+};
 use crate::ModulePlacementInput;
 
 /// Import bindings followed for one written type path; a longer chain stays unresolved.
@@ -249,9 +251,9 @@ impl<'source> WrittenOwners<'source> {
             return None;
         }
         match symbol.container.as_deref() {
-            None => absolute_path(self.module, &segments),
+            None => requested_path(self.module, &segments),
             Some(container) if self.inline_modules.contains(container) => {
-                absolute_path(&anchored_path(anchors, container)?, &segments)
+                requested_path(&anchored_path(anchors, container)?, &segments)
             }
             Some(_) => None,
         }
@@ -268,7 +270,9 @@ impl Types {
         modules: &Modules<'_, '_>,
         budget: &mut Budget,
     ) -> Option<()> {
-        let mut scopes = BTreeMap::new();
+        budget.charge(file.syntax.symbols().len())?;
+        budget.charge(facts.bindings().len())?;
+        let scopes = ModuleScope::new(file, module, anchors);
         self.declare_module(module.to_vec(), modules.file(file));
         for symbol in module_items(file) {
             budget.charge(1)?;
@@ -280,9 +284,6 @@ impl Types {
             };
             let path = identity.qualified_path().clone();
             if RustSymbolKind::Module.matches(symbol.kind) {
-                if let Some(body) = symbol.body_range {
-                    scopes.insert(body, path.clone());
-                }
                 self.declare_module(path, modules.module(file, symbol));
                 continue;
             }
@@ -304,40 +305,32 @@ impl Types {
             declared.nominal &= nominal && declared.path == identity.path();
             declared.admitted |= admitted == Some(true);
         }
-        let bindings = facts
-            .bindings()
-            .iter()
-            .filter_map(|binding| match binding.kind {
-                StaticBindingKind::RustUse { path } => Some((path, binding.name)),
-                _ => None,
-            })
-            .collect::<BTreeMap<_, _>>();
         for imported in facts.rust_uses() {
             budget.charge(1)?;
             let admitted = modules.admitted(file, imported.range);
             if admitted == Some(false) {
                 continue;
             }
-            let module = if file_scope(file.source) == Some(imported.scope) {
-                module
-            } else if let Some(path) = scopes.get(&imported.scope) {
-                path
-            } else {
+            let Some(module) = scopes.module_of(imported.scope) else {
                 continue;
             };
             if imported.glob {
                 self.globs.insert(module.to_vec());
                 continue;
             }
-            let Some(name) = bindings
-                .get(&imported.range)
-                .and_then(|name| macros::text_range(file.source, *name))
-                .and_then(source_identifier)
-            else {
+            let Some(name) = scopes.name(file.source, imported) else {
                 continue;
             };
             let target = (admitted == Some(true))
-                .then(|| import_path(file.source, module, &imported.path))
+                .then(|| {
+                    let path = import_segments(file, &imported.path)?;
+                    // Global paths name extern crates (or the root in edition 2015),
+                    // never a type relative to the current module.
+                    if path.global {
+                        return None;
+                    }
+                    requested_path(module, &path.segments)
+                })
                 .flatten();
             let mut path = module.to_vec();
             path.push(name);
@@ -399,88 +392,7 @@ impl Types {
     }
 }
 
-/// The declarations whose innermost scope is the file or an inline module's body. A block
-/// of a function, constant, static, or any other declaration holds the rest.
-pub(super) fn module_items<'source>(
-    file: &SelectedFile<'source>,
-) -> impl Iterator<Item = &'source SyntaxSymbol> {
-    let mut enclosing = Vec::<&SyntaxSymbol>::new();
-    file.syntax.symbols().iter().filter(move |symbol| {
-        while enclosing
-            .last()
-            .is_some_and(|parent| parent.item_range.end <= symbol.item_range.start)
-        {
-            enclosing.pop();
-        }
-        let item = enclosing
-            .iter()
-            .all(|parent| RustSymbolKind::Module.matches(parent.kind));
-        enclosing.push(symbol);
-        item
-    })
-}
-
-/// The range `use` declarations outside every inline module apply to: the file from its
-/// first token on.
-pub(crate) fn file_scope(source: &str) -> Option<ByteRange> {
-    let written =
-        source.trim_start_matches(|first: char| first.is_whitespace() || first == '\u{feff}');
-    Some(ByteRange {
-        start: u64::try_from(source.len() - written.len()).ok()?,
-        end: u64::try_from(source.len()).ok()?,
-    })
-}
-
 fn anchored_path(anchors: &BTreeMap<String, SymbolFqdn>, name: &str) -> Option<Vec<String>> {
     let identity = SymbolFqdn::parse(anchors.get(name)?.as_str()).ok()?;
     Some(identity.qualified_path().clone())
-}
-
-/// The crate path one `use` leaf names from `module`.
-fn import_path(source: &str, module: &[String], ranges: &[ByteRange]) -> Option<Vec<String>> {
-    let mut segments = Vec::new();
-    for range in ranges {
-        let text = macros::text_range(source, *range)?;
-        segments.extend(text.split("::").map(|segment| segment.trim().to_owned()));
-    }
-    if segments.len() > 1
-        && segments
-            .last()
-            .is_some_and(|last| RustKeyword::SelfValue.matches(last))
-    {
-        segments.pop();
-    }
-    absolute_path(module, &segments)
-}
-
-/// A written path read from `module`: `crate`, `self`, and each leading `super` as written;
-/// any other first segment is a name of the module. Edition 2015 reads such a `use` path from
-/// the crate root; there it names nothing and the implementation keeps its module.
-fn absolute_path(module: &[String], segments: &[String]) -> Option<Vec<String>> {
-    let mut rest = segments;
-    let mut base = module;
-    match rest.first()?.as_str() {
-        RustKeyword::CRATE => {
-            base = module.get(..1)?;
-            rest = &rest[1..];
-        }
-        RustKeyword::SELF_VALUE => rest = &rest[1..],
-        _ => {}
-    }
-    while rest
-        .first()
-        .is_some_and(|segment| RustKeyword::Super.matches(segment))
-    {
-        let (_, parent) = base.split_last()?;
-        if parent.is_empty() {
-            return None;
-        }
-        base = parent;
-        rest = &rest[1..];
-    }
-    let mut path = base.to_vec();
-    for segment in rest {
-        path.push(source_identifier(segment)?);
-    }
-    Some(path)
 }
