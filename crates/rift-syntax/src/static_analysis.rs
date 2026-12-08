@@ -877,6 +877,12 @@ impl StaticFacts {
         &self.0.references
     }
 
+    /// Type expressions written inside JavaScript documentation comments.
+    #[must_use]
+    pub fn javascript_documented_types(&self) -> &[ByteRange] {
+        &self.0.javascript_documented_types
+    }
+
     /// Whether a reference was written in a JavaScript documentation type expression.
     #[must_use]
     pub fn is_javascript_documented_type(&self, range: ByteRange) -> bool {
