@@ -208,7 +208,7 @@ export const traceShaders = {
         if (tailDistance >= approachLength) {
           // Past the intake a trace stays on the road and fades out with the scroll.
           // It is gone before the sphere shows, so no line passes the sphere by.
-          edgeFade *= (1.0 - smoothstep(0.08, 0.6, animation.y)) * mix(
+          edgeFade *= (1.0 - smoothstep(0.08, 0.3, animation.y)) * mix(
             1.0,
             smoothstep(approachLength, approachLength + 2.0, tailDistance),
             smoothstep(0.0, 0.3, animation.y)
