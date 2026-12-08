@@ -2,7 +2,9 @@
 
 use super::javascript::{ModuleMode, PackageModes, javascript_or_typescript, js_binding};
 use super::{File, Target, Work};
-use crate::analyzer::module::typescript::{binding_name_from_token, folder_path};
+use crate::analyzer::module::typescript::{
+    binding_name_from_token, folder_path, package_file_candidates,
+};
 use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::EcmaScriptToken;
 use rift_syntax::EcmaScriptWellKnownName;
@@ -1014,20 +1016,16 @@ pub(super) fn declared_file<'index, 'source>(
     if manifest.is_some_and(|manifest| !manifest.known) {
         return None;
     }
+    // TypeScript's `loadNodeModuleFromDirectoryWorker` reads `typings`, `types`, then `main`.
     let written = manifest.and_then(|manifest| manifest.types.as_ref().or(manifest.main.as_ref()));
     if let Some(written) = written
         && stems.iter().all(|stem| {
             first_declared(files, std::slice::from_ref(stem), SOURCES, DECLARATIONS).is_none()
         })
         && let Some(file) = folder_path(folder, written).and_then(|written| {
-            typed_file(files, &written).or_else(|| {
-                let (stem, sources, declarations) = declared_extensions(
-                    &written,
-                    Spelling::Relative,
-                )
-                .unwrap_or((written.as_str(), SOURCES, DECLARATIONS));
-                first_declared(files, &[stem.to_owned()], sources, declarations)
-            })
+            package_file_candidates(&written, false)
+                .into_iter()
+                .find_map(|candidate| typed_file(files, &candidate))
         })
     {
         return Some(file);

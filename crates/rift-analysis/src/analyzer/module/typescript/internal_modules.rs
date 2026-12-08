@@ -579,7 +579,8 @@ fn foreign_directories(input: &ModulePlacementInput<'_>, package: &str) -> BTree
         .iter()
         .chain(input.context_sources())
         .filter_map(|source| {
-            let directory = source.path().as_str().strip_suffix("/package.json")?;
+            let directory = super::manifest_directory(source.path().as_str())
+                .filter(|directory| !directory.is_empty())?;
             let named = (source.text().len() <= input.syntax().source_bytes_max())
                 .then(|| serde_json::from_str::<NestedManifest>(source.text()).ok())
                 .flatten()

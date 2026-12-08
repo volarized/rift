@@ -20,6 +20,7 @@ use rift_syntax::{
 use super::python_edges::Read;
 use super::{Binding, File, Index, StaticResolution, Work};
 use crate::ModulePlacementInput;
+use crate::analyzer::module::typescript::{PACKAGE_MANIFEST, PackageFileField, PackageFileFields};
 
 mod names;
 mod sites;
@@ -135,7 +136,7 @@ impl<'source> Owners<'source> {
                     inherited.push((owners.cargo.len(), pending));
                     owners.cargo.push((directory.to_owned(), direct));
                 }
-                "package.json" => {
+                PACKAGE_MANIFEST => {
                     let Ok(manifest) = serde_json::from_str::<serde_json::Value>(source.text())
                     else {
                         continue;
@@ -536,13 +537,14 @@ fn npm_dependencies(
 /// Language a package's entry is written in: TypeScript when the manifest names a type
 /// declaration or a TypeScript entry, else JavaScript.
 fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> Option<&'static str> {
-    let typescript = ["types", "typings"]
-        .iter()
-        .any(|key| manifest.get(key).is_some_and(serde_json::Value::is_string));
-    if typescript {
+    if manifest
+        .as_object()
+        .and_then(PackageFileFields::declared_types)
+        .is_some()
+    {
         return Some("typescript");
     }
-    let mut pending = ["main", "module", "exports"]
+    let mut pending = [PackageFileField::Main.name(), "module", "exports"]
         .iter()
         .filter_map(|key| manifest.get(key))
         .collect::<Vec<_>>();

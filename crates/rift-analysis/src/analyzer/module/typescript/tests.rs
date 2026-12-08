@@ -151,7 +151,7 @@ fn prepared_observed(
         &language,
         &origin,
         &sources,
-        ExactPackageLimits::new(20, 16 * 1024 * 1024),
+        ExactPackageLimits::new(25, 16 * 1024 * 1024),
     )
     .expect("bounded captured input")
     .with_framework_context(&context, &[])
@@ -488,7 +488,8 @@ fn unselected_physical_module_and_parser_errors_remain_unresolved() {
 #[test]
 fn types_target_precedence_and_export_conditions_preserve_observed_order() {
     let metadata =
-        r#"{"name":"prettier","version":"3.8.5","types":"./index.d.ts","typings":"./other.d.ts"}"#;
+        r#"{"name":"prettier","version":"3.8.5","types":"./other.d.ts","typings":"./index.d.ts"}"#;
+    // TypeScript's `readPackageJsonTypesFields` reads `typings` before `types`.
     assert!(!one(metadata, "index.d.ts", "export class Example {}").is_empty());
     assert!(in_path_module(
         &one(metadata, "other.d.ts", "export class Example {}"),
@@ -1843,7 +1844,8 @@ fn package_entries_take_declared_types_in_the_compiler_order() {
             Some("lib/index.d.ts"),
         ),
         ("", vec!["index.d.ts"], Some("index.d.ts")),
-        ("", vec!["index.ts", "index.d.ts"], None),
+        // TypeScript's `loadModuleFromFile` tries the package index's `.ts` first.
+        ("", vec!["index.ts", "index.d.ts"], Some("index.ts")),
         ("", vec!["index.tsx", "index.d.ts"], None),
         (r#","main":"""#, vec!["index.d.ts"], Some("index.d.ts")),
         (r#","main":".""#, vec!["index.d.ts"], Some("index.d.ts")),
@@ -1858,7 +1860,13 @@ fn package_entries_take_declared_types_in_the_compiler_order() {
             Some("lib/types.d.mts"),
         ),
         (r#","main":"../index.d.ts""#, vec!["index.d.ts"], None),
-        (r#","main":"./lib.js""#, vec!["index.d.ts"], None),
+        // TypeScript's `loadNodeModuleFromDirectoryWorker` falls back to the package index
+        // when the `main` file is not found.
+        (
+            r#","main":"./lib.js""#,
+            vec!["index.d.ts"],
+            Some("index.d.ts"),
+        ),
     ] {
         let files = members
             .iter()
@@ -1946,8 +1954,11 @@ fn package_entry_paths_are_requested_within_the_source_bound() {
     };
     let paths = requested(manifest.len()).expect("requested paths");
     assert!(paths.iter().any(|path| path.0 == "lib/index.js"));
-    assert!(
-        paths.len() <= 16,
+    // Node's `LOAD_AS_DIRECTORY` order, then TypeScript's `loadNodeModuleFromDirectoryWorker`
+    // probing of `main` and the package index.
+    assert_eq!(
+        paths.len(),
+        19,
         "a manifest requests a fixed number of paths"
     );
     assert!(requested(manifest.len() - 1).is_none());

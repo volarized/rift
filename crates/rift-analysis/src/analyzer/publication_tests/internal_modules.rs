@@ -618,7 +618,17 @@ fn the_ambient_modules_of_an_internal_file_keep_their_identity_and_visibility() 
         ),
     ];
     for manifest in [MAIN, EXPORTS] {
-        let analysis = analyze(manifest, &files);
+        // TypeScript's `loadFileNameFromPackageJsonField` probes index.ts for `main`, so the
+        // archive's absent paths are observed to settle the entry.
+        let analysis = fixture::package_result_observed(
+            ShippedLanguage::JavaScript,
+            files.to_vec(),
+            None,
+            Some(("package.json", manifest)),
+            true,
+            |_| None,
+        )
+        .expect("selected npm package");
         for name in [&["other"][..], &["other", "g"], &["other", "I"]] {
             assert_eq!(
                 public(&analysis, name, "globals.d.ts"),

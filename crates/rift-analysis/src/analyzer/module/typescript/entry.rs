@@ -13,9 +13,17 @@ use crate::static_resolution::{
 use crate::{ArchiveMemberKind, ModulePlacementInput, PackageSource};
 
 /// The file name of a package or folder manifest.
-const PACKAGE_MANIFEST: &str = "package.json";
-/// The folder manifest fields TypeScript reads for a package file, in order.
-const PACKAGE_FILE_FIELDS: [&str; 3] = ["typings", "types", "main"];
+pub(crate) const PACKAGE_MANIFEST: &str = "package.json";
+/// The manifest fields TypeScript reads for a package file, in order: its
+/// `loadNodeModuleFromDirectoryWorker` takes `readPackageJsonTypesFields`, then
+/// `readPackageJsonMainField`.
+const PACKAGE_FILE_FIELDS: [PackageFileField; 3] = [
+    PackageFileField::Typings,
+    PackageFileField::Types,
+    PackageFileField::Main,
+];
+/// The manifest fields TypeScript's `readPackageJsonTypesFields` reads, in order.
+const TYPES_FIELDS: [PackageFileField; 2] = [PackageFileField::Typings, PackageFileField::Types];
 /// Extensions Node tries after an exact file name, in its order.
 const RUNTIME_EXTENSIONS: [EcmaScriptExtension; 3] = [
     EcmaScriptExtension::Js,
@@ -28,13 +36,67 @@ const TYPES_EXTENSIONS: [EcmaScriptExtension; 3] = [
     EcmaScriptExtension::Tsx,
     EcmaScriptExtension::Dts,
 ];
-/// Extensions of a file TypeScript reads as it is spelled.
-const TYPES_SOURCES: [EcmaScriptExtension; 4] = [
-    EcmaScriptExtension::Ts,
-    EcmaScriptExtension::Tsx,
-    EcmaScriptExtension::Mts,
-    EcmaScriptExtension::Cts,
-];
+
+/// A package manifest as JSON.
+pub(crate) type Manifest = serde_json::Map<String, serde_json::Value>;
+
+/// A manifest field TypeScript reads as a package file path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackageFileField {
+    Typings,
+    Types,
+    Main,
+}
+
+impl PackageFileField {
+    /// The field name a manifest writes.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Typings => "typings",
+            Self::Types => "types",
+            Self::Main => "main",
+        }
+    }
+}
+
+/// The one reader of the package file fields of a manifest, as TypeScript reads them.
+pub(crate) trait PackageFileFields {
+    /// The field's value when the manifest writes it as a string.
+    fn string(&self, field: PackageFileField) -> Option<&str>;
+
+    /// TypeScript's `readPackageJsonPathField`: a field that is no string, or an empty
+    /// string, is unset.
+    fn path(&self, field: PackageFileField) -> Option<&str> {
+        self.string(field).filter(|path| !path.is_empty())
+    }
+
+    /// TypeScript's `readPackageJsonTypesFields`: `typings`, then `types`.
+    fn declared_types(&self) -> Option<&str> {
+        TYPES_FIELDS.into_iter().find_map(|field| self.path(field))
+    }
+
+    /// The package file `loadNodeModuleFromDirectoryWorker` loads for types: the types
+    /// fields, then `readPackageJsonMainField`.
+    fn package_file(&self) -> Option<&str> {
+        PACKAGE_FILE_FIELDS
+            .into_iter()
+            .find_map(|field| self.path(field))
+    }
+}
+
+impl PackageFileFields for Manifest {
+    fn string(&self, field: PackageFileField) -> Option<&str> {
+        self.get(field.name())?.as_str()
+    }
+}
+
+/// The folder of a manifest path: empty for the root manifest, `None` for any other file.
+pub(crate) fn manifest_directory(path: &str) -> Option<&str> {
+    match path.strip_suffix(PACKAGE_MANIFEST)? {
+        "" => Some(""),
+        directory => directory.strip_suffix('/'),
+    }
+}
 
 /// What an entry of a package resolves to.
 pub(super) enum Entry {
@@ -276,8 +338,10 @@ impl<'input> PackageFiles<'input> {
         // file is not found or the manifest names none.
         let manifest = format!("{path}/{PACKAGE_MANIFEST}");
         if self.presence(&manifest) == Presence::File
-            && let Some(file) = package_file(self.manifests.get(manifest.as_str())?)
-            && let Some(target) = folder_path(&path, &file)
+            && let Ok(metadata) =
+                serde_json::from_str::<Manifest>(self.manifests.get(manifest.as_str())?)
+            && let Some(file) = metadata.package_file()
+            && let Some(target) = folder_path(&path, file)
             && let Some(found) =
                 self.first_type_file(package_file_candidates(&target, declarations_only), false)
         {
@@ -437,7 +501,8 @@ impl<'input> PackageFiles<'input> {
                     .iter()
                     .filter_map(serde_json::Value::as_str)
                     .find_map(|target| {
-                        let candidates = types_candidates(&target.replace('*', matched))?;
+                        let candidates =
+                            written_file_candidates(&normalized(&target.replace('*', matched))?);
                         match self.first(candidates) {
                             Entry::File(path) => Some(path),
                             Entry::Absent | Entry::Unknown => None,
@@ -470,8 +535,9 @@ impl<'input> PackageFiles<'input> {
                     {
                         let target = target.strip_prefix("./").unwrap_or(target);
                         if !target.contains('*') {
-                            if let Some(candidates) = types_candidates(target)
-                                && let Entry::File(path) = self.first(candidates)
+                            if let Some(path) = normalized(target)
+                                && let Entry::File(path) =
+                                    self.first(written_file_candidates(&path))
                             {
                                 roots.insert(path);
                                 break;
@@ -498,31 +564,9 @@ impl<'input> PackageFiles<'input> {
 
     /// The TypeScript entry before compiler-version redirects.
     pub(super) fn unversioned_types(&self, metadata: &PackageMetadata) -> Entry {
-        if let Some(types) = metadata.types.as_deref().or(metadata.typings.as_deref()) {
-            return types_candidates(types)
-                .map_or(Entry::Absent, |candidates| self.first(candidates));
-        }
-        match default_types(metadata.main()).map(|candidates| self.first(candidates)) {
-            // A source file is no declared types entry.
-            Some(Entry::File(path)) if !is_declaration_file(path.as_str()) => Entry::Absent,
-            Some(entry) => entry,
-            None => Entry::Absent,
-        }
+        package_types_candidates(metadata.package_file())
+            .map_or(Entry::Absent, |candidates| self.first(candidates))
     }
-}
-
-/// The types entry without `types` and `typings`: a declaration file `main` spells, or the
-/// package's index. `None` for a `main` that names something else.
-fn default_types(main: Option<&str>) -> Option<Vec<String>> {
-    let main = main.map_or_else(|| Some(String::new()), normalized)?;
-    if main.is_empty() {
-        return Some(
-            TYPES_EXTENSIONS
-                .map(|extension| format!("index{}", extension.as_str()))
-                .to_vec(),
-        );
-    }
-    is_declaration_file(&main).then(|| vec![main])
 }
 
 /// The entry of a package for one language. `exports` names its file exactly.
@@ -568,24 +612,34 @@ fn type_file_candidates(path: &str) -> Vec<String> {
         .collect()
 }
 
-/// The package file a folder manifest names: `typings`, then `types`, then `main`. An empty or
-/// non-string field is unset, and unreadable JSON names none.
-fn package_file(manifest: &str) -> Option<String> {
-    let metadata: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(manifest).ok()?;
-    PACKAGE_FILE_FIELDS.into_iter().find_map(|field| {
-        metadata
-            .get(field)
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    })
+/// TypeScript's order for a package's types: the package file its manifest names, then the
+/// package's index, as `loadNodeModuleFromDirectoryWorker` tries them. `None` for a target
+/// outside the package.
+fn package_types_candidates(file: Option<&str>) -> Option<Vec<String>> {
+    let mut candidates = match file {
+        Some(file) => written_file_candidates(&normalized(file)?),
+        None => Vec::new(),
+    };
+    candidates.extend(TYPES_EXTENSIONS.map(|extension| format!("index{}", extension.as_str())));
+    Some(candidates)
 }
 
-/// TypeScript's loader for a folder manifest's package file. The file is first read as
+/// TypeScript's loader for a package path a manifest writes. The package folder itself names
+/// only its index.
+fn written_file_candidates(path: &str) -> Vec<String> {
+    if path.is_empty() {
+        return TYPES_EXTENSIONS
+            .map(|extension| format!("index{}", extension.as_str()))
+            .to_vec();
+    }
+    package_file_candidates(path, false)
+}
+
+/// TypeScript's loader for a manifest's package file (`loadFileNameFromPackageJsonField`, then
+/// `nodeLoadModuleByRelativeName` with `tryFile` probing). The file is first read as
 /// written: exactly with a TypeScript extension, else substituted, keeping declarations for a
 /// declarations-only lookup. Sources then join, with appended extensions and the file's index.
-fn package_file_candidates(file: &str, declarations_only: bool) -> Vec<String> {
+pub(crate) fn package_file_candidates(file: &str, declarations_only: bool) -> Vec<String> {
     let mut candidates = Vec::new();
     if written_typescript(file) && (is_declaration_file(file) || !declarations_only) {
         candidates.push(file.to_owned());
@@ -662,30 +716,6 @@ pub(crate) fn nested_runtime_candidates(
     })
 }
 
-/// The order TypeScript tries for a written `types`. `None` for a target outside the package.
-fn types_candidates(types: &str) -> Option<Vec<String>> {
-    let path = normalized(types)?;
-    if TYPES_SOURCES
-        .iter()
-        .any(|extension| path.ends_with(extension.as_str()))
-    {
-        return Some(vec![path]);
-    }
-    let mut candidates = Vec::new();
-    if !path.is_empty() {
-        candidates
-            .extend(TYPES_EXTENSIONS.map(|extension| format!("{path}{}", extension.as_str())));
-    }
-    let folder = if path.is_empty() {
-        String::new()
-    } else {
-        format!("{path}/")
-    };
-    candidates
-        .extend(TYPES_EXTENSIONS.map(|extension| format!("{folder}index{}", extension.as_str())));
-    Some(candidates)
-}
-
 /// A written path as Node joins it to the package folder: empty and `.` segments vanish and
 /// `..` removes the segment before it. `None` when it leaves the package or is absolute.
 fn normalized(target: &str) -> Option<String> {
@@ -723,11 +753,10 @@ pub(in crate::analyzer) fn build_paths(
         return None;
     }
     let path = manifest.path().as_str();
-    if path != PACKAGE_MANIFEST {
-        let directory = path.strip_suffix(PACKAGE_MANIFEST)?.strip_suffix('/')?;
-        let metadata: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_str(manifest.text()).ok()?;
-        let main = metadata.get("main")?.as_str()?;
+    let directory = manifest_directory(path)?;
+    if !directory.is_empty() {
+        let metadata: Manifest = serde_json::from_str(manifest.text()).ok()?;
+        let main = metadata.path(PackageFileField::Main)?;
         let candidates = nested_runtime_candidates(main, directory)?;
         return Some(requested_paths(
             candidates
@@ -740,11 +769,7 @@ pub(in crate::analyzer) fn build_paths(
     if metadata.exports.is_some() {
         return None;
     }
-    let types = metadata.types.as_deref().or(metadata.typings.as_deref());
-    let declared = match types {
-        Some(types) => types_candidates(types).unwrap_or_default(),
-        None => default_types(metadata.main()).unwrap_or_default(),
-    };
+    let declared = package_types_candidates(metadata.package_file()).unwrap_or_default();
     Some(requested_paths(
         runtime_candidates(metadata.main(), "")
             .unwrap_or_default()
@@ -888,5 +913,111 @@ mod tests {
             files.reference_path(&from, "g.d.ts").as_ref(),
             Some(&paths[3])
         );
+    }
+
+    #[test]
+    fn package_types_1723_follow_typescript_field_order() {
+        let paths = [
+            "lib/entry/index.d.ts",
+            "main.d.ts",
+            "typings.d.ts",
+            "types.d.ts",
+        ]
+        .map(|path| ProjectPath::new(path).expect("candidate path"));
+        let sources = paths.each_ref().map(|path| PackageSource::new(path, ""));
+        let files = PackageFiles::from_sources(&sources, &[], None);
+        for (fields, expected) in [
+            (
+                r#""typings":"typings.d.ts","types":"types.d.ts""#,
+                "typings.d.ts",
+            ),
+            (
+                r#""types":"types.d.ts","typings":"typings.d.ts""#,
+                "typings.d.ts",
+            ),
+            (r#""typings":"","types":"types.d.ts""#, "types.d.ts"),
+            (r#""typings":1,"types":"types.d.ts""#, "types.d.ts"),
+            (r#""types":1,"main":"main.d.ts""#, "main.d.ts"),
+            (
+                r#""typings":null,"types":"","main":"main.d.ts""#,
+                "main.d.ts",
+            ),
+        ] {
+            let manifest = format!(r#"{{"name":"beacon","version":"1.0.0",{fields}}}"#);
+            let metadata = super::PackageMetadata::parse(&manifest).expect("captured metadata");
+            let super::Entry::File(path) = files.unversioned_types(&metadata) else {
+                panic!("{manifest} names no types entry");
+            };
+            assert_eq!(path.as_str(), expected, "{manifest}");
+            let reader: super::Manifest = serde_json::from_str(&manifest).expect("manifest");
+            assert_eq!(
+                super::PackageFileFields::package_file(&reader),
+                Some(expected),
+                "{manifest}"
+            );
+            assert_eq!(
+                super::PackageFileFields::package_file(&metadata),
+                Some(expected),
+                "{manifest}"
+            );
+        }
+    }
+
+    #[test]
+    fn package_types_1723_probe_an_extensionless_file_in_typescript_order() {
+        assert_eq!(
+            super::package_types_candidates(Some("./lib/entry")).expect("package path"),
+            [
+                "lib/entry.ts",
+                "lib/entry.tsx",
+                "lib/entry.d.ts",
+                "lib/entry/index.ts",
+                "lib/entry/index.tsx",
+                "lib/entry/index.d.ts",
+                "index.ts",
+                "index.tsx",
+                "index.d.ts",
+            ]
+        );
+        let path = ProjectPath::new("lib/entry/index.d.ts").expect("candidate path");
+        let sources = [PackageSource::new(&path, "")];
+        let observed = [
+            "lib/entry.ts",
+            "lib/entry.tsx",
+            "lib/entry.d.ts",
+            "lib/entry/index.ts",
+            "lib/entry/index.tsx",
+        ]
+        .map(|missing| (super::ObservationPath(missing.to_owned()), None))
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+        let files = PackageFiles::from_sources(&sources, &[], Some(&observed));
+        let metadata = super::PackageMetadata::parse(
+            r#"{"name":"beacon","version":"1.0.0","typings":"lib/entry"}"#,
+        )
+        .expect("captured metadata");
+        assert!(matches!(
+            files.unversioned_types(&metadata),
+            super::Entry::File(found) if found == path
+        ));
+    }
+
+    #[test]
+    fn package_types_1723_load_a_runtime_main_with_extension_substitution() {
+        let declaration = ProjectPath::new("index.d.ts").expect("declaration path");
+        let sources = [PackageSource::new(&declaration, "")];
+        let observed = ["index.ts", "index.tsx"]
+            .map(|missing| (super::ObservationPath(missing.to_owned()), None))
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let files = PackageFiles::from_sources(&sources, &[], Some(&observed));
+        let metadata = super::PackageMetadata::parse(
+            r#"{"name":"beacon","version":"1.0.0","main":"index.js"}"#,
+        )
+        .expect("captured metadata");
+        assert!(matches!(
+            files.unversioned_types(&metadata),
+            super::Entry::File(found) if found == declaration
+        ));
     }
 }

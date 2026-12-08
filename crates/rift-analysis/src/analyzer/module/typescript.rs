@@ -26,7 +26,10 @@ mod scoped_returns;
 
 use entry::Entry;
 pub(super) use entry::build_paths;
-pub(crate) use entry::{PackageFiles, folder_path, nested_runtime_candidates};
+pub(crate) use entry::{
+    Manifest, PACKAGE_MANIFEST, PackageFileField, PackageFileFields, PackageFiles, folder_path,
+    manifest_directory, nested_runtime_candidates, package_file_candidates,
+};
 
 /// Establishes declarations in an entry module from captured owner and metadata.
 /// Conditional targets no static consumer selects and uncaptured module roots remain unresolved.
@@ -651,7 +654,9 @@ pub(crate) fn checked_javascript_module_paths<'input>(
     let commands = metadata.command_paths();
     let mut scopes = BTreeMap::new();
     for source in input.files().iter().chain(input.context_sources()) {
-        let Some(directory) = source.path().as_str().strip_suffix("/package.json") else {
+        let Some(directory) =
+            manifest_directory(source.path().as_str()).filter(|directory| !directory.is_empty())
+        else {
             continue;
         };
         let mode = (source.text().len() <= input.syntax().source_bytes_max())
@@ -706,7 +711,7 @@ fn captured_metadata(input: &ModulePlacementInput<'_>) -> Option<PackageMetadata
         .files()
         .iter()
         .chain(input.context_sources())
-        .filter(|source| source.path().as_str() == "package.json");
+        .filter(|source| source.path().as_str() == PACKAGE_MANIFEST);
     let source = sources.next()?;
     if source.text().len() > input.syntax().source_bytes_max() || sources.next().is_some() {
         return None;
@@ -1221,7 +1226,7 @@ fn entry_target<'metadata>(
         return None;
     }
     match language {
-        "typescript" => metadata.types.as_deref().or(metadata.typings.as_deref()),
+        "typescript" => metadata.package_file(),
         "javascript" => match (metadata.main(), metadata.module.as_deref()) {
             (Some(main), Some(module)) if main != module => None,
             (Some(main), _) => Some(main),
@@ -1236,8 +1241,9 @@ fn entry_target<'metadata>(
 struct PackageMetadata {
     name: String,
     version: String,
-    types: Option<String>,
-    typings: Option<String>,
+    /// Kept as written: TypeScript reads a field that is no string as unset.
+    types: Option<serde_json::Value>,
+    typings: Option<serde_json::Value>,
     main: Option<CapturedMain>,
     module: Option<String>,
     exports: Option<Exports>,
@@ -1285,6 +1291,16 @@ impl PackageMetadata {
             Some(CapturedCommands::Unresolved(_)) | None => {}
         }
         paths
+    }
+}
+
+impl PackageFileFields for PackageMetadata {
+    fn string(&self, field: PackageFileField) -> Option<&str> {
+        match field {
+            PackageFileField::Typings => self.typings.as_ref()?.as_str(),
+            PackageFileField::Types => self.types.as_ref()?.as_str(),
+            PackageFileField::Main => self.main(),
+        }
     }
 }
 
