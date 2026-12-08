@@ -149,16 +149,19 @@ pub fn accept_configuration<Model>(
 where
     Model: DeserializeOwned + JsonSchema + Default,
 {
-    accept_configuration_naming(document, environment, &[])
+    accept_configuration_naming(WORKSPACE_CONFIGURATION_FILE, document, environment, &[])
 }
 
-/// [`accept_configuration`], where the variables also reach the keys of each
-/// `named` table's listed members, such as `RIFT_LANGUAGES_PYTHON_ENABLED`.
+/// [`accept_configuration`] of the document read from `file`, where the
+/// variables also reach the keys of each `named` table's listed members, such
+/// as `RIFT_LANGUAGES_PYTHON_ENABLED`. A refusal of the document names `file`
+/// beside the line and column it stopped at.
 ///
 /// # Errors
 ///
 /// As [`accept_configuration`].
 pub fn accept_configuration_naming<Model>(
+    file: &str,
     document: Option<&str>,
     environment: &ConfigurationEnvironment,
     named: &[NamedMembers<'_>],
@@ -169,7 +172,7 @@ where
     let schema = schemars::schema_for!(Model).to_value();
     let overrides = matched_overrides(&schema, environment, named)?;
     let accepted = match document {
-        Some(raw) => accept_document::<Model>(raw, &schema)?,
+        Some(raw) => accept_document::<Model>(file, raw, &schema)?,
         None => Model::default(),
     };
     let Some(first) = overrides.first() else {
@@ -181,7 +184,7 @@ where
     let mut table = match document {
         Some(raw) => raw
             .parse::<toml::Table>()
-            .map_err(|error| malformed_toml(raw, &error))?,
+            .map_err(|error| malformed_toml(file, raw, &error))?,
         None => toml::Table::new(),
     };
     for applied in &overrides {
@@ -325,22 +328,26 @@ fn insert_value(table: &mut toml::Table, path: &[String], value: toml::Value) {
 /// TOML type or a short list of accepted keys, and an example value.
 /// Shape refusals describe TOML types rather than Rust types or serde grammar.
 /// Syntax refusals carry the parser's message and source location.
-fn accept_document<Model: DeserializeOwned>(raw: &str, schema: &Value) -> Result<Model, RiftError> {
+fn accept_document<Model: DeserializeOwned>(
+    file: &str,
+    raw: &str,
+    schema: &Value,
+) -> Result<Model, RiftError> {
     let bytes = raw.len() as u64;
     if bytes > CONFIGURATION_FILE_BYTES_MAX {
         return errors::core::configuration_oversized()
-            .file(WORKSPACE_CONFIGURATION_FILE)
+            .file(file)
             .bytes(bytes)
             .bytes_max(CONFIGURATION_FILE_BYTES_MAX)
             .fail();
     }
     let deserializer = match toml::Deserializer::parse(raw) {
         Ok(deserializer) => deserializer,
-        Err(error) => return malformed_toml(raw, &error).fail(),
+        Err(error) => return malformed_toml(file, raw, &error).fail(),
     };
     serde_path_to_error::deserialize(deserializer).map_err(|refused| {
         let steps = document_steps(refused.path());
-        malformed_document(raw, refused.inner().span(), &steps, schema)
+        malformed_document(file, raw, refused.inner().span(), &steps, schema)
     })
 }
 
@@ -376,6 +383,7 @@ fn shared_members(key: &[String], stopped: &[DocumentStep<'_>]) -> usize {
 
 /// One refusal of the document's shape, described against the schema.
 fn malformed_document(
+    file: &str,
     raw: &str,
     span: Option<std::ops::Range<usize>>,
     steps: &[DocumentStep<'_>],
@@ -404,7 +412,7 @@ fn malformed_document(
                         && matches!(found, TomlValueKind::Integer | TomlValueKind::Float))
             })
     });
-    let location = span.map(|span| position_of(raw, span.start));
+    let location = location_of(file, raw, span);
     let accepted = (!shape.accepted().is_empty()).then(|| shape.accepted().join(", "));
     let (problem, remedy) = match key.as_deref() {
         Some(_) if shape.followed() < steps.len() => (
@@ -459,8 +467,8 @@ fn malformed_document(
     errors::core::configuration_malformed()
         .diagnostic(ConfigurationDiagnostic(problem))
         .remedy(remedy)
-        .file(WORKSPACE_CONFIGURATION_FILE)
-        .maybe_location(location)
+        .file(file)
+        .location(location)
         .maybe_key(key)
         .maybe_accepted(accepted)
         .maybe_example(example)
@@ -468,12 +476,12 @@ fn malformed_document(
 }
 
 /// A syntax refusal has no addressed key or accepted values.
-fn malformed_toml(raw: &str, error: &toml::de::Error) -> RiftError {
+fn malformed_toml(file: &str, raw: &str, error: &toml::de::Error) -> RiftError {
     errors::core::configuration_malformed()
         .diagnostic(ConfigurationDiagnostic(error.message().to_owned()))
         .remedy("correct the TOML syntax, then retry")
-        .file(WORKSPACE_CONFIGURATION_FILE)
-        .maybe_location(error.span().map(|span| position_of(raw, span.start)))
+        .file(file)
+        .location(location_of(file, raw, error.span()))
         .error()
 }
 
@@ -505,8 +513,17 @@ fn variable_malformed(variable: &str, key: &DeclaredKey, schema: &Value) -> Rift
         .error()
 }
 
-/// Where one byte offset stands in the document, counting lines and columns
-/// from one, the way an editor does.
+/// Where a refusal stands: `file:line:column` at the span's start, or `file`
+/// alone when the refusal has no span.
+fn location_of(file: &str, raw: &str, span: Option<std::ops::Range<usize>>) -> String {
+    span.map_or_else(
+        || file.to_owned(),
+        |span| format!("{file}:{}", position_of(raw, span.start)),
+    )
+}
+
+/// Where one byte offset stands in the document as `line:column`, counting
+/// lines and columns from one, the way an editor does.
 fn position_of(raw: &str, offset: usize) -> String {
     let mut line = 1;
     let mut consumed = 0;
@@ -518,7 +535,7 @@ fn position_of(raw: &str, offset: usize) -> String {
         line += 1;
     }
     let column = raw[consumed..offset.min(raw.len())].chars().count() + 1;
-    format!("line {line} column {column}")
+    format!("{line}:{column}")
 }
 
 #[cfg(test)]
@@ -785,7 +802,26 @@ mod tests {
         assert_eq!(error.slug().as_str(), "rift.core.configuration_malformed");
         assert_eq!(
             context_value(&error, "location").as_deref(),
-            Some("line 2 column 1")
+            Some("rift.toml:2:1")
+        );
+    }
+
+    #[test]
+    fn test_a_document_refusal_names_the_file_it_was_read_from() {
+        let error = super::accept_configuration_naming::<WorkspaceConfiguration>(
+            "tools/rift.toml",
+            Some("[search.vector]\ndisabled = false\n"),
+            &ConfigurationEnvironment::default(),
+            &[],
+        )
+        .expect_err("unknown key");
+        assert_eq!(
+            context_value(&error, "location").as_deref(),
+            Some("tools/rift.toml:1:9")
+        );
+        assert_eq!(
+            context_value(&error, "file").as_deref(),
+            Some("tools/rift.toml")
         );
     }
 
@@ -838,7 +874,7 @@ mod tests {
         let error = accept(Some(raw), &[]).expect_err("invalid TOML");
         assert_eq!(
             context_value(&error, "location").as_deref(),
-            Some("line 1 column 8")
+            Some("rift.toml:1:8")
         );
         for field in ["key", "accepted", "example"] {
             assert!(context_value(&error, field).is_none(), "{field}: {error}");
@@ -903,10 +939,10 @@ mod tests {
     #[test]
     fn test_a_position_counts_lines_and_columns_from_one() {
         let raw = "alpha\nbeta\ngamma\n";
-        assert_eq!(super::position_of(raw, 0), "line 1 column 1");
-        assert_eq!(super::position_of(raw, 6), "line 2 column 1");
-        assert_eq!(super::position_of(raw, 9), "line 2 column 4");
-        assert_eq!(super::position_of(raw, raw.len()), "line 4 column 1");
+        assert_eq!(super::position_of(raw, 0), "1:1");
+        assert_eq!(super::position_of(raw, 6), "2:1");
+        assert_eq!(super::position_of(raw, 9), "2:4");
+        assert_eq!(super::position_of(raw, raw.len()), "4:1");
     }
 
     /// Shipped language names as the server passes them.
@@ -920,8 +956,13 @@ mod tests {
             table: "languages",
             names: &LANGUAGE_NAMES,
         }];
-        accept_configuration_naming::<WorkspaceConfiguration>(None, &environment, &named)
-            .map(super::AcceptedConfiguration::into_parts)
+        accept_configuration_naming::<WorkspaceConfiguration>(
+            super::WORKSPACE_CONFIGURATION_FILE,
+            None,
+            &environment,
+            &named,
+        )
+        .map(super::AcceptedConfiguration::into_parts)
     }
 
     #[test]

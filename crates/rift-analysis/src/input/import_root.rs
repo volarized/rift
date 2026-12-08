@@ -27,6 +27,8 @@ pub enum PackageImportRootOrigin {
     /// A statically captured literal Setuptools `packages` list: each listed package
     /// directory and its direct member modules, without unlisted subpackages.
     Packages,
+    /// A captured Setuptools selection with both top-level modules and literal packages.
+    Setuptools,
     /// A statically captured Flit module selection.
     Flit,
     /// A statically captured PDM package layout and build-path observations.
@@ -42,6 +44,8 @@ pub enum PackageImportRootOrigin {
 pub struct PackageImportRoot {
     prefix: Option<ProjectPath>,
     modules: Vec<String>,
+    // A mixed Setuptools root stores top-level modules before its literal packages.
+    py_module_count: usize,
     origin: PackageImportRootOrigin,
     runtime: Option<SymbolNamespace>,
 }
@@ -58,8 +62,10 @@ impl PackageImportRoot {
         modules: Vec<String>,
         origin: PackageImportRootOrigin,
     ) -> Result<Self, RiftError> {
-        if origin == PackageImportRootOrigin::Runtime
-            || modules.is_empty()
+        if matches!(
+            origin,
+            PackageImportRootOrigin::Runtime | PackageImportRootOrigin::Setuptools
+        ) || modules.is_empty()
             || prefix.as_ref().is_some_and(|path| path.as_str().is_empty())
         {
             return invalid();
@@ -82,9 +88,65 @@ impl PackageImportRoot {
         Ok(Self {
             prefix,
             modules,
+            py_module_count: 0,
             origin,
             runtime: None,
         })
+    }
+
+    /// Captures the two independent lists installed under a Setuptools root.
+    #[cfg(feature = "collector")]
+    pub(crate) fn setuptools(
+        prefix: Option<ProjectPath>,
+        py_modules: Vec<String>,
+        packages: Vec<String>,
+    ) -> Result<Self, RiftError> {
+        if packages.is_empty() {
+            return Self::new(prefix, py_modules, PackageImportRootOrigin::PyModules);
+        }
+        if py_modules.is_empty() {
+            return Self::new(prefix, packages, PackageImportRootOrigin::Packages);
+        }
+        let mut root = Self::new(prefix, py_modules, PackageImportRootOrigin::PyModules)?;
+        let packages = Self::new(None, packages, PackageImportRootOrigin::Packages)?;
+        if packages.modules.iter().any(|package| {
+            let first = package.split('.').next().expect("validated package name");
+            root.modules.iter().any(|module| module == first)
+        }) {
+            return invalid();
+        }
+        root.py_module_count = root.modules.len();
+        root.modules.extend(packages.modules);
+        root.origin = PackageImportRootOrigin::Setuptools;
+        within_entries(root.modules.len())?;
+        within_bytes(root.bytes())?;
+        Ok(root)
+    }
+
+    #[cfg(feature = "collector")]
+    pub(crate) fn setuptools_py_modules(&self) -> &[String] {
+        match self.origin {
+            PackageImportRootOrigin::PyModules => &self.modules,
+            PackageImportRootOrigin::Setuptools => &self.modules[..self.py_module_count],
+            PackageImportRootOrigin::Wheel
+            | PackageImportRootOrigin::Packages
+            | PackageImportRootOrigin::Flit
+            | PackageImportRootOrigin::Pdm
+            | PackageImportRootOrigin::Runtime => &[],
+        }
+    }
+
+    #[cfg(feature = "collector")]
+    pub(crate) fn setuptools_packages(&self) -> &[String] {
+        match self.origin {
+            PackageImportRootOrigin::Packages => &self.modules,
+            PackageImportRootOrigin::Setuptools => &self.modules[self.py_module_count..],
+            PackageImportRootOrigin::Wheel
+            | PackageImportRootOrigin::PyModules
+            | PackageImportRootOrigin::Flit
+            | PackageImportRootOrigin::Pdm
+            | PackageImportRootOrigin::Runtime => &[],
+        }
     }
 
     /// Selects the original Python library layout under one exact runtime owner.
@@ -111,6 +173,7 @@ impl PackageImportRoot {
         let root = Self {
             prefix,
             modules: Vec::new(),
+            py_module_count: 0,
             origin: PackageImportRootOrigin::Runtime,
             runtime: Some(owner),
         };

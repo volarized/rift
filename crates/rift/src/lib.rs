@@ -1410,7 +1410,7 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[search.vector]\ndisabled = false\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape: accepted busy_timeout, default_scope, journal_size_limit, lexical, pattern_candidate_rows, pattern_compiled_size, pattern_matches_per_file, pattern_verified_size, pool_slots, query, ranking, results, symbol_alternatives_lowercase_work, symbol_alternatives_work, text, example {\"query\":{\"local_symbol_inventory\":true,\"page_limit\":\"4mb\",\"retained_views\":256,\"retained_size\":\"8gb\"}}, key search.vector, location line 1 column 9\n",
+                "[error] workspace configuration does not match its documented shape: accepted busy_timeout, default_scope, journal_size_limit, lexical, pattern_candidate_rows, pattern_compiled_size, pattern_matches_per_file, pattern_verified_size, pool_slots, query, ranking, results, symbol_alternatives_lowercase_work, symbol_alternatives_work, text, example {\"query\":{\"local_symbol_inventory\":true,\"page_limit\":\"4mb\",\"retained_views\":256,\"retained_size\":\"8gb\"}}, key search.vector, location rift.toml:1:9\n",
                 "`-> not a documented key\n",
                 "\n",
                 "    code: configuration_invalid\n",
@@ -1424,7 +1424,7 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[telemetry]\nmisspelled = false\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape: accepted disabled, example {\"disabled\":false}, key telemetry.misspelled, location line 2 column 1\n",
+                "[error] workspace configuration does not match its documented shape: accepted disabled, example {\"disabled\":false}, key telemetry.misspelled, location rift.toml:2:1\n",
                 "`-> not a documented key\n",
                 "\n",
                 "    code: configuration_invalid\n",
@@ -1438,7 +1438,7 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[search]\nresults = false\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape: example 1000, key search.results, location line 2 column 11\n",
+                "[error] workspace configuration does not match its documented shape: example 1000, key search.results, location rift.toml:2:11\n",
                 "`-> wrong type: expected integer, found boolean\n",
                 "\n",
                 "    code: configuration_invalid\n",
@@ -1477,7 +1477,7 @@ mod tests {
                 "        {\"query\":{\"local_symbol_inventory\":true,\n",
                 "        \"page_limit\":\"4mb\",\"retained_views\":256,\n",
                 "        \"retained_size\":\"8gb\"}}, key\n",
-                "        search.vector, location line 1 column 9\n",
+                "        search.vector, location rift.toml:1:9\n",
                 "`-> not a documented key\n",
                 "\n",
                 "    code: configuration_invalid\n",
@@ -1493,7 +1493,7 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[search]\ndefault_scope = \"everything\"\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape: accepted all, global, local, example \"local\", key search.default_scope, location line 2 column 17\n",
+                "[error] workspace configuration does not match its documented shape: accepted all, global, local, example \"local\", key search.default_scope, location rift.toml:2:17\n",
                 "`-> invalid value: expected string\n",
                 "\n",
                 "    code: configuration_invalid\n",
@@ -1507,7 +1507,7 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[search\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape: location line 1 column 8\n",
+                "[error] workspace configuration does not match its documented shape: location rift.toml:1:8\n",
                 "`-> unclosed table, expected `]`\n",
                 "\n",
                 "    code: configuration_invalid\n",
@@ -1523,7 +1523,7 @@ mod tests {
             serde_json::to_value(error.document("index info")).expect("error serializes");
         assert_eq!(
             document["error"]["message"],
-            "workspace configuration does not match its documented shape: accepted disabled, example {\"disabled\":false}, key telemetry.misspelled, location line 2 column 1; remove the unknown key or rename it to a documented key"
+            "workspace configuration does not match its documented shape: accepted disabled, example {\"disabled\":false}, key telemetry.misspelled, location rift.toml:2:1; remove the unknown key or rename it to a documented key"
         );
         assert_eq!(
             document["error"]["causes"],
@@ -1557,8 +1557,8 @@ mod tests {
                 "  \x1b[1m\x1b[31msymbol_alternatives_work, text, example\x1b[0m\n",
                 "  \x1b[1m\x1b[31m{\"query\":{\"local_symbol_inventory\":true,\"page_\x1b[0m\n",
                 "  \x1b[1m\x1b[31mlimit\":\"4mb\",\"retained_views\":256,\"retained_si\x1b[0m\n",
-                "  \x1b[1m\x1b[31mze\":\"8gb\"}}, key search.vector, location line\x1b[0m\n",
-                "  \x1b[1m\x1b[31m1 column 9\x1b[0m\n",
+                "  \x1b[1m\x1b[31mze\":\"8gb\"}}, key search.vector, location\x1b[0m\n",
+                "  \x1b[1m\x1b[31mrift.toml:1:9\x1b[0m\n",
                 "╰─▶ not a documented key\n",
                 "\n",
                 "    code: configuration_invalid\n",

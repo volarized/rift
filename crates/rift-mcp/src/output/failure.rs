@@ -54,6 +54,18 @@ fn completed_error(error: &wire::ErrorData, identity: Option<&str>) -> Option<Ca
     Some(result.into())
 }
 
+/// The typed wire error and registered identity of a completed registered failure, as
+/// another Rift server answered it.
+pub(crate) fn completed_failure(result: &CallToolResult) -> Option<(wire::ErrorData, String)> {
+    if result.is_error != Some(true) {
+        return None;
+    }
+    let mut payload = result.meta.as_ref()?.0.get(ERROR_METADATA)?.clone();
+    let identity = payload.as_object_mut()?.remove("identity")?;
+    let error = wire::ErrorData::deserialize(&payload).ok()?;
+    Some((error, identity.as_str()?.to_owned()))
+}
+
 impl fmt::Display for ToolFailure {
     /// The registered error, or the router error as rmcp writes it.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
