@@ -617,7 +617,6 @@ pub struct StaticFactsParts {
     /// Quoted relative specifiers of TypeScript imports in the source file.
     pub typescript_module_imports: Vec<ByteRange>,
     /// Literal specifier interiors of ECMAScript dynamic import expressions.
-    #[serde(default)]
     pub javascript_dynamic_imports: Vec<ByteRange>,
     /// The single direct default write in a file with closed `CommonJS` wrapper uses.
     pub commonjs_export: Option<StaticCommonJsExport>,

@@ -1634,9 +1634,7 @@ impl<'source> Index<'source> {
             let imported = javascript_exports::javascript_esm_extension(&path)
                 .then(|| self.files.get(&path))
                 .flatten()?;
-            if kind != ImportKind::Dynamic {
-                imported.document.placement.logical_identity(".")?;
-            }
+            imported.document.placement.logical_identity(".")?;
             return Some(imported);
         }
         let imported = if declaration_only
@@ -1657,7 +1655,8 @@ impl<'source> Index<'source> {
                     .flatten()
             })
         } else {
-            if kind == ImportKind::Static
+            if kind != ImportKind::Require
+                && !kind.is_esm_dynamic(&self.javascript, current)
                 && self.javascript.mode(current, work) == ModuleMode::CommonJs
             {
                 return None;
@@ -1670,9 +1669,7 @@ impl<'source> Index<'source> {
                 kind == ImportKind::Require,
             )
         }?;
-        if kind != ImportKind::Dynamic {
-            imported.document.placement.logical_identity(".")?;
-        }
+        imported.document.placement.logical_identity(".")?;
         Some(imported)
     }
 }

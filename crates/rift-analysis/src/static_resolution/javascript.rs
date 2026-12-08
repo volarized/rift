@@ -48,6 +48,11 @@ pub(super) enum ImportKind {
 }
 
 impl ImportKind {
+    /// TypeScript preserves import calls as ESM only under Node module resolution modes.
+    pub(super) fn is_esm_dynamic(self, modes: &PackageModes<'_>, from: &str) -> bool {
+        self == Self::Dynamic && modes.typescript.dynamic_import_mode(from) == Loader::Module
+    }
+
     pub(super) fn loader(self, modes: &PackageModes<'_>, from: &str) -> Loader {
         match self {
             Self::Static => modes.typescript_loader(from),

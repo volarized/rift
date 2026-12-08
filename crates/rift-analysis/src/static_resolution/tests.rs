@@ -2222,6 +2222,22 @@ fn typescript_1738_json_module_imports_keep_the_written_file() {
 /// A config that selects Node ESM file lookup for JavaScript importers too.
 const NODENEXT_CONFIG: &str = r#"{"compilerOptions":{"module":"nodenext"}}"#;
 
+const DYNAMIC_IMPORT_CONFIGS: [(Option<&str>, bool); 7] = [
+    (Some(NODENEXT_CONFIG), true),
+    (Some(r#"{"compilerOptions":{"module":"node16"}}"#), true),
+    (Some(r#"{"compilerOptions":{"module":"node18"}}"#), true),
+    (Some(r#"{"compilerOptions":{"module":"node20"}}"#), true),
+    (
+        Some(r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#),
+        false,
+    ),
+    (
+        Some(r#"{"compilerOptions":{"moduleResolution":"node10"}}"#),
+        false,
+    ),
+    (None, false),
+];
+
 #[test]
 fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
     let source = "export { run } from './tasks.js'; export { wrong } from './tasks'; import('./tasks'); import('./tasks.js'); import('./other.mjs'); import('./common.cjs'); export { typed } from './typed.ts'; import('./typed.ts'); import('./typed.tsx'); import('./typed.mts'); import('./typed.cts'); import('./typed.d.ts'); import('./typed.d.mts'); import('./typed.d.cts'); import('./jsx.jsx'); import data from './data.json'; export { default as data } from './data.json'; import('./data.json');";
@@ -2334,67 +2350,188 @@ fn javascript_dynamic_imports_from_commonjs_follow_configured_loader() {
     );
     let sources = [
         ("main.cjs", source),
+        ("control.mjs", "import('./leaf.js');"),
         ("leaf.js", "export const value = 1;"),
         ("folder/index.js", "export const value = 2;"),
         ("other.mjs", "export const value = 3;"),
     ];
-    for (config, exact) in [
-        (Some(NODENEXT_CONFIG), true),
-        (Some(r#"{"compilerOptions":{"module":"node16"}}"#), true),
-        (Some(r#"{"compilerOptions":{"module":"node18"}}"#), true),
-        (Some(r#"{"compilerOptions":{"module":"node20"}}"#), true),
-        (
-            Some(r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#),
-            false,
-        ),
-        (
-            Some(r#"{"compilerOptions":{"moduleResolution":"node10"}}"#),
-            false,
-        ),
-        (None, false),
-    ] {
+    for (config, dynamic_esm) in DYNAMIC_IMPORT_CONFIGS {
         let metadata = config.map(|config| ("tsconfig.json", config));
         let result = resolution("javascript", &sources, metadata.as_slice(), WORK_MAX);
         let imports = result
             .occurrences
             .iter()
-            .filter(|edge| {
-                edge.role == ReferenceRole::Import
-                    && edge.binding.unit().key().as_str() == "main.cjs"
-            })
+            .filter(|edge| edge.role == ReferenceRole::Import)
             .collect::<Vec<_>>();
         let mut found = imports
             .iter()
-            .map(|edge| (source_of(edge, source), target(edge)))
+            .map(|edge| {
+                let path = edge.binding.unit().key().as_str();
+                let text = sources
+                    .iter()
+                    .find(|(from, _)| *from == path)
+                    .expect("importing fixture source")
+                    .1;
+                (path, source_of(edge, text), target(edge))
+            })
             .collect::<Vec<_>>();
         found.sort_unstable();
-        let mut expected = vec![
-            (
-                "'./leaf.js'",
-                "rift://symbol/local/~/javascript/@file/leaf.js",
-            ),
-            (
-                "`./other.mjs`",
-                "rift://symbol/local/~/javascript/@file/other.mjs",
-            ),
-        ];
-        if !exact {
+        let mut expected = vec![(
+            "control.mjs",
+            "'./leaf.js'",
+            "rift://symbol/local/~/javascript/@file/leaf.js",
+        )];
+        if dynamic_esm {
             expected.extend([
                 (
-                    "'./folder'",
-                    "rift://symbol/local/~/javascript/@file/folder/index.js",
+                    "main.cjs",
+                    "'./leaf.js'",
+                    "rift://symbol/local/~/javascript/@file/leaf.js",
                 ),
-                ("'./leaf'", "rift://symbol/local/~/javascript/@file/leaf.js"),
+                (
+                    "main.cjs",
+                    "`./other.mjs`",
+                    "rift://symbol/local/~/javascript/@file/other.mjs",
+                ),
             ]);
         }
-        expected.sort_unstable();
         assert_eq!(found, expected, "{config:?}: {:?}", labelled(&result));
         for edge in imports {
             assert_eq!(
                 edge.edge_from.as_ref().expect("importing file").as_str(),
-                "rift://symbol/local/~/javascript/@file/main.cjs"
+                format!(
+                    "rift://symbol/local/~/javascript/@file/{}",
+                    edge.binding.unit().key().as_str()
+                )
             );
         }
+    }
+}
+
+#[test]
+fn javascript_dynamic_imports_apply_static_package_and_workspace_importer_guards() {
+    let source = "import('#leaf'); import('workspace-leaf');";
+    for (language, importer) in [
+        (rift_syntax::EcmaScriptLanguage::JavaScript, "main.cjs"),
+        (rift_syntax::EcmaScriptLanguage::JavaScript, "main.js"),
+        (rift_syntax::EcmaScriptLanguage::TypeScript, "main.cts"),
+    ] {
+        let sources = [
+            (importer, source),
+            ("control.mjs", "import('#leaf'); import('workspace-leaf');"),
+            ("leaf.js", "export const value = 1;"),
+            ("packages/leaf/index.mjs", "export const value = 2;"),
+        ];
+        for (config, dynamic_esm) in DYNAMIC_IMPORT_CONFIGS {
+            let mut metadata = vec![
+                (
+                    "package.json",
+                    r##"{"name":"fixture","version":"1.0.0","type":"commonjs","imports":{"#leaf":"./leaf.js"},"workspaces":["packages/*"],"dependencies":{"workspace-leaf":"workspace:*"}}"##,
+                ),
+                (
+                    "packages/leaf/package.json",
+                    r#"{"name":"workspace-leaf","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+                ),
+            ];
+            if let Some(config) = config {
+                metadata.push(("tsconfig.json", config));
+            }
+            let result = resolution(language.as_str(), &sources, &metadata, WORK_MAX);
+            let mut found = result
+                .occurrences
+                .iter()
+                .filter(|edge| edge.role == ReferenceRole::Import)
+                .map(|edge| {
+                    let path = edge.binding.unit().key().as_str();
+                    let text = sources
+                        .iter()
+                        .find(|(from, _)| *from == path)
+                        .expect("importing fixture source")
+                        .1;
+                    (path, source_of(edge, text), target(edge))
+                })
+                .collect::<Vec<_>>();
+            found.sort_unstable();
+            let mut expected = vec![
+                (
+                    "control.mjs",
+                    "'#leaf'",
+                    "rift://symbol/local/~/javascript/@file/leaf.js",
+                ),
+                (
+                    "control.mjs",
+                    "'workspace-leaf'",
+                    "rift://symbol/local/~/javascript/@file/packages/leaf/index.mjs",
+                ),
+            ];
+            if language == rift_syntax::EcmaScriptLanguage::TypeScript || dynamic_esm {
+                expected.push((
+                    importer,
+                    "'#leaf'",
+                    "rift://symbol/local/~/javascript/@file/leaf.js",
+                ));
+            }
+            if dynamic_esm {
+                expected.push((
+                    importer,
+                    "'workspace-leaf'",
+                    "rift://symbol/local/~/javascript/@file/packages/leaf/index.mjs",
+                ));
+            }
+            assert_eq!(
+                found,
+                expected,
+                "{importer}, {config:?}: {:?}",
+                labelled(&result)
+            );
+        }
+    }
+}
+
+#[test]
+fn javascript_dynamic_imports_require_logical_module_identity() {
+    let source = "import('./leaf.js'); import('./unplaced.js');";
+    let sources = [
+        ("main.mjs", source),
+        ("leaf.js", "export const value = 1;"),
+        ("unplaced.js", "export const value = 2;"),
+    ];
+    for config in [None, Some(NODENEXT_CONFIG)] {
+        let metadata = config.map(|config| ("tsconfig.json", config));
+        let result = resolution_by(
+            "javascript",
+            &sources,
+            metadata.as_slice(),
+            WORK_MAX,
+            &|graph, documents, namespace, work_max| {
+                let unplaced = DocumentPlacement::project_path(documents[2].path)
+                    .expect("physical placement without a logical identity");
+                let documents = [
+                    StaticSource { ..documents[0] },
+                    StaticSource { ..documents[1] },
+                    StaticSource {
+                        placement: &unplaced,
+                        ..documents[2]
+                    },
+                ];
+                resolve_unshared(graph, &documents, namespace, work_max)
+            },
+        );
+        let found = result
+            .occurrences
+            .iter()
+            .filter(|edge| edge.role == ReferenceRole::Import)
+            .map(|edge| (source_of(edge, source), target(edge)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [(
+                "'./leaf.js'",
+                "rift://symbol/local/~/javascript/@file/leaf.js"
+            )],
+            "{config:?}: {:?}",
+            labelled(&result)
+        );
     }
 }
 

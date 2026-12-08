@@ -1023,7 +1023,8 @@ pub(super) fn package_import_file<'index, 'source>(
     let typescript = from.document.facts.language().name == EcmaScriptLanguage::TypeScript.as_str();
     let current = from.document.path.as_str();
     if !typescript
-        && kind == ImportKind::Static
+        && kind != ImportKind::Require
+        && !kind.is_esm_dynamic(modes, current)
         && modes.mode(current, work) == ModuleMode::CommonJs
     {
         return None;
@@ -1065,11 +1066,12 @@ pub(super) fn workspace_import_file<'index, 'source>(
 ) -> Option<&'index File<'source>> {
     let current = from.document.path.as_str();
     let path = modes.workspace_entry(current, specifier, work)?.as_str();
+    let dynamic_esm = kind.is_esm_dynamic(modes, current);
     if is_declaration_file(current)
         || is_declaration_file(path)
-        || (kind != ImportKind::Dynamic && super::javascript::typescript_commonjs(current))
+        || (!dynamic_esm && super::javascript::typescript_commonjs(current))
         || super::javascript::typescript_commonjs(path)
-        || (kind != ImportKind::Dynamic && modes.mode(current, work) == ModuleMode::CommonJs)
+        || (!dynamic_esm && modes.mode(current, work) == ModuleMode::CommonJs)
         || modes.mode(path, work) != ModuleMode::Esm
     {
         return None;
