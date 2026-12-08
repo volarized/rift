@@ -59,32 +59,13 @@ impl Kinds {
             .parent()
             .map(Visited::syntax_element)
             .filter(|parent| parent.kind_id() == self.scopes[0]);
+        let template_scope = tags(text, range.start)
+            .any(|tag| tag.kind == EcmaScriptDocTag::Template)
+            .then(|| template_scope(comment, text, range))
+            .transpose()?;
         for tag in tags(text, range.start) {
             let scope = match tag.kind {
-                EcmaScriptDocTag::Template => comment
-                    .next_named_sibling()
-                    .filter(|next| {
-                        matches!(
-                            EcmaScriptNodeKind::parse(next.kind()),
-                            Some(
-                                EcmaScriptNodeKind::FunctionDeclaration
-                                    | EcmaScriptNodeKind::GeneratorFunctionDeclaration
-                                    | EcmaScriptNodeKind::ClassDeclaration
-                                    | EcmaScriptNodeKind::MethodDefinition
-                                    | EcmaScriptNodeKind::LexicalDeclaration
-                                    | EcmaScriptNodeKind::VariableDeclaration
-                                    | EcmaScriptNodeKind::ExportStatement
-                                    | EcmaScriptNodeKind::ExpressionStatement
-                            )
-                        )
-                    })
-                    .map(|next| {
-                        byte_range(next).map(|next| ByteRange {
-                            start: range.start,
-                            end: next.end,
-                        })
-                    })
-                    .transpose()?,
+                EcmaScriptDocTag::Template => template_scope,
                 EcmaScriptDocTag::Typedef | EcmaScriptDocTag::Callback => {
                     program.map(byte_range).transpose()?
                 }
@@ -288,6 +269,43 @@ impl Kinds {
         }
         names
     }
+}
+
+/// A type alias owns its templates; other templates include the following declaration when present.
+fn template_scope(comment: Node<'_>, text: &str, range: ByteRange) -> Result<ByteRange, RiftError> {
+    if tags(text, range.start).any(|tag| {
+        matches!(
+            tag.kind,
+            EcmaScriptDocTag::Typedef | EcmaScriptDocTag::Callback
+        )
+    }) {
+        return Ok(range);
+    }
+    Ok(comment
+        .next_named_sibling()
+        .filter(|next| {
+            matches!(
+                EcmaScriptNodeKind::parse(next.kind()),
+                Some(
+                    EcmaScriptNodeKind::FunctionDeclaration
+                        | EcmaScriptNodeKind::GeneratorFunctionDeclaration
+                        | EcmaScriptNodeKind::ClassDeclaration
+                        | EcmaScriptNodeKind::MethodDefinition
+                        | EcmaScriptNodeKind::LexicalDeclaration
+                        | EcmaScriptNodeKind::VariableDeclaration
+                        | EcmaScriptNodeKind::ExportStatement
+                        | EcmaScriptNodeKind::ExpressionStatement
+                )
+            )
+        })
+        .map(|next| {
+            byte_range(next).map(|next| ByteRange {
+                start: range.start,
+                end: next.end,
+            })
+        })
+        .transpose()?
+        .unwrap_or(range))
 }
 
 /// Reads type names with the TypeScript grammar, retaining the comment's byte ranges.

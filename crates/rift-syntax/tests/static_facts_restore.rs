@@ -830,3 +830,84 @@ fn javascript_jsdoc_closure_types_keep_original_reference_ranges() {
         assert_eq!(references, expected, "{written}");
     }
 }
+
+#[test]
+fn javascript_jsdoc_typedef_templates_keep_the_comment_scope() {
+    for comment in [
+        "/** @template T @typedef {{value: T}} Box */",
+        "/** @template T\n * @callback Handle\n * @param {T} value\n * @returns {T}\n */",
+    ] {
+        for (prefix, suffix) in [
+            ("", "\n// another comment"),
+            ("", "\nimport './other.js';"),
+            ("class Holder {\n", "\nvalue;\n}"),
+            ("", ""),
+            ("", "\nfunction next() {}"),
+        ] {
+            let text = format!("{prefix}{comment}{suffix}");
+            let document = restored(ShippedLanguage::JavaScript, &text);
+            let facts = statics(&document);
+            let template = facts
+                .bindings()
+                .iter()
+                .find(|binding| {
+                    binding.kind == StaticBindingKind::JavaScriptTypeDeclaration
+                        && spelled(&text, binding.name) == "T"
+                })
+                .expect("type alias template binding");
+            assert_eq!(spelled(&text, template.scope), comment, "{text}");
+            let reference = facts
+                .references()
+                .iter()
+                .find(|reference| {
+                    reference.role == rift_core::ReferenceRole::Type
+                        && spelled(&text, reference.target) == "T"
+                })
+                .expect("type alias template reference");
+            assert!(
+                template.scope.start <= reference.target.start
+                    && template.scope.end >= reference.target.end
+            );
+        }
+    }
+}
+
+#[test]
+fn javascript_jsdoc_detached_template_keeps_the_comment_scope() {
+    let text = "/** @template T @type {T} */\n// another comment";
+    let document = restored(ShippedLanguage::JavaScript, text);
+    let binding = statics(&document)
+        .bindings()
+        .iter()
+        .find(|binding| {
+            binding.kind == StaticBindingKind::JavaScriptTypeDeclaration
+                && spelled(text, binding.name) == "T"
+        })
+        .expect("detached template binding");
+    assert_eq!(spelled(text, binding.scope), "/** @template T @type {T} */");
+}
+
+#[test]
+fn javascript_jsdoc_function_methods_keep_type_references() {
+    for (written, expected) in [
+        ("{ function(): Foo }", vec!["Foo"]),
+        ("{ value: Foo; function(): Bar }", vec!["Foo", "Bar"]),
+        ("{ value: Foo, function(): Bar }", vec!["Foo", "Bar"]),
+        ("{ function(): void; value: Foo }", vec!["Foo"]),
+        ("{ value: function(Foo): Bar }", vec!["Foo", "Bar"]),
+        (
+            "{ value: [Foo, function(Bar): Baz] }",
+            vec!["Foo", "Bar", "Baz"],
+        ),
+    ] {
+        let text = format!("/** @type {{{written}}} */ let value;");
+        let document = restored(ShippedLanguage::JavaScript, &text);
+        let references = statics(&document)
+            .references()
+            .iter()
+            .filter(|reference| reference.role == rift_core::ReferenceRole::Type)
+            .map(|reference| spelled(&text, reference.target))
+            .collect::<Vec<_>>();
+        assert_eq!(references, expected, "{written}");
+    }
+}

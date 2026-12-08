@@ -578,3 +578,20 @@ fn javascript_jsdoc_unbound_type_names_are_counted() {
         Some(&6)
     );
 }
+
+#[test]
+fn javascript_jsdoc_typedef_templates_bind_inside_their_own_comment() {
+    for comment in [
+        "/** @template T @typedef {{value: T}} Box */",
+        "/** @template T\n * @callback Handle\n * @param {T} value\n * @returns {T}\n */",
+    ] {
+        let source = format!("{comment}\n/** @param {{T}} value */\nfunction next(value) {{}}");
+        let result = resolution("javascript", &[("main.js", &source)], &[], WORK_MAX);
+        assert_eq!(result.unresolved_sites, 1, "{source}");
+        assert_eq!(
+            result.omitted.get(&rift_protocol::read::EdgeKind::HasType),
+            Some(&1),
+            "{source}"
+        );
+    }
+}

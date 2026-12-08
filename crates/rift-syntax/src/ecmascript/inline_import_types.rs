@@ -138,38 +138,70 @@ fn normalize_documented_type(bytes: &mut [u8]) {
     }
 }
 
+/// Delimiters that distinguish object members from documentation type positions.
+enum TypeDelimiter {
+    Object,
+    Tuple,
+    TypeArguments,
+    Parenthesis { closure: bool },
+}
+
 /// Retains type-name offsets while making Closure generics and function types parseable.
 /// Function arguments become tuple elements and the return becomes a union member:
 /// `function(Foo): Bar` becomes `[        Foo]| Bar`. Only reference sites are read
 /// from this tree; it supplies no function shape or assignability facts.
 fn normalize_closure_types(bytes: &mut [u8]) {
     let mut at = 0;
-    let mut parentheses = Vec::new();
+    let mut delimiters = Vec::new();
+    let mut type_start = true;
     while at < bytes.len() {
         match bytes[at] {
-            quote @ (b'\'' | b'"' | b'`') => {
-                at += 1;
-                while at < bytes.len() {
-                    if bytes[at] == b'\\' {
-                        at = (at + 2).min(bytes.len());
-                    } else if bytes[at] == quote {
-                        at += 1;
-                        break;
-                    } else {
-                        at += 1;
-                    }
-                }
+            b'\'' | b'"' | b'`' => {
+                type_start = false;
+                at = after_type_string(bytes, at);
             }
             b'.' if bytes.get(at + 1) == Some(&b'<') => {
                 bytes[at] = b' ';
                 at += 1;
             }
+            b'{' | b'[' | b'<' => {
+                let delimiter = match bytes[at] {
+                    b'{' => TypeDelimiter::Object,
+                    b'[' => TypeDelimiter::Tuple,
+                    _ => TypeDelimiter::TypeArguments,
+                };
+                type_start = !matches!(delimiter, TypeDelimiter::Object);
+                delimiters.push(delimiter);
+                at += 1;
+            }
+            b'}' | b']' | b'>' => {
+                delimiters.pop();
+                type_start = false;
+                at += 1;
+            }
+            b',' | b';' => {
+                // Object separators introduce member names; tuple and generic commas introduce types.
+                type_start = !matches!(delimiters.last(), Some(TypeDelimiter::Object));
+                at += 1;
+            }
+            b':' | b'|' | b'&' | b'?' | b'!' => {
+                type_start = true;
+                at += 1;
+            }
+            b'=' if bytes.get(at + 1) == Some(&b'>') => {
+                type_start = true;
+                at += 2;
+            }
             b'(' => {
-                parentheses.push(false);
+                delimiters.push(TypeDelimiter::Parenthesis { closure: false });
+                type_start = true;
                 at += 1;
             }
             b')' => {
-                if parentheses.pop() == Some(true) {
+                if matches!(
+                    delimiters.pop(),
+                    Some(TypeDelimiter::Parenthesis { closure: true })
+                ) {
                     bytes[at] = b']';
                     let mut after = at + 1;
                     while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
@@ -179,6 +211,7 @@ fn normalize_closure_types(bytes: &mut [u8]) {
                         bytes[after] = b'|';
                     }
                 }
+                type_start = false;
                 at += 1;
             }
             byte if byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$') || byte >= 128 => {
@@ -189,10 +222,11 @@ fn normalize_closure_types(bytes: &mut [u8]) {
                 }) {
                     at += 1;
                 }
-                if std::str::from_utf8(&bytes[start..at])
-                    .ok()
-                    .and_then(EcmaScriptKeyword::parse)
-                    == Some(EcmaScriptKeyword::Function)
+                if type_start
+                    && std::str::from_utf8(&bytes[start..at])
+                        .ok()
+                        .and_then(EcmaScriptKeyword::parse)
+                        == Some(EcmaScriptKeyword::Function)
                 {
                     let mut open = at;
                     while bytes.get(open).is_some_and(u8::is_ascii_whitespace) {
@@ -201,14 +235,36 @@ fn normalize_closure_types(bytes: &mut [u8]) {
                     if bytes.get(open) == Some(&b'(') {
                         bytes[start..=open].fill(b' ');
                         bytes[start] = b'[';
-                        parentheses.push(true);
+                        delimiters.push(TypeDelimiter::Parenthesis { closure: true });
                         at = open + 1;
+                        continue;
                     }
                 }
+                type_start = false;
             }
-            _ => at += 1,
+            byte if byte.is_ascii_whitespace() => at += 1,
+            _ => {
+                type_start = false;
+                at += 1;
+            }
         }
     }
+}
+
+/// Skips a quoted type literal without interpreting its contents as type syntax.
+fn after_type_string(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut at = start + 1;
+    while at < bytes.len() {
+        if bytes[at] == b'\\' {
+            at = (at + 2).min(bytes.len());
+        } else if bytes[at] == quote {
+            return at + 1;
+        } else {
+            at += 1;
+        }
+    }
+    at
 }
 
 fn mask_candidates(text: &str, candidates: &[Candidate]) -> Vec<u8> {
