@@ -170,6 +170,17 @@ struct BoundedPass {
     answer: oneshot::Sender<Result<usize, String>>,
 }
 
+/// Clears the queued-pass flag on drop unless the pass reached the task.
+struct QueuedPass<'flag>(Option<&'flag AtomicBool>);
+
+impl Drop for QueuedPass<'_> {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0 {
+            flag.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// Opens the analysis a bounded pass selects with: the lane's policy at another
 /// revision bound.
 type BoundedAnalysis = Arc<dyn Fn(u64) -> Result<HistoryAnalysis, RiftError> + Send + Sync>;
@@ -194,7 +205,10 @@ impl HistoryLane {
         full: bool,
     ) -> Result<usize, RiftError> {
         let (answer, answered) = oneshot::channel();
+        // Queued before the send, so the task cannot clear it first; the guard clears it
+        // again when the pass never reaches the task, so the fill never keeps giving way.
         self.pass_queued.store(true, Ordering::Release);
+        let mut queued = QueuedPass(Some(&self.pass_queued));
         let failed =
             |detail: String| crate::index_management::unavailable("sync index history", detail);
         self.bounded
@@ -205,6 +219,7 @@ impl HistoryLane {
             })
             .await
             .map_err(|_| failed("the history lane stopped".to_owned()))?;
+        queued.0 = None;
         answered
             .await
             .map_err(|_| failed("the history lane stopped".to_owned()))?

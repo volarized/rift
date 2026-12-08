@@ -320,7 +320,9 @@ async fn a_running_fill_gives_way_to_a_served_pass_at_its_batch_boundary() -> Te
         let lane = lane.clone();
         async move { lane.sync_bounded(1, false).await }
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    while !lane.pass_queued.load(std::sync::atomic::Ordering::Acquire) {
+        tokio::time::sleep(FILL_POLL).await;
+    }
     release.send(())?;
 
     let revisions = tokio::time::timeout(FILL_WAIT_MAX, pass).await???;
