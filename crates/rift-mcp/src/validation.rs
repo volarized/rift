@@ -914,6 +914,9 @@ pub(crate) struct IndexValidation {
     /// Whether a dependency context read started by
     /// [`start_dependency_context_read`] is under way.
     dependency_context_read: Arc<AtomicBool>,
+    /// The task of the last dependency context read started, which a shutdown joins
+    /// after the supervisor so that a probe it runs is killed before the server stops.
+    dependency_context_task: SyncMutex<Option<JoinHandle<()>>>,
     /// The payload of the panic that ended the index supervisor, when one did.
     pub(crate) supervisor_panic: OnceLock<String>,
     /// The engine hold each publication hands its changed files to, set once the server
@@ -1278,6 +1281,7 @@ impl IndexValidation {
                 watch_failed: Arc::new(AtomicBool::new(false)),
                 supervisor_running: Arc::new(AtomicBool::new(true)),
                 dependency_context_read: Arc::default(),
+                dependency_context_task: SyncMutex::new(None),
                 supervisor_panic: OnceLock::new(),
                 invalidations,
                 changed: Arc::new(Notify::new()),
@@ -1826,8 +1830,11 @@ impl IndexSupervisor {
         }
     }
 
-    /// Cancels the supervisor and joins it by `deadline`, answering whether it joined or
-    /// was aborted at `deadline`.
+    /// Cancels the supervisor and joins it by `deadline`, then the dependency context
+    /// read it started, answering whether both joined or one was aborted at `deadline`.
+    ///
+    /// The read runs on the blocking pool and observes the same cancellation: a version
+    /// probe it waits on is killed, and the read ends before the server stops.
     ///
     /// # Errors
     ///
@@ -1839,10 +1846,32 @@ impl IndexSupervisor {
     /// after it takes task ownership detaches that terminating task.
     pub(crate) async fn joined_by(&self, deadline: Instant) -> Result<SupervisorJoin, RiftError> {
         self.validation.cancellation.cancel();
-        let Some(mut task) = self.validation.task.lock().await.take() else {
-            return Ok(SupervisorJoin::Joined);
+        let task = self.validation.task.lock().await.take();
+        let supervisor = match task {
+            Some(mut task) => Self::joined_task_by(&mut task, deadline).await?,
+            None => SupervisorJoin::Joined,
         };
-        if let Ok(result) = tokio::time::timeout_at(deadline, &mut task).await {
+        let context_read = self
+            .validation
+            .dependency_context_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(mut context_read) = context_read else {
+            return Ok(supervisor);
+        };
+        match Self::joined_task_by(&mut context_read, deadline).await? {
+            SupervisorJoin::Joined => Ok(supervisor),
+            SupervisorJoin::Aborted => Ok(SupervisorJoin::Aborted),
+        }
+    }
+
+    /// Joins `task` by `deadline`, aborting it when the deadline passes first.
+    async fn joined_task_by(
+        task: &mut JoinHandle<()>,
+        deadline: Instant,
+    ) -> Result<SupervisorJoin, RiftError> {
+        if let Ok(result) = tokio::time::timeout_at(deadline, &mut *task).await {
             result.map(|()| SupervisorJoin::Joined).map_err(|error| {
                 errors::server::read_task()
                     .operation("index supervisor shutdown")
@@ -5100,10 +5129,12 @@ fn start_dependency_context_read(
     {
         return;
     }
-    drop(publish_dependency_context_after(
-        context,
-        Arc::clone(current),
-    ));
+    let task = publish_dependency_context_after(context, Arc::clone(current));
+    *context
+        .validation
+        .dependency_context_task
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
 }
 
 /// Starts the context read the current publication awaits, if it awaits one.
@@ -11554,6 +11585,41 @@ pub(crate) mod tests {
             Arc::ptr_eq(&current, &pending),
             "nothing is published after the stop"
         );
+        Ok(())
+    }
+
+    /// A supervisor shutdown joins the context read it started: the read observes the
+    /// cancellation and has ended when the shutdown returns, so a probe it waits on is
+    /// gone before the server stops.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_supervisor_shutdown_joins_the_dependency_context_read() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        let (mut context, _invalidations) = initial_preparation_context(root)?;
+        let reader = HeldContextReader::install(&mut context);
+        pending_complete_publication(&context).await?;
+        assert!(
+            context
+                .validation
+                .dependency_context_read
+                .load(Ordering::Acquire)
+        );
+
+        let supervisor = super::IndexSupervisor {
+            validation: Arc::clone(&context.validation),
+        };
+        supervisor
+            .shutdown(tokio::time::Instant::now() + Duration::from_secs(20))
+            .await?;
+        assert!(
+            !context
+                .validation
+                .dependency_context_read
+                .load(Ordering::Acquire),
+            "the read ended before the shutdown returned"
+        );
+        assert_eq!(reader.cancelled_reads.load(Ordering::Acquire), 1);
         Ok(())
     }
 
