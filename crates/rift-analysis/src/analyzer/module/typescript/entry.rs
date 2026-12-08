@@ -664,8 +664,8 @@ fn type_file_candidates(path: &str, loader: Loader) -> Vec<String> {
 /// package's index in `CommonJS` mode, as `loadNodeModuleFromDirectoryWorker` tries them.
 /// A `CommonJS` package permits extension and folder lookup for its manifest path in either
 /// consumer mode. An ESM import of the package root still tries `index.js`, substituted, when
-/// the manifest has no `exports` (moduleNameResolver.ts:3121). Callers read only manifests
-/// without `exports`. `None` for a target outside the package.
+/// the manifest has no `exports` (moduleNameResolver.ts:3121). The `Module` branch assumes a
+/// manifest without `exports`. `None` for a target outside the package.
 fn package_types_candidates(
     file: Option<&str>,
     loader: Loader,
