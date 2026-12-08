@@ -407,7 +407,9 @@ def doctest_tests() -> None:
 def archive(context: typer.Context) -> None:
     """Build a cargo-llvm-cov nextest archive with compact output."""
     build_run.run(
-        forwarded_arguments(context), cargo_arguments=("llvm-cov", "nextest-archive")
+        forwarded_arguments(context),
+        cargo_arguments=("llvm-cov", "nextest-archive"),
+        environment=suites.coverage_isolation(suites.coverage_directory()),
     )
 
 

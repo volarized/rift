@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
 
@@ -61,17 +61,16 @@ def coverage_target(target: Path | None = None) -> None:
         tag.write_text(CACHEDIR_TAG, encoding="utf-8")
 
 
-def coverage_directory() -> Path:
+def coverage_directory(environment: Mapping[str, str] | None = None) -> Path:
     """The directory an instrumented build writes and its report reads."""
+    source = os.environ if environment is None else environment
     return Path(
-        os.environ.get(
-            "CARGO_LLVM_COV_TARGET_DIR", REPOSITORY / "target/llvm-cov-target"
-        )
+        source.get("CARGO_LLVM_COV_TARGET_DIR", REPOSITORY / "target/llvm-cov-target")
     )
 
 
 def coverage_isolation(target: Path) -> dict[str, str]:
-    """Keep cargo-llvm-cov's build, clean and report to `target` alone.
+    """Keep cargo-llvm-cov's build, archive, clean and report to `target` alone.
 
     cargo-llvm-cov instruments through its rustc wrapper, which no Cargo
     fingerprint records, so only a separate directory keeps instrumented objects
@@ -79,25 +78,30 @@ def coverage_isolation(target: Path) -> dict[str, str]:
     (`CARGO_BUILD_BUILD_DIR` or `build.build-dir`) is shared by both: the run reuses
     uninstrumented objects as fresh, and the report reads a fraction of the lines.
 
-    >>> coverage_isolation(Path("/coverage"))
-    {'CARGO_LLVM_COV_TARGET_DIR': '/coverage', 'CARGO_BUILD_BUILD_DIR': '/coverage'}
     """
     return {
+        "CARGO_TARGET_DIR": str(target),
         "CARGO_LLVM_COV_TARGET_DIR": str(target),
         "CARGO_BUILD_BUILD_DIR": str(target),
     }
+
+
+def coverage_command(*arguments: str) -> CargoCommand:
+    """`cargo llvm-cov` with `arguments`, isolated to the coverage directory."""
+    return CargoCommand("llvm-cov", *arguments).with_env(
+        **coverage_isolation(coverage_directory())
+    )
 
 
 def coverage_clean() -> None:
     """Remove the workspace's instrumented objects and profiles before a measured run.
 
     The run builds through `cargo llvm-cov show-env`, which cleans nothing, so
-    profiles of earlier runs would otherwise add their counts to this report.
+    profiles of earlier runs would otherwise add their counts to this report. A
+    local rerun therefore rebuilds the workspace's instrumented crates.
     """
     coverage_target()
-    CargoCommand("llvm-cov", "clean", "--workspace").with_env(
-        **coverage_isolation(coverage_directory())
-    ).run()
+    coverage_command("clean", "--workspace").run()
 
 
 def parse_coverage_environment(output: str) -> dict[str, str]:
@@ -140,16 +144,10 @@ def coverage_environment(
             "--dep-coverage",
             ",".join(packages),
         )
-        .with_env(
-            CARGO_TARGET_DIR=str(COVERAGE_ENV_TARGET),
-            CARGO_BUILD_BUILD_DIR=str(COVERAGE_ENV_TARGET),
-        )
+        .with_env(**coverage_isolation(COVERAGE_ENV_TARGET))
         .output()
     )
-    environment = parse_coverage_environment(output)
-    environment["CARGO_TARGET_DIR"] = str(COVERAGE_ENV_TARGET)
-    environment["CARGO_BUILD_BUILD_DIR"] = str(COVERAGE_ENV_TARGET)
-    return environment
+    return parse_coverage_environment(output) | coverage_isolation(COVERAGE_ENV_TARGET)
 
 
 def coverage_report(arguments: Sequence[str]) -> None:
@@ -164,9 +162,7 @@ def coverage_report(arguments: Sequence[str]) -> None:
             continue
         packages_selected.extend(packages.replace(",", " ").split())
 
-    command = CargoCommand("llvm-cov", "report", *arguments).with_env(
-        **coverage_isolation(coverage_directory())
-    )
+    command = coverage_command("report", *arguments)
     if TRACING_OPENTELEMETRY in packages_selected:
         command.with_env(
             **coverage_environment(tuple(dict.fromkeys(packages_selected)))
@@ -196,8 +192,7 @@ def unit(*, report: bool = True) -> None:
     """
     coverage_clean()
     nextest_run.run(
-        CargoCommand(
-            "llvm-cov",
+        coverage_command(
             "nextest",
             "--no-report",
             "--workspace",
@@ -304,7 +299,7 @@ def group_unit(group: TestGroup, lcov: Path | None) -> None:
         nextest_run.run(CargoCommand("nextest", "run", *run))
         return
     coverage_clean()
-    nextest_run.run(CargoCommand("llvm-cov", "nextest", "--no-report", *run))
+    nextest_run.run(coverage_command("nextest", "--no-report", *run))
     coverage_report(
         [
             "--ignore-filename-regex",
@@ -325,7 +320,7 @@ def group_live(group: TestGroup, *, coverage: bool) -> None:
     """
     run = [*group_selection(group), "--profile", "live", "--no-tests", "fail"]
     command = (
-        CargoCommand("llvm-cov", "nextest", "--no-report", *run)
+        coverage_command("nextest", "--no-report", *run)
         if coverage
         else CargoCommand("nextest", "run", *run)
     )
@@ -392,8 +387,7 @@ def corpus(name: CorpusName, test_name: str | None, archive: Path | None) -> Non
             "-E",
             f"binary(={binary})",
         ]
-    command = CargoCommand(
-        "llvm-cov",
+    command = coverage_command(
         "nextest",
         "--no-report",
         "--profile",
@@ -436,9 +430,7 @@ def nextest(
     if coverage:
         if not arguments or arguments[0] != "run":
             raise ValueError("The --coverage option requires the run operation.")
-        nextest_run.run(
-            CargoCommand("llvm-cov", "nextest", "--no-report", *arguments[1:])
-        )
+        nextest_run.run(coverage_command("nextest", "--no-report", *arguments[1:]))
         return
     if arguments and arguments[0] == "archive":
         run_cargo_build(arguments[1:], cargo_arguments=("nextest", "archive"))
