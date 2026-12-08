@@ -424,3 +424,60 @@ async fn test_toasty_sqlite_wal_reads_committed_snapshot_during_write() -> toast
     assert_eq!(visible.revision, 2, "reader must see committed revision");
     Ok(())
 }
+
+/// The stock driver decodes a row by the declared column types and has no answer for a
+/// value of another storage class, so the index layout declares its tables `STRICT`:
+/// `SQLite` then refuses such a value when it is written, and no read meets one.
+#[tokio::test]
+async fn test_toasty_sqlite_strict_table_refuses_a_value_unlike_its_column_type()
+-> toasty::Result<()> {
+    let directory = TempDir::new().map_err(toasty::Error::driver_operation_failed)?;
+    let (database, _) = open_database(&directory.path().join("index.db")).await?;
+    let mut connection = open_configured_connection(&database).await?;
+    toasty::sql::statement(
+        "CREATE TABLE typed_rows(id INTEGER PRIMARY KEY, label TEXT NOT NULL, \
+         position INTEGER) STRICT",
+    )
+    .exec(&mut connection)
+    .await?;
+    for (sql, what) in [
+        (
+            "INSERT INTO typed_rows(label) VALUES (x'00')",
+            "a blob label",
+        ),
+        (
+            "INSERT INTO typed_rows(label, position) VALUES ('a', 1.5)",
+            "a real position",
+        ),
+        (
+            "INSERT INTO typed_rows(label, position) VALUES ('a', 'x')",
+            "a text position",
+        ),
+    ] {
+        let written = toasty::sql::statement(sql).exec(&mut connection).await;
+        let refusal = match written {
+            Ok(rows) => {
+                return Err(toasty::Error::from_args(format_args!(
+                    "{what} must be refused, wrote {rows:?}"
+                )));
+            }
+            Err(error) => format!("{error:?}"),
+        };
+        assert!(
+            refusal.contains("cannot store"),
+            "{what} must be refused as a value its column type cannot store: {refusal}"
+        );
+    }
+    toasty::sql::statement("INSERT INTO typed_rows(label, position) VALUES ('a', 7)")
+        .exec(&mut connection)
+        .await?;
+    let rows = toasty::sql::query("SELECT label, position FROM typed_rows")
+        .column_types([Type::String, Type::I64])
+        .exec(&mut connection)
+        .await?;
+    require_single_row(
+        "typed_rows",
+        &rows,
+        &[Value::String("a".to_owned()), Value::I64(7)],
+    )
+}

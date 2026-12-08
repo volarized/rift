@@ -115,15 +115,15 @@ pub(crate) const INDEX_LAYOUT: &[&str] = &[
         path TEXT NOT NULL,
         kind TEXT NOT NULL,
         digest TEXT NOT NULL,
-        byte_length BIGINT NOT NULL,
-        byte_offset BIGINT,
+        byte_length INTEGER NOT NULL,
+        byte_offset INTEGER,
         name TEXT,
         qualified_name TEXT,
         identifier_terms TEXT,
         signature TEXT,
         documentation TEXT,
         file_content TEXT
-    )",
+    ) STRICT",
     "CREATE INDEX lexical_documents_path ON lexical_documents(path)",
     "CREATE INDEX lexical_documents_file_rows ON lexical_documents(id) WHERE file_content IS NOT NULL",
     "CREATE VIRTUAL TABLE lexical_documents_fts USING fts5(name, qualified_name, identifier_terms, \
@@ -133,17 +133,17 @@ tokenize='unicode61 remove_diacritics 0')",
     "CREATE VIRTUAL TABLE lexical_documents_trigram USING fts5(file_content, \
 content='lexical_documents', content_rowid='id', tokenize='trigram', detail='none', \
 columnsize=0)",
-    "CREATE TABLE lexical_trigram_pending(id INTEGER PRIMARY KEY)",
-    "CREATE TABLE lexical_files(path TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL)",
+    "CREATE TABLE lexical_trigram_pending(id INTEGER PRIMARY KEY) STRICT",
+    "CREATE TABLE lexical_files(path TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL) STRICT",
     "CREATE TABLE lexical_index_state(
-        id BIGINT PRIMARY KEY NOT NULL,
+        id INTEGER PRIMARY KEY NOT NULL,
         tree_revision TEXT,
         corpus_revision TEXT NOT NULL,
         derivation_revision TEXT NOT NULL
-    )",
-    "CREATE TABLE documentation_manifest(id BIGINT PRIMARY KEY NOT NULL, payload TEXT NOT NULL)",
-    "CREATE TABLE documentation_sources(identity TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL, payload TEXT NOT NULL)",
-    "CREATE TABLE documentation_references(identity TEXT PRIMARY KEY NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL, block TEXT NOT NULL)",
+    ) STRICT",
+    "CREATE TABLE documentation_manifest(id INTEGER PRIMARY KEY NOT NULL, payload TEXT NOT NULL) STRICT",
+    "CREATE TABLE documentation_sources(identity TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL, payload TEXT NOT NULL) STRICT",
+    "CREATE TABLE documentation_references(identity TEXT PRIMARY KEY NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL, block TEXT NOT NULL) STRICT",
     "CREATE INDEX documentation_references_target ON documentation_references(target)",
     "CREATE INDEX documentation_references_source ON documentation_references(source)",
 ];
@@ -2605,7 +2605,7 @@ mod tests {
         }
         assert!(typed.contains("id INTEGER PRIMARY KEY"));
         assert!(
-            typed.contains("byte_offset BIGINT"),
+            typed.contains("byte_offset INTEGER"),
             "a row records where its text starts in its file: {typed}"
         );
         assert!(
@@ -2655,13 +2655,31 @@ mod tests {
         );
     }
 
+    /// Every table of the index layout is `STRICT`, so `SQLite` refuses a value whose
+    /// storage class differs from its column's type before any read meets it.
+    #[test]
+    fn test_every_index_table_is_strict() {
+        let tables: Vec<&str> = INDEX_LAYOUT
+            .iter()
+            .copied()
+            .filter(|statement| statement.starts_with("CREATE TABLE "))
+            .collect();
+        assert!(!tables.is_empty(), "the index layout must declare tables");
+        for table in tables {
+            assert!(
+                table.ends_with(") STRICT"),
+                "every index table must be STRICT: {table}"
+            );
+        }
+    }
+
     /// The rows the trigram index lacks are filed by id alone, so a row id is all the
     /// pending set records and the typed row keeps the only copy of its text.
     #[test]
     fn test_the_pending_table_files_rows_by_id_alone() {
         assert_eq!(
             index_statement("CREATE TABLE lexical_trigram_pending("),
-            "CREATE TABLE lexical_trigram_pending(id INTEGER PRIMARY KEY)"
+            "CREATE TABLE lexical_trigram_pending(id INTEGER PRIMARY KEY) STRICT"
         );
     }
 

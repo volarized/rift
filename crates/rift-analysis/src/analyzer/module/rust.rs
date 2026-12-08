@@ -21,6 +21,7 @@ mod implementations;
 mod macro_methods;
 mod macro_types;
 mod macros;
+mod module_scope;
 mod module_sources;
 mod reexports;
 mod shared;
@@ -28,7 +29,7 @@ mod thread_locals;
 
 pub(crate) use shared::SharedRustModule;
 
-pub(crate) use implementations::file_scope;
+pub(crate) use module_scope::file_scope;
 
 /// The modules the conditional item chains of one file declare, each with whether the
 /// configuration admits its branch: admitted when one declaring branch is, inactive when
@@ -1243,15 +1244,16 @@ pub(crate) fn cargo_library_target(
 
 fn source_identifier(name: &str) -> Option<String> {
     let name = if let Some(raw) = name.strip_prefix("r#") {
-        if [
-            RustKeyword::PLACEHOLDER,
-            RustKeyword::CRATE,
-            RustKeyword::SELF_VALUE,
-            RustKeyword::SELF_TYPE,
-            RustKeyword::SUPER,
-        ]
-        .contains(&raw)
-        {
+        if matches!(
+            RustKeyword::parse(raw),
+            Some(
+                RustKeyword::Placeholder
+                    | RustKeyword::Crate
+                    | RustKeyword::SelfValue
+                    | RustKeyword::SelfType
+                    | RustKeyword::Super
+            )
+        ) {
             return None;
         }
         raw
@@ -1734,9 +1736,9 @@ fn external_target(
 /// crate does.
 fn requested_path(namespace: &[String], target: &[String]) -> Option<Vec<String>> {
     let (head, tail) = target.split_first()?;
-    let (mut path, mut remaining) = match head.as_str() {
-        RustKeyword::CRATE => (vec![namespace.first()?.clone()], tail),
-        RustKeyword::SELF_VALUE => (namespace.to_vec(), tail),
+    let (mut path, mut remaining) = match RustKeyword::parse(head) {
+        Some(RustKeyword::Crate) => (vec![namespace.first()?.clone()], tail),
+        Some(RustKeyword::SelfValue) => (namespace.to_vec(), tail),
         _ => (namespace.to_vec(), target),
     };
     while let Some((head, tail)) = remaining.split_first() {
@@ -1749,7 +1751,9 @@ fn requested_path(namespace: &[String], target: &[String]) -> Option<Vec<String>
         }
         remaining = tail;
     }
-    path.extend(remaining.iter().cloned());
+    for segment in remaining {
+        path.push(source_identifier(segment)?);
+    }
     Some(path)
 }
 
@@ -1758,8 +1762,8 @@ fn requested_path(namespace: &[String], target: &[String]) -> Option<Vec<String>
 fn is_path_keyword(target: &[String]) -> bool {
     target.first().is_some_and(|head| {
         matches!(
-            head.as_str(),
-            RustKeyword::CRATE | RustKeyword::SELF_VALUE | RustKeyword::SUPER
+            RustKeyword::parse(head),
+            Some(RustKeyword::Crate | RustKeyword::SelfValue | RustKeyword::Super)
         )
     })
 }

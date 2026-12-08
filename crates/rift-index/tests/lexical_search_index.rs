@@ -2335,3 +2335,50 @@ async fn test_lexical_search_index_commit_records_its_opening_before_it_closes()
     assert!(opened < closed);
     Ok(())
 }
+
+/// The store's tables are `STRICT`: a write of a value whose storage class differs from
+/// its column's type, here a blob kind, is refused before any row holds it, so a search
+/// never meets a row the declared result types cannot decode, and the store keeps serving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_lexical_search_index_store_refuses_a_row_its_reads_cannot_decode() -> TestResult {
+    let directory = TempDir::new()?;
+    let path = database_path(&directory);
+    let index = LexicalSearchIndex::attached(
+        WorkspaceDatabase::open(&path, DatabaseName::Index, database_pool()).await?,
+        LexicalIndexLimits::default(),
+    );
+    index
+        .replace_all(&[text_document("docs/note.md", "beacon")?], "revision-1")
+        .await?;
+
+    let probe_database = open_concurrent_probe(&path).await?;
+    let mut probe_connection = probe_database.connection().await?;
+    for (sql, what) in [
+        ("UPDATE lexical_documents SET kind = x'00'", "a blob kind"),
+        (
+            "UPDATE lexical_documents SET byte_length = 1.5",
+            "a real byte length",
+        ),
+        (
+            "UPDATE lexical_index_state SET tree_revision = x'00'",
+            "a blob stamp",
+        ),
+    ] {
+        let written = toasty::sql::statement(sql)
+            .exec(&mut probe_connection)
+            .await;
+        let refusal = match written {
+            Ok(rows) => return Err(format!("{what} must be refused, wrote {rows:?}").into()),
+            Err(error) => format!("{error:?}"),
+        };
+        assert!(
+            refusal.contains("cannot store"),
+            "{what} must be refused as a value its column type cannot store: {refusal}"
+        );
+    }
+    drop(probe_connection);
+
+    let hits = search_matches(&index, "revision-1", "beacon", 8).await?;
+    assert_eq!(hits.len(), 1, "the store must keep serving: {hits:?}");
+    Ok(())
+}

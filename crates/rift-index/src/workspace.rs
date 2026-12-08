@@ -4182,18 +4182,48 @@ impl WorkspaceIndex {
             .as_ref()
             .map_err(Clone::clone)?;
         let mut owners = Vec::new();
+        let mut owner_order = Vec::new();
         for block in &self.documentation.index().blocks {
             let Some(owner) = &block.symbol else {
                 continue;
             };
-            for (path, index) in declarations.canonical.get(owner).into_iter().flatten() {
+            for (order, (path, index)) in declarations
+                .canonical
+                .get(owner)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
                 let Some(matched) = self.declaration_match(path, *index) else {
                     continue;
                 };
+                if !matches!(&block.source.source,
+                    DocumentationSourceIdentity::Project { path: source_path }
+                        if source_path.0 == path.as_str())
+                    || !matched.symbol.documentation_ranges.iter().any(|range| {
+                        range.start == block.range.start && range.end == block.range.end
+                    })
+                {
+                    continue;
+                }
                 owners.push((declaration_identity(matched), &block.identity));
+                owner_order.push((
+                    DocumentIdentity::new(owner.as_str()).map_err(|error| {
+                        errors::analysis::documentation_identity_invalid()
+                            .field("block.symbol")
+                            .source(error)
+                            .error()
+                    })?,
+                    &block.identity,
+                    order,
+                ));
             }
         }
-        layer.associate_documents(owners)
+        layer.associate_documents(owners)?;
+        for (identity, block, order) in owner_order {
+            layer.rank_document_owner(&identity, block, order)?;
+        }
+        Ok(())
     }
 
     /// Keeps this snapshot's documentation collection alive for one publication.
@@ -16273,6 +16303,173 @@ mod tests {
                 .expect("foreign owner")
                 .is_empty()
         );
+    }
+
+    fn split_documentation_fixture(module: &str) -> (tempfile::TempDir, WorkspaceIndex) {
+        let root = tempfile::tempdir().expect("workspace");
+        fs::create_dir(root.path().join("src")).expect("source directory");
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname='beacon'\nversion='1.0.0'\n",
+        )
+        .expect("manifest");
+        fs::write(
+            root.path().join("src/lib.rs"),
+            format!("pub mod task; pub mod {module};\n"),
+        )
+        .expect("modules");
+        fs::write(
+            root.path().join("src/task.rs"),
+            "/// The type.\npub struct Task;\n",
+        )
+        .expect("type");
+        fs::write(
+            root.path().join(format!("src/{module}.rs")),
+            "use crate::task::Task;\n/// The block.\nimpl Task { pub fn start() {} }\n",
+        )
+        .expect("implementation");
+        let index = WorkspaceIndex::build(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("index");
+        (root, index)
+    }
+
+    #[test]
+    fn documentation_owners_keep_only_the_blocks_attached_to_their_declaration() {
+        for module in ["facade", "zfacade"] {
+            let (_root, index) = split_documentation_fixture(module);
+            let projection = crate::DocumentationProjection::default()
+                .with_layer(index.documentation_layer().expect("layer"));
+            let declarations = index.symbols("Task", 20).expect("declarations");
+            let mut owners = 0;
+            for matched in declarations
+                .into_iter()
+                .filter(|matched| matched.symbol.name == "Task")
+            {
+                owners += 1;
+                let identity = declaration_identity(matched);
+                assert_eq!(
+                    projection
+                        .document_source(&identity)
+                        .expect("source")
+                        .source,
+                    DocumentationSourceIdentity::Project {
+                        path: rift_protocol::read::ProjectPath(
+                            matched.file.path().as_str().to_owned()
+                        )
+                    },
+                    "{module}: declaration must own its own documentation"
+                );
+                let inputs = [rift_ranking::RankingInput::new(
+                    rift_ranking::RankingInputKind::Lexical,
+                    vec![rift_ranking::RankedIdentity::new(
+                        identity,
+                        rift_ranking::FieldSet::EMPTY,
+                    )],
+                )];
+                let result = projection
+                    .project(
+                        &inputs,
+                        crate::DocumentationProjectionTarget::Documentation,
+                        |_, _| None,
+                    )
+                    .expect("projection");
+                let block = projection
+                    .block(result[0].order()[0].identity())
+                    .expect("block");
+                assert!(
+                    matched
+                        .symbol
+                        .documentation_ranges
+                        .iter()
+                        .any(|range| range.start == block.range.start
+                            && range.end == block.range.end)
+                );
+                assert_eq!(
+                    block.source.source,
+                    DocumentationSourceIdentity::Project {
+                        path: rift_protocol::read::ProjectPath(
+                            matched.file.path().as_str().to_owned()
+                        )
+                    }
+                );
+            }
+            assert_eq!(owners, 2, "struct and implementation share the symbol");
+        }
+    }
+
+    #[test]
+    fn documentation_projection_screens_each_declaration_by_its_own_path() {
+        for module in ["facade", "zfacade"] {
+            let (root, index) = split_documentation_fixture(module);
+            let projection = crate::DocumentationProjection::default()
+                .with_layer(index.documentation_layer().expect("layer"));
+            for included in ["src/task.rs".to_owned(), format!("src/{module}.rs")] {
+                let matcher = rift_analysis::PathMatcher::build(
+                    root.path(),
+                    std::slice::from_ref(&included),
+                    &[],
+                )
+                .expect("paths.include");
+                for matched in index
+                    .symbols("Task", 20)
+                    .expect("declarations")
+                    .into_iter()
+                    .filter(|matched| matched.symbol.name == "Task")
+                {
+                    let identity = declaration_identity(matched);
+                    let source = projection.document_source(&identity).expect("source");
+                    let DocumentationSourceIdentity::Project { path } = &source.source else {
+                        panic!("project source")
+                    };
+                    assert_eq!(
+                        matcher.includes(&root.path().join(&path.0)),
+                        matched.file.path().as_str() == included,
+                        "{module}: paths.include={included}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn documentation_projection_prefers_the_defining_declaration_independent_of_path_order() {
+        for module in ["facade", "zfacade"] {
+            let (_root, index) = split_documentation_fixture(module);
+            let projection = crate::DocumentationProjection::default()
+                .with_layer(index.documentation_layer().expect("layer"));
+            let block = index.documentation().index().blocks.iter().find(|block| {
+                matches!(&block.source.source, DocumentationSourceIdentity::Project { path } if path.0 == "src/task.rs")
+            }).expect("type documentation");
+            let identity =
+                rift_ranking::DocumentIdentity::new(block.symbol.as_ref().expect("owner").as_str())
+                    .expect("canonical identity");
+            let inputs = [rift_ranking::RankingInput::new(
+                rift_ranking::RankingInputKind::Lexical,
+                vec![rift_ranking::RankedIdentity::new(
+                    identity,
+                    rift_ranking::FieldSet::EMPTY,
+                )],
+            )];
+            let result = projection
+                .project(
+                    &inputs,
+                    crate::DocumentationProjectionTarget::Documentation,
+                    |_, _| None,
+                )
+                .expect("projection");
+            let selected = projection
+                .block(result[0].order()[0].identity())
+                .expect("block");
+            assert_eq!(
+                selected.identity, block.identity,
+                "{module}: defining documentation wins"
+            );
+        }
     }
 
     #[test]

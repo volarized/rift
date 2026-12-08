@@ -97,6 +97,7 @@ struct Mapping {
     block: BlockAddress,
     document_range: Option<TextRange>,
     owner: bool,
+    owner_order: usize,
 }
 
 /// One mapping resolved against the collection that holds its block.
@@ -105,6 +106,7 @@ struct ResolvedMapping<'layer> {
     block: &'layer DocumentationBlock,
     document_range: Option<&'layer TextRange>,
     owner: bool,
+    owner_order: usize,
 }
 
 /// Ranking-identity mappings over a fixed set of validated collections.
@@ -250,6 +252,7 @@ impl<'collection> DocumentationLayer<'collection> {
                     block: address,
                     document_range: None,
                     owner: true,
+                    owner_order: usize::MAX,
                 },
             ),
         );
@@ -306,6 +309,7 @@ impl<'collection> DocumentationLayer<'collection> {
                     block: address,
                     document_range: None,
                     owner: true,
+                    owner_order: usize::MAX,
                 },
             ));
             placed.insert(pair);
@@ -317,6 +321,37 @@ impl<'collection> DocumentationLayer<'collection> {
             self.mappings.sort_by(|left, right| left.0.cmp(&right.0));
         }
         refusal.map_or(Ok(()), Err)
+    }
+
+    /// Records a declaration's semantic order among one symbol's documentation owners.
+    /// Lower orders define the symbol before higher-order implementations.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a block that is not already associated with this owner identity.
+    pub fn rank_document_owner(
+        &mut self,
+        identity: &DocumentIdentity,
+        block_identity: &DocumentationDigest,
+        order: usize,
+    ) -> Result<(), RiftError> {
+        let address = self.owned_block_address(block_identity)?;
+        let start = self
+            .mappings
+            .partition_point(|(existing, _)| existing < identity);
+        let end = self
+            .mappings
+            .partition_point(|(existing, _)| existing <= identity);
+        let mapping = self.mappings[start..end]
+            .iter_mut()
+            .find(|(_, mapping)| mapping.owner && mapping.block == address)
+            .ok_or_else(|| {
+                errors::analysis::documentation_target_missing()
+                    .field("block.owner")
+                    .error()
+            })?;
+        mapping.1.owner_order = order;
+        Ok(())
     }
 
     /// The address of an attached-comment block a declaration may own.
@@ -375,6 +410,7 @@ impl<'collection> DocumentationLayer<'collection> {
                 block: self.block_at(mapping.block),
                 document_range: mapping.document_range.as_ref(),
                 owner: mapping.owner,
+                owner_order: mapping.owner_order,
             })
     }
 
@@ -508,7 +544,7 @@ impl<'layer> DocumentationProjection<'layer> {
         identity: &DocumentIdentity,
     ) -> Option<&DocumentationContentIdentity> {
         self.mappings(identity)
-            .next()
+            .min_by_key(|mapping| mapping.owner_order)
             .map(|mapping| &mapping.block.source)
     }
 
@@ -522,8 +558,9 @@ impl<'layer> DocumentationProjection<'layer> {
     /// Projects ranking inputs onto the blocks selected by their original match ranges.
     ///
     /// A locator result selects the narrowest containing block. When no source range is
-    /// available, the first mapped block wins. Duplicate identities keep their best position
-    /// and union their matched fields before projection.
+    /// available, the defining declaration's block wins; other mappings keep their order.
+    /// Duplicate identities keep their best position and union their matched fields
+    /// before projection.
     ///
     /// Each input is read once and each of its identities is looked up once per joined
     /// layer, so the work is bounded by the inputs, which their producers already bound,
@@ -831,6 +868,7 @@ fn collection_mappings(
                     block: address,
                     document_range: Some(chunk.range.clone()),
                     owner: false,
+                    owner_order: usize::MAX,
                 },
             ));
         }
@@ -841,6 +879,7 @@ fn collection_mappings(
                     block: address,
                     document_range: None,
                     owner: false,
+                    owner_order: usize::MAX,
                 },
             ));
         }
@@ -851,6 +890,7 @@ fn collection_mappings(
                     block: address,
                     document_range: None,
                     owner: true,
+                    owner_order: usize::MAX,
                 },
             ));
         }
@@ -953,7 +993,7 @@ fn heading_identity(
 }
 
 /// Picks the narrowest block containing the located match, ties broken by source, start,
-/// then block identity; with no located match, the first mapping.
+/// then block identity; with no located match, declaration owners follow semantic order.
 ///
 /// A located range depends on the identity and the source alone, and one identity can map
 /// onto every block of one source - a heading onto each block under it - so `locate` runs
@@ -993,7 +1033,10 @@ where
     if located {
         best
     } else {
-        mappings.first().copied()
+        mappings
+            .iter()
+            .min_by_key(|mapping| mapping.owner_order)
+            .copied()
     }
 }
 
