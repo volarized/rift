@@ -183,12 +183,14 @@ and syntax identifies the declaration that holds each callee's name.
 
 A callee in a standard library or an OSS package has no declaration in the local index. When
 its package or runtime is known, the answer names it with that symbol identity, such as
-`rift://symbol/stdlib/cpython/~/python/builtins#len`, and the walk stops there. Otherwise a
-warning counts it. At the next depth, each callee in the project becomes the declaration whose
-calls Rift requests.
+`rift://symbol/stdlib/cpython/~/python/builtins#len`. Otherwise a warning counts it. At the
+next depth, each callee in the project becomes the declaration whose calls Rift requests.
 
-<VersionBadge version="planned" inline /> The global index will support traversal within and
-between OSS packages.
+<VersionBadge version="v0.0.73" inline /> A walk that reaches a symbol of an OSS package or a
+standard library continues in the global index. The local server requests that symbol's edges
+from the global server for the releases in the project's dependency list, so the walk follows
+calls within one OSS package and between OSS packages. Answers depend on which packages the
+global index holds.
 
 #### Edge sources
 
