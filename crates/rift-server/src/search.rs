@@ -623,6 +623,7 @@ impl ReadService {
                 target: criteria.target,
                 resolution,
                 documentation: documentation.as_ref(),
+                history: store.history(),
                 body: body.as_ref(),
             };
             let mut inputs = vec![rift_tracing::traced!(
@@ -656,7 +657,7 @@ impl ReadService {
                 resolve_ranked_hits(
                     index,
                     criteria,
-                    resolution,
+                    (resolution, store.history()),
                     documentation.as_ref(),
                     &ranked,
                     results,
@@ -1105,6 +1106,8 @@ struct CandidateScreen<'a> {
     target: SearchParamsTarget,
     resolution: Resolution<'a>,
     documentation: Option<&'a SearchDocumentation<'a>>,
+    /// Rows kept commits hold and the served tree does not.
+    history: &'a [HistoryMatch],
     /// Body matching for this request, when a file row can answer through the
     /// declarations inside it.
     body: Option<&'a BodyMatching<'a>>,
@@ -1170,12 +1173,23 @@ impl CandidateScreen<'_> {
             return Ok(admitted);
         }
         Ok(
-            resolve_candidate(self.index, self.resolution, identity)?.is_some_and(|resolved| {
-                let carries_body_matches =
-                    self.body.is_some() && resolved.answered_path().is_some();
-                resolved.reaches(self.index, self.matcher, self.root)
-                    && (resolved.answers(self.target) || carries_body_matches)
-            }),
+            match resolve_candidate(self.index, self.resolution, identity)? {
+                Some(resolved) => {
+                    let carries_body_matches =
+                        self.body.is_some() && resolved.answered_path().is_some();
+                    resolved.reaches(self.index, self.matcher, self.root)
+                        && (resolved.answers(self.target) || carries_body_matches)
+                }
+                // A row only kept commits hold answers as the symbol it declared.
+                None => history_match(self.history, identity).is_some_and(|matched| {
+                    matched.declaration().is_some()
+                        && matches!(
+                            self.target,
+                            SearchParamsTarget::All | SearchParamsTarget::Symbol
+                        )
+                        && includes(self.matcher, self.root, matched.lexical().path())
+                }),
+            },
         )
     }
 
@@ -1197,7 +1211,7 @@ impl CandidateScreen<'_> {
 fn resolve_ranked_hits(
     index: &WorkspaceIndex,
     criteria: SearchCriteria<'_>,
-    resolution: Resolution<'_>,
+    (resolution, history): (Resolution<'_>, &[HistoryMatch]),
     documentation: Option<&SearchDocumentation<'_>>,
     ranked: &RankedCandidates,
     results: &mut Vec<SearchHit>,
@@ -1214,6 +1228,13 @@ fn resolve_ranked_hits(
             continue;
         }
         let Some(resolved) = resolve_candidate(index, resolution, candidate.identity())? else {
+            if let Some(hit) = history_match(history, candidate.identity())
+                .map(|matched| history_hit(matched, candidate))
+                .transpose()?
+                .flatten()
+            {
+                results.push(hit);
+            }
             continue;
         };
         // A text file past the chunk bound publishes one document per chunk, and each
@@ -1233,6 +1254,69 @@ fn resolve_ranked_hits(
         );
     }
     Ok(())
+}
+
+/// The kept commit row `identity` names, when the store read one.
+fn history_match<'a>(
+    history: &'a [HistoryMatch],
+    identity: &DocumentIdentity,
+) -> Option<&'a HistoryMatch> {
+    history
+        .iter()
+        .find(|matched| matched.lexical().identity() == identity)
+}
+
+/// The hit of a symbol only kept commits hold: its declaration as the row stored it, and
+/// the newest kept commit whose tree held it. `None` for a row that names no declaration.
+fn history_hit(
+    matched: &HistoryMatch,
+    candidate: &FusedCandidate,
+) -> Result<Option<SearchHit>, RiftError> {
+    let Some(declaration) = matched.declaration() else {
+        return Ok(None);
+    };
+    let symbol = Symbol {
+        fqdn: None,
+        registry: None,
+        language: declaration.language().clone(),
+        name: declaration.name().to_owned(),
+        kind: declaration.exact_kind().clone(),
+        kinds: Vec::new(),
+        origin: rift_protocol::read::SymbolOrigin {
+            location: Some(rift_protocol::read::SourceLocationKind::Project),
+            package: None,
+            runtime: None,
+            source_kind: rift_protocol::read::SourceKind::Authored,
+        },
+        container: None,
+        modifiers: Vec::new(),
+        visibility: None,
+        types: Vec::new(),
+        signatures: Vec::new(),
+        documentation: Vec::new(),
+        extensions: rift_protocol::read::Extensions::default(),
+        document_local: false,
+    };
+    let range = declaration.range();
+    Ok(Some(SearchHit {
+        hit: SearchHitTarget::Symbol {
+            symbol: Box::new(symbol),
+        },
+        score: Some(candidate.score()),
+        matched_by: vec![MatchedField::History],
+        source: None,
+        range: Some(rift_protocol::read::TextRange {
+            start: range.start,
+            end: range.end,
+        }),
+        line: None,
+        path: Some(project_path(matched.lexical().path())),
+        unit: None,
+        traversal_path: None,
+        distance: None,
+        change: None,
+        last_revision: Some(rift_protocol::revision::Revision::commit(matched.commit())?),
+    }))
 }
 
 /// Keeps the best-ranked facet and combines fields that matched the same symbol.
@@ -1954,6 +2038,7 @@ mod tests {
             target: criteria.target,
             resolution,
             documentation: None,
+            history: &[],
             body: None,
         };
         let ranked = fuse(
@@ -1963,7 +2048,14 @@ mod tests {
             32,
         );
         let mut results = Vec::new();
-        super::resolve_ranked_hits(index, criteria, resolution, None, &ranked, &mut results)?;
+        super::resolve_ranked_hits(
+            index,
+            criteria,
+            (resolution, &[]),
+            None,
+            &ranked,
+            &mut results,
+        )?;
         Ok(results)
     }
 

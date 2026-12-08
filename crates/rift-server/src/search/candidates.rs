@@ -118,6 +118,7 @@ impl ReadService {
             target: params.target,
             resolution,
             documentation: documentation.as_ref(),
+            history: &[],
             body: body.as_ref(),
         };
         let mut answer = SearchCandidateInputs {
