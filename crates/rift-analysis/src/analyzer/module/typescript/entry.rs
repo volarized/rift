@@ -663,7 +663,9 @@ fn type_file_candidates(path: &str, loader: Loader) -> Vec<String> {
 /// TypeScript's order for a package's types: the package file its manifest names, then the
 /// package's index in `CommonJS` mode, as `loadNodeModuleFromDirectoryWorker` tries them.
 /// A `CommonJS` package permits extension and folder lookup for its manifest path in either
-/// consumer mode. `None` for a target outside the package.
+/// consumer mode. An ESM import of the package root still tries `index.js`, substituted, when
+/// the manifest has no `exports` (moduleNameResolver.ts:3121). Callers read only manifests
+/// without `exports`. `None` for a target outside the package.
 fn package_types_candidates(
     file: Option<&str>,
     loader: Loader,
@@ -682,6 +684,15 @@ fn package_types_candidates(
     };
     if loader == Loader::CommonJs {
         candidates.extend(TYPES_EXTENSIONS.map(|extension| format!("index{}", extension.as_str())));
+    } else {
+        candidates.extend(
+            substitutions(
+                &format!("index{}", EcmaScriptExtension::Js.as_str()),
+                Spelling::Relative,
+            )
+            .into_iter()
+            .flatten(),
+        );
     }
     Some(candidates)
 }
@@ -920,10 +931,11 @@ mod tests {
                 .collect();
         let files = PackageFiles::from_sources(&sources, &[], Some(&observed));
         for (importer, package, expected) in [
-            (Loader::Module, Loader::Module, None),
-            (Loader::Module, Loader::CommonJs, Some(&paths[0])),
-            (Loader::CommonJs, Loader::Module, Some(&paths[0])),
-            (Loader::CommonJs, Loader::CommonJs, Some(&paths[0])),
+            // The ESM package file is not found, so the root `index.js` substitution applies.
+            (Loader::Module, Loader::Module, &paths[2]),
+            (Loader::Module, Loader::CommonJs, &paths[0]),
+            (Loader::CommonJs, Loader::Module, &paths[0]),
+            (Loader::CommonJs, Loader::CommonJs, &paths[0]),
         ] {
             let module_type = if package == Loader::Module {
                 "module"
@@ -931,12 +943,13 @@ mod tests {
                 "commonjs"
             };
             let metadata = super::PackageMetadata::parse(&format!(r#"{{"name":"fixture","version":"1.0.0","type":"{module_type}","main":"lib/entry"}}"#)).expect("manifest");
-            let found = files.types_for_loader(&metadata, importer);
-            match (found, expected) {
-                (Entry::File(found), Some(expected)) => assert_eq!(&found, expected),
-                (Entry::Absent, None) => {}
-                _ => panic!("importer {importer:?}, package {package:?}"),
-            }
+            let Entry::File(found) = files.types_for_loader(&metadata, importer) else {
+                panic!("importer {importer:?}, package {package:?}")
+            };
+            assert_eq!(
+                &found, expected,
+                "importer {importer:?}, package {package:?}"
+            );
         }
         for package in [Loader::Module, Loader::CommonJs] {
             for file in [None, Some("missing")] {
@@ -946,18 +959,20 @@ mod tests {
                     .map(|path| (super::ObservationPath(path), None))
                     .collect();
                 let files = PackageFiles::from_sources(&sources, &[], Some(&observed));
-                assert!(matches!(
-                    files.first(
-                        package_types_candidates(file, Loader::Module, package)
-                            .expect("candidates")
-                    ),
-                    Entry::Absent
-                ));
-                assert!(
-                    matches!(files.first(package_types_candidates(file, Loader::CommonJs, package).expect("candidates")), Entry::File(found) if found == paths[2])
-                );
+                for loader in [Loader::Module, Loader::CommonJs] {
+                    let Entry::File(found) = files.first(
+                        package_types_candidates(file, loader, package).expect("candidates"),
+                    ) else {
+                        panic!("{file:?}, {loader:?}, {package:?}")
+                    };
+                    assert_eq!(found, paths[2], "{file:?}, {loader:?}, {package:?}");
+                }
             }
         }
+        assert_eq!(
+            package_types_candidates(None, Loader::Module, Loader::Module).expect("candidates"),
+            ["index.ts", "index.tsx", "index.d.ts"]
+        );
     }
 
     #[test]
@@ -1041,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn root_redirects_1738_use_the_manifest_loader() {
+    fn root_redirects_1738_keep_the_importer_mode_in_module_packages() {
         use super::Loader;
         let paths = ["index.d.ts", "target/index.d.ts", "exact.d.ts"]
             .map(|path| ProjectPath::new(path).expect("path"));
@@ -1051,20 +1066,22 @@ mod tests {
             .map(|path| (super::ObservationPath(path), None))
             .collect();
         let files = PackageFiles::from_sources(&sources, &[], Some(&observed));
-        for (kind, expected) in [("module", &paths[2]), ("commonjs", &paths[1])] {
+        for (kind, expected) in [
+            ("module", &[&paths[1], &paths[2]][..]),
+            ("commonjs", &[&paths[1]][..]),
+        ] {
             let metadata = super::PackageMetadata::parse(&format!(
                 r#"{{"name":"fixture","version":"1.0.0","type":"{kind}","types":"index.d.ts","typesVersions":{{"*":{{"index.d.ts":["target","exact.d.ts"]}}}}}}"#
             )).expect("metadata");
             let super::Entry::File(entry) = files.unversioned_types(&metadata) else {
                 panic!("types entry")
             };
-            assert_eq!(
-                files
-                    .versioned_types(&metadata, &entry, metadata.package_loader())
-                    .as_slice(),
-                std::slice::from_ref(expected),
-                "{kind}"
-            );
+            let found = metadata
+                .root_redirect_loaders()
+                .iter()
+                .flat_map(|loader| files.versioned_types(&metadata, &entry, *loader))
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(found, expected.iter().copied().cloned().collect(), "{kind}");
         }
     }
 

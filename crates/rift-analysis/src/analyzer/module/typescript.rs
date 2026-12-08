@@ -1378,6 +1378,16 @@ impl PackageMetadata {
         }
     }
 
+    /// The loaders of the package root's typesVersions redirects. In
+    /// `loadNodeModuleFromDirectoryWorker` the redirect loader clears ESM mode only for a
+    /// package that is not type module, so a module package keeps either importer mode.
+    fn root_redirect_loaders(&self) -> &'static [Loader] {
+        match self.package_loader() {
+            Loader::Module => &[Loader::Module, Loader::CommonJs],
+            Loader::CommonJs => &[Loader::CommonJs],
+        }
+    }
+
     fn main(&self) -> Option<&str> {
         match self.main.as_ref()? {
             CapturedMain::Path(path) => Some(path),

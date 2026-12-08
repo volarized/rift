@@ -1142,8 +1142,12 @@ impl<'source> Index<'source> {
         module: ByteRange,
         work: &mut Work,
     ) -> Option<StaticOccurrence> {
+        // Node ESM file lookup applies to JavaScript only under node16 or nodenext.
         if EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
-            && self.javascript.mode(file.document.path.as_str(), work) == ModuleMode::Esm
+            && self
+                .javascript
+                .typescript_loader(file.document.path.as_str())
+                == Loader::Module
         {
             let imported = self.javascript_specifier_file(file, module, false, work)?;
             return self.javascript_import_module_occurrence(file, range, imported, work);
@@ -1603,14 +1607,18 @@ impl<'source> Index<'source> {
         }
         let path = javascript_exports::relative_path(current, specifier, work)?;
         let declaration_only = javascript_exports::is_declaration_file(current);
+        // The importer format picks the loader. TypeScript resolves `import()` in ESM mode
+        // even in a CommonJS file (program.ts getEmitSyntaxForUsageLocationWorker), but the
+        // captured facts hold no `import()` sites, so every caller here is a static form.
         let loader = if require {
             Loader::CommonJs
         } else {
             self.javascript.typescript_loader(current)
         };
-        if !require
-            && EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
-            && self.javascript.mode(current, work) == ModuleMode::Esm
+        // TypeScript applies Node ESM file lookup to JavaScript only under node16 or
+        // nodenext. Bundler and node10 projects keep extension and folder probing.
+        if EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+            && loader == Loader::Module
         {
             let imported = javascript_exports::javascript_esm_extension(&path)
                 .then(|| self.files.get(&path))

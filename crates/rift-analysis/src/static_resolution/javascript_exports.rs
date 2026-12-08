@@ -161,8 +161,10 @@ impl<'source> Exports<'_, 'source> {
         }
         let from_path = from.document.path.as_str();
         let path = relative_path(from_path, module, work)?;
+        // TypeScript applies Node ESM file lookup to JavaScript only under node16 or
+        // nodenext. Bundler and node10 projects keep extension and folder probing.
         if EcmaScriptLanguage::JavaScript.matches(&from.document.facts.language().name)
-            && self.modes.mode(from_path, work) == ModuleMode::Esm
+            && loader == Loader::Module
         {
             return javascript_esm_extension(&path)
                 .then(|| self.files.get(&path))
@@ -1247,14 +1249,18 @@ pub(super) fn module_extension(path: &str) -> bool {
         .is_some_and(|extension| !matches!(extension, EcmaScriptExtension::Node))
 }
 
-/// Node ESM runtime files. JSON import attributes are not captured by this resolver.
+/// Node ESM runtime files. Node loads JSON only with a `type: 'json'` import attribute.
+/// This resolver does not record import attributes yet, so it admits JSON for every import.
 pub(super) fn javascript_esm_extension(path: &str) -> bool {
     path.rfind('.')
         .and_then(|start| EcmaScriptExtension::parse(&path[start..]))
         .is_some_and(|extension| {
             matches!(
                 extension,
-                EcmaScriptExtension::Js | EcmaScriptExtension::Mjs | EcmaScriptExtension::Cjs
+                EcmaScriptExtension::Js
+                    | EcmaScriptExtension::Mjs
+                    | EcmaScriptExtension::Cjs
+                    | EcmaScriptExtension::Json
             )
         })
 }

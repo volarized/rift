@@ -194,8 +194,10 @@ fn entry_imported_modules(
         pending.extend(files.versioned_type_roots(metadata, loader));
     }
     if let Entry::File(path) = files.unversioned_types(metadata) {
-        // Package-root redirects use the manifest loader; subpaths keep the importer mode.
-        pending.extend(files.versioned_types(metadata, &path, metadata.package_loader()));
+        // Package-root redirects keep the importer mode only in a module package.
+        for loader in metadata.root_redirect_loaders() {
+            pending.extend(files.versioned_types(metadata, &path, *loader));
+        }
         pending.push(path);
     }
     let mut reached = BTreeSet::new();

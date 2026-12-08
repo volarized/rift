@@ -125,6 +125,8 @@ text_enum! {
     EcmaScriptWellKnownName, ecmascript_well_known_names_round_trip {
         Commonjs => "commonjs",
         Node16 => "node16",
+        Node18 => "node18",
+        Node20 => "node20",
         NodeNext => "nodenext",
         Undefined => "undefined",
         Module => "module",

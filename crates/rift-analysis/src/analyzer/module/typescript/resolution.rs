@@ -2,13 +2,16 @@
 
 use super::internal_modules::NestedManifest;
 use super::{
-    Exports, Loader, ModuleType, consumer_conditions, export_subpath_is_valid, folder_path,
-    manifest_directory,
+    Exports, Loader, ModuleType, PACKAGE_MANIFEST, consumer_conditions, export_subpath_is_valid,
+    folder_path, manifest_directory,
 };
 use crate::PackageSource;
 use rift_syntax::{EcmaScriptExtension, EcmaScriptWellKnownName};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The folder npm installs dependencies into.
+const NODE_MODULES: &str = "node_modules";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ResolutionModes {
@@ -28,6 +31,8 @@ struct CompilerOptions {
 #[serde(from = "String")]
 enum CompilerModuleMode {
     Node16,
+    Node18,
+    Node20,
     NodeNext,
     Other,
 }
@@ -36,6 +41,8 @@ impl From<String> for CompilerModuleMode {
     fn from(value: String) -> Self {
         match EcmaScriptWellKnownName::parse(&value.to_ascii_lowercase()) {
             Some(EcmaScriptWellKnownName::Node16) => Self::Node16,
+            Some(EcmaScriptWellKnownName::Node18) => Self::Node18,
+            Some(EcmaScriptWellKnownName::Node20) => Self::Node20,
             Some(EcmaScriptWellKnownName::NodeNext) => Self::NodeNext,
             _ => Self::Other,
         }
@@ -109,6 +116,28 @@ impl Config {
 }
 
 impl CompilerOptions {
+    /// Whether file lookups follow Node ESM rules. An explicit `moduleResolution` decides.
+    /// Otherwise `module` node16, node18 and node20 imply Node16 resolution and nodenext
+    /// implies `NodeNext` (utilities.ts, `moduleResolution` computeValue). `moduleResolution`
+    /// takes no node18 or node20 value.
+    fn node_resolution(self) -> bool {
+        match self.module_resolution {
+            Some(kind) => matches!(
+                kind,
+                CompilerModuleMode::Node16 | CompilerModuleMode::NodeNext
+            ),
+            None => matches!(
+                self.module,
+                Some(
+                    CompilerModuleMode::Node16
+                        | CompilerModuleMode::Node18
+                        | CompilerModuleMode::Node20
+                        | CompilerModuleMode::NodeNext
+                )
+            ),
+        }
+    }
+
     fn merge(&mut self, other: Self) {
         if other.module_resolution.is_some() {
             self.module_resolution = other.module_resolution;
@@ -153,9 +182,9 @@ fn config_path(directory: &str, base: &str, sources: &BTreeMap<&str, &str>) -> O
     }
     let mut directory = Some(directory);
     while let Some(folder) = directory {
-        let package = folder_path(folder, &format!("node_modules/{name}"))?;
+        let package = folder_path(folder, &format!("{NODE_MODULES}/{name}"))?;
         let manifest = sources
-            .get(format!("{package}/package.json").as_str())
+            .get(format!("{package}/{PACKAGE_MANIFEST}").as_str())
             .and_then(|text| serde_json::from_str::<ConfigPackage>(text).ok());
         if let Some(exports) = manifest
             .as_ref()
@@ -213,7 +242,7 @@ fn config_path(directory: &str, base: &str, sources: &BTreeMap<&str, &str>) -> O
             let nested = (!rest.is_empty())
                 .then(|| {
                     sources
-                        .get(format!("{candidate}/package.json").as_str())
+                        .get(format!("{candidate}/{PACKAGE_MANIFEST}").as_str())
                         .and_then(|text| serde_json::from_str::<ConfigPackage>(text).ok())
                 })
                 .flatten();
@@ -256,15 +285,14 @@ impl ResolutionModes {
                 modes.packages.insert(directory.to_owned(), loader(module));
             } else if let Some(directory) = path.strip_suffix("tsconfig.json")
                 && (directory.is_empty() || directory.ends_with('/'))
+                // A dependency's own tsconfig.json does not scope its files: the program's
+                // options apply to every file it loads, as TypeScript's program.ts does.
+                && !path
+                    .split('/')
+                    .any(|segment| segment == NODE_MODULES)
             {
                 let node = Config::read(path, &configs, &mut BTreeSet::new(), &mut BTreeMap::new())
-                    .and_then(|options| options.module_resolution.or(options.module))
-                    .is_some_and(|kind| {
-                        matches!(
-                            kind,
-                            CompilerModuleMode::Node16 | CompilerModuleMode::NodeNext
-                        )
-                    });
+                    .is_some_and(CompilerOptions::node_resolution);
                 modes
                     .configs
                     .insert(directory.trim_end_matches('/').to_owned(), loader(node));
@@ -340,6 +368,8 @@ mod tests {
         use super::{CompilerModuleMode, CompilerOptions};
         for (value, expected) in [
             ("Node16", CompilerModuleMode::Node16),
+            ("NODE18", CompilerModuleMode::Node18),
+            ("node20", CompilerModuleMode::Node20),
             ("nOdEnExT", CompilerModuleMode::NodeNext),
             ("bundler", CompilerModuleMode::Other),
             ("unknown", CompilerModuleMode::Other),
@@ -349,6 +379,61 @@ mod tests {
             assert_eq!(options.module_resolution, Some(expected));
             assert_eq!(options.module, Some(expected));
         }
+    }
+
+    #[test]
+    fn module_1738_node18_and_node20_select_node16_resolution() {
+        let paths =
+            ["package.json", "tsconfig.json"].map(|path| ProjectPath::new(path).expect("path"));
+        for (options, expected) in [
+            (r#"{"module":"node18"}"#, Loader::Module),
+            (r#"{"module":"Node20"}"#, Loader::Module),
+            (r#"{"module":"node16"}"#, Loader::Module),
+            (
+                r#"{"module":"node20","moduleResolution":"bundler"}"#,
+                Loader::CommonJs,
+            ),
+            (r#"{"moduleResolution":"node20"}"#, Loader::CommonJs),
+            (r#"{"module":"commonjs"}"#, Loader::CommonJs),
+        ] {
+            let config = format!(r#"{{"compilerOptions":{options}}}"#);
+            let texts = [r#"{"type":"module"}"#, config.as_str()];
+            let modes = ResolutionModes::captured(
+                paths
+                    .iter()
+                    .zip(texts)
+                    .map(|(path, text)| PackageSource::new(path, text)),
+            );
+            assert_eq!(modes.mode("main.ts"), expected, "{options}");
+        }
+    }
+
+    #[test]
+    fn configs_1738_below_node_modules_keep_the_program_mode() {
+        let paths = [
+            "package.json",
+            "tsconfig.json",
+            "node_modules/dep/package.json",
+            "node_modules/dep/tsconfig.json",
+            "packages/app/tsconfig.json",
+        ]
+        .map(|path| ProjectPath::new(path).expect("path"));
+        let texts = [
+            r#"{"type":"module"}"#,
+            r#"{"compilerOptions":{"moduleResolution":"nodenext"}}"#,
+            r#"{"type":"module"}"#,
+            r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+            r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+        ];
+        let modes = ResolutionModes::captured(
+            paths
+                .iter()
+                .zip(texts)
+                .map(|(path, text)| PackageSource::new(path, text)),
+        );
+        assert_eq!(modes.mode("node_modules/dep/main.ts"), Loader::Module);
+        assert_eq!(modes.mode("node_modules/dep/lib/main.d.ts"), Loader::Module);
+        assert_eq!(modes.mode("packages/app/main.ts"), Loader::CommonJs);
     }
 
     #[test]

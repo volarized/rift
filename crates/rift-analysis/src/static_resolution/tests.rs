@@ -2214,6 +2214,9 @@ fn typescript_1738_json_module_imports_keep_the_written_file() {
     }
 }
 
+/// A config that selects Node ESM file lookup for JavaScript importers too.
+const NODENEXT_CONFIG: &str = r#"{"compilerOptions":{"module":"nodenext"}}"#;
+
 #[test]
 fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
     let source = "export { run } from './tasks.js'; export { wrong } from './tasks'; import('./tasks'); import('./tasks.js'); import('./other.mjs'); import('./common.cjs'); export { typed } from './typed.ts'; import('./typed.ts'); import('./typed.tsx'); import('./typed.mts'); import('./typed.cts'); import('./typed.d.ts'); import('./typed.d.mts'); import('./typed.d.cts'); import('./jsx.jsx'); import data from './data.json'; export { default as data } from './data.json'; import('./data.json');";
@@ -2257,7 +2260,10 @@ fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
     let result = resolution_from_parsed(
         "javascript",
         &sources,
-        &[("package.json", r#"{"type":"module"}"#)],
+        &[
+            ("package.json", r#"{"type":"module"}"#),
+            ("tsconfig.json", NODENEXT_CONFIG),
+        ],
         WORK_MAX,
         &parsed,
         &|graph, documents, namespace, work_max| {
@@ -2278,6 +2284,7 @@ fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
                     "./tasks.js" => Some("tasks.js"),
                     "./other.mjs" => Some("other.mjs"),
                     "./common.cjs" => Some("common.cjs"),
+                    "./data.json" => Some("data.json"),
                     _ => None,
                 };
                 assert_eq!(
@@ -2297,9 +2304,14 @@ fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
         })
         .map(|edge| source_of(edge, source))
         .collect::<Vec<_>>();
+    // JSON imports keep their edges while import attributes are not recorded.
     assert_eq!(
         imports,
-        ["export { run } from './tasks.js';"],
+        [
+            "data",
+            "export { run } from './tasks.js';",
+            "export { default as data } from './data.json';"
+        ],
         "{:?}",
         labelled(&result)
     );
@@ -2389,10 +2401,14 @@ fn javascript_1738_esm_uses_explicit_files_among_extensionless_imports() {
         sources[4],
     ]);
     parsed[2].0 = ProjectPath::new("other").expect("extensionless path");
+    // Node ESM file lookup applies to JavaScript under nodenext: `./other` names no file.
     let result = resolution_from_parsed(
         "javascript",
         &sources,
-        &[("package.json", r#"{"type":"module"}"#)],
+        &[
+            ("package.json", r#"{"type":"module"}"#),
+            ("tsconfig.json", NODENEXT_CONFIG),
+        ],
         WORK_MAX,
         &parsed,
         &resolve_unshared,
@@ -2400,6 +2416,28 @@ fn javascript_1738_esm_uses_explicit_files_among_extensionless_imports() {
     let found = calls(&result, "main.js").map(target).collect::<Vec<_>>();
     assert_eq!(found.len(), 1, "{:?}", labelled(&result));
     assert!(found[0].ends_with("tasks.js#run"));
+    // With no config, as in a bundler project, `./other` still probes extensions.
+    for configs in [
+        &[("package.json", r#"{"type":"module"}"#)][..],
+        &[
+            ("package.json", r#"{"type":"module"}"#),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+            ),
+        ][..],
+    ] {
+        let probed = resolution(
+            "javascript",
+            &[sources[0], sources[1], sources[3]],
+            configs,
+            WORK_MAX,
+        );
+        let found = calls(&probed, "main.js").map(target).collect::<Vec<_>>();
+        assert_eq!(found.len(), 2, "{configs:?}: {:?}", labelled(&probed));
+        assert!(found.iter().any(|found| found.ends_with("tasks.js#run")));
+        assert!(found.iter().any(|found| found.ends_with("other.js#decoy")));
+    }
     let common = resolution(
         "javascript",
         &[
