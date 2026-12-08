@@ -777,7 +777,10 @@ mod tests {
     fn test_project_folder_below_the_current_folder_names_the_written_file_once() {
         let file =
             project_folder(Path::new("."), Path::new("./a/./b")).join(WORKSPACE_CONFIGURATION_FILE);
-        assert_eq!(file.display().to_string(), "./a/b/rift.toml");
+        let expected: PathBuf = [".", "a", "b", WORKSPACE_CONFIGURATION_FILE]
+            .iter()
+            .collect();
+        assert_eq!(file, expected);
     }
 
     #[test]
