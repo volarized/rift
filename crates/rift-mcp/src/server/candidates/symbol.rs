@@ -193,6 +193,7 @@ impl RiftMcp {
         let resolved = self
             .published_workspace(super::wire::ErrorPhase::Read, deadline)
             .await?;
+        let resolved = self.with_known_dependency_context(resolved, deadline).await;
         resolved
             .published
             .configuration
@@ -283,6 +284,7 @@ impl RiftMcp {
         let resolved = self
             .published_workspace(super::wire::ErrorPhase::Read, deadline)
             .await?;
+        let resolved = self.with_known_dependency_context(resolved, deadline).await;
         resolved
             .published
             .configuration
@@ -324,6 +326,7 @@ impl RiftMcp {
         let resolved = self
             .published_workspace(super::wire::ErrorPhase::Read, deadline)
             .await?;
+        let resolved = self.with_known_dependency_context(resolved, deadline).await;
         self.mcp_symbol_in_publication(&resolved, exact, sections)
             .await
     }

@@ -397,6 +397,10 @@ impl PublishedWorkspace {
     fn with_dependency_context(&self, context: Arc<DependencyContext>) -> Self {
         let mut twin = self.under(self.configuration.clone(), self.epoch);
         twin.reads = Arc::new(self.reads.with_dependency_context(context));
+        // The map lists the context's packages, so a map built before the context was
+        // known is not shared. The startup capture still waits for its first request.
+        twin.map = Arc::default();
+        twin.prepared_read_capture = std::sync::Mutex::new(self.take_prepared_read_capture());
         twin
     }
 
@@ -898,6 +902,9 @@ pub(crate) struct IndexValidation {
     /// makes that a named refusal on the first request rather than a timeout on
     /// every one.
     pub(crate) supervisor_running: Arc<AtomicBool>,
+    /// Whether a dependency context read started by
+    /// [`start_dependency_context_read`] is under way.
+    dependency_context_read: Arc<AtomicBool>,
     /// The payload of the panic that ended the index supervisor, when one did.
     pub(crate) supervisor_panic: OnceLock<String>,
     /// The engine hold each publication hands its changed files to, set once the server
@@ -1261,6 +1268,7 @@ impl IndexValidation {
                 discovery_epoch: AtomicU64::new(0),
                 watch_failed: Arc::new(AtomicBool::new(false)),
                 supervisor_running: Arc::new(AtomicBool::new(true)),
+                dependency_context_read: Arc::default(),
                 supervisor_panic: OnceLock::new(),
                 invalidations,
                 changed: Arc::new(Notify::new()),
@@ -4722,14 +4730,7 @@ async fn prepare_initial_workspace_steps(
     }
     let current = Arc::clone(&read_published(&context.published).await.current);
     if current.preparation.is_none() {
-        if current.reads.dependency_context_state() == DependencyContextState::Pending {
-            // Detached: the task ends with its read, which the supervisor's cancellation
-            // or a rebuild that reads the context itself stops.
-            drop(publish_dependency_context_after(
-                context,
-                Arc::clone(&current),
-            ));
-        }
+        start_dependency_context_read(context, &current);
         if let Some(population) = &context.population {
             population.request(current);
         }
@@ -5058,6 +5059,41 @@ fn preparation_publication(
     })
 }
 
+/// Marks the one dependency context read under way, and its end however the read ends.
+struct DependencyContextRead(Arc<AtomicBool>);
+
+impl Drop for DependencyContextRead {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Starts the dependency context read `current` awaits, unless `current` is a part of a
+/// preparation, holds a known context, or a read is already under way.
+///
+/// The startup preparation calls it after its complete publication and the supervisor as
+/// it starts, so a complete publication made without the preparation's own steps is not
+/// left pending. The detached task ends with its read, which the supervisor's cancellation
+/// or a rebuild that reads the context itself stops.
+fn start_dependency_context_read(
+    context: &IndexSupervisorContext,
+    current: &Arc<PublishedWorkspace>,
+) {
+    if current.preparation.is_some()
+        || current.reads.dependency_context_state() != DependencyContextState::Pending
+        || context
+            .validation
+            .dependency_context_read
+            .swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    drop(publish_dependency_context_after(
+        context,
+        Arc::clone(current),
+    ));
+}
+
 /// Reads the dependency context the complete publication `pending` awaits and publishes it
 /// as a second publication over the same index.
 ///
@@ -5086,6 +5122,7 @@ fn publish_dependency_context_after(
     let validation = Arc::clone(&context.validation);
     let reader = Arc::clone(&context.context_reader);
     tokio::task::spawn_blocking(move || {
+        let _reading = DependencyContextRead(Arc::clone(&validation.dependency_context_read));
         let Some(source_policy) = pending.source_policy.as_deref() else {
             return;
         };
@@ -5304,6 +5341,9 @@ async fn run_index_supervisor_loop(
     );
     // A panic keeps its payload for the refusal every later read answers with, before the
     // guard clears the running flag and the panic goes on to end the task.
+    let current = Arc::clone(&read_published(&context.published).await.current);
+    start_dependency_context_read(&context, &current);
+    drop(current);
     let supervised =
         std::panic::AssertUnwindSafe(Box::pin(supervise(invalidations, context, capture)))
             .catch_unwind()
@@ -13982,7 +14022,12 @@ pub(crate) mod tests {
     ) -> TestResult<Arc<PublishedWorkspace>> {
         for _attempt in 0..LANE_ATTEMPTS_MAX {
             let current = Arc::clone(&published.read().await.current);
-            if current.reads.workspace_index().held_bytes() == *expected {
+            // A publication that still awaits its dependency context is not the settled
+            // one: the same files publish once more with the context.
+            if current.reads.workspace_index().held_bytes() == *expected
+                && current.reads.dependency_context_state()
+                    == rift_server::DependencyContextState::Known
+            {
                 return Ok(current);
             }
             tokio::time::sleep(LANE_POLL).await;

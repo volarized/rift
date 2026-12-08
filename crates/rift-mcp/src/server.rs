@@ -924,7 +924,24 @@ impl RiftMcp {
         )
         .await?
         .supervised()
+        .await
+        .with_settled_dependency_context()
         .await)
+    }
+
+    /// The fixture once its startup's second publication, the one with the dependency
+    /// context known, is the current one; a fixture is not settled before it. The wait is
+    /// the one a read that needs the context makes, bounded at 30 s.
+    async fn with_settled_dependency_context(self) -> Self {
+        let current = Arc::clone(&self.published.read().await.current);
+        let bound = tokio::time::Instant::now() + Duration::from_secs(30);
+        let known = self.dependency_context_known_by(current, bound).await;
+        assert_eq!(
+            known.reads.dependency_context_state(),
+            rift_server::DependencyContextState::Known,
+            "the fixture's dependency context stayed pending"
+        );
+        self
     }
 
     /// Replaces the fixture's complete publication with a new preparation snapshot.
@@ -993,6 +1010,8 @@ impl RiftMcp {
         )
         .await?
         .supervised()
+        .await
+        .with_settled_dependency_context()
         .await)
     }
 
@@ -2539,6 +2558,9 @@ impl RiftMcp {
         let mut resolved = self
             .published_workspace(wire::ErrorPhase::Read, deadline)
             .await?;
+        if params.scope != SearchScope::Local {
+            resolved = self.with_known_dependency_context(resolved, deadline).await;
+        }
         let mut ranking = self.ranking(params, &resolved.published).await?;
         for _retry in 1..INDEX_CAPTURE_ATTEMPTS_MAX {
             // A spent deadline ends the retries before a landed ranking does: another
@@ -3578,6 +3600,64 @@ impl RiftMcp {
         Ok(Json(answer))
     }
 
+    /// Waits for the dependency context `resolved` still awaits, for a read that answers
+    /// from that context: package and runtime answers, global routing, graph targets.
+    ///
+    /// The wait lasts [`STALE_FRESHNESS_WAIT`], the wait of a read behind the tree, and at
+    /// most half of what is left of the request's budget, so a version probe that does not
+    /// return never costs such a read its answer. The reserve a stale answer keeps is not
+    /// taken out: the context of a small workspace arrives within the wait, and a request
+    /// with a budget under that reserve would otherwise never see it. The read then takes the
+    /// publication that shares this one's index and epoch with the context known, or
+    /// answers from the pending one. A read that needs no context does not call this.
+    async fn with_known_dependency_context(
+        &self,
+        mut resolved: ResolvedWorkspace,
+        deadline: RequestDeadline,
+    ) -> ResolvedWorkspace {
+        let window = STALE_FRESHNESS_WAIT.min(deadline.remaining() / 2);
+        let end = tokio::time::Instant::now() + window;
+        resolved.published = self
+            .dependency_context_known_by(resolved.published, end)
+            .await;
+        resolved
+    }
+
+    /// `published`, or by `end` the publication that shares its index and epoch with the
+    /// dependency context known.
+    async fn dependency_context_known_by(
+        &self,
+        published: Arc<PublishedWorkspace>,
+        end: tokio::time::Instant,
+    ) -> Arc<PublishedWorkspace> {
+        use rift_server::DependencyContextState;
+
+        loop {
+            if published.reads.dependency_context_state() == DependencyContextState::Known {
+                return published;
+            }
+            let changed = self.validation.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let current = Arc::clone(&read_published(&self.published).await.current);
+            let same_files = current.epoch == published.epoch
+                && std::ptr::eq(
+                    current.reads.workspace_index(),
+                    published.reads.workspace_index(),
+                );
+            if !same_files {
+                // A rebuild published meanwhile; the request keeps what it validated.
+                return published;
+            }
+            if current.reads.dependency_context_state() == DependencyContextState::Known {
+                return current;
+            }
+            if tokio::time::timeout_at(end, changed).await.is_err() {
+                return published;
+            }
+        }
+    }
+
     /// Returns one atomically published index and configuration policy.
     ///
     /// The wait ends at `deadline`, which the request took once from
@@ -4303,6 +4383,13 @@ impl RiftMcp {
     async fn read_map(&self, uri: &str) -> Result<ReadResourceResult, ErrorData> {
         self.ensure_workspace_root().await?;
         let current = Arc::clone(&read_published(&self.published).await.current);
+        // The map lists the dependency context's packages.
+        let current = self
+            .dependency_context_known_by(
+                current,
+                tokio::time::Instant::now() + STALE_FRESHNESS_WAIT,
+            )
+            .await;
         if current.map.get().is_none() {
             let published = Arc::clone(&current);
             self.blocking
@@ -6079,6 +6166,29 @@ done
 
     /// How long [`fresh_search_symbols`] reads again before it fails.
     const FRESH_ANSWER_BOUND: Duration = Duration::from_secs(30);
+
+    /// The current publication once its dependency context is known: the second
+    /// publication of a startup, which shares the index of the first. Waits on the
+    /// publication change notification, within [`FRESH_ANSWER_BOUND`].
+    async fn known_context_publication(
+        server: &RiftMcp,
+    ) -> TestResult<Arc<crate::validation::PublishedWorkspace>> {
+        let bound = tokio::time::Instant::now() + FRESH_ANSWER_BOUND;
+        loop {
+            let changed = server.validation.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let current = current_publication(server).await;
+            if current.reads.dependency_context_state()
+                == rift_server::DependencyContextState::Known
+            {
+                return Ok(current);
+            }
+            if tokio::time::timeout_at(bound, changed).await.is_err() {
+                return Err("the dependency context stayed pending".into());
+            }
+        }
+    }
 
     /// Reads `name` again until the answer carries no `stale_index` warning.
     ///
@@ -9333,7 +9443,7 @@ done
         settle_capture_clock(directory.path())?;
         let assembled = Box::pin(unsupervised_server(directory.path())).await?;
         let server = &assembled.server;
-        let current = current_publication(server).await;
+        let current = known_context_publication(server).await?;
         assert!(current.preparation.is_none());
 
         let configuration = &current.configuration;
