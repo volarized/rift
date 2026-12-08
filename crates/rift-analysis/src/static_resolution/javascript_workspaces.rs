@@ -7,7 +7,7 @@ use rift_core::ProjectPath;
 
 use super::Work;
 use crate::ModulePlacementInput;
-use crate::analyzer::module::typescript::{direct_root_export, folder_path};
+use crate::analyzer::module::typescript::{PACKAGE_MANIFEST, direct_root_export, folder_path};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct WorkspacePackages {
@@ -50,7 +50,7 @@ impl WorkspacePackages {
             .files()
             .iter()
             .chain(input.context_sources())
-            .find(|source| source.path().as_str() == "package.json")?;
+            .find(|source| source.path().as_str() == PACKAGE_MANIFEST)?;
         (manifest.text().len() <= input.syntax().source_bytes_max()).then_some(())?;
         rift_dependency::node_workspace_globs(Path::new(""), manifest.text().as_bytes())
     }

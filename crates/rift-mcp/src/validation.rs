@@ -841,6 +841,23 @@ impl IndexState {
         true
     }
 
+    /// Replaces the current publication with `with_context`, the same index at the same
+    /// epoch with its dependency context read; it observes no file.
+    ///
+    /// A recorded failure stays: the rebuild it names failed past that epoch, and
+    /// `with_context` answers that rebuild's observations no more than the publication it
+    /// replaces.
+    pub(crate) fn publish_dependency_context(
+        &mut self,
+        with_context: Arc<PublishedWorkspace>,
+    ) -> bool {
+        if with_context.epoch != self.current.epoch {
+            return false;
+        }
+        self.current = with_context;
+        true
+    }
+
     /// Records failure only while its observation remains current.
     pub(crate) fn record_failure(
         &mut self,
@@ -5178,7 +5195,8 @@ fn awaits_same_context(current: &PublishedWorkspace, pending: &PublishedWorkspac
 /// runs again for it in this same task; one that holds a known context ends the task.
 /// The publication takes the epoch of the one it replaces. It observes no file, so it
 /// answers exactly what that publication answered, leaves the lane's pending work as it
-/// is, and is not compared with it through [`answered_candidate`]. No lexical write is
+/// is, keeps a rebuild failure recorded past that epoch, and is not compared with it
+/// through [`answered_candidate`]. No lexical write is
 /// handed over, since no row changed.
 ///
 /// A read that fails publishes nothing and leaves the publication pending. The next
@@ -5249,7 +5267,8 @@ fn publish_dependency_context_after(
                 }
                 Ok(_) | Err(_) => None,
             };
-            let answer = answer.filter(|answer| state.publish(Arc::clone(answer), answer.epoch));
+            let answer =
+                answer.filter(|answer| state.publish_dependency_context(Arc::clone(answer)));
             if let Some(answer) = &answer {
                 validation.replace_publication_locked(answer);
                 if let Some(engines) = validation.engines.get() {

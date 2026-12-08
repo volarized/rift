@@ -14,12 +14,19 @@ use crate::edge::role_kind;
 
 impl<'source> Index<'source> {
     /// Retains unanswered references for the work left after the established passes.
+    ///
+    /// A type use whose name a local declaration binds and that gives no occurrence, such
+    /// as a type naming a value, stays a type use left without a target: it is counted now,
+    /// and a later pass that gives it a target takes the count back.
     pub(in crate::static_resolution) fn record_reference(
         file: &File<'source>,
         reference: &StaticReference,
         (occurrence, declared): (Option<StaticOccurrence>, bool),
         result: &mut StaticResolution,
     ) {
+        if occurrence.is_none() && declared && reference.role == ReferenceRole::Type {
+            result.record_unit_omission(file.document.placement.unit(), role_kind(reference.role));
+        }
         if occurrence.is_none()
             && !declared
             && matches!(
@@ -90,7 +97,34 @@ impl<'source> Index<'source> {
         {
             // Python's written root already accounts for an unresolved read.
             result.record_unit_omission(file.document.placement.unit(), role_kind(reference.role));
+        } else if reference.role == ReferenceRole::Type
+            && Self::names_local_declaration(file, reference, work)
+        {
+            // A type naming a declared value, such as `type Held = plain` after
+            // `const plain = 1`, is a type use left without a target.
+            result.record_unit_omission(file.document.placement.unit(), role_kind(reference.role));
         }
+    }
+
+    /// Whether the name an unresolved reference starts with binds a declaration of the
+    /// selected sources other than an import.
+    fn names_local_declaration(
+        file: &File<'source>,
+        reference: &StaticReference,
+        work: &mut Work,
+    ) -> bool {
+        let Some(text) = file.text(reference.target) else {
+            return false;
+        };
+        let name = text.split(['.', ':']).next().unwrap_or_default();
+        // The innermost binding decides, as TypeScript binds a name to its innermost
+        // declaration: a type parameter shadows an outer value or type of the same name.
+        matches!(
+            file.binding(name, reference.target.start, |_| true, work),
+            Binding::Found(binding)
+                if matches!(binding.kind, StaticBindingKind::Local)
+                    && file.target_at(binding.name).is_some()
+        )
     }
 
     /// Records one import of a whole module: the selected module it names, else the

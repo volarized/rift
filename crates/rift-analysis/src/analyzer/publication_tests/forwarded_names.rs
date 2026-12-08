@@ -540,6 +540,29 @@ fn a_declaration_file_names_the_types_of_a_folder() {
             Some("sub/index.d.ts"),
         ),
         (r#"{"main":"#, &["sub/index.d.ts"], None),
+        // TypeScript's `readPackageJsonTypesFields` reads `typings` before `types`.
+        (
+            r#"{"types":"./b.d.ts","typings":"./a.d.ts"}"#,
+            &["sub/a.d.ts", "sub/b.d.ts", "sub/index.d.ts"],
+            Some("sub/a.d.ts"),
+        ),
+        // The package file takes appended extensions, then its own index.
+        (
+            r#"{"typings":"./t"}"#,
+            &["sub/t.d.ts", "sub/index.d.ts"],
+            Some("sub/t.d.ts"),
+        ),
+        (
+            r#"{"types":"./lib"}"#,
+            &["sub/lib/index.d.ts", "sub/index.d.ts"],
+            Some("sub/lib/index.d.ts"),
+        ),
+        // A written runtime extension is substituted.
+        (
+            r#"{"types":"./t.js"}"#,
+            &["sub/t.d.ts", "sub/index.d.ts"],
+            Some("sub/t.d.ts"),
+        ),
     ] {
         let mut selected = vec![
             ("index.d.ts", "export { u } from './sub';\n"),
