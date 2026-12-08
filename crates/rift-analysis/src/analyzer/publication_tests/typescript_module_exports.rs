@@ -7,6 +7,137 @@ use super::internal_modules::{analyze, public};
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use std::collections::BTreeSet;
 
+#[test]
+fn typescript_function_locals_are_private_in_a_types_entry() {
+    let source = "function hidden(): void { const local = { a: 1 } }\nexport function shown(): void { const local = { a: 1 }; }\n";
+    for extension in ["ts", "tsx"] {
+        let entry = format!("index.{extension}");
+        let manifest = format!(r#"{{"name":"beacon","version":"1.0.0","types":"{entry}"}}"#);
+        let found = analyze(&manifest, &[(entry.as_str(), source)]);
+        let language = if extension == "tsx" {
+            "typescript:tsx"
+        } else {
+            "typescript"
+        };
+        let module = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+        let public = found
+            .publication()
+            .declarations
+            .iter()
+            .filter(|row| row.public)
+            .map(|row| row.symbol.as_str().to_owned())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            public,
+            BTreeSet::from([module.clone(), format!("{module}#shown")])
+        );
+    }
+}
+
+#[test]
+fn typescript_public_names_exclude_function_implementations() {
+    let declarations = "function shown() { const local = { a: 1 }; function nested() {} class Inner { method() {} } }\n\
+        const arrow = () => { const captured = { b: 2 }; };\n\
+        class Client { run() { const result = { c: 3 }; } }\n\
+        namespace Space { export function api() { const value = { d: 4 }; } }\n\
+        [1].map(() => { const callbackLocal = { e: 5 }; });\n";
+    for extension in ["ts", "tsx"] {
+        for module in [false, true] {
+            let source = if module {
+                declarations
+                    .lines()
+                    .map(|line| {
+                        if line.starts_with('[') {
+                            line.to_owned()
+                        } else {
+                            format!("export {line}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                declarations.to_owned()
+            };
+            let entry = format!("index.{extension}");
+            let manifest = format!(r#"{{"name":"beacon","version":"1.0.0","types":"{entry}"}}"#);
+            let found = analyze(&manifest, &[(entry.as_str(), source.as_str())]);
+            let file = found.files()[0].file();
+            let public = crate::analyzer::public_qualified_names(
+                file.syntax().language(),
+                &entry,
+                &source,
+                file.syntax(),
+            );
+            assert_eq!(
+                public,
+                [
+                    "Client",
+                    "Client.run",
+                    "Space",
+                    "Space.api",
+                    "arrow",
+                    "shown"
+                ]
+                .map(str::to_owned)
+                .into(),
+                "{entry}, module: {module}"
+            );
+        }
+    }
+}
+
+#[test]
+fn typescript_export_selectors_publish_only_the_selected_function() {
+    let declarations = "function hidden() { const local = { a: 1 }; }\nfunction shown() { const local = { b: 2 }; }\n";
+    for extension in ["ts", "tsx"] {
+        for export in [
+            "export { shown };",
+            "export default shown;",
+            "export = shown;",
+            "import './other'; export { shown };",
+        ] {
+            let source = format!("{declarations}{export}\n");
+            let entry = format!("index.{extension}");
+            let manifest = format!(r#"{{"name":"beacon","version":"1.0.0","types":"{entry}"}}"#);
+            let found = analyze(&manifest, &[(entry.as_str(), source.as_str())]);
+            let file = found.files()[0].file();
+            assert_eq!(
+                crate::analyzer::public_qualified_names(
+                    file.syntax().language(),
+                    &entry,
+                    &source,
+                    file.syntax(),
+                ),
+                BTreeSet::from(["shown".to_owned()]),
+                "{entry}: {export}"
+            );
+        }
+    }
+}
+
+#[test]
+fn typescript_global_augmentations_keep_their_ambient_members_public() {
+    let source = "export {};\ndeclare global { interface Global { value: number } }\n";
+    for extension in ["ts", "tsx", "d.ts"] {
+        let entry = format!("index.{extension}");
+        let manifest = format!(r#"{{"name":"beacon","version":"1.0.0","types":"{entry}"}}"#);
+        let found = analyze(&manifest, &[(entry.as_str(), source)]);
+        let file = found.files()[0].file();
+        assert_eq!(
+            crate::analyzer::public_qualified_names(
+                file.syntax().language(),
+                &entry,
+                source,
+                file.syntax(),
+            ),
+            ["global.Global", "global.Global.value"]
+                .map(str::to_owned)
+                .into(),
+            "{entry}"
+        );
+    }
+}
+
 /// Exported and local bindings in each export form TypeScript writes.
 const TYPESCRIPT_MODULE: &str = "const plain = 8;
 export const shown = 1;

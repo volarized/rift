@@ -1576,7 +1576,11 @@ A declaration counts as public by its language's rule:
   methods and record components
 - Kotlin - declarations with public or protected visibility, including declarations that are
   public by default
-- TypeScript - every member but `private` and `protected` ones
+- TypeScript - a source file with an import or export exposes only exported declarations.
+  This includes export lists, default exports, and `export =`. Scripts expose global declarations.
+  Declaration files and ambient bodies keep TypeScript's implicit exports. An export list or
+  assignment limits those exports to the names it selects. Members follow their container's
+  visibility. Function locals and their members stay private. So do `private` and `protected` members.
 - JavaScript - the declarations an `export` wraps or names, including `module.exports` and
   `exports.name` assignments, `Object.defineProperty(exports, "name", ..)`, and the members of an
   exported class or assigned to an exported declaration other than a `#` private element

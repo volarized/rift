@@ -117,6 +117,8 @@ text_enum! {
         Const => "const",
         Var => "var",
         Null => "null",
+        Private => "private",
+        Protected => "protected",
     }
 }
 
