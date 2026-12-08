@@ -638,7 +638,7 @@ fn decisions(
         let configuration = if project == root {
             primary
         } else {
-            nested = crate::load_configuration(&project)?;
+            nested = crate::load_configuration_within(root, &project)?;
             &nested
         };
         if configuration

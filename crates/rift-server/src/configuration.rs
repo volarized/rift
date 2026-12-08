@@ -30,19 +30,42 @@ pub(crate) const CONFIGURATION_PARENTS_MAX: usize =
 /// variable naming a key is malformed or names no key; or when a value breaks
 /// a documented bound.
 pub fn load_configuration(root: &Path) -> Result<WorkspaceConfiguration, RiftError> {
+    load(None, root)
+}
+
+/// [`load_configuration`] of the project at `root`, loaded on behalf of the
+/// workspace at `workspace`: a refusal names the file it read relative to
+/// `workspace` when the file lies inside it, or by its full path otherwise.
+///
+/// # Errors
+///
+/// As [`load_configuration`].
+pub fn load_configuration_within(
+    workspace: &Path,
+    root: &Path,
+) -> Result<WorkspaceConfiguration, RiftError> {
+    load(Some(workspace), root)
+}
+
+/// Loads the project at `root`; a refusal names its file relative to
+/// `workspace`, or to the file's own folder without one.
+fn load(workspace: Option<&Path>, root: &Path) -> Result<WorkspaceConfiguration, RiftError> {
     let normalized = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root = normalized.as_path();
     let file = configuration_file(root);
     let configuration_root = file.parent().unwrap_or(root);
-    let document = read_document(configuration_root)?;
+    let named = file_name_within(workspace.unwrap_or(configuration_root), &file);
+    let document = read_document(configuration_root, &named)?;
     if configuration_root == root {
         return accept_root(
             root,
+            &named,
             document.as_deref(),
             &ConfigurationEnvironment::from_process(),
         );
     }
     let configuration = accept_workspace(
+        &named,
         document.as_deref(),
         &ConfigurationEnvironment::from_process(),
     )?;
@@ -54,7 +77,7 @@ pub fn load_configuration(root: &Path) -> Result<WorkspaceConfiguration, RiftErr
         .find(|(_, path)| *path == selected)
         .and_then(|(name, _)| configuration.for_profile(&name))
         .map_or_else(
-            || accept_workspace(None, &ConfigurationEnvironment::from_process()),
+            || accept_workspace(&named, None, &ConfigurationEnvironment::from_process()),
             Ok,
         )
 }
@@ -72,6 +95,7 @@ pub fn accept_root_document(root: &Path, document: &str) -> Result<(), RiftError
     let normalized = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let configuration = accept_root(
         &normalized,
+        WORKSPACE_CONFIGURATION_FILE,
         Some(document),
         &ConfigurationEnvironment::default(),
     )?;
@@ -86,10 +110,11 @@ pub fn accept_root_document(root: &Path, document: &str) -> Result<(), RiftError
 /// The root project's configuration: shape, profile roots, exclusions, and bounds.
 fn accept_root(
     root: &Path,
+    file: &str,
     document: Option<&str>,
     environment: &ConfigurationEnvironment,
 ) -> Result<WorkspaceConfiguration, RiftError> {
-    let configuration = accept_workspace(document, environment)?;
+    let configuration = accept_workspace(file, document, environment)?;
     validate_profile_roots(root, &configuration)?;
     let nested = nested_project_folders(root, &configuration);
     let configuration = configuration
@@ -212,19 +237,36 @@ fn profile_invalid(name: &str, detail: &str) -> RiftError {
         .error()
 }
 
-/// The file's text, or `None` when the workspace has no `rift.toml`.
-fn read_document(root: &Path) -> Result<Option<String>, RiftError> {
+/// How a refusal names `file`: relative to `workspace` when inside it, else
+/// its full path.
+fn file_name_within(workspace: &Path, file: &Path) -> String {
+    let workspace = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    file.strip_prefix(&workspace).map_or_else(
+        |_| file.display().to_string(),
+        |relative| {
+            relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/")
+        },
+    )
+}
+
+/// The file's text, or `None` when the workspace has no `rift.toml`; `named`
+/// is how a refusal names the file.
+fn read_document(root: &Path, named: &str) -> Result<Option<String>, RiftError> {
     let path = root.join(WORKSPACE_CONFIGURATION_FILE);
     match std::fs::read_to_string(&path) {
         Ok(raw) => Ok(Some(raw)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) if path.is_dir() => errors::core::configuration_is_directory()
-            .file(WORKSPACE_CONFIGURATION_FILE)
+            .file(named)
             .path(path.display().to_string())
             .detail("directory")
             .fail(),
         Err(error) => errors::core::configuration_unreadable()
-            .file(WORKSPACE_CONFIGURATION_FILE)
+            .file(named)
             .path(path.display().to_string())
             .io(&error)
             .source(error)
@@ -242,6 +284,7 @@ fn read_document(root: &Path) -> Result<Option<String>, RiftError> {
 /// a pattern no fill could use refuses the file rather than leaving the
 /// history store unfilled.
 fn accept_workspace(
+    file: &str,
     document: Option<&str>,
     environment: &ConfigurationEnvironment,
 ) -> Result<WorkspaceConfiguration, RiftError> {
@@ -254,12 +297,16 @@ fn accept_workspace(
         table: "languages",
         names: &languages,
     }];
-    let (configuration, variables) =
-        accept_configuration_naming::<WorkspaceConfiguration>(document, environment, &members)?
-            .into_parts();
+    let (configuration, variables) = accept_configuration_naming::<WorkspaceConfiguration>(
+        file,
+        document,
+        environment,
+        &members,
+    )?
+    .into_parts();
     if let Err(violation) = configuration.validate() {
         let mut error = rift_core::configuration_violation_error(&violation)
-            .with(ErrorContext::new("file", WORKSPACE_CONFIGURATION_FILE));
+            .with(ErrorContext::new("file", file));
         if !variables.is_empty() {
             error = error.with(ErrorContext::new("variables", variables.join(", ")));
         }
@@ -275,7 +322,7 @@ fn accept_workspace(
             detail: error.to_string(),
         };
         let mut error = rift_core::configuration_violation_error(&violation)
-            .with(ErrorContext::new("file", WORKSPACE_CONFIGURATION_FILE));
+            .with(ErrorContext::new("file", file));
         if !variables.is_empty() {
             error = error.with(ErrorContext::new("variables", variables.join(", ")));
         }
@@ -287,7 +334,7 @@ fn accept_workspace(
             detail: error.to_string(),
         };
         let mut error = rift_core::configuration_violation_error(&violation)
-            .with(ErrorContext::new("file", WORKSPACE_CONFIGURATION_FILE));
+            .with(ErrorContext::new("file", file));
         if !variables.is_empty() {
             error = error.with(ErrorContext::new("variables", variables.join(", ")));
         }
@@ -300,13 +347,18 @@ fn accept_workspace(
 mod tests {
     /// Accepts one document with no variable overriding it.
     fn accept(raw: &str) -> Result<WorkspaceConfiguration, RiftError> {
-        accept_workspace(Some(raw), &ConfigurationEnvironment::default())
+        accept_workspace(
+            WORKSPACE_CONFIGURATION_FILE,
+            Some(raw),
+            &ConfigurationEnvironment::default(),
+        )
     }
 
     #[test]
     fn registry_defaults_follow_environment_and_profile() -> Result<(), Box<dyn std::error::Error>>
     {
         let configuration = accept_workspace(
+            WORKSPACE_CONFIGURATION_FILE,
             Some(
                 r#"
                 [global.registries]
@@ -342,6 +394,7 @@ mod tests {
         assert_eq!(endpoint(&docs, "pypi").as_deref(), Some("pypi.org"));
         assert!(
             accept_workspace(
+                WORKSPACE_CONFIGURATION_FILE,
                 None,
                 &ConfigurationEnvironment::from_variables([(
                     "RIFT_GLOBAL_REGISTRIES_NPM",
@@ -490,7 +543,7 @@ lexical_weight = 0.6
         assert_eq!(error.slug(), errors::core::configuration_malformed::SLUG);
         let message = error.to_string();
         assert!(
-            message.contains("key execution") && message.contains("location line 2 column 1"),
+            message.contains("key execution") && message.contains("location rift.toml:2:1"),
             "the refusal names the table and the line the unknown key stands on: {message}"
         );
         assert!(
@@ -513,7 +566,7 @@ lexical_weight = 0.6
         assert_eq!(error.slug(), errors::core::configuration_malformed::SLUG);
         let message = error.to_string();
         assert!(
-            message.contains("location line 1 column "),
+            message.contains("location rift.toml:1:"),
             "a syntax error names where the parser stopped: {message}"
         );
     }
@@ -531,7 +584,7 @@ lexical_weight = 0.6
             "the refusal names the key: {message}"
         );
         assert!(
-            message.contains("location line 2 column "),
+            message.contains("location rift.toml:2:"),
             "the refusal names where the parser stopped: {message}"
         );
         assert!(
@@ -667,8 +720,12 @@ lexical_weight = 0.6
             "RIFT_PROVIDERS_SYNTAX_MAX_SYNTAX_ELEMENTS",
             "0",
         )]);
-        let error = accept_workspace(Some("[providers.history]\nenabled = true\n"), &environment)
-            .expect_err("zero syntax elements breaks the documented bound");
+        let error = accept_workspace(
+            WORKSPACE_CONFIGURATION_FILE,
+            Some("[providers.history]\nenabled = true\n"),
+            &environment,
+        )
+        .expect_err("zero syntax elements breaks the documented bound");
         assert_eq!(
             error.slug(),
             errors::core::configuration_limit_out_of_range::SLUG
@@ -685,6 +742,7 @@ lexical_weight = 0.6
             "5000000",
         )]);
         let configuration = accept_workspace(
+            WORKSPACE_CONFIGURATION_FILE,
             Some("[providers.syntax]\nmax_syntax_elements = 1000\n"),
             &environment,
         )
