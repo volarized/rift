@@ -2,8 +2,11 @@
 //! pool it opens.
 //!
 //! Each database is one [`WorkspaceDatabase`]: its own worker thread, its own
-//! pool, its own write turn, and its own busy timeout, so a write to one never
-//! queues behind a transaction on the other. `SQLite` serializes writers per
+//! pool, and its own busy timeout. Its write turn belongs to the file: every store of
+//! this process that writes the file, the history store and the repository content
+//! among them, takes the same turn through [`rift_core::write_turn`], so a write to
+//! one file never queues behind a transaction on another, and writers of one file
+//! queue in process instead of in `SQLite`'s busy handler. `SQLite` serializes writers per
 //! file, not per connection: two handles on one file take the same write lock,
 //! and the loser is refused. Within one file, one pool, opened once and shared,
 //! is what every store of that file attaches to.

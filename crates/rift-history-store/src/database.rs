@@ -178,10 +178,22 @@ pub(crate) fn create_schema(
     database: &Path,
     revision: Option<&str>,
 ) -> Result<Namespace, RiftError> {
-    // The tables exist after the first open, so this write is rare and short; it waits in
-    // the busy handler, bounded by `BUSY_TIMEOUT`, and takes no write turn, so a store
-    // opens from any thread.
     let mut db = connect(database)?;
+    // A repository scope the file already registers is only read. Creating tables writes
+    // the file, so it runs inside the file's write turn, on the blocking thread every
+    // store open runs on.
+    if let Some(revision) = revision
+        && let Some(existing) = Namespace::find(&db, revision).map_err(|source| {
+            errors::history_store::database()
+                .operation("read history scopes")
+                .detail(source)
+                .error()
+        })?
+    {
+        return Ok(existing);
+    }
+    let turn = rift_core::write_turn(database);
+    let _turn = wait_for_turn(&turn);
     Namespace::create(&mut db, revision, &schema()).map_err(|source| {
         errors::history_store::database()
             .operation("create store tables")

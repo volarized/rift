@@ -1,6 +1,6 @@
 //! Provider syntax facts shared by every checkout of one Git repository.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -71,29 +71,27 @@ impl RepositoryContent {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            let writer = rift_core::write_turn(&path);
             let mut connection = open_connection(&path, true)?;
-            // One immediate transaction takes the write lock once per opener instead of once
-            // per schema statement. Concurrent openers then queue once through the busy handler,
-            // so repeated contention cannot starve a later schema statement past OPEN_WAIT.
-            let schema = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            schema.execute_batch(
-                "CREATE TABLE IF NOT EXISTS source_syntax (
-                    key BLOB PRIMARY KEY,
-                    analyzer TEXT NOT NULL,
-                    facts BLOB NOT NULL
-                ) WITHOUT ROWID;
-                CREATE INDEX IF NOT EXISTS source_syntax_analyzer ON source_syntax(analyzer);",
-            )?;
-            crate::repository_generation::initialize(&schema)?;
-            schema.commit()?;
+            // A file that holds every table already is only read. Otherwise the tables are
+            // written inside the file's write turn, so the open waits for the history store
+            // or a publication writing the file instead of failing busy past OPEN_WAIT, and
+            // one immediate transaction takes the write lock once for every statement.
+            if !holds_schema(&connection)? {
+                let _turn = writer.blocking_lock();
+                let schema =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                create_schema(&schema)?;
+                schema.commit()?;
+            }
             // The kept reader answers syntax lookups and waits only as long as a write.
             connection.busy_timeout(WRITE_WAIT)?;
             connection.pragma_update(None, "query_only", true)?;
-            Ok(connection)
+            Ok((connection, writer))
         };
-        let reader = opened().map_err(|source| storage_error(&path, "open", source))?;
+        let (reader, writer) = opened().map_err(|source| storage_error(&path, "open", source))?;
         Ok(Self {
-            writer: rift_core::write_turn(&path),
+            writer,
             path,
             analyzer: AnalyzerDigest::current(),
             reader: Mutex::new(reader),
@@ -337,6 +335,34 @@ impl RepositoryContent {
 
 /// Whether rows of another analyzer revision remain: syntax facts it saved, or a generation
 /// whose scope `analyzer` did not register.
+/// Creates the store's tables and indexes where they are missing.
+fn create_schema(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS source_syntax (
+            key BLOB PRIMARY KEY,
+            analyzer TEXT NOT NULL,
+            facts BLOB NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS source_syntax_analyzer ON source_syntax(analyzer);",
+    )?;
+    crate::repository_generation::initialize(db)
+}
+
+/// Every schema object `db` holds, by type and name.
+fn schema_objects(db: &Connection) -> rusqlite::Result<BTreeSet<(String, String)>> {
+    db.prepare("SELECT type, name FROM sqlite_schema")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
+/// Whether `db` holds every object [`create_schema`] makes: the objects an in-memory
+/// database holds after it, read from `db` without a write.
+fn holds_schema(db: &Connection) -> rusqlite::Result<bool> {
+    let expected = Connection::open_in_memory()?;
+    create_schema(&expected)?;
+    Ok(schema_objects(&expected)?.is_subset(&schema_objects(db)?))
+}
+
 fn foreign_rows(db: &Connection, analyzer: &AnalyzerDigest) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM source_syntax WHERE analyzer<?1)
@@ -583,6 +609,40 @@ mod tests {
             )?
             .into_facts();
         Ok((FileDigest::of(source.as_bytes()), facts))
+    }
+
+    /// Another store of this process, as the history store does, holds the file's write
+    /// turn and its write lock past `OPEN_WAIT` while the repository content opens a file
+    /// that lacks its tables. The open waits for the turn instead of failing busy, and
+    /// creates its tables once the other store commits.
+    #[test]
+    fn an_open_waits_for_another_writer_of_the_file_past_the_open_wait() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().canonicalize()?.join("index.db");
+        let mut other = Connection::open(&path)?;
+        other.pragma_update(None, "journal_mode", "WAL")?;
+        let turn = rift_core::write_turn(&path);
+        let held = turn.blocking_lock();
+        let writing = other.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        writing.execute_batch("CREATE TABLE other_store(value INTEGER)")?;
+
+        let (started, start) = std::sync::mpsc::channel();
+        let opening_path = path.clone();
+        let opening = std::thread::spawn(move || {
+            started.send(()).ok();
+            RepositoryContent::open(opening_path).map(drop)
+        });
+        start.recv()?;
+        std::thread::sleep(OPEN_WAIT + Duration::from_millis(200));
+        writing.commit()?;
+        drop(held);
+        opening.join().map_err(|_| "the open panicked")??;
+
+        let store = RepositoryContent::open(path)?;
+        assert!(holds_schema(
+            &store.reader.lock().unwrap_or_else(PoisonError::into_inner)
+        )?);
+        Ok(())
     }
 
     fn remember(store: &RepositoryContent, digest: FileDigest, facts: &Arc<SyntaxFacts>) {

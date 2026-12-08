@@ -50,10 +50,16 @@ fn head_of(root: &Path) -> TestResult<String> {
 fn lane_store(root: &Path, analyzer_revision: &str) -> TestResult<HistoryStore> {
     let configuration = ConfigurationState::accept(root);
     let revision = store_revision(analyzer_revision, &configuration);
-    Ok(HistoryStore::open(&StoreLocation::repository(
-        &root.join(".git"),
-        &revision,
-    ))?)
+    let location = StoreLocation::repository(&root.join(".git"), &revision);
+    Ok(off_the_runtime(|| HistoryStore::open(&location))?)
+}
+
+/// Runs `blocking` on a thread of its own, as the server runs a store open or write on a
+/// blocking thread: a store waits for its file's write turn there, which `tokio` refuses
+/// inside an asynchronous execution context such as a test's runtime.
+fn off_the_runtime<T: Send>(blocking: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| scope.spawn(blocking).join())
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// Waits until the store at `root` holds `commit`, at most [`FILL_WAIT_MAX`].
@@ -77,6 +83,9 @@ async fn wait_until_held(root: &Path, analyzer_revision: &str, commit: &str) -> 
 fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTask> {
     let configuration = ConfigurationState::accept(root);
     let history = configuration.history_configuration();
+    // The store's tables are created off the runtime first, so the open below only reads
+    // them and records on this thread, where the test's recorder captures it.
+    lane_store(root, ANALYZER_A)?;
     let opened = OpenedStore::open_with_owner(
         (root, &rift_protocol::identity::SymbolNamespace::Local),
         &configuration,
