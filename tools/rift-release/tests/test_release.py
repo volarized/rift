@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import stat
 import tarfile
 import tomllib
@@ -445,7 +446,7 @@ def test_cli_package_requires_notices(tmp_path: Path) -> None:
         ],
     )
     assert result.exit_code == 2
-    assert "--notices" in result.output
+    assert "--notices" in re.sub(r"\x1b\[[0-9;]*m", "", result.output)
 
 
 @pytest.mark.parametrize(
