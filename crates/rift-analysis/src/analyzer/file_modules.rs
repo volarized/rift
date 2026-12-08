@@ -33,6 +33,7 @@ impl Records {
         let authored = super::module::typescript::checked_javascript_module_paths(&namespace);
         let supplemental =
             self.retain_ecmascript_modules(owner, analyzed, semantics, limits, &authored)?;
+        self.retain_javascript_documented_types(analyzed, semantics, limits.edges_max());
         self.retain_javascript_callback_argument_properties(owner, analyzed, limits)?;
         if matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             let candidates = self.checked_local_export_module_candidates(analyzed, semantics);
@@ -77,6 +78,43 @@ impl Records {
             limits,
             &supplemental,
         )
+    }
+
+    /// Documentation sites can precede every declaration and belong to the file module.
+    fn retain_javascript_documented_types(
+        &mut self,
+        analyzed: &[AnalyzedFile],
+        semantics: &WorkspaceSemantics,
+        edge_limit: usize,
+    ) {
+        let units = analyzed
+            .iter()
+            .filter(|file| file.file.syntax().language().name == "javascript")
+            .map(|file| file.placement.unit())
+            .collect::<BTreeSet<_>>();
+        let objects = self
+            .objects
+            .iter()
+            .filter_map(|object| object.fqdn.as_ref().map(|id| id.as_str().to_owned()))
+            .collect::<BTreeSet<_>>();
+        for edge in semantics.edges().edges().filter(|edge| {
+            edge.kind() == EdgeKind::HasType
+                && units.contains(edge.occurrence().unit())
+                && objects.contains(edge.from().as_str())
+        }) {
+            let row = edge.to_protocol();
+            if self.edges.contains(&row) {
+                continue;
+            }
+            if self.edges.len() >= edge_limit {
+                self.warn(truncation(
+                    "edges",
+                    u64::try_from(edge_limit).unwrap_or(u64::MAX),
+                ));
+                return;
+            }
+            self.edges.push(row);
+        }
     }
 
     fn retain_supplemental_ecmascript_modules(

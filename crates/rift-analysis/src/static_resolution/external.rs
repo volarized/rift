@@ -1009,7 +1009,8 @@ impl<'source> Index<'source> {
                 (file.text(module)?, Some(file.text(export)?))
             }
             StaticBindingKind::JavaScriptImport { .. }
-            | StaticBindingKind::JavaScriptEdgeNamespace { .. } => {
+            | StaticBindingKind::JavaScriptEdgeNamespace { .. }
+            | StaticBindingKind::JavaScriptRequire { .. } => {
                 self.javascript_binding_path(file, binding, work)?
             }
             _ => return None,

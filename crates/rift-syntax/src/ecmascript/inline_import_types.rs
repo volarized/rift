@@ -64,6 +64,57 @@ pub(crate) fn check(
     Ok(checked)
 }
 
+/// Parses a documentation type with the same byte-preserving import substitution
+/// used for TypeScript inline import qualifiers. Ranges refer to `text`.
+pub(crate) fn parse_documented_type(text: &str) -> Option<(Tree, Vec<(ByteRange, ByteRange)>)> {
+    let grammar = crate::TypeScriptDialect::TypeScript.grammar();
+    let mut parser = parser_for_ranges(&grammar, &[]).ok()?;
+    let original = parser.parse(text, None)?;
+    let root = original.root_node();
+    let mut imports = candidates(text, text.len(), |_| true)?;
+    imports.retain(|candidate| original_tokens(root, candidate));
+    if imports.is_empty() {
+        return Some((original, Vec::new()));
+    }
+    let comparison = mask_candidates(text, &imports);
+    let tree = parser.parse(&comparison, None)?;
+    let root = tree.root_node();
+    let imports = imports
+        .into_iter()
+        .filter_map(|candidate| {
+            let qualifier =
+                root.named_descendant_for_byte_range(candidate.qualifier, candidate.qualifier + 1)?;
+            if qualifier.start_byte() != candidate.qualifier
+                || !EcmaScriptNodeKind::TypeIdentifier.matches(qualifier.kind())
+                || qualifier.has_error()
+            {
+                return None;
+            }
+            Some((
+                ByteRange {
+                    start: u64::try_from(candidate.module.start).ok()?,
+                    end: u64::try_from(candidate.module.end).ok()?,
+                },
+                crate::extract::byte_range(qualifier).ok()?,
+            ))
+        })
+        .collect();
+    Some((tree, imports))
+}
+
+fn mask_candidates(text: &str, candidates: &[Candidate]) -> Vec<u8> {
+    let mut comparison = text.as_bytes().to_vec();
+    for candidate in candidates {
+        // Keep newlines and byte offsets; the comparison tree contributes no other facts.
+        for byte in &mut comparison[candidate.prefix.clone()] {
+            if !matches!(*byte, b'\n' | b'\r') {
+                *byte = b' ';
+            }
+        }
+    }
+    comparison
+}
+
 fn bounded_candidates(
     source: SyntaxSource<'_>,
     limits: SyntaxLimits,
@@ -90,15 +141,7 @@ fn comparison_tree(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let mut comparison = source.text.as_bytes().to_vec();
-    for candidate in &candidates {
-        // Keep newlines and byte offsets; the comparison tree contributes no other facts.
-        for byte in &mut comparison[candidate.prefix.clone()] {
-            if !matches!(*byte, b'\n' | b'\r') {
-                *byte = b' ';
-            }
-        }
-    }
+    let comparison = mask_candidates(source.text, &candidates);
     let tree = parser
         .parse(&comparison, None)
         .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;

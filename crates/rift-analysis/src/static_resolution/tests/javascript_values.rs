@@ -85,6 +85,68 @@ fn javascript_documented_type_imports_name_types_and_never_values() {
 }
 
 #[test]
+fn javascript_jsdoc_import_types_resolve_to_the_exported_type() {
+    let source = "/** @type {import('./types.mjs').Thing} */\nexport let value;\n";
+    let result = resolution(
+        "javascript",
+        &[
+            ("main.mjs", source),
+            ("types.mjs", "export class Thing {}\n"),
+        ],
+        &[],
+        WORK_MAX,
+    );
+    let found = written(&result, "main.mjs", source);
+    assert!(
+        found.iter().any(|(text, role, target)| {
+            *text == "Thing"
+                && *role == ReferenceRole::Type
+                && target == "rift://symbol/local/~/javascript/@file/types.mjs#Thing"
+        }),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn javascript_jsdoc_types_resolve_through_destructured_require_bindings() {
+    let source = "const { Thing } = require('./types.cjs');\n/** @param {Thing} value */\nexports.use = function(value) {};\n";
+    let result = resolution(
+        "javascript",
+        &[
+            ("main.cjs", source),
+            ("types.cjs", "exports.Thing = class Thing {};\n"),
+        ],
+        &[],
+        WORK_MAX,
+    );
+    let found = written(&result, "main.cjs", source);
+    assert!(
+        found.iter().any(|(text, role, target)| {
+            *text == "Thing" && *role == ReferenceRole::Type && target.ends_with("types.cjs#Thing")
+        }),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn javascript_unbound_jsdoc_names_are_unresolved_type_sites() {
+    let result = resolution(
+        "javascript",
+        &[(
+            "main.js",
+            "/** @param {Missing} value */\nfunction use(value) {}\n",
+        )],
+        &[],
+        WORK_MAX,
+    );
+    assert_eq!(
+        result.omitted.get(&rift_protocol::read::EdgeKind::HasType),
+        Some(&1)
+    );
+    assert!(result.unresolved_sites >= 1);
+}
+
+#[test]
 fn javascript_instances_of_unknown_classes_and_missing_members_stay_unresolved() {
     let source = "class Task { run() {} }\n\
                   function go() {\n\

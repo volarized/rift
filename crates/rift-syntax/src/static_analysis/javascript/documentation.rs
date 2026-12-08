@@ -1,12 +1,8 @@
 //! Types written in JavaScript documentation comments.
 //!
-//! A `/** ... */` comment written right before a function states the types of the
-//! function's parameters (`@param {Type} name`) and of its result (`@returns {Type}`). A
-//! top-level `@typedef {import("./module").Name} Alias` names a type another module
-//! exports. Only a single named type is read: a union with `null` or `undefined`, an
-//! optional mark and parentheses around it are allowed; arrays, generics, object types
-//! and every other form type nothing. TypeScript reads annotations instead, so the rule
-//! holds for the JavaScript grammar only.
+//! Type names in `@param`, `@type`, `@returns` and `@typedef` bodies are reference
+//! sites in the type namespace. Simple documented parameter, value and return types
+//! also supply receiver inference; a top-level imported typedef binds its alias.
 
 use crate::EcmaScriptNodeKind;
 use crate::EcmaScriptToken;
@@ -15,7 +11,7 @@ use crate::{EcmaScriptDocTag, EcmaScriptKeyword};
 use rift_error::RiftError;
 use tree_sitter::Node;
 
-use super::super::{StaticBindingKind, StaticDeclaredReturn, StaticFactsParts};
+use super::super::{StaticBindingKind, StaticDeclaredReturn, StaticFactsParts, StaticReference};
 use super::{Kinds, byte_range};
 use crate::ByteRange;
 use crate::extract::Visited;
@@ -57,6 +53,13 @@ impl Kinds {
             return Ok(());
         };
         documentation.pending = Some(range);
+        for tag in tags(text, range.start) {
+            if EcmaScriptDocTag::parse(tag.kind).is_some()
+                && let Some(written) = tag.written
+            {
+                record_type_references(source, written, facts)?;
+            }
+        }
         // A type import declared at the top level is visible in the whole module.
         let Some(program) = visited
             .parent()
@@ -244,6 +247,67 @@ impl Kinds {
         }
         names
     }
+}
+
+/// Reads type names with the TypeScript grammar, retaining the comment's byte ranges.
+/// Import qualifiers receive a binding visible only at that written qualifier, so
+/// another name in the same expression still uses the file's own bindings.
+fn record_type_references(
+    source: &str,
+    written: ByteRange,
+    facts: &mut StaticFactsParts,
+) -> Result<(), RiftError> {
+    const PREFIX: &str = "type _ = ";
+    let Some(text) = range_text(source, written) else {
+        return Ok(());
+    };
+    let comparison = format!("{PREFIX}{text};");
+    let Some((tree, imports)) = crate::ecmascript::parse_documented_type(&comparison) else {
+        return Ok(());
+    };
+    let original_range = |range: ByteRange| -> Option<ByteRange> {
+        let start = range.start.checked_sub(u64::try_from(PREFIX.len()).ok()?)?;
+        let end = range.end.checked_sub(u64::try_from(PREFIX.len()).ok()?)?;
+        (end <= written.end - written.start).then_some(ByteRange {
+            start: written.start.checked_add(start)?,
+            end: written.start.checked_add(end)?,
+        })
+    };
+    for (module, export) in imports {
+        if let Some((module, export)) = original_range(module).zip(original_range(export)) {
+            facts.bindings.push(super::super::StaticBinding {
+                name: export,
+                scope: export,
+                available_from: export.start,
+                kind: StaticBindingKind::JavaScriptTypeImport { module, export },
+            });
+        }
+    }
+    let kinds = super::edge_typescript_kinds(crate::TypeScriptDialect::TypeScript);
+    let mut pending = vec![tree.root_node()];
+    let mut cursor = tree.walk();
+    while let Some(element) = pending.pop() {
+        let id = element.kind_id();
+        if (kinds.type_identifier == Some(id) || kinds.nested_type == Some(id))
+            && let Some(target) = original_range(byte_range(element)?)
+        {
+            let declared = element.parent().is_some_and(|parent| {
+                parent.child_by_field_id(kinds.name) == Some(element)
+                    && (kinds.type_parameter == Some(parent.kind_id())
+                        || kinds.infer == Some(parent.kind_id()))
+            });
+            if !declared {
+                facts.references.push(StaticReference {
+                    target,
+                    role: rift_core::ReferenceRole::Type,
+                });
+            }
+            // A qualified type is one site, as in TypeScript annotations.
+            continue;
+        }
+        crate::extract::push_named_children(&mut pending, &mut cursor, element, |child| child);
+    }
+    Ok(())
 }
 
 /// Whether only spaces, names, line comments, `.`, `=` and `:` stand between `from` and
@@ -440,7 +504,7 @@ fn named_type(source: &str, written: ByteRange) -> Option<ByteRange> {
 fn type_import(source: &str, written: ByteRange) -> Option<(ByteRange, ByteRange)> {
     let text = range_text(source, written)?;
     let leading = text.len() - text.trim_start().len();
-    let rest = text[leading..].strip_prefix(EcmaScriptNodeKind::Import.as_str())?;
+    let rest = text[leading..].strip_prefix(EcmaScriptKeyword::Import.as_str())?;
     let open = rest.find('(')?;
     if !rest[..open].trim().is_empty() {
         return None;
@@ -452,7 +516,12 @@ fn type_import(source: &str, written: ByteRange) -> Option<(ByteRange, ByteRange
         .next()
         .filter(|quote| matches!(quote, '"' | '\''))?;
     let module_length = quoted[1..].find(quote)?;
-    let module_at = leading + "import".len() + open + 1 + (inner.len() - quoted.len()) + 1;
+    let module_at = leading
+        + EcmaScriptKeyword::Import.as_str().len()
+        + open
+        + 1
+        + (inner.len() - quoted.len())
+        + 1;
     let after = &quoted[1 + module_length + 1..];
     let close = after.find(')')?;
     if !after[..close].trim().is_empty() {

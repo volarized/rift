@@ -759,3 +759,19 @@ fn defined_exports_after_a_replacement_follow_the_exported_object() {
     names.sort_unstable();
     assert_eq!(names, ["kept"]);
 }
+
+#[test]
+fn javascript_jsdoc_type_reference_sites_restore() {
+    let text = "/** @param {Input} value @returns {Output} */\nfunction run(value) {}\n/** @type {Value} */\nlet value;\n/** @typedef {{ first: First, second: Second[] }} Pair */\n/** @type {import('x').T | Local} */\nlet imported;\n";
+    let document = restored(ShippedLanguage::JavaScript, text);
+    let references = statics(&document)
+        .references()
+        .iter()
+        .filter(|reference| reference.role == rift_core::ReferenceRole::Type)
+        .map(|reference| spelled(text, reference.target))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        references,
+        ["Input", "Output", "Value", "First", "Second", "T", "Local"]
+    );
+}

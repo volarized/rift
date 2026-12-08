@@ -786,3 +786,39 @@ fn python_annotations_of_declared_values_are_counted_once() {
     }));
     assert_eq!(result.omitted.get(&EdgeKind::HasType), Some(&1));
 }
+
+#[test]
+fn javascript_jsdoc_types_name_external_require_bindings() {
+    let source = "const { Thing } = require('x');\n/** @param {Thing} value */\nexports.use = function(value) {};\n";
+    let result = resolution(
+        "javascript",
+        &[("main.cjs", source)],
+        &[(
+            "package.json",
+            r#"{"name":"app","dependencies":{"x":"1.0.0"}}"#,
+        )],
+        WORK_MAX,
+    );
+    assert_eq!(
+        targets(&result, ReferenceRole::Type),
+        BTreeSet::from(["rift://symbol/npm/x/~/javascript/x#Thing"])
+    );
+}
+
+#[test]
+fn javascript_jsdoc_import_types_name_external_exports() {
+    let source = "/** @type {import('x').T} */\nexports.value = undefined;\n";
+    let result = resolution(
+        "javascript",
+        &[("main.cjs", source)],
+        &[(
+            "package.json",
+            r#"{"name":"app","dependencies":{"x":"1.0.0"}}"#,
+        )],
+        WORK_MAX,
+    );
+    assert_eq!(
+        targets(&result, ReferenceRole::Type),
+        BTreeSet::from(["rift://symbol/npm/x/~/javascript/x#T"])
+    );
+}
