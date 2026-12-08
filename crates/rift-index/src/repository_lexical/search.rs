@@ -195,9 +195,59 @@ pub struct HistoryMatch {
     commit: String,
     generation: i64,
     declaration: Option<HistoryDeclaration>,
+    held: Option<HeldDeclaration>,
+}
+
+/// Where a declaration sat in the file its kept commit held, and its text there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldDeclaration {
+    line: u64,
+    text: String,
+}
+
+impl HeldDeclaration {
+    /// The 1-based line the declaration begins on.
+    #[must_use]
+    pub const fn line(&self) -> u64 {
+        self.line
+    }
+
+    /// The declaration's text, its stored byte range of the held file.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
 }
 
 impl HistoryMatch {
+    /// The same match, with the line and text its declaration had in `source`, the file
+    /// [`Self::generation`] holds at the row's path. A file row is returned unchanged.
+    #[must_use]
+    pub fn with_file(mut self, source: &str) -> Self {
+        self.held = self.declaration.as_ref().map(|declaration| {
+            let range = declaration.range();
+            let bound = |offset: u64| {
+                usize::try_from(offset)
+                    .unwrap_or(source.len())
+                    .min(source.len())
+            };
+            HeldDeclaration {
+                line: rift_core::line::line_number_at(source, range.start),
+                text: source
+                    .get(bound(range.start)..bound(range.end))
+                    .unwrap_or_default()
+                    .to_owned(),
+            }
+        });
+        self
+    }
+
+    /// The declaration's line and text in the file its kept commit held, once read.
+    #[must_use]
+    pub const fn held(&self) -> Option<&HeldDeclaration> {
+        self.held.as_ref()
+    }
+
     /// The newest retained commit generation whose tree still held the row.
     #[must_use]
     pub const fn generation(&self) -> i64 {
@@ -358,6 +408,7 @@ impl RepositoryRead {
                     commit,
                     generation,
                     declaration,
+                    held: None,
                 })
             })
             .collect()

@@ -118,7 +118,7 @@ impl ReadService {
             target: params.target,
             resolution,
             documentation: documentation.as_ref(),
-            history: &[],
+            history: store.history(),
             body: body.as_ref(),
         };
         let mut answer = SearchCandidateInputs {
@@ -142,6 +142,7 @@ impl ReadService {
             fetch_limit,
         )?];
         precise.extend(store.precise().iter().cloned());
+        precise.extend(store.history_input());
         let criteria = SearchCriteria {
             query: &query,
             target: params.target,
@@ -223,12 +224,14 @@ fn projected_inputs(
             {
                 hit
             } else {
-                let Some(resolved) =
-                    resolve_candidate(screen.index, screen.resolution, candidate.identity())?
-                else {
-                    continue;
-                };
-                resolved.into_hit(criteria, candidate)?
+                match resolve_candidate(screen.index, screen.resolution, candidate.identity())? {
+                    Some(resolved) => resolved.into_hit(criteria, candidate)?,
+                    // A row only kept commits hold answers as the symbol it declared.
+                    None => match screen.history_hit(candidate, criteria.payloads)? {
+                        Some(hit) => hit,
+                        None => continue,
+                    },
+                }
             };
             let mut hit = vec![hit];
             retain_public_symbol_hits(

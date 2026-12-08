@@ -3268,7 +3268,21 @@ impl RiftMcp {
                 let path = path.cloned();
                 let limit = self.fetch_limit().min(index.lexical_limits().matches_max());
                 Box::pin(self.blocking.run("repository history query", move || {
-                    view.search_history(&asked, QueryPhase::Precise, path.as_ref(), limit)
+                    // Each declaration's line and text come from the file its kept commit
+                    // held, read in the same snapshot.
+                    view.search_history(&asked, QueryPhase::Precise, path.as_ref(), limit)?
+                        .into_iter()
+                        .map(|matched| {
+                            if matched.declaration().is_none() {
+                                return Ok(matched);
+                            }
+                            let held = view.file(matched.generation(), matched.lexical().path())?;
+                            Ok(match held {
+                                Some(file) => matched.with_file(&file.source),
+                                None => matched,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, RiftError>>()
                 }))
                 .await
                 .map_err(StoreReadFailure::from)?

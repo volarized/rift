@@ -5,7 +5,7 @@ use rift_core::{FileDigest, ProjectPath};
 use rift_error::RiftError;
 use rusqlite::{OptionalExtension as _, Row, params};
 
-use super::{GenerationEntry, RepositoryView, StoredFile};
+use super::{GenerationEntry, RepositoryRead, RepositoryView, StoredFile};
 
 pub(super) const ANCESTORS: &str = "WITH RECURSIVE ancestors(id,depth) AS (
     VALUES(?1,0) UNION ALL SELECT g.parent, a.depth+1 FROM ancestors a
@@ -49,17 +49,10 @@ impl RepositoryView {
         generation: i64,
         path: &ProjectPath,
     ) -> Result<Option<StoredFile>, RiftError> {
-        self.read("read generation file",|db|{
-            let tx=db.transaction()?;
-            self.require_scope(&tx,generation)?;
-            let sql=format!("{ANCESTORS}, picked AS (
-                SELECT p.* FROM ancestors a JOIN repo_paths p ON p.generation=a.id
-                WHERE p.path=?2 ORDER BY depth LIMIT 1)
-                SELECT CAST(s.bytes AS TEXT),p.executable,p.lexical IS NOT NULL,m.bytes FROM picked p
-                JOIN repo_payloads s ON s.digest=p.source LEFT JOIN repo_semantic m ON m.id=p.semantic");
-            let value=tx.query_row(&sql,params![generation,path.as_str()],|row| Ok(StoredFile{
-                source:row.get(0)?,executable:row.get(1)?,lexical:row.get(2)?,semantic:row.get(3)?,
-            })).optional()?;
+        self.read("read generation file", |db| {
+            let tx = db.transaction()?;
+            self.require_scope(&tx, generation)?;
+            let value = stored_file(&tx, generation, path)?;
             tx.commit()?;
             Ok(value)
         })
@@ -99,6 +92,46 @@ impl RepositoryView {
             Ok(inventory)
         })
     }
+}
+
+impl RepositoryRead {
+    /// Reads the file `generation` holds at `path`, inside this snapshot's transaction.
+    ///
+    /// # Errors
+    /// Returns a database error for an unreadable file.
+    pub fn file(
+        &self,
+        generation: i64,
+        path: &ProjectPath,
+    ) -> Result<Option<StoredFile>, RiftError> {
+        self.read("read generation file", |db| {
+            stored_file(db, generation, path)
+        })
+    }
+}
+
+/// The nearest file at `path` among `generation` and its ancestors.
+fn stored_file(
+    db: &rusqlite::Connection,
+    generation: i64,
+    path: &ProjectPath,
+) -> rusqlite::Result<Option<StoredFile>> {
+    let sql = format!(
+        "{ANCESTORS}, picked AS (
+        SELECT p.* FROM ancestors a JOIN repo_paths p ON p.generation=a.id
+        WHERE p.path=?2 ORDER BY depth LIMIT 1)
+        SELECT CAST(s.bytes AS TEXT),p.executable,p.lexical IS NOT NULL,m.bytes FROM picked p
+        JOIN repo_payloads s ON s.digest=p.source LEFT JOIN repo_semantic m ON m.id=p.semantic"
+    );
+    db.query_row(&sql, params![generation, path.as_str()], |row| {
+        Ok(StoredFile {
+            source: row.get(0)?,
+            executable: row.get(1)?,
+            lexical: row.get(2)?,
+            semantic: row.get(3)?,
+        })
+    })
+    .optional()
 }
 
 fn entry(row: &Row<'_>) -> rusqlite::Result<GenerationEntry> {

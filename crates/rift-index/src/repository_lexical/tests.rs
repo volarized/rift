@@ -660,6 +660,12 @@ fn history_reads_rows_retained_commits_hold_and_the_served_tree_does_not() -> Te
     // An identity the served tree holds stays out, even through words only older rows carry.
     assert!(history(&read, "steady")?.is_empty());
     assert!(history(&read, "before")?.is_empty());
+    // The file a kept commit held reads in the same snapshot, though the served tree lost it.
+    let held = read
+        .file(c2.id, &b)?
+        .expect("c2 holds b.rs through its ancestor");
+    assert_eq!(held.source, "b1");
+    assert!(read.file(served.id, &b)?.is_none());
     // The served tree's own answer is unchanged.
     let current =
         read.search_lexical(&ParsedQuery::parse("steady")?, QueryPhase::Broad, None, 10)?;

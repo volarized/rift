@@ -434,6 +434,16 @@ mod tests {
             .file(beacon.generation(), beacon.lexical().path())?
             .expect("the kept commit holds the file");
         assert!(kept.source.starts_with("pub fn vanished_beacon() {}"));
+        // The snapshot reads the same file, and the match takes its line and text from it.
+        let held = read
+            .file(beacon.generation(), beacon.lexical().path())?
+            .expect("the snapshot holds the kept file");
+        let beacon = beacon.clone().with_file(&held.source);
+        let held = beacon
+            .held()
+            .expect("a declaration row takes its held text");
+        assert_eq!(held.line(), 1);
+        assert_eq!(held.text(), "pub fn vanished_beacon() {}");
         assert_eq!(
             index.fill_commit_history(&view, (65_536, None), &|| false)?,
             HistoryFill::default()

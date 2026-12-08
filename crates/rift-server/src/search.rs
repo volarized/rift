@@ -32,7 +32,7 @@ use rift_core::constants::{
     DECLARATION_ADDRESS_PREFIX, FORCE_INCLUDE_FILES_MAX, SEARCH_RESULTS_DEFAULT,
 };
 use rift_core::line;
-use rift_index::repository_generation::HistoryMatch;
+use rift_index::repository_generation::{HeldDeclaration, HistoryMatch};
 use rift_index::{
     IndexedFile, LexicalChange, PathChanges, PathMatcher, PatternCandidates, SymbolMatch,
     TextSourceFile, WorkspaceIndex,
@@ -1229,7 +1229,7 @@ fn resolve_ranked_hits(
         }
         let Some(resolved) = resolve_candidate(index, resolution, candidate.identity())? else {
             if let Some(hit) = history_match(history, candidate.identity())
-                .map(|matched| history_hit(matched, candidate))
+                .map(|matched| history_hit(matched, candidate, criteria.payloads))
                 .transpose()?
                 .flatten()
             {
@@ -1256,6 +1256,21 @@ fn resolve_ranked_hits(
     Ok(())
 }
 
+impl CandidateScreen<'_> {
+    /// The hit of a row only kept commits hold, when `candidate` names one this request
+    /// read and that row declares a symbol.
+    fn history_hit(
+        &self,
+        candidate: &FusedCandidate,
+        payloads: HitPayloads,
+    ) -> Result<Option<SearchHit>, RiftError> {
+        history_match(self.history, candidate.identity())
+            .map(|matched| history_hit(matched, candidate, payloads))
+            .transpose()
+            .map(Option::flatten)
+    }
+}
+
 /// The kept commit row `identity` names, when the store read one.
 fn history_match<'a>(
     history: &'a [HistoryMatch],
@@ -1267,10 +1282,12 @@ fn history_match<'a>(
 }
 
 /// The hit of a symbol only kept commits hold: its declaration as the row stored it, and
-/// the newest kept commit whose tree held it. `None` for a row that names no declaration.
+/// the newest kept commit whose tree held it, and its line and text in that commit's
+/// file. `None` for a row that names no declaration.
 fn history_hit(
     matched: &HistoryMatch,
     candidate: &FusedCandidate,
+    payloads: HitPayloads,
 ) -> Result<Option<SearchHit>, RiftError> {
     let Some(declaration) = matched.declaration() else {
         return Ok(None);
@@ -1304,12 +1321,15 @@ fn history_hit(
         },
         score: Some(candidate.score()),
         matched_by: vec![MatchedField::History],
-        source: None,
+        source: payloads
+            .source
+            .then(|| matched.held().map(|held| held.text().to_owned()))
+            .flatten(),
         range: Some(rift_protocol::read::TextRange {
             start: range.start,
             end: range.end,
         }),
-        line: None,
+        line: matched.held().map(HeldDeclaration::line),
         path: Some(project_path(matched.lexical().path())),
         unit: None,
         traversal_path: None,
@@ -1615,7 +1635,8 @@ fn populate_symbol_lines(
             // A package declaration a walk reached carries its unit and no local bytes.
             let local_symbol =
                 matches!(hit.hit, SearchHitTarget::Symbol { .. }) && hit.unit.is_none();
-            if hit.line.is_some() || !local_symbol {
+            // A hit only kept commits hold carries the line its commit's file gave it.
+            if hit.line.is_some() || !local_symbol || hit.last_revision.is_some() {
                 continue;
             }
             let (Some(path), Some(range)) = (hit.path.as_ref(), hit.range.as_ref()) else {
