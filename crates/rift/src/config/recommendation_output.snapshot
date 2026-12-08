@@ -19,8 +19,8 @@ javascript:
     npm install --ignore-scripts --prefix 'zeta' --save-dev typescript-language-server typescript
     rift config set 'languages.javascript.lsp' '{ package_manager = '\''npm'\'' }' --path '/work/project/app'
     rift config set 'languages.javascript.lsp' '{ package_manager = '\''npm'\'' }' --path '/work/project/zeta'
-    scope: local:docs (primary source excludes this project folder)
-    scope: local@workspace
+    scope: local:docs (primary source excludes this project folder; roots: app)
+    scope: local@workspace (roots: zeta)
 java:
     server: jdtls (roots: app)
     🚨 executable unavailable: jdtls; install it for this project and rerun rift config recommend (roots: app)
@@ -32,11 +32,11 @@ typescript:
     rift config set 'languages.typescript:tsx.lsp' '{ package_manager = '\''npm'\'' }' --path '/work/project/app'
     rift config set 'languages.typescript.lsp' '{ package_manager = '\''npm'\'' }' --path '/work/project/zeta'
     rift config set 'languages.typescript:tsx.lsp' '{ package_manager = '\''npm'\'' }' --path '/work/project/zeta'
-    scope: local:docs (primary source excludes this project folder)
-    scope: local@workspace
+    scope: local:docs (primary source excludes this project folder; roots: app)
+    scope: local@workspace (roots: zeta)
 python:
     server: ty (roots: app, zeta)
     rift config set 'languages.python.lsp' '{ embedded = '\''ty'\'' }' --path '/work/project/app'
     rift config set 'languages.python.lsp' '{ embedded = '\''ty'\'' }' --path '/work/project/zeta'
-    scope: local:docs (primary source excludes this project folder)
-    scope: local@workspace
+    scope: local:docs (primary source excludes this project folder; roots: app)
+    scope: local@workspace (roots: zeta)

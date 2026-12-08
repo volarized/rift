@@ -351,7 +351,7 @@ mod tests {
                 .expect("commands")
                 .1,
             format!(
-                "typescript:\n    server: typescript-language-server (roots: ., docs)\n    npm install --ignore-scripts --save-dev typescript-language-server typescript\n    bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript\n    {primary}\n    {profile}\n    scope: local:docs (primary source excludes this project folder)\n"
+                "typescript:\n    server: typescript-language-server (roots: ., docs)\n    npm install --ignore-scripts --save-dev typescript-language-server typescript\n    bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript\n    {primary}\n    {profile}\n    scope: local:docs (primary source excludes this project folder; roots: docs)\n"
             )
         );
         for command in output
@@ -722,8 +722,12 @@ mod tests {
                 .filter(|line| line.trim_start().starts_with("scope:"))
                 .collect::<Vec<_>>(),
             [
-                "    scope: local@docs",
-                "    scope: local:docs (primary source excludes this project folder)",
+                format!(
+                    "    scope: local@docs (roots: {})",
+                    std::fs::canonicalize(&registered)?.display()
+                ),
+                "    scope: local:docs (primary source excludes this project folder; roots: docs)"
+                    .to_owned(),
             ]
         );
         let command = output

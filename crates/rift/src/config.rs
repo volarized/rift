@@ -357,12 +357,12 @@ fn grouped_recommendation_lines(
     lines
 }
 
-/// Retain scope guidance in each group, including groups with shared commands.
+/// Retain each scope's affected roots, including groups with shared commands.
 fn recommendation_scope_lines(members: &[&LspRecommendation]) -> Vec<StatusLine> {
     use rift_protocol::read::SearchScope;
 
     let mut lines = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut scopes: Vec<(&SearchScope, Vec<&str>)> = Vec::new();
     for member in members {
         let (LspRecommendationStatus::Missing { scope, .. }
         | LspRecommendationStatus::Available { scope, .. }
@@ -370,14 +370,23 @@ fn recommendation_scope_lines(members: &[&LspRecommendation]) -> Vec<StatusLine>
         else {
             continue;
         };
-        if !seen.insert(scope) {
-            continue;
+        if let Some((_, roots)) = scopes.iter_mut().find(|(value, _)| *value == scope) {
+            if !roots.contains(&member.root.as_str()) {
+                roots.push(&member.root);
+            }
+        } else {
+            scopes.push((scope, vec![&member.root]));
         }
+    }
+    for (scope, roots) in scopes {
+        let roots = roots.join(", ");
         let guidance = match scope {
             SearchScope::ProfileLocal { name } => {
-                format!("local:{name} (primary source excludes this project folder)")
+                format!(
+                    "local:{name} (primary source excludes this project folder; roots: {roots})"
+                )
             }
-            SearchScope::NamedLocal { name } => format!("local@{name}"),
+            SearchScope::NamedLocal { name } => format!("local@{name} (roots: {roots})"),
             _ => continue,
         };
         lines.push(StatusLine::bare().plain(format!("    scope: {guidance}")));

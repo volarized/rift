@@ -84,6 +84,53 @@ fn grouped_recommendations_snapshot() {
 }
 
 #[test]
+fn scope_lines_group_unique_roots_by_scope_enum() {
+    let mut items = Vec::new();
+    for (root, scope) in [
+        (
+            "app",
+            SearchScope::ProfileLocal {
+                name: "docs".to_owned(),
+            },
+        ),
+        (
+            "app",
+            SearchScope::ProfileLocal {
+                name: "docs".to_owned(),
+            },
+        ),
+        (
+            "docs",
+            SearchScope::NamedLocal {
+                name: "docs".to_owned(),
+            },
+        ),
+        (
+            "zeta",
+            SearchScope::ProfileLocal {
+                name: "docs".to_owned(),
+            },
+        ),
+    ] {
+        let mut item = fixture().items[0].clone();
+        item.root = root.to_owned();
+        let LspRecommendationStatus::Missing {
+            scope: item_scope, ..
+        } = &mut item.status
+        else {
+            panic!("fixture has a missing server");
+        };
+        *item_scope = scope;
+        items.push(item);
+    }
+    let members: Vec<_> = items.iter().collect();
+    assert_eq!(
+        rendered(&recommendation_scope_lines(&members), OutputStyle::plain()),
+        "    scope: local:docs (primary source excludes this project folder; roots: app, zeta)\n    scope: local@docs (roots: docs)\n"
+    );
+}
+
+#[test]
 fn identical_warnings_across_roots_are_printed_once() {
     let mut recommendations = fixture();
     for item in &mut recommendations.items {

@@ -139,8 +139,8 @@ fn recommendation_pipe_color_and_quiet_share_one_command_layout() -> TestResult 
             .filter(|line| line.trim_start().starts_with("scope:"))
             .collect::<Vec<_>>(),
         [
-            "    scope: local:docs (primary source excludes this project folder)",
-            "    scope: local:docs (primary source excludes this project folder)",
+            "    scope: local:docs (primary source excludes this project folder; roots: docs)",
+            "    scope: local:docs (primary source excludes this project folder; roots: docs)",
         ]
     );
     let quiet = rift(
