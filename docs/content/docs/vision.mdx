@@ -233,9 +233,6 @@ the store holds:
 - `everything` - the newest first-parent commits of the default branch, 100 by default, and worktree changes
 - `selective` - the releases you name by tag, such as `v1.*`, in version order
 
-The store fills at a bounded share of one core, and no request waits for it: while it fills, a
-read answers from what the store already holds.
-
 #### Symbol history
 
 <VersionBadge
