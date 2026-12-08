@@ -1,5 +1,6 @@
 //! Physical declarations of complete package ECMAScript modules.
 
+use rift_syntax::EcmaScriptExtension;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{SourceKind, SourceUnitId as CoreSourceUnitId};
@@ -32,6 +33,7 @@ impl Records {
         let authored = super::module::typescript::checked_javascript_module_paths(&namespace);
         let supplemental =
             self.retain_ecmascript_modules(owner, analyzed, semantics, limits, &authored)?;
+        self.retain_javascript_documented_types(analyzed, semantics, limits.edges_max());
         self.retain_javascript_callback_argument_properties(owner, analyzed, limits)?;
         if matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             let candidates = self.checked_local_export_module_candidates(analyzed, semantics);
@@ -76,6 +78,58 @@ impl Records {
             limits,
             &supplemental,
         )
+    }
+
+    /// Reads only the selected units' module adjacency; declaration edges are already retained.
+    fn retain_javascript_documented_types(
+        &mut self,
+        analyzed: &[AnalyzedFile],
+        semantics: &WorkspaceSemantics,
+        limit: usize,
+    ) {
+        let objects = self
+            .objects
+            .iter()
+            .filter_map(|row| row.fqdn.as_ref())
+            .collect::<BTreeSet<_>>();
+        let references = analyzed
+            .iter()
+            .filter(|file| {
+                rift_syntax::EcmaScriptLanguage::parse(&file.file.syntax().language().name)
+                    == Some(rift_syntax::EcmaScriptLanguage::JavaScript)
+            })
+            .filter_map(|file| Some((file, semantics.edges().edge_module(file.placement.unit())?)))
+            .filter(|(_, module)| objects.contains(module))
+            .flat_map(|(file, module)| {
+                semantics
+                    .edges()
+                    .outgoing(module)
+                    .iter()
+                    .filter(move |edge| {
+                        edge.kind() == EdgeKind::HasType
+                            && edge.occurrence().unit() == file.placement.unit()
+                    })
+            })
+            .collect::<Vec<_>>();
+        let mut written = self
+            .edges
+            .iter()
+            .map(documented_type_edge_key)
+            .collect::<BTreeSet<_>>();
+        for edge in references {
+            let row = edge.to_protocol();
+            if !written.insert(documented_type_edge_key(&row)) {
+                continue;
+            }
+            if self.edges.len() >= limit {
+                self.warn(truncation(
+                    "edges",
+                    u64::try_from(limit).unwrap_or(u64::MAX),
+                ));
+                return;
+            }
+            self.edges.push(row);
+        }
     }
 
     fn retain_supplemental_ecmascript_modules(
@@ -815,7 +869,7 @@ fn commonjs_expression_entries<'file>(
         let path = file.file.path().as_str();
         let proven = syntax.language().name == "javascript"
             && !path.contains('/')
-            && matches!(path.rsplit_once('.'), Some((_, "js")))
+            && path.ends_with(EcmaScriptExtension::Js.as_str())
             && syntax.declaration_syntax_complete()
             && complete.contains(file.placement.unit().to_string().as_str())
             && module.matches_namespace(owner)
@@ -870,7 +924,7 @@ fn checked_relative_require_sources<'file, 'edge>(
         let source_complete =
             existing.is_some_and(|surface| surface.as_deref() == Some(physical.as_str()));
         let complete_source = syntax.language().name == "javascript"
-            && matches!(path.rsplit_once('.'), Some((_, "js")))
+            && path.ends_with(EcmaScriptExtension::Js.as_str())
             && syntax.declaration_syntax_complete()
             && (existing.is_none() || source_complete)
             && complete.contains(physical.as_str())
@@ -978,8 +1032,18 @@ fn file_module_candidates<'file>(
             continue;
         };
         let explicit = matches!(
-            (language, path.rsplit_once('.')),
-            ("javascript", Some((_, "mjs" | "cjs"))) | ("typescript", Some((_, "mts" | "cts")))
+            (
+                language,
+                path.rfind('.')
+                    .and_then(|dot| EcmaScriptExtension::parse(&path[dot..]))
+            ),
+            (
+                "javascript",
+                Some(EcmaScriptExtension::Mjs | EcmaScriptExtension::Cjs)
+            ) | (
+                "typescript",
+                Some(EcmaScriptExtension::Mts | EcmaScriptExtension::Cts)
+            )
         );
         let previous = explicit || javascript_module_source(owner, file);
         let written = matches!(language, "javascript" | "typescript")
@@ -1055,4 +1119,99 @@ fn commonjs_module_source_units(semantics: &WorkspaceSemantics) -> BTreeSet<&Cor
         })
         .map(|edge| edge.occurrence().unit())
         .collect()
+}
+
+/// The identity used when retaining a documentation type edge already read by a provider.
+fn documented_type_edge_key(
+    row: &rift_protocol::index::StoredEdge,
+) -> (
+    SymbolFqdn,
+    SymbolFqdn,
+    rift_protocol::read::ExactKind,
+    Option<rift_protocol::read::SourceUnitSpan>,
+) {
+    (
+        row.from.clone(),
+        row.to.clone(),
+        row.kind.clone(),
+        row.occurrence.clone(),
+    )
+}
+
+#[cfg(test)]
+mod documented_type_tests {
+    use super::*;
+    use rift_protocol::read::{EdgeDerivation, EdgeProvider};
+
+    #[test]
+    fn documented_type_retention_joins_provider_rows() {
+        let analysis = super::super::fixture::package_result_with_metadata(
+            rift_syntax::ShippedLanguage::JavaScript,
+            vec![("index.js", "/** @type {import('x').T} */\nexports.value = function() {};\n")],
+            None,
+            Some(("package.json", r#"{"name":"beacon","version":"1.0.0","main":"index.js","type":"commonjs","dependencies":{"x":"1.0.0"}}"#)),
+        ).expect("JavaScript package");
+        let (publication, files, semantics, _) = analysis.into_parts();
+        let candidates = files
+            .iter()
+            .filter_map(|file| semantics.edges().edge_module(file.placement.unit()))
+            .flat_map(|module| {
+                semantics
+                    .edges()
+                    .outgoing(module)
+                    .iter()
+                    .filter(|edge| edge.kind() == EdgeKind::HasType)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(candidates.len(), 1);
+        let expected = candidates[0].to_protocol();
+        let mut provider_row = expected.clone();
+        provider_row.provider = EdgeProvider::Lsp;
+        provider_row.derivation = EdgeDerivation::Heuristic;
+        provider_row.confidence = Some(0.5);
+        let mut records = Records {
+            objects: publication.objects,
+            ..Records::default()
+        };
+        records.retain_javascript_documented_types(&files, &semantics, 2);
+        assert_eq!(records.edges.as_slice(), std::slice::from_ref(&expected));
+        records.edges[0] = provider_row.clone();
+        records.retain_javascript_documented_types(&files, &semantics, 2);
+        assert_eq!(records.edges, [provider_row]);
+        assert_eq!(
+            documented_type_edge_key(&records.edges[0]),
+            documented_type_edge_key(&expected)
+        );
+    }
+
+    #[test]
+    fn documented_type_edge_identity_joins_provider_metadata() {
+        let first: rift_protocol::index::StoredEdge = serde_json::from_value(serde_json::json!({
+            "from": "rift://symbol/local/~/javascript/@file/main.js",
+            "to": "rift://symbol/npm/x/~/javascript/x#Foo",
+            "kind": "has_type", "kinds": ["has_type"],
+            "occurrence": {"unit": "rift://source/project/main.js", "range": {"start": 10, "end": 13}},
+            "provider": "static", "derivation": "resolution"
+        })).expect("type edge");
+        let mut second = first.clone();
+        second.provider = EdgeProvider::Lsp;
+        second.derivation = EdgeDerivation::Heuristic;
+        second.confidence = Some(0.5);
+        assert_eq!(
+            documented_type_edge_key(&first),
+            documented_type_edge_key(&second)
+        );
+        let mut written = BTreeSet::from([documented_type_edge_key(&first)]);
+        written.insert(documented_type_edge_key(&second));
+        assert_eq!(written.len(), 1);
+        second.occurrence.as_mut().expect("site").range.start += 1;
+        written.insert(documented_type_edge_key(&second));
+        second.to = first.from.clone();
+        written.insert(documented_type_edge_key(&second));
+        second.from = first.to.clone();
+        written.insert(documented_type_edge_key(&second));
+        second.kind = rift_protocol::read::ExactKind("reads".to_owned());
+        written.insert(documented_type_edge_key(&second));
+        assert_eq!(written.len(), 5);
+    }
 }

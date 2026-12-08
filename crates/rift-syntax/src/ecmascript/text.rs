@@ -69,6 +69,7 @@ text_enum! {
         Cjs => ".cjs",
         Json => ".json",
         Node => ".node",
+        Wasm => ".wasm",
     }
 }
 
@@ -97,6 +98,7 @@ text_enum! {
     /// ECMAScript keywords and recognized language terms.
     EcmaScriptKeyword, ecmascript_keywords_round_trip {
         For => "for",
+        Function => "function",
         Export => "export",
         Namespace => "namespace",
         Never => "never",
@@ -129,6 +131,8 @@ text_enum! {
         Constructor => "constructor",
         FunctionType => "Function",
         ArrayType => "Array",
+        Promise => "Promise",
+        Error => "Error",
         ReadonlyArray => "ReadonlyArray",
         Partial => "Partial",
         Readonly => "Readonly",
@@ -322,6 +326,8 @@ text_enum! {
     /// `JSDoc` tags interpreted by static resolution.
     EcmaScriptDocTag, ecmascript_doc_tags_round_trip {
         Typedef => "typedef",
+        Template => "template",
+        Callback => "callback",
         Type => "type",
         Param => "param",
         Arg => "arg",

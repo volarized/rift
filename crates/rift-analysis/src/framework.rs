@@ -7,7 +7,9 @@ use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::{SyntaxFrameworkConfiguration, TailwindVersion};
 use rift_protocol::read::{ReadWarning, SourceUnitId, SyntaxFramework};
-use rift_syntax::{AngularTemplate, ByteRange, SyntaxDocument, SyntaxLimits, SyntaxSource};
+use rift_syntax::{
+    AngularTemplate, ByteRange, EcmaScriptExtension, SyntaxDocument, SyntaxLimits, SyntaxSource,
+};
 
 use crate::analyzer::module::typescript::PACKAGE_MANIFEST;
 use crate::{PackageSource, PathMatcher};
@@ -722,10 +724,19 @@ fn stylesheet_evidence(
     text: &str,
     document: Option<&SyntaxDocument>,
 ) -> (bool, bool) {
-    let mut v3 = matches!(
-        file_name(path),
-        "tailwind.config.js" | "tailwind.config.cjs" | "tailwind.config.mjs" | "tailwind.config.ts"
-    );
+    let mut v3 = file_name(path)
+        .strip_prefix("tailwind.config")
+        .is_some_and(|suffix| {
+            matches!(
+                EcmaScriptExtension::parse(suffix),
+                Some(
+                    EcmaScriptExtension::Js
+                        | EcmaScriptExtension::Cjs
+                        | EcmaScriptExtension::Mjs
+                        | EcmaScriptExtension::Ts
+                )
+            )
+        });
     let mut v4 = false;
     if let Some(document) = document {
         for syntax_element in document.syntax_elements() {

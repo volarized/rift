@@ -21,6 +21,7 @@ mod initializer_argument_properties;
 mod initializers;
 mod inline_import_types;
 mod internal_modules;
+mod jsdoc_types;
 mod mixed_shorthand;
 mod module_imports;
 mod namespace_var_scope;

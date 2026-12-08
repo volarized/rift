@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProviderSymbolId;
 use rift_protocol::read::{ProjectPath, TextRange};
-use rift_syntax::SyntaxSymbol;
+use rift_syntax::{EcmaScriptExtension, SyntaxSymbol};
 
 use super::AnalyzedFile;
 
@@ -18,11 +18,18 @@ use super::AnalyzedFile;
 /// an exact build (`index.d.mts` with `index.mjs`) claims its file first. A `.d.ts` beside
 /// no `.js` then pairs with its `.mjs`, then its `.cjs`: a package shipping an ESM build
 /// beside a bundled one declares its names in the ESM build.
-const STUB_IMPLEMENTATIONS: [(&str, &[&str]); 4] = [
-    (".pyi", &[".py"]),
-    (".d.ts", &[".js", ".mjs", ".cjs"]),
-    (".d.mts", &[".mjs"]),
-    (".d.cts", &[".cjs"]),
+/// These are publication associations, not TypeScript or Node loader probe orders.
+const STUB_IMPLEMENTATIONS: [(EcmaScriptExtension, &[EcmaScriptExtension]); 3] = [
+    (
+        EcmaScriptExtension::Dts,
+        &[
+            EcmaScriptExtension::Js,
+            EcmaScriptExtension::Mjs,
+            EcmaScriptExtension::Cjs,
+        ],
+    ),
+    (EcmaScriptExtension::Dmts, &[EcmaScriptExtension::Mjs]),
+    (EcmaScriptExtension::Dcts, &[EcmaScriptExtension::Cjs]),
 ];
 
 /// The most implementation candidates one stub suffix names.
@@ -151,33 +158,51 @@ pub(super) fn module_pairs<'path>(paths: impl Iterator<Item = &'path str>) -> Ve
     pairs
 }
 
+/// The language-specific implementation suffixes associated with a stub.
+enum ImplementationCandidates {
+    Python,
+    EcmaScript(&'static [EcmaScriptExtension]),
+}
+
 /// One stub path: where it sits among the analyzed files, its path without the stub
 /// suffix, and the implementation suffixes it pairs with.
 struct StubPath<'path> {
     position: usize,
     stem: &'path str,
-    candidates: &'static [&'static str],
+    candidates: ImplementationCandidates,
 }
 
 impl<'path> StubPath<'path> {
     /// The stub `path` is, when its suffix is one a stub carries.
     fn of(path: &'path str, position: usize) -> Option<Self> {
+        if let Some(stem) = path.strip_suffix(".pyi") {
+            return Some(Self {
+                position,
+                stem,
+                candidates: ImplementationCandidates::Python,
+            });
+        }
         STUB_IMPLEMENTATIONS
             .iter()
             .find_map(|(suffix, candidates)| {
-                path.strip_suffix(suffix).map(|stem| (stem, *candidates))
+                path.strip_suffix(suffix.as_str())
+                    .map(|stem| (stem, *candidates))
             })
             .map(|(stem, candidates)| Self {
                 position,
                 stem,
-                candidates,
+                candidates: ImplementationCandidates::EcmaScript(candidates),
             })
     }
 
     /// The position of this stub's implementation candidate of `rank`, when the package
     /// holds it.
     fn candidate(&self, rank: usize, positions: &BTreeMap<&str, usize>) -> Option<usize> {
-        let suffix = self.candidates.get(rank)?;
+        let suffix = match self.candidates {
+            ImplementationCandidates::EcmaScript(candidates) => candidates.get(rank)?.as_str(),
+            ImplementationCandidates::Python if rank == 0 => ".py",
+            ImplementationCandidates::Python => return None,
+        };
         positions
             .get(format!("{}{suffix}", self.stem).as_str())
             .copied()

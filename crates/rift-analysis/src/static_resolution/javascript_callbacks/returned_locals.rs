@@ -35,15 +35,16 @@ impl SourceTree {
         if !file.document.facts.declaration_syntax_complete() || !work.charge() {
             return None;
         }
-        let document = registry::provider_for_extension("js")?
-            .analyze(
-                SyntaxSource {
-                    path: file.document.path,
-                    text: file.document.source,
-                },
-                file.document.facts.syntax_limits()?,
-            )
-            .ok()?;
+        let document =
+            registry::provider_for_extension(&rift_syntax::EcmaScriptExtension::Js.as_str()[1..])?
+                .analyze(
+                    SyntaxSource {
+                        path: file.document.path,
+                        text: file.document.source,
+                    },
+                    file.document.facts.syntax_limits()?,
+                )
+                .ok()?;
         if document.has_errors() {
             return None;
         }

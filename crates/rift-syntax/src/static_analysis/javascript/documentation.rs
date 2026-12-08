@@ -1,12 +1,8 @@
 //! Types written in JavaScript documentation comments.
 //!
-//! A `/** ... */` comment written right before a function states the types of the
-//! function's parameters (`@param {Type} name`) and of its result (`@returns {Type}`). A
-//! top-level `@typedef {import("./module").Name} Alias` names a type another module
-//! exports. Only a single named type is read: a union with `null` or `undefined`, an
-//! optional mark and parentheses around it are allowed; arrays, generics, object types
-//! and every other form type nothing. TypeScript reads annotations instead, so the rule
-//! holds for the JavaScript grammar only.
+//! Type names in `@param`, `@type`, `@returns` and `@typedef` bodies are reference
+//! sites in the type namespace. Simple documented parameter, value and return types
+//! also supply receiver inference; a top-level imported typedef binds its alias.
 
 use crate::EcmaScriptNodeKind;
 use crate::EcmaScriptToken;
@@ -15,7 +11,7 @@ use crate::{EcmaScriptDocTag, EcmaScriptKeyword};
 use rift_error::RiftError;
 use tree_sitter::Node;
 
-use super::super::{StaticBindingKind, StaticDeclaredReturn, StaticFactsParts};
+use super::super::{StaticBindingKind, StaticDeclaredReturn, StaticFactsParts, StaticReference};
 use super::{Kinds, byte_range};
 use crate::ByteRange;
 use crate::extract::Visited;
@@ -24,16 +20,18 @@ use crate::extract::Visited;
 const TAGS_MAX: usize = 64;
 
 /// The documentation comment last seen, waiting for the function written after it.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(in crate::static_analysis) struct Documentation {
     pending: Option<ByteRange>,
+    parser: Option<tree_sitter::Parser>,
 }
 
 /// One tag that types a value: the tag's kind, the named type and the written name.
 struct Tag<'text> {
-    kind: &'text str,
+    kind: EcmaScriptDocTag,
     written: Option<ByteRange>,
     name: Option<&'text str>,
+    name_after: u64,
 }
 
 impl Kinds {
@@ -57,34 +55,67 @@ impl Kinds {
             return Ok(());
         };
         documentation.pending = Some(range);
-        // A type import declared at the top level is visible in the whole module.
-        let Some(program) = visited
+        let program = visited
             .parent()
             .map(Visited::syntax_element)
-            .filter(|parent| parent.kind_id() == self.scopes[0])
-        else {
-            return Ok(());
-        };
-        for tag in
-            tags(text, range.start).filter(|tag| tag.kind == EcmaScriptDocTag::Typedef.as_str())
-        {
-            let Some((module, export)) =
-                tag.written.and_then(|written| type_import(source, written))
-            else {
-                continue;
+            .filter(|parent| parent.kind_id() == self.scopes[0]);
+        let template_scope = tags(text, range.start)
+            .any(|tag| tag.kind == EcmaScriptDocTag::Template)
+            .then(|| template_scope(comment, text, range))
+            .transpose()?;
+        for tag in tags(text, range.start) {
+            let scope = match tag.kind {
+                EcmaScriptDocTag::Template => template_scope,
+                EcmaScriptDocTag::Typedef | EcmaScriptDocTag::Callback => {
+                    program.map(byte_range).transpose()?
+                }
+                _ => None,
             };
-            let Some(alias) = tag
-                .name
-                .and_then(|name| name_range(source, range, name, written_end(&tag)))
-            else {
-                continue;
-            };
-            facts.bindings.push(super::super::StaticBinding {
-                name: alias,
-                scope: byte_range(program)?,
-                available_from: byte_range(program)?.start,
-                kind: StaticBindingKind::JavaScriptTypeImport { module, export },
-            });
+            if let Some(scope) = scope {
+                for name in tag
+                    .name
+                    .into_iter()
+                    .flat_map(|names| names.split(','))
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                {
+                    if let Some(name) = name_range(source, range, name, tag.name_after) {
+                        facts.bindings.push(super::super::StaticBinding {
+                            name,
+                            scope,
+                            available_from: scope.start,
+                            kind: if tag.kind == EcmaScriptDocTag::Typedef {
+                                tag.written
+                                    .and_then(|written| type_import(source, written))
+                                    .map_or(
+                                        StaticBindingKind::JavaScriptTypeDeclaration,
+                                        |(module, export)| {
+                                            StaticBindingKind::JavaScriptTypeImport {
+                                                module,
+                                                export,
+                                            }
+                                        },
+                                    )
+                            } else {
+                                StaticBindingKind::JavaScriptTypeDeclaration
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        if documentation.parser.is_none() {
+            documentation.parser = Some(crate::ecmascript::documented_type_parser()?);
+        }
+        for tag in tags(text, range.start) {
+            if let Some(written) = tag.written {
+                record_type_references(
+                    source,
+                    written,
+                    documentation.parser.as_mut().expect("documentation parser"),
+                    facts,
+                )?;
+            }
         }
         Ok(())
     }
@@ -129,9 +160,7 @@ impl Kinds {
         if let Some(name) = typed {
             // A value takes the comment only when it carries a `@type` tag; a function
             // written as the value keeps the comment otherwise.
-            let mut written = tags
-                .iter()
-                .filter(|tag| tag.kind == EcmaScriptDocTag::Type.as_str());
+            let mut written = tags.iter().filter(|tag| tag.kind == EcmaScriptDocTag::Type);
             let Some(tag) = written.next() else {
                 return Ok(());
             };
@@ -148,12 +177,8 @@ impl Kinds {
         for (name, range) in &parameters {
             let mut written = tags.iter().filter(|tag| {
                 matches!(
-                    EcmaScriptDocTag::parse(tag.kind),
-                    Some(
-                        EcmaScriptDocTag::Param
-                            | EcmaScriptDocTag::Arg
-                            | EcmaScriptDocTag::Argument
-                    )
+                    tag.kind,
+                    EcmaScriptDocTag::Param | EcmaScriptDocTag::Arg | EcmaScriptDocTag::Argument
                 ) && tag.name == Some(*name)
             });
             if let (Some(tag), None) = (written.next(), written.next())
@@ -164,8 +189,8 @@ impl Kinds {
         }
         let mut returns = tags.iter().filter(|tag| {
             matches!(
-                EcmaScriptDocTag::parse(tag.kind),
-                Some(EcmaScriptDocTag::Returns | EcmaScriptDocTag::Return)
+                tag.kind,
+                EcmaScriptDocTag::Returns | EcmaScriptDocTag::Return
             )
         });
         if let (Some(tag), None) = (returns.next(), returns.next())
@@ -244,6 +269,107 @@ impl Kinds {
         }
         names
     }
+}
+
+/// A type alias owns its templates; other templates include the following declaration when present.
+fn template_scope(comment: Node<'_>, text: &str, range: ByteRange) -> Result<ByteRange, RiftError> {
+    if tags(text, range.start).any(|tag| {
+        matches!(
+            tag.kind,
+            EcmaScriptDocTag::Typedef | EcmaScriptDocTag::Callback
+        )
+    }) {
+        return Ok(range);
+    }
+    Ok(comment
+        .next_named_sibling()
+        .filter(|next| {
+            matches!(
+                EcmaScriptNodeKind::parse(next.kind()),
+                Some(
+                    EcmaScriptNodeKind::FunctionDeclaration
+                        | EcmaScriptNodeKind::GeneratorFunctionDeclaration
+                        | EcmaScriptNodeKind::ClassDeclaration
+                        | EcmaScriptNodeKind::MethodDefinition
+                        | EcmaScriptNodeKind::LexicalDeclaration
+                        | EcmaScriptNodeKind::VariableDeclaration
+                        | EcmaScriptNodeKind::ExportStatement
+                        | EcmaScriptNodeKind::ExpressionStatement
+                )
+            )
+        })
+        .map(|next| {
+            byte_range(next).map(|next| ByteRange {
+                start: range.start,
+                end: next.end,
+            })
+        })
+        .transpose()?
+        .unwrap_or(range))
+}
+
+/// Reads type names with the TypeScript grammar, retaining the comment's byte ranges.
+/// Import qualifiers receive a binding visible only at that written qualifier, so
+/// another name in the same expression still uses the file's own bindings.
+fn record_type_references(
+    source: &str,
+    written: ByteRange,
+    parser: &mut tree_sitter::Parser,
+    facts: &mut StaticFactsParts,
+) -> Result<(), RiftError> {
+    const PREFIX: &str = "type _ = ";
+    let Some(text) = range_text(source, written) else {
+        return Ok(());
+    };
+    let comparison = format!("{PREFIX}{text};");
+    let Some((tree, imports)) = crate::ecmascript::parse_documented_type(parser, &comparison)
+    else {
+        return Ok(());
+    };
+    facts.javascript_documented_types.push(written);
+    let original_range = |range: ByteRange| -> Option<ByteRange> {
+        let start = range.start.checked_sub(u64::try_from(PREFIX.len()).ok()?)?;
+        let end = range.end.checked_sub(u64::try_from(PREFIX.len()).ok()?)?;
+        (end <= written.end - written.start).then_some(ByteRange {
+            start: written.start.checked_add(start)?,
+            end: written.start.checked_add(end)?,
+        })
+    };
+    for (module, export) in imports {
+        if let Some((module, export)) = original_range(module).zip(original_range(export)) {
+            facts.bindings.push(super::super::StaticBinding {
+                name: export,
+                scope: export,
+                available_from: export.start,
+                kind: StaticBindingKind::JavaScriptTypeImport { module, export },
+            });
+        }
+    }
+    let kinds = super::edge_typescript_kinds(crate::TypeScriptDialect::TypeScript);
+    let mut pending = vec![tree.root_node()];
+    let mut cursor = tree.walk();
+    while let Some(element) = pending.pop() {
+        let id = element.kind_id();
+        if (kinds.type_identifier == Some(id) || kinds.nested_type == Some(id))
+            && let Some(target) = original_range(byte_range(element)?)
+        {
+            let declared = element.parent().is_some_and(|parent| {
+                parent.child_by_field_id(kinds.name) == Some(element)
+                    && (kinds.type_parameter == Some(parent.kind_id())
+                        || kinds.infer == Some(parent.kind_id()))
+            });
+            if !declared {
+                facts.references.push(StaticReference {
+                    target,
+                    role: rift_core::ReferenceRole::Type,
+                });
+            }
+            // A qualified type is one site, as in TypeScript annotations.
+            continue;
+        }
+        crate::extract::push_named_children(&mut pending, &mut cursor, element, |child| child);
+    }
+    Ok(())
 }
 
 /// Whether only spaces, names, line comments, `.`, `=` and `:` stand between `from` and
@@ -326,10 +452,6 @@ fn range_text(source: &str, range: ByteRange) -> Option<&str> {
     source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
 }
 
-fn written_end(tag: &Tag<'_>) -> u64 {
-    tag.written.map_or(0, |written| written.end)
-}
-
 /// The range of `name` written after `after` inside the comment.
 fn name_range(source: &str, comment: ByteRange, name: &str, after: u64) -> Option<ByteRange> {
     let from = usize::try_from(after.max(comment.start)).ok()?;
@@ -353,11 +475,25 @@ fn tags(text: &str, start: u64) -> impl Iterator<Item = Tag<'_>> {
             let tag_length = rest
                 .find(|character: char| !character.is_ascii_alphabetic())
                 .unwrap_or(rest.len());
-            let tag = &rest[..tag_length];
+            let tag = EcmaScriptDocTag::parse(&rest[..tag_length])?;
             let after_tag = &rest[tag_length..];
             let open = after_tag.len() - after_tag.trim_start().len();
             if !after_tag[open..].starts_with('{') {
-                return None;
+                if !matches!(tag, EcmaScriptDocTag::Template | EcmaScriptDocTag::Callback) {
+                    return None;
+                }
+                let after = after_tag.trim_start();
+                let name = if let Some(optional) = after.strip_prefix('[') {
+                    optional[..optional.find(']')?].split('=').next()?.trim()
+                } else {
+                    &after[..declaration_names_length(after)]
+                };
+                return Some(Tag {
+                    kind: tag,
+                    written: None,
+                    name_after: start.checked_add(u64::try_from(at + 1 + tag_length).ok()?)?,
+                    name: Some(name).filter(|name| !name.is_empty()),
+                });
             }
             let body_start = at + 1 + tag_length + open + 1;
             let mut depth = 1_u32;
@@ -397,8 +533,32 @@ fn tags(text: &str, start: u64) -> impl Iterator<Item = Tag<'_>> {
                 kind: tag,
                 written,
                 name,
+                name_after: start.checked_add(u64::try_from(close + 1).ok()?)?,
             })
         })
+}
+
+/// The comma-separated names of a template declaration, allowing spaces after commas.
+fn declaration_names_length(text: &str) -> usize {
+    let mut end = 0;
+    loop {
+        let rest = &text[end..];
+        let leading = rest.len() - rest.trim_start().len();
+        let name = &rest[leading..];
+        let length = name
+            .find(|c: char| !(c.is_alphanumeric() || "_$".contains(c)))
+            .unwrap_or(name.len());
+        if length == 0 {
+            return end;
+        }
+        end += leading + length;
+        let rest = &text[end..];
+        let leading = rest.len() - rest.trim_start().len();
+        if !rest[leading..].starts_with(',') {
+            return end;
+        }
+        end += leading + 1;
+    }
 }
 
 /// The single named type a written type states: one name, possibly in parentheses, with
@@ -440,7 +600,7 @@ fn named_type(source: &str, written: ByteRange) -> Option<ByteRange> {
 fn type_import(source: &str, written: ByteRange) -> Option<(ByteRange, ByteRange)> {
     let text = range_text(source, written)?;
     let leading = text.len() - text.trim_start().len();
-    let rest = text[leading..].strip_prefix(EcmaScriptNodeKind::Import.as_str())?;
+    let rest = text[leading..].strip_prefix(EcmaScriptKeyword::Import.as_str())?;
     let open = rest.find('(')?;
     if !rest[..open].trim().is_empty() {
         return None;
@@ -452,7 +612,12 @@ fn type_import(source: &str, written: ByteRange) -> Option<(ByteRange, ByteRange
         .next()
         .filter(|quote| matches!(quote, '"' | '\''))?;
     let module_length = quoted[1..].find(quote)?;
-    let module_at = leading + "import".len() + open + 1 + (inner.len() - quoted.len()) + 1;
+    let module_at = leading
+        + EcmaScriptKeyword::Import.as_str().len()
+        + open
+        + 1
+        + (inner.len() - quoted.len())
+        + 1;
     let after = &quoted[1 + module_length + 1..];
     let close = after.find(')')?;
     if !after[..close].trim().is_empty() {

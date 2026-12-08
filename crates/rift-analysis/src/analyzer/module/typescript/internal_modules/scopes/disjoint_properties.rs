@@ -184,7 +184,9 @@ impl<'source> FileScopes<'source> {
         let module = facts.has_javascript_module_statement();
         let commonjs = std::path::Path::new(file.path.as_str())
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("cjs"));
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case(&rift_syntax::EcmaScriptExtension::Cjs.as_str()[1..])
+            });
         if !restored.is_empty() && (module || commonjs) {
             let retained_anchors = anchors
                 .iter()

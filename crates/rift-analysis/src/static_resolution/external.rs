@@ -6,6 +6,7 @@
 //! standard-library names. A declaration identity requires a module boundary established by
 //! the import form, the runtime declaration inventory, or an admitted dependency publication.
 
+use rift_syntax::EcmaScriptExtension;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId};
@@ -54,7 +55,12 @@ const NPM_ALIAS_PREFIX: &str = "npm:";
 const NODE_SCHEME: &str = "node:";
 const NPM_INSTALL_DIRECTORY: &str = "node_modules";
 /// Suffixes of a package entry written in TypeScript.
-const TYPESCRIPT_SUFFIXES: [&str; 4] = [".ts", ".tsx", ".mts", ".cts"];
+const TYPESCRIPT_SUFFIXES: [EcmaScriptExtension; 4] = [
+    EcmaScriptExtension::Ts,
+    EcmaScriptExtension::Tsx,
+    EcmaScriptExtension::Mts,
+    EcmaScriptExtension::Cts,
+];
 
 /// One source occurrence whose target is owned by a dependency or a standard library.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -556,7 +562,7 @@ fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> Option<&
             serde_json::Value::String(path)
                 if TYPESCRIPT_SUFFIXES
                     .iter()
-                    .any(|suffix| path.ends_with(suffix)) =>
+                    .any(|suffix| path.ends_with(suffix.as_str())) =>
             {
                 return Some("typescript");
             }
@@ -964,7 +970,13 @@ impl<'source> Index<'source> {
             return None;
         }
         // A type a documentation comment imports names no value.
-        let value = |kind| !matches!(kind, StaticBindingKind::JavaScriptTypeImport { .. });
+        let value = |kind| {
+            !matches!(
+                kind,
+                StaticBindingKind::JavaScriptTypeImport { .. }
+                    | StaticBindingKind::JavaScriptTypeDeclaration
+            )
+        };
         let Binding::Found(binding) = file.binding(head, position, value, work) else {
             return None;
         };
@@ -999,15 +1011,20 @@ impl<'source> Index<'source> {
             return None;
         }
         let import @ (specifier, _) = match binding.kind {
+            StaticBindingKind::JavaScriptTypeDeclaration if tail.is_empty() => return Some(()),
             StaticBindingKind::JavaScriptTypeImport { module, export } => {
                 (file.text(module)?, Some(file.text(export)?))
             }
             StaticBindingKind::JavaScriptImport { .. }
-            | StaticBindingKind::JavaScriptEdgeNamespace { .. } => {
+            | StaticBindingKind::JavaScriptEdgeNamespace { .. }
+            | StaticBindingKind::JavaScriptRequire { .. } => {
                 self.javascript_binding_path(file, binding, work)?
             }
             _ => return None,
         };
+        if import.1.is_none() && tail.is_empty() {
+            return None;
+        }
         if !dependency_specifier(specifier) || specifier.ends_with('/') {
             return None;
         }

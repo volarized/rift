@@ -64,6 +64,224 @@ pub(crate) fn check(
     Ok(checked)
 }
 
+/// Creates the parser shared by all documentation types in one file visit.
+pub(crate) fn documented_type_parser() -> Result<Parser, RiftError> {
+    parser_for_ranges(&crate::TypeScriptDialect::TypeScript.grammar(), &[])
+}
+
+/// Parses a documentation type with the same byte-preserving import substitution
+/// used for TypeScript inline import qualifiers. Ranges refer to `text`.
+pub(crate) fn parse_documented_type(
+    parser: &mut Parser,
+    text: &str,
+) -> Option<(Tree, Vec<(ByteRange, ByteRange)>)> {
+    let imports = candidates(text, text.len(), |_| true)?;
+    let mut comparison = mask_candidates(text, &imports);
+    // JSDoc's nullable, non-nullable, optional and variadic wrappers carry their
+    // inner type. Preserve offsets while removing wrappers around the whole type.
+    let start = "type _ = ".len();
+    let end = comparison.len().checked_sub(1)?;
+    normalize_documented_type(&mut comparison[start..end]);
+    normalize_closure_types(&mut comparison[start..end]);
+    let tree = parser.parse(&comparison, None)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let imports = imports
+        .into_iter()
+        .filter_map(|candidate| {
+            let qualifier =
+                root.named_descendant_for_byte_range(candidate.qualifier, candidate.qualifier + 1)?;
+            if qualifier.start_byte() != candidate.qualifier
+                || !EcmaScriptNodeKind::TypeIdentifier.matches(qualifier.kind())
+            {
+                return None;
+            }
+            Some((
+                ByteRange {
+                    start: u64::try_from(candidate.module.start).ok()?,
+                    end: u64::try_from(candidate.module.end).ok()?,
+                },
+                crate::extract::byte_range(qualifier).ok()?,
+            ))
+        })
+        .collect();
+    Some((tree, imports))
+}
+
+fn normalize_documented_type(bytes: &mut [u8]) {
+    let mut start = 0;
+    let mut end = bytes.len();
+    loop {
+        while start < end && bytes[start].is_ascii_whitespace() {
+            start += 1;
+        }
+        while end > start && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if start == end {
+            break;
+        }
+        if matches!(bytes[start], b'?' | b'!') {
+            bytes[start] = b' ';
+            start += 1;
+        } else if bytes[start..end].starts_with(b"...") {
+            bytes[start..start + 3].fill(b' ');
+            start += 3;
+        } else if matches!(bytes[end - 1], b'=' | b'?' | b'!') {
+            bytes[end - 1] = b' ';
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Delimiters that distinguish object members from documentation type positions.
+enum TypeDelimiter {
+    Object,
+    Tuple,
+    TypeArguments,
+    Parenthesis { closure: bool },
+}
+
+/// Retains type-name offsets while making Closure generics and function types parseable.
+/// Function arguments become tuple elements and the return becomes a union member:
+/// `function(Foo): Bar` becomes `[        Foo]| Bar`. Only reference sites are read
+/// from this tree; it supplies no function shape or assignability facts.
+fn normalize_closure_types(bytes: &mut [u8]) {
+    let mut at = 0;
+    let mut delimiters = Vec::new();
+    let mut type_start = true;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\'' | b'"' | b'`' => {
+                type_start = false;
+                at = after_type_string(bytes, at);
+            }
+            b'.' if bytes.get(at + 1) == Some(&b'<') => {
+                bytes[at] = b' ';
+                at += 1;
+            }
+            b'.' if bytes.get(at + 1) == Some(&b'.') && bytes.get(at + 2) == Some(&b'.') => {
+                type_start = true;
+                at += 3;
+            }
+            b'{' | b'[' | b'<' => {
+                let delimiter = match bytes[at] {
+                    b'{' => TypeDelimiter::Object,
+                    b'[' => TypeDelimiter::Tuple,
+                    _ => TypeDelimiter::TypeArguments,
+                };
+                type_start = !matches!(delimiter, TypeDelimiter::Object);
+                delimiters.push(delimiter);
+                at += 1;
+            }
+            b'}' | b']' | b'>' => {
+                delimiters.pop();
+                type_start = false;
+                at += 1;
+            }
+            b',' | b';' => {
+                // Object separators introduce member names; tuple and generic commas introduce types.
+                type_start = !matches!(delimiters.last(), Some(TypeDelimiter::Object));
+                at += 1;
+            }
+            b':' | b'|' | b'&' | b'?' | b'!' => {
+                type_start = true;
+                at += 1;
+            }
+            b'=' if bytes.get(at + 1) == Some(&b'>') => {
+                type_start = true;
+                at += 2;
+            }
+            b'(' => {
+                delimiters.push(TypeDelimiter::Parenthesis { closure: false });
+                type_start = true;
+                at += 1;
+            }
+            b')' => {
+                if matches!(
+                    delimiters.pop(),
+                    Some(TypeDelimiter::Parenthesis { closure: true })
+                ) {
+                    bytes[at] = b']';
+                    let mut after = at + 1;
+                    while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+                        after += 1;
+                    }
+                    if bytes.get(after) == Some(&b':') {
+                        bytes[after] = b'|';
+                    }
+                }
+                type_start = false;
+                at += 1;
+            }
+            byte if byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$') || byte >= 128 => {
+                let start = at;
+                at += 1;
+                while bytes.get(at).is_some_and(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || *byte >= 128
+                }) {
+                    at += 1;
+                }
+                if type_start
+                    && std::str::from_utf8(&bytes[start..at])
+                        .is_ok_and(|word| EcmaScriptKeyword::Function.matches(word))
+                {
+                    let mut open = at;
+                    while bytes.get(open).is_some_and(u8::is_ascii_whitespace) {
+                        open += 1;
+                    }
+                    if bytes.get(open) == Some(&b'(') {
+                        bytes[start..=open].fill(b' ');
+                        bytes[start] = b'[';
+                        delimiters.push(TypeDelimiter::Parenthesis { closure: true });
+                        at = open + 1;
+                        continue;
+                    }
+                }
+                type_start = false;
+            }
+            byte if byte.is_ascii_whitespace() => at += 1,
+            _ => {
+                type_start = false;
+                at += 1;
+            }
+        }
+    }
+}
+
+/// Skips a quoted type literal without interpreting its contents as type syntax.
+fn after_type_string(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut at = start + 1;
+    while at < bytes.len() {
+        if bytes[at] == b'\\' {
+            at = (at + 2).min(bytes.len());
+        } else if bytes[at] == quote {
+            return at + 1;
+        } else {
+            at += 1;
+        }
+    }
+    at
+}
+
+fn mask_candidates(text: &str, candidates: &[Candidate]) -> Vec<u8> {
+    let mut comparison = text.as_bytes().to_vec();
+    for candidate in candidates {
+        // Keep newlines and byte offsets; the comparison tree contributes no other facts.
+        for byte in &mut comparison[candidate.prefix.clone()] {
+            if !matches!(*byte, b'\n' | b'\r') {
+                *byte = b' ';
+            }
+        }
+    }
+    comparison
+}
+
 fn bounded_candidates(
     source: SyntaxSource<'_>,
     limits: SyntaxLimits,
@@ -90,15 +308,7 @@ fn comparison_tree(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let mut comparison = source.text.as_bytes().to_vec();
-    for candidate in &candidates {
-        // Keep newlines and byte offsets; the comparison tree contributes no other facts.
-        for byte in &mut comparison[candidate.prefix.clone()] {
-            if !matches!(*byte, b'\n' | b'\r') {
-                *byte = b' ';
-            }
-        }
-    }
+    let comparison = mask_candidates(source.text, &candidates);
     let tree = parser
         .parse(&comparison, None)
         .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
