@@ -453,6 +453,7 @@ fn index_supervisor_context(
         blocking: blocking.clone(),
         population: Some(population.clone()),
         lexical: Some(lexical.clone()),
+        context_reader: crate::validation::workspace_context_reader(),
     }
 }
 

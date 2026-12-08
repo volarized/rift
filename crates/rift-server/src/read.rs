@@ -60,10 +60,22 @@ pub struct ReadServiceBuild<'a> {
     pub content_cache: Option<&'a WorkspaceContentCache>,
 }
 
+/// Whether a snapshot's dependency context is the one read for its file set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencyContextState {
+    /// The context was read for the file set this snapshot serves.
+    Known,
+    /// The read of the context is still under way: the snapshot serves the context it
+    /// holds until a later snapshot shares its index with the context that read answers.
+    Pending,
+}
+
 /// Immutable direct-filesystem workspace read service.
 #[derive(Debug)]
 pub struct ReadService {
-    index: WorkspaceIndex,
+    /// The index this snapshot answers from, shared with every snapshot that differs
+    /// from it in dependency context alone.
+    index: Arc<WorkspaceIndex>,
     revisions: CapturedRevisions,
     /// The resolved commit this service serves, or null for the current tree.
     revision: Option<RevisionId>,
@@ -78,6 +90,8 @@ pub struct ReadService {
     /// those files and shared across incremental rebuilds until one of them changes.
     /// Empty for a revision snapshot, which has no working tree to read.
     context: Arc<DependencyContext>,
+    /// Whether `context` is the one read for this snapshot's file set.
+    context_state: DependencyContextState,
     /// The accepted `[dependencies]` table: the configured packages, and whether the
     /// standard library version probes run.
     dependency_configuration: DependenciesConfiguration,
@@ -227,12 +241,13 @@ impl ReadService {
             span.record("tree_revision", revisions.wire_tree_revision());
             span.record("outcome", "ok");
             Ok(Self {
-                index,
+                index: Arc::new(index),
                 revisions,
                 revision: None,
                 history,
                 source_policy: Some(Arc::new(source_policy)),
                 context,
+                context_state: DependencyContextState::Known,
                 dependency_configuration: dependencies,
                 stored_history: OnceLock::new(),
             })
@@ -254,15 +269,47 @@ impl ReadService {
     ) -> Self {
         let revisions = captured_revisions(&index);
         Self {
-            index,
+            index: Arc::new(index),
             revisions,
             revision: None,
             history,
             source_policy,
             context,
+            context_state: DependencyContextState::Known,
             dependency_configuration: dependencies,
             stored_history: OnceLock::new(),
         }
+    }
+
+    /// The same snapshot with its dependency context marked as still being read.
+    #[must_use]
+    pub fn awaiting_dependency_context(mut self) -> Self {
+        self.context_state = DependencyContextState::Pending;
+        self
+    }
+
+    /// A snapshot over the same index with `context` as its known dependency context.
+    ///
+    /// The index is shared, not rebuilt: no file is read and no row is built again.
+    #[must_use]
+    pub fn with_dependency_context(&self, context: Arc<DependencyContext>) -> Self {
+        Self {
+            index: Arc::clone(&self.index),
+            revisions: self.revisions.clone(),
+            revision: self.revision.clone(),
+            history: self.history.clone(),
+            source_policy: self.source_policy.clone(),
+            context,
+            context_state: DependencyContextState::Known,
+            dependency_configuration: self.dependency_configuration.clone(),
+            stored_history: self.carried_history(),
+        }
+    }
+
+    /// Whether this snapshot's dependency context is known or still being read.
+    #[must_use]
+    pub const fn dependency_context_state(&self) -> DependencyContextState {
+        self.context_state
     }
 
     /// Reads dependency context through one compiled source policy, checking `cancelled`
@@ -293,7 +340,7 @@ impl ReadService {
 
     /// Effective bounds this index was built under.
     #[must_use]
-    pub const fn workspace_limits(&self) -> WorkspaceIndexLimits {
+    pub fn workspace_limits(&self) -> WorkspaceIndexLimits {
         self.index.limits()
     }
 
@@ -478,7 +525,7 @@ impl ReadService {
 
     /// The index this snapshot reads, which request-time captures compare the tree with.
     #[must_use]
-    pub const fn workspace_index(&self) -> &WorkspaceIndex {
+    pub fn workspace_index(&self) -> &WorkspaceIndex {
         &self.index
     }
 
@@ -584,12 +631,13 @@ impl ReadService {
             span.record("tree_revision", revisions.wire_tree_revision());
             span.record("outcome", "ok");
             Ok(Self {
-                index,
+                index: Arc::new(index),
                 revisions,
                 revision: self.revision.clone(),
                 history: self.history.clone(),
                 source_policy: Some(Arc::new(source_policy)),
                 context,
+                context_state: DependencyContextState::Known,
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
             })
@@ -641,16 +689,22 @@ impl ReadService {
                 })?;
             let revisions = captured_revisions(&index);
             let context = self.context_after(source_policy, changes, &index, cancelled)?;
+            let context_state = if Arc::ptr_eq(&context, &self.context) {
+                self.context_state
+            } else {
+                DependencyContextState::Known
+            };
             span.record("files_count", index.file_count());
             span.record("tree_revision", revisions.wire_tree_revision());
             span.record("outcome", "ok");
             Ok(Self {
-                index,
+                index: Arc::new(index),
                 revisions,
                 revision: self.revision.clone(),
                 history: self.history.clone(),
                 source_policy: self.source_policy.clone(),
                 context,
+                context_state,
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
             })
@@ -857,19 +911,20 @@ impl ReadService {
         )?;
         let revisions = captured_revisions(&index);
         Ok(Self {
-            index,
+            index: Arc::new(index),
             revisions,
             revision: Some(RevisionId(resolved.commit_id())),
             history,
             source_policy: None,
             context: Arc::new(DependencyContext::default()),
+            context_state: DependencyContextState::Known,
             dependency_configuration: DependenciesConfiguration::default(),
             stored_history: OnceLock::new(),
         })
     }
 
     /// Returns the immutable workspace index this snapshot serves.
-    pub(crate) const fn index(&self) -> &WorkspaceIndex {
+    pub(crate) fn index(&self) -> &WorkspaceIndex {
         &self.index
     }
 
@@ -997,16 +1052,14 @@ impl ReadService {
 
     /// Paths whose captured entry kinds decide the Python import roots.
     #[must_use]
-    pub const fn build_path_requests(&self) -> &BTreeSet<ProjectPath> {
+    pub fn build_path_requests(&self) -> &BTreeSet<ProjectPath> {
         self.index.build_path_requests()
     }
 
     /// Entry kinds captured before this immutable read snapshot was built.
     /// A missing key is unknown; a present `None` records a missing path.
     #[must_use]
-    pub const fn build_paths(
-        &self,
-    ) -> &BTreeMap<ProjectPath, Option<rift_index::ArchiveMemberKind>> {
+    pub fn build_paths(&self) -> &BTreeMap<ProjectPath, Option<rift_index::ArchiveMemberKind>> {
         self.index.build_paths()
     }
 
@@ -1182,7 +1235,7 @@ impl ReadService {
 
     /// Returns the tree revision of the publication this service reads.
     #[must_use]
-    pub const fn workspace_revision(&self) -> &WorkspaceRevision {
+    pub fn workspace_revision(&self) -> &WorkspaceRevision {
         self.index.revision()
     }
 
@@ -1256,7 +1309,7 @@ impl ReadService {
             None
         };
         let Some(page) = direct.map_or_else(
-            || facets::symbol_page(&self.index, id, pagination.offset(), bounds),
+            || facets::symbol_page(self.index(), id, pagination.offset(), bounds),
             |page| Ok(Some(page)),
         )?
         else {
@@ -2093,9 +2146,10 @@ pub(crate) mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Arc, DependenciesConfiguration, DependencyResolution, HistoryConfiguration,
-        REQUESTED_PACKAGES_MAX, ReadService, RequestedPackage, RiftError, WorkspaceIndex,
-        WorkspaceIndexLimits, accepted_limit, errors, file_id, validate_requested_packages,
+        Arc, DependenciesConfiguration, DependencyContextState, DependencyResolution,
+        HistoryConfiguration, REQUESTED_PACKAGES_MAX, ReadService, RequestedPackage, RiftError,
+        WorkspaceIndex, WorkspaceIndexLimits, accepted_limit, errors, file_id,
+        validate_requested_packages,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -3460,6 +3514,52 @@ pub(crate) mod tests {
             packages_violation(&error),
             Some("entry 1 breaks name_length".to_owned())
         );
+    }
+
+    /// A snapshot given a new dependency context serves the index it had, and the
+    /// pending state ends with the context that replaces the awaited one.
+    #[test]
+    fn a_new_dependency_context_shares_the_published_index() -> TestResult {
+        let (_directory, service) = beacon_fixture()?;
+        assert_eq!(
+            service.dependency_context_state(),
+            DependencyContextState::Known
+        );
+        let pending = service.awaiting_dependency_context();
+        assert_eq!(
+            pending.dependency_context_state(),
+            DependencyContextState::Pending
+        );
+
+        let requested = [RequestedPackage {
+            manager: "cargo".to_owned(),
+            registry: None,
+            name: "serde".to_owned(),
+            version: Some("1.0.228".to_owned()),
+        }];
+        let context = Arc::new(
+            pending
+                .dependency_context()
+                .with_requested(&requested, rift_dependency::PACKAGES_MAX),
+        );
+        let shared = pending.with_dependency_context(Arc::clone(&context));
+
+        assert!(
+            Arc::ptr_eq(&shared.index, &pending.index),
+            "the new snapshot serves the same index"
+        );
+        assert!(Arc::ptr_eq(shared.dependency_context(), &context));
+        assert!(!Arc::ptr_eq(
+            shared.dependency_context(),
+            pending.dependency_context()
+        ));
+        assert_eq!(
+            shared.dependency_context_state(),
+            DependencyContextState::Known
+        );
+        assert_eq!(shared.workspace_digests(), pending.workspace_digests());
+        assert_eq!(shared.symbol_count(), pending.symbol_count());
+        Ok(())
     }
 
     /// A read naming packages resolves a context of its own, and one naming none reads

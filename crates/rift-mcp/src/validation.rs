@@ -922,6 +922,40 @@ pub(crate) struct IndexSupervisorContext {
     /// workspace always has one; a one-shot sync clears it, as it commits the lexical
     /// rows itself.
     pub(crate) lexical: Option<LexicalLane>,
+    /// Reads the dependency context of the complete selected set during preparation.
+    pub(crate) context_reader: DependencyContextReader,
+}
+
+/// Reads one workspace's dependency context under a compiled source policy and the
+/// accepted `[dependencies]` table, observing the cancellation check it is handed.
+pub(crate) type DependencyContextReader = Arc<
+    dyn Fn(
+            &Path,
+            &WorkspaceSourcePolicy,
+            &DependenciesConfiguration,
+            &(dyn Fn() -> bool + Sync),
+        ) -> Result<DependencyContext, RiftError>
+        + Send
+        + Sync,
+>;
+
+/// The reader a served workspace prepares with: the manifests, lockfiles and version
+/// probes of the workspace itself.
+pub(crate) fn workspace_context_reader() -> DependencyContextReader {
+    Arc::new(ReadService::dependency_context_for_policy)
+}
+
+/// The workspace one preparation publication reads its dependency context from.
+#[derive(Clone, Copy)]
+struct ContextSource<'a> {
+    root: &'a Path,
+    reader: &'a DependencyContextReader,
+}
+
+impl<'a> ContextSource<'a> {
+    const fn new(root: &'a Path, reader: &'a DependencyContextReader) -> Self {
+        Self { root, reader }
+    }
 }
 
 /// The last acceptance of the workspace's `rift.toml`, kept with the file
@@ -4554,6 +4588,7 @@ async fn publish_initial_empty(
     let map_text_paths_for_publish = Arc::clone(&map_text_paths);
     let progress = preparation.progress();
     let lexical = context.lexical.clone();
+    let context_reader = Arc::clone(&context.context_reader);
     let cancellation = validation.cancellation.clone();
     let empty = context
         .blocking
@@ -4572,7 +4607,7 @@ async fn publish_initial_empty(
                     progress: Arc::clone(&progress),
                 });
                 let candidate = preparation_publication(
-                    &root,
+                    ContextSource::new(&root, &context_reader),
                     empty_index,
                     source_policy_for_publish,
                     &configuration,
@@ -4728,6 +4763,7 @@ async fn prepare_initial_workspace_batch(
         map_source_paths,
         map_text_paths,
         lexical,
+        context_reader: Arc::clone(&context.context_reader),
     };
     let (preparation, last, outcome) = context
         .blocking
@@ -4754,6 +4790,7 @@ struct InitialWorkspaceBatch {
     map_source_paths: Arc<Vec<(ProjectPath, rift_protocol::read::Language)>>,
     map_text_paths: Arc<Vec<ProjectPath>>,
     lexical: Option<LexicalLane>,
+    context_reader: DependencyContextReader,
 }
 
 fn prepare_initial_batch(
@@ -4815,7 +4852,7 @@ fn prepare_initial_batch(
         progress: preparation.progress(),
     });
     let mut candidate = preparation_publication(
-        &batch.root,
+        ContextSource::new(&batch.root, &batch.context_reader),
         index,
         Arc::clone(&batch.source_policy),
         &batch.configuration,
@@ -4967,7 +5004,7 @@ fn complete_preparation_matches(
 /// `rift.server.read_cancelled` and builds nothing, so no context read under the
 /// cancellation is published.
 fn preparation_publication(
-    root: &Path,
+    source: ContextSource<'_>,
     index: rift_index::WorkspaceIndex,
     source_policy: Arc<WorkspaceSourcePolicy>,
     configuration: &ConfigurationState,
@@ -4980,8 +5017,8 @@ fn preparation_publication(
     }
     let context = match &preparation {
         Some(_) => DependencyContext::default(),
-        None => ReadService::dependency_context_for_policy(
-            root,
+        None => (source.reader)(
+            source.root,
             &source_policy,
             &configuration.dependencies_configuration(),
             cancelled,
@@ -5003,7 +5040,7 @@ fn preparation_publication(
         if cancelled() {
             return errors::server::read_cancelled().fail();
         }
-        complete_visible_digests(root, &reads, &source_policy)?
+        complete_visible_digests(source.root, &reads, &source_policy)?
     };
     Ok(PublishedWorkspace {
         engine_inventory: Arc::default(),
@@ -6547,6 +6584,7 @@ pub(crate) mod tests {
         }));
         Ok((
             super::IndexSupervisorContext {
+                context_reader: super::workspace_context_reader(),
                 root: root.to_path_buf(),
                 limits,
                 published,
@@ -10243,6 +10281,7 @@ pub(crate) mod tests {
             watcher,
             invalidations,
             super::IndexSupervisorContext {
+                context_reader: super::workspace_context_reader(),
                 root: directory.path().to_path_buf(),
                 limits: WorkspaceIndexLimits::default(),
                 published: Arc::clone(&published),
@@ -10356,6 +10395,7 @@ pub(crate) mod tests {
             watcher,
             invalidations,
             super::IndexSupervisorContext {
+                context_reader: super::workspace_context_reader(),
                 root: directory.path().to_path_buf(),
                 limits: WorkspaceIndexLimits::default(),
                 published,
@@ -10420,6 +10460,7 @@ pub(crate) mod tests {
             watcher,
             invalidations,
             super::IndexSupervisorContext {
+                context_reader: super::workspace_context_reader(),
                 root: directory.path().join("vanished"),
                 limits: WorkspaceIndexLimits::default(),
                 published: Arc::clone(&published),
@@ -10851,7 +10892,7 @@ pub(crate) mod tests {
             let reads = AtomicUsize::new(0);
             let cancelled = || reads.fetch_add(1, Ordering::Relaxed) >= cancelled_from;
             let built = super::preparation_publication(
-                root,
+                super::ContextSource::new(root, &context.context_reader),
                 index,
                 Arc::clone(&initial.source_policy),
                 &initial.configuration,
@@ -10896,6 +10937,7 @@ pub(crate) mod tests {
             map_source_paths: initial.map_source_paths,
             map_text_paths: initial.map_text_paths,
             lexical: None,
+            context_reader: Arc::clone(&context.context_reader),
         }
     }
 
@@ -11147,6 +11189,7 @@ pub(crate) mod tests {
     ) -> Result<RebuildOutcome, rift_server::RiftError> {
         let request = validation.take_pending();
         let context = super::IndexSupervisorContext {
+            context_reader: super::workspace_context_reader(),
             root: root.to_path_buf(),
             limits: WorkspaceIndexLimits::default(),
             published: Arc::clone(state),
@@ -13319,6 +13362,7 @@ pub(crate) mod tests {
         blocking: &BlockingExecutor,
     ) -> super::IndexSupervisorContext {
         super::IndexSupervisorContext {
+            context_reader: super::workspace_context_reader(),
             root: root.to_path_buf(),
             limits: WorkspaceIndexLimits::default(),
             published: Arc::clone(published),
