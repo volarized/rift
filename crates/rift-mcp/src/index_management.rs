@@ -387,10 +387,14 @@ pub async fn compact(
 ) -> Result<bool, RiftError> {
     let root = root.to_path_buf();
     progress(IndexCompactStep::Repository);
-    let (path, guard, pool) = tokio::task::spawn_blocking(move || {
+    let (steps, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let work = tokio::task::spawn_blocking(move || {
         let directory = state::state_directory(&root)?;
         let guard = Arc::new(crate::claim(&root)?);
-        let shared = rift_index::WorkspaceContentCache::compact_repository(&root)?;
+        let shared =
+            rift_index::WorkspaceContentCache::compact_repository_with_progress(&root, &|step| {
+                let _ = steps.send(step);
+            })?;
         let path = if shared {
             None
         } else {
@@ -404,9 +408,13 @@ pub async fn compact(
             ));
         }
         Ok::<_, RiftError>((path, guard, crate::storage::configured_pool(&root)))
-    })
-    .await
-    .map_err(|error| unavailable("compact index", error))??;
+    });
+    while let Some(step) = received.recv().await {
+        progress(step);
+    }
+    let (path, guard, pool) = work
+        .await
+        .map_err(|error| unavailable("compact index", error))??;
     let Some(path) = path else {
         return Ok(true);
     };

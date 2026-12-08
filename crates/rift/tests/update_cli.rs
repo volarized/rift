@@ -40,7 +40,10 @@ fn update_reports_a_typed_failure_off_the_runtime() {
         "the updater must never panic on the runtime, stderr: {stderr}"
     );
     assert!(
-        !stderr.contains("Checking the latest rift release"),
-        "a running stage is drawn on a terminal only, stderr: {stderr}"
+        stderr
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("Checking the latest rift release")),
+        "the start line precedes the failure, stderr: {stderr}"
     );
 }

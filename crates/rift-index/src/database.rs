@@ -616,15 +616,24 @@ impl WorkspaceDatabase {
         self.name.assert_is(DatabaseName::Index);
         let mut access = self.writing().await?;
         let mut transaction = access.transaction().await?;
-        for (step, table) in [
+        let tables = [
             (IndexCompactStep::Documents, "lexical_documents_fts"),
             (IndexCompactStep::SourceText, "lexical_documents_trigram"),
-        ] {
+        ];
+        progress(IndexCompactStep::Tables {
+            done: 0,
+            total: tables.len(),
+        });
+        for (done, (step, table)) in tables.into_iter().enumerate() {
             progress(step);
             toasty::sql::statement(format!("INSERT INTO {table}({table}) VALUES('optimize')"))
                 .exec(&mut transaction)
                 .await
                 .map_err(|source| self.failed(source))?;
+            progress(IndexCompactStep::Tables {
+                done: done + 1,
+                total: tables.len(),
+            });
         }
         transaction
             .commit()

@@ -384,11 +384,18 @@ impl RiftMcp {
         self.prepared("compact index").await?;
         progress(rift_protocol::lock::IndexCompactStep::Repository);
         let root = self.root.clone();
-        let repository = tokio::task::spawn_blocking(move || {
-            rift_index::WorkspaceContentCache::compact_repository(&root)
-        })
-        .await
-        .map_err(|error| unavailable("compact index", error))??;
+        let (steps, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let work = tokio::task::spawn_blocking(move || {
+            rift_index::WorkspaceContentCache::compact_repository_with_progress(&root, &|step| {
+                let _ = steps.send(step);
+            })
+        });
+        while let Some(step) = received.recv().await {
+            progress(step);
+        }
+        let repository = work
+            .await
+            .map_err(|error| unavailable("compact index", error))??;
         self.search_index_handle().compact(progress).await?;
         Ok(repository)
     }

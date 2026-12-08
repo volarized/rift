@@ -182,11 +182,24 @@ pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()>
 }
 
 /// Merges the segments of both full-text indexes.
-pub(crate) fn optimize(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    tx.execute_batch(
-        "INSERT INTO repo_lexical_fts(repo_lexical_fts) VALUES('optimize');
-        INSERT INTO repo_lexical_trigram(repo_lexical_trigram) VALUES('optimize');",
-    )
+pub(crate) fn optimize(
+    tx: &Transaction<'_>,
+    progress: &dyn Fn(rift_protocol::lock::IndexCompactStep),
+) -> rusqlite::Result<()> {
+    use rift_protocol::lock::IndexCompactStep;
+    let tables = ["repo_lexical_fts", "repo_lexical_trigram"];
+    progress(IndexCompactStep::Tables {
+        done: 0,
+        total: tables.len(),
+    });
+    for (done, table) in tables.into_iter().enumerate() {
+        tx.execute_batch(&format!("INSERT INTO {table}({table}) VALUES('optimize');"))?;
+        progress(IndexCompactStep::Tables {
+            done: done + 1,
+            total: tables.len(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

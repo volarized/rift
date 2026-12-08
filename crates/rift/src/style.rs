@@ -700,6 +700,22 @@ impl Output {
         }
     }
 
+    /// Prints a command's start line before its first I/O operation.
+    pub(crate) fn start_line(&self, line: &StatusLine) {
+        if self.stderr.format != Format::Human || self.stderr.verbosity == Verbosity::Quiet {
+            return;
+        }
+        let prefix = if self.stderr.redraw {
+            String::new()
+        } else {
+            log_prefix()
+        };
+        self.write_text(
+            Stream::Stderr,
+            &format!("{prefix}{}\n", line.render(self.stderr)),
+        );
+    }
+
     /// Draws `line` with a spinner after it on stderr until the returned [`Spinner`] drops,
     /// which clears it. Draws nothing where stderr cannot redraw, under `--quiet`, or under
     /// `--json`.

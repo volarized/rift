@@ -260,6 +260,13 @@ pub struct SyncWarning {
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexCompactStep {
+    /// The tables whose optimization finished and the total in this compaction loop.
+    Tables {
+        /// The tables whose optimization finished.
+        done: usize,
+        /// The tables in this compaction loop.
+        total: usize,
+    },
     /// The shared repository index of a Git repository.
     Repository,
     /// The documentation and symbol text search table.
@@ -271,7 +278,7 @@ pub enum IndexCompactStep {
 }
 
 impl IndexCompactStep {
-    /// Every step, in the order a compaction passes them.
+    /// The compaction actions, in the order they run.
     pub const ALL: [Self; 4] = [
         Self::Repository,
         Self::Documents,
@@ -279,9 +286,12 @@ impl IndexCompactStep {
         Self::Checkpoint,
     ];
 
-    /// The step's position among [`Self::ALL`], counted from 1.
+    /// The completed table count, or the action's position among [`Self::ALL`] from 1.
     #[must_use]
     pub fn number(self) -> usize {
+        if let Self::Tables { done, .. } = self {
+            return done;
+        }
         Self::ALL
             .iter()
             .position(|step| *step == self)
@@ -292,6 +302,7 @@ impl IndexCompactStep {
     #[must_use]
     pub const fn action(self) -> &'static str {
         match self {
+            Self::Tables { .. } => "tables",
             Self::Repository => "compacting the repository index",
             Self::Documents => "optimizing the documentation search table",
             Self::SourceText => "optimizing the source text table",
@@ -311,6 +322,12 @@ pub struct IndexCompactStatus {
     pub state: IndexJobState,
     /// The step that runs, or the last one passed once the compaction ended.
     pub step: Option<IndexCompactStep>,
+    /// The search tables whose optimization finished.
+    #[serde(default)]
+    pub tables_done: usize,
+    /// The search tables in the current compaction loop.
+    #[serde(default)]
+    pub tables_total: usize,
     /// Whether the compaction compacted the shared repository index, once it succeeded.
     pub repository: bool,
     /// Why the compaction failed, present exactly when `state` is `failed`.
