@@ -91,9 +91,12 @@ pub(crate) struct PreparedModule {
     pub(crate) exports: Vec<ExportBinding>,
     pub(crate) alias_visibilities: BTreeMap<SymbolFqdn, String>,
     pub(crate) unresolved_exports: bool,
-    /// Files whose declarations require an export alias or an ambient module name to be
-    /// public, with the names of their ambient modules.
+    /// Files with restricted declarations, with the names that stay public through a
+    /// loaded ambient module.
     pub(crate) unreached_modules: BTreeMap<String, BTreeSet<String>>,
+    /// Unloaded ambient roots in otherwise deep-importable files. Their names and
+    /// members stay private without restricting the file's own module or exports.
+    pub(crate) withdrawn_ambient_roots: BTreeMap<String, BTreeSet<String>>,
     /// Original file paths no module reaches by construction: their declarations carry
     /// no identity because the language assigns none there, not because analysis failed.
     pub(crate) outside_modules: BTreeSet<String>,
@@ -103,8 +106,9 @@ pub(crate) struct PreparedModule {
 }
 
 impl PreparedModule {
-    /// The names of each unreached file that stay public: its ambient modules, and every
-    /// name an alias of a reached file exposes, with `.` for a file exposed whole.
+    /// The names of each restricted file that stay public: loaded ambient modules,
+    /// and names an alias of a reached file exposes, with `.`
+    /// for a file exposed whole.
     ///
     /// A whole-file exposure exposes that file's own aliases in turn. Each file becomes
     /// reached at most once, so the walk reads every export at most once.

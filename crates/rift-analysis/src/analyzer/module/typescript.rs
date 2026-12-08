@@ -8,8 +8,8 @@ use rift_core::ProjectPath;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, LogicalDeclaration, ScopedIdentityAnchors, SyntaxExportBinding, SyntaxExportKind,
-    SyntaxFacts, SyntaxSymbol,
+    ByteRange, EcmaScriptLanguage, LogicalDeclaration, ScopedIdentityAnchors, SyntaxExportBinding,
+    SyntaxExportKind, SyntaxFacts, SyntaxSymbol,
 };
 use serde::{Deserialize, Deserializer, de};
 
@@ -60,7 +60,8 @@ fn prepare_with(
                 .iter()
                 .any(|file| file.syntax.language().name == language);
             let (modules, unresolved) = entry_modules(&files, metadata, language, has_files);
-            prepared.unresolved_exports |= unresolved;
+            prepared.unresolved_exports |=
+                unresolved && (has_files || !EcmaScriptLanguage::TypeScript.matches(language));
             (language, modules)
         });
         // The file an admitted observation names holds its module before any file the
@@ -732,11 +733,12 @@ fn entry_modules(
     language: &str,
     has_files: bool,
 ) -> (BTreeMap<ProjectPath, Option<String>>, bool) {
-    let mut declaration_root = (language == "typescript")
+    let mut declaration_root = EcmaScriptLanguage::TypeScript
+        .matches(language)
         .then(|| metadata.exports.as_ref()?.direct_root()?.strip_prefix("./"))
         .flatten()
         .and_then(|runtime| files.runtime_declaration(runtime));
-    let Some(Exports::Subpaths(exports)) = &metadata.exports else {
+    let Some(export_map @ Exports::Subpaths(exports)) = &metadata.exports else {
         let entry =
             declaration_root.map_or_else(|| entry::resolve(files, metadata, language), Entry::File);
         return match entry {
@@ -745,14 +747,37 @@ fn entry_modules(
             Entry::Absent => (BTreeMap::new(), false),
         };
     };
-    let mut candidates = BTreeMap::<ProjectPath, Vec<EntryCandidate<'_>>>::new();
-    let mut declaration_subpaths = if language == "typescript" {
-        runtime_subpath_declarations(files, exports)
+    let mut pattern_entries = exports
+        .0
+        .iter()
+        .filter(|(key, _)| key.contains('*'))
+        .map(|(key, target)| {
+            (
+                key.as_str(),
+                pattern_candidates(files, export_map, &metadata.name, key, target, language),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut candidates = BTreeMap::<ProjectPath, Vec<EntryCandidate>>::new();
+    let mut declaration_subpaths = if EcmaScriptLanguage::TypeScript.matches(language) {
+        runtime_subpath_declarations(files, export_map, &pattern_entries)
     } else {
         BTreeMap::new()
     };
     let mut unresolved = false;
     for (key, target) in &exports.0 {
+        if key.contains('*') {
+            match pattern_entries.remove(key.as_str()).flatten() {
+                Some(entries) => {
+                    for (path, entry) in entries {
+                        let path = declaration_subpaths.remove(&entry.key).unwrap_or(path);
+                        candidates.entry(path).or_default().push(entry);
+                    }
+                }
+                None => unresolved = true,
+            }
+            continue;
+        }
         let suffix = if key == "." {
             ""
         } else if let Some(suffix) = key.strip_prefix("./") {
@@ -777,13 +802,14 @@ fn entry_modules(
                     .and_then(|relative| ProjectPath::new(relative).ok())
             });
         let Some(path) = path else {
-            unresolved = true;
+            unresolved |= !target.excludes_all(language);
             continue;
         };
         candidates.entry(path).or_default().push(EntryCandidate {
-            key,
+            key: key.clone(),
             module: format!("{}{suffix}", metadata.name),
             unconditional: target.is_unconditional(language),
+            pattern: false,
         });
     }
     let modules = candidates
@@ -797,51 +823,159 @@ fn entry_modules(
     (modules, unresolved)
 }
 
-/// A direct runtime subpath can seed a declaration only when no other route claims it.
-fn runtime_subpath_declarations<'exports>(
+/// Invert the selected target over captured files, then resolve each proposed name.
+fn pattern_candidates(
     files: &PackageFiles<'_>,
-    exports: &'exports OrderedConditions,
-) -> BTreeMap<&'exports str, ProjectPath> {
-    let mut explicit = BTreeSet::new();
-    let mut inferred = BTreeMap::new();
-    for (key, target) in &exports.0 {
-        if key != "." && !key.strip_prefix("./").is_some_and(export_subpath_is_valid) {
-            continue;
-        }
-        let Some(path) = target
-            .target("typescript")
-            .and_then(|path| path.strip_prefix("./"))
-            .filter(|path| export_subpath_is_valid(path))
-        else {
+    exports: &Exports,
+    name: &str,
+    key: &str,
+    target: &ExportTarget,
+    language: &str,
+) -> Option<BTreeMap<ProjectPath, EntryCandidate>> {
+    let (prefix, suffix) = key.split_once('*').filter(|(prefix, suffix)| {
+        prefix.starts_with("./")
+            && !suffix.contains('*')
+            && export_subpath_is_valid(&key[2..].replace('*', "pattern"))
+    })?;
+    if target.excludes_all(language) {
+        return Some(BTreeMap::new());
+    }
+    let pattern = target.target(language)?;
+    if !pattern.contains('*') {
+        return None;
+    }
+    let mut candidates = BTreeMap::new();
+    for path in files.paths() {
+        let spelled = format!("./{path}");
+        let Some(matched) = target_pattern_match(pattern, &spelled) else {
             continue;
         };
-        if crate::static_resolution::is_declaration_file(path) {
-            explicit.insert(path);
-        } else if let Some(declaration) = files.runtime_declaration(path) {
-            let candidate = key != "." && matches!(target, ExportTarget::Direct(_));
-            inferred
-                .entry(declaration)
-                .and_modify(|prior| *prior = None)
-                .or_insert(candidate.then_some(key.as_str()));
+        let subpath = format!("{prefix}{matched}{suffix}");
+        if !export_subpath_is_valid(&subpath[2..]) || !export_subpath_is_valid(path) {
+            continue;
+        }
+        // Inverting a target only proposes a name. Resolve that name again so an
+        // exact key, a more specific pattern or an exclusion can decide it.
+        if !exports
+            .subpath_claim(&subpath)
+            .is_some_and(|(selected, capture)| {
+                std::ptr::eq(selected, target) && capture == Some(matched)
+            })
+        {
+            continue;
+        }
+        let Ok(path) = ProjectPath::new(path) else {
+            continue;
+        };
+        candidates.insert(
+            path,
+            EntryCandidate {
+                module: format!("{name}{}", &subpath[1..]),
+                key: subpath,
+                unconditional: target.is_unconditional(language),
+                pattern: true,
+            },
+        );
+    }
+    Some(candidates)
+}
+
+/// Every star in a Node target repeats the same subpath capture, including slashes.
+fn target_pattern_match<'path>(pattern: &str, path: &'path str) -> Option<&'path str> {
+    let (prefix, _) = pattern.split_once('*')?;
+    let stars = pattern.bytes().filter(|byte| *byte == b'*').count();
+    let captured_bytes = path.len().checked_sub(pattern.len() - stars)?;
+    if captured_bytes == 0 || captured_bytes % stars != 0 {
+        return None;
+    }
+    let matched = path.get(prefix.len()..prefix.len() + captured_bytes / stars)?;
+    (pattern.replace('*', matched) == path).then_some(matched)
+}
+
+/// A direct runtime subpath can seed a declaration only when no other route claims it.
+fn runtime_subpath_declarations(
+    files: &PackageFiles<'_>,
+    exports: &Exports,
+    pattern_entries: &BTreeMap<&str, Option<BTreeMap<ProjectPath, EntryCandidate>>>,
+) -> BTreeMap<String, ProjectPath> {
+    let Exports::Subpaths(subpaths) = exports else {
+        return BTreeMap::new();
+    };
+    let mut explicit = BTreeSet::new();
+    let mut inferred = BTreeMap::new();
+    for (key, target) in &subpaths.0 {
+        let pattern = key.contains('*');
+        let paths = if pattern {
+            pattern_entries
+                .get(key.as_str())
+                .and_then(Option::as_ref)
+                .into_iter()
+                .flatten()
+                .map(|(path, entry)| (entry.key.clone(), path.clone()))
+                .collect::<Vec<_>>()
+        } else {
+            if key != "." && !key.strip_prefix("./").is_some_and(export_subpath_is_valid) {
+                continue;
+            }
+            let Some(path) = target
+                .target(EcmaScriptLanguage::TypeScript.as_str())
+                .and_then(|path| path.strip_prefix("./"))
+                .filter(|path| export_subpath_is_valid(path))
+                .and_then(|path| ProjectPath::new(path).ok())
+            else {
+                continue;
+            };
+            vec![(key.clone(), path)]
+        };
+        for (key, path) in paths {
+            if crate::static_resolution::is_declaration_file(path.as_str()) {
+                explicit.insert(path);
+            } else if let Some(declaration) = files.runtime_declaration(path.as_str()) {
+                let candidate =
+                    (key != "." && matches!(target, ExportTarget::Direct(_))).then_some(key);
+                inferred
+                    .entry(declaration)
+                    .and_modify(|(prior_pattern, prior)| {
+                        if *prior_pattern == pattern {
+                            *prior = None;
+                        } else if *prior_pattern {
+                            // Authored routes keep priority over expanded pattern aliases.
+                            *prior_pattern = false;
+                            prior.clone_from(&candidate);
+                        }
+                    })
+                    .or_insert((pattern, candidate));
+            }
         }
     }
     inferred
         .into_iter()
-        .filter_map(|(path, key)| (!explicit.contains(path.as_str())).then_some((key?, path)))
+        .filter_map(|(path, (_, key))| (!explicit.contains(&path)).then_some((key?, path)))
         .collect()
 }
 
 /// One subpath whose target is a file.
-struct EntryCandidate<'metadata> {
-    key: &'metadata str,
+struct EntryCandidate {
+    key: String,
     module: String,
     unconditional: bool,
+    pattern: bool,
 }
 
 /// The module of the selected file and whether competing unconditional aliases remain.
+/// Expanded patterns do not displace authored exact routes, even conditional ones.
 /// Among unconditional routes only the authored package root can settle a shared file.
 /// Otherwise preserve the existing precedence of unconditional routes and ordered keys.
-fn file_module(mut candidates: Vec<EntryCandidate<'_>>) -> (Option<String>, bool) {
+fn file_module(mut candidates: Vec<EntryCandidate>) -> (Option<String>, bool) {
+    let unresolved_patterns = candidates.iter().any(|candidate| candidate.pattern)
+        && candidates
+            .iter()
+            .filter(|candidate| candidate.unconditional)
+            .count()
+            > 1;
+    if candidates.iter().any(|candidate| !candidate.pattern) {
+        candidates.retain(|candidate| !candidate.pattern);
+    }
     let unconditional = candidates
         .iter()
         .filter(|candidate| candidate.unconditional)
@@ -853,18 +987,18 @@ fn file_module(mut candidates: Vec<EntryCandidate<'_>>) -> (Option<String>, bool
             .map(|candidate| candidate.module);
         return (root, true);
     }
-    candidates.sort_by_key(|candidate| {
-        (
-            !candidate.unconditional,
-            candidate.key != ".",
-            candidate.key,
-        )
+    candidates.sort_by(|left, right| {
+        (!left.unconditional, left.key != ".", &left.key).cmp(&(
+            !right.unconditional,
+            right.key != ".",
+            &right.key,
+        ))
     });
     let module = candidates
         .into_iter()
         .next()
         .map(|candidate| candidate.module);
-    (module, false)
+    (module, unresolved_patterns)
 }
 
 fn export_subpath_is_valid(path: &str) -> bool {
@@ -1354,8 +1488,31 @@ impl Exports {
     /// matches them.
     fn spells_other_file(&self, path: &str, language: &str) -> bool {
         let spelled = format!("./{path}");
-        self.subpath_claim(&spelled)
-            .is_some_and(|(target, matched)| target.names_other(&spelled, matched, language))
+        let Some((claim, capture)) = self.subpath_claim(&spelled) else {
+            return false;
+        };
+        // An excluded expansion keeps its private physical identity only when the
+        // inverting pattern also wins the claim for that identity.
+        if capture.is_some()
+            && let Self::Subpaths(exports) = self
+            && let Some((key, target)) = exports
+                .0
+                .iter()
+                .find(|(_, target)| std::ptr::eq(target, claim))
+            && let Some((prefix, suffix)) = key.split_once('*')
+            && let Some(matched) = target
+                .target(language)
+                .and_then(|pattern| target_pattern_match(pattern, &spelled))
+        {
+            let subpath = format!("{prefix}{matched}{suffix}");
+            if self
+                .subpath_claim(&subpath)
+                .is_some_and(|(selected, _)| selected.excludes_all(language))
+            {
+                return false;
+            }
+        }
+        claim.names_other(&spelled, capture, language)
     }
 
     /// A direct runtime pattern may append a runtime extension to a physical declaration
@@ -1541,6 +1698,87 @@ impl ExportTarget {
         None
     }
 
+    /// Every static loader must exclude this key. TypeScript falls through null
+    /// branches, so every reachable branch must exclude it too.
+    fn excludes_all(&self, language: &str) -> bool {
+        [Loader::Module, Loader::CommonJs]
+            .into_iter()
+            .all(|loader| {
+                let conditions = consumer_conditions(language, loader);
+                if EcmaScriptLanguage::TypeScript.matches(language) {
+                    self.typescript_excludes_all(conditions)
+                } else {
+                    matches!(self.node_target(conditions), SelectedTarget::Excluded)
+                }
+            })
+    }
+
+    /// Node skips null and unmatched array elements, but a matched null condition
+    /// decides its object. Keep this separate from conservative identity selection.
+    fn node_target(&self, selected: &[&str]) -> SelectedTarget<'_> {
+        match self {
+            Self::Direct(path) => SelectedTarget::Path {
+                path,
+                declared: false,
+            },
+            Self::Unresolved(UnresolvedTarget::Excluded) => SelectedTarget::Excluded,
+            Self::Unresolved(UnresolvedTarget::List) => SelectedTarget::Refused,
+            Self::Alternatives(targets) => {
+                if targets.is_empty() {
+                    return SelectedTarget::Excluded;
+                }
+                let mut result = SelectedTarget::Unmatched;
+                for target in targets {
+                    match target.node_target(selected) {
+                        SelectedTarget::Excluded => result = SelectedTarget::Excluded,
+                        SelectedTarget::Unmatched => {}
+                        found => return found,
+                    }
+                }
+                result
+            }
+            Self::Conditions(conditions) => {
+                for (name, target) in &conditions.0 {
+                    if name == DEFAULT_CONDITION || selected.contains(&name.as_str()) {
+                        match target.node_target(selected) {
+                            SelectedTarget::Unmatched => {}
+                            found => return found,
+                        }
+                    }
+                }
+                SelectedTarget::Unmatched
+            }
+        }
+    }
+
+    fn typescript_excludes_all(&self, selected: &[&str]) -> bool {
+        match self {
+            Self::Unresolved(UnresolvedTarget::Excluded) => true,
+            Self::Direct(_) | Self::Unresolved(UnresolvedTarget::List) => false,
+            Self::Alternatives(targets) => targets
+                .iter()
+                .all(|target| target.typescript_excludes_all(selected)),
+            Self::Conditions(conditions) => {
+                let mut matched = false;
+                for (name, target) in &conditions.0 {
+                    if name.starts_with("types@") {
+                        return false;
+                    }
+                    if name == DEFAULT_CONDITION
+                        || name == TYPES_CONDITION
+                        || selected.contains(&name.as_str())
+                    {
+                        matched = true;
+                        if !target.typescript_excludes_all(selected) {
+                            return false;
+                        }
+                    }
+                }
+                matched
+            }
+        }
+    }
+
     /// Whether the target was resolved by its first condition alone: a direct file, a first
     /// `default`, or a first `types` for TypeScript. A subpath that first resolves through
     /// the condition walk never takes a file from such a subpath.
@@ -1642,7 +1880,8 @@ impl ExportTarget {
     /// Use an exact declaration target selected under a written `types` condition.
     /// A runtime path can redirect to types through extension substitution, which this
     /// metadata walk does not prove.
-    /// Only a nonmatching condition lets the next array member decide the entry.
+    /// Identity selection only lets a nonmatching condition advance to the next member;
+    /// `node_target` separately checks whether later members prevent exclusion.
     fn select_alternative<'metadata>(
         targets: &'metadata [Self],
         types: bool,
@@ -1660,7 +1899,7 @@ impl ExportTarget {
                     let Some(relative) = path.strip_prefix("./") else {
                         return SelectedTarget::RefusedAlternative;
                     };
-                    if !export_subpath_is_valid(relative)
+                    if !export_subpath_is_valid(&relative.replace('*', "pattern"))
                         || relative
                             .split('/')
                             .any(|part| part.eq_ignore_ascii_case("node_modules"))
