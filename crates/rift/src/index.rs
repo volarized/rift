@@ -919,8 +919,15 @@ impl StepProgress {
 }
 
 impl Drop for StepProgress {
-    /// Hands stderr records back to the plain stream, as a sync's stage lines do.
+    /// Clears a bar left drawn by an early error or a panic, so no "waiting" line stays above
+    /// what follows, and hands stderr records back to the plain stream, as a sync's stage
+    /// lines do.
     fn drop(&mut self) {
+        if let Some((_, bar)) = &self.drawn
+            && !bar.is_finished()
+        {
+            bar.finish_and_clear();
+        }
         if self.shows() {
             end_status_block();
         }
@@ -1358,9 +1365,15 @@ impl SyncProgress {
 }
 
 impl Drop for SyncProgress {
-    /// Hands stderr records back to the plain stream, so the block's own terminal drops
-    /// with it and ends its last line.
+    /// Clears the stage lines an early error or a panic left running, keeping the finished
+    /// ones, and hands stderr records back to the plain stream, so the block's own terminal
+    /// drops with it and ends its last line.
     fn drop(&mut self) {
+        if let Some((_, bars)) = &self.drawn {
+            for bar in bars.iter().filter(|bar| !bar.is_finished()) {
+                bar.finish_and_clear();
+            }
+        }
         if self.shows() {
             end_status_block();
         }
@@ -2007,6 +2020,36 @@ mod tests {
                 "⠁ 📦 source  writing...  123,456,789 sym",
                 "📦 source  writing...  123,456,789 symbo",
             ]
+        );
+    }
+
+    #[test]
+    fn dropped_progress_clears_the_bars_an_early_error_left_running() {
+        let output = crate::style::Output {
+            stderr: OutputStyle {
+                redraw: true,
+                ..OutputStyle::plain()
+            },
+            ..crate::style::Output::plain()
+        };
+        let step = super::StepProgress::start(output, "Compacting the index");
+        let bar = step
+            .drawn
+            .as_ref()
+            .map(|(_, bar)| bar.clone())
+            .expect("drawn");
+        drop(step);
+        assert!(bar.is_finished(), "the waiting bar is cleared");
+
+        let sync = super::SyncProgress::new(output, None);
+        let (_, bars) = sync.drawn.as_ref().expect("drawn");
+        let bars = bars.clone();
+        sync.report(super::IndexProgress::SourcePrepared);
+        sync.report(super::IndexProgress::SourceIndexed);
+        drop(sync);
+        assert!(
+            bars.iter().all(indicatif::ProgressBar::is_finished),
+            "the running stages are cleared and the finished one stays finished"
         );
     }
 
