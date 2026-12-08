@@ -1177,6 +1177,21 @@ fn bounded_detail(mut detail: String, bytes_max: usize) -> String {
     detail
 }
 
+/// Whether one search request reads the rows kept commits hold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HistoryRead {
+    /// The request reads kept commits after the served tree.
+    Kept,
+    /// The request reads the served tree alone.
+    Skipped,
+}
+
+impl HistoryRead {
+    const fn of(kept: bool) -> Self {
+        if kept { Self::Kept } else { Self::Skipped }
+    }
+}
+
 /// What the search store answered for both query phases of one request.
 #[derive(Debug)]
 struct PhasedRanking {
@@ -1186,6 +1201,9 @@ struct PhasedRanking {
     /// The document frequencies a body match scores declarations with, read beside the
     /// ranking; absent for a query carrying no term.
     file_rows: Option<FileRowFrequencies>,
+    /// Rows kept commits hold and the served tree does not, best first; empty when the
+    /// request reads no history.
+    history: Vec<rift_index::repository_generation::HistoryMatch>,
 }
 
 /// The ranking one search request merges, and what the search index's own state adds to
@@ -1256,7 +1274,8 @@ fn ranking_of(
                 .collect();
             Some(SearchRanking {
                 answer: StoreAnswer::new(phased.precise, phased.broad, weights)
-                    .with_file_rows(phased.file_rows),
+                    .with_file_rows(phased.file_rows)
+                    .with_history(phased.history),
                 warnings,
                 lexical_commit_pending: false,
             })
@@ -3043,19 +3062,29 @@ impl RiftMcp {
             .repository_read(published)
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
+        // Kept commits answer the served project alone, for the served tree alone, and
+        // only while their share is positive.
+        let history = HistoryRead::of(
+            params.scope == SearchScope::Local
+                && params.revision.is_none()
+                && self
+                    .ranking_weights
+                    .share(rift_ranking::RankingInputKind::History)
+                    > 0.0,
+        );
         let stored = rift_tracing::traced!(
             component = "search",
             operation = "search.store",
             async move {
                 rift_tracing::debug!("search store read started");
                 self.store_answer(tree_revision, || {
-                    self.read_store(
+                    Box::pin(self.read_store(
                         index,
                         tree_revision,
                         &parsed,
-                        path.as_ref(),
+                        (path.as_ref(), history),
                         generation.as_ref(),
-                    )
+                    ))
                 })
                 .await
             }
@@ -3182,7 +3211,7 @@ impl RiftMcp {
         index: &SearchIndex,
         tree_revision: &str,
         query: &ParsedQuery,
-        path: Option<&rift_core::ProjectPath>,
+        (path, history): (Option<&rift_core::ProjectPath>, HistoryRead),
         generation: Option<&RepositoryRead>,
     ) -> Result<RevisionScoped<PhasedRanking>, StoreReadFailure> {
         let precise = self
@@ -3233,11 +3262,25 @@ impl RiftMcp {
         let file_rows = self
             .file_rows(index, tree_revision, query, generation)
             .await?;
+        let history = match (history, generation.cloned()) {
+            (HistoryRead::Kept, Some(view)) => {
+                let asked = query.clone();
+                let path = path.cloned();
+                let limit = self.fetch_limit().min(index.lexical_limits().matches_max());
+                Box::pin(self.blocking.run("repository history query", move || {
+                    view.search_history(&asked, QueryPhase::Precise, path.as_ref(), limit)
+                }))
+                .await
+                .map_err(StoreReadFailure::from)?
+            }
+            (HistoryRead::Kept | HistoryRead::Skipped, _) => Vec::new(),
+        };
         Ok(RevisionScoped::Matched(PhasedRanking {
             lexical_truncated_at,
             precise: precise.into_inputs(),
             broad,
             file_rows,
+            history,
         }))
     }
 
@@ -11454,7 +11497,13 @@ done
         let (searched, commit) = server
             .store_answer(revision, || async {
                 let searched = server
-                    .read_store(index, revision, &query, None, None)
+                    .read_store(
+                        index,
+                        revision,
+                        &query,
+                        (None, super::HistoryRead::Skipped),
+                        None,
+                    )
                     .await?;
                 assert!(matches!(searched, RevisionScoped::NoRevision));
                 let landed = lane.landed();
@@ -12902,6 +12951,7 @@ done
             broad: Vec::new(),
             lexical_truncated_at: None,
             file_rows: None,
+            history: Vec::new(),
         }
     }
 
@@ -13439,14 +13489,14 @@ done
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
 
-        let wide = search_at_limit_after_population(&server, "helper", 50).await?;
+        let wide = Box::pin(search_at_limit_after_population(&server, "helper", 50)).await?;
         let pool_size = wide.results.len();
         assert!(
             pool_size >= 5,
             "the fixture must rank every declared helper: {wide:#?}"
         );
 
-        let narrow = search_at_limit_after_population(&server, "helper", 1).await?;
+        let narrow = Box::pin(search_at_limit_after_population(&server, "helper", 1)).await?;
         assert_eq!(
             usize::try_from(narrow.pagination.pages).unwrap_or(usize::MAX),
             pool_size,

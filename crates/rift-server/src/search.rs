@@ -32,6 +32,7 @@ use rift_core::constants::{
     DECLARATION_ADDRESS_PREFIX, FORCE_INCLUDE_FILES_MAX, SEARCH_RESULTS_DEFAULT,
 };
 use rift_core::line;
+use rift_index::repository_generation::HistoryMatch;
 use rift_index::{
     IndexedFile, LexicalChange, PathChanges, PathMatcher, PatternCandidates, SymbolMatch,
     TextSourceFile, WorkspaceIndex,
@@ -44,8 +45,8 @@ use rift_protocol::read::{
 };
 use rift_ranking::{
     DocumentIdentity, FileRowFrequencies, FusedCandidate, IdentifierMatchClass, IdentifierRanking,
-    PARSED_QUERY_MEMBERS_MAX, ParsedQuery, QueryPhase, RankedCandidates, RankingInput,
-    RankingWeights, SearchableField, fuse,
+    PARSED_QUERY_MEMBERS_MAX, ParsedQuery, QueryPhase, RankedCandidates, RankedIdentity,
+    RankingInput, RankingInputKind, RankingWeights, SearchableField, fuse,
 };
 use rift_syntax::{ByteRange, SyntaxSymbol};
 
@@ -76,6 +77,7 @@ pub struct StoreAnswer {
     file_rows: Option<FileRowFrequencies>,
     pattern_bounds: PatternBounds,
     pattern_candidates: Option<PatternCandidates>,
+    history: Vec<HistoryMatch>,
 }
 
 impl StoreAnswer {
@@ -93,6 +95,7 @@ impl StoreAnswer {
             file_rows: None,
             pattern_bounds: PatternBounds::default(),
             pattern_candidates: None,
+            history: Vec::new(),
         }
     }
 
@@ -116,6 +119,7 @@ impl StoreAnswer {
             file_rows: None,
             pattern_bounds: PatternBounds::default(),
             pattern_candidates: None,
+            history: Vec::new(),
         }
     }
 
@@ -130,6 +134,7 @@ impl StoreAnswer {
             file_rows: None,
             pattern_bounds: PatternBounds::default(),
             pattern_candidates: None,
+            history: Vec::new(),
         }
     }
 
@@ -156,6 +161,36 @@ impl StoreAnswer {
     #[must_use]
     pub const fn file_rows(&self) -> Option<&FileRowFrequencies> {
         self.file_rows.as_ref()
+    }
+
+    /// The same answer, carrying the rows kept commits hold and the served tree does not,
+    /// best first. They rank after every row of the served tree.
+    #[must_use]
+    pub fn with_history(mut self, history: Vec<HistoryMatch>) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// The rows kept commits hold and the served tree does not, best first.
+    #[must_use]
+    pub fn history(&self) -> &[HistoryMatch] {
+        &self.history
+    }
+
+    /// The history rows as one ranking input, or nothing when the store read none.
+    fn history_input(&self) -> Option<RankingInput> {
+        (!self.history.is_empty()).then(|| {
+            RankingInput::new(
+                RankingInputKind::History,
+                self.history
+                    .iter()
+                    .map(|matched| {
+                        let lexical = matched.lexical();
+                        RankedIdentity::new(lexical.identity().clone(), lexical.fields())
+                    })
+                    .collect(),
+            )
+        })
     }
 
     /// The same answer under the `[search]` bounds a `pattern` search runs under.
@@ -596,6 +631,7 @@ impl ReadService {
                 { identifier_input(index, matcher, root, query, sources, fetch_limit) }
             )?];
             inputs.extend(store.precise().iter().cloned());
+            inputs.extend(store.history_input());
             let screened = screen.projected(&inputs, query, QueryPhase::Precise)?;
             let mut ranked = rift_tracing::traced!(
                 component = "search",

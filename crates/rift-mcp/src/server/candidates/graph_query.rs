@@ -369,7 +369,7 @@ impl RiftMcp {
         let mut retrieved = Vec::new();
         let mut acquisition = FlowAcquisition::new(self, resolved, limits, deadline);
         for selection in query.retrieval_requests() {
-            let result = match self.query_retrieval(selection, limits).await? {
+            let result = match Box::pin(self.query_retrieval(selection, limits)).await? {
                 Ok(result) => result,
                 Err(reason) => return Ok(Err(reason)),
             };
