@@ -417,6 +417,7 @@ fn profile_key_already_registered_is_refused_instead_of_replaced() -> TestResult
         written: BTreeMap::from([("api".to_owned(), "../api".to_owned())]),
         primary: Some(primary.canonicalize()?),
         refused: BTreeMap::new(),
+        scopes: BTreeMap::new(),
     };
     let refused = registrations
         .with_profiles(&primary, &saved(&[]))

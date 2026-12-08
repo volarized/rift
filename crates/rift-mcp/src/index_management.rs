@@ -16,6 +16,81 @@ pub use state::{IndexInfo, WorkspaceIndexInfo, current_info, info, served_info};
 
 use crate::{BuildCheckout, WorkspaceStorage};
 
+/// What one index a project serves is: the project itself, a registered project, or a
+/// profile of either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IndexScope {
+    /// The project the command runs in.
+    Current,
+    /// A project registered in `[projects]`, by registration name.
+    Project(String),
+    /// A profile of the current project (`project` absent) or of a registered project.
+    Profile {
+        /// The registered project that declares the profile.
+        project: Option<String>,
+        /// The profile name.
+        profile: String,
+    },
+}
+
+impl IndexScope {
+    /// The registered project this index belongs to.
+    #[must_use]
+    pub fn project(&self) -> Option<&str> {
+        match self {
+            Self::Current | Self::Profile { project: None, .. } => None,
+            Self::Project(project)
+            | Self::Profile {
+                project: Some(project),
+                ..
+            } => Some(project),
+        }
+    }
+
+    /// The profile this index serves.
+    #[must_use]
+    pub fn profile(&self) -> Option<&str> {
+        match self {
+            Self::Profile { profile, .. } => Some(profile),
+            Self::Current | Self::Project(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for IndexScope {
+    /// `local` for the current project, `oss` for a registered project, `oss :dev` or
+    /// `:dev` for a profile.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Current => formatter.write_str("local"),
+            Self::Project(project) => formatter.write_str(project),
+            Self::Profile {
+                project: Some(project),
+                profile,
+            } => write!(formatter, "{project} :{profile}"),
+            Self::Profile {
+                project: None,
+                profile,
+            } => write!(formatter, ":{profile}"),
+        }
+    }
+}
+
+/// The current project at `root` and every index it serves: its profiles, each registered
+/// project, and each registered project's profiles, the set `rift index info` lists and a
+/// proxy started at `root` serves.
+///
+/// # Errors
+/// Reports a configuration the proxy refuses.
+pub fn served_indexes(
+    root: &Path,
+    home: Option<&Path>,
+) -> Result<Vec<(IndexScope, std::path::PathBuf)>, RiftError> {
+    let mut indexes = vec![(IndexScope::Current, root.to_path_buf())];
+    indexes.extend(crate::proxy::served_indexes(root, home)?);
+    Ok(indexes)
+}
+
 /// Which persisted rows an index sync refreshes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncMode {

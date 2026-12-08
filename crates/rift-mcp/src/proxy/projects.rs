@@ -9,6 +9,9 @@ use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolNamespace};
 #[cfg(test)]
 mod tests;
 
+/// A registered project's profile as its backend name, project, profile name, and root.
+type ProjectProfile = (String, Option<String>, String, PathBuf);
+
 /// Canonical roots retained for one connection, keyed by backend name.
 ///
 /// A registered project's own profiles are registered beside it; the projects they register
@@ -21,6 +24,8 @@ pub(super) struct Registrations {
     written: BTreeMap<String, String>,
     primary: Option<PathBuf>,
     refused: BTreeMap<String, RiftError>,
+    /// What each backend name serves, recorded when it is registered.
+    scopes: BTreeMap<String, crate::index_management::IndexScope>,
 }
 
 impl Registrations {
@@ -37,6 +42,7 @@ impl Registrations {
         let mut roots = BTreeMap::new();
         let mut written = BTreeMap::new();
         let mut names = BTreeMap::new();
+        let mut scopes = BTreeMap::new();
         for (name, path) in merged.0 {
             let saved_path = saved.get(&name);
             let resolved = resolve_path(root, &name, &path, home)?;
@@ -60,6 +66,10 @@ impl Registrations {
                     .detail("registrations name the same canonical root")
                     .error());
             }
+            scopes.insert(
+                name.clone(),
+                crate::index_management::IndexScope::Project(name.clone()),
+            );
             roots.insert(name, path);
         }
         Ok(Self {
@@ -67,6 +77,7 @@ impl Registrations {
             written,
             primary: Some(primary),
             refused: BTreeMap::new(),
+            scopes,
         })
     }
 
@@ -90,7 +101,7 @@ impl Registrations {
         let project_paths: Vec<&PathBuf> = self
             .roots
             .values()
-            .chain(project_profiles.iter().map(|(_, _, path)| path))
+            .chain(project_profiles.iter().map(|(_, _, _, path)| path))
             .collect();
         if let Some(name) = overlapping_profile(&primary_profiles, &project_paths) {
             return errors::core::configuration_invalid()
@@ -101,20 +112,17 @@ impl Registrations {
         }
         let profiles = primary_profiles
             .into_iter()
-            .map(|(name, path)| (super::identity::profile_key(&name), name, path))
+            .map(|(name, path)| (super::identity::profile_key(&name), None, name, path))
             .chain(project_profiles);
-        for (key, name, path) in profiles {
-            self.register_profile(key, name, path)?;
+        for (key, project, name, path) in profiles {
+            self.register_profile(key, project, name, path)?;
         }
         Ok(self)
     }
 
     /// Each registered project's own profiles as backend key, profile name, and root. A registered
     /// project whose configuration is refused contributes none and keeps its refusal.
-    fn project_profiles(
-        &mut self,
-        root: &Path,
-    ) -> Result<Vec<(String, String, PathBuf)>, RiftError> {
+    fn project_profiles(&mut self, root: &Path) -> Result<Vec<ProjectProfile>, RiftError> {
         let mut profiles = Vec::new();
         for (project, project_root) in &self.roots {
             let origin = rift_server::ProjectOrigin {
@@ -129,7 +137,12 @@ impl Registrations {
                 }
             };
             for (name, path) in roots {
-                profiles.push((checked_profile_key(project, &name)?, name, path));
+                profiles.push((
+                    checked_profile_key(project, &name)?,
+                    Some(project.clone()),
+                    name,
+                    path,
+                ));
             }
         }
         Ok(profiles)
@@ -138,6 +151,7 @@ impl Registrations {
     fn register_profile(
         &mut self,
         key: String,
+        project: Option<String>,
         name: String,
         path: PathBuf,
     ) -> Result<(), RiftError> {
@@ -145,8 +159,17 @@ impl Registrations {
             "profile names the primary project root"
         } else if self.roots.values().any(|other| other == &path) {
             "profile and registered project name the same canonical root"
-        } else if let std::collections::btree_map::Entry::Vacant(entry) = self.roots.entry(key) {
+        } else if let std::collections::btree_map::Entry::Vacant(entry) =
+            self.roots.entry(key.clone())
+        {
             entry.insert(path);
+            self.scopes.insert(
+                key,
+                crate::index_management::IndexScope::Profile {
+                    project,
+                    profile: name,
+                },
+            );
             return Ok(());
         } else {
             "profile scope names an already registered project"
@@ -177,6 +200,15 @@ impl Registrations {
 
     pub(super) fn names(&self) -> impl Iterator<Item = &str> {
         self.roots.keys().map(String::as_str)
+    }
+
+    /// Each registered project and profile as what it serves and its root, by backend name.
+    pub(super) fn scoped_entries(
+        &self,
+    ) -> impl Iterator<Item = (&crate::index_management::IndexScope, &Path)> {
+        self.roots
+            .iter()
+            .filter_map(|(name, root)| self.scopes.get(name).map(|scope| (scope, root.as_path())))
     }
 
     pub(super) fn entries(&self) -> impl Iterator<Item = (&str, &Path)> {

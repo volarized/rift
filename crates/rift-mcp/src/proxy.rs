@@ -129,9 +129,27 @@ pub async fn serve_proxy(
     outcome
 }
 
-/// The projects a proxy started at `root` serves besides `root` itself, by registration
-/// name: the primary project's profiles, each saved project, and each registered
+/// The projects a proxy started at `root` serves besides `root` itself, as what each
+/// serves and its root: the primary project's profiles, each saved project, and each registered
 /// project's own profiles, ordered by name.
+///
+/// # Errors
+///
+/// Returns the configuration refusal the proxy would answer with at start.
+pub(crate) fn served_indexes(
+    root: &Path,
+    home: Option<&Path>,
+) -> Result<Vec<(crate::index_management::IndexScope, std::path::PathBuf)>, RiftError> {
+    let configuration = rift_server::load_configuration(root)?;
+    let registrations = projects::Registrations::accept(root, &configuration.projects, &[], home)?
+        .with_profiles(root, &configuration)?;
+    Ok(registrations
+        .scoped_entries()
+        .map(|(scope, path)| (scope.clone(), path.to_path_buf()))
+        .collect())
+}
+
+/// [`served_indexes`] by registration name.
 ///
 /// # Errors
 ///
