@@ -1032,12 +1032,21 @@ pub(crate) fn size(bytes: u64) -> String {
     format!("0.{hundredths:02} MB")
 }
 
+/// A table size uses the existing decimal formatter with exactly one fraction digit.
+pub(crate) fn table_size(bytes: u64) -> String {
+    let rendered = size(bytes);
+    let (number, unit) = rendered.split_once(' ').expect("formatted size has a unit");
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, "0"));
+    format!("{whole}.{} {unit}", &fraction[..1])
+}
+
 /// Rows of padded columns under a muted header, with no box drawing.
 #[derive(Debug, Default)]
 pub(crate) struct Table {
     header: Vec<&'static str>,
     right: Vec<bool>,
     rows: Vec<Vec<Span>>,
+    units: Vec<usize>,
 }
 
 impl Table {
@@ -1047,7 +1056,14 @@ impl Table {
             header: columns.iter().map(|(name, _)| *name).collect(),
             right: columns.iter().map(|(_, right)| *right).collect(),
             rows: Vec::new(),
+            units: Vec::new(),
         }
+    }
+
+    /// Aligns the number and unit separately within a size column.
+    pub(crate) fn with_units(mut self, column: usize) -> Self {
+        self.units.push(column);
+        self
     }
 
     /// Appends one row; a cell is text with an optional role.
@@ -1082,6 +1098,21 @@ impl Table {
                 widths[column] = widths[column].max(cell.text.width());
             }
         }
+        let mut unit_widths = vec![0; columns];
+        let mut number_widths = vec![0; columns];
+        for row in &self.rows {
+            for &column in &self.units {
+                if let Some(cell) = row.get(column)
+                    && let Some((number, unit)) = cell.text.rsplit_once(' ')
+                {
+                    number_widths[column] = number_widths[column].max(number.width());
+                    unit_widths[column] = unit_widths[column].max(unit.width());
+                }
+            }
+        }
+        for &column in &self.units {
+            widths[column] = widths[column].max(number_widths[column] + 1 + unit_widths[column]);
+        }
         // A line's last cell carries no trailing fill.
         let pad = |column: usize, text: &str, last: usize| {
             let fill = " ".repeat(widths[column].saturating_sub(text.width()));
@@ -1106,7 +1137,27 @@ impl Table {
                 if column > 0 {
                     line = line.plain("  ");
                 }
-                line = line.span(pad(column, &cell.text, row.len() - 1), cell.role);
+                let text = if self.units.contains(&column)
+                    && let Some((number, unit)) = cell.text.rsplit_once(' ')
+                {
+                    format!(
+                        "{}{} {}{}",
+                        " ".repeat(widths[column] - unit_widths[column] - 1 - number.width()),
+                        number,
+                        unit,
+                        " ".repeat(unit_widths[column] - unit.width()),
+                    )
+                } else {
+                    pad(column, &cell.text, row.len() - 1)
+                };
+                line = line.span(
+                    if column + 1 == row.len() {
+                        text.trim_end().to_owned()
+                    } else {
+                        text
+                    },
+                    cell.role,
+                );
             }
             lines.push(line);
         }
@@ -1515,7 +1566,8 @@ mod tests {
 
     #[test]
     fn a_table_pads_columns_under_a_muted_header() {
-        let mut table = super::Table::new(&[("WORKTREE", false), ("SIZE", true), ("SYNC", false)]);
+        let mut table = super::Table::new(&[("WORKTREE", false), ("SIZE", true), ("SYNC", false)])
+            .with_units(1);
         table.row(vec![
             ("/home/dev/project".to_owned(), None),
             ("9.8 MB".to_owned(), None),
@@ -1557,6 +1609,79 @@ mod tests {
             .map(|line| line.render(OutputStyle::plain()))
             .collect();
         assert_eq!(plain, ["NAME", "a            extra  tail", "longer name"]);
+    }
+
+    #[test]
+    fn a_table_aligns_tree_paths_sizes_and_missing_counts() {
+        let mut table = super::Table::new(&[
+            ("PATH", false),
+            ("SIZE", true),
+            ("SYMBOLS", true),
+            ("EDGES", true),
+            ("SYNC", false),
+        ])
+        .with_units(1);
+        for (path, bytes, symbols, edges) in [
+            ("/work/project", 1_500_000_000, "151,711", "2,323"),
+            ("├── cloud", 23_400_000, "—", "—"),
+            ("└── oss", 1_300_000_000, "300,152", "195,661"),
+            ("    ├── dev", 40_200_000, "2,958", "14,167"),
+            ("    └── docs", 27_000_000, "—", "—"),
+        ] {
+            table.row(vec![
+                (path.to_owned(), None),
+                (super::table_size(bytes), None),
+                (symbols.to_owned(), None),
+                (edges.to_owned(), None),
+                ("idle".to_owned(), None),
+            ]);
+        }
+        let plain: Vec<_> = table
+            .lines()
+            .iter()
+            .map(|line| line.render(OutputStyle::plain()))
+            .collect();
+        assert_eq!(
+            plain,
+            [
+                "PATH              SIZE  SYMBOLS    EDGES  SYNC",
+                "/work/project   1.5 GB  151,711    2,323  idle",
+                "├── cloud      23.4 MB        —        —  idle",
+                "└── oss         1.3 GB  300,152  195,661  idle",
+                "    ├── dev    40.2 MB    2,958   14,167  idle",
+                "    └── docs   27.0 MB        —        —  idle",
+            ]
+        );
+        assert!(plain.iter().all(|line| !line.ends_with(' ')));
+        assert_eq!(super::table_size(0), "0.0 MB");
+        assert_eq!(super::table_size(123_456), "0.1 MB");
+    }
+
+    #[test]
+    fn table_columns_measure_wide_and_combining_characters_and_align_unit_slots() {
+        let mut table = super::Table::new(&[("PATH", false), ("SIZE", true)]).with_units(1);
+        table.row(vec![
+            ("├── 界".to_owned(), None),
+            ("9.0 B".to_owned(), None),
+        ]);
+        table.row(vec![
+            ("│   e\u{301}".to_owned(), None),
+            ("12.0 MB".to_owned(), None),
+        ]);
+        let plain: Vec<_> = table
+            .lines()
+            .iter()
+            .map(|line| line.render(OutputStyle::plain()))
+            .collect();
+        assert_eq!(
+            plain,
+            [
+                "PATH       SIZE",
+                "├── 界   9.0 B",
+                "│   e\u{301}   12.0 MB"
+            ]
+        );
+        assert!(plain.iter().all(|line| !line.ends_with(' ')));
     }
 
     #[test]

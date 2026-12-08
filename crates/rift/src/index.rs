@@ -20,7 +20,7 @@ use rift_tracing::Readings;
 use crate::style::{
     BlockRecords, Format, Glyph, Output, OutputStyle, Report, Role, SPINNER_TICK, StatusLine,
     Stream, Table, Verbosity, begin_status_block, end_status_block, finished_style, log_prefix,
-    running_style, size, status_target, thousands,
+    running_style, size, status_target, table_size, thousands,
 };
 
 mod each;
@@ -1451,15 +1451,16 @@ impl InfoReport {
             ("SYMBOLS", true),
             ("EDGES", true),
             ("SYNC", false),
-        ]);
+        ])
+        .with_units(1);
         let known = |value: Option<u64>| match value {
             Some(value) => (thousands(value), None),
-            None => ("unknown".to_owned(), Some(Role::Muted)),
+            None => ("—".to_owned(), Some(Role::Muted)),
         };
         for row in &self.paths {
             table.row(vec![
                 (row.label(), None),
-                (size(row.bytes), None),
+                (table_size(row.bytes), None),
                 known(row.counts().0),
                 known(row.counts().1),
                 if row.syncing {
@@ -1935,7 +1936,7 @@ mod tests {
             syncing: true,
             paths: vec![
                 super::PathReport {
-                    path: "/home/dev/project".into(),
+                    path: "/work/project".into(),
                     name: None,
                     bytes: 9_800_000,
                     symbols: Some(18_234),
@@ -1944,7 +1945,7 @@ mod tests {
                     sync: None,
                 },
                 super::PathReport {
-                    path: "/home/dev/project-spike".into(),
+                    path: "/work/project-spike".into(),
                     name: None,
                     bytes: 2_300_000,
                     symbols: None,
@@ -1962,8 +1963,8 @@ mod tests {
                 "Index sync: indexing",
                 "Indexed totals: 18234 symbols, 40112 edges (1/2 paths)",
                 "Shared repository index: 398.1 MB",
-                "/home/dev/project | 9.8 MB | 18234 symbols, 40112 edges",
-                "/home/dev/project-spike | 2.3 MB | totals unknown | indexing",
+                "/work/project | 9.8 MB | 18234 symbols, 40112 edges",
+                "/work/project-spike | 2.3 MB | totals unknown | indexing",
             ]
         );
         let terminal = OutputStyle {
@@ -1977,9 +1978,9 @@ mod tests {
                 "   Indexed totals           18,234 symbols, 40,112 edges (1/2 paths)",
                 "   Shared repository index  398.1 MB",
                 "",
-                "PATH                       SIZE  SYMBOLS    EDGES  SYNC",
-                "/home/dev/project        9.8 MB   18,234   40,112  idle",
-                "/home/dev/project-spike  2.3 MB  unknown  unknown  indexing",
+                "PATH                   SIZE  SYMBOLS   EDGES  SYNC",
+                "/work/project        9.8 MB   18,234  40,112  idle",
+                "/work/project-spike  2.3 MB        —       —  indexing",
             ]
         );
         let document = info.json().to_string();
@@ -2008,7 +2009,7 @@ mod tests {
         sync: Option<ServerIndexStatus>,
     ) -> super::PathReport {
         super::PathReport {
-            path: format!("/home/dev/{name}").into(),
+            path: format!("/work/{name}").into(),
             name: Some(name.to_owned()),
             bytes,
             symbols: counts.map(|(symbols, _)| symbols),
@@ -2037,7 +2038,7 @@ mod tests {
             syncing: true,
             paths: vec![
                 super::PathReport {
-                    path: "/home/dev/project".into(),
+                    path: "/work/project".into(),
                     name: None,
                     bytes: 9_800_000,
                     symbols: Some(18_234),
@@ -2056,16 +2057,16 @@ mod tests {
         assert_eq!(
             printed(&info, terminal),
             [
-                "PATH                 SIZE  SYMBOLS    EDGES  SYNC",
-                "/home/dev/project  9.8 MB   18,234   40,112  idle",
-                "|- docs            2.1 MB    1,204    2,410  idle",
-                "|- tools           2.3 MB  unknown  unknown  preparing 512/2,944 files, 38 files/s, ~1m 04s",
+                "PATH             SIZE  SYMBOLS   EDGES  SYNC",
+                "/work/project  9.8 MB   18,234  40,112  idle",
+                "|- docs        2.1 MB    1,204   2,410  idle",
+                "|- tools       2.3 MB        —       —  preparing 512/2,944 files, 38 files/s, ~1m 04s",
             ]
         );
         assert_eq!(
             printed(&info, OutputStyle::plain()),
             [
-                "/home/dev/project | 9.8 MB | 18234 symbols, 40112 edges",
+                "/work/project | 9.8 MB | 18234 symbols, 40112 edges",
                 "|- docs | 2.1 MB | 1204 symbols, 2410 edges",
                 "|- tools | 2.3 MB | totals unknown | preparing 512/2944 files, 38 files/s, ~1m 04s",
             ]
@@ -2119,16 +2120,16 @@ mod tests {
         assert_eq!(
             printed(&info, terminal),
             [
-                "PATH                 SIZE  SYMBOLS    EDGES  SYNC",
-                "/home/dev/project  9.8 MB   48,210    9,312  assembling 2,944/2,944 files",
-                "|- docs            2.1 MB    1,204    2,410  idle",
-                "|- tools           2.3 MB      120  unknown  preparing 512/2,944 files, 38 files/s, ~1m 04s",
+                "PATH             SIZE  SYMBOLS   EDGES  SYNC",
+                "/work/project  9.8 MB   48,210   9,312  assembling 2,944/2,944 files",
+                "|- docs        2.1 MB    1,204   2,410  idle",
+                "|- tools       2.3 MB      120       —  preparing 512/2,944 files, 38 files/s, ~1m 04s",
             ]
         );
         assert_eq!(
             printed(&info, OutputStyle::plain()),
             [
-                "/home/dev/project | 9.8 MB | 48210 symbols, 9312 edges | assembling 2944/2944 files",
+                "/work/project | 9.8 MB | 48210 symbols, 9312 edges | assembling 2944/2944 files",
                 "|- docs | 2.1 MB | 1204 symbols, 2410 edges",
                 "|- tools | 2.3 MB | 120 symbols, edges unknown | preparing 512/2944 files, 38 files/s, ~1m 04s",
             ]
