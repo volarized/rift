@@ -3,13 +3,13 @@
 mod pattern;
 mod search;
 
-pub use search::{HeldDeclaration, HistoryDeclaration, HistoryMatch};
+pub use search::{HistoryDeclaration, HistoryMatch};
 
-use crate::lexical::RepositoryLexicalRecord;
+use crate::lexical::{LexicalDocumentRecord, RepositoryLexicalRecord};
 use rusqlite::{CachedStatement, Connection, Transaction, params};
 
 /// The statements that create the lexical projection tables, in order.
-pub(crate) fn layout() -> [String; 6] {
+pub(crate) fn layout() -> [String; 10] {
     [
         "CREATE TABLE repo_lexical_ready(
             generation INTEGER PRIMARY KEY REFERENCES repo_generations ON DELETE CASCADE
@@ -23,8 +23,7 @@ pub(crate) fn layout() -> [String; 6] {
         "CREATE TABLE repo_lexical_documents(
             id INTEGER PRIMARY KEY, projection INTEGER NOT NULL, identity TEXT NOT NULL,
             kind TEXT NOT NULL, byte_offset INTEGER, byte_length INTEGER NOT NULL,
-            tokens INTEGER NOT NULL, language TEXT, exact_kind TEXT, name TEXT,
-            qualified_name TEXT, start INTEGER, end INTEGER, UNIQUE(projection,identity)
+            tokens INTEGER NOT NULL, UNIQUE(projection,identity)
         )"
         .to_owned(),
         format!(
@@ -42,6 +41,29 @@ pub(crate) fn layout() -> [String; 6] {
         ),
         "CREATE VIRTUAL TABLE repo_lexical_words USING fts5vocab(repo_lexical_fts,'instance')"
             .to_owned(),
+        // History rows live apart from the rows of served trees. The tables above then
+        // hold current rows only, and their counts and scores never see history.
+        "CREATE TABLE repo_history_versions(
+            id INTEGER PRIMARY KEY, generation INTEGER NOT NULL, path TEXT NOT NULL,
+            UNIQUE(generation,path)
+        )"
+        .to_owned(),
+        "CREATE TABLE repo_history_documents(
+            id INTEGER PRIMARY KEY, version INTEGER NOT NULL, identity TEXT NOT NULL,
+            kind TEXT NOT NULL, byte_offset INTEGER, byte_length INTEGER NOT NULL,
+            language TEXT NOT NULL, exact_kind TEXT NOT NULL, name TEXT NOT NULL,
+            qualified_name TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
+            line INTEGER NOT NULL
+        )"
+        .to_owned(),
+        "CREATE INDEX repo_history_documents_version ON repo_history_documents(version)".to_owned(),
+        format!(
+            "CREATE VIRTUAL TABLE repo_history_fts USING fts5(
+            name,qualified_name,identifier_terms,signature,documentation,file_content,
+            content='', contentless_delete=1, tokenize='{}'
+        )",
+            rift_ranking::CORPUS_TOKENIZER
+        ),
     ]
 }
 
@@ -92,9 +114,8 @@ impl<'db> ProjectionWriter<'db> {
                  WHERE id=?1",
             )?,
             document: db.prepare_cached(
-                "INSERT INTO repo_lexical_documents(projection,identity,kind,byte_offset,byte_length,tokens,
-                 language,exact_kind,name,qualified_name,start,end)
-                 VALUES(?1,?2,?3,?4,?5,0,?6,?7,?8,?9,?10,?11)",
+                "INSERT INTO repo_lexical_documents(projection,identity,kind,byte_offset,byte_length,tokens)
+                 VALUES(?1,?2,?3,?4,?5,0)",
             )?,
             words: db.prepare_cached(
                 "INSERT INTO repo_lexical_fts(rowid,name,qualified_name,identifier_terms,signature,documentation,file_content)
@@ -111,35 +132,22 @@ impl<'db> ProjectionWriter<'db> {
     /// Stages the encoded lexical records of `path` and answers the projection's row id and
     /// its document count.
     pub(crate) fn stage(&mut self, path: &str, payload: &[u8]) -> rusqlite::Result<(i64, i64)> {
-        let records: Vec<RepositoryLexicalRecord> =
+        let records: Vec<LexicalDocumentRecord> =
             serde_json::from_slice(payload).map_err(invalid_payload)?;
         self.projection.execute([path])?;
         let projection = self.db.last_insert_rowid();
         let mut total = 0i64;
         let mut files = 0i64;
-        for row in &records {
-            let rec = &row.record;
+        for rec in &records {
             if rec.path != path {
                 return Err(invalid_path());
             }
-            let declaration = row.declaration.as_ref();
-            let language = declaration.map(|declaration| declaration.language.identity_segment());
             self.document.execute(params![
                 projection,
                 rec.identity,
                 rec.kind,
                 rec.byte_offset,
-                rec.byte_length,
-                language,
-                declaration.map(|declaration| declaration.exact_kind.0.as_str()),
-                declaration.and(rec.name.as_deref()),
-                declaration.and(rec.qualified_name.as_deref()),
-                declaration
-                    .map(|declaration| stored_offset(declaration.start))
-                    .transpose()?,
-                declaration
-                    .map(|declaration| stored_offset(declaration.end))
-                    .transpose()?
+                rec.byte_length
             ])?;
             let id = self.db.last_insert_rowid();
             self.words.execute(params![
@@ -165,6 +173,83 @@ impl<'db> ProjectionWriter<'db> {
         self.totals
             .execute(params![projection, documents, total, files])?;
         Ok((projection, documents))
+    }
+}
+
+/// Writes the symbol rows of one retained file version. The rows hold what a history hit
+/// shows, so a search reads no file to answer one.
+pub(crate) struct HistoryWriter<'db> {
+    db: &'db Connection,
+    version: CachedStatement<'db>,
+    document: CachedStatement<'db>,
+    words: CachedStatement<'db>,
+}
+
+impl<'db> HistoryWriter<'db> {
+    pub(crate) fn new(db: &'db Connection) -> rusqlite::Result<Self> {
+        Ok(Self {
+            db,
+            version: db.prepare_cached(
+                "INSERT OR IGNORE INTO repo_history_versions(generation,path) VALUES(?1,?2)",
+            )?,
+            document: db.prepare_cached(
+                "INSERT INTO repo_history_documents(version,identity,kind,byte_offset,byte_length,
+                 language,exact_kind,name,qualified_name,start,end,line)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            )?,
+            words: db.prepare_cached(
+                "INSERT INTO repo_history_fts(rowid,name,qualified_name,identifier_terms,signature,documentation)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+            )?,
+        })
+    }
+
+    /// Stages the symbol rows among the encoded records of `path` as `generation` holds
+    /// it. Answers false, and writes nothing, when the version already holds its rows.
+    pub(crate) fn stage(
+        &mut self,
+        generation: i64,
+        path: &str,
+        payload: &[u8],
+    ) -> rusqlite::Result<bool> {
+        if self.version.execute(params![generation, path])? == 0 {
+            return Ok(false);
+        }
+        let version = self.db.last_insert_rowid();
+        let records: Vec<RepositoryLexicalRecord> =
+            serde_json::from_slice(payload).map_err(invalid_payload)?;
+        for row in &records {
+            let rec = &row.record;
+            if rec.path != path {
+                return Err(invalid_path());
+            }
+            let Some(declaration) = &row.declaration else {
+                continue;
+            };
+            self.document.execute(params![
+                version,
+                rec.identity,
+                rec.kind,
+                rec.byte_offset,
+                rec.byte_length,
+                declaration.language.identity_segment(),
+                declaration.exact_kind.0.as_str(),
+                rec.name.as_deref().unwrap_or_default(),
+                rec.qualified_name.as_deref().unwrap_or_default(),
+                stored_offset(declaration.start)?,
+                stored_offset(declaration.end)?,
+                stored_offset(declaration.line)?
+            ])?;
+            self.words.execute(params![
+                self.db.last_insert_rowid(),
+                rec.name,
+                rec.qualified_name,
+                rec.identifier_terms,
+                rec.signature,
+                rec.documentation
+            ])?;
+        }
+        Ok(true)
     }
 }
 
@@ -194,6 +279,7 @@ fn column_tokens(bytes: &[u8]) -> rusqlite::Result<i64> {
 }
 
 /// Deletes projections no generation path references, with their documents and postings.
+/// History rows go with the retained commit that held them.
 pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "DELETE FROM repo_lexical_projections WHERE id NOT IN
@@ -206,15 +292,24 @@ pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()>
                 (SELECT 1 FROM repo_lexical_projections p WHERE p.id=d.projection));
         DELETE FROM repo_lexical_documents WHERE NOT EXISTS
             (SELECT 1 FROM repo_lexical_projections p
-             WHERE p.id=repo_lexical_documents.projection);",
+             WHERE p.id=repo_lexical_documents.projection);
+        DELETE FROM repo_history_versions WHERE generation NOT IN
+            (SELECT generation FROM repo_commits);
+        DELETE FROM repo_history_fts WHERE rowid IN (
+            SELECT id FROM repo_history_documents d WHERE NOT EXISTS
+                (SELECT 1 FROM repo_history_versions v WHERE v.id=d.version));
+        DELETE FROM repo_history_documents WHERE NOT EXISTS
+            (SELECT 1 FROM repo_history_versions v
+             WHERE v.id=repo_history_documents.version);",
     )
 }
 
-/// Merges the segments of both full-text indexes.
+/// Merges the segments of the full-text indexes.
 pub(crate) fn optimize(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "INSERT INTO repo_lexical_fts(repo_lexical_fts) VALUES('optimize');
-        INSERT INTO repo_lexical_trigram(repo_lexical_trigram) VALUES('optimize');",
+        INSERT INTO repo_lexical_trigram(repo_lexical_trigram) VALUES('optimize');
+        INSERT INTO repo_history_fts(repo_history_fts) VALUES('optimize');",
     )
 }
 

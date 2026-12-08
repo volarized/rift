@@ -950,6 +950,8 @@ pub(crate) struct RepositoryDeclaration {
     pub(crate) exact_kind: rift_core::ExactKind,
     pub(crate) start: u64,
     pub(crate) end: u64,
+    /// The 1-based line `start` is on.
+    pub(crate) line: u64,
 }
 
 /// One repository row: the record the lexical store writes, and the declaration facts of a

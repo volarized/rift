@@ -352,7 +352,7 @@ impl RepositoryView {
         })
     }
 
-    /// Versions the retained commits of this scope publish with no lexical rows, oldest
+    /// Versions the retained commits of this scope publish with no history rows, oldest
     /// commit first: generation, path, source key and byte length, with no source read.
     /// A pass reads them all again, so a version that leaves the served tree after an
     /// earlier pass skipped it is found by the next one.
@@ -365,7 +365,9 @@ impl RepositoryView {
                 "SELECT c.generation,p.path,p.source,length(s.bytes) FROM repo_commits c
                  JOIN repo_paths p ON p.generation=c.generation
                  JOIN repo_payloads s ON s.digest=p.source
-                 WHERE c.scope=?1 AND p.lexical IS NULL ORDER BY c.position,p.path",
+                 WHERE c.scope=?1 AND NOT EXISTS(SELECT 1 FROM repo_history_versions v
+                     WHERE v.generation=p.generation AND v.path=p.path)
+                 ORDER BY c.position,p.path",
             )?;
             query
                 .query_map([self.scope], |row| {
@@ -421,7 +423,7 @@ impl RepositoryView {
         })
     }
 
-    /// Writes one batch of lexical rows for versions of a retained commit. Answers the
+    /// Writes one batch of history rows for versions of a retained commit. Answers the
     /// paths that took rows. A path another pass filled first keeps its rows, and this
     /// batch stages nothing for it.
     ///
@@ -432,23 +434,20 @@ impl RepositoryView {
         generation: i64,
         rows: &BTreeMap<rift_core::ProjectPath, Vec<u8>>,
     ) -> Result<usize, RiftError> {
-        self.transaction("fill history lexical rows", |tx| {
+        self.transaction("fill history rows", |tx| {
             self.require_scope(tx, generation)?;
-            let mut writer = crate::repository_lexical::ProjectionWriter::new(tx)?;
-            let mut open = tx.prepare_cached(
+            let mut writer = crate::repository_lexical::HistoryWriter::new(tx)?;
+            let mut held = tx.prepare_cached(
                 "SELECT 1 FROM repo_paths
-                 WHERE generation=?1 AND path=?2 AND lexical IS NULL AND source IS NOT NULL",
-            )?;
-            let mut attach = tx.prepare_cached(
-                "UPDATE repo_paths SET lexical=?1 WHERE generation=?2 AND path=?3",
+                 WHERE generation=?1 AND path=?2 AND source IS NOT NULL",
             )?;
             let mut filled = 0;
             for (path, payload) in rows {
-                if !open.exists(params![generation, path.as_str()])? {
-                    continue;
+                if held.exists(params![generation, path.as_str()])?
+                    && writer.stage(generation, path.as_str(), payload)?
+                {
+                    filled += 1;
                 }
-                let (projection, _) = writer.stage(path.as_str(), payload)?;
-                filled += attach.execute(params![projection, generation, path.as_str()])?;
             }
             Ok(filled)
         })

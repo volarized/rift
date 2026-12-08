@@ -32,7 +32,7 @@ use rift_core::constants::{
     DECLARATION_ADDRESS_PREFIX, FORCE_INCLUDE_FILES_MAX, SEARCH_RESULTS_DEFAULT,
 };
 use rift_core::line;
-use rift_index::repository_generation::{HeldDeclaration, HistoryMatch};
+use rift_index::repository_generation::{HistoryMatch, RepositoryRead};
 use rift_index::{
     IndexedFile, LexicalChange, PathChanges, PathMatcher, PatternCandidates, SymbolMatch,
     TextSourceFile, WorkspaceIndex,
@@ -77,30 +77,74 @@ pub struct StoreAnswer {
     file_rows: Option<FileRowFrequencies>,
     pattern_bounds: PatternBounds,
     pattern_candidates: Option<PatternCandidates>,
-    history: Vec<HistoryMatch>,
-    history_index: BTreeMap<DocumentIdentity, usize>,
+    /// Boxed, so an answer with no history rows stays small.
+    history: Option<Box<HistoryAnswer>>,
+}
+
+/// The history rows of one request, best first, and the snapshot they were read in. The
+/// snapshot is kept to read the text of a returned hit later.
+#[derive(Clone, Debug)]
+struct HistoryAnswer {
+    rows: Vec<HistoryMatch>,
+    by_identity: BTreeMap<DocumentIdentity, usize>,
+    source: RepositoryRead,
 }
 
 /// The rows retained revisions hold and the served tree does not, looked up by identity.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HistoryRows<'a> {
-    rows: &'a [HistoryMatch],
-    by_identity: &'a BTreeMap<DocumentIdentity, usize>,
+    answer: Option<&'a HistoryAnswer>,
 }
 
 impl<'a> HistoryRows<'a> {
     /// No rows, for a request that reads no history.
     #[cfg(test)]
-    pub(crate) const EMPTY: HistoryRows<'static> = HistoryRows {
-        rows: &[],
-        by_identity: &BTreeMap::new(),
-    };
+    pub(crate) const EMPTY: HistoryRows<'static> = HistoryRows { answer: None };
 
     /// The row `identity` names, when the store read one.
     fn get(self, identity: &DocumentIdentity) -> Option<&'a HistoryMatch> {
-        self.by_identity
+        let answer = self.answer?;
+        answer
+            .by_identity
             .get(identity)
-            .and_then(|position| self.rows.get(*position))
+            .and_then(|position| answer.rows.get(*position))
+    }
+
+    /// The text of the declaration `matched` names, read out of the file version its
+    /// retained revision holds. One read per call, so callers ask for returned hits only.
+    fn text(self, matched: &HistoryMatch) -> Result<Option<String>, RiftError> {
+        match self.answer {
+            Some(answer) => answer.source.history_text(matched),
+            None => Ok(None),
+        }
+    }
+
+    /// Gives each history hit of `page` its declaration text. The hits of other pages are
+    /// never read.
+    fn populate_sources(self, page: &mut [SearchHit]) -> Result<(), RiftError> {
+        let Some(answer) = self.answer else {
+            return Ok(());
+        };
+        for hit in page {
+            let (Some(revision), Some(path), Some(range)) =
+                (&hit.last_revision, &hit.path, &hit.range)
+            else {
+                continue;
+            };
+            let Some(commit) = revision.git_revision() else {
+                continue;
+            };
+            let held = answer.rows.iter().find(|matched| {
+                matched.commit() == commit.0
+                    && matched.lexical().path().as_str() == path.0
+                    && matched.declaration().range().start == range.start
+                    && matched.declaration().range().end == range.end
+            });
+            if let Some(matched) = held {
+                hit.source = self.text(matched)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -119,8 +163,7 @@ impl StoreAnswer {
             file_rows: None,
             pattern_bounds: PatternBounds::default(),
             pattern_candidates: None,
-            history: Vec::new(),
-            history_index: BTreeMap::new(),
+            history: None,
         }
     }
 
@@ -144,8 +187,7 @@ impl StoreAnswer {
             file_rows: None,
             pattern_bounds: PatternBounds::default(),
             pattern_candidates: None,
-            history: Vec::new(),
-            history_index: BTreeMap::new(),
+            history: None,
         }
     }
 
@@ -160,8 +202,7 @@ impl StoreAnswer {
             file_rows: None,
             pattern_bounds: PatternBounds::default(),
             pattern_candidates: None,
-            history: Vec::new(),
-            history_index: BTreeMap::new(),
+            history: None,
         }
     }
 
@@ -191,32 +232,38 @@ impl StoreAnswer {
     }
 
     /// The same answer, carrying the rows retained revisions hold and the served tree does not,
-    /// best first. They rank after every row of the served tree.
+    /// best first. They rank after every row of the served tree. `source` is the snapshot
+    /// the rows were read in. The text of a returned history hit is read from it.
     #[must_use]
-    pub fn with_history(mut self, history: Vec<HistoryMatch>) -> Self {
-        self.history_index = history
+    pub fn with_history(mut self, rows: Vec<HistoryMatch>, source: RepositoryRead) -> Self {
+        let by_identity = rows
             .iter()
             .enumerate()
             .map(|(position, matched)| (matched.lexical().identity().clone(), position))
             .collect();
-        self.history = history;
+        self.history = Some(Box::new(HistoryAnswer {
+            rows,
+            by_identity,
+            source,
+        }));
         self
     }
 
     /// The rows retained revisions hold and the served tree does not, best first.
     pub(crate) fn history(&self) -> HistoryRows<'_> {
         HistoryRows {
-            rows: &self.history,
-            by_identity: &self.history_index,
+            answer: self.history.as_deref(),
         }
     }
 
     /// The history rows as one ranking input, or nothing when the store read none.
     fn history_input(&self) -> Option<RankingInput> {
-        (!self.history.is_empty()).then(|| {
+        let answer = self.history.as_deref()?;
+        (!answer.rows.is_empty()).then(|| {
             RankingInput::new(
                 RankingInputKind::History,
-                self.history
+                answer
+                    .rows
                     .iter()
                     .map(|matched| {
                         let lexical = matched.lexical();
@@ -347,6 +394,9 @@ impl ReadService {
             |results, selected, payloads, limit| {
                 let (mut results, pagination) = page(results, params.page, limit);
                 let warnings = self.populate_search_payloads(&mut results, selected, payloads)?;
+                if payloads.source {
+                    store.history().populate_sources(&mut results)?;
+                }
                 Ok(((results, pagination), warnings))
             },
         )?;
@@ -1230,12 +1280,10 @@ impl CandidateScreen<'_> {
                 }
                 // A row only retained revisions hold answers as the symbol it declared.
                 None => self.history.get(identity).is_some_and(|matched| {
-                    matched.declaration().is_some()
-                        && matches!(
-                            self.target,
-                            SearchParamsTarget::All | SearchParamsTarget::Symbol
-                        )
-                        && includes(self.matcher, self.root, matched.lexical().path())
+                    matches!(
+                        self.target,
+                        SearchParamsTarget::All | SearchParamsTarget::Symbol
+                    ) && includes(self.matcher, self.root, matched.lexical().path())
                 }),
             },
         )
@@ -1276,13 +1324,9 @@ fn resolve_ranked_hits(
             continue;
         }
         let Some(resolved) = resolve_candidate(index, resolution, candidate.identity())? else {
-            if let Some(hit) = history
-                .get(candidate.identity())
-                .map(|matched| history_hit(matched, candidate, criteria.payloads))
-                .transpose()?
-                .flatten()
-            {
-                results.push(hit);
+            // The text of a history hit is read once the page is cut.
+            if let Some(matched) = history.get(candidate.identity()) {
+                results.push(history_hit(matched, candidate)?);
             }
             continue;
         };
@@ -1306,32 +1350,30 @@ fn resolve_ranked_hits(
 }
 
 impl CandidateScreen<'_> {
-    /// The hit of a row only retained revisions hold, when `candidate` names one this request
-    /// read and that row declares a symbol.
+    /// The hit of a row only retained revisions hold, when `candidate` names one this
+    /// request read. A candidate answer is paged by its reader, so each hit carries its
+    /// text when the request asks for source.
     fn history_hit(
         &self,
         candidate: &FusedCandidate,
         payloads: HitPayloads,
     ) -> Result<Option<SearchHit>, RiftError> {
-        self.history
-            .get(candidate.identity())
-            .map(|matched| history_hit(matched, candidate, payloads))
-            .transpose()
-            .map(Option::flatten)
+        let Some(matched) = self.history.get(candidate.identity()) else {
+            return Ok(None);
+        };
+        let mut hit = history_hit(matched, candidate)?;
+        if payloads.source {
+            hit.source = self.history.text(matched)?;
+        }
+        Ok(Some(hit))
     }
 }
 
-/// The hit of a symbol only retained revisions hold: its declaration as the row stored it, and
-/// the newest retained revision whose tree held it, and its line and text in that commit's
-/// file. `None` for a row that names no declaration.
-fn history_hit(
-    matched: &HistoryMatch,
-    candidate: &FusedCandidate,
-    payloads: HitPayloads,
-) -> Result<Option<SearchHit>, RiftError> {
-    let Some(declaration) = matched.declaration() else {
-        return Ok(None);
-    };
+/// The hit of a symbol only retained revisions hold: its declaration and line as the fill
+/// stored them, and the newest retained revision whose tree held it. The hit carries no
+/// source text. No file is read here.
+fn history_hit(matched: &HistoryMatch, candidate: &FusedCandidate) -> Result<SearchHit, RiftError> {
+    let declaration = matched.declaration();
     let symbol = Symbol {
         fqdn: None,
         registry: None,
@@ -1355,28 +1397,25 @@ fn history_hit(
         document_local: false,
     };
     let range = declaration.range();
-    Ok(Some(SearchHit {
+    Ok(SearchHit {
         hit: SearchHitTarget::Symbol {
             symbol: Box::new(symbol),
         },
         score: Some(candidate.score()),
         matched_by: vec![MatchedField::History],
-        source: payloads
-            .source
-            .then(|| matched.held().map(|held| held.text().to_owned()))
-            .flatten(),
+        source: None,
         range: Some(rift_protocol::read::TextRange {
             start: range.start,
             end: range.end,
         }),
-        line: matched.held().map(HeldDeclaration::line),
+        line: Some(declaration.line()),
         path: Some(project_path(matched.lexical().path())),
         unit: None,
         traversal_path: None,
         distance: None,
         change: None,
         last_revision: Some(rift_protocol::revision::Revision::commit(matched.commit())?),
-    }))
+    })
 }
 
 /// Keeps the best-ranked facet and combines fields that matched the same symbol.

@@ -1201,10 +1201,16 @@ struct PhasedRanking {
     /// The document frequencies a body match scores declarations with, read beside the
     /// ranking; absent for a query carrying no term.
     file_rows: Option<FileRowFrequencies>,
-    /// Rows retained revisions hold and the served tree does not, best first; empty when the
-    /// request reads no history.
-    history: Vec<rift_index::repository_generation::HistoryMatch>,
+    /// Rows retained revisions hold and the served tree does not, when the request read
+    /// some. Boxed, so an answer with none stays small.
+    history: Option<Box<HistoryRows>>,
 }
+
+/// History rows, best first, and the snapshot they were read in.
+type HistoryRows = (
+    Vec<rift_index::repository_generation::HistoryMatch>,
+    RepositoryRead,
+);
 
 /// The ranking one search request merges, and what the search index's own state adds to
 /// that answer's warnings.
@@ -1272,10 +1278,13 @@ fn ranking_of(
                 .map(lexical_truncated)
                 .into_iter()
                 .collect();
+            let answer = StoreAnswer::new(phased.precise, phased.broad, weights)
+                .with_file_rows(phased.file_rows);
             Some(SearchRanking {
-                answer: StoreAnswer::new(phased.precise, phased.broad, weights)
-                    .with_file_rows(phased.file_rows)
-                    .with_history(phased.history),
+                answer: match phased.history {
+                    Some(history) => answer.with_history(history.0, history.1),
+                    None => answer,
+                },
                 warnings,
                 lexical_commit_pending: false,
             })
@@ -3214,6 +3223,54 @@ impl RiftMcp {
         (path, history): (Option<&rift_core::ProjectPath>, HistoryRead),
         generation: Option<&RepositoryRead>,
     ) -> Result<RevisionScoped<PhasedRanking>, StoreReadFailure> {
+        // History rows are read on a second connection of the same generation, at the same
+        // time as the current reads. Both run on the one blocking executor, so no reader
+        // is added.
+        let history = async {
+            let (HistoryRead::Kept, Some(view)) = (history, generation.cloned()) else {
+                return Ok(None);
+            };
+            let asked = query.clone();
+            let path = path.cloned();
+            let limit = self.fetch_limit().min(index.lexical_limits().matches_max());
+            self.blocking
+                .run("repository history query", move || {
+                    let Some(snapshot) = view.second()? else {
+                        return Ok(None);
+                    };
+                    let rows = snapshot.search_history(
+                        &asked,
+                        QueryPhase::Precise,
+                        path.as_ref(),
+                        limit,
+                    )?;
+                    // The snapshot stays open only while a hit may still read its text.
+                    Ok((!rows.is_empty()).then(|| Box::new((rows, snapshot))))
+                })
+                .await
+                .map_err(StoreReadFailure::from)
+        };
+        let current = self.read_current(index, tree_revision, query, path, generation);
+        let (current, history) = tokio::join!(Box::pin(current), Box::pin(history));
+        Ok(match current? {
+            RevisionScoped::Matched(mut phased) => {
+                phased.history = history?;
+                RevisionScoped::Matched(phased)
+            }
+            other => other,
+        })
+    }
+
+    /// The served tree's answer in both query phases, and its file row frequencies. The
+    /// three reads share one connection and run one after another.
+    async fn read_current(
+        &self,
+        index: &SearchIndex,
+        tree_revision: &str,
+        query: &ParsedQuery,
+        path: Option<&rift_core::ProjectPath>,
+        generation: Option<&RepositoryRead>,
+    ) -> Result<RevisionScoped<PhasedRanking>, StoreReadFailure> {
         let precise = self
             .run_phase(
                 index,
@@ -3262,39 +3319,12 @@ impl RiftMcp {
         let file_rows = self
             .file_rows(index, tree_revision, query, generation)
             .await?;
-        let history = match (history, generation.cloned()) {
-            (HistoryRead::Kept, Some(view)) => {
-                let asked = query.clone();
-                let path = path.cloned();
-                let limit = self.fetch_limit().min(index.lexical_limits().matches_max());
-                Box::pin(self.blocking.run("repository history query", move || {
-                    // Each declaration's line and text come from the file its retained revision
-                    // held, read in the same snapshot.
-                    view.search_history(&asked, QueryPhase::Precise, path.as_ref(), limit)?
-                        .into_iter()
-                        .map(|matched| {
-                            if matched.declaration().is_none() {
-                                return Ok(matched);
-                            }
-                            let held = view.file(matched.generation(), matched.lexical().path())?;
-                            Ok(match held {
-                                Some(file) => matched.with_file(&file.source),
-                                None => matched,
-                            })
-                        })
-                        .collect::<Result<Vec<_>, RiftError>>()
-                }))
-                .await
-                .map_err(StoreReadFailure::from)?
-            }
-            (HistoryRead::Kept | HistoryRead::Skipped, _) => Vec::new(),
-        };
         Ok(RevisionScoped::Matched(PhasedRanking {
             lexical_truncated_at,
             precise: precise.into_inputs(),
             broad,
             file_rows,
-            history,
+            history: None,
         }))
     }
 
@@ -13156,7 +13186,7 @@ done
             broad: Vec::new(),
             lexical_truncated_at: None,
             file_rows: None,
-            history: Vec::new(),
+            history: None,
         }
     }
 

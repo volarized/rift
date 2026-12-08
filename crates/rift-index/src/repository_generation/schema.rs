@@ -22,6 +22,7 @@ const LAYOUT: &[&str] = &[
         position INTEGER NOT NULL,
         PRIMARY KEY(scope,oid)
     ) WITHOUT ROWID",
+    "CREATE INDEX repo_commits_generation ON repo_commits(generation)",
     "CREATE TABLE repo_payloads(
         digest BLOB PRIMARY KEY, bytes BLOB NOT NULL
     ) WITHOUT ROWID",

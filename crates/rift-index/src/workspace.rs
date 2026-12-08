@@ -4720,16 +4720,11 @@ impl WorkspaceIndex {
         paths: impl Iterator<Item = &'a ProjectPath>,
         unit_bytes_max: usize,
     ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
-        let paths = paths.collect::<Vec<_>>();
-        let mut declarations = HashMap::new();
-        for path in &paths {
-            if let Some(file) = self.files.get(*path) {
-                repository_declarations(file, &mut declarations);
-            }
-        }
+        // Rows of a served tree resolve through the index, so they carry no declaration
+        // facts. Only rows of retained commits do.
         bounded_lexical_projections(
             self.index_documents_for(paths),
-            &declarations,
+            &HashMap::new(),
             unit_bytes_max,
         )
     }
@@ -4756,7 +4751,7 @@ impl WorkspaceIndex {
                 for file in files {
                     let (text, facts) = self.committed_static_facts(file);
                     if let Some(facts) = &facts {
-                        repository_declarations(facts, &mut declarations);
+                        repository_declarations(facts, file.source, &mut declarations);
                     }
                     self.push_file_documents(
                         facts.as_ref(),
@@ -4853,14 +4848,16 @@ fn bounded_lexical_projections(
     crate::lexical::repository_lexical_projections(&documents, declarations)
 }
 
-/// Adds the declaration facts of every symbol `file` declares, keyed by the identity its
-/// symbol row carries.
+/// Adds the declaration facts of every symbol `file` declares in `source`, keyed by the
+/// identity its symbol row carries.
 fn repository_declarations(
     file: &IndexedFile,
+    source: &str,
     declarations: &mut HashMap<String, crate::lexical::RepositoryDeclaration>,
 ) {
     let language = file.syntax().language();
     let segment = language.identity_segment();
+    let lines = rift_core::line::line_starts(source);
     for symbol in file.syntax().symbols() {
         declarations.insert(
             symbol.provider_address(&segment, file.path().as_str()),
@@ -4869,6 +4866,7 @@ fn repository_declarations(
                 exact_kind: rift_core::ExactKind(symbol.kind.to_owned()),
                 start: symbol.range.start,
                 end: symbol.range.end,
+                line: rift_core::line::line_of(&lines, symbol.range.start),
             },
         );
     }

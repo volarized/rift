@@ -5,7 +5,7 @@ use rift_core::{FileDigest, ProjectPath};
 use rift_error::RiftError;
 use rusqlite::{OptionalExtension as _, Row, params};
 
-use super::{GenerationEntry, RepositoryRead, RepositoryView, StoredFile};
+use super::{GenerationEntry, RepositoryView, StoredFile};
 
 pub(super) const ANCESTORS: &str = "WITH RECURSIVE ancestors(id,depth) AS (
     VALUES(?1,0) UNION ALL SELECT g.parent, a.depth+1 FROM ancestors a
@@ -90,22 +90,6 @@ impl RepositoryView {
             }
             tx.commit()?;
             Ok(inventory)
-        })
-    }
-}
-
-impl RepositoryRead {
-    /// Reads the file `generation` holds at `path`, inside this snapshot's transaction.
-    ///
-    /// # Errors
-    /// Returns a database error for an unreadable file.
-    pub fn file(
-        &self,
-        generation: i64,
-        path: &ProjectPath,
-    ) -> Result<Option<StoredFile>, RiftError> {
-        self.read("read generation file", |db| {
-            stored_file(db, generation, path)
         })
     }
 }

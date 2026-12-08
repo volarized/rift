@@ -460,27 +460,17 @@ mod tests {
                     .contains("vanished_beacon")
             })
             .expect("the removed declaration answers");
-        let declaration = beacon
-            .declaration()
-            .expect("a symbol row keeps its declaration");
+        let declaration = beacon.declaration();
         assert_eq!(declaration.name(), "vanished_beacon");
         assert_eq!(declaration.exact_kind().0, "function");
         assert_eq!(declaration.language().identity_segment(), "rust");
         assert_eq!(declaration.range(), &(0..27));
-        let kept = view
-            .file(beacon.generation(), beacon.lexical().path())?
-            .expect("the retained revision holds the file");
-        assert!(kept.source.starts_with("pub fn vanished_beacon() {}"));
-        // The snapshot reads the same file, and the match takes its line and text from it.
-        let held = read
-            .file(beacon.generation(), beacon.lexical().path())?
-            .expect("the snapshot holds the kept file");
-        let beacon = beacon.clone().with_file(&held.source);
-        let held = beacon
-            .held()
-            .expect("a declaration row takes its held text");
-        assert_eq!(held.line(), 1);
-        assert_eq!(held.text(), "pub fn vanished_beacon() {}");
+        // The fill stored the line, and the text is read out of the retained file version.
+        assert_eq!(declaration.line(), 1);
+        assert_eq!(
+            read.history_text(beacon)?.as_deref(),
+            Some("pub fn vanished_beacon() {}")
+        );
         assert_eq!(
             index.fill_commit_history(&view, (65_536, None), &|| false)?,
             HistoryFill::default()
@@ -562,10 +552,7 @@ mod tests {
         )?;
         let removed = hits
             .iter()
-            .find(|hit| {
-                hit.declaration()
-                    .is_some_and(|d| d.name() == "departed_beacon")
-            })
+            .find(|hit| hit.declaration().name() == "departed_beacon")
             .expect("the removed declaration answers");
         assert_eq!(removed.commit(), base);
         Ok(())
