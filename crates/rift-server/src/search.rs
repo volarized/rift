@@ -1464,6 +1464,10 @@ impl ResolvedCandidate<'_> {
 /// candidate with no matched column answers [`MatchedField::Ranked`] instead.
 #[must_use]
 pub fn matched_fields(candidate: &FusedCandidate) -> Vec<MatchedField> {
+    // A candidate only kept commits returned matched through history alone.
+    if candidate.presence() == rift_ranking::Presence::History {
+        return vec![MatchedField::History];
+    }
     let mut fields: Vec<MatchedField> = Vec::new();
     for field in candidate.fields().fields() {
         let wire = match field {

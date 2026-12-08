@@ -9217,6 +9217,142 @@ done
         Ok(())
     }
 
+    /// One search over the served server, as `params` names it.
+    async fn searched(server: &RiftMcp, params: serde_json::Value) -> TestResult<SearchResult> {
+        let params: SearchParams = serde_json::from_value(params)?;
+        Ok(tokio::time::timeout(
+            UNWAITED_READ_MAX,
+            server.answered_search(Parameters(params)),
+        )
+        .await
+        .map_err(|_| "a search waits on no fill")??
+        .0)
+    }
+
+    /// A served project whose second kept commit removed `beacon_vanished`, indexed with both
+    /// commits kept, and the id of the first commit.
+    async fn removed_beacon_server(
+        root: &std::path::Path,
+    ) -> TestResult<(super::AssembledServer, String)> {
+        rift_history::fixture::init(root);
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "pub fn beacon_current() {}\n")?;
+        fs::write(
+            root.join("src/gone.rs"),
+            "// kept\npub fn beacon_vanished() {}\n",
+        )?;
+        super::hermetic_workspace(root, "")?;
+        rift_history::fixture::commit_all(root, "introduce beacons");
+        let base = rift_history::Repository::open(root)?
+            .resolve("HEAD")?
+            .commit_id();
+        fs::remove_file(root.join("src/gone.rs"))?;
+        rift_history::fixture::commit_all(root, "remove a beacon");
+        crate::index_management::sync(
+            root,
+            crate::identity::BuildCheckout::Unversioned,
+            crate::index_management::SyncMode::Initial,
+            2,
+            &|_| {},
+        )
+        .await?;
+        let assembled = RiftMcp::assemble_settled(
+            super::absolute_root(root)?,
+            WorkspaceIndexLimits::default(),
+            None,
+            crate::identity::BuildCheckout::Unversioned,
+            super::workspace_watcher,
+            LexicalLane::spawn,
+            None,
+        )
+        .await?;
+        Ok((assembled, base))
+    }
+
+    /// A declaration a later kept commit removed answers after every current hit, marked by
+    /// the kept commit that last held it, with the line and source of that commit's file.
+    #[tokio::test]
+    async fn a_removed_declaration_answers_after_current_hits_with_its_last_revision() -> TestResult
+    {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let (assembled, base) = removed_beacon_server(root).await?;
+        let server = assembled.supervised().await;
+        wait_for_complete_publication(&server).await?;
+        server.lexical_committed().await?;
+
+        let answer = searched(
+            &server,
+            json!({"query": "beacon", "target": "symbol", "include": {"source": true}}),
+        )
+        .await?;
+        let names = answer
+            .results
+            .iter()
+            .map(|hit| match &hit.hit {
+                rift_protocol::read::SearchHitTarget::Symbol { symbol } => symbol.name.as_str(),
+                _ => "",
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["beacon_current", "beacon_vanished"], "{answer:#?}");
+        let (current, removed) = (&answer.results[0], &answer.results[1]);
+        assert_eq!(current.last_revision, None);
+        assert_eq!(
+            removed.last_revision,
+            Some(rift_protocol::revision::Revision::commit(&base)?)
+        );
+        assert_eq!(
+            removed.matched_by,
+            [rift_protocol::read::MatchedField::History]
+        );
+        assert_eq!(
+            removed.path.as_ref().map(|path| path.0.as_str()),
+            Some("src/gone.rs")
+        );
+        assert_eq!(removed.line, Some(2));
+        assert_eq!(
+            removed.source.as_deref(),
+            Some("pub fn beacon_vanished() {}")
+        );
+
+        // A paths selector filters history rows by the path that held them.
+        let selected = searched(
+            &server,
+            json!({"query": "beacon", "target": "symbol", "paths": {"include": ["src/lib.rs"]}}),
+        )
+        .await?;
+        assert_eq!(selected.results.len(), 1, "{selected:#?}");
+        assert!(
+            selected
+                .results
+                .iter()
+                .all(|hit| hit.last_revision.is_none())
+        );
+
+        // A search at an exact revision reads that revision alone.
+        let head = rift_history::Repository::open(root)?
+            .resolve("HEAD")?
+            .commit_id();
+        let revision = rift_protocol::revision::Revision::commit(&head)?;
+        let exact = searched(
+            &server,
+            json!({"query": "beacon", "target": "symbol", "revision": revision}),
+        )
+        .await?;
+        assert!(!exact.results.is_empty(), "{exact:#?}");
+        assert!(exact.results.iter().all(|hit| hit.last_revision.is_none()));
+
+        // A query nothing kept matches answers the served tree as before.
+        let plain = searched(
+            &server,
+            json!({"query": "beacon_current", "target": "symbol"}),
+        )
+        .await?;
+        assert_eq!(plain.results.len(), 1, "{plain:#?}");
+        assert!(plain.results.iter().all(|hit| hit.last_revision.is_none()));
+        Ok(())
+    }
+
     /// One internal commit search for `beacon`.
     async fn beacon_commits(server: &RiftMcp) -> TestResult<SearchResult> {
         let params = serde_json::from_value(json!({"target": "commit", "query": "beacon"}))?;
