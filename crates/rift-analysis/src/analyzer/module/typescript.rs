@@ -1708,12 +1708,47 @@ impl ExportTarget {
                 if EcmaScriptLanguage::TypeScript.matches(language) {
                     self.typescript_excludes_all(conditions)
                 } else {
-                    matches!(
-                        self.select(false, conditions, false),
-                        SelectedTarget::Excluded
-                    )
+                    matches!(self.node_target(conditions), SelectedTarget::Excluded)
                 }
             })
+    }
+
+    /// Node skips null and unmatched array elements, but a matched null condition
+    /// decides its object. Keep this separate from conservative identity selection.
+    fn node_target(&self, selected: &[&str]) -> SelectedTarget<'_> {
+        match self {
+            Self::Direct(path) => SelectedTarget::Path {
+                path,
+                declared: false,
+            },
+            Self::Unresolved(UnresolvedTarget::Excluded) => SelectedTarget::Excluded,
+            Self::Unresolved(UnresolvedTarget::List) => SelectedTarget::Refused,
+            Self::Alternatives(targets) => {
+                if targets.is_empty() {
+                    return SelectedTarget::Excluded;
+                }
+                let mut result = SelectedTarget::Unmatched;
+                for target in targets {
+                    match target.node_target(selected) {
+                        SelectedTarget::Excluded => result = SelectedTarget::Excluded,
+                        SelectedTarget::Unmatched => {}
+                        found => return found,
+                    }
+                }
+                result
+            }
+            Self::Conditions(conditions) => {
+                for (name, target) in &conditions.0 {
+                    if name == DEFAULT_CONDITION || selected.contains(&name.as_str()) {
+                        match target.node_target(selected) {
+                            SelectedTarget::Unmatched => {}
+                            found => return found,
+                        }
+                    }
+                }
+                SelectedTarget::Unmatched
+            }
+        }
     }
 
     fn typescript_excludes_all(&self, selected: &[&str]) -> bool {
@@ -1845,7 +1880,8 @@ impl ExportTarget {
     /// Use an exact declaration target selected under a written `types` condition.
     /// A runtime path can redirect to types through extension substitution, which this
     /// metadata walk does not prove.
-    /// Only a nonmatching condition lets the next array member decide the entry.
+    /// Identity selection only lets a nonmatching condition advance to the next member;
+    /// `node_target` separately checks whether later members prevent exclusion.
     fn select_alternative<'metadata>(
         targets: &'metadata [Self],
         types: bool,

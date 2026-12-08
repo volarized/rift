@@ -732,7 +732,7 @@ fn typescript_exports_null_branches_leave_fallthrough_unresolved() {
 }
 
 #[test]
-fn javascript_exports_null_branches_stop_before_later_targets() {
+fn javascript_exports_null_branches_without_runtime_fallthrough_are_excluded() {
     for target in [
         r#"[null,{"types":"./dist/*.d.ts"}]"#,
         r#"[[],{"types":"./dist/*.d.ts"}]"#,
@@ -781,6 +781,10 @@ fn javascript_exports_null_subpaths_are_resolved_exclusions() {
             (r#"{"node":null}"#, true),
             (r#"{"import":null}"#, false),
             (r#"{"browser":null}"#, false),
+            (r#"[null,{"browser":null}]"#, true),
+            (r#"[{"browser":null}]"#, false),
+            (r#"[{"import":null}]"#, false),
+            (r#"[{"import":null},{"require":null}]"#, true),
         ] {
             let manifest = format!(
                 r#"{{"name":"beacon","version":"1.0.0","type":"module","exports":{{".":"./index.js","./*":"./src/*.js","{key}":{target}}}}}"#
@@ -966,7 +970,13 @@ fn javascript_exports_patterns_follow_subpath_and_target_precedence() {
             Some("beacon/feature"),
             false,
         ),
-        (r#"{"./*":[null,"./src/*.js"]}"#, None, true),
+        (r#"{"./*":[null,"./src/*.js"]}"#, None, false),
+        (r#"{"./*":[[],"./src/*.js"]}"#, None, false),
+        (
+            r#"{"./*":[{"import":null},"./src/*.js"]}"#,
+            Some("beacon/feature"),
+            false,
+        ),
         (r#"{"./*":["./missing/*.js","./src/*.js"]}"#, None, false),
         (r#"{"./*":["../bad/*.js","./src/*.js"]}"#, None, false),
         (r#"{"./*":[]}"#, None, true),
