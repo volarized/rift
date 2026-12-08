@@ -222,6 +222,45 @@ function Expand-CheckedArchive {
     return Join-Path $Destination "$Root/rift"
 }
 
+function Test-StderrStyled {
+    if ($env:NO_COLOR -or $env:TERM -eq 'dumb' -or [Console]::IsErrorRedirected) { return $false }
+    try { return [bool]$Host.UI.SupportsVirtualTerminal } catch { return $false }
+}
+
+function Test-StderrHyperlinks {
+    if ($env:CI) { return $false }
+    if ($env:FORCE_HYPERLINK) { return $env:FORCE_HYPERLINK -ne '0' }
+    # tmux and screen drop the link by default, even with the outer terminal's variables.
+    if ($env:TMUX -or $env:STY -or "$env:TERM" -like 'screen*' -or "$env:TERM" -like 'tmux*') { return $false }
+    if ($env:WT_SESSION -or $env:KONSOLE_VERSION -or $env:DOMTERM) { return $true }
+    $vte = 0
+    if ([int]::TryParse("$env:VTE_VERSION", [ref]$vte) -and $vte -ge 5000) { return $true }
+    return (@('iTerm.app', 'WezTerm', 'vscode', 'ghostty', 'Hyper', 'terminology') -contains $env:TERM_PROGRAM) -or
+        (@('xterm-kitty', 'alacritty', 'alacritty-direct') -contains $env:TERM)
+}
+
+function Format-StatisticsLink {
+    param([string]$Text, [string]$Uri, [bool]$Hyperlink)
+    if ($Hyperlink) {
+        $esc = [char]27
+        return "${esc}]8;;${Uri}${esc}\${Text}${esc}]8;;${esc}\"
+    }
+    return "$Text ($Uri)"
+}
+
+function Write-StatisticsHint {
+    $styled = Test-StderrStyled
+    $hyperlink = $styled -and (Test-StderrHyperlinks)
+    $settings = Format-StatisticsLink -Text 'here' -Uri 'https://volar.sh/rift/docs/privacy#telemetry-settings' -Hyperlink $hyperlink
+    $details = Format-StatisticsLink -Text 'here' -Uri 'https://volar.sh/rift/docs/privacy' -Hyperlink $hyperlink
+    $hint = "By default rift collects aggregated download and cloud request statistics to measure adoption and improve the service. Please check $settings on how to disable telemetry, and $details for details."
+    if ($styled) {
+        $esc = [char]27
+        $hint = "${esc}[2m${hint}${esc}[0m"
+    }
+    [Console]::Error.WriteLine($hint)
+}
+
 function Main {
     $resolvedVersion = Resolve-Version $Version
     $target = Get-Target
@@ -237,14 +276,6 @@ function Main {
     try {
         $archive = Join-Path $workDir $archiveName
         $manifest = Join-Path $workDir $checksumName
-        if ((-not $env:RIFT_TELEMETRY_DISABLED -or $env:RIFT_TELEMETRY_DISABLED -eq 'false') -and $DownloadBase -eq 'https://api.volar.sh/rift/releases/download') {
-            [Console]::Error.WriteLine(@'
-Rift collects aggregate download and cloud request statistics by default to measure adoption and improve the service.
-You can disable cloud and update statistics: rift config set --user telemetry.disabled true
-For installation, set RIFT_TELEMETRY_DISABLED=true before running the installer.
-Details: https://volar.sh/rift/docs/privacy
-'@)
-        }
         Invoke-Fetch -Uri "$base/$archiveName" -OutFile $archive
         Invoke-Fetch -Uri "$base/$checksumName" -OutFile $manifest
         Confirm-Checksum -Archive $archive -Manifest $manifest
@@ -265,6 +296,9 @@ Details: https://volar.sh/rift/docs/privacy
         Write-Host "Installed Rift $resolvedVersion to $destination"
         if (($env:PATH -split [System.IO.Path]::PathSeparator) -notcontains $InstallDir) {
             Write-Host "Add $InstallDir to PATH."
+        }
+        if ((-not $env:RIFT_TELEMETRY_DISABLED -or $env:RIFT_TELEMETRY_DISABLED -eq 'false') -and $DownloadBase -eq 'https://api.volar.sh/rift/releases/download') {
+            Write-StatisticsHint
         }
     } finally {
         if ($candidate) { Remove-Item $candidate -Force -ErrorAction SilentlyContinue }

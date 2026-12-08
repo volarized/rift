@@ -241,6 +241,9 @@ pub struct HistoryAnalysis {
     syntax: SyntaxLimits,
     strategy: HistoryStrategy,
     revisions_max: usize,
+    /// Commits one plan selects in total, across the default branch and every live
+    /// worktree; unbounded unless [`Self::with_selection_bound`] sets it.
+    selected_max: usize,
     releases: Option<ReleasePatterns>,
     tree_entries_max: usize,
     release_tags_max: usize,
@@ -285,6 +288,7 @@ impl HistoryAnalysis {
             syntax,
             strategy: history.strategy,
             revisions_max,
+            selected_max: usize::MAX,
             releases,
             tree_entries_max: usize::try_from(HISTORY_TREE_ENTRIES_DEFAULT).unwrap_or(usize::MAX),
             release_tags_max: RELEASE_TAGS_MAX,
@@ -343,6 +347,15 @@ impl HistoryAnalysis {
         Ok(self)
     }
 
+    /// The same analysis whose plan selects at most `selected_max` commits in total: the
+    /// first ones in selection order, the default branch's newest first, then each live
+    /// worktree's changes. The store keeps only those.
+    #[must_use]
+    pub const fn with_selection_bound(mut self, selected_max: usize) -> Self {
+        self.selected_max = selected_max;
+        self
+    }
+
     /// The same analysis pairing moves in commits with at most
     /// `move_deletions_max` deleted files.
     #[cfg(test)]
@@ -379,6 +392,14 @@ impl HistoryAnalysis {
             _ => self.default_branch_window()?,
         };
         let mut plan = selected;
+        if plan.pending.len() > self.selected_max {
+            plan.pending.truncate(self.selected_max);
+            plan.keep = plan
+                .pending
+                .iter()
+                .map(|pending| pending.revision.commit_id())
+                .collect();
+        }
         plan.needs_trim = held.keys().any(|id| !plan.keep.contains(id));
         plan.pending
             .retain(|pending| held.get(&pending.revision.commit_id()) != Some(&pending.held()));

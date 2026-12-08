@@ -239,6 +239,7 @@ pub fn build_paths(
 ) -> Option<Vec<rift_protocol::read::ProjectPath>> {
     typescript::build_paths(metadata, syntax.source_bytes_max())
         .or_else(|| python::build_paths(metadata, files, syntax))
+        .or_else(|| rust::build_paths(metadata, syntax.source_bytes_max()))
 }
 
 pub(crate) fn rust_configuration_is_valid(flags: &[&str]) -> bool {

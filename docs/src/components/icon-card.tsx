@@ -15,7 +15,7 @@ export function IconCard({ icon: CardIcon, title, className, ...props }: IconCar
       {...props}
       className={cn(
         "min-w-0 rounded-none border-border bg-card p-3 shadow-none",
-        props.href && "hover:border-primary-text/40 hover:bg-secondary",
+        props.href && "hover:border-solid hover:border-primary-text/40 hover:bg-secondary",
         className,
       )}
       title={

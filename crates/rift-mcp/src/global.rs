@@ -34,7 +34,10 @@ use rift_ranking::{
     DocumentIdentity, FieldSet, ParsedQuery, QueryPhase, RankedIdentity, RankingInput,
     RankingInputKind, RankingWeights, SearchableField, fuse,
 };
-use rift_server::{CalleeDeclaration, CalleePackage, PackageCallee, PositionEncoding, ReadService};
+use rift_server::{
+    CalleeDeclaration, CalleePackage, PackageCallee, PatternDeclaration, PositionEncoding,
+    ReadService,
+};
 use tokio::sync::Mutex;
 
 /// One client shared by reads under the same accepted configuration and credential value.
@@ -1223,8 +1226,12 @@ fn ranked_search_hit(
 ///
 /// Pattern hits carry no score, so `relevance` keeps the collected order: the project's
 /// matches by path, then offset, then the packages' in the order the global API answered
-/// them, by package, path, and offset. As in the project, a declaration answers once, at
-/// its first match, and `target` selects the file hits, the declaration hits, or both.
+/// them, by package, path, and offset. As in the project, each declaration holding a match
+/// answers once, at its first match, keyed by its package (manager, registry, name, and
+/// version) and its [`PatternDeclaration`]: a symbol declared in several files answers once
+/// per file, and a file two package versions or registries share answers once per package,
+/// since its source unit names neither. `target` selects the file hits, the declaration
+/// hits, or both.
 pub(crate) fn merge_patterns(
     params: &SearchParams,
     limit: usize,
@@ -1233,13 +1240,20 @@ pub(crate) fn merge_patterns(
 ) -> SearchResult {
     let mut hits = local.results;
     let mut declared = std::collections::BTreeSet::new();
-    for matched in remote.matches {
+    let answered = remote
+        .matches
+        .iter()
+        .map(|matched| {
+            matched.declaration.as_ref().is_some_and(|declaration| {
+                PatternDeclaration::of(declaration)
+                    .is_none_or(|key| declared.insert((&matched.package, key)))
+            })
+        })
+        .collect::<Vec<_>>();
+    for (matched, answered) in remote.matches.into_iter().zip(answered) {
         if params.target != SearchParamsTarget::File
+            && answered
             && let Some(declaration) = matched.declaration
-            && declared.insert((
-                search_hit_key(&declaration).to_owned(),
-                search_hit_registry(&declaration).cloned(),
-            ))
         {
             hits.push(declaration);
         }
@@ -1382,13 +1396,6 @@ pub(crate) fn order_search_hits(hits: &mut [SearchHit], order: ResultOrder) {
         ResultOrder::Identity => {
             hits.sort_by(|left, right| search_hit_key(left).cmp(search_hit_key(right)));
         }
-    }
-}
-
-fn search_hit_registry(hit: &SearchHit) -> Option<&rift_protocol::identity::Registry> {
-    match &hit.hit {
-        SearchHitTarget::Symbol { symbol } => symbol.registry.as_ref(),
-        _ => None,
     }
 }
 
@@ -3214,6 +3221,152 @@ mod tests {
         }));
         assert_eq!(second_page.results, [file(4), file(14)]);
         assert_eq!(second_page.pagination.pages, 2);
+    }
+
+    /// A package answers one symbol hit per declaration holding a match, as a project
+    /// does: a type declared in `src/task.rs` and extended by an `impl` in `src/facade.rs`
+    /// answers twice, once per file, in (package, path, offset) order. A symbol with one
+    /// declaration answers once, and repeated matches of one declaration collapse.
+    #[test]
+    fn merged_patterns_answer_each_package_declaration_of_one_symbol() {
+        use rift_protocol::read::{Pagination, SearchHit, SearchParams, SearchResult};
+        use serde_json::json;
+
+        let facade = "rift://source/cargo/demo/~/src/facade.rs";
+        let task = "rift://source/cargo/demo/~/src/task.rs";
+        let package = json!({"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"});
+        let hit = |value: serde_json::Value| -> SearchHit {
+            serde_json::from_value(value).expect("search hit fixture")
+        };
+        let declaration = |name: &str, unit: &str, start: u64, end: u64| {
+            hit(json!({
+                "hit": {"target": "symbol", "symbol": {
+                    "fqdn": format!("rift://symbol/cargo/demo/~/rust/demo#{name}"),
+                    "language": "rust", "name": name, "kind": "struct",
+                    "origin": {"location": "dependency", "package": package, "source_kind": "authored"}
+                }},
+                "matched_by": ["content"], "range": {"start": start, "end": end}, "line": 1,
+                "unit": unit
+            }))
+        };
+        let file = |unit: &str, start: u64| {
+            hit(json!({
+                "hit": {"target": "file", "size": 64}, "matched_by": ["content"],
+                "range": {"start": start, "end": start + 4}, "line": 1, "unit": unit
+            }))
+        };
+        let impl_block = declaration("Task", facade, 23, 54);
+        let task_struct = declaration("Task", task, 0, 16);
+        let other = declaration("Other", task, 17, 35);
+        let matched = |unit: &str, start: u64, declaration: &SearchHit| {
+            rift_cloud_client::PackagePatternMatch {
+                package: rift_protocol::read::PackageIdentity {
+                    manager: "cargo".to_owned(),
+                    registry: "crates.io".to_owned(),
+                    name: "demo".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                file: file(unit, start),
+                declaration: Some(declaration.clone()),
+            }
+        };
+        let params: SearchParams = serde_json::from_value(
+            json!({"pattern": "Task|Other", "scope": "global", "target": "symbol"}),
+        )
+        .expect("search request");
+        let local = SearchResult {
+            view: None,
+            revision: None,
+            results: Vec::new(),
+            pagination: Pagination::new(1, 10, 0),
+            warnings: Vec::new(),
+        };
+        let remote = super::GlobalPatternMatches {
+            matches: vec![
+                matched(facade, 28, &impl_block),
+                matched(facade, 40, &impl_block),
+                matched(task, 11, &task_struct),
+                matched(task, 24, &other),
+                matched(task, 30, &other),
+            ],
+            warnings: Vec::new(),
+        };
+        let limit = rift_server::search_page_limit(&params).expect("an accepted limit");
+        let merged = super::merge_patterns(&params, limit, local, remote);
+        assert_eq!(merged.results, [impl_block, task_struct, other]);
+    }
+
+    /// A source unit names neither a package's version nor its registry, so a file two
+    /// versions share, or one package name two registries serve, has one unit and the same
+    /// declaration ranges in each. Each package still answers its own declaration hit, as
+    /// it answers its own file hits.
+    #[test]
+    fn merged_patterns_answer_a_shared_file_once_per_package_version_and_registry() {
+        use rift_protocol::read::{
+            PackageIdentity, Pagination, SearchHit, SearchParams, SearchResult,
+        };
+        use serde_json::json;
+
+        let unit = "rift://source/cargo/demo/~/src/lib.rs";
+        let package = |registry: &str, version: &str| PackageIdentity {
+            manager: "cargo".to_owned(),
+            registry: registry.to_owned(),
+            name: "demo".to_owned(),
+            version: version.to_owned(),
+        };
+        let hit = |value: serde_json::Value| -> SearchHit {
+            serde_json::from_value(value).expect("search hit fixture")
+        };
+        let declaration = |package: &PackageIdentity| {
+            hit(json!({
+                "hit": {"target": "symbol", "symbol": {
+                    "fqdn": "rift://symbol/cargo/demo/~/rust/demo#Task",
+                    "language": "rust", "name": "Task", "kind": "struct",
+                    "origin": {"location": "dependency", "package": package, "source_kind": "authored"}
+                }},
+                "matched_by": ["content"], "range": {"start": 0, "end": 16}, "line": 1,
+                "unit": unit
+            }))
+        };
+        let matched = |package: PackageIdentity| rift_cloud_client::PackagePatternMatch {
+            file: hit(json!({
+                "hit": {"target": "file", "size": 16}, "matched_by": ["content"],
+                "range": {"start": 11, "end": 15}, "line": 1, "unit": unit
+            })),
+            declaration: Some(declaration(&package)),
+            package,
+        };
+        let packages = [
+            package("crates.io", "1.0.0"),
+            package("crates.io", "1.0.0"),
+            package("crates.io", "2.0.0"),
+            package("mirror.example", "1.0.0"),
+        ];
+        let params: SearchParams = serde_json::from_value(
+            json!({"pattern": "Task", "scope": "global", "target": "symbol"}),
+        )
+        .expect("search request");
+        let local = SearchResult {
+            view: None,
+            revision: None,
+            results: Vec::new(),
+            pagination: Pagination::new(1, 10, 0),
+            warnings: Vec::new(),
+        };
+        let remote = super::GlobalPatternMatches {
+            matches: packages.iter().cloned().map(matched).collect(),
+            warnings: Vec::new(),
+        };
+        let limit = rift_server::search_page_limit(&params).expect("an accepted limit");
+        let merged = super::merge_patterns(&params, limit, local, remote);
+        assert_eq!(
+            merged.results,
+            [
+                declaration(&packages[0]),
+                declaration(&packages[2]),
+                declaration(&packages[3]),
+            ]
+        );
     }
 
     /// The package warnings stop at `DEPENDENCY_WARNINGS_MAX`; the global warning rides

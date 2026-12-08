@@ -27,6 +27,86 @@ error_namespace! {
         },
     }
 
+    configure_link_outside {
+        message = "`{link}` resolves to `{target}`, outside the folder `rift configure` writes in",
+        action = "replace the link with a regular file or folder, or name the target with `--path`",
+        fields = {
+            link: required(path),
+            target: required(path),
+        },
+    }
+
+    configure_mcp_agent_folder_missing {
+        message = "`rift configure mcp --agent omnigent` writes into an Omnigent agent folder, and this folder has no `{config}`",
+        action = "run the command from the Omnigent agent folder, the one with `config.yaml`, or name its server file with `--path <agent>/tools/mcp/rift.yaml`",
+        fields = {
+            config: required(path),
+        },
+    }
+
+    configure_mcp_path_unsupported {
+        message = "`rift configure mcp --path` takes a `.json`, `opencode.jsonc`, `.toml`, or `.yaml` file: {path}",
+        action = "name a `.json` file for the `mcpServers` shape, `opencode.json` or `opencode.jsonc` for the OpenCode `mcp.servers` shape, a `.toml` file for the Codex `mcp_servers` shape, or a `.yaml` file for an Omnigent server file",
+        fields = {
+            path: required(path),
+        },
+    }
+
+    configure_mcp_unparsable {
+        message = "the MCP configuration could not be read as a document `rift configure mcp` can merge into: {path}",
+        action = "fix or remove the file, then run `rift configure mcp` again",
+        fields = {
+            path: required(path),
+            source: required(source),
+        },
+    }
+
+    configure_skill_remove_failed {
+        message = "the Rift skill could not be removed: {path}",
+        action = "ensure the target directory is writable, then run the same command again",
+        fields = {
+            path: required(path),
+            source: required(source),
+        },
+    }
+
+    configure_skill_template_missing_tool {
+        message = "the generated Rift skill names a tool the served MCP surface does not have: {tool}",
+        action = "rebuild rift so the binary and its served tool surface match, then run the same command again",
+        fields = {
+            tool: required(string),
+        },
+    }
+
+    configure_write_failed {
+        message = "a file `rift configure` writes could not be written: {path}",
+        action = "ensure the target directory is writable, then run the same command again",
+        fields = {
+            path: required(path),
+            source: required(source),
+        },
+    }
+
+    index_compact_failed {
+        message = "the index compaction the serving rift server ran failed: {detail}",
+        action = "fix the reported cause and run the compaction again; `rift server logs --level error` shows what the server recorded",
+        fields = {
+            detail: required(string),
+            server_slug: optional(string),
+        },
+    }
+
+    index_operation_incomplete {
+        message = "the index {operation} failed for {failed} of {total} indexes: {detail}",
+        action = "fix the cause reported for each failed index and run the command again",
+        fields = {
+            detail: required(string),
+            failed: required(unsigned),
+            operation: required(string),
+            total: required(unsigned),
+        },
+    }
+
     index_sync_failed {
         message = "the index sync the serving rift server ran failed: {detail}",
         action = "fix the reported cause and run the sync again; `rift server logs --level error` shows what the server recorded",
@@ -43,66 +123,6 @@ error_namespace! {
             detail: optional(string),
             listening: optional(string),
             pid: optional(pid),
-        },
-    }
-
-    install_link_outside {
-        message = "`{link}` resolves to `{target}`, outside the folder `rift install` writes in",
-        action = "replace the link with a regular file or folder, or name the target with `--path`",
-        fields = {
-            link: required(path),
-            target: required(path),
-        },
-    }
-
-    install_mcp_agent_folder_missing {
-        message = "`rift install mcp --agent omnigent` writes into an Omnigent agent folder, and this folder has no `{config}`",
-        action = "run the command from the Omnigent agent folder, the one with `config.yaml`, or name its server file with `--path <agent>/tools/mcp/rift.yaml`",
-        fields = {
-            config: required(path),
-        },
-    }
-
-    install_mcp_path_unsupported {
-        message = "`rift install mcp --path` takes a `.json`, `.toml`, or `.yaml` file: {path}",
-        action = "name a `.json` file for the `mcpServers` shape, a `.toml` file for the Codex `mcp_servers` shape, or a `.yaml` file for an Omnigent server file",
-        fields = {
-            path: required(path),
-        },
-    }
-
-    install_mcp_unparsable {
-        message = "the MCP configuration could not be read as a document `rift install mcp` can merge into: {path}",
-        action = "fix or remove the file, then run `rift install mcp` again",
-        fields = {
-            path: required(path),
-            source: required(source),
-        },
-    }
-
-    install_skill_remove_failed {
-        message = "the Rift skill could not be removed: {path}",
-        action = "ensure the target directory is writable, then run the same command again",
-        fields = {
-            path: required(path),
-            source: required(source),
-        },
-    }
-
-    install_skill_template_missing_tool {
-        message = "the generated Rift skill names a tool the served MCP surface does not have: {tool}",
-        action = "rebuild rift so the binary and its served tool surface match, then run the same command again",
-        fields = {
-            tool: required(string),
-        },
-    }
-
-    install_write_failed {
-        message = "a file `rift install` writes could not be written: {path}",
-        action = "ensure the target directory is writable, then run the same command again",
-        fields = {
-            path: required(path),
-            source: required(source),
         },
     }
 

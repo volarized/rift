@@ -3,7 +3,8 @@ use std::path::Path;
 
 use rift_protocol::configuration::ProjectsConfiguration;
 
-use super::{Registrations, merged};
+use super::{Registered, Registrations, merged};
+use crate::index_management::IndexScope;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -408,10 +409,22 @@ fn profile_key_already_registered_is_refused_instead_of_replaced() -> TestResult
     let (directory, primary, api) = project_fixture("[profiles.guide]\nroot = 'docs'\n")?;
     let registrations = Registrations {
         roots: BTreeMap::from([
-            ("api".to_owned(), api.canonicalize()?),
+            (
+                "api".to_owned(),
+                Registered {
+                    root: api.canonicalize()?,
+                    scope: IndexScope::Project("api".to_owned()),
+                },
+            ),
             (
                 "api:guide".to_owned(),
-                directory.path().join("outside").canonicalize()?,
+                Registered {
+                    root: directory.path().join("outside").canonicalize()?,
+                    scope: IndexScope::Profile {
+                        project: Some("api".to_owned()),
+                        profile: "guide".to_owned(),
+                    },
+                },
             ),
         ]),
         written: BTreeMap::from([("api".to_owned(), "../api".to_owned())]),

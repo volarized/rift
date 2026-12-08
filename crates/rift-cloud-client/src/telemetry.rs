@@ -11,8 +11,43 @@ use serde::Deserialize;
 /// User-level configuration below the home directory.
 pub const USER_CONFIGURATION_FILE: &str = ".rift/config.toml";
 
-/// Notice shown before counted archive requests.
-pub const REQUEST_STATISTICS_NOTICE: &str = "Rift collects aggregate download and cloud request statistics by default to measure adoption and improve the service.\nYou can disable cloud and update statistics: rift config set --user telemetry.disabled true\nFor installation, set RIFT_TELEMETRY_DISABLED=true before running the installer.\nDetails: https://volar.sh/rift/docs/privacy";
+/// Privacy page with the details of request statistics.
+pub const PRIVACY_URL: &str = "https://volar.sh/rift/docs/privacy";
+
+/// Section of the privacy page that explains how to disable telemetry.
+pub const TELEMETRY_SETTINGS_URL: &str = "https://volar.sh/rift/docs/privacy#telemetry-settings";
+
+/// One piece of [`REQUEST_STATISTICS_NOTICE`]: text, or a link labelled `text`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NoticePart {
+    /// Text printed as is.
+    Text(&'static str),
+    /// A link: `text` as a terminal hyperlink to `url`, or followed by `url` in parentheses.
+    Link {
+        /// The words that carry the link.
+        text: &'static str,
+        /// The page the link opens.
+        url: &'static str,
+    },
+}
+
+/// Notice shown after an installation or update that made counted archive requests.
+pub const REQUEST_STATISTICS_NOTICE: [NoticePart; 5] = [
+    NoticePart::Text(
+        "By default rift collects aggregated download and cloud request statistics to measure \
+         adoption and improve the service. Please check ",
+    ),
+    NoticePart::Link {
+        text: "here",
+        url: TELEMETRY_SETTINGS_URL,
+    },
+    NoticePart::Text(" on how to disable telemetry, and "),
+    NoticePart::Link {
+        text: "here",
+        url: PRIVACY_URL,
+    },
+    NoticePart::Text(" for details."),
+];
 
 /// Project, user, and environment opt-out settings for existing network requests.
 #[derive(Clone, Debug, Eq, PartialEq)]

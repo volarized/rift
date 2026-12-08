@@ -3,7 +3,7 @@
 //! [`generate`] is the sans-I/O core: the served tool listing in, a
 //! [`GeneratedSkill`] out, deterministic and checked against the listing so
 //! the skill can never name a tool the server does not serve. One decision
-//! table renders two forms: [`SkillForm::Installed`] for `rift install
+//! table renders two forms: [`SkillForm::Installed`] for `rift configure
 //! skill`, which writes below an agent's skills folder where the `rift`
 //! executable already runs, and [`SkillForm::Plugin`] for the repository's Claude Code
 //! plugin, whose reader may not have the executable yet and gets the
@@ -36,7 +36,7 @@ const INSTALL_COMMAND_POWERSHELL: &str = "irm https://volar.sh/rift/install.ps1 
 /// Which delivery the generated skill serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillForm {
-    /// Written into an agent's skills folder by `rift install skill`, beside
+    /// Written into an agent's skills folder by `rift configure skill`, beside
     /// a workspace the `rift` executable already serves.
     Installed,
     /// Shipped in the repository's Claude Code plugin, where the reader may
@@ -286,7 +286,7 @@ fn missing_executable_markdown() -> String {
     );
     rendered.push_str(
         "A workspace that also carries a `rift` entry in its own `.mcp.json` (written by \
-         `rift install mcp`) runs a second proxy beside the plugin's; both reach the same \
+         `rift configure mcp`) runs a second proxy beside the plugin's; both reach the same \
          workspace server. Keep one: remove the project entry or uninstall the plugin.\n",
     );
     rendered

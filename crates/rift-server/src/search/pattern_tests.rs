@@ -15,7 +15,7 @@ use rift_search::{RevisionScoped, SearchIndex};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{PatternBounds, StoreAnswer, accepted_pattern};
+use super::{PatternBounds, PatternDeclaration, StoreAnswer, accepted_pattern};
 use crate::read::ReadService;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -355,6 +355,50 @@ async fn target_symbol_answers_each_declaration_holding_a_match_once() -> TestRe
         with_source.results[0].source.as_deref(),
         Some("pub fn alpha() {\n    todo!()\n}")
     );
+    Ok(())
+}
+
+/// A symbol declared in several files answers once per declaration holding a match: the
+/// type in `src/task.rs` and its `impl` block in `src/facade.rs` answer apart, in path
+/// order, as a package answers them. A symbol with one declaration answers once, however
+/// many of its matches the pattern finds.
+#[tokio::test]
+async fn a_symbol_declared_in_two_files_answers_once_per_declaration() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "mod facade;\nmod task;\n")?;
+    fs::write(
+        root.join("src/task.rs"),
+        "pub struct Task;\npub fn lone() { let _ = (\"Task\", \"Task\"); }\n",
+    )?;
+    fs::write(
+        root.join("src/facade.rs"),
+        "use crate::task::Task;\nimpl Task { pub fn start() {} }\n",
+    )?;
+    let service = service_over(root)?;
+    let symbols = searched(
+        &directory,
+        &service,
+        json!({"pattern": "Task", "target": "symbol"}),
+    )
+    .await?;
+    assert_eq!(
+        kinds(&symbols),
+        [
+            ("Task".to_owned(), "src/facade.rs".to_owned(), 2),
+            ("Task".to_owned(), "src/task.rs".to_owned(), 1),
+            ("lone".to_owned(), "src/task.rs".to_owned(), 2),
+        ],
+        "{symbols:#?}"
+    );
+    // The key a package answer reads off each hit is the one the project recorded.
+    let keys: std::collections::BTreeSet<_> = symbols
+        .results
+        .iter()
+        .map(|hit| PatternDeclaration::of(hit).ok_or("a symbol hit names its declaration"))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(keys.len(), symbols.results.len());
     Ok(())
 }
 

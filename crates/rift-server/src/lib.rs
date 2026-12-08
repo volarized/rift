@@ -50,8 +50,8 @@ pub use rift_core::CapturedStream;
 pub use rift_error::RiftError;
 pub use rift_lsp::capabilities::PositionEncoding;
 pub use search::{
-    PatternBounds, SearchCandidateInput, SearchCandidateInputs, SearchCandidateItem, StoreAnswer,
-    accepted_pattern, matched_fields, search_page_limit,
+    PatternBounds, PatternDeclaration, SearchCandidateInput, SearchCandidateInputs,
+    SearchCandidateItem, StoreAnswer, accepted_pattern, matched_fields, search_page_limit,
 };
 
 /// Compile-time marker for server-layer ownership.

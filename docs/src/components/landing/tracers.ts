@@ -142,6 +142,14 @@ export const traceShaders = {
     varying float seed;
     varying float intakeLight;
 
+    // Share of the intake path in a trace's position. The scroll sets it at
+    // the feed, and it reaches 1 before the seam, so the sphere's strokes
+    // always continue lines that arrive on the shell.
+    float intakeWeight(float distance, float approachLength) {
+      float joined = smoothstep(0.26, 0.8, distance / approachLength);
+      return mix(animation.y, 1.0, joined * smoothstep(0.0, 0.3, animation.y));
+    }
+
     vec3 readPoint(vec2 texel) {
       return texture2D(traceRoute, (texel + 0.5) / traceSize).xyz;
     }
@@ -174,7 +182,7 @@ export const traceShaders = {
       point += across * (traceMotion.y - 0.5) * width * (1.0 - entering);
       point += viewDirection * traceMotion.w * (1.0 - entering);
       if (animation.y == 1.0) return point;
-      return mix(streamPoint(progress), point, animation.y);
+      return mix(streamPoint(progress), point, intakeWeight(distance, approachLength));
     }
 
     void main() {
@@ -197,13 +205,25 @@ export const traceShaders = {
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
           return;
         }
-        float distance = distanceFromFeed(samplePhase);
-        float handoff = smoothstep(approachLength - sphereRadius * 0.11, approachLength, distance);
-        float feedFade = smoothstep(0.0, 1.1, distance) * (1.0 - handoff);
-        edgeFade = mix(edgeFade, feedFade, animation.y);
-        point = routedPoint(samplePhase, approachLength);
-        next = routedPoint(samplePhase + tangentStep, approachLength);
-        intakeLight = animation.y;
+        if (tailDistance >= approachLength) {
+          // Past the intake a trace stays on the road and fades out with the scroll.
+          // It is gone before the sphere shows, so no line passes the sphere by.
+          edgeFade *= (1.0 - smoothstep(0.08, 0.3, animation.y)) * mix(
+            1.0,
+            smoothstep(approachLength, approachLength + 2.0, tailDistance),
+            smoothstep(0.0, 0.3, animation.y)
+          );
+          point = streamPoint(samplePhase);
+          next = streamPoint(samplePhase + tangentStep);
+        } else {
+          float distance = distanceFromFeed(samplePhase);
+          float handoff = smoothstep(approachLength - sphereRadius * 0.11, approachLength, distance);
+          float feedFade = smoothstep(0.0, 1.1, distance) * (1.0 - handoff);
+          intakeLight = intakeWeight(distance, approachLength);
+          edgeFade = mix(edgeFade, feedFade, intakeLight);
+          point = routedPoint(samplePhase, approachLength);
+          next = routedPoint(samplePhase + tangentStep, approachLength);
+        }
       } else {
         point = streamPoint(samplePhase);
         next = streamPoint(samplePhase + tangentStep);
@@ -282,7 +302,7 @@ export const strandShaders = {
       float lengthOnShell = readPath(approachSamples).w;
       float seed = traceAppearance.y;
       float trail = min(lengthOnShell, mix(0.54, 2.15, seed * seed));
-      float formed = smoothstep(0.08, 0.98, animation.y);
+      float formed = smoothstep(0.12, 0.98, animation.y);
       float head = min(distance, lengthOnShell);
       float tail = max(0.0, distance - trail * formed);
       if (head <= tail) {

@@ -1008,7 +1008,7 @@ mod tests {
             .map(|flow| {
                 flow.steps
                     .iter()
-                    .map(|step| step.as_str().to_owned())
+                    .map(|step| step.symbol.as_str().to_owned())
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();

@@ -140,15 +140,15 @@ pub struct IndexSyncRequest {
     pub max_revisions: u64,
 }
 
-/// Where a server's index sync stands.
+/// Where a server's index job, a sync or a compaction, stands.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum IndexSyncState {
-    /// The sync runs.
+pub enum IndexJobState {
+    /// The job runs.
     Running,
-    /// The sync published the workspace index.
+    /// The job ended as asked.
     Succeeded,
-    /// The sync stopped with `failure`.
+    /// The job stopped with its `failure`.
     Failed,
 }
 
@@ -164,10 +164,10 @@ pub enum IndexSyncStep {
     SourceIndexed,
 }
 
-/// Why a server's index sync failed, as the error registry names it.
+/// Why a server's index job failed, as the error registry names it.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct IndexSyncFailure {
+pub struct IndexJobFailure {
     /// The registry slug.
     pub slug: String,
     /// The registry message with its evidence.
@@ -185,7 +185,7 @@ pub struct IndexSyncStatus {
     /// Which rows the sync refreshes.
     pub mode: IndexSyncMode,
     /// Where the sync stands.
-    pub state: IndexSyncState,
+    pub state: IndexJobState,
     /// The steps the sync has passed, in order.
     pub reached: Vec<IndexSyncStep>,
     /// Symbols in the published index, once the sync succeeded.
@@ -197,7 +197,117 @@ pub struct IndexSyncStatus {
     /// Git revisions the server's history holds, once the sync succeeded.
     pub revisions: u64,
     /// Why the sync failed, present exactly when `state` is `failed`.
-    pub failure: Option<IndexSyncFailure>,
+    pub failure: Option<IndexJobFailure>,
+    /// The files the published index left out, held unparsed, or split into chunks, one
+    /// entry per kind that names a file; empty until the sync succeeded.
+    pub warnings: Vec<SyncWarning>,
+}
+
+/// What an index sync warns about a file it read.
+#[derive(
+    Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncWarningKind {
+    /// The file answers no read: it breached a bound, is not UTF-8, or holds a NUL byte.
+    LeftOut,
+    /// The file is held as text its syntax provider did not parse.
+    HeldUnparsed,
+    /// The file exceeds `search.text.max_chunk` and was indexed in chunks.
+    Chunked,
+}
+
+/// What an operator does about a visible file indexed in chunks.
+pub const CHUNKED_FILE_HINT: &str =
+    "exclude it in [source], or increase search.text.max_chunk, to avoid this";
+
+impl SyncWarningKind {
+    /// What an operator does about a file of this kind; the log record of a chunked file
+    /// carries the same advice.
+    #[must_use]
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::LeftOut => {
+                "exclude the files in [source], or raise the bound that left them out, to index \
+                 them"
+            }
+            Self::HeldUnparsed => {
+                "the files answer text search alone; raise [providers.syntax] max_file to parse them"
+            }
+            Self::Chunked => CHUNKED_FILE_HINT,
+        }
+    }
+}
+
+/// The files one index sync warns about under one kind.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncWarning {
+    /// What the sync warns about these files.
+    pub kind: SyncWarningKind,
+    /// Project-relative paths of the files, in path order.
+    pub paths: Vec<String>,
+}
+
+/// One step of an index compaction, in the order the compaction passes them.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexCompactStep {
+    /// The shared repository index of a Git repository.
+    Repository,
+    /// The documentation and symbol text search table.
+    Documents,
+    /// The source text trigram table.
+    SourceText,
+    /// The write-ahead log, folded into the index file.
+    Checkpoint,
+}
+
+impl IndexCompactStep {
+    /// Every step, in the order a compaction passes them.
+    pub const ALL: [Self; 4] = [
+        Self::Repository,
+        Self::Documents,
+        Self::SourceText,
+        Self::Checkpoint,
+    ];
+
+    /// The step's position among [`Self::ALL`], counted from 1.
+    #[must_use]
+    pub fn number(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|step| *step == self)
+            .map_or(Self::ALL.len(), |index| index + 1)
+    }
+
+    /// What the step does, as a progress line reads it.
+    #[must_use]
+    pub const fn action(self) -> &'static str {
+        match self {
+            Self::Repository => "compacting the repository index",
+            Self::Documents => "optimizing the documentation search table",
+            Self::SourceText => "optimizing the source text table",
+            Self::Checkpoint => "folding the write-ahead log into the index",
+        }
+    }
+}
+
+/// How far one of the server's index compactions has got: what `POST /api/index/compact`
+/// and `GET /api/index/compact/{id}` answer.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexCompactStatus {
+    /// The compaction's id, counted from 1 within one server process.
+    pub id: u64,
+    /// Where the compaction stands.
+    pub state: IndexJobState,
+    /// The step that runs, or the last one passed once the compaction ended.
+    pub step: Option<IndexCompactStep>,
+    /// Whether the compaction compacted the shared repository index, once it succeeded.
+    pub repository: bool,
+    /// Why the compaction failed, present exactly when `state` is `failed`.
+    pub failure: Option<IndexJobFailure>,
 }
 
 /// Characters a minted bearer token spells: 32 random bytes as unpadded

@@ -617,7 +617,7 @@ fn edges() -> Value {
 fn flows() -> Value {
     json!({
         "summary": "Read the flows between two package symbols.",
-        "description": "Returns the paths of call edges that lead from `from` to `to`, two symbols of one package or runtime owner, in the release `revision` names. Each flow lists its steps in call order, `from` first and `to` last; flows come shortest first.",
+        "description": "Returns the paths of call edges that lead from `from` to `to`, two symbols of one package or runtime owner, in the release `revision` names. Each flow lists its steps in call order, `from` first and `to` last, each step after the first with the `kind` of the edge that reaches it; flows come shortest first.",
         "requestBody": {
             "description": "The pair of symbols and the release to read.",
             "required": true,
@@ -652,8 +652,8 @@ fn flows() -> Value {
                                     "to": "rift://symbol/pypi/idna/~/python/idna/core#encode",
                                     "revision": "rift://revision/pypi/idna@3.12",
                                     "flows": [{"steps": [
-                                        "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
-                                        "rift://symbol/pypi/idna/~/python/idna/core#encode",
+                                        {"symbol": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode"},
+                                        {"symbol": "rift://symbol/pypi/idna/~/python/idna/core#encode", "kind": "calls"},
                                     ]}],
                                 },
                             },

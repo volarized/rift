@@ -2148,7 +2148,8 @@ impl RiftMcp {
         let search_index = open_search_index(storage, lexical_index_limits(&search_configuration));
         let lexical = spawn_lexical(Arc::clone(&search_index), validation.cancellation.clone());
         lexical.request(lexical_write, Arc::clone(published));
-        let population = PopulationLane::spawn(validation.cancellation.clone());
+        let population =
+            PopulationLane::spawn(validation.cancellation.clone(), validation.serves_reads);
         if published.preparation.is_none() {
             population.request(Arc::clone(published));
         }
@@ -12043,8 +12044,7 @@ done
     }
 
     /// The build runs on the blocking pool, so only a process-wide subscriber sees its
-    /// records; the sink captures under the workspace's own `[logs] capture` default, the
-    /// filter a served workspace records under.
+    /// records.
     #[tokio::test]
     async fn a_file_past_a_syntax_bound_is_named_in_the_logs_and_the_rest_serves() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -12053,13 +12053,15 @@ done
         fs::write(directory.path().join("src/deep.rs"), deep_source())?;
         super::hermetic_workspace(directory.path(), "")?;
 
-        let capture = crate::logs::logs_configuration(directory.path()).capture;
+        // The per-file records are `info`, below the workspace's default capture: an index
+        // sync reports these files itself, so the test captures the index target at `info`.
+        let capture = "rift=warn,rift_index=info";
         // The runtime falls back to its default targets on a filter it cannot parse; the
         // test refuses one instead.
-        rift_tracing::validate_log_filter(&capture)?;
+        rift_tracing::validate_log_filter(capture)?;
         let (_runtime, drain) =
             rift_tracing::TracingRuntime::builder(rift_tracing::StderrAudience::ServerLog)
-                .capture(&capture)
+                .capture(capture)
                 .install()?;
         let drain = drain.ok_or("a capture filter returns a drain")?;
 
@@ -12099,6 +12101,66 @@ done
         Ok(())
     }
 
+    /// A compaction the server runs holds the index's writer, not the publication: while it
+    /// is mid-way, a rebuild takes the publication's write lock at once and a search answers
+    /// from the publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_served_compaction_leaves_the_publication_to_rebuilds_and_reads() -> TestResult {
+        use rift_protocol::lock::IndexCompactStep;
+
+        let directory = tempfile::tempdir()?;
+        fs::create_dir_all(directory.path().join("src"))?;
+        fs::write(directory.path().join("src/lib.rs"), "pub fn beacon() {}\n")?;
+        super::hermetic_workspace(directory.path(), "")?;
+        let storage = crate::storage::WorkspaceStorage::open(directory.path()).await?;
+        let server = RiftMcp::build_settled_with_storage(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            storage,
+            crate::identity::BuildCheckout::Unversioned,
+        )
+        .await?;
+
+        let (reached, reached_here) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let compacting = server.clone();
+        let compaction = tokio::spawn(async move {
+            // Holds the compaction inside its write, after the first merge started.
+            let hold = move |step: IndexCompactStep| {
+                if step == IndexCompactStep::Documents {
+                    // The test fails on its own bounds when either end is gone.
+                    reached.send(()).ok();
+                    released
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .recv_timeout(Duration::from_secs(30))
+                        .ok();
+                }
+            };
+            compacting.compact_served(&hold).await
+        });
+        tokio::task::spawn_blocking(move || reached_here.recv_timeout(Duration::from_secs(30)))
+            .await??;
+
+        let published = Arc::clone(&server.published);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || drop(published.blocking_write())),
+        )
+        .await
+        .map_err(|_| "a rebuild waits for the publication behind the compaction")??;
+        let answer = tokio::time::timeout(Duration::from_secs(5), run_search(&server, "beacon"))
+            .await
+            .map_err(|_| "a search waits behind the compaction")??;
+        let answer = serde_json::to_value(answer)?;
+        assert!(hit_paths(&answer).contains(&"src/lib.rs"), "{answer:#}");
+
+        release.send(())?;
+        compaction.await??;
+        Ok(())
+    }
+
     /// Stops the index supervisor and waits until every blocking operation has returned its
     /// worker permit. Cancelling the supervisor leaves a scan already on the pool running to
     /// its end, so only the returned permits say that no scan can still write a record.
@@ -12131,13 +12193,15 @@ done
             "[providers.syntax]\nmax_file = \"128b\"\n",
         )?;
 
-        let capture = crate::logs::logs_configuration(directory.path()).capture;
+        // The per-file records are `info`, below the workspace's default capture: an index
+        // sync reports these files itself, so the test captures the index target at `info`.
+        let capture = "rift=warn,rift_index=info";
         // The runtime falls back to its default targets on a filter it cannot parse; the
         // test refuses one instead.
-        rift_tracing::validate_log_filter(&capture)?;
+        rift_tracing::validate_log_filter(capture)?;
         let (_runtime, drain) =
             rift_tracing::TracingRuntime::builder(rift_tracing::StderrAudience::ServerLog)
-                .capture(&capture)
+                .capture(capture)
                 .install()?;
         let drain = drain.ok_or("a capture filter returns a drain")?;
 
@@ -12185,7 +12249,7 @@ done
                 "file held unparsed in the index",
                 "{record:#?}"
             );
-            assert_eq!(record.record().level(), "warn", "{record:#?}");
+            assert_eq!(record.record().level(), "info", "{record:#?}");
             assert_eq!(record.record().operation(), "index.build", "{record:#?}");
             let fields: serde_json::Value = serde_json::from_str(record.record().fields())?;
             let reason = fields["reason"].as_str().unwrap_or_default();
