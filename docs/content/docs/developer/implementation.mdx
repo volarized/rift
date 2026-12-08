@@ -494,6 +494,16 @@ declaration inventory are built over every prepared file of a publication, so a 
 each larger part of the files would build them again for the files already published. Each
 publication owns its map, source catalog, configuration, and preparation counts.
 
+The complete index publishes before the dependency context is read, so a version probe that
+does not return keeps no prepared file from a read. The context is read after that publication
+and arrives as a second publication over the same index: no file is read and no row is built
+again. A read that answers from the context (a `search` outside the `local` scope, `symbols`,
+a graph query, the workspace map) waits for that second publication at most 1 second, and at
+most half of what is left of its request budget. A read whose wait ends first answers from the
+project files with a `dependency_context_pending` warning; package and runtime facts are
+missing from that answer, and a client that needs them reads again. A read that does not use
+the context does not wait.
+
 `search` and `symbols` use the declarations already prepared. The server logs
 [`local_index_preparing`](/docs/mcp#reads) until the selected local scope is
 complete, including for an exact read that already found a declaration. A `facets` read refuses

@@ -476,6 +476,9 @@ struct ResolvedWorkspace {
     /// True only when request-time validation accepted this publication.
     verified_current: bool,
     stale: Option<ReadWarning>,
+    /// The `dependency_context_pending` warning of a read that needs the dependency
+    /// context and whose wait for it ended with the context still pending.
+    context_pending: Option<ReadWarning>,
     /// Why a Git workspace cannot serve this publication as its current tree. A read that
     /// uses the current tree raises it; a read of committed revisions alone does not.
     current_tree_refusal: Option<Arc<rift_error::RiftError>>,
@@ -493,6 +496,7 @@ impl ResolvedWorkspace {
             published,
             verified_current: true,
             stale: None,
+            context_pending: None,
             current_tree_refusal: None,
             capture_elapsed,
         }
@@ -528,6 +532,7 @@ impl ResolvedWorkspace {
                 published,
                 verified_current: false,
                 stale: None,
+                context_pending: None,
                 current_tree_refusal: Some(refusal),
                 capture_elapsed,
             });
@@ -537,6 +542,7 @@ impl ResolvedWorkspace {
             published,
             verified_current: false,
             stale,
+            context_pending: None,
             current_tree_refusal: None,
             capture_elapsed,
         })
@@ -564,6 +570,7 @@ fn facets_preparing_warnings(resolved: &ResolvedWorkspace) -> Vec<ReadWarning> {
     if let Some(stale) = resolved.stale.clone() {
         warnings.push(stale);
     }
+    warnings.extend(resolved.context_pending.clone());
     if let Some(warning) = resolved
         .published
         .preparation
@@ -1301,6 +1308,11 @@ const WALK_BUDGET_RESERVE_DIVISOR: u32 = 10;
 /// the first read of a pending rebuild spends it
 /// ([`IndexValidation::fell_back_from`](crate::validation::IndexValidation::fell_back_from)).
 const STALE_FRESHNESS_WAIT: Duration = Duration::from_secs(1);
+
+/// The share of a request's remaining budget a read may wait for a pending dependency
+/// context: one part in this many. The rest of the budget must still hold the answer
+/// itself, which the read builds after the wait whether the context arrived or not.
+const CONTEXT_WAIT_BUDGET_DIVISOR: u32 = 2;
 
 /// The time a read that answers from a publication behind the tree keeps before its
 /// deadline for that answer: preparing the graph, evaluating, and building the answer
@@ -3588,6 +3600,9 @@ impl RiftMcp {
         if let Some(stale) = resolved.stale.clone() {
             answer.warnings_mut().push(stale);
         }
+        if let Some(pending) = resolved.context_pending.clone() {
+            answer.warnings_mut().push(pending);
+        }
         if include_local_preparation
             && let Some(warning) = resolved
                 .published
@@ -3604,8 +3619,10 @@ impl RiftMcp {
     /// from that context: package and runtime answers, global routing, graph targets.
     ///
     /// The wait lasts [`STALE_FRESHNESS_WAIT`], the wait of a read behind the tree, and at
-    /// most half of what is left of the request's budget, so a version probe that does not
-    /// return never costs such a read its answer. The reserve a stale answer keeps is not
+    /// most the share of the request's remaining budget [`CONTEXT_WAIT_BUDGET_DIVISOR`]
+    /// leaves, so a version probe that does not return never costs such a read its answer.
+    /// A read whose wait ends with the context still pending answers from the pending
+    /// publication with the `dependency_context_pending` warning. The reserve a stale answer keeps is not
     /// taken out: the context of a small workspace arrives within the wait, and a request
     /// with a budget under that reserve would otherwise never see it. The read then takes the
     /// publication that shares this one's index and epoch with the context known, or
@@ -3615,11 +3632,16 @@ impl RiftMcp {
         mut resolved: ResolvedWorkspace,
         deadline: RequestDeadline,
     ) -> ResolvedWorkspace {
-        let window = STALE_FRESHNESS_WAIT.min(deadline.remaining() / 2);
+        let window = STALE_FRESHNESS_WAIT.min(deadline.remaining() / CONTEXT_WAIT_BUDGET_DIVISOR);
         let end = tokio::time::Instant::now() + window;
         resolved.published = self
             .dependency_context_known_by(resolved.published, end)
             .await;
+        if resolved.published.reads.dependency_context_state()
+            == rift_server::DependencyContextState::Pending
+        {
+            resolved.context_pending = Some(ReadWarning::DependencyContextPending);
+        }
         resolved
     }
 
@@ -9434,6 +9456,76 @@ done
             .reuses_unchanged_paths()
     }
 
+    /// A read that needs the dependency context does not wait for a context read that
+    /// does not return: it answers within its budget from the complete publication, with
+    /// the `dependency_context_pending` warning. Once the context is published the same
+    /// read carries no warning.
+    #[tokio::test]
+    async fn a_read_that_needs_the_pending_dependency_context_answers_with_its_warning()
+    -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        super::hermetic_workspace(directory.path(), "")?;
+        let mut assembled = RiftMcp::assemble(
+            super::absolute_root(directory.path())?,
+            WorkspaceIndexLimits::default(),
+            None,
+            crate::identity::BuildCheckout::Unversioned,
+            unwatched,
+            LexicalLane::spawn,
+            None,
+        )
+        .await?;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let reader = crate::validation::workspace_context_reader();
+        assembled.context.context_reader =
+            Arc::new(move |root, policy, dependencies, cancelled| {
+                // Returns when the test releases it or drops the sender.
+                let _released = held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv();
+                reader(root, policy, dependencies, cancelled)
+            });
+        crate::validation::prepare_initial_workspace(&assembled.context).await?;
+        let server = assembled.supervised().await;
+        let read = || async {
+            let params = serde_json::from_value(json!({
+                "pattern": "beacon", "target": "symbol", "scope": "all"
+            }))?;
+            let answer = server
+                .answered_search(Parameters(params))
+                .await
+                .map_err(rmcp::ErrorData::from)?
+                .0;
+            TestResult::Ok(answer)
+        };
+        let pending = |answer: &SearchResult| {
+            answer
+                .warnings
+                .iter()
+                .filter(|warning| matches!(warning, ReadWarning::DependencyContextPending))
+                .count()
+        };
+
+        let budget = server.request_deadline().await.budget();
+        let started = tokio::time::Instant::now();
+        let during = read().await;
+        let elapsed = started.elapsed();
+        drop(release);
+        let during = during?;
+        assert!(elapsed < budget, "elapsed={elapsed:?}, budget={budget:?}");
+        assert_eq!(pending(&during), 1, "{during:?}");
+        let other_warnings = during.warnings.len() - 1;
+
+        known_context_publication(&server).await?;
+        let after = read().await?;
+        assert_eq!(pending(&after), 0, "{after:?}");
+        assert_eq!(after.warnings.len(), other_warnings, "{after:?}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn complete_startup_capture_is_offered_to_the_first_symbols_read() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -10849,7 +10941,7 @@ done
     async fn a_pattern_search_verifies_the_rows_the_trigram_index_lacks_while_they_fit()
     -> TestResult {
         let directory = tempfile::tempdir()?;
-        let (server, _double) = server_with_trigrams_held(directory.path(), "").await?;
+        let (server, _double) = Box::pin(server_with_trigrams_held(directory.path(), "")).await?;
         let params: SearchParams =
             serde_json::from_value(json!({"pattern": r"harbor note 1\d\b", "target": "file"}))?;
         let answer = tokio::time::timeout(
@@ -10892,9 +10984,11 @@ done
     async fn a_pattern_search_past_the_bounds_warns_until_the_trigram_index_catches_up()
     -> TestResult {
         let directory = tempfile::tempdir()?;
-        let (server, double) =
-            server_with_trigrams_held(directory.path(), "[search]\npattern_candidate_rows = 100\n")
-                .await?;
+        let (server, double) = Box::pin(server_with_trigrams_held(
+            directory.path(),
+            "[search]\npattern_candidate_rows = 100\n",
+        ))
+        .await?;
         let params: SearchParams =
             serde_json::from_value(json!({"pattern": r"harbor note 1\d\b", "target": "file"}))?;
         let held = tokio::time::timeout(

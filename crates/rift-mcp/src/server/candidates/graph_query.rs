@@ -336,6 +336,7 @@ impl RiftMcp {
             warnings.extend(reads.edge_identity_warning());
         }
         warnings.extend(resolved.stale);
+        warnings.extend(resolved.context_pending);
         if let Some(exact) = &mut exact {
             warnings.extend(exact.take_warnings());
         }
