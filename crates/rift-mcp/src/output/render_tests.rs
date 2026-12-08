@@ -3088,7 +3088,7 @@ fn control_characters_in_symbol_lookup_facts_are_escaped() {
 // Facets answers.
 
 #[test]
-fn facets_render_declaration_location_source_and_edges_heading() {
+fn facets_render_declaration_location_and_source_without_an_empty_edges_heading() {
     let answer = example::<SymbolFacets>(0);
     let text = rendered(&answer);
     let declaration = &answer.declarations[0];
@@ -3101,8 +3101,127 @@ fn facets_render_declaration_location_source_and_edges_heading() {
         assert!(text.contains(line), "{text}");
     }
     assert!(text.contains("code:\n"), "{text}");
-    assert!(text.contains("edges:\n"), "{text}");
+    assert!(!text.contains("edges:"), "{text}");
     assert!(!text.contains("index "), "{text}");
+}
+
+/// A `symbols` answer of one symbol with one declaration listing `edges`.
+fn symbol_with_edges(
+    edges: Vec<rift_protocol::mcp_symbol::FacetEdges>,
+) -> rift_protocol::mcp_symbol::SymbolsResult {
+    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolFacet, SymbolResult, SymbolsResult};
+    SymbolsResult {
+        symbols: vec![SymbolResult::Found(Box::new(FoundSymbol {
+            declarations: vec![SymbolFacet {
+                binding: rift_protocol::symbol_read::SymbolFacet {
+                    origin: symbol(Some(A_ID), "A").origin,
+                    path: Some(project_path("src/config.rs")),
+                    unit: None,
+                    range: range(218, 361),
+                    line: 11,
+                    signature_indices: Vec::new(),
+                    type_indices: Vec::new(),
+                    documentation_indices: Vec::new(),
+                },
+                source: None,
+                edges,
+            }],
+            symbol: Box::new(symbol(Some(A_ID), "A")),
+            revision: tree_revision(),
+            pagination: Pagination::new(1, 10, 1),
+            history: None,
+            documentation: None,
+            warnings: Vec::new(),
+        }))],
+    }
+}
+
+#[test]
+fn every_answer_lays_out_edges_alike_with_the_details_it_has() {
+    use rift_protocol::mcp_edges::{EdgesResult, SymbolEdge, SymbolEdges};
+    use rift_protocol::mcp_symbol::{FacetEdge, FacetEdges};
+    use rift_protocol::read::TraversalDirection;
+    let module = "rift://symbol/local/~/rust/app/config";
+    let parse = "rift://symbol/local/~/rust/app/config#parse_config";
+    let read = "rift://symbol/stdlib/rust/~/rust/std/fs#read_to_string";
+    let fqdn = |symbol: &str| SymbolFqdn::parse(symbol).expect("canonical symbol FQDN");
+
+    // Without details: the facets and edges answers list each direction uncounted and unplaced.
+    let edge = |direction, kind: &str, symbol: &str| SymbolEdge {
+        direction,
+        kind: ExactKind(kind.to_owned()),
+        symbol: fqdn(symbol),
+    };
+    let edges = vec![
+        edge(TraversalDirection::Out, "calls", parse),
+        edge(TraversalDirection::In, "contains", module),
+        edge(TraversalDirection::Out, "calls", read),
+    ];
+    let bare = format!(
+        "\nedges:\n\tin:\n\t\tcontains | {module}\n\tout:\n\t\tcalls | {parse}\n\t\tcalls | {read}\n"
+    );
+    let mut facets = rift_protocol::mcp_facets::SymbolFacets::from(example::<SymbolFacets>(0));
+    facets.declarations.truncate(1);
+    facets.declarations[0].edges.clone_from(&edges);
+    let facets_text = rendered(&facets);
+    assert_no_trailing_space(&facets_text);
+    assert!(facets_text.contains(&bare), "{facets_text}");
+    assert!(!facets_text.contains("note:"), "{facets_text}");
+    let edges_text = rendered(&EdgesResult {
+        symbols: vec![SymbolEdges::Found {
+            origin: None,
+            fqdn: facets.fqdn.clone(),
+            revision: tree_revision(),
+            edges,
+            warnings: Vec::new(),
+        }],
+    });
+    assert!(edges_text.contains(&bare), "{edges_text}");
+
+    // With details: a symbols declaration counts each direction and places each symbol it can.
+    let placed = |kind: &str, symbol: &str, place: Option<(&str, u64)>| FacetEdge {
+        kind: ExactKind(kind.to_owned()),
+        fqdn: fqdn(symbol),
+        path: place.map(|(path, _)| project_path(path)),
+        unit: None,
+        line: place.map(|(_, line)| line),
+    };
+    let symbols = symbol_with_edges(vec![
+        FacetEdges {
+            direction: TraversalDirection::In,
+            total: 1,
+            shown: 1,
+            edges: vec![placed("contains", module, Some(("src/lib.rs", 1)))],
+        },
+        FacetEdges {
+            direction: TraversalDirection::Out,
+            total: 6,
+            shown: 2,
+            edges: vec![
+                placed("calls", parse, Some(("src/config.rs", 21))),
+                placed("calls", read, None),
+            ],
+        },
+    ]);
+    let symbols_text = rendered(&symbols);
+    assert!(
+        symbols_text.contains(&format!(
+            "\tin: 1/1\n\t\tcontains | {module} | src/lib.rs:1\n\
+             \tout: 2/6\n\t\tcalls | {parse} | src/config.rs:21\n\t\tcalls | {read}\n"
+        )),
+        "{symbols_text}"
+    );
+    assert!(
+        symbols_text.ends_with("\nnote: to show more edges, use search or edges tool.\n"),
+        "{symbols_text}"
+    );
+
+    facets.declarations[0].edges.clear();
+    let empty = rendered(&facets);
+    assert!(
+        !empty.contains("edges:") && !empty.contains("in:"),
+        "{empty}"
+    );
 }
 
 #[test]
@@ -3773,7 +3892,7 @@ fn edges_render_groups_each_symbol_under_in_and_out() {
     assert_eq!(
         rendered(&answer),
         format!(
-            "{id}\nedges:\n\tin:\n\t\treferences: {second}\n\tout:\n\t\tcalls: {first}\n\t\tcalls: {second}\n\n{other}\n\nsymbol not found: {missing}\n\nunavailable | ReadFailed\n{unread}\n"
+            "{id}\nedges:\n\tin:\n\t\treferences | {second}\n\tout:\n\t\tcalls | {first}\n\t\tcalls | {second}\n\n{other}\n\nsymbol not found: {missing}\n\nunavailable | ReadFailed\n{unread}\n"
         )
     );
 }

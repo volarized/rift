@@ -9,12 +9,104 @@ use std::time::Duration;
 
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
+use rift_protocol::identity::SymbolNamespace;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use state::write_counts;
 pub use state::{IndexInfo, WorkspaceIndexInfo, current_info, info, served_info};
 
 use crate::{BuildCheckout, WorkspaceStorage};
+
+/// What one index a project serves is: the project itself, a registered project, or a
+/// profile of either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IndexScope {
+    /// The project the command runs in.
+    Current,
+    /// A project registered in `[projects]`, by registration name.
+    Project(String),
+    /// A profile of the current project (`project` absent) or of a registered project.
+    Profile {
+        /// The registered project that declares the profile.
+        project: Option<String>,
+        /// The profile name.
+        profile: String,
+    },
+}
+
+impl IndexScope {
+    /// The registered project this index belongs to.
+    #[must_use]
+    pub fn project(&self) -> Option<&str> {
+        match self {
+            Self::Current | Self::Profile { project: None, .. } => None,
+            Self::Project(project)
+            | Self::Profile {
+                project: Some(project),
+                ..
+            } => Some(project),
+        }
+    }
+
+    /// The profile this index serves.
+    #[must_use]
+    pub fn profile(&self) -> Option<&str> {
+        match self {
+            Self::Profile { profile, .. } => Some(profile),
+            Self::Current | Self::Project(_) => None,
+        }
+    }
+}
+
+impl IndexScope {
+    /// The served namespace of this index, the one its symbols' FQDNs carry.
+    #[must_use]
+    pub fn namespace(&self) -> SymbolNamespace {
+        match self {
+            Self::Current => SymbolNamespace::Local,
+            Self::Project(name) => SymbolNamespace::NamedLocal { name: name.clone() },
+            Self::Profile {
+                project: None,
+                profile,
+            } => SymbolNamespace::ProfileLocal {
+                name: profile.clone(),
+            },
+            Self::Profile {
+                project: Some(project),
+                profile,
+            } => SymbolNamespace::NamedProfileLocal {
+                project: project.clone(),
+                name: profile.clone(),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for IndexScope {
+    /// The served address: `local`, `local:dev`, `local@oss`, `local@oss:dev`.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.namespace().local_scope() {
+            Ok(scope) => formatter.write_str(&scope),
+            // Registration accepted every name; a refused one still names itself.
+            Err(_) => write!(formatter, "{self:?}"),
+        }
+    }
+}
+
+/// The current project at `root` and every index it serves: its profiles, each registered
+/// project, and each registered project's profiles, the set `rift index info` lists and a
+/// proxy started at `root` serves.
+///
+/// # Errors
+/// Reports a configuration the proxy refuses.
+pub fn served_indexes(
+    root: &Path,
+    home: Option<&Path>,
+) -> Result<Vec<(IndexScope, std::path::PathBuf)>, RiftError> {
+    let mut indexes = vec![(IndexScope::Current, root.to_path_buf())];
+    indexes.extend(crate::proxy::served_indexes(root, home)?);
+    Ok(indexes)
+}
 
 /// Which persisted rows an index sync refreshes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,11 +241,17 @@ pub async fn sync(
     })
 }
 
-/// Starts a detached one-shot sync and returns its process ID.
+/// Starts a detached one-shot sync and returns its process ID; with `all`, the sync covers
+/// every index the project at `root` serves, one after another.
 ///
 /// # Errors
 /// Reports invalid revision limits, a held workspace election, or a failed launch.
-pub fn spawn_sync(root: &Path, mode: SyncMode, max_revisions: u64) -> Result<u32, RiftError> {
+pub fn spawn_sync(
+    root: &Path,
+    mode: SyncMode,
+    max_revisions: u64,
+    all: bool,
+) -> Result<u32, RiftError> {
     accept_revisions(max_revisions)?;
     let directory = state::state_directory(root)?;
     if let Err(error) = crate::validation::ConfigurationState::accept(root).accepted {
@@ -165,10 +263,11 @@ pub fn spawn_sync(root: &Path, mode: SyncMode, max_revisions: u64) -> Result<u32
             "another process holds the workspace index",
         ));
     }
-    if crate::election_claim_blocked(&directory) {
+    // With `all`, the detached sync hands each served index to its server itself.
+    if !all && crate::election_claim_blocked(&directory) {
         return errors::mcp::election_already_serving().fail();
     }
-    state::spawn(root, &directory, mode.argument(), max_revisions)
+    state::spawn(root, &directory, mode.argument(), max_revisions, all)
 }
 
 /// Claims the workspace's sync lock for a sync this process runs, so `rift index info`

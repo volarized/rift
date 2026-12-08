@@ -88,15 +88,189 @@ Each server writes its registration under `~/.rift/servers/` when it starts.
 
 <CliCommand path="mcp" />
 
-## rift install
+## rift configure
 
-### rift install skill
+`rift configure skill` writes Rift's skill, `SKILL.md` with its `references/tools.md` sidecar,
+into an agent's skills folder. `rift configure mcp` registers `rift mcp` as a stdio MCP server in
+the agent's MCP configuration. Rerun both after every Rift upgrade.
 
-<CliCommand path="install skill" />
+A client that supports the MCP Skills extension needs no skill step: `rift mcp` declares
+`io.modelcontextprotocol/skills` and serves the same skill at `skill://rift/SKILL.md`, with its
+sidecar at `skill://rift/references/tools.md`.
 
-### rift install mcp
+`--agent` takes a comma-separated list and writes into each agent's own project locations:
 
-<CliCommand path="install mcp" />
+| Agent | `rift configure skill` | `rift configure mcp` |
+| --- | --- | --- |
+| `claude` | `.claude/skills/rift/` | `.mcp.json`, `mcpServers.rift` |
+| `codex` | `.agents/skills/rift/` | `.codex/config.toml`, `[mcp_servers.rift]` |
+| `zed` | `.agents/skills/rift/` | `.zed/settings.json`, `context_servers.rift` |
+| `copilot` | `.github/skills/rift/` | `.mcp.json`, `mcpServers.rift` |
+| `omnigent` | `.agents/skills/rift/` | `tools/mcp/rift.yaml` in the agent folder, the whole file |
+| `opencode` | `.opencode/skills/rift/` | `opencode.json`, `mcp.servers.rift` |
+
+Without `--agent`, the commands write `.agents/skills/rift/` and `.mcp.json`.
+
+### rift configure skill
+
+<CliCommand path="configure skill" />
+
+`--path <dir>` writes into `<dir>/rift/`, for example `--path ~/.claude/skills` for every Claude
+Code project. `--remove` deletes only the `rift` folder. The command touches no agent settings.
+
+### rift configure mcp
+
+<CliCommand path="configure mcp" />
+
+The command creates the configuration file when it is missing. Otherwise it creates or replaces
+only the `rift` entry and keeps every other key, server, and their order. A file it cannot parse is
+refused, and no target is written. `--remove` deletes only the `rift` entry.
+
+`--path <file>` picks the shape from the file name:
+
+- `opencode.json` or `opencode.jsonc` - the OpenCode `mcp.servers` shape
+- any other `.json` file - the `mcpServers` shape
+- a `.toml` file - the Codex `mcp_servers` shape
+- a `.yaml` file - an Omnigent server file
+
+The `rift` entry each shape receives:
+
+<Tabs items={["mcpServers", "Codex", "Zed", "OpenCode", "Omnigent"]}>
+
+<Tab value="mcpServers">
+
+`.mcp.json` for Claude Code and Copilot. VS Code reads `"type": "stdio"` to pick the transport:
+
+```json
+{
+  "mcpServers": {
+    "rift": {
+      "type": "stdio",
+      "command": "rift",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+</Tab>
+
+<Tab value="Codex">
+
+`.codex/config.toml`. The command keeps the file's other tables and its comments:
+
+```toml
+[mcp_servers.rift]
+command = "rift"
+args = ["mcp"]
+```
+
+</Tab>
+
+<Tab value="Zed">
+
+`.zed/settings.json`:
+
+```json
+{
+  "context_servers": {
+    "rift": {
+      "command": "rift",
+      "args": ["mcp"],
+      "env": {}
+    }
+  }
+}
+```
+
+</Tab>
+
+<Tab value="OpenCode">
+
+`opencode.json`:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "rift": {
+        "type": "local",
+        "command": ["rift", "mcp"]
+      }
+    }
+  }
+}
+```
+
+</Tab>
+
+<Tab value="Omnigent">
+
+`tools/mcp/rift.yaml`, the whole file:
+
+```yaml
+name: rift
+transport: stdio
+command: rift
+args:
+  - mcp
+```
+
+</Tab>
+
+</Tabs>
+
+The Zed and OpenCode configurations accept comments and trailing commas. The command reads them and
+writes the file back as plain JSON, so it does not keep the comments.
+
+Omnigent keeps one file per server, so for `omnigent` the command writes the whole
+`tools/mcp/rift.yaml` in the Omnigent agent folder it runs in, the one with `config.yaml`.
+`--remove` deletes that file, or the link at that path without its target. In a folder without
+`config.yaml` the command is refused, and so is a `rift.yaml` whose top-level `name` is not `rift`.
+
+Both commands follow symbolic links only to targets inside the folder they run in, or inside the
+folder of an explicit `--path`, and refuse a link that resolves elsewhere.
+
+### User scope
+
+The commands write project locations. To register Rift for every project, use the agent's own
+user-scope configuration:
+
+- Claude Code - `claude mcp add --scope user rift -- rift mcp`, and `--path ~/.claude/skills`
+  for the skill.
+- Codex - `codex mcp add rift -- rift mcp` writes `~/.codex/config.toml`; pass
+  `--path ~/.agents/skills` for the skill.
+- Zed - add the `context_servers.rift` entry to the user settings, opened with the
+  `zed: open settings file` action; pass `--path ~/.agents/skills` for the skill.
+- VS Code - add the `mcpServers.rift` entry to `~/.copilot/mcp-config.json`, or to
+  `$COPILOT_HOME/mcp-config.json` when `COPILOT_HOME` is set; pass `--path ~/.copilot/skills`
+  for the skill.
+- OpenCode - pass `--path ~/.config/opencode/opencode.json` and
+  `--path ~/.config/opencode/skills`.
+
+An Omnigent agent defined in one YAML file registers the server under `tools` with `type: mcp`,
+`command: rift`, and `args: [mcp]`. An agent whose `skills` field is `none`, or lists names
+without `rift`, loads only its bundled skills; write the skill into the bundle with
+`rift configure skill --path skills`.
+
+### Claude Code plugin
+
+The repository doubles as a Claude Code plugin marketplace, so the skill installs without the
+`rift configure` commands:
+
+```sh
+/plugin marketplace add volarized/rift
+/plugin install rift@rift
+```
+
+The plugin ships the same generated skill and a `rift mcp` server entry scoped to the plugin:
+Claude Code leaves the project's own `.mcp.json` and settings untouched, and uninstalling the
+plugin removes the entry. The `rift` executable still serves the tools; when it is missing, Claude
+Code skips the plugin's server entry.
+
+A workspace that also carries a `rift` entry in its own `.mcp.json` runs a second proxy beside the
+plugin's, and both reach the same workspace server. Keep one: remove the project entry or disable
+the plugin for that project.
 
 ## rift update
 

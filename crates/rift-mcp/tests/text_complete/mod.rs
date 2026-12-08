@@ -108,12 +108,22 @@ fn syntax_elements_summary_text_states(
         if !text.contains(&range) {
             return Err(format!("missing facet byte range {range}"));
         }
-        if !text.contains("code:\n") || !text.contains("edges:\n") {
+        if !text.contains("code:\n") {
             return Err("missing facet sections".to_owned());
         }
         source_lines(text, &declaration["source"]["text"], "\t")?;
         if let Some(edges) = declaration["edges"].as_array() {
+            if !edges.is_empty() && !text.lines().any(|line| line == "edges:") {
+                return Err("missing facet edges section".to_owned());
+            }
             for edge in edges {
+                let heading = format!(
+                    "\t{}:",
+                    edge["direction"].as_str().ok_or("facet edge direction")?
+                );
+                if !text.lines().any(|line| line == heading) {
+                    return Err(format!("missing facet edge direction {heading:?}"));
+                }
                 token(text, &edge["kind"], "facet edge kind")?;
                 token(text, &edge["symbol"], "facet edge symbol")?;
             }
@@ -268,7 +278,13 @@ fn canonical_text_states(text: &str, structured: &serde_json::Value) -> Result<(
             for edge in edges.as_array().ok_or("$.edges")? {
                 token(text, &edge["kind"], "$.edges.kind")?;
                 token(text, &edge["symbol"], "$.edges.symbol")?;
-                token(text, &edge["direction"], "$.edges.direction")?;
+                let heading = format!(
+                    "\t{}:",
+                    edge["direction"].as_str().ok_or("$.edges.direction")?
+                );
+                if !text.lines().any(|line| line == heading) {
+                    return Err(format!("$.edges.direction: missing {heading:?}"));
+                }
             }
         }
     } else if let Some(missing) = structured.get("symbol_not_found") {

@@ -186,14 +186,6 @@ main() {
   base="${RIFT_DOWNLOAD_BASE%/}/${version}"
 
   work_dir="$(mktemp -d)"
-  if [[ "${RIFT_TELEMETRY_DISABLED:-false}" == false && "$RIFT_DOWNLOAD_BASE" == https://api.volar.sh/rift/releases/download ]]; then
-    cat >&2 <<'EOF'
-Rift collects aggregate download and cloud request statistics by default to measure adoption and improve the service.
-You can disable cloud and update statistics: rift config set --user telemetry.disabled true
-For installation, set RIFT_TELEMETRY_DISABLED=true before running the installer.
-Details: https://volar.sh/rift/docs/privacy
-EOF
-  fi
   fetch "${base}/${archive}" --output "${work_dir}/${archive}"
   fetch "${base}/${checksums}" --output "${work_dir}/${checksums}"
   verify_checksum "${work_dir}/${archive}" "${work_dir}/${checksums}"
@@ -211,6 +203,55 @@ EOF
     *":${RIFT_INSTALL_DIR}:"*) ;;
     *) printf 'Add %s to PATH.\n' "$RIFT_INSTALL_DIR" ;;
   esac
+  if [[ "${RIFT_TELEMETRY_DISABLED:-false}" == false && "$RIFT_DOWNLOAD_BASE" == https://api.volar.sh/rift/releases/download ]]; then
+    statistics_hint >&2
+  fi
+}
+
+# Whether stderr is a terminal known to open OSC 8 hyperlinks; any other shows the URL.
+stderr_opens_hyperlinks() {
+  [[ -t 2 && -z "${CI:-}" ]] || return 1
+  if [[ -n "${FORCE_HYPERLINK:-}" ]]; then
+    [[ "$FORCE_HYPERLINK" != 0 ]]
+    return
+  fi
+  # tmux and screen drop the link by default, even with the outer terminal's variables.
+  [[ -n "${TMUX:-}" || -n "${STY:-}" || "${TERM:-}" == screen* || "${TERM:-}" == tmux* ]] && return 1
+  [[ -n "${WT_SESSION:-}" || -n "${KONSOLE_VERSION:-}" || -n "${DOMTERM:-}" ]] && return 0
+  [[ "${VTE_VERSION:-0}" =~ ^[0-9]+$ ]] && (( ${VTE_VERSION:-0} >= 5000 )) && return 0
+  case "${TERM_PROGRAM:-}" in
+    iTerm.app | WezTerm | vscode | ghostty | Hyper | terminology) return 0 ;;
+  esac
+  case "${TERM:-}" in
+    xterm-kitty | alacritty | alacritty-direct) return 0 ;;
+  esac
+  return 1
+}
+
+# Prints $1 linking to $2: a hyperlink when $3 is 1, otherwise the URL after it.
+statistics_link() {
+  if [[ "$3" == 1 ]]; then
+    printf '\033]8;;%s\033\134%s\033]8;;\033\134' "$2" "$1"
+  else
+    printf '%s (%s)' "$1" "$2"
+  fi
+}
+
+# Prints the request statistics hint, dimmed when stderr is a terminal and NO_COLOR is unset.
+statistics_hint() {
+  local dim="" reset="" hyperlinks=0
+  if [[ -t 2 && -z "${NO_COLOR:-}" && "${TERM:-}" != dumb ]]; then
+    dim=$'\033[2m'
+    reset=$'\033[0m'
+    if stderr_opens_hyperlinks; then
+      hyperlinks=1
+    fi
+  fi
+  printf '%sBy default rift collects aggregated download and cloud request statistics to measure adoption and improve the service. Please check %s on how to disable telemetry, and %s for details.%s\n' \
+    "$dim" \
+    "$(statistics_link here https://volar.sh/rift/docs/privacy#telemetry-settings "$hyperlinks")" \
+    "$(statistics_link here https://volar.sh/rift/docs/privacy "$hyperlinks")" \
+    "$reset"
 }
 
 main "$@"

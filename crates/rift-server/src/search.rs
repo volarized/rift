@@ -20,7 +20,7 @@ use documentation::SearchDocumentation;
 
 mod candidates;
 pub use candidates::{SearchCandidateInput, SearchCandidateInputs, SearchCandidateItem};
-pub use pattern::{PatternBounds, accepted_pattern};
+pub use pattern::{PatternBounds, PatternDeclaration, accepted_pattern};
 use rift_error::errors;
 
 use std::cmp::Ordering;

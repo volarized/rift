@@ -20,7 +20,19 @@ use crate::style::{
     Verbosity, log_prefix, size, thousands,
 };
 
+mod each;
+
+use each::{EntryResult, IndexEntry, IndexOperation};
+
 const SYNC_REVISIONS_DEFAULT: u64 = 3;
+
+/// Which indexes an index command acts on: the current project's own by default.
+#[derive(Clone, Copy, Debug, clap::Args)]
+pub(super) struct IndexSelection {
+    /// Also include every registered project and its profiles.
+    #[arg(long)]
+    all: bool,
+}
 
 #[derive(Debug, clap::Subcommand)]
 pub(super) enum IndexCommand {
@@ -44,6 +56,8 @@ pub(super) enum IndexCommand {
         /// Run the sync in a detached process.
         #[arg(long)]
         background: bool,
+        #[command(flatten)]
+        selection: IndexSelection,
     },
     /// Remove indexed Git revisions outside the retained windows.
     Prune {
@@ -104,6 +118,155 @@ pub(super) enum IndexOutcome {
     },
     /// Sizes, totals, and sync status of the listed project folders' indexes.
     Info(InfoReport),
+    /// A sync of the current project and every index it serves, one entry per index.
+    SyncedAll(SyncReport),
+}
+
+/// `rift index sync --all`: each index's own outcome and the totals of those that synced.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub(super) struct SyncReport {
+    indexes: Vec<IndexEntry<SyncOutcome>>,
+    symbols: u64,
+    edges: u64,
+    pages: u64,
+    revisions: u64,
+    /// Indexes whose sync failed.
+    failed: usize,
+    #[serde(skip)]
+    elapsed: Duration,
+}
+
+/// What a sync of one index ended with: published, or started in the background.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub(super) enum SyncOutcome {
+    Synced {
+        symbols: u64,
+        edges: u64,
+        pages: u64,
+        revisions: u64,
+        #[serde(skip)]
+        elapsed: Duration,
+    },
+    Launched {
+        pid: u32,
+        #[serde(skip)]
+        served: bool,
+    },
+}
+
+impl From<SyncOutcome> for IndexOutcome {
+    fn from(outcome: SyncOutcome) -> Self {
+        match outcome {
+            SyncOutcome::Synced {
+                symbols,
+                edges,
+                pages,
+                revisions,
+                elapsed,
+            } => Self::Synced {
+                symbols,
+                edges,
+                pages,
+                revisions,
+                elapsed,
+            },
+            SyncOutcome::Launched { pid, served } => Self::Launched { pid, served },
+        }
+    }
+}
+
+impl SyncReport {
+    fn read(indexes: Vec<IndexEntry<SyncOutcome>>, elapsed: Duration) -> Self {
+        let mut report = Self {
+            indexes: Vec::new(),
+            symbols: 0,
+            edges: 0,
+            pages: 0,
+            revisions: 0,
+            failed: each::failed(&indexes),
+            elapsed,
+        };
+        for index in &indexes {
+            if let EntryResult::Done(SyncOutcome::Synced {
+                symbols,
+                edges,
+                pages,
+                revisions,
+                ..
+            }) = &index.result
+            {
+                report.symbols = report.symbols.saturating_add(*symbols);
+                report.edges = report.edges.saturating_add(*edges);
+                report.pages = report.pages.saturating_add(*pages);
+                report.revisions = report.revisions.saturating_add(*revisions);
+            }
+        }
+        report.indexes = indexes;
+        report
+    }
+
+    fn lines(&self) -> Vec<StatusLine> {
+        let mut lines: Vec<_> = self
+            .indexes
+            .iter()
+            .map(|index| match &index.result {
+                EntryResult::Done(SyncOutcome::Synced {
+                    symbols,
+                    edges,
+                    revisions,
+                    ..
+                }) => StatusLine::new(Glyph::Ok)
+                    .value(index.label.clone())
+                    .text(": ")
+                    .value(counted(*symbols, "symbol", "symbols"))
+                    .text(", ")
+                    .value(counted(*edges, "edge", "edges"))
+                    .text(", ")
+                    .value(counted(*revisions, "Git revision", "Git revisions"))
+                    .text("."),
+                EntryResult::Done(SyncOutcome::Launched { pid, .. }) => {
+                    StatusLine::new(Glyph::Start)
+                        .value(index.label.clone())
+                        .text(": started (pid ")
+                        .value(pid.to_string())
+                        .text(").")
+                }
+                EntryResult::Failed(failed) => each::failed_line(&index.label, &failed.error),
+            })
+            .collect();
+        let total = self.indexes.len();
+        let line = StatusLine::new(if self.failed == 0 {
+            Glyph::Ok
+        } else {
+            Glyph::Warn
+        })
+        .text("Indexed ")
+        .value(counted(self.symbols, "symbol", "symbols"))
+        .text(", ")
+        .value(counted(self.edges, "edge", "edges"))
+        .text(" in ")
+        .value(counted(
+            u64::try_from(total - self.failed).unwrap_or(u64::MAX),
+            "index",
+            "indexes",
+        ))
+        .text(". Analyzed ")
+        .value(counted(self.revisions, "Git revision", "Git revisions"))
+        .text(".");
+        let line = if self.failed == 0 {
+            line
+        } else {
+            line.text(" ")
+                .value(format!("{} of {total}", self.failed))
+                .text(" failed.")
+        };
+        lines.push(
+            line.text(" ")
+                .styled(Role::Muted, format!("({:.1}s)", self.elapsed.as_secs_f64())),
+        );
+        lines
+    }
 }
 
 /// `rift index info` as its lines and its JSON document read it.
@@ -179,54 +342,22 @@ pub(super) async fn run(
             full,
             max_revisions,
             background,
+            selection,
         } => {
             let mode = if full {
                 SyncMode::Full
             } else {
                 SyncMode::Initial
             };
-            if let Some(lock) = rift_mcp::read_serving(root) {
-                let request = IndexSyncRequest {
-                    mode: if full {
-                        IndexSyncMode::Full
-                    } else {
-                        IndexSyncMode::Initial
-                    },
-                    max_revisions,
-                };
-                return served_sync(&lock, request, background, output).await;
+            if !selection.all {
+                return sync_index(root, mode, max_revisions, background, output, readings)
+                    .await
+                    .map(IndexOutcome::from);
             }
             if background {
-                return super::update::run_blocking(move || {
-                    index_management::spawn_sync(root, mode, max_revisions)
-                })
-                .await
-                .map(|pid| IndexOutcome::Launched { pid, served: false })
-                .map_err(|error| served_refusal(root, error));
+                return launch_all(mode, max_revisions).await;
             }
-            let started = Instant::now();
-            let progress = Arc::new(SyncProgress::new(*output, readings));
-            let ticker = progress.tick_every(READING_INTERVAL);
-            let report = |stage| progress.report(stage);
-            let result = Box::pin(index_management::sync(
-                root,
-                super::BUILD_CHECKOUT,
-                mode,
-                max_revisions,
-                &report,
-            ))
-            .await;
-            ticker.abort();
-            let result = result.map_err(|error| served_refusal(root, error))?;
-            let revisions = u64::try_from(result.revisions_written).unwrap_or(u64::MAX);
-            let pages = progress.finish();
-            Ok(IndexOutcome::Synced {
-                symbols: result.counts.symbols,
-                edges: result.counts.edges,
-                pages,
-                revisions,
-                elapsed: started.elapsed(),
-            })
+            sync_all(mode, max_revisions, output, readings).await
         }
         IndexCommand::Prune { all, revisions } => {
             debug_assert!(all);
@@ -251,6 +382,101 @@ pub(super) async fn run(
         }
         IndexCommand::Info { all } => info_report(all).await.map(IndexOutcome::Info),
     }
+}
+
+/// Syncs the index at `root`: in the server that serves it, else in this process.
+async fn sync_index(
+    root: &Path,
+    mode: SyncMode,
+    max_revisions: u64,
+    background: bool,
+    output: &Output,
+    readings: Option<Readings>,
+) -> Result<SyncOutcome, RiftError> {
+    if let Some(lock) = rift_mcp::read_serving(root) {
+        let request = IndexSyncRequest {
+            mode: match mode {
+                SyncMode::Full => IndexSyncMode::Full,
+                SyncMode::Initial => IndexSyncMode::Initial,
+            },
+            max_revisions,
+        };
+        return served_sync(&lock, request, background, output).await;
+    }
+    if background {
+        let launch = root.to_path_buf();
+        return super::update::run_blocking(move || {
+            index_management::spawn_sync(&launch, mode, max_revisions, false)
+        })
+        .await
+        .map(|pid| SyncOutcome::Launched { pid, served: false })
+        .map_err(|error| served_refusal(root, error));
+    }
+    let started = Instant::now();
+    let progress = Arc::new(SyncProgress::new(*output, readings));
+    let ticker = progress.tick_every(READING_INTERVAL);
+    let report = |stage| progress.report(stage);
+    let result = Box::pin(index_management::sync(
+        root,
+        super::BUILD_CHECKOUT,
+        mode,
+        max_revisions,
+        &report,
+    ))
+    .await;
+    ticker.abort();
+    let result = result.map_err(|error| served_refusal(root, error))?;
+    let revisions = u64::try_from(result.revisions_written).unwrap_or(u64::MAX);
+    let pages = progress.finish();
+    Ok(SyncOutcome::Synced {
+        symbols: result.counts.symbols,
+        edges: result.counts.edges,
+        pages,
+        revisions,
+        elapsed: started.elapsed(),
+    })
+}
+
+/// Syncs the current project and every index it serves, one after another so one sync
+/// holds memory at a time. A failed index leaves the others to sync; the outcome is
+/// printed whole before the error that names each failed index.
+async fn sync_all(
+    mode: SyncMode,
+    max_revisions: u64,
+    output: &Output,
+    readings: Option<Readings>,
+) -> Result<IndexOutcome, RiftError> {
+    let started = Instant::now();
+    let entries = each::for_each_index(output, async |root: &Path| {
+        Box::pin(sync_index(
+            root,
+            mode,
+            max_revisions,
+            false,
+            output,
+            readings.clone(),
+        ))
+        .await
+    })
+    .await?;
+    let failure = each::incomplete(IndexOperation::Sync, &entries);
+    let outcome = IndexOutcome::SyncedAll(SyncReport::read(entries, started.elapsed()));
+    if let Some(failure) = failure {
+        output.report(IndexOperation::Sync.command(), &outcome);
+        return Err(failure);
+    }
+    Ok(outcome)
+}
+
+/// Starts one detached process that runs `rift index sync --all`, so the indexes sync one
+/// after another rather than all at once.
+async fn launch_all(mode: SyncMode, max_revisions: u64) -> Result<IndexOutcome, RiftError> {
+    let root = project_root(Path::new("."));
+    super::update::run_blocking(move || {
+        index_management::spawn_sync(&root, mode, max_revisions, true)
+    })
+    .await
+    .map(|pid| IndexOutcome::Launched { pid, served: false })
 }
 
 /// Reads disk receipts, then takes one bounded status snapshot per live project. The
@@ -312,7 +538,7 @@ async fn served_sync(
     request: IndexSyncRequest,
     background: bool,
     output: &Output,
-) -> Result<IndexOutcome, RiftError> {
+) -> Result<SyncOutcome, RiftError> {
     let started = Instant::now();
     let refused = |failure: rift_mcp::SyncRequestFailure| {
         errors::cli::index_sync_served()
@@ -325,7 +551,7 @@ async fn served_sync(
         .await
         .map_err(refused)?;
     if background {
-        return Ok(IndexOutcome::Launched {
+        return Ok(SyncOutcome::Launched {
             pid: lock.pid,
             served: true,
         });
@@ -359,7 +585,7 @@ async fn served_sync(
             .fail();
     }
     let pages = progress.finish();
-    Ok(IndexOutcome::Synced {
+    Ok(SyncOutcome::Synced {
         symbols: ended.symbols,
         edges: ended.edges,
         pages,
@@ -450,6 +676,16 @@ struct Counts {
 }
 
 impl Counts {
+    /// The counts added after `baseline`.
+    const fn since(self, baseline: Self) -> Self {
+        Self {
+            symbols: self.symbols.saturating_sub(baseline.symbols),
+            edges: self.edges.saturating_sub(baseline.edges),
+            pages: self.pages.saturating_sub(baseline.pages),
+            revisions: self.revisions.saturating_sub(baseline.revisions),
+        }
+    }
+
     fn read(readings: Option<&Readings>) -> Self {
         let Some(readings) = readings else {
             return Self::default();
@@ -507,6 +743,9 @@ struct SyncProgress {
     /// The counts the serving server reported, read in place of `readings` when the sync
     /// runs in that server.
     served: Mutex<Option<Counts>>,
+    /// The process counters when this sync started: an earlier sync in this process
+    /// already counted them.
+    baseline: Counts,
     drawn: Option<(MultiProgress, [ProgressBar; 3])>,
     states: Mutex<[StageState; 3]>,
 }
@@ -536,10 +775,12 @@ impl SyncProgress {
             });
             (terminal, bars)
         });
+        let baseline = Counts::read(readings.as_ref());
         Self {
             output,
             readings,
             served: Mutex::new(None),
+            baseline,
             drawn,
             states: Mutex::new(states),
         }
@@ -549,7 +790,7 @@ impl SyncProgress {
     /// process's readings.
     fn counts(&self) -> Counts {
         let served = *self.served.lock().unwrap_or_else(PoisonError::into_inner);
-        served.unwrap_or_else(|| Counts::read(self.readings.as_ref()))
+        served.unwrap_or_else(|| Counts::read(self.readings.as_ref()).since(self.baseline))
     }
 
     /// Takes the serving server's counts and reports each step it passed after the first
@@ -767,6 +1008,7 @@ impl Report for IndexOutcome {
                 vec![reclaimed(line, *bytes_before, *bytes_after)]
             }
             Self::Info(info) => info_lines(info, style),
+            Self::SyncedAll(report) => report.lines(),
         }
     }
 
@@ -797,6 +1039,7 @@ impl Report for IndexOutcome {
                 detail("bytes before", *bytes_before),
                 detail("bytes after ", *bytes_after),
             ],
+            Self::SyncedAll(report) => vec![detail("documentation pages", report.pages)],
             Self::Launched { .. } | Self::Info(_) => Vec::new(),
         }
     }
@@ -1048,7 +1291,7 @@ fn counts_text(symbols: u64, edges: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{IndexCommand, IndexOutcome};
+    use super::{IndexCommand, IndexOutcome, IndexSelection};
     use crate::style::{OutputStyle, Report as _};
     use crate::{Cli, CliCommand};
     use clap::Parser;
@@ -1178,6 +1421,7 @@ mod tests {
                     full: false,
                     max_revisions: 3,
                     background: false,
+                    selection: IndexSelection { all: false },
                 }
             })
         ));
@@ -1191,6 +1435,7 @@ mod tests {
                     full: false,
                     max_revisions: 3,
                     background: false,
+                    selection: IndexSelection { all: false },
                 }
             })
         ));
@@ -1201,6 +1446,7 @@ mod tests {
             "--full",
             "--max-revisions=7",
             "--background",
+            "--all",
         ])
         .expect("background sync");
         assert!(matches!(
@@ -1211,6 +1457,7 @@ mod tests {
                     full: true,
                     max_revisions: 7,
                     background: true,
+                    selection: IndexSelection { all: true },
                 }
             })
         ));

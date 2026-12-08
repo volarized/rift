@@ -73,6 +73,7 @@ impl TerminalProgress {
             sink,
             line: Mutex::new(StageLine {
                 drawn: ProgressBar::hidden(),
+                on_screen: false,
                 latest: None,
                 received_bytes: None,
             }),
@@ -172,6 +173,21 @@ impl UpdateProgress for TerminalProgress {
     }
 }
 
+impl Drop for TerminalProgress {
+    /// Ends the last redrawn stage line with a newline, so whatever prints next, the outcome
+    /// or a hint, starts on a line of its own.
+    fn drop(&mut self) {
+        let line = self.line.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if !line.on_screen {
+            return;
+        }
+        if !line.drawn.is_finished() {
+            line.drawn.abandon();
+        }
+        (self.sink)("\n");
+    }
+}
+
 /// The line drawn while the latest release is being looked up.
 fn checking_release() -> StatusLine {
     StatusLine::new(Glyph::Info).text("Checking the latest rift release...")
@@ -180,6 +196,8 @@ fn checking_release() -> StatusLine {
 /// The stderr line an update draws on, and what labels it.
 struct StageLine {
     drawn: ProgressBar,
+    /// Whether a redrawn line is on screen, so the stages end with a newline.
+    on_screen: bool,
     latest: Option<Version>,
     received_bytes: Option<u64>,
 }
@@ -190,6 +208,7 @@ impl StageLine {
         let spinner = ProgressBar::new_spinner().with_message(message);
         spinner.enable_steady_tick(SPINNER_TICK);
         self.drawn = spinner;
+        self.on_screen = true;
     }
 
     /// Closes the drawn line with the text the finished stage leaves behind.
@@ -201,6 +220,7 @@ impl StageLine {
     fn download(&mut self, output: &Output, received_bytes: u64, total_bytes: Option<u64>) {
         if self.received_bytes.is_none() {
             self.drawn = download_bar(output, self.latest.as_ref(), total_bytes);
+            self.on_screen = true;
         }
         self.received_bytes = Some(received_bytes);
         self.drawn.set_position(received_bytes);
@@ -475,6 +495,48 @@ pub(crate) mod tests {
             }),
         );
         (progress, written)
+    }
+
+    #[test]
+    fn redrawn_stages_end_with_a_newline_before_the_outcome() {
+        let stderr = crate::style::with_terminal_width(
+            OutputStyle {
+                redraw: true,
+                ..OutputStyle::plain()
+            },
+            Some(WIDE_TERMINAL_WIDTH),
+        );
+        let (progress, written) = recorded(Output {
+            stderr,
+            ..Output::plain()
+        });
+        for stage in every_stage() {
+            progress.report(stage);
+        }
+        assert!(
+            written
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+        drop(progress);
+        assert_eq!(
+            *written.lock().unwrap_or_else(PoisonError::into_inner),
+            ["\n"]
+        );
+
+        let (progress, written) = recorded(Output {
+            stderr,
+            ..Output::plain()
+        });
+        drop(progress);
+        assert!(
+            written
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "nothing drawn needs no newline"
+        );
     }
 
     #[test]

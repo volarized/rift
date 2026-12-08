@@ -1,4 +1,4 @@
-//! `rift install skill` and `rift install mcp` write the Rift skill and the
+//! `rift configure skill` and `rift configure mcp` write the Rift skill and the
 //! `rift` MCP server entry where each coding agent reads them.
 //!
 //! [`Agent`] carries every agent's project locations as data: its skills folder
@@ -21,7 +21,7 @@ use crate::skill::{remove_skill, write_atomic, write_skill};
 use crate::style::{Glyph, OutputStyle, Report, StatusLine};
 
 #[derive(Debug, Subcommand)]
-pub(super) enum InstallCommand {
+pub(super) enum ConfigureCommand {
     /// Write the Rift skill into each agent's skills folder, `.agents/skills` by default.
     Skill {
         /// Agents whose skills folder receives the skill, comma-separated.
@@ -39,7 +39,7 @@ pub(super) enum InstallCommand {
         /// Agents whose MCP configuration receives the entry, comma-separated.
         #[arg(long, value_enum, value_delimiter = ',', conflicts_with = "path")]
         agent: Vec<Agent>,
-        /// A `.json` (`mcpServers`), `.toml` (`mcp_servers`), or `.yaml` (Omnigent server) file.
+        /// A `.json` (`mcpServers`), `opencode.json` (`mcp.servers`), `.toml` (`mcp_servers`), or `.yaml` (Omnigent server) file.
         #[arg(long, value_name = "FILE")]
         path: Option<PathBuf>,
         /// Delete the `rift` entry instead of writing it.
@@ -48,7 +48,7 @@ pub(super) enum InstallCommand {
     },
 }
 
-/// A coding agent `rift install` writes for. Variants carry no documentation
+/// A coding agent `rift configure` writes for. Variants carry no documentation
 /// of their own: clap renders a value's doc comment as per-value help, which
 /// turns the whole command's help into its long form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -58,6 +58,7 @@ pub(super) enum Agent {
     Zed,
     Copilot,
     Omnigent,
+    Opencode,
 }
 
 /// Where an agent reads the skill and its MCP servers in a project.
@@ -98,18 +99,27 @@ impl Agent {
                 mcp: OMNIGENT_SERVER_FILE,
                 format: McpFormat::OmnigentYaml,
             },
+            Self::Opencode => AgentLocations {
+                skills: ".opencode/skills",
+                mcp: OPENCODE_CONFIG_FILE,
+                format: McpFormat::Json(JsonShape::OpenCode),
+            },
         }
     }
 }
 
 /// Omnigent's server file for the `rift` entry, below its agent folder.
 const OMNIGENT_SERVER_FILE: &str = "tools/mcp/rift.yaml";
+/// The project configuration file of the `opencode` agent.
+const OPENCODE_CONFIG_FILE: &str = "opencode.json";
+/// The stem `--path` reads as an `opencode` configuration, `opencode.json` or `opencode.jsonc`.
+const OPENCODE_CONFIG_STEM: &str = "opencode";
 /// The file that makes a folder an Omnigent agent folder.
 const OMNIGENT_AGENT_CONFIG: &str = "config.yaml";
 
-/// The skills folder `rift install skill` writes without `--agent` or `--path`.
+/// The skills folder `rift configure skill` writes without `--agent` or `--path`.
 const DEFAULT_SKILLS_DIR: &str = ".agents/skills";
-/// The MCP configuration `rift install mcp` writes without `--agent` or `--path`.
+/// The MCP configuration `rift configure mcp` writes without `--agent` or `--path`.
 const DEFAULT_MCP_FILE: &str = ".mcp.json";
 /// Key of the installed server entry in every configuration shape.
 const MCP_SERVER: &str = "rift";
@@ -133,8 +143,8 @@ impl Change {
     }
 }
 
-/// The JSON configurations: the key that holds the servers, the `rift` entry's
-/// extra members, and whether the file may carry comments.
+/// The JSON configurations: the key path that holds the servers, the `rift`
+/// entry's extra members, and whether the file may carry comments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JsonShape {
     /// Servers under `mcpServers`: `.mcp.json` for Claude Code and Copilot.
@@ -142,13 +152,27 @@ enum JsonShape {
     /// Servers under `context_servers`: Zed's settings, which accept comments
     /// and trailing commas.
     ZedSettings,
+    /// Servers under `mcp.servers`: `opencode.json` for the `opencode` agent, which accepts
+    /// comments and trailing commas.
+    OpenCode,
 }
 
 impl JsonShape {
-    const fn container(self) -> &'static str {
+    /// The keys from the document's top level down to the servers object.
+    const fn container(self) -> &'static [&'static str] {
+        match self {
+            Self::McpServers => &["mcpServers"],
+            Self::ZedSettings => &["context_servers"],
+            Self::OpenCode => &["mcp", "servers"],
+        }
+    }
+
+    /// The servers key as refusals name it.
+    const fn container_name(self) -> &'static str {
         match self {
             Self::McpServers => "mcpServers",
             Self::ZedSettings => "context_servers",
+            Self::OpenCode => "mcp.servers",
         }
     }
 
@@ -159,17 +183,23 @@ impl JsonShape {
                 json!({"type": "stdio", "command": ENTRY_COMMAND, "args": ENTRY_ARGS})
             }
             Self::ZedSettings => json!({"command": ENTRY_COMMAND, "args": ENTRY_ARGS, "env": {}}),
+            Self::OpenCode => {
+                let mut command = vec![ENTRY_COMMAND];
+                command.extend(ENTRY_ARGS);
+                json!({"type": "local", "command": command})
+            }
         }
     }
 
-    /// Parses `text`, reading Zed's comments and trailing commas.
+    /// Parses `text`, reading the comments and trailing commas the Zed and
+    /// `opencode` shapes accept.
     fn parse(self, text: &str) -> Result<Value, MergeError> {
         if text.trim().is_empty() {
             return Ok(json!({}));
         }
         Ok(match self {
             Self::McpServers => serde_json::from_str(text)?,
-            Self::ZedSettings => serde_json::from_str(&strip_jsonc(text)?)?,
+            Self::ZedSettings | Self::OpenCode => serde_json::from_str(&strip_jsonc(text)?)?,
         })
     }
 
@@ -178,27 +208,12 @@ impl JsonShape {
         let Value::Object(root) = &mut config else {
             return Err(Box::new(McpShape::RootNotObject));
         };
-        let container = self.container();
         let action = match change {
-            Change::Remove => match root.get_mut(container) {
-                None => McpAction::Absent,
-                Some(Value::Object(servers)) => {
-                    if servers.remove(MCP_SERVER).is_none() {
-                        McpAction::Absent
-                    } else {
-                        if servers.is_empty() {
-                            root.remove(container);
-                        }
-                        McpAction::Removed
-                    }
-                }
-                Some(_) => return Err(Box::new(McpShape::ServersNotTable(container))),
-            },
+            Change::Remove => remove_entry(root, self.container())
+                .ok_or(McpShape::ServersNotTable(self.container_name()))?,
             Change::Write => {
-                let Value::Object(servers) = root.entry(container).or_insert_with(|| json!({}))
-                else {
-                    return Err(Box::new(McpShape::ServersNotTable(container)));
-                };
+                let servers = servers_for_write(root, self.container())
+                    .ok_or(McpShape::ServersNotTable(self.container_name()))?;
                 let entry = self.entry();
                 let action = match servers.get(MCP_SERVER) {
                     None => McpAction::Created,
@@ -213,6 +228,46 @@ impl JsonShape {
         rendered.push('\n');
         Ok(Merged { rendered, action })
     }
+}
+
+/// The servers object at `path` below `object`, creating each missing level.
+/// `None` when a level exists and is not an object.
+fn servers_for_write<'a>(
+    object: &'a mut serde_json::Map<String, Value>,
+    path: &[&str],
+) -> Option<&'a mut serde_json::Map<String, Value>> {
+    let Some((key, rest)) = path.split_first() else {
+        return Some(object);
+    };
+    match object.entry((*key).to_owned()).or_insert_with(|| json!({})) {
+        Value::Object(child) => servers_for_write(child, rest),
+        _ => None,
+    }
+}
+
+/// Removes the `rift` entry from the servers object at `path` below `object`,
+/// then each level the removal left empty. `None` when a level exists and is
+/// not an object.
+fn remove_entry(object: &mut serde_json::Map<String, Value>, path: &[&str]) -> Option<McpAction> {
+    let Some((key, rest)) = path.split_first() else {
+        return Some(if object.remove(MCP_SERVER).is_some() {
+            McpAction::Removed
+        } else {
+            McpAction::Absent
+        });
+    };
+    let action = match object.get_mut(*key) {
+        None => return Some(McpAction::Absent),
+        Some(Value::Object(child)) => {
+            let action = remove_entry(child, rest)?;
+            if action == McpAction::Removed && child.is_empty() {
+                object.remove(*key);
+            }
+            action
+        }
+        Some(_) => return None,
+    };
+    Some(action)
 }
 
 /// `text` without `//` and `/* */` comments and without trailing commas before
@@ -320,10 +375,17 @@ impl McpFormat {
     /// The format `--path` names by its extension.
     fn of_path(path: &Path) -> Result<Self, RiftError> {
         match path.extension().and_then(|extension| extension.to_str()) {
+            Some("json" | "jsonc")
+                if path
+                    .file_stem()
+                    .is_some_and(|stem| stem == OPENCODE_CONFIG_STEM) =>
+            {
+                Ok(Self::Json(JsonShape::OpenCode))
+            }
             Some("json") => Ok(Self::Json(JsonShape::McpServers)),
             Some("toml") => Ok(Self::CodexToml),
             Some("yaml") => Ok(Self::OmnigentYaml),
-            _ => errors::cli::install_mcp_path_unsupported()
+            _ => errors::cli::configure_mcp_path_unsupported()
                 .path(path)
                 .fail(),
         }
@@ -511,7 +573,7 @@ impl fmt::Display for McpShape {
 
 impl StdError for McpShape {}
 
-/// What `rift install skill` did to its skills folders.
+/// What `rift configure skill` did to its skills folders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SkillAction {
@@ -521,7 +583,7 @@ pub(crate) enum SkillAction {
     Removed,
 }
 
-/// `rift install skill --json`: each `rift` skill folder written or removed.
+/// `rift configure skill --json`: each `rift` skill folder written or removed.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct SkillOutcome {
     action: SkillAction,
@@ -529,7 +591,7 @@ pub(crate) struct SkillOutcome {
     roots: Vec<String>,
 }
 
-/// What `rift install mcp` did to one configuration file.
+/// What `rift configure mcp` did to one configuration file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum McpAction {
@@ -552,7 +614,7 @@ impl McpAction {
     }
 }
 
-/// One configuration file `rift install mcp` handled.
+/// One configuration file `rift configure mcp` handled.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct McpFile {
     /// The configuration file as named, as [`shown`] renders it.
@@ -560,20 +622,20 @@ pub(crate) struct McpFile {
     action: McpAction,
 }
 
-/// `rift install mcp --json`: each configuration file and what happened to its `rift` entry.
+/// `rift configure mcp --json`: each configuration file and what happened to its `rift` entry.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct McpOutcome {
     files: Vec<McpFile>,
 }
 
-/// What a completed `rift install` command produces.
+/// What a completed `rift configure` command produces.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum InstallOutcome {
+pub(super) enum ConfigureOutcome {
     Skill(SkillOutcome),
     Mcp(McpOutcome),
 }
 
-impl Report for InstallOutcome {
+impl Report for ConfigureOutcome {
     fn lines(&self, _style: OutputStyle) -> Vec<StatusLine> {
         match self {
             Self::Skill(outcome) => {
@@ -621,7 +683,7 @@ impl Report for InstallOutcome {
     }
 }
 
-/// Runs one `rift install` command against the current directory.
+/// Runs one `rift configure` command against the current directory.
 ///
 /// # Errors
 ///
@@ -629,18 +691,18 @@ impl Report for InstallOutcome {
 /// the skill names, `--path` names an unsupported configuration file, an
 /// existing configuration cannot be merged into, or a file could not be
 /// written or removed.
-pub(super) fn run(command: InstallCommand) -> Result<InstallOutcome, RiftError> {
+pub(super) fn run(command: ConfigureCommand) -> Result<ConfigureOutcome, RiftError> {
     match command {
-        InstallCommand::Skill {
+        ConfigureCommand::Skill {
             agent,
             path,
             remove,
-        } => install_skill(&agent, path, Change::of(remove)).map(InstallOutcome::Skill),
-        InstallCommand::Mcp {
+        } => configure_skill(&agent, path, Change::of(remove)).map(ConfigureOutcome::Skill),
+        ConfigureCommand::Mcp {
             agent,
             path,
             remove,
-        } => install_mcp(&agent, path, Change::of(remove)).map(InstallOutcome::Mcp),
+        } => configure_mcp(&agent, path, Change::of(remove)).map(ConfigureOutcome::Mcp),
     }
 }
 
@@ -679,7 +741,7 @@ fn distinct<T: PartialEq>(items: impl IntoIterator<Item = T>) -> Vec<T> {
 fn allowed_root(explicit: Option<&Path>) -> Result<PathBuf, RiftError> {
     let base = explicit.map_or(Path::new("."), parent_or_current);
     resolve(base).map_err(|source| {
-        errors::cli::install_write_failed()
+        errors::cli::configure_write_failed()
             .path(base)
             .source(source)
             .error()
@@ -713,7 +775,7 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
 /// a link a repository carries cannot redirect a write to a file outside it.
 fn confined(path: &Path, allowed: &Path) -> Result<PathBuf, RiftError> {
     let resolved = resolve(path).map_err(|source| {
-        errors::cli::install_write_failed()
+        errors::cli::configure_write_failed()
             .path(path)
             .source(source)
             .error()
@@ -721,14 +783,14 @@ fn confined(path: &Path, allowed: &Path) -> Result<PathBuf, RiftError> {
     if resolved.starts_with(allowed) {
         Ok(resolved)
     } else {
-        errors::cli::install_link_outside()
+        errors::cli::configure_link_outside()
             .link(path)
             .target(resolved)
             .fail()
     }
 }
 
-fn install_skill(
+fn configure_skill(
     agents: &[Agent],
     path: Option<PathBuf>,
     change: Change,
@@ -781,7 +843,7 @@ fn install_skill(
     Ok(SkillOutcome { action, roots })
 }
 
-fn install_mcp(
+fn configure_mcp(
     agents: &[Agent],
     path: Option<PathBuf>,
     change: Change,
@@ -808,7 +870,7 @@ fn install_mcp(
     // would be written and never read.
     let agent_config = Path::new(OMNIGENT_AGENT_CONFIG);
     if change == Change::Write && agents.contains(&Agent::Omnigent) && !agent_config.is_file() {
-        return errors::cli::install_mcp_agent_folder_missing()
+        return errors::cli::configure_mcp_agent_folder_missing()
             .config(agent_config)
             .fail();
     }
@@ -855,14 +917,14 @@ fn plan_mcp(
         Ok(text) => text,
         Err(source) if source.kind() == io::ErrorKind::NotFound => String::new(),
         Err(source) => {
-            return errors::cli::install_mcp_unparsable()
+            return errors::cli::configure_mcp_unparsable()
                 .path(path)
                 .source(source)
                 .fail();
         }
     };
     let merged = format.merge(&text, change).map_err(|source| {
-        errors::cli::install_mcp_unparsable()
+        errors::cli::configure_mcp_unparsable()
             .path(path.clone())
             .source(source)
             .error()
@@ -879,7 +941,7 @@ fn plan_mcp(
 fn write_config(target: &Path, rendered: &str) -> Result<(), RiftError> {
     let parent = parent_or_current(target);
     fs::create_dir_all(parent).map_err(|source| {
-        errors::cli::install_write_failed()
+        errors::cli::configure_write_failed()
             .path(parent)
             .source(source)
             .error()
@@ -890,7 +952,7 @@ fn write_config(target: &Path, rendered: &str) -> Result<(), RiftError> {
 /// Deletes `path` as named, a file or link that holds the `rift` entry alone.
 fn remove_config(path: &Path) -> Result<(), RiftError> {
     fs::remove_file(path).map_err(|source| {
-        errors::cli::install_write_failed()
+        errors::cli::configure_write_failed()
             .path(path)
             .source(source)
             .error()
@@ -911,6 +973,7 @@ mod tests {
 
     const MCP_SERVERS: McpFormat = McpFormat::Json(JsonShape::McpServers);
     const ZED: McpFormat = McpFormat::Json(JsonShape::ZedSettings);
+    const OPENCODE: McpFormat = McpFormat::Json(JsonShape::OpenCode);
 
     fn json_merge(format: McpFormat, text: &str, change: Change) -> TestResult<(Value, McpAction)> {
         let merged = format.merge(text, change)?;
@@ -998,6 +1061,63 @@ mod tests {
         assert_eq!(merged["theme"], "One // Dark");
         assert_eq!(merged["list"], json!([1, 2]));
         Ok(())
+    }
+
+    #[test]
+    fn opencode_merge_writes_below_mcp_servers_and_keeps_other_keys() -> TestResult {
+        let entry = json!({"type": "local", "command": ["rift", "mcp"]});
+        let (created, action) = json_merge(OPENCODE, "", Change::Write)?;
+        assert_eq!(action, McpAction::Created);
+        assert_eq!(created, json!({"mcp": {"servers": {"rift": entry}}}));
+
+        let existing = "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  // model\n  \"model\": \"m\",\n  \"mcp\": {\"timeout\": {\"catalog\": 1}, \"servers\": {\"docs\": {\"type\": \"local\", \"command\": [\"docs\"]}, \"rift\": {\"type\": \"local\", \"command\": [\"old\"]},},},\n}\n";
+        let merged = OPENCODE.merge(existing, Change::Write)?;
+        assert_eq!(merged.action, McpAction::Updated);
+        let document: Value = serde_json::from_str(&merged.rendered)?;
+        assert_eq!(document["mcp"]["servers"]["rift"], entry);
+        assert_eq!(document["mcp"]["timeout"], json!({"catalog": 1}));
+        let keys: Vec<&String> = document
+            .as_object()
+            .map(|root| root.keys().collect())
+            .unwrap_or_default();
+        assert_eq!(keys, ["$schema", "model", "mcp"]);
+        let rerun = OPENCODE.merge(&merged.rendered, Change::Write)?;
+        assert_eq!(rerun.action, McpAction::Unchanged);
+
+        let (stripped, action) = json_merge(OPENCODE, &merged.rendered, Change::Remove)?;
+        assert_eq!(action, McpAction::Removed);
+        assert_eq!(
+            stripped["mcp"],
+            json!({"timeout": {"catalog": 1}, "servers": {"docs": {"type": "local", "command": ["docs"]}}})
+        );
+        let (emptied, _) = json_merge(
+            OPENCODE,
+            r#"{"model": "m", "mcp": {"servers": {"rift": {}}}}"#,
+            Change::Remove,
+        )?;
+        assert_eq!(
+            emptied,
+            json!({"model": "m"}),
+            "levels the removal empties go too"
+        );
+        let (_, action) = json_merge(OPENCODE, r#"{"mcp": {}}"#, Change::Remove)?;
+        assert_eq!(action, McpAction::Absent);
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_merge_refuses_a_servers_key_that_is_not_an_object() {
+        for document in [r#"{"mcp": []}"#, r#"{"mcp": {"servers": 1}}"#] {
+            for change in [Change::Write, Change::Remove] {
+                let refused = OPENCODE.merge(document, change).err();
+                assert_eq!(
+                    refused.map(|error| error.to_string()),
+                    Some("the `mcp.servers` key is not an object".to_owned()),
+                    "{document}"
+                );
+            }
+        }
+        assert!(OPENCODE.merge("{\"mcp\": /* open", Change::Write).is_err());
     }
 
     #[test]
@@ -1133,6 +1253,14 @@ mod tests {
             McpFormat::of_path(Path::new("a/mcp.json")).ok(),
             Some(MCP_SERVERS)
         );
+        for opencode in ["opencode.json", "conf/opencode.jsonc"] {
+            assert_eq!(
+                McpFormat::of_path(Path::new(opencode)).ok(),
+                Some(OPENCODE),
+                "{opencode}"
+            );
+        }
+        assert!(McpFormat::of_path(Path::new("mcp.jsonc")).is_err());
         assert_eq!(
             McpFormat::of_path(Path::new("config.toml")).ok(),
             Some(McpFormat::CodexToml)
@@ -1144,7 +1272,7 @@ mod tests {
         let refused = McpFormat::of_path(Path::new("mcp.ini")).err();
         assert_eq!(
             refused.map(|error| error.slug()),
-            Some(rift_error::errors::cli::install_mcp_path_unsupported::SLUG)
+            Some(rift_error::errors::cli::configure_mcp_path_unsupported::SLUG)
         );
     }
 }

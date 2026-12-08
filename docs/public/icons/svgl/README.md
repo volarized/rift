@@ -10,7 +10,7 @@ The Angular, CSS, HTML, Java, Kotlin, Svelte, and Vue logos come from
 
 SVGL is MIT licensed; see [LICENSE](LICENSE). Logos belong to their respective owners.
 
-The Claude Code, Codex, Zed, and VS Code logos come from
+The Claude Code, Codex, Zed, VS Code, and OpenCode logos come from
 [SVGL revision 69f2cee9](https://github.com/pheralb/svgl/tree/69f2cee92685f6e933ac7b1d9c9ba81c56568ca2/static/library).
 `codex.svg` is `codex_light.svg` and `zed.svg` is `zed-logo.svg` upstream.
 

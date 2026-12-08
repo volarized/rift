@@ -2,16 +2,17 @@ import { Tabs, TabsList, TabsTrigger } from "fumadocs-ui/components/tabs";
 import type { ReactNode } from "react";
 
 /** Agents in tab order, each with its logo under `public/icons/svgl/`. */
-const AGENTS = [
+const AGENTS: { name: string; logo: string }[] = [
   { name: "Claude Code", logo: "claude-code" },
   { name: "Codex", logo: "codex" },
   { name: "Omnigent", logo: "omnigent" },
   { name: "Zed", logo: "zed" },
   { name: "VS Code", logo: "vscode" },
+  { name: "OpenCode", logo: "opencode" },
 ];
 
 /** Multicolour marks whose shapes need their own light and dark fills to stay readable. */
-const LAYERED_LOGOS = new Set(["omnigent"]);
+const LAYERED_LOGOS = new Set(["omnigent", "opencode"]);
 
 /** The value fumadocs derives from a `<Tab value="...">` label. */
 const tabValue = (name: string) => name.toLowerCase().replace(/\s+/g, "-");

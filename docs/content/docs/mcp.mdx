@@ -78,13 +78,6 @@ Project `:source` or `:score` when needed. Use outer `ORDER BY`, `LIMIT`, and `O
 to order and select the rows. The service's `:max_results` and `:page` select a producer page
 before SPARQL evaluates filters, joins, and aggregates.
 
-### Hybrid search [#search-hybrid]
-
-The same service combines identifier matching and full-text matching. Existing [search
-configuration](/docs/developer/configuration#search) controls
-weights and indexed text. A query requiring unavailable or incomplete
-ranking facts returns typed unavailability.
-
 ### Regex search [#search-pattern]
 
 Use `:pattern` in the service to select every regex match:
@@ -347,6 +340,10 @@ and that read fails. The proxy handles lists spanning projects as it does for
 [`symbols`](#tool-symbols).
 
 <ReadExample name="symbol-facets" />
+
+Each facet lists the edges that occur in it under `in` and `out`, in the layout of a `symbols`
+declaration: each line names the edge kind and the symbol at the other end. A facet lists every
+such edge, so it shows no counts and no declaration places.
 
 Use the JSON response for syntax elements within a facet. Each syntax element names its facet
 by span and gives its preorder `index` within that facet.

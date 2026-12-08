@@ -693,7 +693,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
             }),
             "{edges_example}"
         );
-        let edge_text = format!("calls: {id}");
+        let edge_text = format!("calls | {id}");
         assert!(
             listing.lines().any(|line| line.trim() == edge_text),
             "{edges_example}"
@@ -719,10 +719,10 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         "{facets}"
     );
     assert!(facet.lines().any(|line| line == "code:"), "{facets}");
-    let edge_text = "calls: rift://symbol/local/~/rust/example_project/config#parse_config";
-    assert!(facet.lines().any(|line| line == "edges:"), "{facets}");
     assert!(
-        facet.lines().any(|line| line.trim() == edge_text),
+        facet.contains(
+            "\nedges:\n\tin:\n\t\tcontains | rift://symbol/local/~/rust/example_project/config\n\tout:\n\t\tcalls | rift://symbol/local/~/rust/example_project/config#parse_config\n"
+        ),
         "{facets}"
     );
     assert!(!facet.contains("visibility_modifier"), "{facets}");

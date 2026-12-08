@@ -3,6 +3,7 @@
 use rift_protocol::documentation::{
     DocumentationContext, DocumentationHit, DocumentationReferenceHit,
 };
+use rift_protocol::mcp_edges::SymbolEdge;
 use rift_protocol::mcp_symbol::{FacetEdges, FoundSymbol, SymbolFacet, SymbolResult};
 use rift_protocol::read::{
     CoChangeTruncation, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory, SymbolLookupHit,
@@ -356,10 +357,7 @@ fn declaration_section(
         }
         lines.verbatim(1, &documentation.text)?;
     }
-    for direction in &declaration.edges {
-        facet_edges(lines, direction)?;
-    }
-    Ok(())
+    edge_directions(lines, declaration.edges.iter().map(EdgeDirection::counted))
 }
 
 /// The closing line of a symbols answer that lists fewer edges than some direction holds.
@@ -377,20 +375,85 @@ pub(super) fn omits_edges(result: &SymbolResult) -> bool {
     }
 }
 
-/// Writes one direction of a facet's edges as `in: shown/total`, then one line per edge:
-/// kind, the other symbol, and where it is declared.
-fn facet_edges(lines: &mut Lines<'_>, edges: &FacetEdges) -> Result<(), TextError> {
-    let name = match edges.direction {
-        TraversalDirection::In => "in",
-        TraversalDirection::Out => "out",
-    };
-    lines.line(0, &format!("{name}: {}/{}", edges.shown, edges.total))?;
-    for edge in &edges.edges {
-        let mut facts = Facts::default();
-        facts.push_value(&edge.kind.0);
-        facts.push_value(edge.fqdn.as_str());
-        facts.push(&location(edge.path.as_ref(), edge.unit.as_ref(), edge.line));
-        lines.line(1, facts.as_str())?;
+/// One direction of edges as an answer lists them, with the details that answer has.
+pub(super) struct EdgeDirection<'a> {
+    direction: TraversalDirection,
+    /// The edges listed and the edges known in this direction, when the answer counts them.
+    count: Option<(u64, u64)>,
+    edges: Vec<EdgeLine<'a>>,
+}
+
+/// One listed edge: its kind, the symbol at the other end, and where that symbol is declared,
+/// empty when the answer does not place it.
+struct EdgeLine<'a> {
+    kind: &'a str,
+    fqdn: &'a str,
+    place: String,
+}
+
+impl<'a> EdgeDirection<'a> {
+    /// A direction of a `symbols` declaration: counted, each symbol placed where known.
+    pub(super) fn counted(edges: &'a FacetEdges) -> Self {
+        Self {
+            direction: edges.direction,
+            count: Some((edges.shown, edges.total)),
+            edges: edges
+                .edges
+                .iter()
+                .map(|edge| EdgeLine {
+                    kind: &edge.kind.0,
+                    fqdn: edge.fqdn.as_str(),
+                    place: location(edge.path.as_ref(), edge.unit.as_ref(), edge.line),
+                })
+                .collect(),
+        }
+    }
+
+    /// The directions of `edges`, `in` before `out`, in the order given within each; a
+    /// direction without edges is left out. Neither counted nor placed.
+    pub(super) fn listed(edges: &'a [SymbolEdge]) -> impl Iterator<Item = Self> {
+        [TraversalDirection::In, TraversalDirection::Out]
+            .into_iter()
+            .map(|direction| Self {
+                direction,
+                count: None,
+                edges: edges
+                    .iter()
+                    .filter(|edge| edge.direction == direction)
+                    .map(|edge| EdgeLine {
+                        kind: &edge.kind.0,
+                        fqdn: edge.symbol.as_str(),
+                        place: String::new(),
+                    })
+                    .collect(),
+            })
+            .filter(|direction| !direction.edges.is_empty())
+    }
+}
+
+/// Writes each direction as `in:` or `out:`, followed by `shown/total` when counted, then one
+/// line per edge: kind, the other symbol, and where it is declared when placed. The layout of
+/// edges in every answer that lists them.
+pub(super) fn edge_directions<'a>(
+    lines: &mut Lines<'_>,
+    directions: impl IntoIterator<Item = EdgeDirection<'a>>,
+) -> Result<(), TextError> {
+    for direction in directions {
+        let name = match direction.direction {
+            TraversalDirection::In => "in:",
+            TraversalDirection::Out => "out:",
+        };
+        match direction.count {
+            Some((shown, total)) => lines.line(0, &format!("{name} {shown}/{total}"))?,
+            None => lines.line(0, name)?,
+        }
+        for edge in &direction.edges {
+            let mut facts = Facts::default();
+            facts.push_value(edge.kind);
+            facts.push_value(edge.fqdn);
+            facts.push(&edge.place);
+            lines.line(1, facts.as_str())?;
+        }
     }
     Ok(())
 }
@@ -418,22 +481,7 @@ pub(super) fn edges(
     let edges = symbol.edges();
     if !edges.is_empty() {
         out.raw_line(0, "edges:")?;
-    }
-    let mut previous = None;
-    for edge in edges {
-        if previous != Some(edge.direction) {
-            let title = match edge.direction {
-                rift_protocol::read::TraversalDirection::In => "in:",
-                rift_protocol::read::TraversalDirection::Out => "out:",
-            };
-            layout::entry(out, 0, title)?;
-            previous = Some(edge.direction);
-        }
-        layout::entry(
-            out,
-            1,
-            &format!("{}: {}", edge.kind.0, edge.symbol.as_str()),
-        )?;
+        edge_directions(&mut Lines::new(out, 0, 1), EdgeDirection::listed(edges))?;
     }
     layout::selected_revision(out, symbol.revision())
 }
