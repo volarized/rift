@@ -621,12 +621,18 @@ impl ReadService {
                 span.record("outcome", "error");
             })?;
             let revisions = captured_revisions(&index);
-            let context = Arc::new(resolved_context(
-                root,
-                &source_policy,
-                &self.dependency_configuration,
-                cancelled,
-            )?);
+            // A snapshot that awaits its context keeps awaiting it: the read under way
+            // owns the version probes, and one that hangs must hold no rescan.
+            let context = if self.context_state == DependencyContextState::Pending {
+                Arc::clone(&self.context)
+            } else {
+                Arc::new(resolved_context(
+                    root,
+                    &source_policy,
+                    &self.dependency_configuration,
+                    cancelled,
+                )?)
+            };
             span.record("files_count", index.file_count());
             span.record("tree_revision", revisions.wire_tree_revision());
             span.record("outcome", "ok");
@@ -637,7 +643,7 @@ impl ReadService {
                 history: self.history.clone(),
                 source_policy: Some(Arc::new(source_policy)),
                 context,
-                context_state: DependencyContextState::Known,
+                context_state: self.context_state,
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
             })
@@ -718,6 +724,9 @@ impl ReadService {
     /// costs one pass over the workspace's manifests and lockfiles, so a rebuild that
     /// touches none of them keeps what it holds.
     ///
+    /// A snapshot that awaits its context keeps awaiting it whatever changed: the read
+    /// under way owns the version probes, and one that hangs must hold no rebuild.
+    ///
     /// `index` is the rebuilt index: a removed path's language counts as gone only when
     /// no file it still holds is of that language.
     fn context_after(
@@ -727,13 +736,8 @@ impl ReadService {
         index: &WorkspaceIndex,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Arc<DependencyContext>, RiftError> {
-        let touches_input = changes.paths().any(|path| {
-            let path = project_path(path);
-            self.context.depends_on(&path) || rift_dependency::is_claimed_manifest(&path)
-        });
-        if !touches_input
-            && !self.changes_standard_libraries(source_policy, changes, index)
-            && !self.project_environment_moved()
+        if self.context_state == DependencyContextState::Pending
+            || self.dependency_context_outlives(changes, index)
         {
             return Ok(Arc::clone(&self.context));
         }
@@ -744,6 +748,31 @@ impl ReadService {
             cancelled,
         )?;
         Ok(Arc::new(context))
+    }
+
+    /// Whether this snapshot's dependency context still answers for the snapshot
+    /// `changes` leads to, whose index is `rebuilt`: no changed path is one of its inputs
+    /// or a manifest a resolver claims, no change adds a language's first visible path or
+    /// removes its last, and no project environment it listed lists differently now.
+    ///
+    /// A revision snapshot has no source policy to place a path's language with and
+    /// answers `false`.
+    #[must_use]
+    pub fn dependency_context_outlives(
+        &self,
+        changes: &PathChanges,
+        rebuilt: &WorkspaceIndex,
+    ) -> bool {
+        let Some(source_policy) = self.source_policy.as_deref() else {
+            return false;
+        };
+        let touches_input = changes.paths().any(|path| {
+            let path = project_path(path);
+            self.context.depends_on(&path) || rift_dependency::is_claimed_manifest(&path)
+        });
+        !touches_input
+            && !self.changes_standard_libraries(source_policy, changes, rebuilt)
+            && !self.project_environment_moved()
     }
 
     /// Whether the dependency context listed a project environment, so
@@ -3514,6 +3543,59 @@ pub(crate) mod tests {
             packages_violation(&error),
             Some("entry 1 breaks name_length".to_owned())
         );
+    }
+
+    /// A rebuild or a rescan of a snapshot that awaits its dependency context keeps the
+    /// pending context and reads none itself, whatever the changes name: the read under
+    /// way owns the version probes, so one that hangs holds no rebuild.
+    #[test]
+    fn a_rebuild_from_a_pending_context_reads_no_context() -> TestResult {
+        let (directory, service) = beacon_fixture()?;
+        let pending = service.awaiting_dependency_context();
+        let digests = |paths: &[(&str, &[u8])]| {
+            rift_index::WorkspaceDigests::new(paths.iter().map(|(path, bytes)| {
+                (
+                    rift_core::ProjectPath::new(*path).expect("fixture path"),
+                    rift_index::FileDigest::of(bytes),
+                )
+            }))
+        };
+        let before: &[u8] =
+            b"[package]\nname = \"beacon\"\nversion = \"1.0.0\"\n[lib]\npath = \"src/lib.rs\"\n";
+        let after: &[u8] =
+            b"[package]\nname = \"beacon\"\nversion = \"1.0.1\"\n[lib]\npath = \"src/lib.rs\"\n";
+        let tool: &[u8] = b"print('probe')\n";
+        fs::write(directory.path().join("Cargo.toml"), after)?;
+        fs::write(directory.path().join("tool.py"), tool)?;
+
+        let rebuilt = pending.rebuilt(&rift_index::PathChanges::between(
+            &digests(&[("Cargo.toml", before)]),
+            &digests(&[("Cargo.toml", after), ("tool.py", tool)]),
+        ))?;
+        assert!(
+            Arc::ptr_eq(&rebuilt.context, &pending.context),
+            "a manifest edit and a first Python path keep the pending context"
+        );
+        assert_eq!(
+            rebuilt.dependency_context_state(),
+            DependencyContextState::Pending
+        );
+
+        let rescanned = pending.rescanned(
+            directory.path(),
+            &SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            &rift_core::LanguageFileSelections::default(),
+        )?;
+        assert!(
+            Arc::ptr_eq(&rescanned.context, &pending.context),
+            "a full rescan keeps the pending context"
+        );
+        assert_eq!(
+            rescanned.dependency_context_state(),
+            DependencyContextState::Pending
+        );
+        Ok(())
     }
 
     /// A snapshot given a new dependency context serves the index it had, and the
