@@ -801,11 +801,13 @@ that the Kotlin Language Server imports through `mvn`.
 The recommendation command reads each directly registered project's own configuration and
 visible files. Registered names must resolve to distinct directories, each different from the
 primary project root. Commands for registered projects pass their folder in `--path`, relative to
-the folder `rift config recommend` ran in when the project sits below it, else absolute:
+the folder `rift config recommend` ran in when the project sits below it, else absolute. Like
+`bun --cwd` and `uv --directory`, `rift config set --path` resolves a relative folder against the
+current directory, `..` included:
 
 ```sh
-rift config set languages.python.lsp.embedded ty --path=apps/web
-rift config set languages.python.lsp.embedded ty '--path=/path/to/registered project'
+rift config set languages.python.lsp.embedded ty --path apps/web
+rift config set languages.python.lsp.embedded ty --path '/path/to/registered project'
 ```
 
 On Windows, the recommended commands are written for PowerShell (5.1 and later).

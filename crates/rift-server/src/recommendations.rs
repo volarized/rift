@@ -767,7 +767,7 @@ fn append_pending(
                 let (property, value) = selected.lsp();
                 let folder = directory
                     .as_deref()
-                    .map(|directory| flag("--path", &written_folder(root, directory)));
+                    .map(|directory| format!("--path {}", quote(&written_folder(root, directory))));
                 let commands = commands(&item.language, target, property, &value)
                     .into_iter()
                     .map(|command| match &folder {
@@ -1025,17 +1025,6 @@ fn quote(value: &str) -> String {
         value.to_owned()
     } else {
         quote_word(value)
-    }
-}
-
-/// One `--flag=value` word: as written when `value` is [`plain`] and holds no `.`, which
-/// PowerShell 5.1 splits a word starting with `-` at; else the whole word quoted.
-fn flag(flag: &str, value: &str) -> String {
-    let word = format!("{flag}={value}");
-    if plain(value) && !value.contains('.') {
-        word
-    } else {
-        quote_word(&word)
     }
 }
 
@@ -1672,15 +1661,16 @@ mod tests {
     }
 
     #[test]
-    fn test_flag_word_stays_bare_when_its_value_is_plain() {
-        assert_eq!(flag("--path", "apps/web"), "--path=apps/web");
-        for value in ["docs site", "=docs", "~x", "apps/web.v2"] {
-            assert_eq!(
-                flag("--path", value),
-                quote_word(&format!("--path={value}")),
-                "{value}"
-            );
-        }
+    fn test_registered_folder_is_relative_below_the_root_and_absolute_outside() {
+        let root = Path::new("/work/project");
+        assert_eq!(
+            written_folder(root, Path::new("/work/project/apps/api")),
+            "apps/api"
+        );
+        assert_eq!(
+            written_folder(root, Path::new("/elsewhere/api")),
+            "/elsewhere/api"
+        );
     }
 
     /// A pin that is not a toolchain name is never printed: the plain install remains.

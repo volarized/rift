@@ -36,7 +36,8 @@ pub(super) enum ConfigCommand {
         /// Write ~/.rift/config.toml; its telemetry properties apply to every project.
         #[arg(long)]
         user: bool,
-        /// Write the configuration in this project folder instead of the current directory.
+        /// Write the configuration in this project folder instead of the current directory. A
+        /// relative folder resolves against the current directory, `..` included.
         #[arg(long, value_name = "DIR", conflicts_with = "user")]
         path: Option<PathBuf>,
     },
