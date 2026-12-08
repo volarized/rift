@@ -693,7 +693,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
             }),
             "{edges_example}"
         );
-        let edge_text = format!("calls: {id}");
+        let edge_text = format!("calls | {id}");
         assert!(
             listing.lines().any(|line| line.trim() == edge_text),
             "{edges_example}"
