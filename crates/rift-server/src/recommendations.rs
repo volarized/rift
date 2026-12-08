@@ -12,8 +12,8 @@ use rift_protocol::configuration::{
     CONFIGURATION_FILE_BYTES_MAX, EmbeddedEngine, LspPackageManager, WorkspaceConfiguration,
 };
 use rift_protocol::map::{
-    MAP_RECOMMENDATION_COMMAND_CHARS_MAX, MAP_RECOMMENDATION_ROOT_CHARS_MAX,
-    MAP_RECOMMENDATIONS_MAX,
+    MAP_RECOMMENDATION_COMMAND_CHARS_MAX, MAP_RECOMMENDATION_COMMANDS_MAX,
+    MAP_RECOMMENDATION_ROOT_CHARS_MAX, MAP_RECOMMENDATIONS_MAX,
 };
 use rift_protocol::read::SearchScope;
 
@@ -42,34 +42,37 @@ pub enum LspRecommendationStatus {
         /// Executable to install before requesting another recommendation.
         program: String,
     },
-    /// No installed supported executable was found; one command installs it and a second
-    /// selects it.
+    /// No installed supported executable was found; one command installs it and the
+    /// `commands` select it.
     Missing {
         /// Executable the install command provides.
         program: String,
         /// Native shell command that installs the executable for the project.
         install: String,
-        /// Native shell command that selects the installed executable.
-        command: String,
+        /// Native shell commands, one `rift config set` per property, that select the
+        /// installed executable.
+        commands: Vec<String>,
         /// Primary project, root-defined profile, or project selected by the command.
         scope: SearchScope,
     },
-    /// Installed executable and a command accepted by `rift config set`.
+    /// Installed executable and the commands accepted by `rift config set`.
     Available {
         /// Selected executable relative to its project or available on PATH.
         program: String,
-        /// Native shell command that applies the recommendation.
-        command: String,
+        /// Native shell commands, one `rift config set` per property, that apply the
+        /// recommendation.
+        commands: Vec<String>,
         /// Primary project, root-defined profile, or project selected by the command.
         scope: SearchScope,
     },
     /// No installed supported executable was found, and this build links in an engine for
-    /// the language; the command selects that embedded engine.
+    /// the language; the commands select that embedded engine.
     Embedded {
         /// Engine this build serves in process, without an executable.
         engine: EmbeddedEngine,
-        /// Native shell command that applies the recommendation.
-        command: String,
+        /// Native shell commands, one `rift config set` per property, that apply the
+        /// recommendation.
+        commands: Vec<String>,
         /// Primary project, root-defined profile, or project selected by the command.
         scope: SearchScope,
     },
@@ -77,17 +80,33 @@ pub enum LspRecommendationStatus {
 
 impl LspRecommendationStatus {
     /// The commands to run in order: an install command when the server is missing, then the
-    /// `rift config set` command that selects it. Empty when nothing is to change.
+    /// `rift config set` commands that select it. Empty when nothing is to change.
     #[must_use]
     pub fn steps(&self) -> Vec<&str> {
+        self.install()
+            .into_iter()
+            .chain(self.commands().iter().map(String::as_str))
+            .collect()
+    }
+
+    /// The command that installs a missing server, run before [`Self::commands`].
+    #[must_use]
+    pub fn install(&self) -> Option<&str> {
         match self {
-            Self::Missing {
-                install, command, ..
-            } => vec![install.as_str(), command.as_str()],
-            Self::Available { command, .. } | Self::Embedded { command, .. } => {
-                vec![command.as_str()]
-            }
-            Self::Configured | Self::Overlapping | Self::Unavailable { .. } => Vec::new(),
+            Self::Missing { install, .. } => Some(install),
+            _ => None,
+        }
+    }
+
+    /// The `rift config set` commands, one per property, that apply the recommendation. Empty
+    /// when nothing is to change.
+    #[must_use]
+    pub fn commands(&self) -> &[String] {
+        match self {
+            Self::Missing { commands, .. }
+            | Self::Available { commands, .. }
+            | Self::Embedded { commands, .. } => commands,
+            Self::Configured | Self::Overlapping | Self::Unavailable { .. } => &[],
         }
     }
 }
@@ -447,33 +466,35 @@ enum Selection {
 }
 
 impl Selection {
-    /// The inline `lsp` table that writes this selection.
-    fn lsp(&self) -> String {
+    /// The one `lsp` property that writes this selection, and its value as `rift config set`
+    /// takes it.
+    fn lsp(&self) -> (LspProperty, String) {
         match self {
             Self::Installed { manager, .. } | Self::Missing { manager, .. } => {
-                format!("{{ package_manager = {} }}", toml_string(manager.as_str()))
+                (LspProperty::PackageManager, manager.as_str().to_owned())
             }
-            Self::Command { program, arguments } => format!(
-                "{{ command = [{}] }}",
-                std::iter::once(program)
-                    .chain(arguments)
-                    .map(|part| toml_string(part))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            Self::Command { program, arguments } => (
+                LspProperty::Command,
+                format!(
+                    "[{}]",
+                    std::iter::once(program)
+                        .chain(arguments)
+                        .map(|part| toml_string(part))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             ),
-            Self::Embedded(engine) => {
-                format!("{{ embedded = {} }}", toml_string(embedded_name(*engine)))
-            }
+            Self::Embedded(engine) => (LspProperty::Embedded, embedded_name(*engine).to_owned()),
         }
     }
 
-    /// The recommendation status that applies this selection with `command` in `scope`.
-    fn status(self, command: String, scope: SearchScope) -> LspRecommendationStatus {
+    /// The recommendation status that applies this selection with `commands` in `scope`.
+    fn status(self, commands: Vec<String>, scope: SearchScope) -> LspRecommendationStatus {
         match self {
             Self::Installed { program, .. } | Self::Command { program, .. } => {
                 LspRecommendationStatus::Available {
                     program,
-                    command,
+                    commands,
                     scope,
                 }
             }
@@ -482,12 +503,12 @@ impl Selection {
             } => LspRecommendationStatus::Missing {
                 program,
                 install,
-                command,
+                commands,
                 scope,
             },
             Self::Embedded(engine) => LspRecommendationStatus::Embedded {
                 engine,
-                command,
+                commands,
                 scope,
             },
         }
@@ -705,8 +726,16 @@ fn decisions(
     Ok(recommendations)
 }
 
-/// Builds each pending row's command and appends the rows within the batch bounds. A new
-/// profile's command carries every language this batch selects for it.
+/// The registered project folder as `--path` takes it: relative to the primary root `root`
+/// when the folder sits below it, else absolute.
+fn written_folder(root: &Path, directory: &Path) -> String {
+    directory
+        .strip_prefix(root)
+        .map_or_else(|_| directory.to_string_lossy().into_owned(), slash)
+}
+
+/// Builds each pending row's commands and appends the rows within the batch bounds. A profile
+/// the configuration does not register yet gets its root set before its language.
 fn append_pending(
     pending: Vec<Pending>,
     registered: &BTreeMap<String, PathBuf>,
@@ -715,22 +744,6 @@ fn append_pending(
     root: &Path,
 ) -> Result<(), RiftError> {
     let mut bytes = 0_u64;
-    let mut new_profiles: BTreeMap<String, (String, Vec<(String, String)>)> = BTreeMap::new();
-    for item in &pending {
-        if let Outcome::Selected {
-            selected,
-            scope: SearchScope::ProfileLocal { name },
-            ..
-        } = &item.outcome
-            && !registered.contains_key(&format!("#{name}"))
-        {
-            new_profiles
-                .entry(name.clone())
-                .or_insert_with(|| (item.relative.clone(), Vec::new()))
-                .1
-                .push((item.language.clone(), selected.lsp()));
-        }
-    }
     for item in pending {
         let status = match item.outcome {
             Outcome::Decided(status) => status,
@@ -740,21 +753,29 @@ fn append_pending(
                 directory,
             } => {
                 let target = match &scope {
-                    SearchScope::ProfileLocal { name } => match new_profiles.get(name) {
-                        Some((root, languages)) => Target::NewProfile {
+                    SearchScope::ProfileLocal { name }
+                        if !registered.contains_key(&format!("#{name}")) =>
+                    {
+                        Target::NewProfile {
                             name,
-                            root,
-                            languages,
-                        },
-                        None => Target::Profile { name },
-                    },
+                            root: &item.relative,
+                        }
+                    }
+                    SearchScope::ProfileLocal { name } => Target::Profile { name },
                     _ => Target::Project,
                 };
-                let mut command = command(&item.language, target, &selected.lsp());
-                if let Some(directory) = directory {
-                    command = format!("{command} --path {}", quote(&directory.to_string_lossy()));
-                }
-                selected.status(command, scope)
+                let (property, value) = selected.lsp();
+                let folder = directory
+                    .as_deref()
+                    .map(|directory| format!("--path {}", quote(&written_folder(root, directory))));
+                let commands = commands(&item.language, target, property, &value)
+                    .into_iter()
+                    .map(|command| match &folder {
+                        Some(folder) => format!("{command} {folder}"),
+                        None => command,
+                    })
+                    .collect();
+                selected.status(commands, scope)
             }
         };
         let recommendation = LspRecommendation {
@@ -875,13 +896,26 @@ enum Target<'a> {
     Project,
     /// A profile the configuration already registers.
     Profile { name: &'a str },
-    /// A profile the command registers with its root and every language this batch selects
-    /// for it, so each of its rows prints the same command.
-    NewProfile {
-        name: &'a str,
-        root: &'a str,
-        languages: &'a [(String, String)],
-    },
+    /// A profile the commands register, with its root set first.
+    NewProfile { name: &'a str, root: &'a str },
+}
+
+/// The `lsp` table property one recommendation writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LspProperty {
+    PackageManager,
+    Command,
+    Embedded,
+}
+
+impl LspProperty {
+    const fn key(self) -> &'static str {
+        match self {
+            Self::PackageManager => "package_manager",
+            Self::Command => "command",
+            Self::Embedded => "embedded",
+        }
+    }
 }
 
 /// One language's decision before its command is built.
@@ -903,33 +937,25 @@ enum Outcome {
     },
 }
 
-/// The single `rift config set <property> <value>` command that writes `lsp` for `language`;
-/// a new profile's command writes every language of its batch instead.
-fn command(language: &str, target: Target<'_>, lsp: &str) -> String {
-    let (property, value) = match target {
-        Target::Project => (format!("languages.{language}.lsp"), lsp.to_owned()),
-        Target::Profile { name } => (
-            format!("profiles.{name}.languages.{language}.lsp"),
-            lsp.to_owned(),
-        ),
-        Target::NewProfile {
-            name,
-            root,
-            languages,
-        } => (
-            format!("profiles.{name}"),
-            format!(
-                "{{ root = {}, languages = {{ {} }} }}",
-                toml_string(root),
-                languages
-                    .iter()
-                    .map(|(language, lsp)| format!("{} = {{ lsp = {lsp} }}", toml_string(language)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        ),
+/// The `rift config set <property> <value>` commands, one per property, that write `property`
+/// of the `lsp` table for `language`; a new profile's `root` comes first, since a profile
+/// without a root is refused.
+fn commands(language: &str, target: Target<'_>, property: LspProperty, value: &str) -> Vec<String> {
+    let key = property.key();
+    let mut writes = Vec::with_capacity(MAP_RECOMMENDATION_COMMANDS_MAX);
+    let lsp = match target {
+        Target::Project => format!("languages.{language}.lsp.{key}"),
+        Target::Profile { name } => format!("profiles.{name}.languages.{language}.lsp.{key}"),
+        Target::NewProfile { name, root } => {
+            writes.push((format!("profiles.{name}.root"), root));
+            format!("profiles.{name}.languages.{language}.lsp.{key}")
+        }
     };
-    format!("rift config set {} {}", quote(&property), quote(&value))
+    writes.push((lsp, value));
+    writes
+        .into_iter()
+        .map(|(property, value)| format!("rift config set {} {}", quote(&property), quote(value)))
+        .collect()
 }
 
 /// Prefer a TOML literal string so ordinary values survive PowerShell's native argument
@@ -980,7 +1006,30 @@ fn slash(path: &Path) -> String {
     }
 }
 
+/// Whether `value` passes through POSIX sh, zsh, and PowerShell unchanged as a bare word:
+/// ASCII letters, digits, and `_-./:=` only, and no leading `=` (zsh expands it to a command
+/// path), `-` (PowerShell 5.1 splits such a word at `.`), or `~` (sh expands it to a home
+/// folder).
+fn plain(value: &str) -> bool {
+    !value.starts_with(['=', '-', '~'])
+        && !value.is_empty()
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "_-./:=".contains(character))
+}
+
+/// One shell word for a value: as written when it is [`plain`], else quoted for this
+/// operating system's shell.
 fn quote(value: &str) -> String {
+    if plain(value) {
+        value.to_owned()
+    } else {
+        quote_word(value)
+    }
+}
+
+/// `value` quoted for this operating system's shell.
+fn quote_word(value: &str) -> String {
     if cfg!(windows) {
         powershell_quote(value)
     } else {
@@ -1050,7 +1099,7 @@ mod tests {
             let pending = selections
                 .into_iter()
                 .map(|selected| {
-                    assert!(!powershell_quote(&selected.lsp()).contains('"'));
+                    assert!(!powershell_quote(&selected.lsp().1).contains('"'));
                     Pending {
                         language: "python".to_owned(),
                         relative: ".".to_owned(),
@@ -1316,7 +1365,7 @@ mod tests {
             origin: "captured.rs".to_owned(),
             status: LspRecommendationStatus::Available {
                 program: "rust-analyzer".to_owned(),
-                command,
+                commands: vec![command],
                 scope: SearchScope::Local,
             },
         }
@@ -1487,8 +1536,8 @@ mod tests {
     }
 
     /// A TypeScript project without an installed server is recommended the install command
-    /// first, then the `rift config set` command that selects it; the map selection holds the
-    /// same steps.
+    /// first, then one `rift config set` per property that selects it, a new profile's root
+    /// first; the map selection holds the same steps.
     #[test]
     fn test_missing_server_recommends_install_then_config_set()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1537,21 +1586,22 @@ mod tests {
                     ".",
                     vec![
                         "rustup component add rust-analyzer".to_owned(),
-                        format!("rift config set {} {}", quote("languages.rust.lsp"), quote("{ package_manager = 'cargo' }")),
+                        "rift config set languages.rust.lsp.package_manager cargo".to_owned(),
                     ]
                 ),
                 (
                     ".",
                     vec![
                         "npm install --ignore-scripts --save-dev typescript-language-server typescript".to_owned(),
-                        format!("rift config set {} {}", quote("languages.typescript.lsp"), quote("{ package_manager = 'npm' }")),
+                        "rift config set languages.typescript.lsp.package_manager npm".to_owned(),
                     ]
                 ),
                 (
                     "docs",
                     vec![
-                        "bun add --ignore-scripts --cwd 'docs' --dev typescript-language-server typescript".to_owned(),
-                        format!("rift config set {} {}", quote("profiles.docs"), quote("{ root = 'docs', languages = { 'typescript' = { lsp = { package_manager = 'bun' } } } }")),
+                        "bun add --ignore-scripts --cwd docs --dev typescript-language-server typescript".to_owned(),
+                        "rift config set profiles.docs.root docs".to_owned(),
+                        "rift config set profiles.docs.languages.typescript.lsp.package_manager bun".to_owned(),
                     ]
                 ),
             ]
@@ -1582,6 +1632,45 @@ mod tests {
             "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f\u{201C}'"
         );
         assert_eq!(powershell_quote(""), "''");
+    }
+
+    #[test]
+    fn test_quote_leaves_plain_words_as_written() {
+        for word in [
+            "languages.typescript:tsx.lsp.package_manager",
+            "fixtures/ts-small",
+            "nightly-2026-10-20",
+            "a=b",
+            "ty",
+        ] {
+            assert_eq!(quote(word), word);
+        }
+        for word in [
+            "",
+            "docs site",
+            "a'b",
+            "$HOME",
+            "['jdtls']",
+            r"C:\work",
+            "=docs",
+            "-a.b",
+            "~x",
+        ] {
+            assert_eq!(quote(word), quote_word(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn test_registered_folder_is_relative_below_the_root_and_absolute_outside() {
+        let root = Path::new("/work/project");
+        assert_eq!(
+            written_folder(root, Path::new("/work/project/apps/api")),
+            "apps/api"
+        );
+        assert_eq!(
+            written_folder(root, Path::new("/elsewhere/api")),
+            "/elsewhere/api"
+        );
     }
 
     /// A pin that is not a toolchain name is never printed: the plain install remains.
@@ -1655,25 +1744,17 @@ mod tests {
                     ".",
                     vec![
                         "rustup component add rust-analyzer".to_owned(),
-                        format!(
-                            "rift config set {} {}",
-                            quote("languages.rust.lsp"),
-                            quote("{ package_manager = 'cargo' }")
-                        ),
+                        "rift config set languages.rust.lsp.package_manager cargo".to_owned(),
                     ]
                 ),
                 (
                     "tools",
                     vec![
-                        "rustup component add --toolchain 'nightly-2026-10-20' rust-analyzer"
+                        "rustup component add --toolchain nightly-2026-10-20 rust-analyzer"
                             .to_owned(),
-                        format!(
-                            "rift config set {} {}",
-                            quote("profiles.tools"),
-                            quote(
-                                "{ root = 'tools', languages = { 'rust' = { lsp = { package_manager = 'cargo' } } } }"
-                            )
-                        ),
+                        "rift config set profiles.tools.root tools".to_owned(),
+                        "rift config set profiles.tools.languages.rust.lsp.package_manager cargo"
+                            .to_owned(),
                     ]
                 ),
             ]
@@ -1703,11 +1784,7 @@ mod tests {
             batch.items[0].status,
             LspRecommendationStatus::Embedded {
                 engine: EmbeddedEngine::Ty,
-                command: format!(
-                    "rift config set {} {}",
-                    quote("languages.python.lsp"),
-                    quote("{ embedded = 'ty' }")
-                ),
+                commands: vec!["rift config set languages.python.lsp.embedded ty".to_owned()],
                 scope: SearchScope::Local,
             }
         );
@@ -1800,12 +1877,22 @@ mod tests {
         {
             let LspRecommendationStatus::Available {
                 program,
-                command,
+                commands,
                 scope,
             } = item.status
             else {
                 unreachable!("installed server is available");
             };
+            let [command] = commands.as_slice() else {
+                unreachable!("the primary project takes one command");
+            };
+            assert!(
+                command.starts_with(&format!(
+                    "rift config set languages.{}.lsp.command ",
+                    server.language_id()
+                )),
+                "{command}"
+            );
             assert_eq!(item.language, server.language_id());
             assert_eq!(program, server.program());
             assert_eq!(scope, SearchScope::Local);
@@ -1824,48 +1911,53 @@ mod tests {
     }
 
     #[test]
-    fn test_recommendation_command_selects_manager_and_profile_root() {
-        let lsp = Selection::Installed {
+    fn test_recommendation_commands_set_one_property_each_and_a_new_profile_root_first() {
+        let (property, value) = Selection::Installed {
             manager: LspPackageManager::Bun,
             program: "bun".to_owned(),
         }
         .lsp();
         assert_eq!(
-            command(
+            commands(
                 "typescript:tsx",
                 Target::NewProfile {
                     name: "docs",
                     root: "docs",
-                    languages: &[
-                        ("typescript:tsx".to_owned(), lsp.clone()),
-                        ("python".to_owned(), "{ embedded = 'ty' }".to_owned()),
-                    ],
                 },
-                &lsp
+                property,
+                &value
             ),
-            format!(
-                "rift config set {} {}",
-                quote("profiles.docs"),
-                quote(
-                    "{ root = 'docs', languages = { 'typescript:tsx' = { lsp = { package_manager = 'bun' } }, 'python' = { lsp = { embedded = 'ty' } } } }"
-                )
-            )
+            [
+                "rift config set profiles.docs.root docs",
+                "rift config set profiles.docs.languages.typescript:tsx.lsp.package_manager bun",
+            ]
         );
         assert_eq!(
-            command("rust", Target::Profile { name: "docs" }, &lsp),
-            format!(
-                "rift config set {} {}",
-                quote("profiles.docs.languages.rust.lsp"),
-                quote("{ package_manager = 'bun' }")
-            )
+            commands("rust", Target::Profile { name: "docs" }, property, &value),
+            ["rift config set profiles.docs.languages.rust.lsp.package_manager bun"]
         );
         assert_eq!(
-            command("rust", Target::Project, &lsp),
-            format!(
-                "rift config set {} {}",
-                quote("languages.rust.lsp"),
-                quote("{ package_manager = 'bun' }")
-            )
+            commands("rust", Target::Project, property, &value),
+            ["rift config set languages.rust.lsp.package_manager bun"]
+        );
+        let (property, value) = Selection::Embedded(EmbeddedEngine::Ty).lsp();
+        assert_eq!(
+            commands(
+                "python",
+                Target::NewProfile {
+                    name: "project-1",
+                    root: "docs site",
+                },
+                property,
+                &value
+            ),
+            [
+                format!(
+                    "rift config set profiles.project-1.root {}",
+                    quote("docs site")
+                ),
+                "rift config set profiles.project-1.languages.python.lsp.embedded ty".to_owned(),
+            ]
         );
     }
 

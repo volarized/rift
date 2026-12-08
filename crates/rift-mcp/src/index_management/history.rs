@@ -71,12 +71,33 @@ pub(super) fn sync(
     Ok(written)
 }
 
-pub(super) fn prune(root: &Path, revisions: u64) -> Result<super::Pruned, RiftError> {
-    let repository = Repository::open(root)?;
+pub(super) fn prune(
+    root: &Path,
+    revisions: Option<u64>,
+    progress: &dyn Fn(usize, usize),
+) -> Result<super::Pruned, RiftError> {
+    let repository = match Repository::open(root) {
+        Ok(repository) => repository,
+        // A project outside Git holds no indexed revision.
+        Err(error) if error.slug() == errors::history::unversioned::SLUG => {
+            return Ok(super::Pruned::default());
+        }
+        Err(error) => return Err(error),
+    };
     let roots = workspace_roots(&repository)?;
+    // Every live worktree's checked-out commit stays, with or without a count, a locked one
+    // whose folder is gone included. A checkout that cannot be read refuses the prune rather
+    // than lose its revisions; an unborn branch has nothing checked out yet.
+    let checkouts: BTreeSet<String> = repository
+        .checkouts()?
+        .iter()
+        .map(rift_history::ResolvedRevision::commit_id)
+        .collect();
     let mut selected = BTreeSet::new();
     let mut pruned = super::Pruned::default();
-    for root in roots {
+    let total = roots.len();
+    for (visited, root) in roots.into_iter().enumerate() {
+        progress(visited + 1, total);
         let configuration = ConfigurationState::accept(&root);
         if let Err(error) = &configuration.accepted {
             return Err((**error).clone());
@@ -93,14 +114,22 @@ pub(super) fn prune(root: &Path, revisions: u64) -> Result<super::Pruned, RiftEr
         {
             continue;
         }
-        let mut history = configuration.history_configuration();
-        history.max_revisions = revisions;
-        let analysis = analysis(&root, &configuration, &history)?;
+        let mut keep = checkouts.clone();
+        if let Some(revisions) = revisions {
+            // One plan covers the default branch and every live worktree, so it serves every
+            // worktree sharing this store. Its first `revisions` commits in selection order,
+            // the default branch's newest first and then each worktree's changes, stay.
+            let mut history = configuration.history_configuration();
+            history.max_revisions = revisions;
+            let plan = analysis(&root, &configuration, &history)?
+                .with_selection_bound(usize::try_from(revisions).unwrap_or(usize::MAX))
+                .plan(&HashMap::new())?;
+            keep.extend(plan.keep().iter().cloned());
+        }
         let store = HistoryStore::open(&location)?;
         let mut writer = filler(&store, "prune index history")?;
         let before = store_bytes();
-        let plan = analysis.plan(&HashMap::new())?;
-        let removed = writer.trim(plan.keep())?;
+        let removed = writer.trim(&keep)?;
         writer.checkpoint()?;
         let after = store_bytes();
         drop(writer);

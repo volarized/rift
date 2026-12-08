@@ -39,7 +39,9 @@ pub use generations::HistoryFill;
 
 impl WorkspaceIndex {
     /// Saves provider facts at the default branch tip and for blobs changed in its
-    /// recent first-parent history. Git objects are read without a checkout.
+    /// recent first-parent history. Git objects are read without a checkout. `files` grows
+    /// by each selection of committed files the seed reads, and advances as each batch of
+    /// them is written.
     ///
     /// # Errors
     /// Returns an error for unreadable Git objects, refused bounds, or a failed index write.
@@ -48,13 +50,15 @@ impl WorkspaceIndex {
         visibility: &SourceVisibility,
         commits_max: usize,
         cache: &crate::WorkspaceContentCache,
-        cancelled: &dyn Fn() -> bool,
+        (files_written, cancelled): (&crate::FileProgress, &dyn Fn() -> bool),
     ) -> Result<(), RiftError> {
         if !cache.has_repository() {
+            files_written.skip(crate::WriteStep::Syntax);
             return Ok(());
         }
         let repository = Repository::open(self.root())?;
         let Some(head) = repository.default_branch_head()? else {
+            files_written.skip(crate::WriteStep::Syntax);
             return Ok(());
         };
         let bounds = self.limits();
@@ -64,6 +68,7 @@ impl WorkspaceIndex {
         let selection_max = bounds.revision_tree_entries_max();
         let baseline = repository.tree_files(&head, &includes, selection_max)?;
         let seed = |files: &[TreeFile]| -> Result<(), RiftError> {
+            files_written.grow(crate::WriteStep::Syntax, files.len());
             let mut workspace_bytes = 0;
             let mut previous_files = 0;
             for files in files.chunks(SEED_BATCH_FILES) {
@@ -88,7 +93,9 @@ impl WorkspaceIndex {
                         &mut |file, limit| repository.blob_bytes(file, limit).map(Some),
                     )?;
                 }
+                // A batch's facts are written by one flush, so its files count together.
                 cache.flush_repository()?;
+                files_written.advance(crate::WriteStep::Syntax, files.len());
                 previous_files += batch.held_count();
             }
             Ok(())
@@ -570,7 +577,14 @@ mod tests {
             &rift_core::TextFileInclusion::default(),
         )?;
         let cache = crate::WorkspaceContentCache::default().for_workspace(root)?;
-        index.seed_repository_syntax(&visibility, 2, &cache, &|| false)?;
+        let files = crate::FileProgress::over(4);
+        index.seed_repository_syntax(&visibility, 2, &cache, (&files, &|| false))?;
+        // The seed is one of four write steps, so finishing it moves a quarter of each file.
+        assert_eq!(
+            files.read(),
+            (1, 4),
+            "the seed writes every file it selects"
+        );
         let provider =
             rift_syntax::registry::provider_for_extension("rs").ok_or("Rust provider")?;
         for (source, saved) in [(oldest, false), (previous, true), (latest, true)] {

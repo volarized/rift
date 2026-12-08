@@ -7,11 +7,12 @@ use rift_mcp::index_management::{self, IndexScope};
 
 use crate::style::{Format, Glyph, Output, StatusLine, Stream, Verbosity, log_prefix};
 
-/// The index operation `--all` repeats over each served index.
+/// The index operation repeated over each served index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IndexOperation {
     Sync,
     Compact,
+    Prune,
 }
 
 impl IndexOperation {
@@ -20,6 +21,7 @@ impl IndexOperation {
         match self {
             Self::Sync => "sync",
             Self::Compact => "compaction",
+            Self::Prune => "prune",
         }
     }
 
@@ -28,11 +30,12 @@ impl IndexOperation {
         match self {
             Self::Sync => "index sync",
             Self::Compact => "index compact",
+            Self::Prune => "index prune",
         }
     }
 }
 
-/// One index's entry of an `--all` outcome: which index, and what the operation answered.
+/// One index's entry of a repeated operation: which index, and what the operation answered.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct IndexEntry<T> {
     /// The registered project the index belongs to; absent for the current project.

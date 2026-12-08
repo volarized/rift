@@ -559,6 +559,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             &[
                 "rift.client.remote_unavailable",
                 "rift.client.request_failed",
+                "rift.history_store.busy",
                 "rift.history_store.lock_unstable",
                 "rift.index.workspace_changed_during_capture",
                 "rift.lsp.engine_analyzing",

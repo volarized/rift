@@ -35,9 +35,16 @@ executable when a newer release is available. The reference comes from the comma
 
 `rift index info` lists the current project, then each project and profile it serves as a
 child row named by its registration name, as in `|- docs`. Each row shows its index size, symbol
-and edge counts, and current indexing state. With `--all`, it lists every project folder the
+and edge counts, and current indexing state. With `--projects`, it lists every project folder the
 current project serves, with their worktrees, and adds the totals and the shared repository index;
 those totals include every listed path and each shared repository index once.
+
+In text output, each parent row includes its own index and all descendants. A symbol or edge
+total is unknown if any member of that subtree has an unknown value for that column; the table
+shows unknown values as an em dash. Table sizes use decimal units rounded to one decimal.
+JSON keeps each path's own `bytes`, `symbols`, and `edges` and adds `total_bytes`, `total_symbols`,
+and `total_edges` for its subtree. Unknown JSON counts are `null`.
+While a sync runs, table and JSON counts use the live counts collected so far.
 
 The command reads the status of each row's running server once, all rows at the same time. While a
 server indexes, the row shows the phase, its file progress, the server's recent rate, and the time

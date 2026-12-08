@@ -1057,7 +1057,15 @@ impl ReadService {
         self.index.prepare_reads();
     }
 
-    /// Saves source facts for the default branch's latest commits.
+    /// The file rows a checkout generation of this publication holds: the files a sync
+    /// writes or refreshes.
+    #[must_use]
+    pub fn repository_file_count(&self) -> usize {
+        self.index.repository_file_count()
+    }
+
+    /// Saves source facts for the default branch's latest commits, counting the files it
+    /// writes in `files`.
     ///
     /// # Errors
     /// Returns a repository, syntax, or database error if the seed cannot finish.
@@ -1066,10 +1074,10 @@ impl ReadService {
         visibility: &SourceVisibility,
         commits_max: usize,
         cache: &WorkspaceContentCache,
-        cancelled: &dyn Fn() -> bool,
+        progress: (&rift_index::FileProgress, &dyn Fn() -> bool),
     ) -> Result<(), RiftError> {
         self.index
-            .seed_repository_syntax(visibility, commits_max, cache, cancelled)
+            .seed_repository_syntax(visibility, commits_max, cache, progress)
     }
 
     /// Derives lexical rows for retained commit file versions the served generation does
@@ -1109,12 +1117,13 @@ impl ReadService {
             refresh,
             changed,
             base,
-            cancelled,
+            (&Arc::default(), cancelled),
         )
     }
 
     /// Publishes on the caller's blocking thread and uses the supplied pool for parallel
     /// lexical projection. With no pool it uses the caller's existing Rayon context.
+    /// `progress` carries the count of the files written, and whether to stop.
     ///
     /// # Errors
     /// Returns the same Git, index and storage errors as [`Self::publish_repository_generation`].
@@ -1128,7 +1137,7 @@ impl ReadService {
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<CoreProjectPath>)>,
         base: (&SourceVisibility, usize),
-        cancelled: &dyn Fn() -> bool,
+        progress: (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<bool, RiftError> {
         self.index.publish_repository_generation_on(
             policy,
@@ -1136,7 +1145,7 @@ impl ReadService {
             refresh,
             changed,
             base,
-            cancelled,
+            progress,
         )
     }
 
@@ -1148,7 +1157,8 @@ impl ReadService {
         self.index.repository_generation(policy)
     }
 
-    /// Imports the retained default-branch window into the shared repository index.
+    /// Imports the retained default-branch window into the shared repository index,
+    /// counting the file rows it writes in `files`.
     ///
     /// # Errors
     /// Returns an error when Git or SQLite cannot complete the import.
@@ -1158,12 +1168,14 @@ impl ReadService {
         commits_max: usize,
         policy: &str,
         cache: &WorkspaceContentCache,
-        cancelled: &dyn Fn() -> bool,
+        (files, cancelled): (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<(), RiftError> {
         if let Some(view) = cache.repository_view(self.index.namespace(), policy)? {
+            let view = view.with_files(Arc::clone(files), rift_index::WriteStep::Generations);
             self.index
                 .seed_repository_generations(visibility, commits_max, &view, cancelled)?;
         }
+        files.grow(rift_index::WriteStep::Generations, 0);
         Ok(())
     }
 
@@ -1879,11 +1891,11 @@ fn hit_location(
 fn map_recommendation(
     recommendation: crate::LspRecommendation,
 ) -> Option<rift_protocol::map::MapRecommendation> {
-    let (install, command) = match recommendation.status.steps().as_slice() {
-        [command] => (None, (*command).to_owned()),
-        [install, command] => (Some((*install).to_owned()), (*command).to_owned()),
-        _ => return None,
-    };
+    let install = recommendation.status.install().map(str::to_owned);
+    let commands = recommendation.status.commands().to_vec();
+    if commands.is_empty() {
+        return None;
+    }
     if recommendation.root != "." && CoreProjectPath::new(recommendation.root.as_str()).is_err() {
         return None;
     }
@@ -1891,7 +1903,7 @@ fn map_recommendation(
         language: Language::from_identity_segment(&recommendation.language).ok()?,
         root: recommendation.root,
         install,
-        command,
+        commands,
     })
 }
 
@@ -5770,15 +5782,18 @@ pub(crate) mod tests {
         check_case_only_rename(&root, &global_config, &source, &mut previous, &mut last)
     }
 
-    /// A missing server becomes a map entry with its install step before the command that
-    /// selects it; an installed one carries the command alone, and a decided status none.
+    /// A missing server becomes a map entry with its install step before the commands that
+    /// select it; an installed one carries the commands alone, and a decided status none.
     #[test]
     fn test_map_recommendation_keeps_install_before_command() {
         use crate::{LspRecommendation, LspRecommendationStatus};
         use rift_protocol::map::MapRecommendation;
 
-        let install = "npm install --ignore-scripts --prefix 'docs' --save-dev typescript-language-server typescript";
-        let command = "rift config set 'profiles.docs' '{ root = \"docs\", languages = { \"typescript\" = { lsp = { package_manager = \"npm\" } } } }'";
+        let install = "npm install --ignore-scripts --prefix docs --save-dev typescript-language-server typescript";
+        let commands = vec![
+            "rift config set profiles.docs.root docs".to_owned(),
+            "rift config set profiles.docs.languages.typescript.lsp.package_manager npm".to_owned(),
+        ];
         let recommendation = |status| LspRecommendation {
             language: "typescript".to_owned(),
             root: "docs".to_owned(),
@@ -5793,27 +5808,27 @@ pub(crate) mod tests {
             super::map_recommendation(recommendation(LspRecommendationStatus::Missing {
                 program: "typescript-language-server".to_owned(),
                 install: install.to_owned(),
-                command: command.to_owned(),
+                commands: commands.clone(),
                 scope: scope.clone(),
             })),
             Some(MapRecommendation {
                 language: typescript.clone(),
                 root: "docs".to_owned(),
                 install: Some(install.to_owned()),
-                command: command.to_owned(),
+                commands: commands.clone(),
             })
         );
         assert_eq!(
             super::map_recommendation(recommendation(LspRecommendationStatus::Available {
                 program: "node_modules/.bin/typescript-language-server".to_owned(),
-                command: command.to_owned(),
+                commands: commands.clone(),
                 scope,
             })),
             Some(MapRecommendation {
                 language: typescript,
                 root: "docs".to_owned(),
                 install: None,
-                command: command.to_owned(),
+                commands,
             })
         );
         assert_eq!(

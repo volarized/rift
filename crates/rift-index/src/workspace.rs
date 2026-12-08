@@ -4332,12 +4332,14 @@ impl WorkspaceIndex {
             refresh,
             changed,
             (visibility, commits_max),
-            cancelled,
+            (&Arc::default(), cancelled),
         )
     }
 
     /// Publishes on the caller's blocking thread and uses the supplied pool for parallel
     /// lexical projection. With no pool it uses the caller's existing Rayon context.
+    /// `files` grows by the files the publication writes rows for, and advances as each
+    /// one's rows are written.
     ///
     /// # Errors
     /// Returns the same Git, index and storage errors as [`Self::publish_repository_generation`].
@@ -4351,7 +4353,7 @@ impl WorkspaceIndex {
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<ProjectPath>)>,
         (visibility, commits_max): (&SourceVisibility, usize),
-        cancelled: &dyn Fn() -> bool,
+        (files, cancelled): (&Arc<crate::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<bool, RiftError> {
         use crate::repository_generation::PublishResult;
 
@@ -4372,6 +4374,7 @@ impl WorkspaceIndex {
                 .as_ref()
                 .is_some_and(|head| head.revision == revision && head.commit == commit)
         {
+            written_already(files);
             return Ok(true);
         }
         let head_moved = refresh || head.as_ref().is_none_or(|head| head.commit != commit);
@@ -4398,9 +4401,10 @@ impl WorkspaceIndex {
                 &view,
                 identity,
                 default.as_ref().and_then(|head| head.commit.as_deref()),
-                projections,
+                (projections, files),
             )?
         {
+            written_already(files);
             return Ok(true);
         }
         let parent = head.as_ref().or(default.as_ref()).map(|head| head.id);
@@ -4431,6 +4435,7 @@ impl WorkspaceIndex {
             identity,
             delta,
             projections,
+            files,
         )? {
             PublishResult::Published(_) => Ok(true),
             PublishResult::Conflict => errors::index::database_failed()
@@ -4448,9 +4453,12 @@ impl WorkspaceIndex {
         view: &crate::repository_generation::RepositoryView,
         (revision, commit): (&str, Option<&str>),
         default_commit: Option<&str>,
-        projections: (
-            crate::repository_generation::RepositoryLexicalBounds,
-            Option<&rayon::ThreadPool>,
+        (projections, files): (
+            (
+                crate::repository_generation::RepositoryLexicalBounds,
+                Option<&rayon::ThreadPool>,
+            ),
+            &Arc<crate::FileProgress>,
         ),
     ) -> Result<bool, RiftError> {
         use crate::repository_generation::PublishResult;
@@ -4484,6 +4492,7 @@ impl WorkspaceIndex {
             (revision, commit),
             self.repository_delta(&mut known, false),
             projections,
+            files,
         )
         .map(|result| matches!(result, PublishResult::Published(_)))
     }
@@ -4498,7 +4507,15 @@ impl WorkspaceIndex {
             crate::repository_generation::RepositoryLexicalBounds,
             Option<&rayon::ThreadPool>,
         ),
+        files: &Arc<crate::FileProgress>,
     ) -> Result<crate::repository_generation::PublishResult, RiftError> {
+        files.grow(
+            crate::WriteStep::Artifacts,
+            changes
+                .iter()
+                .filter(|change| change.file.is_some())
+                .count(),
+        );
         let projections = rift_tracing::traced!(
             component = "index",
             operation = "index.repository_projections",
@@ -4526,10 +4543,9 @@ impl WorkspaceIndex {
             .iter()
             .filter(|change| change.file.is_some())
             .filter_map(|change| {
-                Some((
-                    change.path,
-                    self.semantics.static_replay_artifact(change.path)?,
-                ))
+                let artifact = self.semantics.static_replay_artifact(change.path);
+                files.advance(crate::WriteStep::Artifacts, 1);
+                Some((change.path, artifact?))
             })
             .collect::<BTreeMap<_, _>>();
         let changes = changes
@@ -4550,27 +4566,24 @@ impl WorkspaceIndex {
             operation = "index.repository_commit",
             paths = changes.len(),
             {
-                view.with_units_max(bounds.units_max).publish_with(
-                    expected,
-                    parent,
-                    revision,
-                    commit,
-                    &changes,
-                    crate::repository_lexical::mark_ready,
-                )
+                view.with_units_max(bounds.units_max)
+                    .with_files(Arc::clone(files), crate::WriteStep::Rows)
+                    .publish_with(
+                        expected,
+                        parent,
+                        revision,
+                        commit,
+                        &changes,
+                        crate::repository_lexical::mark_ready,
+                    )
             }
         )
     }
 
-    fn repository_delta<'a>(
-        &'a self,
-        old: &'a mut BTreeMap<ProjectPath, crate::repository_generation::GenerationEntry>,
-        refresh: bool,
-    ) -> Vec<crate::repository_generation::GenerationChange<'a>> {
-        use crate::repository_generation::GenerationChange;
-        let mut changes = Vec::new();
-        for path in self
-            .files
+    /// Every path the shared repository index holds a file row for: source, text, and
+    /// framework source files, each once.
+    fn repository_paths(&self) -> impl Iterator<Item = &ProjectPath> {
+        self.files
             .keys()
             .chain(
                 self.text_files
@@ -4580,7 +4593,22 @@ impl WorkspaceIndex {
             .chain(self.framework_sources.keys().filter(|path| {
                 !self.files.contains_key(*path) && !self.text_files.contains_key(*path)
             }))
-        {
+    }
+
+    /// The file rows a checkout generation of this index holds.
+    #[must_use]
+    pub fn repository_file_count(&self) -> usize {
+        self.repository_paths().count()
+    }
+
+    fn repository_delta<'a>(
+        &'a self,
+        old: &'a mut BTreeMap<ProjectPath, crate::repository_generation::GenerationEntry>,
+        refresh: bool,
+    ) -> Vec<crate::repository_generation::GenerationChange<'a>> {
+        use crate::repository_generation::GenerationChange;
+        let mut changes = Vec::new();
+        for path in self.repository_paths() {
             let Some((file, digest)) = self.repository_file(path) else {
                 continue;
             };
@@ -6526,6 +6554,13 @@ fn positive_bound(bound: usize) -> Result<(), RiftError> {
         return errors::index::workspace_zero_limit().fail();
     }
     Ok(())
+}
+
+/// Counts a checkout write that found its generation already published: its artifact and
+/// row steps hold no file to write.
+fn written_already(files: &crate::FileProgress) {
+    files.skip(crate::WriteStep::Artifacts);
+    files.skip(crate::WriteStep::Rows);
 }
 
 fn canonical_root(root: &Path) -> Result<PathBuf, RiftError> {

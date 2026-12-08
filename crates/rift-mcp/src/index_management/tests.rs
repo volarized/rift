@@ -62,10 +62,25 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
     assert!(first.counts.symbols >= 2);
     assert!(first.counts.edges >= 1);
     assert!(first.pages >= 1, "the README is a documentation page");
+    let (steps, files): (Vec<_>, Vec<_>) = progress
+        .lock()
+        .expect("progress")
+        .iter()
+        .copied()
+        .partition(|event| !matches!(event, IndexProgress::Files { .. }));
+    // The readings are timed; the one the write reports as it ends names every file.
+    let Some(IndexProgress::Files { done, total }) = files.last() else {
+        panic!("the write reports its files as it ends: {files:?}");
+    };
+    assert!(*total > 0);
+    assert_eq!(done, total);
     assert_eq!(
-        *progress.lock().expect("progress"),
+        steps,
         [
-            IndexProgress::SourcePrepared,
+            IndexProgress::SourcePrepared {
+                symbols: first.counts.symbols,
+                edges: first.counts.edges,
+            },
             IndexProgress::DocumentationWritten { pages: first.pages },
             IndexProgress::SourceIndexed,
         ]
@@ -178,7 +193,7 @@ async fn sync_analyzes_at_most_max_revisions_in_total_across_live_worktrees() ->
 }
 
 #[test]
-fn pruning_keeps_each_worktrees_window_in_the_shared_store_and_unrelated_files() -> TestResult {
+fn pruning_keeps_the_count_in_total_and_every_checkout_in_the_shared_store() -> TestResult {
     // A prune reads its sizes from the process's readings, which `rift index prune` installs.
     let (_runtime, _drain) =
         rift_tracing::TracingRuntime::builder(rift_tracing::StderrAudience::ServerLog)
@@ -199,10 +214,18 @@ fn pruning_keeps_each_worktrees_window_in_the_shared_store_and_unrelated_files()
             worktree.to_str().expect("fixture path"),
         ],
     );
-    fs::write(worktree.join("linked.rs"), "pub fn linked() {}\n")?;
-    commit_all(&worktree, "linked change");
+    for change in 0..2 {
+        fs::write(
+            worktree.join("linked.rs"),
+            format!("pub fn linked() -> u8 {{ {change} }}\n"),
+        )?;
+        commit_all(&worktree, &format!("linked change {change}"));
+    }
     let default = rift_history::Repository::open(&root)?
         .resolve("HEAD")?
+        .commit_id();
+    let previous = rift_history::Repository::open(&root)?
+        .resolve("HEAD~1")?
         .commit_id();
     let side = rift_history::Repository::open(&worktree)?
         .resolve("HEAD")?
@@ -215,14 +238,14 @@ fn pruning_keeps_each_worktrees_window_in_the_shared_store_and_unrelated_files()
             &root,
             &root_config,
             SyncMode::Initial,
-            5,
+            6,
             &tokio_util::sync::CancellationToken::new(),
         )?,
-        5
+        6
     );
     let revision = history::store_revision(&worktree_config);
     let shared = StoreLocation::repository(&root.join(".git"), &revision);
-    assert_eq!(held(&shared)?.len(), 5);
+    assert_eq!(held(&shared)?.len(), 6);
     fs::create_dir_all(&worktree_state)?;
     fs::write(worktree_state.join("operator-file"), b"keep")?;
     let workspaces = info(&root)?.workspaces;
@@ -235,7 +258,9 @@ fn pruning_keeps_each_worktrees_window_in_the_shared_store_and_unrelated_files()
         );
     }
 
-    let pruned = prune(&root, 1)?;
+    // Two in total: the default branch's newest two, and the linked checkout beside them.
+    // A window per worktree would keep the linked branch's two changes as well.
+    let pruned = prune(&root, Some(2), &|_, _| {})?;
 
     assert_eq!(pruned.revisions, 3);
     assert!(
@@ -247,10 +272,94 @@ fn pruning_keeps_each_worktrees_window_in_the_shared_store_and_unrelated_files()
         "{pruned:?}"
     );
     let retained = held(&shared)?;
-    assert_eq!(retained.len(), 2);
-    assert!(retained.contains_key(&default));
-    assert!(retained.contains_key(&side));
+    assert_eq!(
+        retained
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [default, previous, side].into_iter().collect()
+    );
     assert_eq!(fs::read(worktree_state.join("operator-file"))?, b"keep");
+    Ok(())
+}
+
+/// A project with a linked worktree checked out at the commit before the default
+/// branch's head, its three newest default-branch commits synced into the shared store.
+fn older_checkout(
+    directory: &Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf, StoreLocation), Box<dyn std::error::Error>> {
+    let root = directory.join("project");
+    let worktree = directory.join("older");
+    fs::create_dir(&root)?;
+    fixture(&root)?;
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            worktree.to_str().expect("fixture path"),
+            "HEAD~1",
+        ],
+    );
+    let configuration = ConfigurationState::accept(&root);
+    history::sync(
+        &root,
+        &configuration,
+        SyncMode::Initial,
+        3,
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
+    let shared =
+        StoreLocation::repository(&root.join(".git"), &history::store_revision(&configuration));
+    assert_eq!(held(&shared)?.len(), 3);
+    Ok((root, worktree, shared))
+}
+
+#[test]
+fn pruning_without_a_count_keeps_every_worktrees_checkout_and_removes_the_rest() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, worktree, shared) = older_checkout(directory.path())?;
+    let head = |at: &Path| -> Result<String, rift_error::RiftError> {
+        Ok(rift_history::Repository::open(at)?
+            .resolve("HEAD")?
+            .commit_id())
+    };
+    let checkouts: std::collections::BTreeSet<_> =
+        [head(&root)?, head(&worktree)?].into_iter().collect();
+    assert_eq!(
+        checkouts.len(),
+        2,
+        "the linked worktree sits on an older commit"
+    );
+
+    let pruned = prune(&root, None, &|_, _| {})?;
+
+    assert_eq!(pruned.revisions, 1);
+    assert_eq!(
+        held(&shared)?
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        checkouts
+    );
+    Ok(())
+}
+
+#[test]
+fn pruning_refuses_a_worktree_whose_checkout_cannot_be_read_and_keeps_the_store() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, _worktree, shared) = older_checkout(directory.path())?;
+    // The linked worktree's HEAD names a commit the repository lacks.
+    fs::write(
+        root.join(".git/worktrees/older/HEAD"),
+        "0123456789012345678901234567890123456789\n",
+    )?;
+
+    let error = prune(&root, None, &|_, _| {}).expect_err("an unreadable checkout refuses");
+
+    assert_eq!(error.slug(), rift_error::errors::history::storage::SLUG);
+    assert_eq!(held(&shared)?.len(), 3);
     Ok(())
 }
 
@@ -370,5 +479,139 @@ fn current_info_lists_the_project_and_its_registered_projects_by_name_without_wo
     let all = rows(super::served_info(&root, None)?);
     assert!(all.contains(&(worktree.canonicalize()?, None)), "{all:?}");
     assert!(all.contains(&(registered, None)), "{all:?}");
+    Ok(())
+}
+
+#[test]
+fn current_info_reads_own_sizes_for_projects_and_their_profiles() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    for folder in ["cloud", "oss/dev", "oss/docs"] {
+        fs::create_dir_all(root.join(folder))?;
+    }
+    fs::write(
+        root.join("rift.toml"),
+        "[projects]\noss = 'oss'\n[profiles.cloud]\nroot = 'cloud'\n",
+    )?;
+    fs::write(
+        root.join("oss/rift.toml"),
+        "[profiles.dev]\nroot = 'dev'\n[profiles.docs]\nroot = 'docs'\n",
+    )?;
+    for (folder, symbols, edges) in [
+        ("", 151_711, 2_323),
+        ("oss", 300_152, 195_661),
+        ("oss/dev", 2_958, 14_167),
+    ] {
+        let state = state::state_directory(&root.join(folder))?;
+        fs::create_dir_all(&state)?;
+        fs::write(rift_index::DatabaseName::Index.path(&state), b"index")?;
+        state::write_counts(
+            &state,
+            &super::IndexCounts {
+                revision: "fixture".to_owned(),
+                symbols,
+                edges,
+            },
+        )?;
+    }
+    let info = super::current_info(root, None)?;
+    let names: Vec<_> = info
+        .workspaces
+        .iter()
+        .map(|row| row.name.as_deref())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            None,
+            Some(":cloud"),
+            Some("oss"),
+            Some("oss:dev"),
+            Some("oss:docs")
+        ]
+    );
+    for row in &info.workspaces {
+        let state = row.root.join(".rift");
+        assert_eq!(
+            row.bytes,
+            if state.exists() {
+                files_bytes(&state)?
+            } else {
+                0
+            }
+        );
+    }
+    assert_eq!(
+        info.workspaces[0].counts,
+        Some(super::IndexCounts {
+            revision: "fixture".to_owned(),
+            symbols: 151_711,
+            edges: 2_323
+        })
+    );
+    assert_eq!(
+        info.workspaces[2].counts,
+        Some(super::IndexCounts {
+            revision: "fixture".to_owned(),
+            symbols: 300_152,
+            edges: 195_661
+        })
+    );
+    assert_eq!(info.workspaces[1].bytes, 0);
+    assert_eq!(info.workspaces[4].bytes, 0);
+    Ok(())
+}
+
+/// Locks the linked worktree at `worktree` and removes its folder, as on a detached disk.
+fn lock_and_remove(root: &Path, worktree: &Path) -> TestResult {
+    git(
+        root,
+        &["worktree", "lock", worktree.to_str().expect("fixture path")],
+    );
+    fs::remove_dir_all(worktree)?;
+    Ok(())
+}
+
+#[test]
+fn pruning_keeps_a_locked_worktrees_checkout_after_its_folder_is_gone() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, worktree, shared) = older_checkout(directory.path())?;
+    let repository = rift_history::Repository::open(&root)?;
+    let checkouts: std::collections::BTreeSet<_> = [
+        repository.resolve("HEAD")?.commit_id(),
+        repository.resolve("HEAD~1")?.commit_id(),
+    ]
+    .into_iter()
+    .collect();
+    drop(repository);
+    lock_and_remove(&root, &worktree)?;
+
+    let pruned = prune(&root, None, &|_, _| {})?;
+
+    assert_eq!(pruned.revisions, 1);
+    assert_eq!(
+        held(&shared)?
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        checkouts
+    );
+    Ok(())
+}
+
+#[test]
+fn pruning_refuses_a_locked_worktree_whose_checkout_cannot_be_read() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, worktree, shared) = older_checkout(directory.path())?;
+    lock_and_remove(&root, &worktree)?;
+    fs::write(
+        root.join(".git/worktrees/older/HEAD"),
+        "0123456789012345678901234567890123456789\n",
+    )?;
+
+    let error = prune(&root, None, &|_, _| {}).expect_err("an unreadable checkout refuses");
+
+    assert_eq!(error.slug(), rift_error::errors::history::storage::SLUG);
+    assert_eq!(held(&shared)?.len(), 3);
     Ok(())
 }

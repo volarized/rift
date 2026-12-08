@@ -16,7 +16,7 @@ pub(super) fn public_owner(
 }
 
 /// The owner a backend key names: `sdk`, `:docs`, or `sdk:docs`.
-fn backend_owner(backend: &str) -> Option<SymbolNamespace> {
+pub(crate) fn backend_owner(backend: &str) -> Option<SymbolNamespace> {
     if ["local", "global"].contains(&backend) {
         return None;
     }

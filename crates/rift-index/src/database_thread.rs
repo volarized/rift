@@ -357,9 +357,43 @@ impl DatabaseThread {
             self.queue_refused.store(false, Ordering::Relaxed);
         }
         sent.map_err(|_| worker_error("SQLite worker stopped before accepting operation"))?;
-        response
+        self.reply(response)
             .await
-            .map_err(|_| worker_error("SQLite worker stopped before returning operation"))?
+            .ok_or_else(|| worker_error("SQLite worker stopped before returning operation"))?
+    }
+
+    /// Waits for the reply to a command the queue accepted, or for the worker to stop,
+    /// answering `None` when the worker stopped without replying.
+    ///
+    /// A command whose queue slot was taken just before the worker stopped can land in the
+    /// queue after the worker dropped its pending commands. Its reply sender then stays in
+    /// the closed queue for as long as any sender of the queue lives, so the reply alone
+    /// would never answer. The wait therefore also ends when the queue closes, and a reply
+    /// the worker sent before it stopped still wins.
+    async fn reply<Reply>(&self, mut response: oneshot::Receiver<Reply>) -> Option<Reply> {
+        tokio::select! {
+            biased;
+            reply = &mut response => reply.ok(),
+            () = self.sender.closed() => response.try_recv().ok(),
+        }
+    }
+
+    /// Waits by `deadline` for the worker's reply to `Shutdown`, telling a worker that
+    /// stopped without replying apart from one that outlasted the deadline.
+    async fn shutdown_reply(
+        &self,
+        deadline: Instant,
+        response: oneshot::Receiver<Result<(), toasty_core::Error>>,
+    ) -> Result<(), ShutdownFailure> {
+        match timeout_at(deadline, self.reply(response)).await {
+            Err(_) => Err(ShutdownFailure::Deadline(worker_error(
+                "SQLite worker shutdown exceeded deadline",
+            ))),
+            Ok(None) => Err(ShutdownFailure::Failed(worker_error(
+                "SQLite worker stopped before shutdown completed",
+            ))),
+            Ok(Some(reply)) => reply.map_err(ShutdownFailure::Failed),
+        }
     }
 
     /// Reports `sqlite.queue.length`, the commands sent to the worker and not yet received,
@@ -445,13 +479,7 @@ impl DatabaseThread {
                 Ok(Ok(permit)) => {
                     permit.send(Command::Shutdown { reply });
                     start_join(&mut join_state);
-                    match timeout_at(deadline, response).await {
-                        Err(_) => Err(outlasted("SQLite worker shutdown exceeded deadline")),
-                        Ok(Err(_)) => {
-                            Err(failed("SQLite worker stopped before shutdown completed"))
-                        }
-                        Ok(Ok(reply)) => reply.map_err(ShutdownFailure::Failed),
-                    }
+                    self.shutdown_reply(deadline, response).await
                 }
                 Ok(Err(_)) => {
                     start_join(&mut join_state);
@@ -1446,6 +1474,105 @@ mod tests {
         assert!(
             error.to_string().contains("test SQLite worker panic"),
             "shutdown error must preserve worker panic payload: {error}"
+        );
+    }
+
+    /// A command whose queue slot was taken before the worker stopped lands in the closed
+    /// queue after the worker dropped its pending commands, and its reply sender stays there
+    /// while the actor lives. The wait for that reply ends once the worker stopped.
+    #[tokio::test]
+    async fn a_reply_wait_ends_when_the_worker_stops_after_the_command_took_its_slot() {
+        let directory = tempfile::tempdir().expect("fixture directory must open");
+        let (exited, has_exited) = oneshot::channel();
+        let actor = DatabaseThread::spawn(
+            DatabaseName::Index,
+            Arc::new(Sqlite::open(directory.path().join("db"))),
+            2,
+            Duration::from_secs(1),
+            Some(Arc::new(ExitSignal(Some(exited)))),
+        )
+        .await
+        .expect("SQLite worker must start");
+        let (holding, release) = actor
+            .hold_for_test()
+            .await
+            .expect("hold command must queue");
+        holding.await.expect("worker must hold");
+        actor
+            .sender
+            .send(Command::Panic)
+            .await
+            .expect("panic command must queue behind the hold");
+        let slot = actor
+            .sender
+            .reserve()
+            .await
+            .expect("the last queue slot must open");
+        release.send(()).expect("worker must resume");
+        has_exited
+            .await
+            .expect("panicked worker must drop its owner");
+        let (reply, response) = oneshot::channel();
+        slot.send(Command::Open {
+            context: ConnectContext::default(),
+            reply,
+        });
+
+        let answer = tokio::time::timeout(Duration::from_secs(10), actor.reply(response))
+            .await
+            .expect("the reply wait must end once the worker stopped");
+
+        assert!(answer.is_none(), "a stopped worker returns no connection");
+    }
+
+    /// A `Shutdown` whose queue slot was taken before the worker stopped lands in the
+    /// closed queue after the worker dropped its pending commands. The stop's wait for its
+    /// reply ends once the worker stopped, as a failure rather than a deadline.
+    #[tokio::test]
+    async fn a_shutdown_reply_wait_fails_when_the_worker_stops_after_the_shutdown_took_its_slot() {
+        let directory = tempfile::tempdir().expect("fixture directory must open");
+        let (exited, has_exited) = oneshot::channel();
+        let actor = DatabaseThread::spawn(
+            DatabaseName::Index,
+            Arc::new(Sqlite::open(directory.path().join("db"))),
+            2,
+            Duration::from_secs(1),
+            Some(Arc::new(ExitSignal(Some(exited)))),
+        )
+        .await
+        .expect("SQLite worker must start");
+        let (holding, release) = actor
+            .hold_for_test()
+            .await
+            .expect("hold command must queue");
+        holding.await.expect("worker must hold");
+        actor
+            .sender
+            .send(Command::Panic)
+            .await
+            .expect("panic command must queue behind the hold");
+        let slot = actor
+            .sender
+            .reserve()
+            .await
+            .expect("the last queue slot must open");
+        release.send(()).expect("worker must resume");
+        has_exited
+            .await
+            .expect("panicked worker must drop its owner");
+        let (reply, response) = oneshot::channel();
+        slot.send(Command::Shutdown { reply });
+
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(10),
+            actor.shutdown_reply(Instant::now() + Duration::from_secs(60), response),
+        )
+        .await
+        .expect("the shutdown reply wait must end once the worker stopped");
+
+        assert!(
+            matches!(stopped, Err(super::ShutdownFailure::Failed(_))),
+            "a stopped worker fails the shutdown: {stopped:?}"
         );
     }
 

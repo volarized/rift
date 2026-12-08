@@ -130,8 +130,15 @@ impl SyncMode {
 /// Completion of a stage of the workspace publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexProgress {
-    /// Source analysis and the map are ready.
-    SourcePrepared,
+    /// Source analysis and the map are ready, holding `symbols` symbols and `edges` edges.
+    /// The counts travel with the step so a sync followed from another process shows them
+    /// while the rows are written.
+    SourcePrepared {
+        /// The symbols the prepared publication holds.
+        symbols: u64,
+        /// The edges the prepared publication holds.
+        edges: u64,
+    },
     /// The source and documentation rows are committed, holding `pages` documentation
     /// pages. The count travels with the step so a status line drawn when it arrives
     /// names it.
@@ -141,6 +148,15 @@ pub enum IndexProgress {
     },
     /// The source text trigram index caught up to the published file rows.
     SourceIndexed,
+    /// The files the running source step finished, of the files it covers: files prepared
+    /// before [`Self::SourcePrepared`], files written after it. A sync reports them at
+    /// every reading while the source step runs.
+    Files {
+        /// Files prepared, or files whose rows are written.
+        done: u64,
+        /// Files the preparation selected, or files the write covers.
+        total: u64,
+    },
 }
 
 /// The workspace totals captured by one index publication.
@@ -156,6 +172,14 @@ pub struct IndexCounts {
 }
 
 impl IndexCounts {
+    /// The step that reports these counts as prepared.
+    pub(crate) const fn prepared(&self) -> IndexProgress {
+        IndexProgress::SourcePrepared {
+            symbols: self.symbols,
+            edges: self.edges,
+        }
+    }
+
     pub(crate) fn capture(reads: &rift_server::ReadService) -> Self {
         Self {
             revision: reads.tree_revision().to_owned(),
@@ -279,7 +303,7 @@ pub async fn sync(
     })
 }
 
-/// Starts a detached one-shot sync and returns its process ID; with `all`, the sync covers
+/// Starts a detached one-shot sync and returns its process ID; with `projects`, the sync covers
 /// every index the project at `root` serves, one after another.
 ///
 /// # Errors
@@ -288,7 +312,7 @@ pub fn spawn_sync(
     root: &Path,
     mode: SyncMode,
     max_revisions: u64,
-    all: bool,
+    projects: bool,
 ) -> Result<u32, RiftError> {
     accept_revisions(max_revisions)?;
     let directory = state::state_directory(root)?;
@@ -301,11 +325,11 @@ pub fn spawn_sync(
             "another process holds the workspace index",
         ));
     }
-    // With `all`, the detached sync hands each served index to its server itself.
-    if !all && crate::election_claim_blocked(&directory) {
+    // With `projects`, the detached sync hands each served index to its server itself.
+    if !projects && crate::election_claim_blocked(&directory) {
         return errors::mcp::election_already_serving().fail();
     }
-    state::spawn(root, &directory, mode.argument(), max_revisions, all)
+    state::spawn(root, &directory, mode.argument(), max_revisions, projects)
 }
 
 /// Claims the workspace's sync lock for a sync this process runs, so `rift index info`
@@ -331,13 +355,24 @@ pub struct Pruned {
     pub free_bytes: u64,
 }
 
-/// Removes stored Git revisions outside the requested windows.
+/// Removes stored Git revisions of the repository at `root` and its worktrees. Every
+/// worktree's checked-out commit stays; with `revisions`, so do that many in total of the
+/// commits a sync selects, the default branch's newest first and then each worktree's
+/// changes. Reports `progress` as each worktree's history store is visited, counted out of
+/// the worktrees. A project outside Git prunes nothing.
 ///
 /// # Errors
-/// Reports a refused repository or configuration, a held history writer, or a failed trim.
-pub fn prune(root: &Path, revisions: u64) -> Result<Pruned, RiftError> {
-    accept_revisions(revisions)?;
-    history::prune(root, revisions)
+/// Reports a refused repository or configuration, a worktree whose checked-out commit
+/// cannot be read, a held history writer, or a failed trim.
+pub fn prune(
+    root: &Path,
+    revisions: Option<u64>,
+    progress: &dyn Fn(usize, usize),
+) -> Result<Pruned, RiftError> {
+    if let Some(revisions) = revisions {
+        accept_revisions(revisions)?;
+    }
+    history::prune(root, revisions, progress)
 }
 
 /// Compacts the repository index of a Git workspace, or merges an unversioned workspace's

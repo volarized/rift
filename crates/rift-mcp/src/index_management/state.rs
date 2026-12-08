@@ -39,6 +39,8 @@ pub struct WorkspaceIndexInfo {
     pub syncing: bool,
     /// The registration name of a project or profile the current project serves.
     pub name: Option<String>,
+    /// The project or profile kind identified by its accepted registration.
+    pub namespace: SymbolNamespace,
 }
 
 /// Most entries one walk of a state folder reads.
@@ -152,6 +154,10 @@ fn workspace_row(
         },
         syncing: sync_running(&directory)?,
         root,
+        namespace: name
+            .as_deref()
+            .and_then(crate::proxy::backend_owner)
+            .unwrap_or(SymbolNamespace::Local),
         name,
     })
 }
@@ -336,7 +342,7 @@ pub(super) fn spawn(
     directory: &Path,
     mode: &'static str,
     max_revisions: u64,
-    all: bool,
+    projects: bool,
 ) -> Result<u32, RiftError> {
     std::fs::create_dir_all(directory).map_err(|error| disk(directory, error))?;
     let path = directory.join(SYNC_LOG);
@@ -346,7 +352,7 @@ pub(super) fn spawn(
         .create(true)
         .open(&path)
         .map_err(|error| disk(&path, error))?;
-    crate::spawn::spawn_detached_index(root, (mode, max_revisions, all), log)
+    crate::spawn::spawn_detached_index(root, (mode, max_revisions, projects), log)
         .map_err(|error| disk(&path, error))
 }
 

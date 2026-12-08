@@ -5,12 +5,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rift_error::{RiftError, errors};
 use rift_mcp::index_management::{
     self, IndexInfo, IndexProgress, SyncMode, SyncWarning, SyncWarningKind,
 };
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
+use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolNamespace};
 use rift_protocol::lock::{
     IndexCompactStep, IndexJobState, IndexPhase, IndexSyncMode, IndexSyncRequest, IndexSyncStatus,
     IndexSyncStep, ServerLock,
@@ -20,7 +21,7 @@ use rift_tracing::Readings;
 use crate::style::{
     BlockRecords, Format, Glyph, Output, OutputStyle, Report, Role, SPINNER_TICK, StatusLine,
     Stream, Table, Verbosity, begin_status_block, end_status_block, finished_style, log_prefix,
-    running_style, size, status_target, thousands,
+    running_style, size, status_target, table_size, thousands,
 };
 
 mod each;
@@ -29,12 +30,19 @@ use each::{EntryResult, IndexEntry, IndexOperation};
 
 const SYNC_REVISIONS_DEFAULT: u64 = 3;
 
+/// What `--max-revisions` of sync and `--revisions` of prune count, in one wording.
+macro_rules! revisions_help {
+    () => {
+        "Most Git revisions kept in total across the default branch or release window and every worktree"
+    };
+}
+
 /// Which indexes an index command acts on: the current project's own by default.
 #[derive(Clone, Copy, Debug, clap::Args)]
 pub(super) struct IndexSelection {
     /// Also include every registered project and its profiles.
     #[arg(long)]
-    all: bool,
+    projects: bool,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -48,9 +56,9 @@ pub(super) enum IndexCommand {
         /// Rewrite the index and reanalyze the selected revisions.
         #[arg(long)]
         full: bool,
-        /// Most Git revisions selected from the default branch or release window.
         #[arg(
             long,
+            help = revisions_help!(),
             default_value_t = SYNC_REVISIONS_DEFAULT,
             value_name = "N",
             value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX)
@@ -62,14 +70,19 @@ pub(super) enum IndexCommand {
         #[command(flatten)]
         selection: IndexSelection,
     },
-    /// Remove indexed Git revisions outside the retained windows.
+    /// Remove indexed Git revisions of the repository and its worktrees: every revision but
+    /// the checked-out ones, and those within `--revisions` when given.
     Prune {
-        /// Apply to the repository and its worktrees.
-        #[arg(long, required = true)]
+        /// Also include every registered project and its profiles.
+        #[arg(long)]
         all: bool,
-        /// Keep this many recent revisions from the default branch or release window.
-        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX))]
-        revisions: u64,
+        #[arg(
+            long,
+            help = concat!(revisions_help!(), ", besides each worktree's checked-out commit"),
+            value_name = "N",
+            value_parser = clap::value_parser!(u64).range(1..=HISTORY_REVISIONS_MAX)
+        )]
+        revisions: Option<u64>,
     },
     /// Compact the workspace and repository indexes. When a server serves the workspace, the
     /// compaction runs in that server between rebuilds and the command follows it.
@@ -83,7 +96,7 @@ pub(super) enum IndexCommand {
         /// Show every project folder the current project serves, with its worktrees, and the
         /// shared repository index.
         #[arg(long)]
-        all: bool,
+        projects: bool,
     },
 }
 
@@ -129,9 +142,116 @@ pub(super) enum IndexOutcome {
     /// Sizes, totals, and sync status of the listed project folders' indexes.
     Info(InfoReport),
     /// A sync of the current project and every index it serves, one entry per index.
-    SyncedAll(SyncReport),
+    SyncedProjects(SyncReport),
     /// A compaction of the current project and every index it serves, one entry per index.
-    CompactedAll(CompactReport),
+    CompactedProjects(CompactReport),
+    /// A prune of the current project and every index it serves, one entry per index.
+    PrunedAll(PruneReport),
+}
+
+/// What pruning one index removed and did to its history stores' size.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "outcome", rename = "pruned")]
+pub(super) struct PruneOutcome {
+    revisions: u64,
+    bytes_before: u64,
+    bytes_after: u64,
+    /// Bytes the visited stores keep on their freelists, which a compaction returns.
+    free_bytes: u64,
+}
+
+impl From<PruneOutcome> for IndexOutcome {
+    fn from(pruned: PruneOutcome) -> Self {
+        Self::Pruned {
+            revisions: pruned.revisions,
+            bytes_before: pruned.bytes_before,
+            bytes_after: pruned.bytes_after,
+            free_bytes: pruned.free_bytes,
+        }
+    }
+}
+
+/// `rift index prune --all`: each index's own outcome and the summed counts and sizes of
+/// those that pruned.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub(super) struct PruneReport {
+    indexes: Vec<IndexEntry<PruneOutcome>>,
+    revisions: u64,
+    bytes_before: u64,
+    bytes_after: u64,
+    free_bytes: u64,
+    /// Indexes whose prune failed.
+    failed: usize,
+}
+
+impl PruneReport {
+    fn read(indexes: Vec<IndexEntry<PruneOutcome>>) -> Self {
+        let mut report = Self {
+            indexes: Vec::new(),
+            revisions: 0,
+            bytes_before: 0,
+            bytes_after: 0,
+            free_bytes: 0,
+            failed: each::failed(&indexes),
+        };
+        for index in &indexes {
+            if let EntryResult::Done(done) = &index.result {
+                report.revisions = report.revisions.saturating_add(done.revisions);
+                report.bytes_before = report.bytes_before.saturating_add(done.bytes_before);
+                report.bytes_after = report.bytes_after.saturating_add(done.bytes_after);
+                report.free_bytes = report.free_bytes.saturating_add(done.free_bytes);
+            }
+        }
+        report.indexes = indexes;
+        report
+    }
+
+    fn lines(&self) -> Vec<StatusLine> {
+        let mut lines: Vec<_> = self
+            .indexes
+            .iter()
+            .map(|index| match &index.result {
+                EntryResult::Done(done) => reclaimed(
+                    StatusLine::new(Glyph::Clean)
+                        .value(index.label.clone())
+                        .text(": removed ")
+                        .value(counted(done.revisions, "revision", "revisions"))
+                        .text("."),
+                    done.bytes_before,
+                    done.bytes_after,
+                ),
+                EntryResult::Failed(failed) => each::failed_line(&index.label, &failed.error),
+            })
+            .collect();
+        let total = self.indexes.len();
+        let line = StatusLine::new(if self.failed == 0 {
+            Glyph::Clean
+        } else {
+            Glyph::Warn
+        })
+        .text("Removed ")
+        .value(counted(
+            self.revisions,
+            "indexed Git revision",
+            "indexed Git revisions",
+        ))
+        .text(" in ")
+        .value(counted(
+            u64::try_from(total - self.failed).unwrap_or(u64::MAX),
+            "index",
+            "indexes",
+        ))
+        .text(".");
+        let line = reclaimed(line, self.bytes_before, self.bytes_after);
+        lines.push(if self.failed == 0 {
+            line
+        } else {
+            line.text(" ")
+                .value(format!("{} of {total}", self.failed))
+                .text(" failed.")
+        });
+        lines
+    }
 }
 
 /// What compacting one index did to its size.
@@ -144,7 +264,7 @@ pub(super) struct CompactOutcome {
     bytes_after: u64,
 }
 
-/// `rift index compact --all`: each index's own outcome and the summed sizes of those that
+/// `rift index compact --projects`: each index's own outcome and the summed sizes of those that
 /// compacted.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct CompactReport {
@@ -217,7 +337,7 @@ impl CompactReport {
     }
 }
 
-/// `rift index sync --all`: each index's own outcome and the totals of those that synced.
+/// `rift index sync --projects`: each index's own outcome and the totals of those that synced.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct SyncReport {
     indexes: Vec<IndexEntry<SyncOutcome>>,
@@ -373,7 +493,7 @@ impl SyncReport {
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct InfoReport {
     bytes: u64,
-    /// Bytes of the shared repository indexes, read with `--all` only.
+    /// Bytes of the shared repository indexes, read with `--projects` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     shared_index_bytes: Option<u64>,
     syncing: bool,
@@ -387,6 +507,8 @@ struct PathReport {
     /// The registration name of a project or profile the current project serves.
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(skip)]
+    namespace: SymbolNamespace,
     bytes: u64,
     symbols: Option<u64>,
     edges: Option<u64>,
@@ -396,8 +518,8 @@ struct PathReport {
 }
 
 impl InfoReport {
-    /// The report of `info`; `all` keeps the shared repository index size.
-    fn read(info: IndexInfo, all: bool) -> Self {
+    /// The report of `info`; `projects` keeps the shared repository index size.
+    fn read(info: IndexInfo, projects: bool) -> Self {
         let bytes = info
             .workspaces
             .iter()
@@ -406,7 +528,7 @@ impl InfoReport {
             });
         Self {
             bytes,
-            shared_index_bytes: all.then_some(info.shared_index_bytes),
+            shared_index_bytes: projects.then_some(info.shared_index_bytes),
             syncing: info.workspaces.iter().any(|workspace| workspace.syncing),
             paths: info
                 .workspaces
@@ -414,6 +536,7 @@ impl InfoReport {
                 .map(|workspace| PathReport {
                     path: workspace.root,
                     name: workspace.name,
+                    namespace: workspace.namespace,
                     bytes: workspace.bytes,
                     symbols: workspace.counts.as_ref().map(|counts| counts.symbols),
                     edges: workspace.counts.as_ref().map(|counts| counts.edges),
@@ -449,29 +572,36 @@ pub(super) async fn run(
             } else {
                 SyncMode::Initial
             };
-            if !selection.all {
+            if !selection.projects {
                 return sync_index(root, mode, max_revisions, background, output, readings)
                     .await
                     .map(IndexOutcome::from);
             }
             if background {
-                return launch_all(mode, max_revisions).await;
+                return launch_projects(mode, max_revisions).await;
             }
-            sync_all(mode, max_revisions, output, readings).await
+            sync_projects(mode, max_revisions, output, readings).await
         }
         IndexCommand::Prune { all, revisions } => {
-            debug_assert!(all);
-            super::update::run_blocking(move || index_management::prune(root, revisions))
-                .await
-                .map(|pruned| IndexOutcome::Pruned {
-                    revisions: u64::try_from(pruned.revisions).unwrap_or(u64::MAX),
-                    bytes_before: pruned.bytes_before,
-                    bytes_after: pruned.bytes_after,
-                    free_bytes: pruned.free_bytes,
-                })
+            if !all {
+                return prune_index(root, revisions, output)
+                    .await
+                    .map(IndexOutcome::from);
+            }
+            let entries = each::for_each_index(output, async |root: &Path| {
+                prune_index(root, revisions, output).await
+            })
+            .await?;
+            let failure = each::incomplete(IndexOperation::Prune, &entries);
+            let outcome = IndexOutcome::PrunedAll(PruneReport::read(entries));
+            if let Some(failure) = failure {
+                output.report(IndexOperation::Prune.command(), &outcome);
+                return Err(failure);
+            }
+            Ok(outcome)
         }
         IndexCommand::Compact { selection } => {
-            if !selection.all {
+            if !selection.projects {
                 return compact_index(root, output).await.map(|compacted| {
                     IndexOutcome::Compacted {
                         repository: compacted.repository,
@@ -485,14 +615,14 @@ pub(super) async fn run(
             })
             .await?;
             let failure = each::incomplete(IndexOperation::Compact, &entries);
-            let outcome = IndexOutcome::CompactedAll(CompactReport::read(entries));
+            let outcome = IndexOutcome::CompactedProjects(CompactReport::read(entries));
             if let Some(failure) = failure {
                 output.report(IndexOperation::Compact.command(), &outcome);
                 return Err(failure);
             }
             Ok(outcome)
         }
-        IndexCommand::Info { all } => info_report(all).await.map(IndexOutcome::Info),
+        IndexCommand::Info { projects } => info_report(projects).await.map(IndexOutcome::Info),
     }
 }
 
@@ -556,7 +686,7 @@ async fn sync_index(
 /// Syncs the current project and every index it serves, one after another so one sync
 /// holds memory at a time. A failed index leaves the others to sync; the outcome is
 /// printed whole before the error that names each failed index.
-async fn sync_all(
+async fn sync_projects(
     mode: SyncMode,
     max_revisions: u64,
     output: &Output,
@@ -576,7 +706,7 @@ async fn sync_all(
     })
     .await?;
     let failure = each::incomplete(IndexOperation::Sync, &entries);
-    let outcome = IndexOutcome::SyncedAll(SyncReport::read(entries, started.elapsed()));
+    let outcome = IndexOutcome::SyncedProjects(SyncReport::read(entries, started.elapsed()));
     if let Some(failure) = failure {
         output.report(IndexOperation::Sync.command(), &outcome);
         return Err(failure);
@@ -584,9 +714,9 @@ async fn sync_all(
     Ok(outcome)
 }
 
-/// Starts one detached process that runs `rift index sync --all`, so the indexes sync one
+/// Starts one detached process that runs `rift index sync --projects`, so the indexes sync one
 /// after another rather than all at once.
-async fn launch_all(mode: SyncMode, max_revisions: u64) -> Result<IndexOutcome, RiftError> {
+async fn launch_projects(mode: SyncMode, max_revisions: u64) -> Result<IndexOutcome, RiftError> {
     let root = project_root(Path::new("."));
     super::update::run_blocking(move || {
         index_management::spawn_sync(&root, mode, max_revisions, true)
@@ -598,12 +728,12 @@ async fn launch_all(mode: SyncMode, max_revisions: u64) -> Result<IndexOutcome, 
 /// Compacts the index at `root`: in the server that serves it, between its rebuilds, else
 /// in this process. Prints the start line at once and each step under it.
 async fn compact_index(root: &Path, output: &Output) -> Result<CompactOutcome, RiftError> {
-    let progress = CompactProgress::start(*output);
+    let progress = StepProgress::start(*output, "Compacting the index");
     let measured = root.to_path_buf();
     let bytes_before = super::update::run_blocking(move || index_size(&measured)).await?;
     let repository = match rift_mcp::read_serving(root) {
         Some(lock) => served_compact(&lock, &progress).await,
-        None => index_management::compact(root, &|step| progress.step(step)).await,
+        None => index_management::compact(root, &|step| progress.compact_step(step)).await,
     };
     progress.finish();
     let repository = repository?;
@@ -618,7 +748,7 @@ async fn compact_index(root: &Path, output: &Output) -> Result<CompactOutcome, R
 
 /// Hands the compaction to the server `lock` records and follows it until it ends,
 /// showing each step the server passes.
-async fn served_compact(lock: &ServerLock, progress: &CompactProgress) -> Result<bool, RiftError> {
+async fn served_compact(lock: &ServerLock, progress: &StepProgress) -> Result<bool, RiftError> {
     let failed = |detail: String| {
         errors::cli::index_compact_failed()
             .detail(format!(
@@ -632,7 +762,7 @@ async fn served_compact(lock: &ServerLock, progress: &CompactProgress) -> Result
         .map_err(|failure| failed(failure.to_string()))?;
     loop {
         if let Some(step) = status.step {
-            progress.step(step);
+            progress.compact_step(step);
         }
         if status.state != IndexJobState::Running {
             break;
@@ -655,22 +785,51 @@ async fn served_compact(lock: &ServerLock, progress: &CompactProgress) -> Result
     }
 }
 
-/// The start line of a compaction and its step under it: a bar reading `N of 4` and the
-/// step's action, redrawn in place on a terminal, or one timestamped line per step where
-/// it cannot redraw. Nothing under `--quiet` or `--json`.
-struct CompactProgress {
-    output: Output,
-    bar: Option<ProgressBar>,
-    shown: Mutex<Option<IndexCompactStep>>,
+/// Prunes the indexed Git revisions of the repository at `root`. Prints the start line at
+/// once and each history store under it.
+async fn prune_index(
+    root: &Path,
+    revisions: Option<u64>,
+    output: &Output,
+) -> Result<PruneOutcome, RiftError> {
+    let progress = Arc::new(StepProgress::start(
+        *output,
+        "Pruning indexed Git revisions",
+    ));
+    let shown = Arc::clone(&progress);
+    let root = root.to_path_buf();
+    let pruned = super::update::run_blocking(move || {
+        index_management::prune(&root, revisions, &|visited, total| {
+            shown.step(visited, total, "trimming a worktree's history store");
+        })
+    })
+    .await;
+    progress.finish();
+    pruned.map(|pruned| PruneOutcome {
+        revisions: u64::try_from(pruned.revisions).unwrap_or(u64::MAX),
+        bytes_before: pruned.bytes_before,
+        bytes_after: pruned.bytes_after,
+        free_bytes: pruned.free_bytes,
+    })
 }
 
-impl CompactProgress {
-    /// Prints the start line at once.
-    fn start(output: Output) -> Self {
+/// The start line of a long index command and its step under it: a bar reading `N of X`
+/// and the step's action, redrawn in place on a terminal, or one timestamped line per step
+/// where it cannot redraw. Nothing under `--quiet` or `--json`. While it shows, stderr
+/// records route around it as around a sync's stage lines.
+struct StepProgress {
+    output: Output,
+    drawn: Option<(MultiProgress, ProgressBar)>,
+    shown: Mutex<Option<(usize, usize)>>,
+}
+
+impl StepProgress {
+    /// Prints the start line `start` at once.
+    fn start(output: Output, start: &str) -> Self {
         let shows =
             output.stderr.format == Format::Human && output.stderr.verbosity != Verbosity::Quiet;
         if shows {
-            let line = StatusLine::new(Glyph::Clean).text("Compacting the index");
+            let line = StatusLine::new(Glyph::Clean).text(start.to_owned());
             let prefix = if output.stderr.redraw {
                 String::new()
             } else {
@@ -681,46 +840,65 @@ impl CompactProgress {
                 &format!("{prefix}{}\n", line.render(output.stderr)),
             );
         }
-        let bar = (shows && output.stderr.redraw).then(|| {
-            let total = u64::try_from(IndexCompactStep::ALL.len()).unwrap_or(u64::MAX);
-            let bar = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr())
-                .with_style(
-                    ProgressStyle::with_template("   {bar:20} {pos} of {len} {wide_msg}")
-                        .unwrap_or_else(|_| ProgressStyle::default_bar()),
-                )
-                .with_message("waiting for the index...");
+        let drawn = (shows && output.stderr.redraw).then(|| {
+            let terminal = MultiProgress::with_draw_target(status_target());
+            let bar = terminal.add(
+                ProgressBar::no_length()
+                    .with_style(
+                        ProgressStyle::with_template("   {bar:20} {pos} of {len} {wide_msg}")
+                            .unwrap_or_else(|_| ProgressStyle::default_bar()),
+                    )
+                    .with_message("waiting for the index..."),
+            );
             bar.enable_steady_tick(SPINNER_TICK);
-            bar
+            (terminal, bar)
         });
+        if shows {
+            let records = if output.stderr.verbosity == Verbosity::Verbose {
+                BlockRecords::Suspend
+            } else {
+                BlockRecords::Hold
+            };
+            begin_status_block(drawn.as_ref().map(|(terminal, _)| terminal), records);
+        }
         Self {
             output,
-            bar,
+            drawn,
             shown: Mutex::new(None),
         }
     }
 
-    /// Shows `step` once it differs from the step shown.
-    fn step(&self, step: IndexCompactStep) {
+    /// Whether the start line and steps print at all.
+    fn shows(&self) -> bool {
+        self.output.stderr.format == Format::Human
+            && self.output.stderr.verbosity != Verbosity::Quiet
+    }
+
+    /// Shows a compaction step.
+    fn compact_step(&self, step: IndexCompactStep) {
+        self.step(step.number(), IndexCompactStep::ALL.len(), step.action());
+    }
+
+    /// Shows step `number` of `total` doing `action`, once it differs from the step shown.
+    fn step(&self, number: usize, total: usize, action: &str) {
         {
             let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-            if *shown == Some(step) {
+            if *shown == Some((number, total)) {
                 return;
             }
-            *shown = Some(step);
+            *shown = Some((number, total));
         }
-        let total = IndexCompactStep::ALL.len();
-        match &self.bar {
-            Some(bar) => {
-                bar.set_position(u64::try_from(step.number()).unwrap_or(u64::MAX));
-                bar.set_message(step.action());
+        match &self.drawn {
+            Some((_, bar)) => {
+                bar.set_length(u64::try_from(total).unwrap_or(u64::MAX));
+                bar.set_position(u64::try_from(number).unwrap_or(u64::MAX));
+                bar.set_message(action.to_owned());
             }
-            None if self.output.stderr.format == Format::Human
-                && self.output.stderr.verbosity != Verbosity::Quiet =>
-            {
+            None if self.shows() => {
                 let line = StatusLine::new(Glyph::Clean)
-                    .value(format!("{} of {total}", step.number()))
+                    .value(format!("{number} of {total}"))
                     .text(" ")
-                    .text(step.action());
+                    .text(action.to_owned());
                 self.output.write_text(
                     Stream::Stderr,
                     &format!("{}{}\n", log_prefix(), line.render(self.output.stderr)),
@@ -732,26 +910,42 @@ impl CompactProgress {
 
     /// Clears the bar; the outcome lines follow.
     fn finish(&self) {
-        if let Some(bar) = &self.bar {
+        if let Some((_, bar)) = &self.drawn {
             bar.finish_and_clear();
+        }
+    }
+}
+
+impl Drop for StepProgress {
+    /// Clears a bar left drawn by an early error or a panic, so no "waiting" line stays above
+    /// what follows, and hands stderr records back to the plain stream, as a sync's stage
+    /// lines do.
+    fn drop(&mut self) {
+        if let Some((_, bar)) = &self.drawn
+            && !bar.is_finished()
+        {
+            bar.finish_and_clear();
+        }
+        if self.shows() {
+            end_status_block();
         }
     }
 }
 
 /// Reads disk receipts, then takes one bounded status snapshot per live project. The
 /// snapshots run at once, so the command waits one status bound however many servers live.
-async fn info_report(all: bool) -> Result<InfoReport, RiftError> {
+async fn info_report(projects: bool) -> Result<InfoReport, RiftError> {
     let home = std::env::home_dir();
     let info = super::update::run_blocking(move || {
         let root = project_root(Path::new("."));
-        if all {
+        if projects {
             index_management::served_info(&root, home.as_deref())
         } else {
             index_management::current_info(&root, home.as_deref())
         }
     })
     .await?;
-    let mut report = InfoReport::read(info, all);
+    let mut report = InfoReport::read(info, projects);
     let roots: Vec<_> = report.paths.iter().map(|path| path.path.clone()).collect();
     let locks = super::update::run_blocking(move || {
         Ok(roots
@@ -930,13 +1124,16 @@ enum StageState {
     Finished,
 }
 
-/// The counts a stage line shows, read from the `rift-tracing` counters.
+/// The counts a stage line shows, read from the `rift-tracing` counters, and the files
+/// the running source step finished of the files it covers, which the sync reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counts {
     symbols: u64,
     edges: u64,
     pages: u64,
     revisions: u64,
+    files: u64,
+    files_total: u64,
 }
 
 impl Counts {
@@ -947,6 +1144,8 @@ impl Counts {
             edges: self.edges.saturating_sub(baseline.edges),
             pages: self.pages.saturating_sub(baseline.pages),
             revisions: self.revisions.saturating_sub(baseline.revisions),
+            files: self.files,
+            files_total: self.files_total,
         }
     }
 
@@ -961,6 +1160,8 @@ impl Counts {
             edges: sum("index.edges"),
             pages: sum("index.pages"),
             revisions: sum("history.revisions"),
+            files: 0,
+            files_total: 0,
         }
     }
 }
@@ -973,11 +1174,23 @@ fn stage_line(stage: Stage, stage_state: StageState, counts: Counts) -> StatusLi
             .value(thousands(value))
             .styled(Role::Muted, format!(" {unit}"))
     };
+    // Files show once the running step counted the files it covers.
+    let with_files = |line: StatusLine| {
+        if counts.files_total == 0 {
+            return line;
+        }
+        line.plain("  ")
+            .value(thousands(counts.files))
+            .plain("/")
+            .value(thousands(counts.files_total))
+            .styled(Role::Muted, " files")
+    };
     match (stage, stage_state) {
         (Stage::Docs, StageState::Waiting) => line.plain("waiting for source..."),
-        (Stage::Source, StageState::Waiting) => line.plain("preparing..."),
+        (Stage::Source, StageState::Waiting) => with_files(line.plain("preparing...")),
         (Stage::Source, StageState::Running) => {
-            let line = with_count(line.plain("writing..."), counts.symbols, "symbols");
+            let line = with_files(line.plain("writing..."));
+            let line = with_count(line, counts.symbols, "symbols");
             with_count(line, counts.edges, "edges")
         }
         (Stage::Source, StageState::Finished) => {
@@ -1007,6 +1220,9 @@ struct SyncProgress {
     /// The counts the serving server reported, read in place of `readings` when the sync
     /// runs in that server.
     served: Mutex<Option<Counts>>,
+    /// The files the running source step finished and the files it covers, as the sync
+    /// last reported them.
+    files: Mutex<(u64, u64)>,
     /// The process counters when this sync started: an earlier sync in this process
     /// already counted them.
     baseline: Counts,
@@ -1052,6 +1268,7 @@ impl SyncProgress {
             output,
             readings,
             served: Mutex::new(None),
+            files: Mutex::new((0, 0)),
             baseline,
             drawn,
             states: Mutex::new(states),
@@ -1062,7 +1279,18 @@ impl SyncProgress {
     /// process's readings.
     fn counts(&self) -> Counts {
         let served = *self.served.lock().unwrap_or_else(PoisonError::into_inner);
-        served.unwrap_or_else(|| Counts::read(self.readings.as_ref()).since(self.baseline))
+        let counts =
+            served.unwrap_or_else(|| Counts::read(self.readings.as_ref()).since(self.baseline));
+        let (files, files_total) = *self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        Counts {
+            files,
+            files_total,
+            ..counts
+        }
+    }
+
+    fn take_files(&self, files: u64, files_total: u64) {
+        *self.files.lock().unwrap_or_else(PoisonError::into_inner) = (files, files_total);
     }
 
     /// Takes the serving server's counts and reports each step it passed after the first
@@ -1073,10 +1301,15 @@ impl SyncProgress {
             edges: status.edges,
             pages: status.pages,
             revisions: status.revisions,
+            files: 0,
+            files_total: 0,
         });
         for step in status.reached.iter().skip(*reported) {
             self.report(match step {
-                IndexSyncStep::SourcePrepared => IndexProgress::SourcePrepared,
+                IndexSyncStep::SourcePrepared => IndexProgress::SourcePrepared {
+                    symbols: status.symbols,
+                    edges: status.edges,
+                },
                 IndexSyncStep::DocumentationWritten => IndexProgress::DocumentationWritten {
                     pages: status.pages,
                 },
@@ -1084,6 +1317,8 @@ impl SyncProgress {
             });
         }
         *reported = status.reached.len();
+        // After the steps: a step that starts the write over clears the files first.
+        self.take_files(status.files, status.files_total);
     }
 
     /// Whether the stage lines print at all.
@@ -1150,7 +1385,10 @@ impl SyncProgress {
 
     fn report(&self, stage: IndexProgress) {
         match stage {
-            IndexProgress::SourcePrepared => {
+            IndexProgress::Files { done, total } => self.take_files(done, total),
+            IndexProgress::SourcePrepared { .. } => {
+                // The write counts its own files from none.
+                self.take_files(0, 0);
                 self.advance(Stage::Source, StageState::Running);
                 self.advance(Stage::Docs, StageState::Running);
             }
@@ -1169,9 +1407,15 @@ impl SyncProgress {
 }
 
 impl Drop for SyncProgress {
-    /// Hands stderr records back to the plain stream, so the block's own terminal drops
-    /// with it and ends its last line.
+    /// Clears the stage lines an early error or a panic left running, keeping the finished
+    /// ones, and hands stderr records back to the plain stream, so the block's own terminal
+    /// drops with it and ends its last line.
     fn drop(&mut self) {
+        if let Some((_, bars)) = &self.drawn {
+            for bar in bars.iter().filter(|bar| !bar.is_finished()) {
+                bar.finish_and_clear();
+            }
+        }
         if self.shows() {
             end_status_block();
         }
@@ -1334,8 +1578,9 @@ impl Report for IndexOutcome {
                 vec![reclaimed(line, *bytes_before, *bytes_after)]
             }
             Self::Info(info) => info_lines(info, style),
-            Self::SyncedAll(report) => report.lines(),
-            Self::CompactedAll(report) => report.lines(),
+            Self::SyncedProjects(report) => report.lines(),
+            Self::CompactedProjects(report) => report.lines(),
+            Self::PrunedAll(report) => report.lines(),
         }
     }
 
@@ -1366,21 +1611,154 @@ impl Report for IndexOutcome {
                 detail("bytes before", *bytes_before),
                 detail("bytes after ", *bytes_after),
             ],
-            Self::SyncedAll(report) => vec![detail("documentation pages", report.pages)],
-            Self::CompactedAll(report) => vec![
+            Self::SyncedProjects(report) => vec![detail("documentation pages", report.pages)],
+            Self::CompactedProjects(report) => vec![
                 detail("bytes before", report.bytes_before),
                 detail("bytes after ", report.bytes_after),
+            ],
+            Self::PrunedAll(report) => vec![
+                detail("bytes before", report.bytes_before),
+                detail("bytes after ", report.bytes_after),
+                detail("free bytes  ", report.free_bytes),
             ],
             Self::Launched { .. } | Self::Info(_) => Vec::new(),
         }
     }
 
     fn json(&self) -> serde_json::Value {
-        serde_json::to_value(self).unwrap_or_default()
+        let mut document = serde_json::to_value(self).unwrap_or_default();
+        if let Self::Info(info) = self
+            && let Some(paths) = document["paths"].as_array_mut()
+        {
+            for ((path, row), total) in paths.iter_mut().zip(&info.paths).zip(info.row_totals()) {
+                let (symbols, edges) = row.counts();
+                path["symbols"] = symbols.into();
+                path["edges"] = edges.into();
+                path["total_bytes"] = total.bytes.into();
+                path["total_symbols"] = total.symbols.into();
+                path["total_edges"] = total.edges.into();
+            }
+        }
+        document
+    }
+}
+
+/// Totals for a displayed subtree; any unknown member keeps its column unknown.
+#[derive(Clone, Copy, Debug)]
+struct RowTotals {
+    bytes: u64,
+    symbols: Option<u64>,
+    edges: Option<u64>,
+}
+
+impl RowTotals {
+    fn add(&mut self, other: Self) {
+        let sum = |left: Option<u64>, right: Option<u64>| {
+            left.zip(right)
+                .map(|(left, right)| left.saturating_add(right))
+        };
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.symbols = sum(self.symbols, other.symbols);
+        self.edges = sum(self.edges, other.edges);
     }
 }
 
 impl InfoReport {
+    /// Registration keys encode ownership: `project:profile` belongs to `project`,
+    /// and `:profile` and registered projects belong to the primary row. Disk paths
+    /// cannot express this relationship because a registered project may live elsewhere.
+    fn parents(&self) -> Vec<Option<usize>> {
+        self.paths
+            .iter()
+            .map(|row| {
+                row.name.as_ref()?;
+                match &row.namespace {
+                    SymbolNamespace::NamedProfileLocal { project, .. } => {
+                        self.paths.iter().position(|row| {
+                            matches!(&row.namespace, SymbolNamespace::NamedLocal { name } if name == project)
+                                && row.name.is_some()
+                        })
+                    }
+                    SymbolNamespace::ProfileLocal { .. } | SymbolNamespace::NamedLocal { .. } => {
+                        self.paths.iter().position(|row| row.name.is_none())
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn row_totals(&self) -> Vec<RowTotals> {
+        let parents = self.parents();
+        let own: Vec<_> = self
+            .paths
+            .iter()
+            .map(|row| {
+                let (symbols, edges) = row.counts();
+                RowTotals {
+                    bytes: row.bytes,
+                    symbols,
+                    edges,
+                }
+            })
+            .collect();
+        let mut totals = own.clone();
+        for (index, own) in own.into_iter().enumerate() {
+            let mut parent = parents[index];
+            while let Some(index) = parent {
+                totals[index].add(own);
+                parent = parents[index];
+            }
+        }
+        totals
+    }
+
+    /// Visits children immediately after their parent, with terminal-width tree labels.
+    fn tree_rows(&self) -> Vec<(usize, String)> {
+        fn visit(
+            report: &InfoReport,
+            parents: &[Option<usize>],
+            parent: Option<usize>,
+            prefix: &str,
+            rows: &mut Vec<(usize, String)>,
+        ) {
+            let children: Vec<_> = parents
+                .iter()
+                .enumerate()
+                .filter_map(|(index, candidate)| (*candidate == parent).then_some(index))
+                .collect();
+            for (position, &index) in children.iter().enumerate() {
+                let row = &report.paths[index];
+                let last = position + 1 == children.len();
+                let label = match row.name.as_deref() {
+                    Some(name) if parent.is_none() => name.to_owned(),
+                    Some(name) => format!(
+                        "{prefix}{} {}",
+                        if last { "└──" } else { "├──" },
+                        match &row.namespace {
+                            SymbolNamespace::ProfileLocal { name }
+                            | SymbolNamespace::NamedProfileLocal { name, .. } => {
+                                format!("{PROFILE_SEPARATOR}{name}")
+                            }
+                            _ => name.to_owned(),
+                        }
+                    ),
+                    None => row.path.display().to_string(),
+                };
+                rows.push((index, label));
+                let next = if parent.is_none() {
+                    String::new()
+                } else {
+                    format!("{prefix}{}", if last { "    " } else { "│   " })
+                };
+                visit(report, parents, Some(index), &next, rows);
+            }
+        }
+        let mut rows = Vec::new();
+        visit(self, &self.parents(), None, "", &mut rows);
+        rows
+    }
+
     /// The indexed totals across the project folders that recorded them, and how many did.
     fn totals(&self) -> Option<(u64, u64, usize)> {
         let recorded: Vec<_> = self
@@ -1409,7 +1787,7 @@ impl InfoReport {
         if self.syncing { "indexing" } else { "idle" }
     }
 
-    /// The header lines `--all` prints above the table.
+    /// The header lines `--projects` prints above the table.
     fn header_lines(&self, shared_index_bytes: u64) -> Vec<StatusLine> {
         let totals = match self.totals() {
             Some((symbols, edges, counted)) => format!(
@@ -1451,17 +1829,21 @@ impl InfoReport {
             ("SYMBOLS", true),
             ("EDGES", true),
             ("SYNC", false),
-        ]);
+        ])
+        .with_units(1);
         let known = |value: Option<u64>| match value {
             Some(value) => (thousands(value), None),
-            None => ("unknown".to_owned(), Some(Role::Muted)),
+            None => ("\u{2014}".to_owned(), Some(Role::Muted)),
         };
-        for row in &self.paths {
+        let totals = self.row_totals();
+        for (index, label) in self.tree_rows() {
+            let row = &self.paths[index];
+            let total = totals[index];
             table.row(vec![
-                (row.label(), None),
-                (size(row.bytes), None),
-                known(row.counts().0),
-                known(row.counts().1),
+                (label, None),
+                (table_size(total.bytes), None),
+                known(total.symbols),
+                known(total.edges),
                 if row.syncing {
                     (row.sync_text(thousands), Some(Role::Warning))
                 } else {
@@ -1473,7 +1855,7 @@ impl InfoReport {
         lines
     }
 
-    /// The ` | ` rows a pipe reads, below the `Key: value` lines `--all` adds.
+    /// The ` | ` rows a pipe reads, below the `Key: value` lines `--projects` adds.
     fn piped_lines(&self) -> Vec<StatusLine> {
         let mut lines: Vec<String> = match self.shared_index_bytes {
             Some(shared) => vec![
@@ -1492,9 +1874,9 @@ impl InfoReport {
             ],
             None => Vec::new(),
         };
-        for path in &self.paths {
-            let mut row = format!("{} | {}", path.label(), size(path.bytes));
-            match path.counts() {
+        for (path, total) in self.paths.iter().zip(self.row_totals()) {
+            let mut row = format!("{} | {}", path.label(), size(total.bytes));
+            match (total.symbols, total.edges) {
                 (Some(symbols), Some(edges)) => {
                     row.push_str(" | ");
                     row.push_str(&counts_text(symbols, edges));
@@ -1503,7 +1885,11 @@ impl InfoReport {
                     let suffix = if symbols == 1 { "" } else { "s" };
                     let _ = write!(row, " | {symbols} symbol{suffix}, edges unknown");
                 }
-                _ => row.push_str(" | totals unknown"),
+                (None, Some(edges)) => {
+                    let suffix = if edges == 1 { "" } else { "s" };
+                    let _ = write!(row, " | symbols unknown, {edges} edge{suffix}");
+                }
+                (None, None) => row.push_str(" | totals unknown"),
             }
             if path.syncing {
                 row.push_str(" | ");
@@ -1622,6 +2008,8 @@ fn counts_text(symbols: u64, edges: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use rift_protocol::identity::SymbolNamespace;
+
     use super::{IndexCommand, IndexOutcome, IndexSelection};
     use crate::style::{OutputStyle, Report as _};
     use crate::{Cli, CliCommand};
@@ -1678,6 +2066,39 @@ mod tests {
     }
 
     #[test]
+    fn dropped_progress_clears_the_bars_an_early_error_left_running() {
+        let output = crate::style::Output {
+            stderr: OutputStyle {
+                redraw: true,
+                ..OutputStyle::plain()
+            },
+            ..crate::style::Output::plain()
+        };
+        let step = super::StepProgress::start(output, "Compacting the index");
+        let bar = step
+            .drawn
+            .as_ref()
+            .map(|(_, bar)| bar.clone())
+            .expect("drawn");
+        drop(step);
+        assert!(bar.is_finished(), "the waiting bar is cleared");
+
+        let sync = super::SyncProgress::new(output, None);
+        let (_, bars) = sync.drawn.as_ref().expect("drawn");
+        let bars = bars.clone();
+        sync.report(super::IndexProgress::SourcePrepared {
+            symbols: 0,
+            edges: 0,
+        });
+        sync.report(super::IndexProgress::SourceIndexed);
+        drop(sync);
+        assert!(
+            bars.iter().all(indicatif::ProgressBar::is_finished),
+            "the running stages are cleared and the finished one stays finished"
+        );
+    }
+
+    #[test]
     fn compaction_names_the_index_it_compacted_and_the_space_it_reclaimed() {
         assert_eq!(
             printed(
@@ -1706,7 +2127,7 @@ mod tests {
             parsed.command,
             Some(CliCommand::Index {
                 command: IndexCommand::Compact {
-                    selection: IndexSelection { all: false }
+                    selection: IndexSelection { projects: false }
                 }
             })
         ));
@@ -1754,7 +2175,7 @@ mod tests {
                     full: false,
                     max_revisions: 3,
                     background: false,
-                    selection: IndexSelection { all: false },
+                    selection: IndexSelection { projects: false },
                 }
             })
         ));
@@ -1768,7 +2189,7 @@ mod tests {
                     full: false,
                     max_revisions: 3,
                     background: false,
-                    selection: IndexSelection { all: false },
+                    selection: IndexSelection { projects: false },
                 }
             })
         ));
@@ -1779,7 +2200,7 @@ mod tests {
             "--full",
             "--max-revisions=7",
             "--background",
-            "--all",
+            "--projects",
         ])
         .expect("background sync");
         assert!(matches!(
@@ -1790,7 +2211,7 @@ mod tests {
                     full: true,
                     max_revisions: 7,
                     background: true,
-                    selection: IndexSelection { all: true },
+                    selection: IndexSelection { projects: true },
                 }
             })
         ));
@@ -1806,17 +2227,28 @@ mod tests {
     }
 
     #[test]
-    fn prune_requires_explicit_scope_and_retention() {
-        for flags in [
-            vec!["--revisions=3"],
-            vec!["--all"],
-            vec!["--all", "--revisions=0"],
+    fn prune_takes_its_scope_and_retention_as_options() {
+        for (flags, all, revisions) in [
+            (vec![], false, None),
+            (vec!["--all"], true, None),
+            (vec!["--revisions=3"], false, Some(3)),
+            (vec!["--all", "--revisions=3"], true, Some(3)),
         ] {
-            assert!(
-                Cli::try_parse_from(["rift", "index", "prune"].into_iter().chain(flags)).is_err()
-            );
+            let parsed = Cli::try_parse_from(["rift", "index", "prune"].into_iter().chain(flags))
+                .expect("prune");
+            let Some(CliCommand::Index {
+                command:
+                    IndexCommand::Prune {
+                        all: parsed_all,
+                        revisions: parsed,
+                    },
+            }) = parsed.command
+            else {
+                panic!("prune parses as prune");
+            };
+            assert_eq!((parsed_all, parsed), (all, revisions));
         }
-        assert!(Cli::try_parse_from(["rift", "index", "prune", "--all", "--revisions=3"]).is_ok());
+        assert!(Cli::try_parse_from(["rift", "index", "prune", "--revisions=0"]).is_err());
     }
 
     #[test]
@@ -1935,8 +2367,9 @@ mod tests {
             syncing: true,
             paths: vec![
                 super::PathReport {
-                    path: "/home/dev/project".into(),
+                    path: "/work/project".into(),
                     name: None,
+                    namespace: SymbolNamespace::Local,
                     bytes: 9_800_000,
                     symbols: Some(18_234),
                     edges: Some(40_112),
@@ -1944,8 +2377,9 @@ mod tests {
                     sync: None,
                 },
                 super::PathReport {
-                    path: "/home/dev/project-spike".into(),
+                    path: "/work/project-spike".into(),
                     name: None,
+                    namespace: SymbolNamespace::Local,
                     bytes: 2_300_000,
                     symbols: None,
                     edges: None,
@@ -1962,8 +2396,8 @@ mod tests {
                 "Index sync: indexing",
                 "Indexed totals: 18234 symbols, 40112 edges (1/2 paths)",
                 "Shared repository index: 398.1 MB",
-                "/home/dev/project | 9.8 MB | 18234 symbols, 40112 edges",
-                "/home/dev/project-spike | 2.3 MB | totals unknown | indexing",
+                "/work/project | 9.8 MB | 18234 symbols, 40112 edges",
+                "/work/project-spike | 2.3 MB | totals unknown | indexing",
             ]
         );
         let terminal = OutputStyle {
@@ -1977,9 +2411,9 @@ mod tests {
                 "   Indexed totals           18,234 symbols, 40,112 edges (1/2 paths)",
                 "   Shared repository index  398.1 MB",
                 "",
-                "PATH                       SIZE  SYMBOLS    EDGES  SYNC",
-                "/home/dev/project        9.8 MB   18,234   40,112  idle",
-                "/home/dev/project-spike  2.3 MB  unknown  unknown  indexing",
+                "PATH                   SIZE  SYMBOLS   EDGES  SYNC",
+                "/work/project        9.8 MB   18,234  40,112  idle",
+                "/work/project-spike  2.3 MB        \u{2014}       \u{2014}  indexing",
             ]
         );
         let document = info.json().to_string();
@@ -1987,18 +2421,38 @@ mod tests {
     }
 
     #[test]
-    fn info_defaults_to_the_current_project_and_takes_all() {
+    fn info_defaults_to_the_current_project_and_takes_projects() {
         let parsed = |arguments: &[&str]| {
             let Some(CliCommand::Index {
-                command: IndexCommand::Info { all },
+                command: IndexCommand::Info { projects },
             }) = Cli::try_parse_from(arguments).expect("arguments").command
             else {
                 panic!("not index info: {arguments:?}");
             };
-            all
+            projects
         };
         assert!(!parsed(&["rift", "index", "info"]));
-        assert!(parsed(&["rift", "index", "info", "--all"]));
+        assert!(parsed(&["rift", "index", "info", "--projects"]));
+    }
+
+    fn profile(
+        project: Option<&str>,
+        name: &str,
+        bytes: u64,
+        counts: Option<(u64, u64)>,
+    ) -> super::PathReport {
+        let mut row = served("", bytes, counts, None);
+        row.name = Some(format!("{}:{name}", project.unwrap_or_default()));
+        row.namespace = match project {
+            Some(project) => SymbolNamespace::NamedProfileLocal {
+                project: project.to_owned(),
+                name: name.to_owned(),
+            },
+            None => SymbolNamespace::ProfileLocal {
+                name: name.to_owned(),
+            },
+        };
+        row
     }
 
     fn served(
@@ -2008,8 +2462,11 @@ mod tests {
         sync: Option<ServerIndexStatus>,
     ) -> super::PathReport {
         super::PathReport {
-            path: format!("/home/dev/{name}").into(),
+            path: format!("/work/{name}").into(),
             name: Some(name.to_owned()),
+            namespace: SymbolNamespace::NamedLocal {
+                name: name.to_owned(),
+            },
             bytes,
             symbols: counts.map(|(symbols, _)| symbols),
             edges: counts.map(|(_, edges)| edges),
@@ -2037,8 +2494,9 @@ mod tests {
             syncing: true,
             paths: vec![
                 super::PathReport {
-                    path: "/home/dev/project".into(),
+                    path: "/work/project".into(),
                     name: None,
+                    namespace: SymbolNamespace::Local,
                     bytes: 9_800_000,
                     symbols: Some(18_234),
                     edges: Some(40_112),
@@ -2056,16 +2514,16 @@ mod tests {
         assert_eq!(
             printed(&info, terminal),
             [
-                "PATH                 SIZE  SYMBOLS    EDGES  SYNC",
-                "/home/dev/project  9.8 MB   18,234   40,112  idle",
-                "|- docs            2.1 MB    1,204    2,410  idle",
-                "|- tools           2.3 MB  unknown  unknown  preparing 512/2,944 files, 38 files/s, ~1m 04s",
+                "PATH              SIZE  SYMBOLS  EDGES  SYNC",
+                "/work/project  14.2 MB        \u{2014}      \u{2014}  idle",
+                "├── docs        2.1 MB    1,204  2,410  idle",
+                "└── tools       2.3 MB        \u{2014}      \u{2014}  preparing 512/2,944 files, 38 files/s, ~1m 04s",
             ]
         );
         assert_eq!(
             printed(&info, OutputStyle::plain()),
             [
-                "/home/dev/project | 9.8 MB | 18234 symbols, 40112 edges",
+                "/work/project | 14.2 MB | totals unknown",
                 "|- docs | 2.1 MB | 1204 symbols, 2410 edges",
                 "|- tools | 2.3 MB | totals unknown | preparing 512/2944 files, 38 files/s, ~1m 04s",
             ]
@@ -2119,20 +2577,233 @@ mod tests {
         assert_eq!(
             printed(&info, terminal),
             [
-                "PATH                 SIZE  SYMBOLS    EDGES  SYNC",
-                "/home/dev/project  9.8 MB   48,210    9,312  assembling 2,944/2,944 files",
-                "|- docs            2.1 MB    1,204    2,410  idle",
-                "|- tools           2.3 MB      120  unknown  preparing 512/2,944 files, 38 files/s, ~1m 04s",
+                "PATH              SIZE  SYMBOLS  EDGES  SYNC",
+                "/work/project  14.2 MB   49,534      \u{2014}  assembling 2,944/2,944 files",
+                "├── docs        2.1 MB    1,204  2,410  idle",
+                "└── tools       2.3 MB      120      \u{2014}  preparing 512/2,944 files, 38 files/s, ~1m 04s",
             ]
         );
         assert_eq!(
             printed(&info, OutputStyle::plain()),
             [
-                "/home/dev/project | 9.8 MB | 48210 symbols, 9312 edges | assembling 2944/2944 files",
+                "/work/project | 14.2 MB | 49534 symbols, edges unknown | assembling 2944/2944 files",
                 "|- docs | 2.1 MB | 1204 symbols, 2410 edges",
                 "|- tools | 2.3 MB | 120 symbols, edges unknown | preparing 512/2944 files, 38 files/s, ~1m 04s",
             ]
         );
+        let document = info.json();
+        assert_eq!(document["paths"][0]["symbols"], 48_210);
+        assert_eq!(document["paths"][0]["edges"], 9_312);
+        assert_eq!(document["paths"][0]["total_symbols"], 49_534);
+        assert_eq!(document["paths"][0]["total_edges"], serde_json::Value::Null);
+        assert_eq!(document["paths"][2]["symbols"], 120);
+        assert_eq!(document["paths"][2]["edges"], serde_json::Value::Null);
+        assert_eq!(document["paths"][2]["total_symbols"], 120);
+        assert_eq!(document["paths"][2]["total_edges"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn parent_rows_sum_their_own_indexes_and_all_descendants() {
+        let mut root = served("project", 1_500_000_000, Some((151_711, 2_323)), None);
+        root.name = None;
+        let mut info = super::InfoReport {
+            bytes: 2_890_600_000,
+            shared_index_bytes: None,
+            syncing: false,
+            paths: vec![
+                root,
+                served("cloud", 23_400_000, Some((0, 0)), None),
+                served("oss", 1_300_000_000, Some((300_152, 195_661)), None),
+                profile(Some("oss"), "dev", 40_200_000, Some((2_958, 14_167))),
+                profile(Some("oss"), "docs", 27_000_000, Some((0, 0))),
+            ],
+        };
+        let totals = info.row_totals();
+        assert_eq!(
+            totals[0].bytes,
+            1_500_000_000 + totals[1].bytes + totals[2].bytes
+        );
+        assert_eq!(totals[0].symbols, Some(454_821));
+        assert_eq!(totals[0].edges, Some(212_151));
+        assert_eq!(
+            totals[2].bytes,
+            1_300_000_000 + totals[3].bytes + totals[4].bytes
+        );
+        assert_eq!(totals[2].symbols, Some(303_110));
+        assert_eq!(totals[2].edges, Some(209_828));
+        for &leaf in &[1, 3, 4] {
+            assert_eq!(totals[leaf].bytes, info.paths[leaf].bytes);
+            assert_eq!(
+                (totals[leaf].symbols, totals[leaf].edges),
+                info.paths[leaf].counts()
+            );
+        }
+        info.paths[1].symbols = None;
+        info.paths[1].edges = None;
+        info.paths[4].symbols = None;
+        info.paths[4].edges = None;
+        let totals = info.row_totals();
+        assert_eq!((totals[0].symbols, totals[0].edges), (None, None));
+        assert_eq!((totals[2].symbols, totals[2].edges), (None, None));
+        let outcome = IndexOutcome::Info(info);
+        assert_eq!(
+            printed(
+                &outcome,
+                OutputStyle {
+                    terminal: true,
+                    ..OutputStyle::plain()
+                }
+            ),
+            [
+                "PATH              SIZE  SYMBOLS   EDGES  SYNC",
+                "/work/project   2.9 GB        \u{2014}       \u{2014}  idle",
+                "├── cloud      23.4 MB        \u{2014}       \u{2014}  idle",
+                "└── oss         1.4 GB        \u{2014}       \u{2014}  idle",
+                "    ├── :dev   40.2 MB    2,958  14,167  idle",
+                "    └── :docs  27.0 MB        \u{2014}       \u{2014}  idle",
+            ]
+        );
+        let document = outcome.json();
+        assert_eq!(document["paths"][0]["bytes"], 1_500_000_000_u64);
+        assert_eq!(document["paths"][0]["symbols"], 151_711);
+        assert_eq!(document["paths"][2]["edges"], 195_661);
+        assert_eq!(document["paths"][0]["total_bytes"], 2_890_600_000_u64);
+        assert_eq!(
+            document["paths"][0]["total_symbols"],
+            serde_json::Value::Null
+        );
+        assert_eq!(document["paths"][2]["total_edges"], serde_json::Value::Null);
+        assert_eq!(
+            printed(&outcome, OutputStyle::plain())[0],
+            "/work/project | 2.8 GB | totals unknown"
+        );
+    }
+
+    #[test]
+    fn subtree_counts_require_every_member_for_each_column() {
+        let mut root = served("project", 1, None, None);
+        root.name = None;
+        let mut info = super::InfoReport {
+            bytes: 6,
+            shared_index_bytes: None,
+            syncing: false,
+            paths: vec![
+                root,
+                served("oss", 2, None, None),
+                profile(Some("oss"), "docs", 3, None),
+            ],
+        };
+        assert!(
+            info.row_totals()
+                .iter()
+                .all(|row| row.symbols.is_none() && row.edges.is_none())
+        );
+        info.paths[1].edges = Some(7);
+        assert_eq!(
+            info.piped_lines()[0].render(OutputStyle::plain()),
+            "/work/project | 0.00 MB | totals unknown"
+        );
+        info.paths[2].symbols = Some(0);
+        let totals = info.row_totals();
+        assert_eq!((totals[0].symbols, totals[0].edges), (None, None));
+        assert_eq!((totals[1].symbols, totals[1].edges), (None, None));
+        assert_eq!((totals[2].symbols, totals[2].edges), (Some(0), None));
+        assert_eq!(info.parents(), [None, Some(0), Some(1)]);
+        info.paths[0].symbols = Some(5);
+        info.paths[1].symbols = Some(11);
+        let totals = info.row_totals();
+        assert_eq!((totals[0].symbols, totals[0].edges), (Some(16), None));
+        assert_eq!((totals[1].symbols, totals[1].edges), (Some(11), None));
+        let document = IndexOutcome::Info(info).json();
+        assert_eq!(document["paths"][0]["symbols"], 5);
+        assert_eq!(document["paths"][0]["total_symbols"], 16);
+        assert_eq!(document["paths"][0]["total_edges"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_profile_without_its_project_stays_a_root_with_its_full_name() {
+        let mut root = served("project", 10, Some((1, 2)), None);
+        root.name = None;
+        let info = super::InfoReport {
+            bytes: 30,
+            shared_index_bytes: None,
+            syncing: false,
+            paths: vec![root, profile(Some("oss"), "dev", 20, Some((3, 4)))],
+        };
+        assert_eq!(info.parents(), [None, None]);
+        assert_eq!(
+            info.tree_rows(),
+            [(0, "/work/project".to_owned()), (1, "oss:dev".to_owned())]
+        );
+        let totals = info.row_totals();
+        assert_eq!(
+            (totals[0].bytes, totals[0].symbols, totals[0].edges),
+            (10, Some(1), Some(2))
+        );
+        assert_eq!(
+            (totals[1].bytes, totals[1].symbols, totals[1].edges),
+            (20, Some(3), Some(4))
+        );
+    }
+
+    #[test]
+    fn tree_labels_keep_ancestor_branches_and_group_registered_profiles() {
+        let mut root = served("project", 0, None, None);
+        root.name = None;
+        let info = super::InfoReport {
+            bytes: 0,
+            shared_index_bytes: None,
+            syncing: false,
+            paths: vec![
+                root,
+                profile(Some("oss"), "dev", 0, None),
+                served("oss", 0, None, None),
+                profile(None, "docs", 0, None),
+            ],
+        };
+        assert_eq!(
+            info.tree_rows(),
+            [
+                (0, "/work/project".to_owned()),
+                (2, "├── oss".to_owned()),
+                (1, "│   └── :dev".to_owned()),
+                (3, "└── :docs".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn profile_markers_are_part_of_the_table_width_and_projects_keep_plain_names() {
+        let mut root = served("nested", 0, None, None);
+        root.name = None;
+        let info = IndexOutcome::Info(super::InfoReport {
+            bytes: 0,
+            shared_index_bytes: None,
+            syncing: false,
+            paths: vec![
+                root,
+                served("documentation", 0, None, None),
+                profile(None, "documentation", 0, None),
+            ],
+        });
+        let lines = printed(
+            &info,
+            OutputStyle {
+                terminal: true,
+                ..OutputStyle::plain()
+            },
+        );
+        assert!(lines[1].starts_with("/work/nested"));
+        assert!(lines[2].starts_with("├── documentation"));
+        assert!(lines[3].starts_with("└── :documentation"));
+        let columns: Vec<_> = lines[1..]
+            .iter()
+            .map(|line| {
+                let size = line.find("0.0 MB").expect("size cell");
+                unicode_width::UnicodeWidthStr::width(&line[..size])
+            })
+            .collect();
+        assert_eq!(columns, [20, 20, 20]);
     }
 
     #[test]
@@ -2211,12 +2882,27 @@ mod tests {
             edges: 21_880,
             pages: 212,
             revisions: 2,
+            ..super::Counts::default()
         };
         let plain = OutputStyle::plain();
         let line = |stage, state| super::stage_line(stage, state, counts).render(plain);
         assert_eq!(
             line(super::Stage::Source, super::StageState::Running),
             "📦 source  writing...  9,412 symbols  21,880 edges"
+        );
+        let counting = super::Counts {
+            files: 1_234,
+            files_total: 5_000,
+            ..counts
+        };
+        let line = |stage, state| super::stage_line(stage, state, counting).render(plain);
+        assert_eq!(
+            line(super::Stage::Source, super::StageState::Waiting),
+            "📦 source  preparing...  1,234/5,000 files"
+        );
+        assert_eq!(
+            line(super::Stage::Source, super::StageState::Running),
+            "📦 source  writing...  1,234/5,000 files  9,412 symbols  21,880 edges"
         );
         assert_eq!(
             line(super::Stage::Docs, super::StageState::Waiting),

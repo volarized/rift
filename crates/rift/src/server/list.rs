@@ -8,7 +8,7 @@ use rift_mcp::{
 };
 use rift_protocol::lock::{SERVER_REGISTRY_DIRECTORY, ServerLock, ServerRegistration, ServerTasks};
 
-use crate::style::{Glyph, OutputStyle, Report, Role, StatusLine, Table, size};
+use crate::style::{Glyph, OutputStyle, Report, Role, StatusLine, Table, table_size};
 
 /// Most entries one disk walk of a server's state folders reads.
 const DISK_WALK_ENTRIES_MAX: usize = 1_000_000;
@@ -340,7 +340,9 @@ impl Listing {
             ("TASKS (RUNNING / IDLE)", false),
             ("MEMORY", true),
             ("DISK", true),
-        ]);
+        ])
+        .with_units(5)
+        .with_units(6);
         let unknown = || ("unknown".to_owned(), Some(Role::Muted));
         for server in servers {
             let mut path = shown(&server.path, home.as_deref());
@@ -357,10 +359,10 @@ impl Listing {
                 }),
                 server
                     .memory_bytes
-                    .map_or_else(unknown, |bytes| (size(bytes), None)),
+                    .map_or_else(unknown, |bytes| (table_size(bytes), None)),
                 server
                     .disk_bytes
-                    .map_or_else(unknown, |bytes| (size(bytes), None)),
+                    .map_or_else(unknown, |bytes| (table_size(bytes), None)),
             ]);
         }
         lines.extend(table.lines());
@@ -592,7 +594,7 @@ mod tests {
             "{printed:?}"
         );
         assert!(printed[3].contains("1 / 7"), "{printed:?}");
-        assert!(printed[3].contains("230 MB"), "{printed:?}");
+        assert!(printed[3].contains("230.0 MB"), "{printed:?}");
         assert!(printed[3].ends_with("1.2 GB"), "{printed:?}");
         let details: Vec<String> = listing
             .details()
