@@ -1110,24 +1110,18 @@ impl Kinds {
             && !statement.has_error()
             && let Some(literal) = statement.child_by_field_id(self.source)
         {
-            self.record_relative_module_import(statement, literal, source, facts)?;
+            self.record_relative_module_import(literal, source, facts)?;
         }
         Ok(())
     }
 
     fn record_relative_module_import(
         &self,
-        statement: Node<'_>,
         literal: Node<'_>,
         source: &str,
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
-        let mut cursor = statement.walk();
-        let has_clause = statement
-            .named_children(&mut cursor)
-            .any(|child| child.kind_id() == self.import_clause);
-        if has_clause
-            && self.literal(literal, source)?.is_some()
+        if self.literal(literal, source)?.is_some()
             && text(literal, source)
                 .and_then(|token| token.get(1..))
                 .is_some_and(|specifier| {

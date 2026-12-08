@@ -68,6 +68,11 @@ impl<'input> PackageFiles<'input> {
         self.captured.contains(&(path.as_str(), Some(bytes)))
     }
 
+    /// Physical files available to expand an export target pattern.
+    pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.captured.iter().map(|(path, _)| *path)
+    }
+
     fn presence(&self, path: &str) -> Presence {
         if self
             .captured
@@ -187,6 +192,16 @@ impl<'input> PackageFiles<'input> {
         from: &ProjectPath,
         specifier: &str,
     ) -> Option<ProjectPath> {
+        self.relative_type_module(from, specifier)
+            .filter(|path| is_declaration_file(path.as_str()))
+    }
+
+    /// A unique captured TypeScript source loaded by a relative import or re-export.
+    pub(super) fn relative_type_module(
+        &self,
+        from: &ProjectPath,
+        specifier: &str,
+    ) -> Option<ProjectPath> {
         if !(specifier.starts_with("./") || specifier.starts_with("../"))
             || specifier.contains(['%', '?', '#'])
             || specifier.contains("//")
@@ -210,7 +225,15 @@ impl<'input> PackageFiles<'input> {
             }
             types_candidates(&path)?
         };
-        self.unique_declaration(candidates)
+        let mut existing = candidates
+            .into_iter()
+            .filter(|path| self.presence(path) == Presence::File);
+        let first = existing.next()?;
+        existing
+            .next()
+            .is_none()
+            .then(|| ProjectPath::new(first).ok())
+            .flatten()
     }
 
     /// Resolves a captured runtime file at a written relative specifier. A `CommonJS`
@@ -280,6 +303,57 @@ impl<'input> PackageFiles<'input> {
             return Entry::Absent;
         }
         self.unversioned_types(metadata)
+    }
+
+    /// Captured redirects of the types entry across compiler-version ranges.
+    /// No compiler version is selected, so each range can load augmentations.
+    pub(super) fn versioned_types(
+        &self,
+        metadata: &PackageMetadata,
+        entry: &ProjectPath,
+    ) -> Vec<ProjectPath> {
+        let Some(versions) = metadata
+            .types_versions
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+        else {
+            return Vec::new();
+        };
+        versions
+            .values()
+            .filter_map(|version| {
+                let paths = version.as_object()?;
+                let (targets, matched) = if let Some(targets) = paths.get(entry.as_str()) {
+                    (targets, "")
+                } else {
+                    paths
+                        .iter()
+                        .filter_map(|(pattern, targets)| {
+                            let (prefix, suffix) = pattern.split_once('*')?;
+                            let matched =
+                                entry.as_str().strip_prefix(prefix)?.strip_suffix(suffix)?;
+                            (!suffix.contains('*')).then_some((
+                                prefix.len(),
+                                suffix.len(),
+                                targets,
+                                matched,
+                            ))
+                        })
+                        .max_by_key(|(prefix, suffix, _, _)| (*prefix, *suffix))
+                        .map(|(_, _, targets, matched)| (targets, matched))?
+                };
+                let candidates = targets
+                    .as_array()?
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter_map(|target| types_candidates(&target.replace('*', matched)))
+                    .flatten();
+                match self.first(candidates) {
+                    Entry::File(path) => Some(path),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     /// The TypeScript entry before compiler-version redirects.
