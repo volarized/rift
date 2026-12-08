@@ -1742,21 +1742,27 @@ mod tests {
     const WINDOWS_UPDATE_TEST_CLEANUP_PID_ENV: &str = "RIFT_UPDATE_TEST_CLEANUP_PID";
     #[cfg(windows)]
     const WINDOWS_UPDATE_TEST_CLEANUP_ACK_ENV: &str = "RIFT_UPDATE_TEST_CLEANUP_ACK";
+    // Leave ten seconds for reporting before nextest's existing 60-second test deadline.
+    const WINDOWS_UPDATE_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(50);
 
     #[cfg(windows)]
-    async fn windows_wait_update_child(child: &mut tokio::process::Child) -> TestResult {
+    async fn windows_wait_update_child(
+        child: &mut tokio::process::Child,
+        deadline: tokio::time::Instant,
+        step: &str,
+    ) -> TestResult {
         use std::time::Duration;
 
-        match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
+        match tokio::time::timeout_at(deadline, child.wait()).await {
             Ok(status) => {
-                assert!(status?.success(), "Windows update child must succeed");
+                assert!(status?.success(), "Windows {step} must succeed");
                 Ok(())
             }
             Err(error) => {
                 let termination = child.start_kill();
                 let cleanup = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 Err(format!(
-                    "Windows update child exceeded its deadline: {error}; termination: {termination:?}; cleanup: {cleanup:?}"
+                    "Windows {step} did not exit before the test deadline: {error}; termination: {termination:?}; cleanup: {cleanup:?}"
                 )
                 .into())
             }
@@ -1801,11 +1807,16 @@ mod tests {
         Ok(false)
     }
 
-    #[cfg(windows)]
-    async fn windows_cleanup_pid(path: &std::path::Path) -> std::io::Result<u32> {
+    async fn windows_cleanup_pid(
+        path: &std::path::Path,
+        deadline: tokio::time::Instant,
+    ) -> std::io::Result<u32> {
         use std::time::Duration;
 
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // The probe publishes this file after copying/flushing the binary and spawning cleanup.
+        // Observe publication without imposing a startup-speed requirement on a loaded runner.
+        tokio::time::timeout_at(deadline, async {
+            let mut delay = Duration::from_millis(50);
             loop {
                 match fs::read_to_string(path) {
                     Ok(text) => {
@@ -1820,13 +1831,16 @@ mod tests {
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        tokio::time::sleep(super::CLEANUP_RETRY_DELAY).await;
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_millis(250));
                     }
                     Err(error) => {
-                        return Err(windows_update_io_error(
-                            "reading cleanup process id",
-                            path,
-                            error,
+                        return Err(std::io::Error::new(
+                            error.kind(),
+                            format!(
+                                "reading cleanup process id `{}` failed: {error}",
+                                path.display()
+                            ),
                         ));
                     }
                 }
@@ -1837,11 +1851,52 @@ mod tests {
             std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
-                    "waiting for cleanup process id `{}` failed: {error}",
+                    "cleanup process id was not published at `{}` before the test deadline: {error}",
                     path.display()
                 ),
             )
         })?
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_cleanup_pid_waits_for_slow_publication() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("cleanup-pid");
+        let published_path = path.clone();
+        let publisher = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            fs::write(published_path, b"1234")
+        });
+
+        let deadline = tokio::time::Instant::now() + WINDOWS_UPDATE_TEST_TIMEOUT;
+        let pid = windows_cleanup_pid(&path, deadline).await?;
+        assert_eq!(pid, 1234);
+        publisher.await??;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_cleanup_pid_reports_missing_publication() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("cleanup-pid");
+        let started = tokio::time::Instant::now();
+        let deadline = started + WINDOWS_UPDATE_TEST_TIMEOUT;
+        let error = windows_cleanup_pid(&path, deadline)
+            .await
+            .expect_err("a missing PID publication must reach the hang deadline");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            error
+                .to_string()
+                .contains("cleanup process id was not published")
+        );
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert_eq!(
+            tokio::time::Instant::now() - started,
+            WINDOWS_UPDATE_TEST_TIMEOUT
+        );
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -1875,9 +1930,7 @@ mod tests {
     async fn windows_wait_for_cleanup_acknowledgement(
         path: &std::path::Path,
     ) -> std::io::Result<()> {
-        use std::time::Duration;
-
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(WINDOWS_UPDATE_TEST_TIMEOUT, async {
             while !windows_path_exists(path, "checking cleanup acknowledgement")? {
                 tokio::time::sleep(super::CLEANUP_RETRY_DELAY).await;
             }
@@ -1905,7 +1958,7 @@ mod tests {
             Ok(Some(())) => Ok(()),
             Ok(None) => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                format!("waiting for cleanup process {pid} timed out"),
+                format!("cleanup process {pid} did not exit before the test deadline"),
             )),
             Err(error) => Err(std::io::Error::new(
                 error.kind(),
@@ -1921,7 +1974,8 @@ mod tests {
     async fn windows_publish_replaces_running_binary_and_cleans_backup() -> TestResult {
         use std::io::Read as _;
         use std::process::Stdio;
-        use std::time::Duration;
+
+        let deadline = tokio::time::Instant::now() + WINDOWS_UPDATE_TEST_TIMEOUT;
 
         let candidate = fs::canonicalize(
             std::env::var_os(WINDOWS_UPDATE_TEST_BINARY_ENV)
@@ -1966,7 +2020,7 @@ mod tests {
             .map_err(|error| {
                 windows_update_io_error("launching published binary", &current, error)
             })?;
-        let cleanup_pid = windows_cleanup_pid(&cleanup_pid).await?;
+        let cleanup_pid = windows_cleanup_pid(&cleanup_pid, deadline).await?;
         let cleanup_pid_i32 = i32::try_from(cleanup_pid).map_err(|error| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1986,7 +2040,7 @@ mod tests {
                 error,
             )
         })?;
-        windows_wait_update_child(&mut child).await?;
+        windows_wait_update_child(&mut child, deadline, "publisher probe").await?;
 
         // The published binary reads and launches at once, while the cleanup process running
         // from it may still be removing the backup.
@@ -2023,7 +2077,7 @@ mod tests {
             .map_err(|error| {
                 windows_update_io_error("launching version command", &current, error)
             })?;
-        windows_wait_update_child(&mut version).await?;
+        windows_wait_update_child(&mut version, deadline, "published version command").await?;
         let mut version_text = String::new();
         fs::File::open(&version_path)
             .map_err(|error| {
@@ -2049,31 +2103,36 @@ mod tests {
                 < 256
         );
 
-        let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         windows_wait_cleanup_process(
             cleanup,
             cleanup_pid,
-            cleanup_deadline.saturating_duration_since(tokio::time::Instant::now()),
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
         )?;
 
         // The cleanup process removes the backup within its `CLEANUP_RETRY_COUNT_MAX` attempts.
         // Windows can reject an open of a backup marked for deletion, so this reads the directory
         // listing instead of opening the backup.
-        tokio::time::timeout_at(cleanup_deadline, async {
+        tokio::time::timeout_at(deadline, async {
             while windows_directory_lists(directory.path(), super::WINDOWS_UPDATE_BACKUP_NAME)? {
                 tokio::time::sleep(super::CLEANUP_RETRY_DELAY).await;
             }
             Ok::<(), std::io::Error>(())
         })
-        .await??;
+        .await
+        .map_err(|error| {
+            windows_update_io_error("waiting for backup removal", directory.path(), error.into())
+        })??;
 
         // Bound temporary-file removal even if Windows retains an executable handle briefly.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout_at(deadline, async {
             while fs::remove_file(&current).is_err() {
                 tokio::time::sleep(super::CLEANUP_RETRY_DELAY).await;
             }
         })
-        .await?;
+        .await
+        .map_err(|error| {
+            windows_update_io_error("removing published test binary", &current, error.into())
+        })?;
         directory.close()?;
         Ok(())
     }

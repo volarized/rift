@@ -473,6 +473,57 @@ impl std::fmt::Display for UnsafeArchivePath {
     }
 }
 
+/// The container or member check that refused an archive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvalidArchiveReason {
+    /// Bytes after a gzip member are neither another valid member nor NUL padding.
+    GzipTrailingData,
+    /// A gzip trailer checksum or decoded length does not match.
+    GzipChecksum,
+    /// A gzip body or trailer cannot be decoded completely.
+    GzipBody,
+    /// The first gzip member header is invalid or incomplete.
+    GzipHeader,
+    /// A tar header cannot be read in full.
+    TarHeaderIncomplete,
+    /// A tar header checksum does not match.
+    TarHeaderChecksum,
+    /// A tar header field is invalid or unrepresentable.
+    TarHeaderField,
+    /// Tar extended metadata is malformed, repeated, unmatched, or inconsistent.
+    TarExtension,
+    /// A tar member or its block padding is incomplete.
+    TarMemberIncomplete,
+    /// ZIP container or member metadata is invalid.
+    ZipMetadata,
+    /// The Zstandard decoder cannot be configured.
+    ZstdConfiguration,
+    /// A member payload cannot be decoded or verified.
+    MemberData,
+    /// A member payload length differs from its declared size.
+    MemberSize,
+}
+
+impl std::fmt::Display for InvalidArchiveReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::GzipTrailingData => "gzip trailing data",
+            Self::GzipChecksum => "gzip checksum",
+            Self::GzipBody => "gzip body",
+            Self::GzipHeader => "gzip header",
+            Self::TarHeaderIncomplete => "tar header incomplete",
+            Self::TarHeaderChecksum => "tar header checksum",
+            Self::TarHeaderField => "tar header field",
+            Self::TarExtension => "tar extension",
+            Self::TarMemberIncomplete => "tar member incomplete",
+            Self::ZipMetadata => "zip metadata",
+            Self::ZstdConfiguration => "Zstandard configuration",
+            Self::MemberData => "member data",
+            Self::MemberSize => "member size",
+        })
+    }
+}
+
 /// Refusal while verifying or decoding an untrusted archive.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ArchiveError {
@@ -483,7 +534,7 @@ pub enum ArchiveError {
     /// Archive bytes differ from the expected release digest.
     DigestMismatch,
     /// Container data, compression, CRC, or metadata is invalid.
-    InvalidArchive,
+    InvalidArchive(InvalidArchiveReason),
     /// A member or decompressed quantity exceeds its bound.
     BoundExceeded(ArchiveBoundExceeded),
     /// Archive reads or seeks exceed their work bound.
@@ -520,7 +571,7 @@ impl std::fmt::Display for ArchiveError {
             Self::InvalidLimits => "archive limits are invalid",
             Self::CompressedLimit => "archive exceeds its compressed byte bound",
             Self::DigestMismatch => "archive digest differs from exact release metadata",
-            Self::InvalidArchive => "archive data is invalid",
+            Self::InvalidArchive(reason) => return write!(f, "archive data is invalid: {reason}"),
             Self::WorkLimit => "archive reads exceed their work bound",
             Self::DuplicatePath => "archive contains a duplicate path",
             Self::UnsupportedEntry => "archive entry type is unsupported",
@@ -836,8 +887,18 @@ fn read_tar_gzip<R: Read + Seek>(
     let entries = read_tar_entries(&mut stream, output);
     // The rest of the stream decides the byte bound and gzip's own checks before a header or a
     // member refusal.
-    std::io::copy(&mut stream, &mut std::io::sink()).map_err(|_| ArchiveError::InvalidArchive)?;
+    std::io::copy(&mut stream, &mut std::io::sink()).map_err(|_| {
+        ArchiveError::InvalidArchive(
+            stream
+                .get_ref()
+                .failure
+                .unwrap_or(InvalidArchiveReason::GzipBody),
+        )
+    })?;
     check_expansion(&stream, compressed, output)?;
+    if let Some(reason) = stream.get_ref().failure {
+        return Err(ArchiveError::InvalidArchive(reason));
+    }
     entries?
 }
 
@@ -874,6 +935,10 @@ struct GzipMembers<B> {
     member: Option<flate2::bufread::GzDecoder<B>>,
     /// NUL bytes after the last member.
     padding: u64,
+    /// First decoder refusal, retained across the final drain.
+    failure: Option<InvalidArchiveReason>,
+    /// Whether a complete member preceded the current one.
+    completed: bool,
 }
 
 impl<B: BufRead> GzipMembers<B> {
@@ -881,6 +946,8 @@ impl<B: BufRead> GzipMembers<B> {
         Self {
             member: Some(flate2::bufread::GzDecoder::new(source)),
             padding: 0,
+            failure: None,
+            completed: false,
         }
     }
 
@@ -895,6 +962,8 @@ impl<B: BufRead> GzipMembers<B> {
                 return if self.padding == 0 {
                     Ok(true)
                 } else {
+                    self.failure
+                        .get_or_insert(InvalidArchiveReason::GzipTrailingData);
                     Err(ErrorKind::InvalidData.into())
                 };
             }
@@ -913,13 +982,32 @@ impl<B: BufRead> Read for GzipMembers<B> {
         }
         // Each pass consumes one member header, so the compressed bytes bound the loop.
         while let Some(member) = &mut self.member {
-            let read = member.read(buffer)?;
+            let header_invalid = member.header().is_none();
+            let read = member.read(buffer).inspect_err(|error| {
+                let reason = if header_invalid {
+                    if self.completed {
+                        InvalidArchiveReason::GzipTrailingData
+                    } else {
+                        InvalidArchiveReason::GzipHeader
+                    }
+                } else if error.kind() == ErrorKind::InvalidInput
+                    // flate2 exposes trailer CRC/ISIZE failures only as this I/O message.
+                    // Keep its existing validation rather than computing another checksum.
+                    && error.to_string() == "corrupt gzip stream does not have a matching checksum"
+                {
+                    InvalidArchiveReason::GzipChecksum
+                } else {
+                    InvalidArchiveReason::GzipBody
+                };
+                self.failure.get_or_insert(reason);
+            })?;
             if read != 0 {
                 return Ok(read);
             }
             let Some(member) = self.member.take() else {
                 break;
             };
+            self.completed = true;
             let mut source = member.into_inner();
             if self.another_member(&mut source)? {
                 self.member = Some(flate2::bufread::GzDecoder::new(source));
@@ -970,7 +1058,7 @@ impl TarExtension {
             let mut name = Vec::new();
             entry
                 .read_to_end(&mut name)
-                .map_err(|_| ArchiveError::InvalidArchive)?;
+                .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::TarExtension))?;
             self.long_name = Some(name);
             return Ok(());
         }
@@ -980,11 +1068,15 @@ impl TarExtension {
             return Ok(());
         }
         self.local |= !global;
-        let mut payload =
-            vec![0; usize::try_from(entry.limit()).map_err(|_| ArchiveError::InvalidArchive)?];
+        let mut payload = vec![
+            0;
+            usize::try_from(entry.limit()).map_err(|_| {
+                ArchiveError::InvalidArchive(InvalidArchiveReason::TarExtension)
+            })?
+        ];
         entry
             .read_exact(&mut payload)
-            .map_err(|_| ArchiveError::InvalidArchive)?;
+            .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::TarExtension))?;
         let mut records = payload.as_slice();
         while !records.is_empty() {
             let (key, value) = take_pax_record(&mut records)?;
@@ -1031,22 +1123,33 @@ fn take_pax_record<'header>(
     let space = bytes
         .iter()
         .position(|byte| *byte == b' ')
-        .ok_or(ArchiveError::InvalidArchive)?;
+        .ok_or(ArchiveError::InvalidArchive(
+            InvalidArchiveReason::TarExtension,
+        ))?;
     let length = std::str::from_utf8(&bytes[..space])
         .ok()
         .and_then(|text| text.parse::<usize>().ok())
-        .ok_or(ArchiveError::InvalidArchive)?;
-    let (record, remaining) = bytes
-        .split_at_checked(length)
-        .ok_or(ArchiveError::InvalidArchive)?;
+        .ok_or(ArchiveError::InvalidArchive(
+            InvalidArchiveReason::TarExtension,
+        ))?;
+    let (record, remaining) =
+        bytes
+            .split_at_checked(length)
+            .ok_or(ArchiveError::InvalidArchive(
+                InvalidArchiveReason::TarExtension,
+            ))?;
     let body = record
         .get(space + 1..)
         .and_then(|value| value.strip_suffix(b"\n"))
-        .ok_or(ArchiveError::InvalidArchive)?;
+        .ok_or(ArchiveError::InvalidArchive(
+            InvalidArchiveReason::TarExtension,
+        ))?;
     let equals = body
         .iter()
         .position(|byte| *byte == b'=')
-        .ok_or(ArchiveError::InvalidArchive)?;
+        .ok_or(ArchiveError::InvalidArchive(
+            InvalidArchiveReason::TarExtension,
+        ))?;
     *bytes = remaining;
     Ok((&body[..equals], &body[equals + 1..]))
 }
@@ -1069,21 +1172,28 @@ const TAR_BLOCK_BYTES: u64 = 512;
 fn read_tar_header(reader: &mut impl Read) -> Result<Option<tar::Header>, ArchiveError> {
     let mut header = tar::Header::new_old();
     loop {
-        let read = fill(reader, header.as_mut_bytes()).map_err(|_| ArchiveError::InvalidArchive)?;
+        let read = fill(reader, header.as_mut_bytes())
+            .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::TarHeaderIncomplete))?;
         if read == 0 {
             return Ok(None);
         }
         if read != header.as_bytes().len() {
-            return Err(ArchiveError::InvalidArchive);
+            return Err(ArchiveError::InvalidArchive(
+                InvalidArchiveReason::TarHeaderIncomplete,
+            ));
         }
         if header.as_bytes().iter().all(|byte| *byte == 0) {
             continue;
         }
-        let expected = header.cksum().map_err(|_| ArchiveError::InvalidArchive)?;
+        let expected = header
+            .cksum()
+            .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::TarHeaderField))?;
         let mut checked = header.clone();
         checked.set_cksum();
         if checked.cksum().ok() != Some(expected) {
-            return Err(ArchiveError::InvalidArchive);
+            return Err(ArchiveError::InvalidArchive(
+                InvalidArchiveReason::TarHeaderChecksum,
+            ));
         }
         return Ok(Some(header));
     }
@@ -1107,7 +1217,7 @@ fn read_tar_entries(
     while let Some(header) = read_tar_header(&mut reader)? {
         let size = header
             .entry_size()
-            .map_err(|_| ArchiveError::InvalidArchive)?;
+            .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::TarHeaderField))?;
         let kind = header.entry_type();
         // In ustar a directory's size field records capacity. It has no data blocks.
         let size = if kind.is_dir() && header.as_ustar().is_some() {
@@ -1138,7 +1248,9 @@ fn read_tar_entries(
             || (kind.is_gnu_longname() && extended.long_name.is_some())
             || (kind.is_gnu_longlink() && extended.long_link)
         {
-            return Err(ArchiveError::InvalidArchive);
+            return Err(ArchiveError::InvalidArchive(
+                InvalidArchiveReason::TarExtension,
+            ));
         }
         if size > limits.member_bytes as u64 && !(kind.is_file() && limits.omits(size)) {
             let member = extended.member_path(&header.path_bytes());
@@ -1158,7 +1270,9 @@ fn read_tar_entries(
             // A different PAX size would make another reader use different member boundaries.
             // A GNU long target header belongs to a link member.
             if extended.disagrees(size) || (extended.long_link && !link) {
-                return Err(ArchiveError::InvalidArchive);
+                return Err(ArchiveError::InvalidArchive(
+                    InvalidArchiveReason::TarExtension,
+                ));
             }
             if read.is_ok() {
                 read = push_tar_member(&extended, &header, &mut entry, output);
@@ -1169,16 +1283,22 @@ fn read_tar_entries(
         let remaining = entry
             .limit()
             .checked_add(padding)
-            .ok_or(ArchiveError::InvalidArchive)?;
+            .ok_or(ArchiveError::InvalidArchive(
+                InvalidArchiveReason::TarHeaderField,
+            ))?;
         let mut unread = entry.into_inner().take(remaining);
         let discarded = std::io::copy(&mut unread, &mut std::io::sink())
-            .map_err(|_| ArchiveError::InvalidArchive)?;
+            .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::TarMemberIncomplete))?;
         if discarded != remaining {
-            return Err(ArchiveError::InvalidArchive);
+            return Err(ArchiveError::InvalidArchive(
+                InvalidArchiveReason::TarMemberIncomplete,
+            ));
         }
     }
     if extended.pending() {
-        read = read.and(Err(ArchiveError::InvalidArchive));
+        read = read.and(Err(ArchiveError::InvalidArchive(
+            InvalidArchiveReason::TarExtension,
+        )));
     }
     Ok(read)
 }
@@ -1233,14 +1353,17 @@ fn read_zip<R: Read + Seek>(
     if let Some(error) = refused.get() {
         return Err(error.clone());
     }
-    let mut archive = opened.map_err(|_| ArchiveError::InvalidArchive)?;
+    let mut archive =
+        opened.map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata))?;
     metadata.set(false);
     if declared_members.get() != Some(archive.len() as u64) {
         // zip has already located any prepended bytes, including ZIP64 archives.
         let start = archive.offset();
         let length = (compressed as u64)
             .checked_sub(start)
-            .ok_or(ArchiveError::InvalidArchive)?;
+            .ok_or(ArchiveError::InvalidArchive(
+                InvalidArchiveReason::ZipMetadata,
+            ))?;
         return read_repeated_zip((start, length), output, archive.into_inner());
     }
     if archive.len() > limits.members {
@@ -1315,19 +1438,23 @@ fn read_repeated_zip<R: Read + Seek>(
     let (mut work, source) = work.into_work();
     let mut buffer = vec![0; ZIP_CENTRAL_RECORD_BYTES_MAX];
     let archive = rawzip::ZipArchive::from_seekable(Suffix { source, start }, &mut buffer)
-        .map_err(|_| ArchiveError::InvalidArchive)?;
+        .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata))?;
     let expected = work
         .declared_members
         .get()
-        .ok_or(ArchiveError::InvalidArchive)?;
+        .ok_or(ArchiveError::InvalidArchive(
+            InvalidArchiveReason::ZipMetadata,
+        ))?;
     if archive.entries_hint() != expected {
-        return Err(ArchiveError::InvalidArchive);
+        return Err(ArchiveError::InvalidArchive(
+            InvalidArchiveReason::ZipMetadata,
+        ));
     }
     let mut entries = archive.entries(&mut buffer);
     let mut count = 0_u64;
     while let Some(entry) = entries
         .next_entry()
-        .map_err(|_| ArchiveError::InvalidArchive)?
+        .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata))?
     {
         if count >= limits.members as u64 {
             return Err(limits.members_exceeded(count + 1, None));
@@ -1339,16 +1466,20 @@ fn read_repeated_zip<R: Read + Seek>(
         }
         let local = archive
             .get_entry(entry.wayfinder())
-            .map_err(|_| ArchiveError::InvalidArchive)?;
+            .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata))?;
         let (data_start, data_end) = local.compressed_data_range();
         if data_end > length {
-            return Err(ArchiveError::InvalidArchive);
+            return Err(ArchiveError::InvalidArchive(
+                InvalidArchiveReason::ZipMetadata,
+            ));
         }
         work.charge(data_end.saturating_sub(data_start))?;
         push_repeated_zip_member(output, &entry, &local, &path, kind)?;
     }
     if count != expected {
-        return Err(ArchiveError::InvalidArchive);
+        return Err(ArchiveError::InvalidArchive(
+            InvalidArchiveReason::ZipMetadata,
+        ));
     }
     Ok(())
 }
@@ -1412,25 +1543,25 @@ fn repeated_zip_member_metadata(
     let mut record = vec![0; length];
     source
         .read_exact_at(&mut record, entry.central_directory_offset())
-        .map_err(|_| ArchiveError::InvalidArchive)?;
+        .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata))?;
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     writer
         .start_file("entry", options)
-        .map_err(|_| ArchiveError::InvalidArchive)?;
+        .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata))?;
     let generated = writer
         .finish()
-        .map_err(|_| ArchiveError::InvalidArchive)?
+        .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata))?
         .into_inner();
-    let template =
-        zip::ZipArchive::new(Cursor::new(&generated)).map_err(|_| ArchiveError::InvalidArchive)?;
+    let template = zip::ZipArchive::new(Cursor::new(&generated))
+        .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata))?;
     let local_bytes = usize::try_from(template.central_directory_start())
-        .map_err(|_| ArchiveError::InvalidArchive)?;
+        .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata))?;
     let mut footer = generated[generated.len() - ZIP_FOOTER_BYTES..].to_vec();
     footer[ZIP_FOOTER_DIRECTORY_SIZE].copy_from_slice(
         &u32::try_from(length)
-            .map_err(|_| ArchiveError::InvalidArchive)?
+            .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata))?
             .to_le_bytes(),
     );
     let mut metadata = Vec::with_capacity(local_bytes + length + footer.len());
@@ -1440,11 +1571,11 @@ fn repeated_zip_member_metadata(
         [local_bytes + ZIP_CENTRAL_LOCAL_OFFSET.start..local_bytes + ZIP_CENTRAL_LOCAL_OFFSET.end]
         .fill(0);
     metadata.extend_from_slice(&footer);
-    let mut archive =
-        zip::ZipArchive::new(Cursor::new(metadata)).map_err(|_| ArchiveError::InvalidArchive)?;
+    let mut archive = zip::ZipArchive::new(Cursor::new(metadata))
+        .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata))?;
     let entry = archive
         .by_index_raw(0)
-        .map_err(|_| ArchiveError::InvalidArchive)?;
+        .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata))?;
     let kind = zip_member_kind(
         entry.is_dir(),
         entry.is_symlink(),
@@ -1472,7 +1603,9 @@ impl ZipCompression {
             rawzip::CompressionMethod::STORE => Ok(Self::Stored),
             rawzip::CompressionMethod::DEFLATE => Ok(Self::Deflate),
             rawzip::CompressionMethod::ZSTD => Ok(Self::Zstd),
-            _ => Err(ArchiveError::InvalidArchive),
+            _ => Err(ArchiveError::InvalidArchive(
+                InvalidArchiveReason::ZipMetadata,
+            )),
         }
     }
 }
@@ -1545,7 +1678,8 @@ impl<R: BufRead> ZstdMember<R> {
             .checked_next_power_of_two()
             .map_or(ZSTD_WINDOW_LOG_MAX, usize::trailing_zeros)
             .clamp(window_log_min, ZSTD_WINDOW_LOG_MAX);
-        let frames = ZstdFrames::new(window_log).map_err(|_| ArchiveError::InvalidArchive)?;
+        let frames = ZstdFrames::new(window_log)
+            .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZstdConfiguration))?;
         Ok(Self {
             reader: zstd::stream::zio::Reader::new(reader, frames),
             window_log,
@@ -1737,7 +1871,7 @@ fn zip_entry_error(error: &zip::result::ZipError) -> ArchiveError {
         zip::result::ZipError::UnsupportedArchive(zip::result::ZipError::PASSWORD_REQUIRED) => {
             ArchiveError::UnsupportedEntry
         }
-        _ => ArchiveError::InvalidArchive,
+        _ => ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata),
     }
 }
 
@@ -2130,9 +2264,11 @@ impl<'a> ArchiveOutput<'a> {
         reader
             .take(size + 1)
             .read_to_end(&mut content)
-            .map_err(|_| ArchiveError::InvalidArchive)?;
+            .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData))?;
         if content.len() != length {
-            return Err(ArchiveError::InvalidArchive);
+            return Err(ArchiveError::InvalidArchive(
+                InvalidArchiveReason::MemberSize,
+            ));
         }
         let replaced = self.omitted.remove(path.as_str()).is_some()
             || self
@@ -2157,9 +2293,11 @@ impl<'a> ArchiveOutput<'a> {
     ) -> Result<(), ArchiveError> {
         let mut writer = DigestWriter::default();
         let read = std::io::copy(&mut reader.take(size + 1), &mut writer)
-            .map_err(|_| ArchiveError::InvalidArchive)?;
+            .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData))?;
         if read != size {
-            return Err(ArchiveError::InvalidArchive);
+            return Err(ArchiveError::InvalidArchive(
+                InvalidArchiveReason::MemberSize,
+            ));
         }
         let content = OmittedContent {
             kind: ArchiveMemberKind::File,
