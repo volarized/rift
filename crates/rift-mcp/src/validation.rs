@@ -2955,7 +2955,7 @@ fn whole_workspace_candidate(
             &languages,
             cancelled,
         )?,
-        None => ReadService::build_with_languages_cancellable(ReadServiceBuild {
+        None => ReadService::build_awaiting_context(ReadServiceBuild {
             root,
             limits,
             visibility: &visibility,
@@ -3075,7 +3075,8 @@ fn whole_workspace_standing(
 /// rebuilding source files. An empty change set still produces a candidate because
 /// current-tree requests wait for its observation epoch; it shares `previous` whole unless
 /// a project environment the dependency context listed lists differently now, the one
-/// movement no changed path reports, in which case the rebuild reads the context again.
+/// movement no changed path reports, in which case the rebuilt publication awaits a new
+/// read of the context.
 fn shared_workspace_candidate(
     root: &Path,
     previous: &PublishedWorkspace,
@@ -5164,8 +5165,8 @@ fn awaits_same_context(current: &PublishedWorkspace, pending: &PublishedWorkspac
 /// The read runs on the runtime's blocking pool and holds no [`BlockingExecutor`] permit:
 /// that executor's permits bound requests and rebuilds together, so a version probe that
 /// hangs there would keep one of them from every rebuild. Here it holds one pool thread
-/// and nothing a rebuild waits for. No rebuild reads the context while one is awaited, so
-/// this task is the one owner of the version probes until the context is known.
+/// and nothing a rebuild waits for. No rebuild reads the context, so this task is the one
+/// owner of the version probes, for the first read and for every later one.
 ///
 /// The read holds the validation weakly: a server dropped without a stop drops its
 /// validation, whose drop cancels the read, and the read then publishes nothing.
@@ -6873,11 +6874,36 @@ pub(crate) mod tests {
         limits: WorkspaceIndexLimits,
     ) -> TestResult<Arc<PublishedWorkspace>> {
         match build_workspace_candidate(root, limits, &RebuildRequest::initial(epoch))? {
-            WorkspaceCandidate::Stable { published, .. } => Ok(published),
+            WorkspaceCandidate::Stable { published, .. } => with_read_context(root, published),
             WorkspaceCandidate::ConfigurationChanged | WorkspaceCandidate::Superseded => {
                 Err("fixture configuration must remain stable".into())
             }
         }
+    }
+
+    /// The publication the context reader makes of `published`: the same index with the
+    /// dependency context read for it. A capture reads no context itself.
+    fn with_read_context(
+        root: &std::path::Path,
+        published: Arc<PublishedWorkspace>,
+    ) -> TestResult<Arc<PublishedWorkspace>> {
+        if published.reads.dependency_context_state() == rift_server::DependencyContextState::Known
+        {
+            return Ok(published);
+        }
+        let source_policy = published
+            .source_policy
+            .as_deref()
+            .ok_or("a current-tree publication holds its source policy")?;
+        let context = super::workspace_context_reader()(
+            root,
+            source_policy,
+            &published.configuration.dependencies_configuration(),
+            &|| false,
+        )?;
+        Ok(Arc::new(
+            published.with_dependency_context(Arc::new(context)),
+        ))
     }
 
     #[tokio::test]
@@ -11288,6 +11314,11 @@ pub(crate) mod tests {
         fn release(&self) {
             self.released.store(true, Ordering::Release);
         }
+
+        /// Holds every read that starts from now on.
+        fn hold(&self) {
+            self.released.store(false, Ordering::Release);
+        }
     }
 
     impl Drop for HeldContextReader {
@@ -11553,6 +11584,147 @@ pub(crate) mod tests {
         ));
         assert_eq!(reader.reads.load(Ordering::Acquire), 2);
         Ok(())
+    }
+
+    /// Brings `root` to a known dependency context, holds every later context read,
+    /// applies `change`, and rebuilds. The rebuild publishes `declared` without waiting
+    /// for the held read, the publication awaits the context and its map warns that the
+    /// context is pending, and the released read is published onto the rebuilt index.
+    async fn a_change_after_the_known_context_publishes_under_a_held_read(
+        root: &std::path::Path,
+        declared: &str,
+        change: impl FnOnce(&IndexValidation) -> TestResult,
+    ) -> TestResult {
+        let (mut context, _invalidations) = initial_preparation_context(root)?;
+        let reader = HeldContextReader::install(&mut context);
+        pending_complete_publication(&context).await?;
+        reader.release();
+        known_context_publication(&context).await?;
+        assert_eq!(reader.reads.load(Ordering::Acquire), 1);
+        reader.hold();
+
+        change(&context.validation)?;
+        let request = context.validation.take_pending();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            super::rebuild_workspace(&context, request, super::workspace_capture()),
+        )
+        .await
+        .map_err(|_| "the rebuild waited for the held dependency context read")??;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let rebuilt = Arc::clone(&context.published.read().await.current);
+        assert_eq!(declarations_named(&rebuilt, declared)?, 1);
+        assert_eq!(
+            rebuilt.reads.dependency_context_state(),
+            rift_server::DependencyContextState::Pending,
+            "the rebuild reads no context"
+        );
+        assert!(
+            rebuilt
+                .workspace_map()
+                .warnings
+                .contains(&super::ReadWarning::DependencyContextPending),
+            "a read of the rebuilt publication warns that the context is pending"
+        );
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while reader.reads.load(Ordering::Acquire) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| "no context read started for the rebuilt publication")?;
+        reader.release();
+        let known = known_context_publication(&context).await?;
+        assert!(
+            std::ptr::eq(
+                known.reads.workspace_index(),
+                rebuilt.reads.workspace_index()
+            ),
+            "the context is published onto the rebuilt publication"
+        );
+        assert_eq!(reader.reads.load(Ordering::Acquire), 2);
+        assert_eq!(reader.cancelled_reads.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
+    /// After the context is known, a lockfile edit beside a source edit publishes the
+    /// source change while the new context read is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lockfile_edit_after_the_known_context_publishes_under_a_held_read() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"beacon\"\nversion = \"0.1.0\"\n[lib]\npath = \"lib.rs\"\n",
+        )?;
+        fs::write(root.join("Cargo.lock"), "version = 4\n")?;
+        a_change_after_the_known_context_publishes_under_a_held_read(root, "extra", |validation| {
+            fs::write(
+                root.join("lib.rs"),
+                "pub fn beacon() {}\npub fn extra() {}\n",
+            )?;
+            fs::write(
+                root.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"beacon\"\nversion = \"0.1.0\"\n",
+            )?;
+            validation
+                .observe_paths([ProjectPath::new("Cargo.lock")?, ProjectPath::new("lib.rs")?])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// After the context is known, the first file of a language publishes while the
+    /// context read that names its standard library is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_first_file_of_a_language_after_the_known_context_publishes_under_a_held_read()
+    -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        a_change_after_the_known_context_publishes_under_a_held_read(root, "tool", |validation| {
+            fs::write(root.join("tool.py"), "def tool():\n    return 1\n")?;
+            validation.observe_paths([ProjectPath::new("tool.py")?])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// After the context is known, a rescan publishes while the context read it awaits
+    /// is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rescan_after_the_known_context_publishes_under_a_held_read() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        a_change_after_the_known_context_publishes_under_a_held_read(root, "added", |validation| {
+            fs::write(root.join("added.rs"), "pub fn added() {}\n")?;
+            validation.observe_whole_workspace()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// After the context is known, an edit to an index-owned `rift.toml` table leaves the
+    /// rebuild nothing to share: the whole build publishes while the context read it
+    /// awaits is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_build_with_nothing_to_share_after_the_known_context_publishes_under_a_held_read()
+    -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        a_change_after_the_known_context_publishes_under_a_held_read(root, "beacon", |validation| {
+            fs::write(
+                root.join("rift.toml"),
+                "[dependencies]\nresolution = \"static\"\n",
+            )?;
+            validation.observe_whole_workspace()?;
+            Ok(())
+        })
+        .await
     }
 
     /// A supervisor that stops ends the context read through the read's own cancellation

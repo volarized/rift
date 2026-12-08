@@ -43,15 +43,68 @@ struct BuildSystem {
 #[derive(Default, Deserialize)]
 struct Tool {
     pdm: Option<Pdm>,
-    setuptools: Option<Setuptools>,
+    setuptools: Option<BTreeMap<SetuptoolsKey, toml::Value>>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+/// Setuptools options classified by their effect on the captured Python layout.
+#[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "kebab-case")]
+enum SetuptoolsKey {
+    PyModules,
+    Packages,
+    PackageDir,
+    IncludePackageData,
+    ZipSafe,
+    LicenseFiles,
+    Platforms,
+    Provides,
+    Obsoletes,
+    PackageData,
+    ExcludePackageData,
+    DataFiles,
+    ScriptFiles,
+    ExtModules,
+    Cmdclass,
+    Dynamic,
+}
+
+#[derive(Default)]
 struct Setuptools {
-    py_modules: Vec<String>,
+    py_modules: Option<Vec<String>>,
     packages: Option<Vec<String>>,
     package_dir: Option<BTreeMap<String, String>>,
+}
+
+impl Setuptools {
+    fn parse(options: BTreeMap<SetuptoolsKey, toml::Value>) -> Option<Self> {
+        let mut settings = Self::default();
+        for (key, value) in options {
+            match key {
+                SetuptoolsKey::PyModules => settings.py_modules = Some(value.try_into().ok()?),
+                SetuptoolsKey::Packages => settings.packages = Some(value.try_into().ok()?),
+                SetuptoolsKey::PackageDir => settings.package_dir = Some(value.try_into().ok()?),
+                // These options leave the selected Python module paths unchanged.
+                SetuptoolsKey::IncludePackageData | SetuptoolsKey::ZipSafe => {
+                    value.as_bool()?;
+                }
+                SetuptoolsKey::LicenseFiles
+                | SetuptoolsKey::Platforms
+                | SetuptoolsKey::Provides
+                | SetuptoolsKey::Obsoletes => {
+                    let _: Vec<String> = value.try_into().ok()?;
+                }
+                SetuptoolsKey::PackageData
+                | SetuptoolsKey::ExcludePackageData
+                | SetuptoolsKey::DataFiles
+                | SetuptoolsKey::ScriptFiles
+                | SetuptoolsKey::ExtModules
+                | SetuptoolsKey::Cmdclass
+                | SetuptoolsKey::Dynamic => return None,
+            }
+        }
+        // Missing both selections enables automatic discovery, which is not captured here.
+        (settings.py_modules.is_some() || settings.packages.is_some()).then_some(settings)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -76,34 +129,39 @@ struct Config {
     selection: Option<Selection>,
 }
 
-/// Modules a literal Setuptools configuration names under its package directory.
-enum Selection {
-    /// `py-modules`: top-level module files.
-    PyModules(Vec<String>),
-    /// `packages`: package directories and their direct member modules.
-    Packages(Vec<String>),
+/// Modules and packages a literal Setuptools configuration installs together.
+struct Selection {
+    py_modules: Vec<String>,
+    packages: Vec<String>,
+}
+
+enum SelectionWitnessKind {
+    File,
+    Directory,
 }
 
 impl Selection {
-    fn modules(&self) -> &[String] {
-        match self {
-            Self::PyModules(modules) | Self::Packages(modules) => modules,
-        }
+    fn import_root(&self, prefix: Option<ProjectPath>) -> Option<PackageImportRoot> {
+        PackageImportRoot::setuptools(prefix, self.py_modules.clone(), self.packages.clone()).ok()
     }
 
-    const fn origin(&self) -> PackageImportRootOrigin {
-        match self {
-            Self::PyModules(_) => PackageImportRootOrigin::PyModules,
-            Self::Packages(_) => PackageImportRootOrigin::Packages,
-        }
-    }
-
-    /// The path whose observed kind proves one selected module under `root`.
-    fn witness(&self, root: &ProjectPath, module: &str) -> Option<ProjectPath> {
-        match self {
-            Self::PyModules(_) => joined(root, &format!("{module}.py")),
-            Self::Packages(_) => joined(root, &module.replace('.', "/")),
-        }
+    /// Paths whose observed kinds prove the selection under `root`.
+    fn witnesses(&self, root: &ProjectPath) -> Option<Vec<(ProjectPath, SelectionWitnessKind)>> {
+        self.py_modules
+            .iter()
+            .map(|module| {
+                Some((
+                    joined(root, &format!("{module}.py"))?,
+                    SelectionWitnessKind::File,
+                ))
+            })
+            .chain(self.packages.iter().map(|package| {
+                Some((
+                    joined(root, &package.replace('.', "/"))?,
+                    SelectionWitnessKind::Directory,
+                ))
+            }))
+            .collect()
     }
 }
 
@@ -183,30 +241,21 @@ fn config(source: PackageSource<'_>, syntax: SyntaxLimits) -> Option<Config> {
             {
                 return None;
             }
-            let settings = tool.setuptools?;
-            let packages = settings.packages.unwrap_or_default();
-            let selection = match (settings.py_modules.is_empty(), packages.is_empty()) {
-                (_, true) => Selection::PyModules(settings.py_modules),
-                (true, false) => Selection::Packages(packages),
-                (false, false) => return None,
+            let settings = Setuptools::parse(tool.setuptools?)?;
+            let selection = Selection {
+                py_modules: settings.py_modules.unwrap_or_default(),
+                packages: settings.packages.unwrap_or_default(),
             };
             let package_dir = match settings.package_dir {
                 None => None,
                 Some(mut paths) if paths.len() == 1 => Some(paths.remove("")?),
                 Some(_) => return None,
             };
-            let modules = selection.modules();
-            if modules.len() > crate::PACKAGE_IMPORT_ENTRIES_MAX
-                || modules
-                    .iter()
-                    .fold(0_usize, |bytes, module| bytes.saturating_add(module.len()))
-                    > crate::PACKAGE_IMPORT_BYTES_MAX
-            {
-                return None;
-            }
-            PackageImportRoot::new(None, modules.to_vec(), selection.origin()).ok()?;
-            if matches!(selection, Selection::PyModules(_))
-                && modules.iter().any(|module| module.contains('.'))
+            selection.import_root(None)?;
+            if selection
+                .py_modules
+                .iter()
+                .any(|module| module.contains('.'))
             {
                 return None;
             }
@@ -274,8 +323,8 @@ pub(super) fn build_paths(
             joined(&config.parent, "setup.py")?,
             joined(&config.parent, "setup.cfg")?,
         ]);
-        for module in selection.modules() {
-            paths.insert(selection.witness(&root, module)?);
+        for (path, _) in selection.witnesses(&root)? {
+            paths.insert(path);
         }
         return Some(
             paths
@@ -473,24 +522,18 @@ fn captured_modules(
     {
         return None;
     }
-    for module in selection.modules() {
-        let path = selection.witness(&root, module)?;
-        let proven = match selection {
-            Selection::PyModules(_) => {
+    for (path, kind) in selection.witnesses(&root)? {
+        let proven = match kind {
+            SelectionWitnessKind::File => {
                 regular(paths, &path) && files.iter().any(|file| file.path() == &path)
             }
-            Selection::Packages(_) => directory(paths, &path),
+            SelectionWitnessKind::Directory => directory(paths, &path),
         };
         if !proven {
             return None;
         }
     }
-    PackageImportRoot::new(
-        (!root.as_str().is_empty()).then_some(root),
-        selection.modules().to_vec(),
-        selection.origin(),
-    )
-    .ok()
+    selection.import_root((!root.as_str().is_empty()).then_some(root))
 }
 
 /// Establishes import roots from captured build metadata and paths without running a build backend.

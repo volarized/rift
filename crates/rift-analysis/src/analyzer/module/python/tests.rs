@@ -138,7 +138,6 @@ fn unsupported_setuptools_configuration_never_supplies_roots() {
         "dynamic={version={attr='main.version'}}",
         "ext-modules=[]",
         "packages={find={where=['src']}}",
-        "packages=['other']",
         "package-dir={'other'='src'}",
         "package-dir={''='../src'}",
     ] {
@@ -166,6 +165,9 @@ fn unsupported_setuptools_configuration_never_supplies_roots() {
         ),
         SETUPTOOLS.replace("['main','helper']", "['main','main']"),
         SETUPTOOLS.replace("['main','helper']", "['nested.main']"),
+        SETUPTOOLS.replace("py-modules=['main','helper']", "zip-safe=true"),
+        format!("{SETUPTOOLS}include-package-data='yes'\n"),
+        format!("{SETUPTOOLS}license-files=true\n"),
     ] {
         assert!(
             build_paths(
@@ -218,6 +220,160 @@ fn symlink_setuptools_module_never_establishes_root() {
 }
 
 const PACKAGES: &str = "[build-system]\nrequires=['setuptools==80.9.0']\nbuild-backend='setuptools.build_meta'\n[project]\nname='directory-selection'\nversion='1.0.0'\n[tool.setuptools]\npackages=['sample']\npy-modules=[]\n";
+
+#[test]
+fn setuptools_module_shadowing_listed_package_refuses_configuration() {
+    let metadata_path = ProjectPath::new("pyproject.toml").expect("path");
+    for package in ["sample", "sample.sub"] {
+        let text = PACKAGES
+            .replace("py-modules=[]", "py-modules=['sample']")
+            .replace("packages=['sample']", &format!("packages=['{package}']"));
+        assert!(
+            build_paths(
+                PackageSource::new(&metadata_path, &text),
+                &[],
+                SyntaxLimits::DEFAULT
+            )
+            .is_none(),
+            "a top-level module shadows the listed package {package}"
+        );
+    }
+}
+
+#[test]
+fn literal_setuptools_packages_and_modules_are_placed_together() {
+    for prefix in ["", "nested/src/"] {
+        let directory = tempfile::tempdir().expect("directory");
+        let text = PACKAGES.replace("py-modules=[]", "py-modules=['main','helper']");
+        let text = if prefix.is_empty() {
+            text
+        } else {
+            format!("{text}package-dir={{''='src'}}\n")
+        };
+        let metadata_path = ProjectPath::new(if prefix.is_empty() {
+            "pyproject.toml"
+        } else {
+            "nested/pyproject.toml"
+        })
+        .expect("metadata path");
+        write(directory.path(), metadata_path.as_str(), &text);
+        let sources = [
+            "main.py",
+            "helper.py",
+            "sample/__init__.py",
+            "sample/mod.py",
+        ]
+        .map(|path| ProjectPath::new(format!("{prefix}{path}")).expect("path"));
+        for path in &sources {
+            write(directory.path(), path.as_str(), SOURCE);
+        }
+        let metadata = PackageSource::new(&metadata_path, &text);
+        let files = sources
+            .iter()
+            .map(|path| PackageSource::new(path, SOURCE))
+            .collect::<Vec<_>>();
+        let paths = observations(directory.path(), metadata, &files);
+        let owner = rift_protocol::identity::SymbolNamespace::Local;
+        let language = rift_syntax::ShippedLanguage::Python.language();
+        let context = [metadata];
+        let input = ModulePlacementInput::workspace(
+            &owner,
+            &language,
+            &files,
+            &context,
+            &[],
+            (32, 16 * 1024 * 1024, SyntaxLimits::DEFAULT),
+        )
+        .expect("input")
+        .with_build_paths(&paths)
+        .expect("build paths");
+        let roots = import_roots(&input);
+        assert_eq!(roots.len(), 1);
+        for (path, expected) in [
+            ("main.py", Some(&["main"][..])),
+            ("helper.py", Some(&["helper"][..])),
+            ("sample/__init__.py", Some(&["sample"][..])),
+            ("sample/mod.py", Some(&["sample", "mod"][..])),
+            ("sample.py", None),
+            ("main/__init__.py", None),
+            ("main/nested.py", None),
+            ("sample/unlisted/__init__.py", None),
+            ("sample/unlisted/deep.py", None),
+            ("unlisted.py", None),
+        ] {
+            assert_eq!(
+                super::super::python_module(&format!("{prefix}{path}"), &roots),
+                expected.map(|parts| parts.iter().map(|part| (*part).to_owned()).collect()),
+                "{path}"
+            );
+        }
+        for missing in ["main.py", "helper.py", "sample"] {
+            let mut incomplete = paths.clone();
+            incomplete.remove(&ObservationPath(format!("{prefix}{missing}")));
+            assert!(
+                captured_root(metadata, &files, SyntaxLimits::DEFAULT, &incomplete).is_none(),
+                "{missing}"
+            );
+        }
+        assert!(captured_root(metadata, &files[1..], SyntaxLimits::DEFAULT, &paths).is_none());
+    }
+}
+
+#[test]
+fn literal_setuptools_packages_without_py_modules_are_placed() {
+    assert_setuptools_packages_configuration_is_placed(&PACKAGES.replace("py-modules=[]\n", ""));
+}
+
+#[test]
+fn literal_setuptools_packages_with_metadata_keys_are_placed() {
+    for fields in [
+        "include-package-data=true\nzip-safe=false\n",
+        "include-package-data=false\nzip-safe=true\n",
+        "license-files=['LICENSE*']\nplatforms=['any']\nprovides=['sample']\nobsoletes=['old_sample']\n",
+    ] {
+        assert_setuptools_packages_configuration_is_placed(&format!("{PACKAGES}{fields}"));
+    }
+}
+
+fn assert_setuptools_packages_configuration_is_placed(text: &str) {
+    let directory = tempfile::tempdir().expect("directory");
+    write(directory.path(), "pyproject.toml", text);
+    write(directory.path(), "sample/mod.py", SOURCE);
+    let metadata_path = ProjectPath::new("pyproject.toml").expect("path");
+    let member = ProjectPath::new("sample/mod.py").expect("path");
+    let metadata = PackageSource::new(&metadata_path, text);
+    let files = [PackageSource::new(&member, SOURCE)];
+    let paths = observations(directory.path(), metadata, &files);
+    let root =
+        captured_root(metadata, &files, SyntaxLimits::DEFAULT, &paths).expect("packages selection");
+    assert_eq!(
+        super::super::python_module(member.as_str(), &[root]),
+        Some(vec!["sample".to_owned(), "mod".to_owned()])
+    );
+}
+
+#[test]
+fn unmodeled_setuptools_file_keys_and_unknown_keys_stay_unresolved() {
+    let metadata_path = ProjectPath::new("pyproject.toml").expect("path");
+    for field in [
+        "package-data={sample=['*.py']}",
+        "exclude-package-data={sample=['*.py']}",
+        "data-files={'sample'=['other.py']}",
+        "script-files=['script.py']",
+        "unknown-option=true",
+    ] {
+        let text = format!("{PACKAGES}{field}\n");
+        assert!(
+            build_paths(
+                PackageSource::new(&metadata_path, &text),
+                &[],
+                SyntaxLimits::DEFAULT
+            )
+            .is_none(),
+            "{field}"
+        );
+    }
+}
 
 #[test]
 fn literal_setuptools_packages_place_listed_directories_and_direct_members() {

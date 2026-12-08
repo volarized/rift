@@ -192,11 +192,45 @@ impl ReadService {
         Self::build_with_owner(build, rift_protocol::identity::SymbolNamespace::Local)
     }
 
-    /// Builds a current-tree snapshot under one fixed local owner.
+    /// Builds a current-tree snapshot under one fixed local owner, then reads its
+    /// dependency context as the context reader of a served workspace does and shares
+    /// the built index with it. A served workspace builds with
+    /// [`Self::build_awaiting_context`] and reads the context off the build path.
     ///
     /// # Errors
     /// Returns [`RiftError`] for invalid owner, configuration, root, bounds, or cancellation.
     pub fn build_with_owner(
+        build: ReadServiceBuild<'_>,
+        owner: rift_protocol::identity::SymbolNamespace,
+    ) -> Result<Self, RiftError> {
+        let (root, cancelled) = (build.root, build.cancelled);
+        let awaiting = Self::built(build, owner)?;
+        let context = Self::dependency_context_for_policy(
+            root,
+            awaiting.filesystem_policy("read the dependency context")?,
+            &awaiting.dependency_configuration,
+            cancelled,
+        )?;
+        Ok(awaiting.with_dependency_context(Arc::new(context)))
+    }
+
+    /// Builds one current-tree snapshot that awaits its dependency context: no manifest
+    /// is read and no version probe runs, so a probe that hangs holds no build. The
+    /// snapshot holds the empty context until a later one shares its index with the
+    /// context read for it; see [`Self::with_dependency_context`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when configuration or root cannot be indexed within bounds,
+    /// or when indexing is cancelled.
+    pub fn build_awaiting_context(build: ReadServiceBuild<'_>) -> Result<Self, RiftError> {
+        Self::built(build, rift_protocol::identity::SymbolNamespace::Local)
+    }
+
+    /// Builds a current-tree snapshot that awaits its dependency context with the empty
+    /// one. No build reads a context: [`Self::dependency_context_for_policy`] is the one
+    /// read, and [`Self::with_dependency_context`] shares the index with its answer.
+    fn built(
         build: ReadServiceBuild<'_>,
         owner: rift_protocol::identity::SymbolNamespace,
     ) -> Result<Self, RiftError> {
@@ -245,12 +279,6 @@ impl ReadService {
                 span.record("outcome", "error");
             })?;
             let revisions = captured_revisions(&index);
-            let context = Arc::new(resolved_context(
-                root,
-                &source_policy,
-                &dependencies,
-                cancelled,
-            )?);
             span.record("files_count", index.file_count());
             span.record("text_files_count", index.text_file_count());
             span.record("left_out_count", index.left_out_file_count());
@@ -262,8 +290,8 @@ impl ReadService {
                 revision: None,
                 history,
                 source_policy: Some(Arc::new(source_policy)),
-                context,
-                awaited_context: None,
+                context: Arc::new(DependencyContext::default()),
+                awaited_context: Some(AwaitedContextRead::fresh()),
                 dependency_configuration: dependencies,
                 stored_history: OnceLock::new(),
             })
@@ -595,9 +623,9 @@ impl ReadService {
     /// this snapshot already parsed.
     ///
     /// The source policy is compiled again, so a rewritten ignore file decides what is
-    /// visible, and the dependency context is read again from the manifests and lockfiles
-    /// that policy makes visible. The language entries, bounds, text selection, history, and
-    /// dependency configuration carry over, which is why a caller rescans only while the
+    /// visible. The snapshot awaits a new read of the dependency context, which runs off
+    /// this path, and serves the context it holds meanwhile. The language entries, bounds,
+    /// text selection, history, and dependency configuration carry over, which is why a caller rescans only while the
     /// index-owned configuration is unchanged.
     ///
     /// # Errors
@@ -655,23 +683,11 @@ impl ReadService {
                 span.record("outcome", "error");
             })?;
             let revisions = captured_revisions(&index);
-            // A snapshot that awaits its context keeps awaiting one: the read under way
-            // owns the version probes, and one that hangs must hold no rescan. A rescan
-            // may move any input, so it awaits a read of its own.
-            let awaited_context = self
-                .awaited_context
-                .as_ref()
-                .map(|_| AwaitedContextRead::fresh());
-            let context = if awaited_context.is_some() {
-                Arc::clone(&self.context)
-            } else {
-                Arc::new(resolved_context(
-                    root,
-                    &source_policy,
-                    &self.dependency_configuration,
-                    cancelled,
-                )?)
-            };
+            // A rescan may move any input of the context, so the snapshot awaits a read
+            // of its own and serves the context it holds meanwhile. The read runs off
+            // this path: a version probe that hangs must hold no rescan.
+            let awaited_context = Some(AwaitedContextRead::fresh());
+            let context = Arc::clone(&self.context);
             span.record("files_count", index.file_count());
             span.record("tree_revision", revisions.wire_tree_revision());
             span.record("outcome", "ok");
@@ -733,14 +749,8 @@ impl ReadService {
                     span.record("outcome", "error");
                 })?;
             let revisions = captured_revisions(&index);
-            let context = self.context_after(source_policy, changes, &index, cancelled)?;
-            let awaited_context = self.awaited_context.as_ref().map(|awaited| {
-                if self.awaits_unchanged_context(source_policy, changes, &index) {
-                    awaited.clone()
-                } else {
-                    AwaitedContextRead::fresh()
-                }
-            });
+            let awaited_context = self.awaited_context_after(source_policy, changes, &index);
+            let context = Arc::clone(&self.context);
             span.record("files_count", index.file_count());
             span.record("tree_revision", revisions.wire_tree_revision());
             span.record("outcome", "ok");
@@ -758,35 +768,32 @@ impl ReadService {
         })
     }
 
-    /// The dependency context an incremental rebuild over `changes` carries: the standing
-    /// one while no changed path is one of its inputs or a manifest a resolver claims, no
-    /// change adds a language's first visible path or removes its last, and no project
-    /// environment it listed lists differently now; a fresh read otherwise. Reading it
-    /// costs one pass over the workspace's manifests and lockfiles, so a rebuild that
-    /// touches none of them keeps what it holds.
+    /// The context read an incremental rebuild over `changes` awaits, or `None` when the
+    /// context this snapshot holds answers for the rebuilt one too.
     ///
-    /// A snapshot that awaits its context keeps awaiting it whatever changed: the read
-    /// under way owns the version probes, and one that hangs must hold no rebuild.
+    /// No rebuild reads the context: the read costs one pass over the workspace's
+    /// manifests and lockfiles and may run version probes, and one that hangs must hold
+    /// no rebuild. A known context stays known while it outlives the change (see
+    /// [`Self::dependency_context_outlives`]); otherwise the rebuilt snapshot awaits a
+    /// new read and serves the context it holds meanwhile. A snapshot that awaits a read
+    /// keeps that read while the change leaves the context as it was, and awaits a new
+    /// one otherwise.
     ///
     /// `index` is the rebuilt index: a removed path's language counts as gone only when
     /// no file it still holds is of that language.
-    fn context_after(
+    fn awaited_context_after(
         &self,
         source_policy: &WorkspaceSourcePolicy,
         changes: &PathChanges,
         index: &WorkspaceIndex,
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<Arc<DependencyContext>, RiftError> {
-        if self.awaited_context.is_some() || self.dependency_context_outlives(changes, index) {
-            return Ok(Arc::clone(&self.context));
+    ) -> Option<AwaitedContextRead> {
+        match &self.awaited_context {
+            Some(awaited) if self.awaits_unchanged_context(source_policy, changes, index) => {
+                Some(awaited.clone())
+            }
+            None if self.dependency_context_outlives(changes, index) => None,
+            Some(_) | None => Some(AwaitedContextRead::fresh()),
         }
-        let context = resolved_context(
-            self.index.root(),
-            source_policy,
-            &self.dependency_configuration,
-            cancelled,
-        )?;
-        Ok(Arc::new(context))
     }
 
     /// Whether this snapshot's dependency context still answers for the snapshot
@@ -815,19 +822,21 @@ impl ReadService {
     }
 
     /// Whether the dependency context listed a project environment, so
-    /// [`Self::project_environment_moved`] has one to observe.
+    /// [`Self::project_environment_moved`] has one to observe. A snapshot that awaits
+    /// its context observes none: the read under way lists the environment.
     #[must_use]
     pub fn observes_project_environment(&self) -> bool {
-        self.context.observes_project_environment()
+        self.awaited_context.is_none() && self.context.observes_project_environment()
     }
 
     /// Whether a project environment the dependency context listed lists differently now:
     /// a distribution `uv sync` installed, removed, or upgraded while the lockfile stood
     /// still. The environment sits outside every visible path, so no changed path reports
-    /// it, and a context that listed no environment answers `false` without a read.
+    /// it, and a context that listed no environment answers `false` without a read. So
+    /// does a snapshot that awaits its context: the read under way lists the environment.
     #[must_use]
     pub fn project_environment_moved(&self) -> bool {
-        self.context.observes_project_environment()
+        self.observes_project_environment()
             && self.context.project_environment_moved(
                 &mut crate::dependency::FilesystemInputs::new(
                     crate::dependency::ResolutionPolicy::from(&self.dependency_configuration),
@@ -2407,6 +2416,18 @@ pub(crate) mod tests {
             },
         )
     }
+    /// The snapshot the context reader makes of `pending`: the same index with the
+    /// dependency context read for it. No rebuild reads the context itself.
+    fn with_read_context(pending: &ReadService) -> TestResult<ReadService> {
+        let context = ReadService::dependency_context_for_policy(
+            pending.index.root(),
+            pending.filesystem_policy("read the dependency context")?,
+            &pending.dependency_configuration,
+            &|| false,
+        )?;
+        Ok(pending.with_dependency_context(Arc::new(context)))
+    }
+
     #[test]
     fn the_context_is_reread_only_when_one_of_its_inputs_changes() -> TestResult {
         let directory = TempDir::new()?;
@@ -2435,18 +2456,16 @@ pub(crate) mod tests {
         };
 
         let policy = service.filesystem_policy("read the dependency context")?;
-        let kept =
-            service.context_after(policy, &changed("src/lib.rs"), &service.index, &|| false)?;
-        let reread =
-            service.context_after(policy, &changed("Cargo.toml"), &service.index, &|| false)?;
+        let kept = service.awaited_context_after(policy, &changed("src/lib.rs"), &service.index);
+        let reread = service.awaited_context_after(policy, &changed("Cargo.toml"), &service.index);
 
         assert!(
-            std::sync::Arc::ptr_eq(&kept, &service.context),
+            kept.is_none(),
             "a change outside the context's inputs keeps the standing context"
         );
         assert!(
-            !std::sync::Arc::ptr_eq(&reread, &service.context),
-            "a manifest change reads the context again"
+            reread.is_some(),
+            "a manifest change awaits a new read of the context"
         );
         Ok(())
     }
@@ -2489,9 +2508,15 @@ pub(crate) mod tests {
             &digests(&[]),
             &digests(&[("tool.py", tool)]),
         ))?;
+        assert_eq!(
+            gained.dependency_context_state(),
+            DependencyContextState::Pending,
+            "the first Python path awaits a new read of the context"
+        );
+        let gained = with_read_context(&gained)?;
         assert!(
-            !std::sync::Arc::ptr_eq(&gained.context, &service.context) && python(&gained),
-            "the first Python path reads the context again and names `stdlib/python`"
+            python(&gained),
+            "the context read for the first Python path names `stdlib/python`"
         );
 
         fs::remove_file(directory.path().join("src/extra.rs"))?;
@@ -2509,9 +2534,14 @@ pub(crate) mod tests {
             &digests(&[("tool.py", tool)]),
             &digests(&[]),
         ))?;
+        assert_eq!(
+            lost.dependency_context_state(),
+            DependencyContextState::Pending,
+            "removing the last Python path awaits a new read of the context"
+        );
         assert!(
-            !std::sync::Arc::ptr_eq(&lost.context, &kept.context) && !python(&lost),
-            "removing the last Python path reads the context again without it"
+            !python(&with_read_context(&lost)?),
+            "the context read after the last Python path went names no Python library"
         );
         Ok(())
     }
@@ -3835,13 +3865,14 @@ pub(crate) mod tests {
                 &digests(&[(input, before)]),
                 &digests(&[(input, after)]),
             ))?;
-            assert!(
-                !Arc::ptr_eq(&rebuilt.context, &unavailable.context),
-                "an edit to {input} reads the unavailable context again"
-            );
             assert_eq!(
                 rebuilt.dependency_context_state(),
-                DependencyContextState::Known
+                DependencyContextState::Pending,
+                "an edit to {input} awaits a new read of the unavailable context"
+            );
+            assert!(
+                !Arc::ptr_eq(&with_read_context(&rebuilt)?.context, &unavailable.context),
+                "the read after an edit to {input} replaces the unavailable context"
             );
         }
         Ok(())

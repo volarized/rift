@@ -638,7 +638,14 @@ fn decisions(
         let configuration = if project == root {
             primary
         } else {
-            nested = crate::load_configuration(&project)?;
+            let written = written_project(root, primary, registered, &project);
+            nested = crate::load_configuration_within(
+                crate::ProjectOrigin {
+                    workspace: root,
+                    written: &written,
+                },
+                &project,
+            )?;
             &nested
         };
         if configuration
@@ -828,6 +835,31 @@ fn configured(configuration: &WorkspaceConfiguration, language: &str) -> bool {
         .languages
         .get(language)
         .is_some_and(|entry| entry.lsp.is_some())
+}
+
+/// The project folder as the primary configuration writes it: below a saved `[projects]`
+/// registration it starts with that registration's text, else it is the folder's name below
+/// the primary root.
+fn written_project(
+    root: &Path,
+    primary: &WorkspaceConfiguration,
+    registered: &BTreeMap<String, PathBuf>,
+    project: &Path,
+) -> String {
+    registered
+        .iter()
+        .filter(|(name, _)| !name.starts_with('#'))
+        .find_map(|(name, path)| {
+            let below = project.strip_prefix(path).ok()?;
+            let saved = primary.projects.get(name)?;
+            let below = slash(below);
+            Some(if below == "." {
+                saved.clone()
+            } else {
+                format!("{}/{below}", saved.trim_end_matches('/'))
+            })
+        })
+        .unwrap_or_else(|| project_name(root, project))
 }
 
 fn project_name(root: &Path, project: &Path) -> String {

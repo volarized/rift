@@ -17,6 +17,8 @@ mod tests;
 #[derive(Debug, Default)]
 pub(super) struct Registrations {
     roots: BTreeMap<String, PathBuf>,
+    /// Each registered project's folder as its registration writes it.
+    written: BTreeMap<String, String>,
     primary: Option<PathBuf>,
     refused: BTreeMap<String, RiftError>,
 }
@@ -33,6 +35,7 @@ impl Registrations {
             invalid("", &format!("primary root could not be resolved: {error}"))
         })?;
         let mut roots = BTreeMap::new();
+        let mut written = BTreeMap::new();
         let mut names = BTreeMap::new();
         for (name, path) in merged.0 {
             let saved_path = saved.get(&name);
@@ -47,6 +50,7 @@ impl Registrations {
                     return Err(invalid(&name, detail));
                 }
             }
+            written.insert(name.clone(), path);
             let path = resolved;
             if let Some(first) = names.insert(path.clone(), name.clone()) {
                 return Err(errors::core::configuration_invalid()
@@ -60,6 +64,7 @@ impl Registrations {
         }
         Ok(Self {
             roots,
+            written,
             primary: Some(primary),
             refused: BTreeMap::new(),
         })
@@ -81,7 +86,7 @@ impl Registrations {
         configuration: &rift_protocol::configuration::WorkspaceConfiguration,
     ) -> Result<Self, RiftError> {
         let primary_profiles = rift_server::profile_roots(root, configuration)?;
-        let project_profiles = self.project_profiles()?;
+        let project_profiles = self.project_profiles(root)?;
         let project_paths: Vec<&PathBuf> = self
             .roots
             .values()
@@ -106,10 +111,17 @@ impl Registrations {
 
     /// Each registered project's own profiles as backend key, profile name, and root. A registered
     /// project whose configuration is refused contributes none and keeps its refusal.
-    fn project_profiles(&mut self) -> Result<Vec<(String, String, PathBuf)>, RiftError> {
+    fn project_profiles(
+        &mut self,
+        root: &Path,
+    ) -> Result<Vec<(String, String, PathBuf)>, RiftError> {
         let mut profiles = Vec::new();
         for (project, project_root) in &self.roots {
-            let roots = match project_profile_roots(project_root) {
+            let origin = rift_server::ProjectOrigin {
+                workspace: root,
+                written: self.written.get(project).map_or("", String::as_str),
+            };
+            let roots = match project_profile_roots(origin, project_root) {
                 Ok(roots) => roots,
                 Err(error) => {
                     self.refused.insert(project.clone(), error);
@@ -152,6 +164,15 @@ impl Registrations {
 
     pub(super) fn root(&self, name: &str) -> Option<&Path> {
         self.roots.get(name).map(PathBuf::as_path)
+    }
+
+    /// How this workspace names the registered project `name`'s files; `None` for a profile.
+    pub(super) fn naming(&self, name: &str) -> Option<ProjectNaming> {
+        Some(ProjectNaming {
+            workspace: self.primary.clone()?,
+            written: self.written.get(name)?.clone(),
+            root: self.roots.get(name)?.clone(),
+        })
     }
 
     pub(super) fn names(&self) -> impl Iterator<Item = &str> {
@@ -204,6 +225,33 @@ impl Registrations {
     }
 }
 
+/// One registered project as the workspace sees it: the workspace root, the project folder as
+/// its registration writes it, and the project's canonical root.
+///
+/// The project's own server is one process per root, shared by every workspace that registers
+/// that root, so it names its refused `rift.toml` relative to the project. The proxy names it
+/// as this workspace does.
+#[derive(Debug)]
+pub(super) struct ProjectNaming {
+    workspace: PathBuf,
+    written: String,
+    root: PathBuf,
+}
+
+impl ProjectNaming {
+    /// The project's current configuration refusal with its file named as the workspace sees
+    /// it, when it has the registered `identity` the project's server refused with; `None`
+    /// when the configuration is accepted or refused otherwise.
+    pub(super) fn refusal(&self, identity: &str) -> Option<RiftError> {
+        let origin = rift_server::ProjectOrigin {
+            workspace: &self.workspace,
+            written: &self.written,
+        };
+        let error = rift_server::load_configuration_within(origin, &self.root).err()?;
+        (error.slug().as_str() == identity).then_some(error)
+    }
+}
+
 /// The first primary profile whose root contains, or lies inside, another registered root.
 fn overlapping_profile(primary: &BTreeMap<String, PathBuf>, others: &[&PathBuf]) -> Option<String> {
     primary.iter().find_map(|(name, profile)| {
@@ -216,8 +264,11 @@ fn overlapping_profile(primary: &BTreeMap<String, PathBuf>, others: &[&PathBuf])
 
 /// The profile roots a registered project's own server serves, or that project's
 /// configuration refusal.
-fn project_profile_roots(project_root: &Path) -> Result<BTreeMap<String, PathBuf>, RiftError> {
-    let configuration = rift_server::load_configuration(project_root)?;
+fn project_profile_roots(
+    origin: rift_server::ProjectOrigin<'_>,
+    project_root: &Path,
+) -> Result<BTreeMap<String, PathBuf>, RiftError> {
+    let configuration = rift_server::load_configuration_within(origin, project_root)?;
     rift_server::profile_roots(project_root, &configuration)
 }
 

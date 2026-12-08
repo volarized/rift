@@ -9,7 +9,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
-use rift_core::acceptance::{ConfigurationEnvironment, accept_configuration};
+use rift_core::acceptance::{ConfigurationEnvironment, accept_configuration_naming};
 use rift_core::constants::WORKSPACE_CONFIGURATION_FILE;
 use rift_core::line::{LineEnding, lines_inclusive};
 use rift_error::{RiftError, errors};
@@ -277,12 +277,12 @@ pub(super) fn run(
         property,
         value,
         user,
-        path,
+        path: folder,
     } = command
     else {
         unreachable!("recommendation commands return before configuration writes")
     };
-    let project = path.as_ref().map(|path| root.join(path));
+    let project = folder.as_ref().map(|folder| root.join(folder));
     if let Some(project) = &project
         && !project.is_dir()
     {
@@ -305,28 +305,53 @@ pub(super) fn run(
         root.join(WORKSPACE_CONFIGURATION_FILE)
     };
     let (keys, value) = property::resolve(&path, property, value, *user)?;
-    set(&path, &keys, value, (!*user).then_some(root))?;
+    let file = written_file(folder.as_deref());
+    let target = if *user {
+        Target::User
+    } else {
+        Target::Project { root, file: &file }
+    };
+    set(&path, &keys, value, target)?;
     Ok(ConfigOutcome::Written(path))
+}
+
+/// How a refusal names the project file `rift config set` writes: below the `--path` folder as
+/// given, or the root's own file.
+fn written_file(path: Option<&Path>) -> String {
+    path.map_or_else(
+        || WORKSPACE_CONFIGURATION_FILE.to_owned(),
+        |path| {
+            let folder = path
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("{folder}/{WORKSPACE_CONFIGURATION_FILE}")
+        },
+    )
+}
+
+/// The file one write edits and the load the written file must pass.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    /// The user file, named `~/.rift/config.toml`.
+    User,
+    /// The root file of the project at `root`, named `file`.
+    Project { root: &'a Path, file: &'a str },
 }
 
 pub(super) fn invalid(path: &Path, field: &str, detail: &str) -> RiftError {
     errors::core::configuration_invalid()
-        .file(path.display().to_string())
+        .file(rift_server::home_relative(path))
         .field(field)
         .detail(detail)
         .error()
 }
 
-/// Writes `value` at `keys`; `project` names the root whose load the written file must pass,
-/// absent for the user file.
-fn set(
-    path: &Path,
-    keys: &[String],
-    value: Value,
-    project: Option<&Path>,
-) -> Result<(), RiftError> {
+/// Writes `value` at `keys`; `target` names the load the written file must pass.
+fn set(path: &Path, keys: &[String], value: Value, target: Target<'_>) -> Result<(), RiftError> {
     let raw = read(path).map_err(|source| write_failure(path, source))?;
-    let rendered = edit(path, &raw, keys, value, project)?;
+    let rendered = edit(path, &raw, keys, value, target)?;
     persist(path, &rendered).map_err(|source| write_failure(path, source))
 }
 
@@ -368,13 +393,13 @@ fn persist(path: &Path, rendered: &str) -> std::io::Result<()> {
 }
 
 /// `raw` with the property at `keys` set to `value`, accepted as a whole configuration: as the
-/// root file of `project` exactly as loading accepts it, or as the user file.
+/// root file of a project exactly as loading accepts it, or as the user file.
 fn edit(
     path: &Path,
     raw: &str,
     keys: &[String],
     value: Value,
-    project: Option<&Path>,
+    target: Target<'_>,
 ) -> Result<String, RiftError> {
     let property = keys.join(".");
     if raw.len() as u64 > CONFIGURATION_FILE_BYTES_MAX {
@@ -398,11 +423,13 @@ fn edit(
             "configuration exceeds the file byte limit",
         ));
     }
-    match project {
-        Some(root) => rift_server::accept_root_document(root, &rendered)?,
-        None => accept_configuration::<WorkspaceConfiguration>(
+    match target {
+        Target::Project { root, file } => rift_server::accept_root_document(root, file, &rendered)?,
+        Target::User => accept_configuration_naming::<WorkspaceConfiguration>(
+            &format!("~/{}", rift_mcp::telemetry::USER_CONFIGURATION_FILE),
             Some(&rendered),
             &ConfigurationEnvironment::default(),
+            &[],
         )?
         .configuration()
         .validate()
@@ -471,7 +498,7 @@ mod tests {
             raw,
             &keys(),
             Value::from(disabled),
-            None,
+            Target::User,
         )
     }
 
@@ -486,7 +513,7 @@ mod tests {
     }
 
     fn set_disabled(path: &Path, disabled: bool) -> Result<(), RiftError> {
-        set(path, &keys(), Value::from(disabled), None)
+        set(path, &keys(), Value::from(disabled), Target::User)
     }
 
     #[test]
@@ -506,6 +533,52 @@ mod tests {
         for home in [None, Some(Path::new(""))] {
             assert!(run(&disable(true), root.path(), home).is_err());
         }
+        Ok(())
+    }
+
+    fn refused_location(error: &RiftError) -> Option<String> {
+        error
+            .context()
+            .find(|(key, _)| *key == "location")
+            .map(|(_, value)| value)
+    }
+
+    const UNKNOWN_TABLE: &str = "[search.vector]\ndisabled = false\n";
+
+    /// A refused user file is named by its place below the home folder.
+    #[test]
+    fn test_a_refused_user_file_names_it_below_home() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        fs::create_dir(home.path().join(".rift"))?;
+        fs::write(home.path().join(".rift/config.toml"), UNKNOWN_TABLE)?;
+        let error = run(&disable(true), root.path(), Some(home.path()))
+            .expect_err("the unknown table is refused");
+        assert_eq!(
+            refused_location(&error).as_deref(),
+            Some("~/.rift/config.toml:1:9")
+        );
+        Ok(())
+    }
+
+    /// A refused `--path` file is named below the folder as given.
+    #[test]
+    fn test_a_refused_path_file_names_it_below_its_folder() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("sub"))?;
+        fs::write(root.path().join("sub/rift.toml"), UNKNOWN_TABLE)?;
+        let command = ConfigCommand::Set {
+            property: "telemetry.disabled".to_owned(),
+            value: "true".to_owned(),
+            user: false,
+            path: Some(PathBuf::from("sub")),
+        };
+        let error = run(&command, root.path(), None).expect_err("the unknown table is refused");
+        assert_eq!(
+            refused_location(&error).as_deref(),
+            Some("sub/rift.toml:1:9")
+        );
         Ok(())
     }
 
@@ -605,7 +678,7 @@ mod tests {
         let value = "{ package_manager = 'cargo' }"
             .parse::<Value>()
             .expect("inline table");
-        let rendered = edit(Path::new("rift.toml"), raw, &keys, value, None)?;
+        let rendered = edit(Path::new("rift.toml"), raw, &keys, value, Target::User)?;
         assert!(
             rendered.starts_with("[source]\nrespect_gitignore = false # source\n"),
             "{rendered}"

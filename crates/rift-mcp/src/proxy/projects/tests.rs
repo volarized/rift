@@ -414,6 +414,7 @@ fn profile_key_already_registered_is_refused_instead_of_replaced() -> TestResult
                 directory.path().join("outside").canonicalize()?,
             ),
         ]),
+        written: BTreeMap::from([("api".to_owned(), "../api".to_owned())]),
         primary: Some(primary.canonicalize()?),
         refused: BTreeMap::new(),
     };
@@ -536,6 +537,30 @@ fn cli_registrations_the_primary_also_serves_are_refused_unless_saved() -> TestR
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn refused_project_configuration_names_its_file_as_the_registration_writes_it() -> TestResult {
+    let (_directory, primary, api) = project_fixture("[search.vector]\ndisabled = false\n")?;
+    let inner = primary.join("app");
+    std::fs::create_dir_all(inner.join(".git"))?;
+    std::fs::write(inner.join("rift.toml"), "[search]\nresults = false\n")?;
+    let configuration = saved(&[("api", "../api"), ("app", "app")]);
+    let accepted = Registrations::accept(&primary, &configuration.projects, &[], None)?
+        .with_profiles(&primary, &configuration)?;
+    assert!(api.join("rift.toml").exists());
+    for (scope, location) in [
+        ("api:guide", "../api/rift.toml:1:9"),
+        ("app:guide", "app/rift.toml:2:11"),
+    ] {
+        let refusal = accepted.refusal(scope, "search", "scope");
+        assert_eq!(
+            evidence(&refusal).get("location").map(String::as_str),
+            Some(location),
+            "{refusal}"
+        );
     }
     Ok(())
 }

@@ -28,9 +28,24 @@ pub(super) fn recommend(root: &Path) -> Result<Recommendations, RiftError> {
     let mut inputs = LspRecommendationInputs::new(&root, configuration.clone())?;
     include_project(&mut inputs, &root, &configuration)?;
     // Only the primary document registers projects; their own registrations are not followed.
-    let registrations: Vec<_> = inputs.registered_projects().values().cloned().collect();
-    for project in registrations {
-        let configuration = rift_server::load_configuration(&project)?;
+    let registrations: Vec<_> = inputs
+        .registered_projects()
+        .iter()
+        .map(|(name, project)| (name.clone(), project.clone()))
+        .collect();
+    for (name, project) in registrations {
+        // A profile lies below the root, so only a saved registration's text can name it.
+        let written = configuration
+            .projects
+            .get(&name)
+            .map_or_else(|| rift_server::home_relative(&project), Clone::clone);
+        let configuration = rift_server::load_configuration_within(
+            rift_server::ProjectOrigin {
+                workspace: &root,
+                written: &written,
+            },
+            &project,
+        )?;
         include_project(&mut inputs, &project, &configuration)?;
     }
     let items = inputs.finish()?;
@@ -718,6 +733,57 @@ mod tests {
                 .languages
                 .is_empty()
         );
+        Ok(())
+    }
+
+    fn refused_location(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
+        let error = recommend(root).expect_err("the nested configuration is refused");
+        assert_eq!(
+            error.slug(),
+            rift_error::errors::core::configuration_malformed::SLUG
+        );
+        Ok(error
+            .context()
+            .find(|(key, _)| *key == "location")
+            .map(|(_, value)| value)
+            .ok_or("refusal without location")?)
+    }
+
+    /// A refused nested `rift.toml` is named by its path below the workspace root.
+    #[test]
+    fn test_a_refused_nested_configuration_names_its_file() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = tempfile::tempdir()?;
+        std::fs::write(
+            root.path().join("rift.toml"),
+            "[telemetry]\ndisabled = true\n",
+        )?;
+        let nested = root.path().join("tools/site");
+        std::fs::create_dir_all(&nested)?;
+        std::fs::write(nested.join("package.json"), "{}")?;
+        std::fs::write(nested.join("main.ts"), "export const main = 1;")?;
+        std::fs::write(
+            nested.join("rift.toml"),
+            "[telemetry]\ndisabled = true\n\n[search.vector]\ndisabled = false\n",
+        )?;
+        assert_eq!(refused_location(root.path())?, "tools/site/rift.toml:4:9");
+        Ok(())
+    }
+
+    /// A refused registered project's `rift.toml` is named by its path below the
+    /// workspace root.
+    #[test]
+    fn test_a_refused_registered_configuration_names_its_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let registered = root.path().join("app");
+        std::fs::create_dir_all(registered.join(".git"))?;
+        std::fs::write(registered.join("rift.toml"), "[search]\nresults = false\n")?;
+        std::fs::write(
+            root.path().join("rift.toml"),
+            "[projects]\napp = 'app'\n[source]\nexclude = ['app/**']\n",
+        )?;
+        assert_eq!(refused_location(root.path())?, "app/rift.toml:2:11");
         Ok(())
     }
 }
