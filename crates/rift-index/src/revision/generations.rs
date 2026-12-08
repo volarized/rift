@@ -140,11 +140,13 @@ impl WorkspaceIndex {
     }
 
     /// Derives lexical rows for retained commit file versions that hold none and that
-    /// the served generation does not serve, then marks each commit ready once, so a later
-    /// pass does not scan it again. Runs after the checkout publication, so a branch switch
-    /// never pays for it. Each batch of at most 4 MiB of source
-    /// commits on its own, so the writer lock is held for one batch at a time. Rows are
-    /// derived on `pool` when given. Answers the commits visited and the paths filled.
+    /// the served generation does not serve. Each pass reads the unfilled versions of every
+    /// retained commit again, so a version the served tree held at an earlier pass is
+    /// filled once it leaves that tree. The versions are compared by path and the source
+    /// key the commit stored; no text is read for them. Runs after the checkout
+    /// publication, so a branch switch never pays for it. Each batch of at most 4 MiB of
+    /// source commits on its own, so the writer lock is held for one batch at a time. Rows
+    /// are derived on `pool` when given. Answers the commits and the paths that took rows.
     ///
     /// # Errors
     /// Returns a storage or cancellation error. Batches written before it stay written.
@@ -159,18 +161,25 @@ impl WorkspaceIndex {
             return Ok(fill);
         };
         let live = view.served_keys(served.id)?;
-        for generation in view.unfilled_commit_generations()? {
+        let mut commits = BTreeMap::<i64, Vec<(String, usize)>>::new();
+        let mut order = Vec::new();
+        for version in view.unfilled_versions()? {
+            if live.contains(&(version.path.clone(), version.source)) {
+                continue;
+            }
+            let paths = commits.entry(version.generation).or_insert_with(|| {
+                order.push(version.generation);
+                Vec::new()
+            });
+            paths.push((version.path, version.bytes));
+        }
+        for generation in order {
             check_cancelled(cancelled)?;
-            let versions = view
-                .unfilled_versions(generation)?
-                .into_iter()
-                .filter(|(path, digest, _)| !live.contains(&(path.clone(), *digest)))
-                .collect::<Vec<_>>();
-            fill.commits += 1;
+            let versions = commits.remove(&generation).unwrap_or_default();
             let mut batches = Vec::new();
             let mut batch = Vec::new();
             let mut bytes = 0usize;
-            for (path, _, length) in versions {
+            for (path, length) in versions {
                 if !batch.is_empty() && bytes.saturating_add(length) > HISTORY_FILL_BATCH_BYTES {
                     batches.push(std::mem::take(&mut batch));
                     bytes = 0;
@@ -179,13 +188,15 @@ impl WorkspaceIndex {
                 batch.push(path);
             }
             batches.push(batch);
-            let count = batches.len();
-            for (index, paths) in batches.into_iter().enumerate() {
+            let mut filled = 0;
+            for paths in batches {
                 check_cancelled(cancelled)?;
                 let rows = self.history_rows(view, generation, &paths, (unit_bytes_max, pool))?;
                 check_cancelled(cancelled)?;
-                fill.paths += view.fill_history(generation, &rows, index + 1 == count)?;
+                filled += view.fill_history(generation, &rows)?;
             }
+            fill.commits += usize::from(filled > 0);
+            fill.paths += filled;
         }
         Ok(fill)
     }
@@ -307,7 +318,7 @@ pub(crate) const HISTORY_FILL_BATCH_BYTES: usize = 4 << 20;
 /// What one history fill wrote.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HistoryFill {
-    /// Retained commits that took rows.
+    /// Retained commits of which at least one version took rows.
     pub commits: usize,
     /// File versions that took rows.
     pub paths: usize,
@@ -404,7 +415,7 @@ mod tests {
         assert_eq!(
             fill,
             HistoryFill {
-                commits: 2,
+                commits: 1,
                 paths: 1
             }
         );
@@ -448,6 +459,88 @@ mod tests {
             index.fill_commit_history(&view, (65_536, None), &|| false)?,
             HistoryFill::default()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_fill_finds_a_version_that_left_the_served_tree_after_an_earlier_fill()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_ranking::{ParsedQuery, QueryPhase};
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root);
+        std::fs::write(
+            root.join("lib.rs"),
+            "pub fn steady() {}\npub fn departed_beacon() {}\n",
+        )?;
+        settle(root, &["lib.rs"])?;
+        commit_all(root, "base");
+        let base = Repository::open(root)?.resolve("HEAD")?.commit_id();
+        let visibility = SourceVisibility::default();
+        let bounds = crate::repository_generation::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+            units_max: 100_000,
+        };
+        let sync = || -> Result<WorkspaceIndex, Box<dyn std::error::Error>> {
+            let index = WorkspaceIndex::build(
+                root,
+                WorkspaceIndexLimits::default(),
+                &visibility,
+                &rift_core::TextFileInclusion::default(),
+            )?;
+            index.publish_repository_generation(
+                "policy",
+                bounds,
+                false,
+                None,
+                (&visibility, 2),
+                &|| false,
+            )?;
+            Ok(index)
+        };
+        let view = || -> Result<RepositoryView, Box<dyn std::error::Error>> {
+            Ok(WorkspaceContentCache::default()
+                .for_workspace(root)?
+                .repository_view(&SymbolNamespace::Local, "policy")?
+                .expect("versioned root"))
+        };
+        let index = sync()?;
+        // The served tree holds every version of the only commit, so nothing is filled.
+        assert_eq!(
+            index.fill_commit_history(&view()?, (65_536, None), &|| false)?,
+            HistoryFill::default()
+        );
+
+        std::fs::write(root.join("lib.rs"), "pub fn steady() {}\n")?;
+        settle(root, &["lib.rs"])?;
+        commit_all(root, "remove the beacon");
+        let index = sync()?;
+        let view = view()?;
+        assert_eq!(
+            index.fill_commit_history(&view, (65_536, None), &|| false)?,
+            HistoryFill {
+                commits: 1,
+                paths: 1
+            }
+        );
+        let read = view
+            .pin_revision(&index.tree_revision())?
+            .expect("served generation");
+        let hits = read.search_history(
+            &ParsedQuery::parse("departed_beacon")?,
+            QueryPhase::Precise,
+            None,
+            10,
+        )?;
+        let removed = hits
+            .iter()
+            .find(|hit| {
+                hit.declaration()
+                    .is_some_and(|d| d.name() == "departed_beacon")
+            })
+            .expect("the removed declaration answers");
+        assert_eq!(removed.commit(), base);
         Ok(())
     }
 

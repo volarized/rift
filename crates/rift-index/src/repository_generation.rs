@@ -102,6 +102,19 @@ pub struct HistoryGap {
     pub executable: bool,
 }
 
+/// One committed file version of a retained commit that holds no lexical rows yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfilledVersion {
+    /// The retained commit's generation.
+    pub generation: i64,
+    /// Path of the version.
+    pub path: String,
+    /// The key the commit recorded for the version's text.
+    pub source: FileDigest,
+    /// Byte length of the version's text.
+    pub bytes: usize,
+}
+
 /// Bytes restored for one path in one generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredFile {

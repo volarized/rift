@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehav
 
 use super::{
     GenerationChange, GenerationFile, GenerationHead, HistoryGap, PublishResult, RepositoryView,
+    UnfilledVersion,
 };
 use crate::repository_content::{open_connection, storage_error, write_error};
 
@@ -323,23 +324,6 @@ impl RepositoryView {
         published
     }
 
-    /// Retained commit generations of this scope not yet marked ready, oldest first.
-    ///
-    /// # Errors
-    /// Returns a database error if the commits cannot be read.
-    pub fn unfilled_commit_generations(&self) -> Result<Vec<i64>, RiftError> {
-        self.read("read unfilled commit generations", |db| {
-            let mut query = db.prepare(
-                "SELECT c.generation FROM repo_commits c WHERE c.scope=?1
-                 AND NOT EXISTS(SELECT 1 FROM repo_lexical_ready r WHERE r.generation=c.generation)
-                 ORDER BY c.position",
-            )?;
-            query
-                .query_map([self.scope], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<i64>>>()
-        })
-    }
-
     /// The path and source key of every version `served` serves.
     ///
     /// # Errors
@@ -368,28 +352,29 @@ impl RepositoryView {
         })
     }
 
-    /// Versions `generation` publishes with no lexical rows: path, source key and byte
-    /// length, with no source read.
+    /// Versions the retained commits of this scope publish with no lexical rows, oldest
+    /// commit first: generation, path, source key and byte length, with no source read.
+    /// A pass reads them all again, so a version that leaves the served tree after an
+    /// earlier pass skipped it is found by the next one.
     ///
     /// # Errors
-    /// Returns a database error if the generation cannot be read.
-    pub fn unfilled_versions(
-        &self,
-        generation: i64,
-    ) -> Result<Vec<(String, FileDigest, usize)>, RiftError> {
+    /// Returns a database error if the commits cannot be read.
+    pub fn unfilled_versions(&self) -> Result<Vec<UnfilledVersion>, RiftError> {
         self.read("read unfilled versions", |db| {
             let mut query = db.prepare(
-                "SELECT p.path,p.source,length(s.bytes) FROM repo_paths p
+                "SELECT c.generation,p.path,p.source,length(s.bytes) FROM repo_commits c
+                 JOIN repo_paths p ON p.generation=c.generation
                  JOIN repo_payloads s ON s.digest=p.source
-                 WHERE p.generation=?1 AND p.lexical IS NULL ORDER BY p.path",
+                 WHERE c.scope=?1 AND p.lexical IS NULL ORDER BY c.position,p.path",
             )?;
             query
-                .query_map([generation], |row| {
-                    Ok((
-                        row.get(0)?,
-                        FileDigest::from_bytes(row.get(1)?),
-                        usize::try_from(row.get::<_, i64>(2)?).unwrap_or(usize::MAX),
-                    ))
+                .query_map([self.scope], |row| {
+                    Ok(UnfilledVersion {
+                        generation: row.get(0)?,
+                        path: row.get(1)?,
+                        source: FileDigest::from_bytes(row.get(2)?),
+                        bytes: usize::try_from(row.get::<_, i64>(3)?).unwrap_or(usize::MAX),
+                    })
                 })?
                 .collect()
         })
@@ -436,9 +421,9 @@ impl RepositoryView {
         })
     }
 
-    /// Writes one batch of lexical rows for versions of a retained commit. With `last`,
-    /// marks the commit ready: each of its versions then holds rows or was served when the
-    /// pass ran. Answers the paths that took rows; a path another pass filled is kept.
+    /// Writes one batch of lexical rows for versions of a retained commit. Answers the
+    /// paths that took rows. A path another pass filled first keeps its rows, and this
+    /// batch stages nothing for it.
     ///
     /// # Errors
     /// Returns a database error or an invalid payload error.
@@ -446,25 +431,24 @@ impl RepositoryView {
         &self,
         generation: i64,
         rows: &BTreeMap<rift_core::ProjectPath, Vec<u8>>,
-        last: bool,
     ) -> Result<usize, RiftError> {
         self.transaction("fill history lexical rows", |tx| {
             self.require_scope(tx, generation)?;
             let mut writer = crate::repository_lexical::ProjectionWriter::new(tx)?;
+            let mut open = tx.prepare_cached(
+                "SELECT 1 FROM repo_paths
+                 WHERE generation=?1 AND path=?2 AND lexical IS NULL AND source IS NOT NULL",
+            )?;
             let mut attach = tx.prepare_cached(
-                "UPDATE repo_paths SET lexical=?1
-                 WHERE generation=?2 AND path=?3 AND lexical IS NULL AND source IS NOT NULL",
+                "UPDATE repo_paths SET lexical=?1 WHERE generation=?2 AND path=?3",
             )?;
             let mut filled = 0;
             for (path, payload) in rows {
+                if !open.exists(params![generation, path.as_str()])? {
+                    continue;
+                }
                 let (projection, _) = writer.stage(path.as_str(), payload)?;
                 filled += attach.execute(params![projection, generation, path.as_str()])?;
-            }
-            if last {
-                tx.execute(
-                    "INSERT OR IGNORE INTO repo_lexical_ready(generation) VALUES(?1)",
-                    [generation],
-                )?;
             }
             Ok(filled)
         })
