@@ -9546,6 +9546,15 @@ done
                 .map_err(rmcp::ErrorData::from)?;
             TestResult::Ok(usize::from(resolved.context_pending.is_some()))
         };
+        let flows = || async {
+            let params = serde_json::from_value(json!({"from": seed, "to": seed}))?;
+            let answer = server
+                .local_flows(&params)
+                .await
+                .map_err(rmcp::ErrorData::from)?;
+            let pending = ReadWarning::DependencyContextPending;
+            TestResult::Ok(usize::from(answer.warnings.contains(&pending)))
+        };
         let pending_in_map = |published: &PublishedWorkspace| {
             published
                 .workspace_map()
@@ -9560,10 +9569,12 @@ done
         let during = read().await;
         let elapsed = started.elapsed();
         let walk_during = walk().await;
+        let flows_during = flows().await;
         let map_during = pending_in_map(&*current_publication(&server).await);
         drop(release);
         let during = during?;
         assert_eq!(walk_during?, 1, "an outgoing local walk");
+        assert_eq!(flows_during?, 1, "local flows");
         assert_eq!(map_during, 1, "the map of the pending publication");
         assert!(elapsed < budget, "elapsed={elapsed:?}, budget={budget:?}");
         assert_eq!(pending(&during), 1, "{during:?}");
@@ -9572,6 +9583,7 @@ done
         let known = known_context_publication(&server).await?;
         assert_eq!(pending_in_map(&known), 0, "the map is built again");
         assert_eq!(walk().await?, 0, "an outgoing local walk");
+        assert_eq!(flows().await?, 0, "local flows");
         let after = read().await?;
         assert_eq!(pending(&after), 0, "{after:?}");
         assert_eq!(after.warnings.len(), other_warnings, "{after:?}");

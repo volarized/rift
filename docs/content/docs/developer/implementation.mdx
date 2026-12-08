@@ -497,12 +497,23 @@ publication owns its map, source catalog, configuration, and preparation counts.
 The complete index publishes before the dependency context is read, so a version probe that
 does not return keeps no prepared file from a read. The context is read after that publication
 and arrives as a second publication over the same index: no file is read and no row is built
-again. A read that answers from the context (a `search` outside the `local` scope, `symbols`,
-a graph query, the workspace map) waits for that second publication at most 1 second, and at
-most half of what is left of its request budget. A read whose wait ends first answers from the
-project files with a `dependency_context_pending` warning; package and runtime facts are
-missing from that answer, and a client that needs them reads again. A read that does not use
-the context does not wait.
+again. One background reader owns that read and its version probes. A rebuild that starts from
+a publication whose context is still pending keeps the pending context and runs no probe: the
+reader publishes the context onto the rebuilt index, and reads again when the rebuild changed
+what the context is read from.
+
+Every read that answers from the context waits for that second publication at most 1 second,
+and at most half of what is left of its request budget: a `search` outside the `local` scope or
+with an outgoing walk, `symbols`, `edges`, `facets` and `flows`, a graph query, and the
+workspace map. A search that captures again waits again. A read whose wait ends first answers
+from the project files with a `dependency_context_pending` warning; package and runtime facts
+are missing from that answer, and a client that needs them reads again. A read that does not
+use the context does not wait.
+
+A context read that fails does not leave the workspace pending. The same index is published
+with an empty context that holds one degradation naming the failed read, so reads stop waiting
+and a read that reaches packages carries a `package_context_degraded` warning whose `resolver`
+is `context`. The next change to a context input reads the context again.
 
 `search` and `symbols` use the declarations already prepared. The server logs
 [`local_index_preparing`](/docs/mcp#reads) until the selected local scope is
