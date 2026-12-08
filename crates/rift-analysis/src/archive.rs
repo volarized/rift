@@ -632,8 +632,8 @@ pub fn read_archive(
 /// dropped as they are decoded, and [`ArchiveFiles::omissions`] lists it as
 /// [`ArchiveOmissionReason::Unselected`].
 ///
-/// The reader is read from its start: once for the digest, and then once for tar and by member
-/// for ZIP. It serves exactly the bytes whose digest was established: each block read
+/// The reader is read from its start: once for the digest, and then once for tar and in
+/// local-header order for ZIP members. It serves exactly the bytes whose digest was established: each block read
 /// later is compared with the digest of the first pass before a byte of it is used. The reader
 /// keeps buffers, the digest states of its blocks, the member inventory, and the selected files;
 /// the container is never held whole.
@@ -1369,7 +1369,33 @@ fn read_zip<R: Read + Seek>(
     if archive.len() > limits.members {
         return Err(limits.members_exceeded(archive.len() as u64, None));
     }
+    let mut members = Vec::with_capacity(archive.len());
     for index in 0..archive.len() {
+        // Metadata access does not open a local header or read a payload.
+        let entry = archive
+            .by_index_data(index)
+            .map_err(|error| zip_entry_error(&error))?;
+        let path = entry
+            .name()
+            .map_err(|error| zip_entry_error(&error))?
+            .into_owned();
+        let kind = zip_member_kind(
+            entry.is_dir(),
+            entry.is_symlink(),
+            entry.unix_mode().unwrap_or(0),
+            entry.external_attributes(),
+        )?;
+        let plan = if kind == ArchiveMemberKind::Link {
+            output.push_skipped_link(&path)?;
+            MemberPlan::SkippedLink
+        } else {
+            output.plan(&path, entry.is_dir(), entry.size())?
+        };
+        members.push((entry.header_start(), index, path, plan));
+    }
+    members.sort_by_key(|(offset, index, _, _)| (*offset, *index));
+    let mut decoded = Vec::with_capacity(members.len());
+    for (_, index, path, plan) in members {
         // zip's own Zstandard decoder accepts libzstd's default window; Zstandard members are
         // read raw and decoded under the member byte bound instead.
         let zstd = archive
@@ -1386,25 +1412,9 @@ fn read_zip<R: Read + Seek>(
         if zstd && entry.encrypted() {
             return Err(ArchiveError::UnsupportedEntry);
         }
-        let directory = entry.is_dir();
-        if zip_member_kind(
-            directory,
-            entry.is_symlink(),
-            entry.unix_mode().unwrap_or(0),
-            entry.external_attributes(),
-        )? == ArchiveMemberKind::Link
-        {
-            let path = entry
-                .name()
-                .map_err(|error| zip_entry_error(&error))?
-                .into_owned();
-            output.push_skipped_link(&path)?;
+        if matches!(plan, MemberPlan::SkippedLink) {
             continue;
         }
-        let path = entry
-            .name()
-            .map_err(|error| zip_entry_error(&error))?
-            .into_owned();
         let size = entry.size();
         if zstd {
             let expected = entry.crc32();
@@ -1414,14 +1424,24 @@ fn read_zip<R: Read + Seek>(
                 crc: rawzip::Crc32::new(),
                 expected,
             };
-            output
-                .push(&path, directory, size, &mut reader)
+            let content = plan
+                .read(&mut reader)
                 .map_err(|error| member.refusal(error, &path))?;
+            decoded.push((index, content));
         } else {
-            output.push(&path, directory, size, &mut entry)?;
+            decoded.push((index, plan.read(&mut entry)?));
         }
     }
+    publish_zip_members(output, decoded);
     Ok(())
+}
+
+/// Restores central-directory order for duplicate replacement after the forward payload pass.
+fn publish_zip_members(output: &mut ArchiveOutput<'_>, mut members: Vec<(usize, MemberContent)>) {
+    members.sort_by_key(|(index, _)| *index);
+    for (_, content) in members {
+        output.publish(content);
+    }
 }
 
 /// Reads every central-directory member when zip's name index collapsed repeated names.
@@ -1452,6 +1472,7 @@ fn read_repeated_zip<R: Read + Seek>(
     }
     let mut entries = archive.entries(&mut buffer);
     let mut count = 0_u64;
+    let mut members = Vec::new();
     while let Some(entry) = entries
         .next_entry()
         .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata))?
@@ -1464,8 +1485,36 @@ fn read_repeated_zip<R: Read + Seek>(
         if entry.flags().is_encrypted() {
             return Err(ArchiveError::UnsupportedEntry);
         }
+        let compression = ZipCompression::from_method(entry.compression_method())?;
+        let plan = if kind == ArchiveMemberKind::Link {
+            output.push_skipped_link(&path)?;
+            MemberPlan::SkippedLink
+        } else {
+            output.plan(
+                &path,
+                kind == ArchiveMemberKind::Directory,
+                entry.uncompressed_size_hint(),
+            )?
+        };
+        members.push((
+            entry.local_header_offset(),
+            members.len(),
+            entry.wayfinder(),
+            path,
+            compression,
+            plan,
+        ));
+    }
+    if count != expected {
+        return Err(ArchiveError::InvalidArchive(
+            InvalidArchiveReason::ZipMetadata,
+        ));
+    }
+    members.sort_by_key(|(offset, index, _, _, _, _)| (*offset, *index));
+    let mut decoded = Vec::with_capacity(members.len());
+    for (_, index, wayfinder, path, compression, plan) in members {
         let local = archive
-            .get_entry(entry.wayfinder())
+            .get_entry(wayfinder)
             .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::ZipMetadata))?;
         let (data_start, data_end) = local.compressed_data_range();
         if data_end > length {
@@ -1474,13 +1523,17 @@ fn read_repeated_zip<R: Read + Seek>(
             ));
         }
         work.charge(data_end.saturating_sub(data_start))?;
-        push_repeated_zip_member(output, &entry, &local, &path, kind)?;
+        let content = read_repeated_zip_member(
+            plan,
+            compression,
+            &local,
+            &path,
+            limits,
+            wayfinder.uncompressed_size_hint(),
+        )?;
+        decoded.push((index, content));
     }
-    if count != expected {
-        return Err(ArchiveError::InvalidArchive(
-            InvalidArchiveReason::ZipMetadata,
-        ));
-    }
+    publish_zip_members(output, decoded);
     Ok(())
 }
 
@@ -1591,6 +1644,7 @@ fn repeated_zip_member_metadata(
     ))
 }
 
+#[derive(Clone, Copy)]
 enum ZipCompression {
     Stored,
     Deflate,
@@ -1610,35 +1664,32 @@ impl ZipCompression {
     }
 }
 
-fn push_repeated_zip_member(
-    output: &mut ArchiveOutput<'_>,
-    entry: &rawzip::ZipFileHeaderRecord<'_>,
+fn read_repeated_zip_member(
+    plan: MemberPlan,
+    compression: ZipCompression,
     local: &rawzip::ZipEntry<'_, impl rawzip::ReaderAt>,
     path: &str,
-    kind: ArchiveMemberKind,
-) -> Result<(), ArchiveError> {
-    let compression = ZipCompression::from_method(entry.compression_method())?;
-    if kind == ArchiveMemberKind::Link {
-        return output.push_skipped_link(path);
+    limits: ArchiveLimits,
+    size: u64,
+) -> Result<MemberContent, ArchiveError> {
+    if matches!(plan, MemberPlan::SkippedLink) {
+        return Ok(MemberContent::Empty);
     }
-    let directory = kind == ArchiveMemberKind::Directory;
-    let size = entry.uncompressed_size_hint();
     match compression {
         ZipCompression::Stored => {
             let mut reader = local.verifying_reader(local.reader());
-            output.push(path, directory, size, &mut reader)
+            plan.read(&mut reader)
         }
         ZipCompression::Deflate => {
             let decoder = flate2::bufread::DeflateDecoder::new(BufReader::new(local.reader()));
             let mut reader = local.verifying_reader(decoder);
-            output.push(path, directory, size, &mut reader)
+            plan.read(&mut reader)
         }
         ZipCompression::Zstd => {
             let source = BufReader::new(local.reader());
-            let mut member = ZstdMember::new(source, output.limits, size)?;
+            let mut member = ZstdMember::new(source, limits, size)?;
             let mut reader = local.verifying_reader(&mut member);
-            output
-                .push(path, directory, size, &mut reader)
+            plan.read(&mut reader)
                 .map_err(|error| member.refusal(error, path))
         }
     }
@@ -2116,6 +2167,69 @@ impl std::io::Write for DigestWriter {
     }
 }
 
+/// A member whose path and byte bounds were accepted in directory order.
+enum MemberPlan {
+    Empty,
+    SkippedLink,
+    Retain {
+        path: ProjectPath,
+        length: usize,
+    },
+    Omit {
+        path: ArchivePath,
+        reason: ArchiveOmissionReason,
+        size: u64,
+    },
+}
+
+/// Decoded content awaiting publication in directory order, within the expanded byte bound.
+/// Omitted bytes are never retained.
+enum MemberContent {
+    Empty,
+    Retained(ProjectPath, Vec<u8>),
+    Omitted(ArchivePath, OmittedContent),
+}
+
+impl MemberPlan {
+    fn read(self, reader: &mut impl Read) -> Result<MemberContent, ArchiveError> {
+        match self {
+            Self::Empty | Self::SkippedLink => Ok(MemberContent::Empty),
+            Self::Retain { path, length } => {
+                let mut content = Vec::with_capacity(length.min(128 * 1024));
+                reader
+                    .take(length as u64 + 1)
+                    .read_to_end(&mut content)
+                    .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData))?;
+                if content.len() != length {
+                    return Err(ArchiveError::InvalidArchive(
+                        InvalidArchiveReason::MemberSize,
+                    ));
+                }
+                Ok(MemberContent::Retained(path, content))
+            }
+            Self::Omit { path, reason, size } => {
+                let mut writer = DigestWriter::default();
+                let read = std::io::copy(&mut reader.take(size + 1), &mut writer)
+                    .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData))?;
+                if read != size {
+                    return Err(ArchiveError::InvalidArchive(
+                        InvalidArchiveReason::MemberSize,
+                    ));
+                }
+                Ok(MemberContent::Omitted(
+                    path,
+                    OmittedContent {
+                        kind: ArchiveMemberKind::File,
+                        reason,
+                        size,
+                        digest: writer.0.finalize().into(),
+                    },
+                ))
+            }
+        }
+    }
+}
+
 impl<'a> ArchiveOutput<'a> {
     fn new(root: Option<&'a str>, limits: ArchiveLimits, expanded: ExpandedBound) -> Self {
         Self {
@@ -2199,6 +2313,13 @@ impl<'a> ArchiveOutput<'a> {
         size: u64,
         reader: &mut impl Read,
     ) -> Result<(), ArchiveError> {
+        let content = self.plan(path, directory, size)?.read(reader)?;
+        self.publish(content);
+        Ok(())
+    }
+
+    /// Registers metadata before ZIP payloads are read in local-header order.
+    fn plan(&mut self, path: &str, directory: bool, size: u64) -> Result<MemberPlan, ArchiveError> {
         let kind = if directory {
             ArchiveMemberKind::Directory
         } else {
@@ -2224,12 +2345,12 @@ impl<'a> ArchiveOutput<'a> {
             if let RelativePath::NonCanonicalUnicode(path) = relative {
                 self.omit_empty(path, kind);
             }
-            return Ok(());
+            return Ok(MemberPlan::Empty);
         }
-        match relative {
+        let plan = match relative {
             RelativePath::NonCanonicalUnicode(path) => {
                 let reason = ArchiveOmissionReason::NonCanonicalUnicode;
-                self.omit(path, reason, size, reader)?;
+                MemberPlan::Omit { path, reason, size }
             }
             RelativePath::Canonical(relative) => {
                 let path = RelativePath::project_path(relative)
@@ -2242,34 +2363,27 @@ impl<'a> ArchiveOutput<'a> {
                 match omission {
                     Some(reason) => {
                         let path = ArchivePath(path.as_str().to_owned());
-                        self.omit(path, reason, size, reader)?;
+                        MemberPlan::Omit { path, reason, size }
                     }
-                    None => self.retain(path, size, length, reader)?,
+                    None => MemberPlan::Retain { path, length },
                 }
             }
-        }
+        };
         self.remaining -= length;
-        Ok(())
+        Ok(plan)
+    }
+
+    /// Publishes already checked content without decoding or hashing it again.
+    fn publish(&mut self, content: MemberContent) {
+        match content {
+            MemberContent::Empty => {}
+            MemberContent::Retained(path, content) => self.retain(path, content),
+            MemberContent::Omitted(path, content) => self.omit(path, content),
+        }
     }
 
     /// Retains one regular file's bytes in place of an earlier file of its path.
-    fn retain(
-        &mut self,
-        path: ProjectPath,
-        size: u64,
-        length: usize,
-        reader: &mut impl Read,
-    ) -> Result<(), ArchiveError> {
-        let mut content = Vec::with_capacity(length.min(128 * 1024));
-        reader
-            .take(size + 1)
-            .read_to_end(&mut content)
-            .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData))?;
-        if content.len() != length {
-            return Err(ArchiveError::InvalidArchive(
-                InvalidArchiveReason::MemberSize,
-            ));
-        }
+    fn retain(&mut self, path: ProjectPath, content: Vec<u8>) {
         let replaced = self.omitted.remove(path.as_str()).is_some()
             || self
                 .files
@@ -2279,32 +2393,10 @@ impl<'a> ArchiveOutput<'a> {
             self.replaced.insert(ArchivePath(path.as_str().to_owned()));
         }
         self.files.insert(path, content);
-        Ok(())
     }
 
-    /// Decodes one regular file through a fixed buffer, checking its declared size, and
-    /// records the omission in place of an earlier file of its path.
-    fn omit(
-        &mut self,
-        path: ArchivePath,
-        reason: ArchiveOmissionReason,
-        size: u64,
-        reader: &mut impl Read,
-    ) -> Result<(), ArchiveError> {
-        let mut writer = DigestWriter::default();
-        let read = std::io::copy(&mut reader.take(size + 1), &mut writer)
-            .map_err(|_| ArchiveError::InvalidArchive(InvalidArchiveReason::MemberData))?;
-        if read != size {
-            return Err(ArchiveError::InvalidArchive(
-                InvalidArchiveReason::MemberSize,
-            ));
-        }
-        let content = OmittedContent {
-            kind: ArchiveMemberKind::File,
-            reason,
-            size,
-            digest: writer.0.finalize().into(),
-        };
+    /// Records a checked omission in place of an earlier file of its path.
+    fn omit(&mut self, path: ArchivePath, content: OmittedContent) {
         let replaced = self.files.remove(path.as_str()).is_some()
             || self
                 .omitted
@@ -2314,7 +2406,6 @@ impl<'a> ArchiveOutput<'a> {
             self.replaced.insert(path.clone());
         }
         self.omitted.insert(path, content);
-        Ok(())
     }
 
     /// Registers a symbolic or hard link entry's path without reading its target or content.

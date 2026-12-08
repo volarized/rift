@@ -46,7 +46,7 @@ use rift_protocol::read::{
 };
 use rift_syntax::{
     ByteRange, DocumentPlacement, EcmaScriptNodeKind, EcmaScriptWellKnownName, ShippedLanguage,
-    StaticBindingKind, SyntaxFacts, SyntaxSymbol,
+    StaticBinding, StaticBindingKind, SyntaxFacts, SyntaxSymbol,
 };
 use rift_syntax::{RustGrammarSyntaxKind, RustKeyword};
 use serde::Serialize;
@@ -3830,17 +3830,20 @@ impl ExportRule {
     }
 }
 
-/// What decides whether a Python declaration is public: its enclosing definitions and the
-/// names the module lists.
-struct PythonExports<'facts> {
+/// What decides whether a Python declaration is public: its enclosing definitions, the
+/// names the module lists, and the private classes a public class inherits from.
+pub(crate) struct PythonExports<'facts> {
     scopes: crate::EnclosingDefinitions<&'facts SyntaxSymbol>,
     /// The names `__all__` lists, when the module states them.
     listed: Option<BTreeSet<&'facts str>>,
+    /// Qualified names of the private classes of this module that a public class of it
+    /// inherits from, directly or through other such classes.
+    inherited: BTreeSet<&'facts str>,
 }
 
 impl<'facts> PythonExports<'facts> {
-    fn new(source: &'facts str, facts: &'facts SyntaxFacts) -> Self {
-        Self {
+    pub(crate) fn new(source: &'facts str, facts: &'facts SyntaxFacts) -> Self {
+        let mut exports = Self {
             scopes: crate::EnclosingDefinitions::new(
                 facts
                     .symbols()
@@ -3849,7 +3852,63 @@ impl<'facts> PythonExports<'facts> {
                     .map(|symbol| (symbol.item_range.start, symbol.item_range.end, symbol)),
             ),
             listed: Self::listed(source, facts),
+            inherited: BTreeSet::new(),
+        };
+        exports.inherited = exports.inherited_bases(source, facts);
+        exports
+    }
+
+    /// The private classes whose members a public class of the module reaches by attribute
+    /// lookup.
+    ///
+    /// Python privacy is a naming convention on the accessed name (PEP 8,
+    /// `_single_leading_underscore`): pyright's `Checker._conditionallyReportPrivateUsage`
+    /// reports an access only when the accessed name itself passes
+    /// `isPrivateOrProtectedName`, never because the class that defines it is private.
+    /// Attribute lookup follows the MRO, so `Client().run` reaches `_Base.run` through the
+    /// public name `run`. Each class a public class lists as a base, and each base of such a
+    /// class in turn, joins the set; its members keep their defining class as owner.
+    ///
+    /// A base resolves as a bare name in the scope that evaluates the class header: the
+    /// scope holding the subclass, then the module. A base another module defines is
+    /// resolved through the package's imports by `module::python::inherited`.
+    fn inherited_bases(
+        &self,
+        source: &'facts str,
+        facts: &'facts SyntaxFacts,
+    ) -> BTreeSet<&'facts str> {
+        let classes = python_classes(facts);
+        let imports = python_module_imports(source, facts);
+        let mut bases = BTreeMap::<&str, Vec<&SyntaxSymbol>>::new();
+        for (class, name) in python_class_bases(source, facts) {
+            if !is_python_identifier(name) {
+                continue;
+            }
+            if let Some(base) = python_scoped_class(&classes, &imports, class, name) {
+                bases
+                    .entry(class.qualified_name.as_str())
+                    .or_default()
+                    .push(base);
+            }
         }
+        let mut inherited = BTreeSet::new();
+        let mut pending = classes
+            .values()
+            .copied()
+            .filter(|class| self.is_public(class))
+            .collect::<Vec<_>>();
+        while let Some(class) = pending.pop() {
+            for base in bases
+                .get(class.qualified_name.as_str())
+                .into_iter()
+                .flatten()
+            {
+                if !self.is_public(base) && inherited.insert(base.qualified_name.as_str()) {
+                    pending.push(base);
+                }
+            }
+        }
+        inherited
     }
 
     /// A binding without a module source belongs to `__all__`: the first names the list, the
@@ -3868,10 +3927,35 @@ impl<'facts> PythonExports<'facts> {
             .collect()
     }
 
-    /// A declaration is public when its own name and each container around it are public. A
-    /// method that assigns an attribute of its class holds the assignment without containing
-    /// the attribute.
-    fn is_public(&self, symbol: &SyntaxSymbol) -> bool {
+    /// Joins the private classes of this module that a public class of another module
+    /// inherits from.
+    pub(crate) fn inherit(&mut self, classes: impl IntoIterator<Item = &'facts str>) {
+        self.inherited.extend(classes);
+    }
+
+    /// Qualified names of the public declarations of the module. Name-keyed visibility
+    /// holds for every physical declaration that shares the name.
+    pub(crate) fn public_names(&self, facts: &SyntaxFacts) -> BTreeSet<String> {
+        let mut visibility = BTreeMap::new();
+        for symbol in facts.symbols() {
+            let visible = self.is_public(symbol);
+            visibility
+                .entry(symbol.qualified_name.as_str())
+                .and_modify(|previous| *previous &= visible)
+                .or_insert(visible);
+        }
+        visibility
+            .into_iter()
+            .filter(|(_, visible)| *visible)
+            .map(|(name, _)| name.to_owned())
+            .collect()
+    }
+
+    /// A declaration is public when its own name and each container around it are public, or
+    /// when its name is public up to a class a public class inherits from. A method that
+    /// assigns an attribute of its class holds the assignment without containing the
+    /// attribute.
+    pub(crate) fn is_public(&self, symbol: &SyntaxSymbol) -> bool {
         let Some(containing) = self
             .scopes
             .containing(symbol.item_range.start, symbol.item_range.end)
@@ -3885,6 +3969,9 @@ impl<'facts> PythonExports<'facts> {
             }
             if current.container.as_deref() == Some(owner.qualified_name.as_str()) {
                 current = owner;
+                if self.inherited.contains(owner.qualified_name.as_str()) {
+                    return true;
+                }
             }
         }
         self.is_name_public(current, None)
@@ -3916,6 +4003,152 @@ impl<'facts> PythonExports<'facts> {
                     && Some(owner.qualified_name.as_str()) == symbol.container.as_deref()
             })
     }
+}
+
+/// The classes of a Python module, keyed by the scope holding each and its name.
+pub(crate) fn python_classes(facts: &SyntaxFacts) -> BTreeMap<(Option<&str>, &str), &SyntaxSymbol> {
+    facts
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.kinds.contains(&SymbolKind::Extensible))
+        .map(|class| ((class.container.as_deref(), class.name.as_str()), class))
+        .collect()
+}
+
+/// The class of this module a bare base name of `class` names: the scope that evaluates the
+/// class header, the one holding the subclass, then the module namespace, when its latest
+/// binding of the name is a class.
+fn python_scoped_class<'facts>(
+    classes: &BTreeMap<(Option<&str>, &str), &'facts SyntaxSymbol>,
+    imports: &BTreeMap<&str, &'facts StaticBinding>,
+    class: &SyntaxSymbol,
+    name: &str,
+) -> Option<&'facts SyntaxSymbol> {
+    if let Some(scope) = class.container.as_deref()
+        && let Some(local) = classes.get(&(Some(scope), name))
+    {
+        return Some(local);
+    }
+    match python_module_binding(classes, imports, name)? {
+        PythonModuleBinding::Class(class) => Some(class),
+        PythonModuleBinding::Import => None,
+    }
+}
+
+/// The module-level import bindings of a Python module, by the name each binds. A later
+/// import of a name replaces an earlier one, as the later statement rebinds it.
+pub(crate) fn python_module_imports<'facts>(
+    source: &'facts str,
+    facts: &'facts SyntaxFacts,
+) -> BTreeMap<&'facts str, &'facts StaticBinding> {
+    facts
+        .static_facts()
+        .into_iter()
+        .flat_map(rift_syntax::StaticFacts::bindings)
+        .filter(|binding| {
+            matches!(
+                binding.kind,
+                StaticBindingKind::PythonImport { .. } | StaticBindingKind::PythonModule { .. }
+            )
+        })
+        // Only the module namespace holds the names a class header at module level reads.
+        .filter(|binding| {
+            binding.scope.start == 0
+                && usize::try_from(binding.scope.end)
+                    .is_ok_and(|end| end >= source.trim_end().len())
+        })
+        .filter_map(|binding| {
+            let start = usize::try_from(binding.name.start).ok()?;
+            let end = usize::try_from(binding.name.end).ok()?;
+            Some((source.get(start..end)?, binding))
+        })
+        .collect()
+}
+
+/// What the module namespace of a Python module binds a name to.
+pub(crate) enum PythonModuleBinding<'facts> {
+    Class(&'facts SyntaxSymbol),
+    Import,
+}
+
+/// The latest binding of `name` in the module namespace, by source position: the module
+/// namespace holds the binding that ran last, and pyright takes the last declaration, so
+/// of a class definition and an import of the same name the later one answers.
+pub(crate) fn python_module_binding<'facts>(
+    classes: &BTreeMap<(Option<&str>, &str), &'facts SyntaxSymbol>,
+    imports: &BTreeMap<&str, &'facts StaticBinding>,
+    name: &str,
+) -> Option<PythonModuleBinding<'facts>> {
+    let class = classes.get(&(None, name)).copied();
+    match (class, imports.get(name).copied()) {
+        // A Python binding is available from the start of its scope, so the bound name's
+        // own position orders the statements.
+        (Some(class), Some(import)) if import.name.start > class.item_range.start => {
+            Some(PythonModuleBinding::Import)
+        }
+        (Some(class), _) => Some(PythonModuleBinding::Class(class)),
+        (None, Some(_)) => Some(PythonModuleBinding::Import),
+        (None, None) => None,
+    }
+}
+
+/// Each class of a Python module with each base its header lists, as written. A subscripted
+/// base such as `_Base[int]` names the class it subscripts: the subscript parameterizes the
+/// base without changing which class it is.
+pub(crate) fn python_class_bases<'facts>(
+    source: &'facts str,
+    facts: &'facts SyntaxFacts,
+) -> Vec<(&'facts SyntaxSymbol, &'facts str)> {
+    let by_header = facts
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.kinds.contains(&SymbolKind::Extensible))
+        .filter_map(|class| Some((class.name_range?, class)))
+        .collect::<BTreeMap<_, _>>();
+    facts
+        .static_facts()
+        .into_iter()
+        .flat_map(rift_syntax::StaticFacts::heritage_edges)
+        .filter(|edge| edge.kind == EdgeKind::Extends)
+        .filter_map(|edge| {
+            let class = by_header.get(&edge.from)?;
+            let start = usize::try_from(edge.target.start).ok()?;
+            let end = usize::try_from(edge.target.end).ok()?;
+            Some((*class, subscripted_value(source.get(start..end)?)))
+        })
+        .collect()
+}
+
+/// The value a trailing subscript reads, `_Base` for `_Base[int]`, or `text` itself when no
+/// subscript ends it.
+fn subscripted_value(text: &str) -> &str {
+    let text = text.trim();
+    if !text.ends_with(']') {
+        return text;
+    }
+    let mut depth = 0_usize;
+    for (at, character) in text.char_indices().rev() {
+        match character {
+            ']' => depth += 1,
+            '[' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return text[..at].trim_end();
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+/// Whether `text` is one Python name, not an attribute path, call, or subscript.
+pub(crate) fn is_python_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_alphabetic())
+        && chars.all(|next| next == '_' || next.is_alphanumeric())
 }
 
 /// What decides whether a TypeScript declaration is public.
@@ -4880,6 +5113,64 @@ class _Private:
                 "{name}"
             );
             assert_eq!(held.is_public(name), public, "{name}");
+        }
+    }
+
+    /// Python privacy is a convention on the accessed name, and attribute lookup follows the
+    /// MRO: `Client().run` reaches `_Base.run` by the public name `run`, so the member is
+    /// public at its defining class while `_Base` itself stays private. A chain through
+    /// `_Middle` exposes its members the same way, a member whose own name is private stays
+    /// private, and a private class no public class extends keeps its members private.
+    #[test]
+    fn test_members_a_public_python_class_inherits_from_a_private_base_are_public() {
+        let source = r"class _Base:
+    def run(self): pass
+    def _helper(self): pass
+    def __enter__(self): return self
+
+class _Middle(_Base):
+    def step(self): pass
+
+class Client(_Middle):
+    def close(self): pass
+
+class Direct(_Base):
+    pass
+
+class _Alone:
+    def hidden(self): pass
+
+class _Hidden(_Alone):
+    pass
+";
+        let analysis = package_analysis(ShippedLanguage::Python, vec![("mod.py", source)]);
+        let held = &analysis.files()[0];
+        let symbols = held.file().syntax().symbols();
+        for (name, public) in [
+            ("_Base", false),
+            ("_Base.run", true),
+            ("_Base._helper", false),
+            ("_Base.__enter__", true),
+            ("_Middle", false),
+            ("_Middle.step", true),
+            ("Client", true),
+            ("Client.close", true),
+            ("Direct", true),
+            ("_Alone", false),
+            ("_Alone.hidden", false),
+            ("_Hidden", false),
+        ] {
+            assert!(
+                symbols.iter().any(|symbol| symbol.qualified_name == name),
+                "{name}"
+            );
+            assert_eq!(held.is_public(name), public, "{name}");
+        }
+        for absent in ["Client.run", "Client.step", "Direct.run"] {
+            assert!(
+                symbols.iter().all(|symbol| symbol.qualified_name != absent),
+                "{absent}"
+            );
         }
     }
 
