@@ -1323,13 +1323,22 @@ fn entry_target<'metadata>(
 
 /// The package manifest's module kind, decoded by every manifest reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(from = "serde_json::Value")]
 pub(crate) enum ModuleType {
-    #[serde(rename = "module")]
     Module,
-    #[serde(rename = "commonjs")]
     CommonJs,
-    #[serde(other)]
     Other,
+}
+
+impl From<serde_json::Value> for ModuleType {
+    fn from(value: serde_json::Value) -> Self {
+        use rift_syntax::EcmaScriptWellKnownName;
+        match value.as_str().and_then(EcmaScriptWellKnownName::parse) {
+            Some(EcmaScriptWellKnownName::Module) => Self::Module,
+            Some(EcmaScriptWellKnownName::Commonjs) => Self::CommonJs,
+            _ => Self::Other,
+        }
+    }
 }
 
 #[derive(Deserialize)]

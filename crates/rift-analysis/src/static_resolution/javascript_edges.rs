@@ -1142,6 +1142,12 @@ impl<'source> Index<'source> {
         module: ByteRange,
         work: &mut Work,
     ) -> Option<StaticOccurrence> {
+        if EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+            && self.javascript.mode(file.document.path.as_str(), work) == ModuleMode::Esm
+        {
+            let imported = self.javascript_specifier_file(file, module, false, work)?;
+            return self.javascript_import_module_occurrence(file, range, imported, work);
+        }
         let path = super::javascript_exports::relative_path(
             file.document.path.as_str(),
             file.text(module)?,
@@ -1606,7 +1612,7 @@ impl<'source> Index<'source> {
             && EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
             && self.javascript.mode(current, work) == ModuleMode::Esm
         {
-            let imported = javascript_exports::module_extension(&path)
+            let imported = javascript_exports::javascript_esm_extension(&path)
                 .then(|| self.files.get(&path))
                 .flatten()?;
             imported.document.placement.logical_identity(".")?;

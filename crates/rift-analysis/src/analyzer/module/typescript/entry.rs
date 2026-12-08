@@ -879,6 +879,34 @@ mod tests {
     use super::{PackageFiles, PackageSource, Presence, ProjectPath};
 
     #[test]
+    fn manifest_1738_non_string_type_keeps_package_fields() {
+        for value in ["1", "true", "[]", "{}", r#""unknown""#] {
+            let text = format!(
+                r#"{{"type":{value},"name":"fixture","version":"1.0.0","main":"main.js","exports":"./main.js","workspaces":["packages/*"]}}"#
+            );
+            let manifest: super::Manifest = serde_json::from_str(&text).expect("manifest");
+            assert_eq!(manifest.module_type, Some(super::super::ModuleType::Other));
+            assert_eq!(
+                super::PackageFileFields::package_file(&manifest),
+                Some("main.js")
+            );
+            assert_eq!(
+                manifest.get("name").and_then(serde_json::Value::as_str),
+                Some("fixture")
+            );
+            assert_eq!(
+                manifest.get("exports").and_then(serde_json::Value::as_str),
+                Some("./main.js")
+            );
+            assert_eq!(
+                manifest.get("workspaces"),
+                Some(&serde_json::json!(["packages/*"]))
+            );
+            assert!(super::PackageMetadata::parse(&text).is_some());
+        }
+    }
+
+    #[test]
     fn package_files_1738_follow_the_importer_and_package_modes() {
         use super::{Entry, Loader, package_types_candidates};
         let paths = ["lib/entry.ts", "lib/entry/index.d.ts", "index.d.ts"]

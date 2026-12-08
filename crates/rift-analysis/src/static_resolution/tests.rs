@@ -2160,6 +2160,157 @@ fn javascript_js_modules_follow_the_nearest_explicit_package_mode() {
 }
 
 #[test]
+fn typescript_1738_json_module_imports_keep_the_written_file() {
+    for options in [
+        r#"{"moduleResolution":"NodeNext","resolveJsonModule":true}"#,
+        r#"{"moduleResolution":"bundler","resolveJsonModule":true}"#,
+    ] {
+        let config = format!(r#"{{"compilerOptions":{options}}}"#);
+        let source = "import data from './data.json'; export { default as data } from './data.json'; import('./data.json');";
+        // Supply captured runtime facts at the JSON path to test lookup independently
+        // of JSON syntax extraction, which does not supply ECMAScript static facts.
+        let sources = [
+            ("main.mts", source),
+            ("data.json", "export default { value: 1 };"),
+        ];
+        let mut parsed = parse_sources(&[sources[0], ("data.js", sources[1].1)]);
+        parsed[1].0 = ProjectPath::new("data.json").expect("JSON path");
+        resolution_from_parsed(
+            "typescript",
+            &sources,
+            &[
+                ("package.json", r#"{"type":"module"}"#),
+                ("tsconfig.json", &config),
+            ],
+            WORK_MAX,
+            &parsed,
+            &|graph, documents, namespace, work_max| {
+                let mut work = super::Work::new(work_max);
+                let index = super::Index::new(graph, (documents, &[]), namespace, &mut work)
+                    .expect("index");
+                let from = index.files.get("main.mts").expect("importer");
+                let exports = super::javascript_exports::Exports {
+                    files: &index.files,
+                    modes: &index.javascript,
+                    names: None,
+                };
+                let imported = exports
+                    .imported(from, "./data.json", &mut work)
+                    .expect("JSON export lookup");
+                assert_eq!(imported.document.path.as_str(), "data.json", "{options}");
+                for (start, _) in source.match_indices("'./data.json'") {
+                    let range = rift_syntax::ByteRange {
+                        start: u64::try_from(start + 1).expect("start"),
+                        end: u64::try_from(start + "'./data.json'".len() - 1).expect("end"),
+                    };
+                    let imported = index
+                        .javascript_specifier_file(from, range, false, &mut work)
+                        .expect("JSON module lookup");
+                    assert_eq!(imported.document.path.as_str(), "data.json", "{options}");
+                }
+                resolve_unshared(graph, documents, namespace, work_max)
+            },
+        );
+    }
+}
+
+#[test]
+fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
+    let source = "export { run } from './tasks.js'; export { wrong } from './tasks'; import('./tasks'); import('./tasks.js'); import('./other.mjs'); import('./common.cjs'); export { typed } from './typed.ts'; import('./typed.ts'); import('./typed.tsx'); import('./typed.mts'); import('./typed.cts'); import('./typed.d.ts'); import('./typed.d.mts'); import('./typed.d.cts'); import('./jsx.jsx'); import data from './data.json'; export { default as data } from './data.json'; import('./data.json');";
+    let sources = [
+        ("main.js", source),
+        (
+            "consumer.js",
+            "import { run, wrong, typed } from './main.js'; export function use() { run(); wrong(); typed(); }",
+        ),
+        (
+            "tasks.js",
+            "export function run() {} export function wrong() {}",
+        ),
+        ("other.mjs", "export const value = 1;"),
+        ("common.cjs", "module.exports = {};"),
+        ("typed.ts", "export function typed() {}"),
+        ("typed.tsx", "export const value = 1;"),
+        ("typed.mts", "export const value = 1;"),
+        ("typed.cts", "export const value = 1;"),
+        ("typed.d.ts", "export declare const value: number;"),
+        ("typed.d.mts", "export declare const value: number;"),
+        ("typed.d.cts", "export declare const value: number;"),
+        ("jsx.jsx", "export const value = 1;"),
+        ("data.json", "export default { value: 1 };"),
+        ("tasks", "export function wrong() {}"),
+        ("tasks/index.js", "export function wrong() {}"),
+    ];
+    let mut parsed = sources[..sources.len() - 2]
+        .iter()
+        .map(|&(path, text)| {
+            let syntax_path = if path == "data.json" { "data.js" } else { path };
+            let mut parsed = parse_sources(&[(syntax_path, text)]);
+            parsed[0].0 = ProjectPath::new(path).expect("captured path");
+            parsed.remove(0)
+        })
+        .collect::<Vec<_>>();
+    let mut extensionless = parse_sources(&[("tasks.js", sources[sources.len() - 2].1)]);
+    extensionless[0].0 = ProjectPath::new("tasks").expect("extensionless path");
+    parsed.extend(extensionless);
+    parsed.extend(parse_sources(&sources[sources.len() - 1..]));
+    let result = resolution_from_parsed(
+        "javascript",
+        &sources,
+        &[("package.json", r#"{"type":"module"}"#)],
+        WORK_MAX,
+        &parsed,
+        &|graph, documents, namespace, work_max| {
+            let mut work = super::Work::new(work_max);
+            let index =
+                super::Index::new(graph, (documents, &[]), namespace, &mut work).expect("index");
+            let from = index.files.get("main.js").expect("importer");
+            for (start, _) in source.match_indices("import('") {
+                let start = start + "import('".len();
+                let end = start + source[start..].find('\'').expect("closing quote");
+                let specifier = &source[start..end];
+                let range = rift_syntax::ByteRange {
+                    start: u64::try_from(start).expect("start"),
+                    end: u64::try_from(end).expect("end"),
+                };
+                let imported = index.javascript_specifier_file(from, range, false, &mut work);
+                let expected = match specifier {
+                    "./tasks.js" => Some("tasks.js"),
+                    "./other.mjs" => Some("other.mjs"),
+                    "./common.cjs" => Some("common.cjs"),
+                    _ => None,
+                };
+                assert_eq!(
+                    imported.map(|file| file.document.path.as_str()),
+                    expected,
+                    "{specifier}"
+                );
+            }
+            resolve_unshared(graph, documents, namespace, work_max)
+        },
+    );
+    let imports = result
+        .occurrences
+        .iter()
+        .filter(|edge| {
+            edge.role == ReferenceRole::Import && edge.binding.unit().key().as_str() == "main.js"
+        })
+        .map(|edge| source_of(edge, source))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        imports,
+        ["export { run } from './tasks.js';"],
+        "{:?}",
+        labelled(&result)
+    );
+    let found = calls(&result, "consumer.js")
+        .map(target)
+        .collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "{:?}", labelled(&result));
+    assert!(found[0].ends_with("tasks.js#run"));
+}
+
+#[test]
 fn typescript_1738_esm_imports_and_reexports_keep_exact_runtime_files() {
     let source = "import { run } from './bridge.mjs'; export function use() { run(); }";
     let result = resolution(

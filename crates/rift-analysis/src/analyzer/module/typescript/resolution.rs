@@ -16,11 +16,30 @@ pub(crate) struct ResolutionModes {
     packages: BTreeMap<String, Loader>,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CompilerOptions {
-    module_resolution: Option<String>,
-    module: Option<String>,
+    module_resolution: Option<CompilerModuleMode>,
+    module: Option<CompilerModuleMode>,
+}
+
+/// Compiler option values that select Node ESM file lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(from = "String")]
+enum CompilerModuleMode {
+    Node16,
+    NodeNext,
+    Other,
+}
+
+impl From<String> for CompilerModuleMode {
+    fn from(value: String) -> Self {
+        match EcmaScriptWellKnownName::parse(&value.to_ascii_lowercase()) {
+            Some(EcmaScriptWellKnownName::Node16) => Self::Node16,
+            Some(EcmaScriptWellKnownName::NodeNext) => Self::NodeNext,
+            _ => Self::Other,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -50,10 +69,10 @@ impl Config {
             return None;
         }
         let result = if let Some(options) = memo.get(path) {
-            options.clone()
+            *options
         } else {
             let options = Self::read_options(path, sources, visiting, memo);
-            memo.insert(path.to_owned(), options.clone());
+            memo.insert(path.to_owned(), options);
             options
         };
         visiting.remove(path);
@@ -240,11 +259,10 @@ impl ResolutionModes {
             {
                 let node = Config::read(path, &configs, &mut BTreeSet::new(), &mut BTreeMap::new())
                     .and_then(|options| options.module_resolution.or(options.module))
-                    .and_then(|value| EcmaScriptWellKnownName::parse(&value.to_ascii_lowercase()))
                     .is_some_and(|kind| {
                         matches!(
                             kind,
-                            EcmaScriptWellKnownName::Node16 | EcmaScriptWellKnownName::NodeNext
+                            CompilerModuleMode::Node16 | CompilerModuleMode::NodeNext
                         )
                     });
                 modes
@@ -318,6 +336,22 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
+    fn compiler_options_1738_decode_modes_case_insensitively() {
+        use super::{CompilerModuleMode, CompilerOptions};
+        for (value, expected) in [
+            ("Node16", CompilerModuleMode::Node16),
+            ("nOdEnExT", CompilerModuleMode::NodeNext),
+            ("bundler", CompilerModuleMode::Other),
+            ("unknown", CompilerModuleMode::Other),
+        ] {
+            let text = format!(r#"{{"moduleResolution":"{value}","module":"{value}"}}"#);
+            let options: CompilerOptions = serde_json::from_str(&text).expect("options");
+            assert_eq!(options.module_resolution, Some(expected));
+            assert_eq!(options.module, Some(expected));
+        }
+    }
+
+    #[test]
     fn extends_1738_cycle_merges_both_configs() {
         let sources = std::collections::BTreeMap::from([
             (
@@ -336,8 +370,11 @@ mod tests {
             &mut BTreeMap::new(),
         )
         .expect("cycle options");
-        assert_eq!(options.module.as_deref(), Some("nodenext"));
-        assert_eq!(options.module_resolution.as_deref(), Some("node16"));
+        assert_eq!(options.module, Some(super::CompilerModuleMode::NodeNext));
+        assert_eq!(
+            options.module_resolution,
+            Some(super::CompilerModuleMode::Node16)
+        );
     }
 
     #[test]
@@ -364,8 +401,11 @@ mod tests {
         let options =
             super::Config::read("tsconfig.json", &sources, &mut BTreeSet::new(), &mut memo)
                 .expect("diamond options");
-        assert_eq!(options.module.as_deref(), Some("nodenext"));
-        assert_eq!(options.module_resolution.as_deref(), Some("node16"));
+        assert_eq!(options.module, Some(super::CompilerModuleMode::NodeNext));
+        assert_eq!(
+            options.module_resolution,
+            Some(super::CompilerModuleMode::Node16)
+        );
         assert_eq!(memo.len(), 4);
     }
 
@@ -436,6 +476,14 @@ mod tests {
             .map(|path| ProjectPath::new(path).expect("path"));
         for (config, expected) in [
             (r#"{"extends":"./base"}"#, Loader::Module),
+            (
+                r#"{"compilerOptions":{"module":"NoDeNeXt"}}"#,
+                Loader::Module,
+            ),
+            (
+                r#"{"extends":"./base.json","compilerOptions":{"moduleResolution":"unknown","module":"NodeNext"}}"#,
+                Loader::CommonJs,
+            ),
             (
                 r#"{"extends":["./other.json","./base.json"]}"#,
                 Loader::Module,

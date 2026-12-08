@@ -164,7 +164,7 @@ impl<'source> Exports<'_, 'source> {
         if EcmaScriptLanguage::JavaScript.matches(&from.document.facts.language().name)
             && self.modes.mode(from_path, work) == ModuleMode::Esm
         {
-            return module_extension(&path)
+            return javascript_esm_extension(&path)
                 .then(|| self.files.get(&path))
                 .flatten();
         }
@@ -1244,20 +1244,17 @@ fn first_declared<'index, 'source>(
 pub(super) fn module_extension(path: &str) -> bool {
     path.rfind('.')
         .and_then(|start| EcmaScriptExtension::parse(&path[start..]))
+        .is_some_and(|extension| !matches!(extension, EcmaScriptExtension::Node))
+}
+
+/// Node ESM runtime files. JSON import attributes are not captured by this resolver.
+pub(super) fn javascript_esm_extension(path: &str) -> bool {
+    path.rfind('.')
+        .and_then(|start| EcmaScriptExtension::parse(&path[start..]))
         .is_some_and(|extension| {
             matches!(
                 extension,
-                EcmaScriptExtension::Ts
-                    | EcmaScriptExtension::Tsx
-                    | EcmaScriptExtension::Dts
-                    | EcmaScriptExtension::Mts
-                    | EcmaScriptExtension::Dmts
-                    | EcmaScriptExtension::Cts
-                    | EcmaScriptExtension::Dcts
-                    | EcmaScriptExtension::Js
-                    | EcmaScriptExtension::Jsx
-                    | EcmaScriptExtension::Mjs
-                    | EcmaScriptExtension::Cjs
+                EcmaScriptExtension::Js | EcmaScriptExtension::Mjs | EcmaScriptExtension::Cjs
             )
         })
 }
