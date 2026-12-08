@@ -82,6 +82,7 @@ pub(crate) fn parse_documented_type(
     let start = "type _ = ".len();
     let end = comparison.len().checked_sub(1)?;
     normalize_documented_type(&mut comparison[start..end]);
+    normalize_closure_types(&mut comparison[start..end]);
     let tree = parser.parse(&comparison, None)?;
     let root = tree.root_node();
     if root.has_error() {
@@ -133,6 +134,79 @@ fn normalize_documented_type(bytes: &mut [u8]) {
             end -= 1;
         } else {
             break;
+        }
+    }
+}
+
+/// Retains type-name offsets while making Closure generics and function types parseable.
+/// Function arguments become tuple elements and the return becomes a union member:
+/// `function(Foo): Bar` becomes `[        Foo]| Bar`. Only reference sites are read
+/// from this tree; it supplies no function shape or assignability facts.
+fn normalize_closure_types(bytes: &mut [u8]) {
+    let mut at = 0;
+    let mut parentheses = Vec::new();
+    while at < bytes.len() {
+        match bytes[at] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                at += 1;
+                while at < bytes.len() {
+                    if bytes[at] == b'\\' {
+                        at = (at + 2).min(bytes.len());
+                    } else if bytes[at] == quote {
+                        at += 1;
+                        break;
+                    } else {
+                        at += 1;
+                    }
+                }
+            }
+            b'.' if bytes.get(at + 1) == Some(&b'<') => {
+                bytes[at] = b' ';
+                at += 1;
+            }
+            b'(' => {
+                parentheses.push(false);
+                at += 1;
+            }
+            b')' => {
+                if parentheses.pop() == Some(true) {
+                    bytes[at] = b']';
+                    let mut after = at + 1;
+                    while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+                        after += 1;
+                    }
+                    if bytes.get(after) == Some(&b':') {
+                        bytes[after] = b'|';
+                    }
+                }
+                at += 1;
+            }
+            byte if byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$') || byte >= 128 => {
+                let start = at;
+                at += 1;
+                while bytes.get(at).is_some_and(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || *byte >= 128
+                }) {
+                    at += 1;
+                }
+                if std::str::from_utf8(&bytes[start..at])
+                    .ok()
+                    .and_then(EcmaScriptKeyword::parse)
+                    == Some(EcmaScriptKeyword::Function)
+                {
+                    let mut open = at;
+                    while bytes.get(open).is_some_and(u8::is_ascii_whitespace) {
+                        open += 1;
+                    }
+                    if bytes.get(open) == Some(&b'(') {
+                        bytes[start..=open].fill(b' ');
+                        bytes[start] = b'[';
+                        parentheses.push(true);
+                        at = open + 1;
+                    }
+                }
+            }
+            _ => at += 1,
         }
     }
 }

@@ -623,7 +623,6 @@ pub struct StaticFactsParts {
     /// Value accesses and type references.
     pub references: Vec<StaticReference>,
     /// Type expressions written inside JavaScript documentation comments.
-    #[serde(default)]
     pub javascript_documented_types: Vec<ByteRange>,
     /// Receiver and property spans for member expressions.
     pub members: Vec<StaticMember>,

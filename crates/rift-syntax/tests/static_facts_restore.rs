@@ -801,3 +801,32 @@ fn javascript_jsdoc_wrappers_and_declarations_restore() {
         ["T", "Foo", "Handler", "Thing", "Thing", "Thing"]
     );
 }
+
+#[test]
+fn javascript_jsdoc_closure_types_keep_original_reference_ranges() {
+    for (written, expected) in [
+        ("Object.<string, Foo>", vec!["Object", "Foo"]),
+        ("Array.<Foo>", vec!["Array", "Foo"]),
+        ("function(Foo): Bar", vec!["Foo", "Bar"]),
+        ("function(Foo, Bar): Baz", vec!["Foo", "Bar", "Baz"]),
+        ("Array.<function(Foo): Bar>", vec!["Array", "Foo", "Bar"]),
+        (
+            "function(function(Foo): Bar): Baz",
+            vec!["Foo", "Bar", "Baz"],
+        ),
+        (
+            "Object.<'function(Fake): False', Foo>",
+            vec!["Object", "Foo"],
+        ),
+    ] {
+        let text = format!("// é\n/** @type {{{written}}} */ let value;");
+        let document = restored(ShippedLanguage::JavaScript, &text);
+        let references = statics(&document)
+            .references()
+            .iter()
+            .filter(|reference| reference.role == rift_core::ReferenceRole::Type)
+            .map(|reference| spelled(&text, reference.target))
+            .collect::<Vec<_>>();
+        assert_eq!(references, expected, "{written}");
+    }
+}

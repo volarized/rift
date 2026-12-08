@@ -28,7 +28,7 @@ pub(in crate::static_analysis) struct Documentation {
 
 /// One tag that types a value: the tag's kind, the named type and the written name.
 struct Tag<'text> {
-    kind: &'text str,
+    kind: EcmaScriptDocTag,
     written: Option<ByteRange>,
     name: Option<&'text str>,
     name_after: u64,
@@ -60,9 +60,32 @@ impl Kinds {
             .map(Visited::syntax_element)
             .filter(|parent| parent.kind_id() == self.scopes[0]);
         for tag in tags(text, range.start) {
-            let scope = match EcmaScriptDocTag::parse(tag.kind) {
-                Some(EcmaScriptDocTag::Template) => Some(range),
-                Some(EcmaScriptDocTag::Typedef | EcmaScriptDocTag::Callback) => {
+            let scope = match tag.kind {
+                EcmaScriptDocTag::Template => comment
+                    .next_named_sibling()
+                    .filter(|next| {
+                        matches!(
+                            EcmaScriptNodeKind::parse(next.kind()),
+                            Some(
+                                EcmaScriptNodeKind::FunctionDeclaration
+                                    | EcmaScriptNodeKind::GeneratorFunctionDeclaration
+                                    | EcmaScriptNodeKind::ClassDeclaration
+                                    | EcmaScriptNodeKind::MethodDefinition
+                                    | EcmaScriptNodeKind::LexicalDeclaration
+                                    | EcmaScriptNodeKind::VariableDeclaration
+                                    | EcmaScriptNodeKind::ExportStatement
+                                    | EcmaScriptNodeKind::ExpressionStatement
+                            )
+                        )
+                    })
+                    .map(|next| {
+                        byte_range(next).map(|next| ByteRange {
+                            start: range.start,
+                            end: next.end,
+                        })
+                    })
+                    .transpose()?,
+                EcmaScriptDocTag::Typedef | EcmaScriptDocTag::Callback => {
                     program.map(byte_range).transpose()?
                 }
                 _ => None,
@@ -80,7 +103,7 @@ impl Kinds {
                             name,
                             scope,
                             available_from: scope.start,
-                            kind: if tag.kind == EcmaScriptDocTag::Typedef.as_str() {
+                            kind: if tag.kind == EcmaScriptDocTag::Typedef {
                                 tag.written
                                     .and_then(|written| type_import(source, written))
                                     .map_or(
@@ -104,9 +127,7 @@ impl Kinds {
             documentation.parser = Some(crate::ecmascript::documented_type_parser()?);
         }
         for tag in tags(text, range.start) {
-            if EcmaScriptDocTag::parse(tag.kind).is_some()
-                && let Some(written) = tag.written
-            {
+            if let Some(written) = tag.written {
                 record_type_references(
                     source,
                     written,
@@ -158,9 +179,7 @@ impl Kinds {
         if let Some(name) = typed {
             // A value takes the comment only when it carries a `@type` tag; a function
             // written as the value keeps the comment otherwise.
-            let mut written = tags
-                .iter()
-                .filter(|tag| tag.kind == EcmaScriptDocTag::Type.as_str());
+            let mut written = tags.iter().filter(|tag| tag.kind == EcmaScriptDocTag::Type);
             let Some(tag) = written.next() else {
                 return Ok(());
             };
@@ -177,12 +196,8 @@ impl Kinds {
         for (name, range) in &parameters {
             let mut written = tags.iter().filter(|tag| {
                 matches!(
-                    EcmaScriptDocTag::parse(tag.kind),
-                    Some(
-                        EcmaScriptDocTag::Param
-                            | EcmaScriptDocTag::Arg
-                            | EcmaScriptDocTag::Argument
-                    )
+                    tag.kind,
+                    EcmaScriptDocTag::Param | EcmaScriptDocTag::Arg | EcmaScriptDocTag::Argument
                 ) && tag.name == Some(*name)
             });
             if let (Some(tag), None) = (written.next(), written.next())
@@ -193,8 +208,8 @@ impl Kinds {
         }
         let mut returns = tags.iter().filter(|tag| {
             matches!(
-                EcmaScriptDocTag::parse(tag.kind),
-                Some(EcmaScriptDocTag::Returns | EcmaScriptDocTag::Return)
+                tag.kind,
+                EcmaScriptDocTag::Returns | EcmaScriptDocTag::Return
             )
         });
         if let (Some(tag), None) = (returns.next(), returns.next())
@@ -442,23 +457,24 @@ fn tags(text: &str, start: u64) -> impl Iterator<Item = Tag<'_>> {
             let tag_length = rest
                 .find(|character: char| !character.is_ascii_alphabetic())
                 .unwrap_or(rest.len());
-            let tag = &rest[..tag_length];
+            let tag = EcmaScriptDocTag::parse(&rest[..tag_length])?;
             let after_tag = &rest[tag_length..];
             let open = after_tag.len() - after_tag.trim_start().len();
             if !after_tag[open..].starts_with('{') {
-                if !matches!(
-                    EcmaScriptDocTag::parse(tag),
-                    Some(EcmaScriptDocTag::Template | EcmaScriptDocTag::Callback)
-                ) {
+                if !matches!(tag, EcmaScriptDocTag::Template | EcmaScriptDocTag::Callback) {
                     return None;
                 }
                 let after = after_tag.trim_start();
-                let length = declaration_names_length(after);
+                let name = if let Some(optional) = after.strip_prefix('[') {
+                    optional[..optional.find(']')?].split('=').next()?.trim()
+                } else {
+                    &after[..declaration_names_length(after)]
+                };
                 return Some(Tag {
                     kind: tag,
                     written: None,
                     name_after: start.checked_add(u64::try_from(at + 1 + tag_length).ok()?)?,
-                    name: Some(&after[..length]).filter(|name| !name.is_empty()),
+                    name: Some(name).filter(|name| !name.is_empty()),
                 });
             }
             let body_start = at + 1 + tag_length + open + 1;

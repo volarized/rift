@@ -98,6 +98,7 @@ text_enum! {
     /// ECMAScript keywords and recognized language terms.
     EcmaScriptKeyword, ecmascript_keywords_round_trip {
         For => "for",
+        Function => "function",
         Export => "export",
         Namespace => "namespace",
         Never => "never",
