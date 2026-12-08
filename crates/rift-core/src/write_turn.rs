@@ -6,13 +6,21 @@
 //! so writers in one process each take the file's turn before they begin a write
 //! transaction: they queue here, however long the holder writes, and the busy
 //! timeout bounds only a wait on another process.
+//!
+//! The turn is a `tokio` mutex, so an async writer awaits it with `lock` or
+//! `lock_owned` and a blocking writer takes it with `blocking_lock`, which `tokio`
+//! admits only outside an asynchronous execution context: on a `spawn_blocking` or
+//! pool thread.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, PoisonError, Weak};
+
+use tokio::sync::Mutex;
 
 /// The turn of every database file a writer of this process holds a turn of.
-static TURNS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+static TURNS: LazyLock<std::sync::Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+    LazyLock::new(std::sync::Mutex::default);
 
 /// The write turn of the database file at `database`: every caller naming the same file
 /// in this process shares one turn while any of them keeps it. The file is named by its

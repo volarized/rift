@@ -50,9 +50,11 @@ pub(crate) struct RepositoryContent {
     pub(crate) analyzer: AnalyzerDigest,
     pub(crate) reader: Mutex<Connection>,
     pending: Mutex<BTreeMap<Key, Weak<SyntaxFacts>>>,
-    /// The database file's in-process write turn, which the history store's writer of the
-    /// same file takes too: every write transaction here begins inside it.
-    pub(crate) writer: Arc<Mutex<()>>,
+    /// The database file's in-process write turn, [`rift_core::write_turn`], which the
+    /// workspace database and the history store of the same file take too: every write
+    /// transaction here begins inside it. The writers here run on `spawn_blocking` and pool
+    /// threads, off the async runtime, and take it with `blocking_lock`.
+    pub(crate) writer: Arc<tokio::sync::Mutex<()>>,
     syntax_flush: Mutex<()>,
     scheduled: AtomicBool,
     /// Set once a write of this handle commits; that write retired other analyzer revisions.
@@ -69,9 +71,7 @@ impl RepositoryContent {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let writer = rift_core::write_turn(&path);
             let mut connection = open_connection(&path, true)?;
-            let held = writer.lock().unwrap_or_else(PoisonError::into_inner);
             // One immediate transaction takes the write lock once per opener instead of once
             // per schema statement. Concurrent openers then queue once through the busy handler,
             // so repeated contention cannot starve a later schema statement past OPEN_WAIT.
@@ -86,15 +86,14 @@ impl RepositoryContent {
             )?;
             crate::repository_generation::initialize(&schema)?;
             schema.commit()?;
-            drop(held);
             // The kept reader answers syntax lookups and waits only as long as a write.
             connection.busy_timeout(WRITE_WAIT)?;
             connection.pragma_update(None, "query_only", true)?;
-            Ok((connection, writer))
+            Ok(connection)
         };
-        let (reader, writer) = opened().map_err(|source| storage_error(&path, "open", source))?;
+        let reader = opened().map_err(|source| storage_error(&path, "open", source))?;
         Ok(Self {
-            writer,
+            writer: rift_core::write_turn(&path),
             path,
             analyzer: AnalyzerDigest::current(),
             reader: Mutex::new(reader),
@@ -273,7 +272,7 @@ impl RepositoryContent {
                     .collect::<Vec<_>>();
                 if !encoded.is_empty() {
                     // Only the database write competes with generation publication.
-                    let _turn = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _turn = self.writer.blocking_lock();
                     // Retirement reads before it writes, so the transaction takes the write
                     // lock at its start, where the busy handler can wait for it.
                     let transaction =
@@ -311,7 +310,7 @@ impl RepositoryContent {
         let mut connection = open_connection(path, false)
             .map_err(|source| storage_error(path, "compact", source))?;
         let turn = rift_core::write_turn(path);
-        let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let _turn = turn.blocking_lock();
         crate::repository_generation::compact(&mut connection, common_directory, |tx| {
             retire(tx, &AnalyzerDigest::current())
         })
@@ -683,7 +682,7 @@ mod tests {
         let (second, second_facts) = analyzed(second_source)?;
         remember(&store, first, &first_facts);
 
-        let turn = store.writer.lock().expect("write turn");
+        let turn = store.writer.blocking_lock();
         scheduled_flush(&store, || {
             // The flush holds a second weak reference once it took its batch, and then
             // waits for the write turn this test holds. A flush that never takes its

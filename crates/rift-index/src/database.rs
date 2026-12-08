@@ -326,11 +326,13 @@ pub struct WorkspaceDatabase {
     database: Db,
     pool: DatabasePool,
     thread: Arc<DatabaseThread>,
-    /// Serializes the file's writers.
+    /// Serializes the file's writers: the file's [`rift_core::write_turn`].
     ///
     /// `SQLite` admits one writer per file. Writes queue here before taking a
-    /// connection, so in-process writers never compete for `SQLite`'s file lock.
-    writes: Mutex<()>,
+    /// connection, and so do the other stores of this process that write the same file,
+    /// the history store and the repository content among them, so in-process writers
+    /// never compete for `SQLite`'s file lock.
+    writes: Arc<Mutex<()>>,
     /// Whether a shutdown has already run the close checkpoint.
     checkpointed: AtomicBool,
     /// Keeps file sizes, page counts, queue length, and open transactions reported while
@@ -462,6 +464,7 @@ impl WorkspaceDatabase {
         // Boxed: the recorded hold stays alive across every await below, and would otherwise
         // sit inline in every future that opens a database.
         let open_lock = Box::new(OpenLock::acquire(database_path, name, pool).await?);
+        let writes = rift_core::write_turn(database_path);
         let mut builder = Db::builder();
         builder
             .models(name.models())
@@ -487,6 +490,11 @@ impl WorkspaceDatabase {
                 .build(SqliteThreadDriver::new(sqlite, Arc::clone(&thread)))
                 .await
                 .map_err(|source| name.failed(database_path, source))?;
+            // The journal switch, the layout, and the open's checkpoint write the file, so
+            // they run inside its write turn.
+            let turn = rift_tracing::lock(name.write_lock_name())
+                .acquire(writes.lock())
+                .await;
             let mut connection = database
                 .connection()
                 .await
@@ -510,6 +518,7 @@ impl WorkspaceDatabase {
             drop(connection);
             drop(open_lock);
             checkpoint_at_open(&database, name, database_path, pool).await;
+            drop(turn);
             let queue_length = thread.observe_queue_length();
             let transactions_active = thread.observe_transactions_active();
             let sizes = database_path.to_owned();
@@ -524,7 +533,7 @@ impl WorkspaceDatabase {
                 database,
                 pool,
                 thread: Arc::clone(&thread),
-                writes: Mutex::new(()),
+                writes: Arc::clone(&writes),
                 checkpointed: AtomicBool::new(false),
                 readings: Arc::new(DatabaseReadings {
                     _guards: [file_sizes, page_counts, queue_length, transactions_active],
@@ -2766,6 +2775,58 @@ mod tests {
             .await?;
         crate::lexical::require_pragma_row(&query_only, &[Value::I64(0)])?;
         transaction.rollback().await?;
+        Ok(())
+    }
+
+    /// A write of the workspace database holds the file while another store of this
+    /// process, as the history store does, takes the file's write turn and begins its own
+    /// transaction on a connection whose busy wait is 10 ms. The other store waits for the
+    /// turn the workspace write holds instead of failing busy, and commits after it.
+    #[tokio::test]
+    async fn another_store_of_the_file_waits_for_a_workspace_write() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let database = WorkspaceDatabase::open(&path, DatabaseName::Index, pool()).await?;
+        let mut writing = database.writing().await?;
+        let mut transaction = writing.transaction().await?;
+        LexicalFileRecord::create()
+            .project_path("held".to_owned())
+            .digest(vec![0_u8; 4])
+            .exec(&mut transaction)
+            .await?;
+
+        let (started, start) = tokio::sync::oneshot::channel();
+        let other_path = path.clone();
+        let other = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
+            let mut connection = rusqlite::Connection::open(&other_path)?;
+            connection.busy_timeout(Duration::from_millis(10))?;
+            let turn = rift_core::write_turn(&other_path);
+            let _ = started.send(());
+            let _turn = turn.blocking_lock();
+            let other =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            other.execute_batch("CREATE TABLE other_store(value INTEGER)")?;
+            other.commit()
+        });
+        start.await?;
+        // The workspace write keeps the file twenty times the other store's busy wait.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        transaction.commit().await?;
+        drop(writing);
+        other.await??;
+
+        let mut reading = database.connection().await?;
+        let tables = toasty::sql::query(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'other_store'",
+        )
+        .column_types([Type::I64])
+        .exec(&mut reading)
+        .await?;
+        crate::lexical::require_pragma_row(&tables, &[Value::I64(1)])?;
+        drop(reading);
+        database
+            .shutdown(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await?;
         Ok(())
     }
 

@@ -863,8 +863,8 @@ async fn a_trim_the_store_refuses_is_logged_and_keeps_the_commit() -> TestResult
     let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
     let mut task = history_task(directory.path(), None)?;
     let mut filler = task.store.filler()?.ok_or("no other filler runs")?;
-    filler.write_batch(&[unselected_commit()])?;
-    drop(filler);
+    // A store write waits for the file's write turn, which a blocking thread takes.
+    tokio::task::spawn_blocking(move || filler.write_batch(&[unselected_commit()])).await??;
     execute_on_store(
         &task,
         "CREATE TRIGGER keep_commits BEFORE DELETE ON @commits \

@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::PoisonError;
 
 use rift_core::FileDigest;
 use rift_error::RiftError;
@@ -296,12 +295,7 @@ impl RepositoryView {
         let _turn = rift_tracing::traced!(
             component = "index",
             operation = "index.repository_writer_wait",
-            {
-                self.store
-                    .writer
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-            }
+            { self.store.writer.blocking_lock() }
         );
         let result = || {
             const WRITE_CACHE_KIB: i64 = 24 * 1024;
