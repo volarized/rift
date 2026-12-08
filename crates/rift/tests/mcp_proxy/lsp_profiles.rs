@@ -303,8 +303,8 @@ async fn require_profile_scope(
     let extra_arguments = query::retrieval(&serde_json::from_value(json!({
         "query":"beacon", "target":"symbol", "scope":"local@docs"
     }))?)?;
-    let extra = within(
-        "unregistered extra scope",
+    let unregistered = within(
+        "unregistered project scope",
         client.call_tool(
             rmcp::model::CallToolRequestParams::new("search").with_arguments(
                 serde_json::from_value(serde_json::to_value(extra_arguments)?)?,
@@ -313,10 +313,10 @@ async fn require_profile_scope(
     )
     .await?;
     assert!(
-        !extra
+        !unregistered
             .as_ref()
             .is_ok_and(|answer| answer.is_error != Some(true)),
-        "a profile does not register an extra workspace: {extra:?}"
+        "a profile does not register a project: {unregistered:?}"
     );
     Ok(())
 }
@@ -394,7 +394,7 @@ async fn cli_profiles_combine_search_preserve_views_and_select_each_project_engi
         "profiles use the root configuration"
     );
     let configuration = rift_server::load_configuration(root)?;
-    assert!(configuration.mcp.extra.is_empty());
+    assert!(configuration.projects.is_empty());
     assert_eq!(configuration.profiles["docs"].root, "docs");
     let _main_stop = StopOnDrop::new(root);
     let _docs_stop = StopOnDrop::new(&docs);

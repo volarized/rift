@@ -23,8 +23,10 @@ pub fn configuration_violation_error(violation: &ConfigurationViolation) -> Rift
         }};
     }
     match violation {
-        ConfigurationViolation::McpRegistrationInvalid { .. }
-        | ConfigurationViolation::LspPackageManagerLanguageInvalid { .. } => mcp_error(violation),
+        ConfigurationViolation::ScopeRegistrationInvalid { .. }
+        | ConfigurationViolation::LspPackageManagerLanguageInvalid { .. } => {
+            configuration_invalid_error(violation)
+        }
         ConfigurationViolation::LimitOutOfRange { .. } => {
             build!(errors::core::configuration_limit_out_of_range())
         }
@@ -105,7 +107,7 @@ pub fn configuration_violation_error(violation: &ConfigurationViolation) -> Rift
     }
 }
 
-fn mcp_error(violation: &ConfigurationViolation) -> RiftError {
+fn configuration_invalid_error(violation: &ConfigurationViolation) -> RiftError {
     let mut builder = errors::core::configuration_invalid();
     for (key, value) in violation.evidence() {
         builder = builder.with(ErrorContext::new(key, value));

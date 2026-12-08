@@ -362,7 +362,7 @@ impl RiftProxy {
                 .backends
                 .get_key_value(&key)
                 .map(|(name, backend)| vec![(name.as_str(), backend)])
-                .ok_or_else(|| self.extra.refusal(&key, "search", "scope")),
+                .ok_or_else(|| self.registrations.refusal(&key, "search", "scope")),
             (SearchScope::All, None) => Ok(std::iter::once(("local", self))
                 .chain(
                     self.backends
@@ -1007,12 +1007,7 @@ mod tests {
                     "claims.primary",
                     "2030-01-01T00:15:00Z",
                 ),
-                pool(
-                    "extra",
-                    "/fixture/extra",
-                    "claims.extra",
-                    "2030-01-01T00:10:00Z",
-                ),
+                pool("api", "/fixture/api", "claims.api", "2030-01-01T00:10:00Z"),
             ],
             ranking: rift_protocol::configuration::RankingConfiguration::default(),
             results_max: 100,
@@ -1082,27 +1077,27 @@ mod tests {
             results_max: captured.results_max,
             global: None,
         };
-        validate_project_response("/fixture/extra", &response)
+        validate_project_response("/fixture/api", &response)
             .expect("actual local namespace in named backend");
         response.namespace = SymbolNamespace::NamedLocal {
-            name: "extra".to_owned(),
+            name: "api".to_owned(),
         };
         assert!(
-            validate_project_response("/fixture/extra", &response).is_err(),
+            validate_project_response("/fixture/api", &response).is_err(),
             "named namespace must refuse a candidate established under Local"
         );
         response.inputs = rift_server::SearchCandidateInputs::default();
         assert!(
-            validate_project_response("/fixture/extra", &response).is_err(),
+            validate_project_response("/fixture/api", &response).is_err(),
             "an empty backend still retains its actual Local namespace"
         );
         response.namespace = SymbolNamespace::NamedLocal {
             name: "foreign".to_owned(),
         };
-        assert!(validate_project_response("/fixture/extra", &response).is_err());
+        assert!(validate_project_response("/fixture/api", &response).is_err());
         response.namespace = SymbolNamespace::Local;
         response.root = "/fixture/replaced".to_owned();
-        assert!(validate_project_response("/fixture/extra", &response).is_err());
+        assert!(validate_project_response("/fixture/api", &response).is_err());
     }
 
     #[test]
@@ -1143,7 +1138,7 @@ mod tests {
         let mut second = first.clone();
         second.pools[0].view.id = CapturedViewId::parse("claims.second").expect("second view");
         second.pools[1].namespace = Some(SymbolNamespace::NamedLocal {
-            name: "extra".to_owned(),
+            name: "api".to_owned(),
         });
         store
             .save(&params(), &second, limits(), now)
@@ -1167,8 +1162,8 @@ mod tests {
             .expect("decode")
             .expect("accepted")
             .expect("backend");
-        assert_eq!(selected.backend, "extra");
-        assert_eq!(selected.root, "/fixture/extra");
+        assert_eq!(selected.backend, "api");
+        assert_eq!(selected.root, "/fixture/api");
         assert_eq!(selected.view, captured.pools[1].view);
         assert!(matches!(
             store.backend(
@@ -1328,7 +1323,7 @@ mod tests {
             captured_view(&captured).expect_err("ambiguous view").slug(),
             errors::server::read_invalid::SLUG
         );
-        captured.pools[1].view.id = CapturedViewId::parse("claims.extra").expect("key");
+        captured.pools[1].view.id = CapturedViewId::parse("claims.api").expect("key");
         captured.pools[1].view.expires_at = "not-a-time".to_owned();
         let error = captured_view(&captured).expect_err("expiry");
         assert_eq!(error.slug(), errors::mcp::forward_failed::SLUG);

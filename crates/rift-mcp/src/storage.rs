@@ -355,15 +355,14 @@ mod tests {
     async fn named_storage_refuses_another_owner_before_database_open() {
         use rift_protocol::identity::SymbolNamespace;
         let root = tempfile::tempdir().expect("workspace");
-        let cloud = SymbolNamespace::NamedLocal {
-            name: "cloud".to_owned(),
+        let api = SymbolNamespace::NamedLocal {
+            name: "api".to_owned(),
         };
         let other = SymbolNamespace::NamedLocal {
             name: "other".to_owned(),
         };
-        let guard = Arc::new(
-            crate::election::claim_with_owner(root.path(), &cloud).expect("named election"),
-        );
+        let guard =
+            Arc::new(crate::election::claim_with_owner(root.path(), &api).expect("named election"));
         let refused =
             super::workspace_state_directory(root.path(), &other).expect("other directory");
         assert!(
@@ -379,7 +378,7 @@ mod tests {
         assert!(!refused.exists(), "wrong owner opens no storage");
         let other_root = tempfile::tempdir().expect("other workspace");
         assert!(
-            WorkspaceStorage::open_elected_for_owner(other_root.path(), &cloud, guard)
+            WorkspaceStorage::open_elected_for_owner(other_root.path(), &api, guard)
                 .await
                 .is_err()
         );
@@ -393,18 +392,17 @@ mod tests {
     async fn named_and_primary_storage_hold_independent_databases() {
         use rift_protocol::identity::SymbolNamespace;
         let root = tempfile::tempdir().expect("workspace");
-        let cloud = SymbolNamespace::NamedLocal {
-            name: "cloud".to_owned(),
+        let api = SymbolNamespace::NamedLocal {
+            name: "api".to_owned(),
         };
         let primary_guard =
             Arc::new(crate::election::claim(root.path()).expect("primary election"));
-        let named_guard = Arc::new(
-            crate::election::claim_with_owner(root.path(), &cloud).expect("named election"),
-        );
+        let named_guard =
+            Arc::new(crate::election::claim_with_owner(root.path(), &api).expect("named election"));
         let primary = WorkspaceStorage::open_elected(root.path(), primary_guard)
             .await
             .expect("primary storage");
-        let named = WorkspaceStorage::open_elected_for_owner(root.path(), &cloud, named_guard)
+        let named = WorkspaceStorage::open_elected_for_owner(root.path(), &api, named_guard)
             .await
             .expect("named storage");
         assert!(!Arc::ptr_eq(&primary.database(), &named.database()));
@@ -414,7 +412,7 @@ mod tests {
                 .validate_owner(root.path(), &SymbolNamespace::Local)
                 .is_err()
         );
-        assert!(primary.validate_owner(root.path(), &cloud).is_err());
+        assert!(primary.validate_owner(root.path(), &api).is_err());
     }
 
     #[tokio::test]

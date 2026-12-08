@@ -64,11 +64,11 @@ fn test_config_cli_project_and_global_preserve_content_without_reporting() -> Te
 fn test_config_cli_path_selects_project_and_conflicts_with_user() -> TestResult {
     let root = tempfile::tempdir()?;
     let home = tempfile::tempdir()?;
-    let extra = root.path().join("extra workspace");
-    fs::create_dir(&extra)?;
+    let registered = root.path().join("registered workspace");
+    fs::create_dir(&registered)?;
     for path in [
-        "extra workspace",
-        extra.to_str().ok_or("extra path is not UTF-8")?,
+        "registered workspace",
+        registered.to_str().ok_or("project path is not UTF-8")?,
     ] {
         let output = run(
             root.path(),
@@ -83,10 +83,14 @@ fn test_config_cli_path_selects_project_and_conflicts_with_user() -> TestResult 
             ],
         )?;
         assert!(output.status.success(), "{output:?}");
-        assert!(rift_server::load_configuration(&extra)?.telemetry.disabled);
+        assert!(
+            rift_server::load_configuration(&registered)?
+                .telemetry
+                .disabled
+        );
         assert!(!root.path().join("rift.toml").exists());
     }
-    let original = fs::read_to_string(extra.join("rift.toml"))?;
+    let original = fs::read_to_string(registered.join("rift.toml"))?;
     let output = run(
         root.path(),
         home.path(),
@@ -94,16 +98,16 @@ fn test_config_cli_path_selects_project_and_conflicts_with_user() -> TestResult 
             "config",
             "set",
             "--path",
-            "extra workspace",
+            "registered workspace",
             "--user",
             "telemetry.disabled",
             "false",
         ],
     )?;
     assert!(!output.status.success(), "{output:?}");
-    assert_eq!(fs::read_to_string(extra.join("rift.toml"))?, original);
+    assert_eq!(fs::read_to_string(registered.join("rift.toml"))?, original);
     assert!(!home.path().join(".rift/config.toml").exists());
-    for path in ["missing workspace", "extra workspace/rift.toml"] {
+    for path in ["missing workspace", "registered workspace/rift.toml"] {
         let output = run(
             root.path(),
             home.path(),
@@ -120,7 +124,7 @@ fn test_config_cli_path_selects_project_and_conflicts_with_user() -> TestResult 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("existing directory"), "{stderr}");
         assert!(stderr.contains("--path"), "{stderr}");
-        assert_eq!(fs::read_to_string(extra.join("rift.toml"))?, original);
+        assert_eq!(fs::read_to_string(registered.join("rift.toml"))?, original);
     }
     assert!(!root.path().join("missing workspace").exists());
     assert!(!root.path().join("rift.toml").exists());

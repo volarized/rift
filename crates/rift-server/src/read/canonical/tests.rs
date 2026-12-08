@@ -239,7 +239,7 @@ fn captured_source_selection_refuses_different_root_owner_and_changed_file_ident
         (
             directory.path(),
             SymbolNamespace::NamedLocal {
-                name: "cloud".to_owned(),
+                name: "api".to_owned(),
             },
         ),
         WorkspaceIndexLimits::default(),
@@ -371,7 +371,7 @@ fn captured_view_keeps_original_expiry_and_refuses_changed_context() {
         );
     }
     let foreign = SymbolNamespace::NamedLocal {
-        name: "cloud".to_owned(),
+        name: "api".to_owned(),
     };
     assert_eq!(
         store.captured_view_at(&view.id, reads.index.root(), &foreign, now),

@@ -39,7 +39,7 @@ pub(super) fn backend_key<RegistryField>(owner: &SymbolNamespace<RegistryField>)
         SymbolNamespace::NamedLocal { name } => Some(name.clone()),
         SymbolNamespace::ProfileLocal { name } => Some(profile_key(name)),
         SymbolNamespace::NamedProfileLocal { project, name } => {
-            Some(extra_profile_key(project, name))
+            Some(project_profile_key(project, name))
         }
         _ => None,
     }
@@ -50,8 +50,8 @@ pub(super) fn scope_key(scope: &rift_protocol::read::SearchScope) -> Option<Stri
     scope.project_namespace().as_ref().and_then(backend_key)
 }
 
-/// The backend key of a registered profile defined by the extra project `project`.
-pub(super) fn extra_profile_key(project: &str, name: &str) -> String {
+/// The backend key of a registered profile defined by the registered project `project`.
+pub(super) fn project_profile_key(project: &str, name: &str) -> String {
     format!("{project}{PROFILE_SEPARATOR}{name}")
 }
 
@@ -289,37 +289,37 @@ mod tests {
     }
 
     #[test]
-    fn profile_identity_roundtrip_keeps_extra_with_same_name_distinct()
+    fn profile_identity_roundtrip_keeps_project_with_same_name_distinct()
     -> Result<(), Box<dyn std::error::Error>> {
         let original = SymbolFqdn::parse("rift://symbol/local/~/rust/app#name%2Fpart~2")?;
         let mut profile = original.clone();
-        let mut extra = original.clone();
+        let mut named = original.clone();
         qualify_id(&mut profile, ":docs")?;
-        qualify_id(&mut extra, "docs")?;
+        qualify_id(&mut named, "docs")?;
         assert!(profile.as_str().starts_with("rift://symbol/local:docs/~/"));
-        assert!(extra.as_str().starts_with("rift://symbol/local@docs/~/"));
-        assert_ne!(profile, extra);
+        assert!(named.as_str().starts_with("rift://symbol/local@docs/~/"));
+        assert_ne!(profile, named);
         assert_eq!(dispatch_id(&profile, ":docs")?, original);
-        assert_eq!(dispatch_id(&extra, "docs")?, original);
+        assert_eq!(dispatch_id(&named, "docs")?, original);
         assert!(dispatch_id(&profile, "docs").is_err());
-        assert!(dispatch_id(&extra, ":docs").is_err());
+        assert!(dispatch_id(&named, ":docs").is_err());
         assert!(dispatch_id(&profile, ":other").is_err());
         Ok(())
     }
 
     #[test]
-    fn extra_profile_identity_roundtrip_keeps_extra_and_root_profile_distinct()
+    fn project_profile_identity_roundtrip_keeps_project_and_root_profile_distinct()
     -> Result<(), Box<dyn std::error::Error>> {
         let original = SymbolFqdn::parse("rift://symbol/local/~/rust/app#beacon")?;
-        let mut extra_profile = original.clone();
-        qualify_id(&mut extra_profile, "sdk:docs")?;
+        let mut project_profile = original.clone();
+        qualify_id(&mut project_profile, "sdk:docs")?;
         assert_eq!(
-            extra_profile.as_str(),
+            project_profile.as_str(),
             "rift://symbol/local@sdk:docs/~/rust/app#beacon"
         );
-        assert_eq!(dispatch_id(&extra_profile, "sdk:docs")?, original);
+        assert_eq!(dispatch_id(&project_profile, "sdk:docs")?, original);
         for backend in ["sdk", ":docs", "sdk:api", "other:docs"] {
-            assert!(dispatch_id(&extra_profile, backend).is_err(), "{backend}");
+            assert!(dispatch_id(&project_profile, backend).is_err(), "{backend}");
         }
         let owner = SymbolNamespace::NamedProfileLocal {
             project: "sdk".to_owned(),

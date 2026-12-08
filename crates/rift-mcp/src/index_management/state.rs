@@ -37,7 +37,7 @@ pub struct WorkspaceIndexInfo {
     pub counts: Option<IndexCounts>,
     /// Whether an explicit sync holds the workspace's sync lock.
     pub syncing: bool,
-    /// The registration name of an extra project or profile the current project serves.
+    /// The registration name of a project or profile the current project serves.
     pub name: Option<String>,
 }
 
@@ -63,8 +63,9 @@ pub fn info(root: &Path) -> Result<IndexInfo, RiftError> {
 }
 
 /// Reads [`info`] for every project folder a proxy started at `root` serves: the
-/// repository at `root` and its worktrees, its profiles, each extra project, and each extra
-/// project's worktrees and profiles. A shared repository index several of them use is counted once.
+/// repository at `root` and its worktrees, its profiles, each registered project, and
+/// each registered project's worktrees and profiles. A shared repository index several
+/// of them use is counted once.
 ///
 /// # Errors
 /// Reports a configuration the proxy refuses, or unreadable workspace state.
@@ -93,8 +94,8 @@ pub fn served_info(root: &Path, home: Option<&Path>) -> Result<IndexInfo, RiftEr
 }
 
 /// Reads the project folder at `root`, then each project it serves by registration name:
-/// its profiles, each extra project, and each extra project's profiles. Worktrees and other
-/// indexes stay out, and so does the shared repository index size.
+/// its profiles, each registered project, and each registered project's profiles.
+/// Worktrees and other indexes stay out, and so does the shared repository index size.
 ///
 /// # Errors
 /// Reports a configuration the proxy refuses, or unreadable workspace state.

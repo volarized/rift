@@ -245,7 +245,7 @@ impl RiftProxy {
     ) -> Result<&Self, RiftError> {
         self.backends
             .get(name)
-            .ok_or_else(|| self.extra.refusal(name, &request.name, "scope"))
+            .ok_or_else(|| self.registrations.refusal(name, &request.name, "scope"))
     }
 
     pub(in crate::proxy) async fn forward_read(

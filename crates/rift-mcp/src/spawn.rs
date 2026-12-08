@@ -694,7 +694,7 @@ mod tests {
         for owner in [
             SymbolNamespace::Local,
             SymbolNamespace::NamedLocal {
-                name: "cloud".to_owned(),
+                name: "api".to_owned(),
             },
         ] {
             let command = super::detached_command_with_owner(directory.path(), &owner)?;

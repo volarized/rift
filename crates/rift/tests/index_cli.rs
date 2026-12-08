@@ -146,7 +146,7 @@ fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult 
     let root = workspace.path().canonicalize()?;
     std::fs::write(
         root.join("rift.toml"),
-        "[mcp.extra]\nalpha = \"alpha\"\nbeta = \"beta\"\n",
+        "[projects]\nalpha = \"alpha\"\nbeta = \"beta\"\n",
     )?;
     let mut expected = Vec::new();
     for (name, index_bytes, store_bytes, symbols) in [
@@ -231,7 +231,7 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
     let root = workspace.path().canonicalize()?;
     std::fs::write(
         root.join("rift.toml"),
-        "[mcp.extra]\nalpha = \"alpha\"\nbeta = \"beta\"\n",
+        "[projects]\nalpha = \"alpha\"\nbeta = \"beta\"\n",
     )?;
     for (name, symbols) in [("", 5), ("alpha", 7), ("beta", 11)] {
         let project = root.join(name);
@@ -319,7 +319,7 @@ fn info_reads_the_project_that_holds_the_current_folder() -> TestResult {
     std::fs::create_dir_all(alpha.join("inner"))?;
     git(&root, &["init", "-q"])?;
     git(&alpha, &["init", "-q"])?;
-    std::fs::write(root.join("rift.toml"), "[mcp.extra]\nalpha = \"alpha\"\n")?;
+    std::fs::write(root.join("rift.toml"), "[projects]\nalpha = \"alpha\"\n")?;
     indexed_project(&root, 100, 0, 5)?;
     indexed_project(&alpha, 100, 0, 7)?;
     let rows = |folder: &Path, arguments: &[&str]| -> Result<Vec<_>, Box<dyn std::error::Error>> {
@@ -356,20 +356,26 @@ fn info_reads_the_project_that_holds_the_current_folder() -> TestResult {
 }
 
 #[test]
-fn info_includes_extra_projects_worktree_indexes() -> TestResult {
+fn info_includes_registered_projects_worktree_indexes() -> TestResult {
     let workspace = tempfile::tempdir()?;
     let home = tempfile::tempdir()?;
     let root = workspace.path().canonicalize()?;
-    let extra = root.join("extra");
+    let registered = root.join("registered");
     let linked = root.join("linked");
-    std::fs::create_dir(&extra)?;
-    git(&extra, &["init", "-q"])?;
-    std::fs::write(extra.join("lib.rs"), "pub fn beacon() {}")?;
-    git(&extra, &["add", "."])?;
-    git(&extra, &["commit", "-qm", "add source"])?;
-    git(&extra, &["worktree", "add", "-qb", "linked", "../linked"])?;
-    std::fs::write(root.join("rift.toml"), "[mcp.extra]\nextra = \"extra\"\n")?;
-    let extra_bytes = indexed_project(&extra, 100, 200, 7)?;
+    std::fs::create_dir(&registered)?;
+    git(&registered, &["init", "-q"])?;
+    std::fs::write(registered.join("lib.rs"), "pub fn beacon() {}")?;
+    git(&registered, &["add", "."])?;
+    git(&registered, &["commit", "-qm", "add source"])?;
+    git(
+        &registered,
+        &["worktree", "add", "-qb", "linked", "../linked"],
+    )?;
+    std::fs::write(
+        root.join("rift.toml"),
+        "[projects]\nregistered = \"registered\"\n",
+    )?;
+    let project_bytes = indexed_project(&registered, 100, 200, 7)?;
     let linked_bytes = indexed_project(&linked, 200, 300, 11)?;
     let current = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
     let linked = linked.canonicalize()?;
@@ -390,12 +396,12 @@ fn info_includes_extra_projects_worktree_indexes() -> TestResult {
     let row = rows
         .iter()
         .find(|row| row["path"].as_str() == linked.to_str())
-        .ok_or_else(|| format!("extra project worktree must be listed: {info}"))?;
+        .ok_or_else(|| format!("registered project worktree must be listed: {info}"))?;
     assert_eq!(rows.len(), 3, "{info}");
     assert_eq!(row["symbols"], 11, "{info}");
     assert_eq!(row["edges"], 22, "{info}");
     assert_eq!(row["bytes"], linked_bytes, "{info}");
-    assert_eq!(info["bytes"], extra_bytes + linked_bytes, "{info}");
+    assert_eq!(info["bytes"], project_bytes + linked_bytes, "{info}");
     Ok(())
 }
 

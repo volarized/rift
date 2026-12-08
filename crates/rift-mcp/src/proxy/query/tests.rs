@@ -2,7 +2,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rift_protocol::configuration::{McpConfiguration, ServerConfiguration};
+use rift_protocol::configuration::{ProjectsConfiguration, ServerConfiguration};
 use rift_protocol::lock::ProductIdentity;
 use rift_protocol::query::{QueryAnswer, QueryResult};
 use rmcp::ErrorData;
@@ -13,7 +13,7 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer, RunningService};
 use serde_json::{Value, json};
 
-use super::super::{RiftProxy, Upstream, extra::Registrations};
+use super::super::{RiftProxy, Upstream, projects::Registrations};
 use crate::output::OutputPolicy;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -85,13 +85,14 @@ impl rmcp::ServerHandler for RecordingUpstream {
     }
 }
 
-/// A proxy for `root` that registered `extra_root` as `api`.
-fn proxy_with_api(root: &Path, extra_root: &Path) -> TestResult<RiftProxy> {
-    let mut saved = McpConfiguration::default();
-    saved
-        .extra
-        .insert("api".to_owned(), extra_root.to_string_lossy().into_owned());
-    let extra = Registrations::accept(root, &saved, &[], None)?;
+/// A proxy for `root` that registered `registered_root` as `api`.
+fn proxy_with_api(root: &Path, registered_root: &Path) -> TestResult<RiftProxy> {
+    let mut saved = ProjectsConfiguration::default();
+    saved.insert(
+        "api".to_owned(),
+        registered_root.to_string_lossy().into_owned(),
+    );
+    let registrations = Registrations::accept(root, &saved, &[], None)?;
     let identity = ProductIdentity {
         version: "0.0.11+b006b8433ba06679f06a3c7f0743d65634d32c34".to_owned(),
         schema_digest: "c".repeat(64),
@@ -101,7 +102,7 @@ fn proxy_with_api(root: &Path, extra_root: &Path) -> TestResult<RiftProxy> {
         identity,
         OutputPolicy::All,
         &ServerConfiguration::default(),
-        extra,
+        registrations,
     ))
 }
 
@@ -181,17 +182,17 @@ fn tools(upstream: &RecordingUpstream) -> Vec<String> {
 }
 
 /// `[search] default_scope = "all"` in the primary project's `rift.toml` sends a service
-/// naming no `:scope` to every accepted project: the primary reads `all` and the extra
+/// naming no `:scope` to every accepted project: the primary reads `all` and the registered
 /// project reads its own tree.
 #[tokio::test]
 async fn test_default_scope_all_routes_an_unnamed_scope_to_every_accepted_project() -> TestResult {
     let primary = tempfile::tempdir()?;
-    let extra = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
     std::fs::write(
         primary.path().join("rift.toml"),
         "[search]\ndefault_scope = \"all\"\n",
     )?;
-    let proxy = proxy_with_api(primary.path(), extra.path())?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
     let (local, _local_connection) = connect_recording_upstream(&proxy).await?;
     let (api, _api_connection) = connect_recording_upstream(&proxy.backends["api"]).await?;
 
@@ -210,12 +211,12 @@ async fn test_default_scope_all_routes_an_unnamed_scope_to_every_accepted_projec
 #[tokio::test]
 async fn test_default_scope_all_leaves_a_named_scope_with_the_primary_project() -> TestResult {
     let primary = tempfile::tempdir()?;
-    let extra = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
     std::fs::write(
         primary.path().join("rift.toml"),
         "[search]\ndefault_scope = \"all\"\n",
     )?;
-    let proxy = proxy_with_api(primary.path(), extra.path())?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
     let (local, _local_connection) = connect_recording_upstream(&proxy).await?;
     let (api, _api_connection) = connect_recording_upstream(&proxy.backends["api"]).await?;
     let request = pattern_search(":scope 'local';")?;
@@ -234,8 +235,8 @@ async fn test_default_scope_all_leaves_a_named_scope_with_the_primary_project() 
 #[tokio::test]
 async fn test_an_unnamed_scope_stays_with_the_primary_project_by_default() -> TestResult {
     let primary = tempfile::tempdir()?;
-    let extra = tempfile::tempdir()?;
-    let proxy = proxy_with_api(primary.path(), extra.path())?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
     let (local, _local_connection) = connect_recording_upstream(&proxy).await?;
     let (api, _api_connection) = connect_recording_upstream(&proxy.backends["api"]).await?;
 
@@ -252,12 +253,12 @@ async fn test_an_unnamed_scope_stays_with_the_primary_project_by_default() -> Te
 #[tokio::test]
 async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult {
     let primary = tempfile::tempdir()?;
-    let extra = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
     std::fs::write(
         primary.path().join("rift.toml"),
         "[search]\ndefault_scope = \"all\"\n",
     )?;
-    let proxy = proxy_with_api(primary.path(), extra.path())?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
     let revised = |digit: &str| RecordingUpstream {
         revision: Some(format!("rift://revision/tree/{}.1", digit.repeat(16))),
         ..RecordingUpstream::default()
@@ -395,16 +396,16 @@ fn query_retention_accepts_more_than_the_old_aggregate_byte_bound() {
 #[tokio::test]
 async fn proxy_retention_uses_the_primary_project_configuration() -> TestResult {
     let primary = tempfile::tempdir()?;
-    let extra = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
     std::fs::write(
         primary.path().join("rift.toml"),
         "[search.query]\nretained_views = 2\nretained_size = '32mb'\n",
     )?;
     std::fs::write(
-        extra.path().join("rift.toml"),
+        registered.path().join("rift.toml"),
         "[search.query]\nretained_views = 1\nretained_size = '1mb'\n",
     )?;
-    let proxy = proxy_with_api(primary.path(), extra.path())?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
     assert_eq!(
         proxy.retention_limits().await?,
         rift_server::RetainedViewLimits::new(2, 32 << 20)
@@ -415,12 +416,12 @@ async fn proxy_retention_uses_the_primary_project_configuration() -> TestResult 
 #[tokio::test]
 async fn combined_query_re_evaluates_a_view_released_by_configured_count() -> TestResult {
     let primary = tempfile::tempdir()?;
-    let extra = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
     std::fs::write(
         primary.path().join("rift.toml"),
         "[search]\ndefault_scope = 'all'\n[search.query]\nretained_views = 1\nretained_size = '1mb'\n",
     )?;
-    let proxy = proxy_with_api(primary.path(), extra.path())?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
     let revised = |digit: &str| RecordingUpstream {
         revision: Some(format!("rift://revision/tree/{}.1", digit.repeat(16))),
         ..RecordingUpstream::default()
