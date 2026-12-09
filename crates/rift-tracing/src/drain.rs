@@ -523,6 +523,9 @@ struct LogRoutes {
     retention_records: u64,
     consumers: Mutex<WorkspaceConsumers>,
     options: LogDeliveryOptions,
+    /// The workspace a record that names none is routed to: the process's own records,
+    /// set through [`RunningLogDrain::route_unnamed_to`].
+    fallback: Mutex<Option<String>>,
 }
 
 /// Active routes and retained consumer budgets, admitted under the same lock.
@@ -583,6 +586,7 @@ impl LogRoutes {
             retention_records,
             consumers: Mutex::new(WorkspaceConsumers::default()),
             options,
+            fallback: Mutex::new(None),
         }
     }
 
@@ -592,10 +596,11 @@ impl LogRoutes {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Hands `record` to the consumer of the workspace it names; a record that names
-    /// none, or one with no consumer, is left to stderr.
+    /// Hands `record` to the consumer of the workspace it names, or, when it names none,
+    /// to the consumer of the fallback workspace; a record with no consumer is left to
+    /// stderr.
     fn route(&self, record: LogRecord) {
-        let Some(workspace) = workspace_of(&record) else {
+        let Some(workspace) = workspace_of(&record).or_else(|| self.fallback()) else {
             return;
         };
         if let Some(route) = self.consumers().routes.get(&workspace) {
@@ -649,6 +654,14 @@ impl LogRoutes {
             workspace: workspace.to_owned(),
         });
         Some(running)
+    }
+
+    /// The workspace a record that names none is routed to, when one is set.
+    fn fallback(&self) -> Option<String> {
+        self.fallback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The lane of the consumer routed for `workspace`.
@@ -819,6 +832,27 @@ impl RunningLogDrain {
         let upstream = installed_settlement()?;
         let routes = Arc::clone(upstream.routes.get()?);
         routes.admit(&upstream, workspace, store)
+    }
+
+    /// Routes the records that name no workspace, the process's own, to the consumer of
+    /// `workspace`, on the routing drain of the calling thread's dispatcher.
+    ///
+    /// `workspace` is spelled as for [`Self::for_workspace`]. A record that names none
+    /// still reaches stderr; while `workspace` has no consumer it reaches stderr alone.
+    /// Answers whether that dispatcher has a routing drain.
+    #[must_use]
+    pub fn route_unnamed_to(workspace: &str) -> bool {
+        let Some(upstream) = installed_settlement() else {
+            return false;
+        };
+        let Some(routes) = upstream.routes.get() else {
+            return false;
+        };
+        *routes
+            .fallback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(workspace.to_owned());
+        true
     }
 
     /// Stops the drain and joins it by `deadline`; answers the records left unwritten
