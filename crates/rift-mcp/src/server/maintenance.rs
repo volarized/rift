@@ -195,6 +195,7 @@ pub(crate) async fn sync_workspace(
             history_gate: None,
             blocking: None,
             one_shot: true,
+            peers: None,
         },
     )
     .await?;

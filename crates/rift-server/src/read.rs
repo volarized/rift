@@ -591,6 +591,13 @@ impl ReadService {
         &self.index
     }
 
+    /// The index this snapshot reads, as a shared handle: the complete index of one
+    /// checkout seeds the preparation of another checkout of the same repository.
+    #[must_use]
+    pub fn workspace_index_handle(&self) -> Arc<WorkspaceIndex> {
+        Arc::clone(&self.index)
+    }
+
     /// What this snapshot records at `path`, as a change set compares it: the identity
     /// key of the file it read, or the warning naming a file it left out before keying one.
     #[must_use]

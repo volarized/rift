@@ -119,8 +119,8 @@ pub(crate) async fn compact_status(
     }
 }
 
-/// Hands an index compaction to the server `lock` records, through its authorized `POST
-/// /api/index/compact`, and answers the status of the compaction the server runs.
+/// Hands an index compaction of the workspace at `root` to the server `lock` records,
+/// through its authorized `POST /api/index/compact`, and answers the status of the compaction the server runs.
 ///
 /// # Errors
 ///
@@ -128,13 +128,15 @@ pub(crate) async fn compact_status(
 /// answer is not a status.
 pub async fn request_index_compact(
     lock: &ServerLock,
+    root: &std::path::Path,
 ) -> Result<IndexCompactStatus, JobRequestFailure> {
-    start_job(lock, INDEX_COMPACT_PATH, Vec::new())
+    start_job((lock, root), INDEX_COMPACT_PATH, Vec::new())
         .await
         .map(|(_, status)| status)
 }
 
-/// Reads the status of index compaction `id` of the server `lock` records.
+/// Reads the status of index compaction `id` of the workspace at `root` from the server
+/// `lock` records.
 ///
 /// # Errors
 ///
@@ -142,7 +144,8 @@ pub async fn request_index_compact(
 /// compaction, or its answer is not a status.
 pub async fn read_index_compact(
     lock: &ServerLock,
+    root: &std::path::Path,
     id: u64,
 ) -> Result<IndexCompactStatus, JobRequestFailure> {
-    read_job(lock, INDEX_COMPACT_PATH, id).await
+    read_job((lock, root), INDEX_COMPACT_PATH, id).await
 }

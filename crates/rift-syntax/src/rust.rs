@@ -455,6 +455,8 @@ grammar_kinds! {
     Parameters => "parameters",
     /// Grammar node `reference_type`.
     ReferenceType => "reference_type",
+    /// Grammar node `pointer_type`.
+    PointerType => "pointer_type",
     /// Grammar node `removed_trait_bound`.
     RemovedTraitBound => "removed_trait_bound",
     /// Grammar node `return_expression`.
@@ -1331,7 +1333,7 @@ fn implemented_type_name(element: Node<'_>, text: &str) -> Option<String> {
         ArrayEnd(Option<Node<'tree>>),
         Token(&'static str),
     }
-    static KINDS: OnceLock<([u16; 5], [u16; 3])> = OnceLock::new();
+    static KINDS: OnceLock<([u16; 6], [u16; 3])> = OnceLock::new();
     let (kinds, fields) = KINDS.get_or_init(|| {
         let grammar = rust_grammar();
         (
@@ -1341,6 +1343,7 @@ fn implemented_type_name(element: Node<'_>, text: &str) -> Option<String> {
                 RustGrammarSyntaxKind::MutableSpecifier,
                 RustGrammarSyntaxKind::ArrayType,
                 RustGrammarSyntaxKind::TupleType,
+                RustGrammarSyntaxKind::PointerType,
             ]
             .map(RustGrammarSyntaxKind::id),
             ["type", "length", "element"].map(|field| {
@@ -1403,6 +1406,14 @@ fn implemented_type_name(element: Node<'_>, text: &str) -> Option<String> {
                                 pending.push(Part::Token(","));
                             }
                         }
+                    }
+                    kind if kind == kinds[5] => {
+                        // Raw pointers keep their published owner names, `*constT` and `*mutT`.
+                        let mut cursor = element.walk();
+                        let mut children = element.named_children(&mut cursor);
+                        let mutable = children.any(|child| child.kind_id() == kinds[2]);
+                        name.push_str(if mutable { "*mut" } else { "*const" });
+                        pending.push(Part::Type(element.child_by_field_id(fields[0])?));
                     }
                     _ => name.extend(text.get(element.byte_range())?.split_whitespace()),
                 }

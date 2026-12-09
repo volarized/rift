@@ -81,6 +81,22 @@ pub(crate) struct AcceptedDeclarations<'source> {
 #[derive(Debug, Default)]
 pub(crate) struct DeclarationFiles(BTreeMap<CoreProjectPath, Arc<FileDeclarations>>);
 
+impl DeclarationFiles {
+    /// How many paths this index and `other` file under the very same declarations.
+    #[cfg(test)]
+    pub(crate) fn shared_with(&self, other: &Self) -> usize {
+        self.0
+            .iter()
+            .filter(|(path, filed)| {
+                other
+                    .0
+                    .get(*path)
+                    .is_some_and(|held| Arc::ptr_eq(held, filed))
+            })
+            .count()
+    }
+}
+
 #[derive(Debug)]
 struct FileDeclarations {
     source: Arc<DocumentationContentIdentity>,

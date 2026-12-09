@@ -46,7 +46,6 @@ use rift_server::{
     CONFIGURATION_FILE_BYTES_MAX, DependencyContextState, LspProcessKey, ReadService,
     ReadServiceBuild, load_configuration,
 };
-use rmcp::ErrorData;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::futures::Notified;
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, mpsc, watch};
@@ -54,7 +53,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::failure::{McpErrorExt as _, McpErrorFailExt as _, WireFailure};
+use crate::failure::{McpErrorExt as _, McpErrorFailExt as _};
 use crate::metrics::SCOPE;
 use crate::server::{BlockingExecutor, EngineHold};
 
@@ -970,6 +969,9 @@ pub(crate) struct IndexSupervisorContext {
     /// Reads the dependency context of the complete selected set, after the complete
     /// publication; see [`publish_dependency_context_after`].
     pub(crate) context_reader: DependencyContextReader,
+    /// The other checkouts of the same repository this process serves. A process that
+    /// serves one workspace passes none.
+    pub(crate) peers: Option<crate::peers::PeerIndexes>,
 }
 
 /// Reads one workspace's dependency context under a compiled source policy and the
@@ -1007,18 +1009,6 @@ impl ConfigurationState {
         Self {
             accepted: load_configuration(root).map_err(Arc::new),
             fingerprint,
-        }
-    }
-
-    /// The acceptance's outcome as one request sees it: the configuration to
-    /// serve under, or the typed refusal naming what to fix.
-    pub(crate) fn accepted(
-        &self,
-        phase: wire::ErrorPhase,
-    ) -> Result<WorkspaceConfiguration, ErrorData> {
-        match &self.accepted {
-            Ok(configuration) => Ok(configuration.clone()),
-            Err(error) => error.mcp().tool_error(phase).fail(),
         }
     }
 
@@ -4720,6 +4710,14 @@ pub(crate) async fn discover_initial_workspace(
     let text_inclusion = configuration.text_inclusion();
     let languages = configuration.language_file_selections();
     let effective_limits = configuration.index_limits(limits)?;
+    // A checkout already published is taken before anything is read, so the pages read
+    // ahead of the sources come from it too. One still preparing is waited for later,
+    // after this checkout published its names.
+    let published_peer = match &context.peers {
+        Some(peers) => peers.published_beside(&context.root).await,
+        None => None,
+    };
+    let seeded_root = context.root.clone();
     let (preparation, source_policy, total, map_source_paths, map_text_paths, empty_index) =
         context
             .blocking
@@ -4738,6 +4736,9 @@ pub(crate) async fn discover_initial_workspace(
                         &cancelled,
                     )?;
                     let mut preparation = preparation;
+                    if let Some((peer, peer_root)) = published_peer {
+                        offer_peer(&mut preparation, &seeded_root, peer, &peer_root);
+                    }
                     let total = preparation.discover(&visibility, &cancelled)?;
                     let map_paths = preparation.discovered_map_paths()?;
                     // The first publication carries the documentation pages, read ahead
@@ -4913,6 +4914,18 @@ async fn prepare_initial_workspace_steps(
     let validation = Arc::clone(&context.validation);
     let cancellation = validation.cancellation.clone();
     let total = initial.total;
+    // Held until this preparation ends: while it derives its whole index, the other
+    // checkouts of the repository wait for that index instead of deriving their own.
+    let (_whole, seeded) = match &context.peers {
+        Some(_) if initial.preparation.is_seeded() => (None, true),
+        Some(peers) => {
+            let Some(seed) = peers.seed_for(&context.root, &cancellation).await else {
+                return Ok(());
+            };
+            seed_initial_preparation(context, &mut initial, seed)
+        }
+        None => (None, false),
+    };
     rift_tracing::info!(
         component = "index",
         operation = "index.build",
@@ -4940,6 +4953,17 @@ async fn prepare_initial_workspace_steps(
             "index preparation progressed"
         );
     }
+    if seeded {
+        rift_tracing::info!(
+            component = "index",
+            operation = "index.build",
+            total,
+            taken = initial.preparation.files_taken_from_peer(),
+            equal = initial.preparation.files_equal_to_peer(),
+            "index prepared beside another checkout of the repository; taken counts the \
+             files whose bytes were not read, equal the files read and found unchanged"
+        );
+    }
     let current = Arc::clone(&read_published(&context.published).await.current);
     if current.preparation.is_none() {
         start_dependency_context_read(context, &current);
@@ -4948,6 +4972,44 @@ async fn prepare_initial_workspace_steps(
         }
     }
     Ok(())
+}
+
+/// Gives `seed` to the initial preparation and answers the guard of a whole derivation,
+/// for its holder to keep, and whether the preparation accepted a peer to read and derive
+/// beside.
+fn seed_initial_preparation(
+    context: &IndexSupervisorContext,
+    initial: &mut InitialWorkspacePreparation,
+    seed: crate::peers::PeerSeed,
+) -> (Option<tokio::sync::OwnedMutexGuard<()>>, bool) {
+    match seed {
+        crate::peers::PeerSeed::Whole(whole) => (Some(whole), false),
+        crate::peers::PeerSeed::Peer(peer, peer_root) => (
+            None,
+            offer_peer(&mut initial.preparation, &context.root, peer, &peer_root),
+        ),
+    }
+}
+
+/// Offers `peer`, the complete index of the checkout at `peer_root`, to the preparation
+/// of the checkout at `root`, and answers whether the preparation accepted it.
+fn offer_peer(
+    preparation: &mut rift_index::WorkspaceIndexPreparation,
+    root: &Path,
+    peer: Arc<rift_index::WorkspaceIndex>,
+    peer_root: &Path,
+) -> bool {
+    let seeded = preparation.seed_from_peer(peer);
+    rift_tracing::info!(
+        component = "index",
+        operation = "index.build",
+        root = %root.display(),
+        workspace = %root.display(),
+        peer = %peer_root.display(),
+        seeded,
+        "index preparation offered the index of another checkout of the repository"
+    );
+    seeded
 }
 
 async fn prepare_initial_workspace_batch(
@@ -5489,9 +5551,14 @@ fn carrying_known_context(
 /// Publishes one preparation batch's candidate under the publication lane, unless the
 /// observation the lane holds supersedes it.
 ///
-/// A pathless full observation, a `rift.toml` that moved, or an observation the candidate
-/// cannot answer leaves the publication to the supervisor's next rebuild. The refusal
-/// records `index preparation superseded` once with the pending work's trigger.
+/// A `rift.toml` that moved, an observation the candidate cannot answer, or a pathless
+/// full observation over a batch that is not the complete one leaves the publication to
+/// the supervisor's next rebuild. The refusal records `index preparation superseded` once
+/// with the pending work's trigger.
+///
+/// The complete batch publishes behind a pathless full observation, under its own epoch
+/// alone: the whole capture the observation is owed then shares every file the batch
+/// prepared, instead of reading and parsing the tree a second time.
 fn publish_preparation_after(
     root: &Path,
     published: &RwLock<IndexState>,
@@ -5503,8 +5570,8 @@ fn publish_preparation_after(
 }
 
 /// Publishes as [`publish_preparation_after`] documents. A complete batch whose
-/// `selection_moved` never answers a later observation: it publishes under its own epoch
-/// alone, whatever the paths the lane holds.
+/// `selection_moved`, like one behind a pathless full observation, never answers a later
+/// observation: it publishes under its own epoch alone, whatever the paths the lane holds.
 fn publish_preparation(
     root: &Path,
     published: &RwLock<IndexState>,
@@ -5515,14 +5582,17 @@ fn publish_preparation(
 ) -> RebuildOutcome {
     let mut pending = validation.locked_pending();
     let observed_epoch = validation.observed_epoch();
-    if pending.is_unscoped()
+    let complete = candidate.preparation.is_none();
+    // Owed a whole capture, which this publication stands behind and never answers.
+    let owed_whole = selection_moved || (complete && pending.is_unscoped());
+    if (pending.is_unscoped() && !complete)
         || candidate.configuration.fingerprint != configuration_fingerprint(root)
     {
         trace_preparation_superseded(candidate.epoch, observed_epoch, &pending);
         drop(pending);
         return RebuildOutcome::Superseded;
     }
-    let answer = if selection_moved {
+    let answer = if owed_whole {
         // The same build-path proof every other answer starts with.
         let cancelled = || validation.cancellation.is_cancelled();
         matches!(
@@ -5563,9 +5633,9 @@ fn publish_preparation(
     if let Some(handoff) = lexical {
         handoff.hand_over(Arc::clone(&answer));
     }
-    // A moved selection is owed a whole capture. Observed under the publication lane and
-    // the state lock, so no read meets this publication as current.
-    let observed_epoch = if selection_moved {
+    // The whole capture is observed under the publication lane and the state lock, so no
+    // read meets this publication as current.
+    let observed_epoch = if owed_whole {
         pending.escalate();
         match validation.observe_locked(&mut pending, WATCH_ROUTE_WHOLE_WORKSPACE) {
             Ok(epoch) => epoch,
@@ -5577,7 +5647,7 @@ fn publish_preparation(
                     operation = "index.build",
                     error.slug = error.slug().as_str(),
                     error = %error,
-                    "whole-workspace observation after a moved selection failed"
+                    "whole-workspace observation after a publication owed a whole capture failed"
                 );
                 observed_epoch
             }
@@ -5733,6 +5803,7 @@ async fn supervise(
         let result = rift_tracing::info_span!(
             "index.build",
             component = "index",
+            workspace = %context.root.display(),
             trigger = request.work.rebuild_trigger(),
             epoch
         )
@@ -7031,6 +7102,7 @@ pub(crate) mod tests {
         Ok((
             super::IndexSupervisorContext {
                 context_reader: super::workspace_context_reader(),
+                peers: None,
                 root: root.to_path_buf(),
                 limits,
                 published,
@@ -10753,6 +10825,7 @@ pub(crate) mod tests {
             invalidations,
             super::IndexSupervisorContext {
                 context_reader: super::workspace_context_reader(),
+                peers: None,
                 root: directory.path().to_path_buf(),
                 limits: WorkspaceIndexLimits::default(),
                 published: Arc::clone(&published),
@@ -10867,6 +10940,7 @@ pub(crate) mod tests {
             invalidations,
             super::IndexSupervisorContext {
                 context_reader: super::workspace_context_reader(),
+                peers: None,
                 root: directory.path().to_path_buf(),
                 limits: WorkspaceIndexLimits::default(),
                 published,
@@ -10932,6 +11006,7 @@ pub(crate) mod tests {
             invalidations,
             super::IndexSupervisorContext {
                 context_reader: super::workspace_context_reader(),
+                peers: None,
                 root: directory.path().join("vanished"),
                 limits: WorkspaceIndexLimits::default(),
                 published: Arc::clone(&published),
@@ -11017,16 +11092,20 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A preparation batch superseded by whole-workspace work publishes nothing and
-    /// records `index preparation superseded` once, naming the epochs and the `rescan`
-    /// trigger the supervisor's next rebuild runs under.
+    /// A preparation batch short of the whole index, superseded by whole-workspace work,
+    /// publishes nothing and records `index preparation superseded` once, naming the
+    /// epochs and the `rescan` trigger the supervisor's next rebuild runs under.
     #[test]
     fn superseded_preparation_emits_no_startup_publication() -> TestResult {
         let directory = pinned_workspace()?;
         let root = directory.path();
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         let (context, _invalidations) = initial_preparation_context(root)?;
-        let complete = stable_candidate(root, 0)?;
+        let partial = Arc::clone(&context.published.blocking_read().current);
+        assert!(
+            partial.preparation.is_some(),
+            "the batch is short of the whole index"
+        );
         let observed_epoch = context.validation.observe_whole_workspace()?;
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
             .capture("info")
@@ -11037,7 +11116,7 @@ pub(crate) mod tests {
                 root,
                 &context.published,
                 &context.validation,
-                &complete,
+                &partial,
                 None,
             ),
             RebuildOutcome::Superseded
@@ -11057,13 +11136,50 @@ pub(crate) mod tests {
         assert_eq!(records[0].operation(), "index.build");
         assert_eq!(records[0].message(), "index preparation superseded");
         let fields: serde_json::Value = serde_json::from_str(records[0].fields())?;
-        assert_eq!(fields["epoch"], complete.epoch.to_string(), "{fields}");
+        assert_eq!(fields["epoch"], partial.epoch.to_string(), "{fields}");
         assert_eq!(
             fields["observed_epoch"],
             observed_epoch.to_string(),
             "{fields}"
         );
         assert_eq!(fields["trigger"], "rescan", "{fields}");
+        Ok(())
+    }
+
+    /// The complete preparation batch publishes behind whole-workspace work: the index it
+    /// prepared is the one the whole capture then shares, and the publication answers no
+    /// observation, so the capture is still owed.
+    #[test]
+    fn complete_preparation_publishes_behind_whole_workspace_work() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        let (context, _invalidations) = initial_preparation_context(root)?;
+        let complete = stable_candidate(root, 0)?;
+        let observed_epoch = context.validation.observe_whole_workspace()?;
+
+        assert_eq!(
+            super::publish_preparation_after(
+                root,
+                &context.published,
+                &context.validation,
+                &complete,
+                None,
+            ),
+            RebuildOutcome::Published
+        );
+        assert!(Arc::ptr_eq(
+            &context.published.blocking_read().current,
+            &complete
+        ));
+        assert!(
+            context.validation.locked_pending().is_unscoped(),
+            "the whole capture is still owed"
+        );
+        assert!(
+            context.validation.observed_epoch() > observed_epoch.max(complete.epoch),
+            "no read meets the publication as the current tree"
+        );
         Ok(())
     }
 
@@ -12376,6 +12492,7 @@ pub(crate) mod tests {
         let request = validation.take_pending();
         let context = super::IndexSupervisorContext {
             context_reader: super::workspace_context_reader(),
+            peers: None,
             root: root.to_path_buf(),
             limits: WorkspaceIndexLimits::default(),
             published: Arc::clone(state),
@@ -14549,6 +14666,7 @@ pub(crate) mod tests {
     ) -> super::IndexSupervisorContext {
         super::IndexSupervisorContext {
             context_reader: super::workspace_context_reader(),
+            peers: None,
             root: root.to_path_buf(),
             limits: WorkspaceIndexLimits::default(),
             published: Arc::clone(published),

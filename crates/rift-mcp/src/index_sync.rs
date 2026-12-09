@@ -196,8 +196,8 @@ pub(crate) async fn sync_status(State(syncs): State<ServedSyncs>, Path(id): Path
     }
 }
 
-/// Hands an index sync to the server `lock` records, through its authorized `POST
-/// /api/index/sync`, and answers the status of the sync the server runs: the one this
+/// Hands an index sync of the workspace at `root` to the server `lock` records, through
+/// its authorized `POST /api/index/sync`, and answers the status of the sync the server runs: the one this
 /// request started, or the one already running.
 ///
 /// # Errors
@@ -206,16 +206,18 @@ pub(crate) async fn sync_status(State(syncs): State<ServedSyncs>, Path(id): Path
 /// answer is not a status.
 pub async fn request_index_sync(
     lock: &ServerLock,
+    root: &std::path::Path,
     request: IndexSyncRequest,
 ) -> Result<IndexSyncStatus, JobRequestFailure> {
     let body = serde_json::to_vec(&request).unwrap_or_default();
-    match start_job::<IndexSyncStatus>(lock, INDEX_SYNC_PATH, body).await? {
+    match start_job::<IndexSyncStatus>((lock, root), INDEX_SYNC_PATH, body).await? {
         (reqwest::StatusCode::CONFLICT, running) => Err(JobRequestFailure::Busy(running.mode)),
         (_, status) => Ok(status),
     }
 }
 
-/// Reads the status of index sync `id` of the server `lock` records.
+/// Reads the status of index sync `id` of the workspace at `root` from the server `lock`
+/// records.
 ///
 /// # Errors
 ///
@@ -223,9 +225,10 @@ pub async fn request_index_sync(
 /// sync, or its answer is not a status.
 pub async fn read_index_sync(
     lock: &ServerLock,
+    root: &std::path::Path,
     id: u64,
 ) -> Result<IndexSyncStatus, JobRequestFailure> {
-    read_job(lock, INDEX_SYNC_PATH, id).await
+    read_job((lock, root), INDEX_SYNC_PATH, id).await
 }
 
 #[cfg(test)]

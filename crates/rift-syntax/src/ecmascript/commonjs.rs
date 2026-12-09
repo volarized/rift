@@ -73,6 +73,44 @@ fn exact_named_node(
         .then_some(node)
 }
 
+impl EcmaScriptKinds {
+    /// Whether `literal` is the object literal written as the whole right side of
+    /// `assignment`, checked on a fresh parse of `source` with the JavaScript grammar.
+    ///
+    /// The parse writes this literal only for JavaScript, so a file outside JavaScript is
+    /// refused before this check. A source past the byte bound or a parse with errors is
+    /// refused.
+    pub(crate) fn checked_commonjs_literal(
+        source: &str,
+        limits: SyntaxLimits,
+        assignment: ByteRange,
+        literal: ByteRange,
+    ) -> bool {
+        if source.len() > limits.source_bytes_max() {
+            return false;
+        }
+        let language = crate::javascript::javascript_grammar();
+        let kinds = crate::javascript::javascript_kinds();
+        let mut parser = tree_sitter::Parser::new();
+        if parser.set_language(&language).is_err() {
+            return false;
+        }
+        let Some(tree) = parser.parse(source, None) else {
+            return false;
+        };
+        let root = tree.root_node();
+        !root.has_error()
+            && exact_named_node(root, assignment, EcmaScriptNodeKind::AssignmentExpression)
+                .and_then(|assignment| kinds.child(assignment, EcmaScriptGrammarField::Right))
+                .is_some_and(|value| {
+                    value.kind_id() == kinds.object_literal
+                        && u64::try_from(value.start_byte())
+                            .is_ok_and(|start| start == literal.start)
+                        && u64::try_from(value.end_byte()).is_ok_and(|end| end == literal.end)
+                })
+    }
+}
+
 fn named_placeholder_member<'source>(node: Node<'_>, source: &'source str) -> Option<&'source str> {
     let receiver = node.child_by_field_name("object")?;
     let property = node.child_by_field_name("property")?;

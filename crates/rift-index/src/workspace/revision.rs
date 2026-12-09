@@ -7,7 +7,7 @@
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,7 +16,7 @@ use rift_core::{FileIdentity, FileStat, ProjectPath};
 use rift_error::{RiftError, errors};
 use rift_history::{GitIndexSnapshot, GitIndexSource};
 
-use super::ReadRecord;
+use super::{ReadRecord, TextSourceFile, WorkspaceIndex, metadata_is_executable};
 use crate::capture::{CaptureBoundary, RootIdentity, StatusChangeTime, root_identity};
 
 /// The file below the state directory that records a store's revision origin.
@@ -356,6 +356,16 @@ impl IndexLineage {
 pub(crate) struct BuildRead {
     proof: ReadProof,
     git: Option<GitIndexSnapshot>,
+    peer: Option<PeerRead>,
+}
+
+/// The complete index of another checkout of the same repository, and how many files this
+/// build's reads took from it.
+#[derive(Clone, Debug)]
+struct PeerRead {
+    index: Arc<WorkspaceIndex>,
+    taken: Arc<AtomicUsize>,
+    equal: Arc<AtomicUsize>,
 }
 
 impl BuildRead {
@@ -368,7 +378,93 @@ impl BuildRead {
                 root_identity: root_identity(root),
             },
             git: git.and_then(GitIndexSource::snapshot),
+            peer: None,
         }
+    }
+
+    /// These reads, taking from `peer` every file Git proves holds the blob `peer` holds
+    /// at the same path.
+    pub(crate) fn beside(mut self, peer: Option<Arc<WorkspaceIndex>>) -> Self {
+        self.peer = peer.map(|index| PeerRead {
+            index,
+            taken: Arc::default(),
+            equal: Arc::default(),
+        });
+        self
+    }
+
+    /// How many files these reads took from the peer without reading their bytes.
+    pub(crate) fn taken_from_peer(&self) -> usize {
+        self.peer
+            .as_ref()
+            .map_or(0, |peer| peer.taken.load(Ordering::Relaxed))
+    }
+
+    /// How many files these reads read and found equal, byte for byte, to the peer's.
+    pub(crate) fn equal_to_peer(&self) -> usize {
+        self.peer
+            .as_ref()
+            .map_or(0, |peer| peer.equal.load(Ordering::Relaxed))
+    }
+
+    /// The file at `path` under the peer's content key, when the `content` just read
+    /// equals, byte for byte, what the peer holds there with the same executable bit.
+    ///
+    /// This is the path of a file Git cannot prove by stat: an entry written in the same
+    /// second as the index, a file outside the index, or a repository whose checkouts key
+    /// by stat. The bytes are read and compared, and the file is parsed and analyzed only
+    /// when they differ. `record` is what this read saw, so a later capture compares the
+    /// file's own stat.
+    pub(crate) fn equal_in_peer(
+        &self,
+        path: &ProjectPath,
+        content: &str,
+        executable: bool,
+        record: ReadRecord,
+    ) -> Option<TextSourceFile> {
+        let peer = self.peer.as_ref()?;
+        let (held, digest) = peer.index.keyed_content(path, executable)?;
+        if held.as_str() != content {
+            return None;
+        }
+        peer.equal.fetch_add(1, Ordering::Relaxed);
+        Some(TextSourceFile::holding(
+            path.clone(),
+            held,
+            digest,
+            executable,
+            record,
+        ))
+    }
+
+    /// The file at `path`, with the content the peer holds there, when the open `file`
+    /// holds the same blob: its stat equals its Git index entry under Git's racy rule,
+    /// and the peer holds that blob, with the same executable bit, at the same path. No
+    /// byte of the file is read. Every other file answers nothing and is read.
+    pub(crate) fn take_from_peer(
+        &self,
+        path: &ProjectPath,
+        file: &fs::File,
+        metadata: &fs::Metadata,
+    ) -> Option<TextSourceFile> {
+        let peer = self.peer.as_ref()?;
+        let identity = self.git.as_ref()?.blob(path.as_str(), file)?;
+        let executable = metadata_is_executable(metadata);
+        let content = peer
+            .index
+            .held_content(path, identity.digest(), executable)?;
+        peer.taken.fetch_add(1, Ordering::Relaxed);
+        Some(TextSourceFile::holding(
+            path.clone(),
+            content,
+            identity.digest(),
+            executable,
+            ReadRecord {
+                identity,
+                stat: FileStat::of(metadata),
+                proven: true,
+            },
+        ))
     }
 
     /// The proof these reads give a capture.

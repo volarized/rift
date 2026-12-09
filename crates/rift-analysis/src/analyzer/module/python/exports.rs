@@ -149,8 +149,22 @@ fn declaration(
     Some((identity.clone(), path.to_owned(), target.1.to_owned()))
 }
 
+/// The selected submodule a package name imports when the package itself defines no such
+/// name, as `from package import name` does.
+fn submodule(
+    target: Target<'_>,
+    modules: &BTreeMap<Vec<String>, &str>,
+    prepared: &PreparedModule,
+) -> Option<Definition> {
+    let mut module = target.0.to_vec();
+    module.push(target.1.to_owned());
+    declaration((module.as_slice(), "."), modules, prepared)
+}
+
 /// Each target is followed once and cached, including cycles and absent targets.
 /// A chain takes at most the recorded re-export count plus its defining target.
+/// A target that names neither a declaration nor another re-export, including a
+/// package's re-export of its own submodule, falls back to that selected submodule.
 fn resolve<'source>(
     mut target: Target<'source>,
     modules: &BTreeMap<Vec<String>, &str>,
@@ -171,10 +185,13 @@ fn resolve<'source>(
             defined = Some(declared);
             break;
         }
-        let Some(next) = reexported.get(&target) else {
-            break;
-        };
-        target = *next;
+        match reexported.get(&target) {
+            Some(next) if *next != target => target = *next,
+            _ => {
+                defined = submodule(target, modules, prepared);
+                break;
+            }
+        }
     }
     for target in followed {
         resolved.insert(target, defined.clone());

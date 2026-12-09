@@ -458,6 +458,7 @@ fn index_supervisor_context(
         population: Some(population.clone()),
         lexical: Some(lexical.clone()),
         context_reader: crate::validation::workspace_context_reader(),
+        peers: None,
     }
 }
 
@@ -953,6 +954,16 @@ impl RiftMcp {
             "the fixture's dependency context stayed pending"
         );
         self
+    }
+
+    /// The index of the current publication.
+    pub(crate) async fn published_index(&self) -> Arc<rift_index::WorkspaceIndex> {
+        self.published
+            .read()
+            .await
+            .current
+            .reads
+            .workspace_index_handle()
     }
 
     /// Replaces the fixture's complete publication with a new preparation snapshot.
@@ -1725,6 +1736,8 @@ struct AssembleOptions {
     history_gate: Option<AnalysisGate>,
     blocking: Option<BlockingExecutor>,
     one_shot: bool,
+    /// The other checkouts of the repository the serving process serves.
+    peers: Option<crate::peers::PeerIndexes>,
 }
 
 /// One server built and not yet supervised: the watcher, the invalidations it feeds, and
@@ -1829,19 +1842,21 @@ impl RiftMcp {
                 history_gate: None,
                 blocking: None,
                 one_shot: false,
+                peers: None,
             },
         )
         .await?;
         Ok(assembled.supervised().await)
     }
 
-    /// Builds one workspace with a worker pool shared by its serving process.
+    /// Builds one workspace with a worker pool shared by its serving process, beside the
+    /// other checkouts of its repository that process serves.
     pub(crate) async fn build_with_storage_and_executor(
         root: &Path,
         limits: WorkspaceIndexLimits,
         storage: WorkspaceStorage,
         checkout: BuildCheckout,
-        blocking: BlockingExecutor,
+        (blocking, peers): (BlockingExecutor, crate::peers::PeerIndexes),
     ) -> Result<Self, RiftError> {
         let assembled = Self::assemble_with_executor(
             absolute_root(root)?,
@@ -1855,6 +1870,7 @@ impl RiftMcp {
                 history_gate: None,
                 blocking: Some(blocking),
                 one_shot: false,
+                peers: Some(peers),
             },
         )
         .await?;
@@ -1938,6 +1954,7 @@ impl RiftMcp {
                 history_gate,
                 blocking: None,
                 one_shot: false,
+                peers: None,
             },
         )
         .await
@@ -2050,7 +2067,7 @@ impl RiftMcp {
             current: published,
             failure: None,
         }));
-        let context = index_supervisor_context(
+        let mut context = index_supervisor_context(
             &root,
             limits,
             &published,
@@ -2059,6 +2076,10 @@ impl RiftMcp {
             &population,
             &lexical,
         );
+        if let Some(peers) = options.peers {
+            peers.serve(&root, &published);
+            context.peers = Some(peers);
+        }
         let supervisor_cancellation = Arc::new(validation.cancellation.clone().drop_guard());
         let (definitions, bindings) = startup_configuration.lsp_runtime_configuration();
         let engines = Arc::new(EngineHold::new(root.clone(), definitions, bindings));
@@ -3567,7 +3588,7 @@ impl RiftMcp {
         }
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_workspace(wire::ErrorPhase::Read, deadline)
+            .published_or_preparing(wire::ErrorPhase::Read, deadline)
             .await?;
         if resolved.published.preparation.is_some() {
             return Err(facets_preparing_failure(&resolved));
@@ -3814,6 +3835,58 @@ impl RiftMcp {
             return refusal.as_ref().mcp().tool_failure(phase).fail();
         }
         Ok(resolved)
+    }
+
+    /// [`Self::published_workspace`] for a read tool that answers the initial preparation
+    /// itself: a refusal that is the preparation window resolves to the preparing
+    /// publication (see [`Self::preparing_refusal`]), so the tool answers its own indexing
+    /// state as the read before it did. Any other failure stays a failure.
+    async fn published_or_preparing(
+        &self,
+        phase: wire::ErrorPhase,
+        deadline: RequestDeadline,
+    ) -> Result<ResolvedWorkspace, ToolFailure> {
+        match self.published_workspace(phase, deadline).await {
+            Ok(resolved) => Ok(resolved),
+            Err(failure) => self.preparing_refusal(&failure).await.ok_or(failure),
+        }
+    }
+
+    /// The preparing publication a refused publication read answers from, when the refusal
+    /// is the preparation window itself.
+    ///
+    /// While the initial preparation is still the publication, a transient refusal
+    /// (`temporarily_unavailable`, retried with the same request) from the reconciliation
+    /// is the indexing state: the read answers it as the read before it did, never as a
+    /// failure between two preparing answers. Any other failure, a stopped supervisor, or
+    /// a failed watcher stays a failure. The returned publication always holds its
+    /// preparation and is never verified current.
+    async fn preparing_refusal(&self, failure: &ToolFailure) -> Option<ResolvedWorkspace> {
+        use crate::failure::WireFailure as _;
+        use std::sync::atomic::Ordering;
+
+        let ToolFailure::Registered(failure, phase) = failure else {
+            return None;
+        };
+        let wire = failure.wire_error(*phase);
+        if wire.code != rift_protocol::error::ErrorCode::TemporarilyUnavailable
+            || wire.retry != rift_protocol::error::RetryDirective::SameRequest
+            || self.validation.watch_failed.load(Ordering::Acquire)
+            || !self.validation.supervisor_running.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let state = crate::validation::read_published(&self.published).await;
+        let (current, _failure) = state.snapshot();
+        drop(state);
+        current.preparation.is_some().then(|| ResolvedWorkspace {
+            published: current,
+            verified_current: false,
+            stale: None,
+            context_pending: None,
+            current_tree_refusal: None,
+            capture_elapsed: Duration::ZERO,
+        })
     }
 
     /// The publication a read of committed revisions alone uses for its configuration and
@@ -5786,6 +5859,212 @@ done
         let value = preparation_resource(&client, "rift://map").await?;
         assert!(value.get("warnings").is_none());
         assert_preparation_warnings_logged(&mut drain, assembled.server.root.as_ref())?;
+        client.cancel().await?;
+        serving.await?;
+        Ok(())
+    }
+
+    /// A request-time capture refused while the initial preparation is the publication is
+    /// the indexing state: `search` answers it as the read before it did, never as a failure.
+    #[tokio::test]
+    async fn a_refused_capture_during_preparation_answers_indexing_in_progress() -> TestResult {
+        let (_directory, assembled) = starting_fixture().await?;
+        let _initial = crate::validation::discover_initial_workspace(&assembled.context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        let publication = Arc::clone(&assembled.server.published.read().await.current);
+        assert!(publication.preparation.is_some());
+        drop(publication);
+        assembled.server.force_capture(|_| {
+            errors::server::read_unavailable()
+                .operation("workspace capture")
+                .detail("captured build paths changed during validation")
+                .fail()
+        });
+        let server = assembled.server.clone();
+        let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(async move {
+            let service = server
+                .serve(server_transport)
+                .await
+                .expect("server initializes");
+            service.waiting().await.expect("server stops")
+        });
+        let client = ().serve(client_transport).await?;
+        let request = CallToolRequestParams::new("search").with_arguments(arguments(
+            &json!({"query": "ASK { ?s a :Symbol; :name \"beacon\" }"}),
+        )?);
+        let answer = client.call_tool(request).await?;
+        assert_ne!(answer.is_error, Some(true), "{answer:?}");
+        let text = answer
+            .content
+            .iter()
+            .filter_map(|content| content.as_text())
+            .map(|content| content.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains(crate::output::INDEXING_MESSAGE), "{text}");
+        client.cancel().await?;
+        serving.await?;
+        Ok(())
+    }
+
+    /// A failure that is not the transient preparation window still fails while the
+    /// initial preparation is the publication.
+    #[tokio::test]
+    async fn a_real_failure_during_preparation_still_fails() -> TestResult {
+        use rift_protocol::query::{QUERY_MAX_RESULTS, QueryParams};
+
+        let (_directory, assembled) = starting_fixture().await?;
+        let _initial = crate::validation::discover_initial_workspace(&assembled.context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        let limited = assembled
+            .server
+            .graph_query(QueryParams {
+                query: "ASK { ?s a :Symbol }".to_owned(),
+                max_results: QUERY_MAX_RESULTS + 1,
+                ..Default::default()
+            })
+            .await;
+        assert!(limited.is_err(), "a limit refusal must still fail");
+        assembled.server.force_capture(|_| {
+            errors::server::read_task()
+                .operation("workspace capture")
+                .detail("forced internal failure")
+                .fail()
+        });
+        let refused = assembled
+            .server
+            .graph_query(QueryParams {
+                query: "ASK { ?s a :Symbol }".to_owned(),
+                ..Default::default()
+            })
+            .await;
+        let Err(crate::output::ToolFailure::Registered(failure, _)) = refused else {
+            return Err("an internal capture failure must still fail".into());
+        };
+        assert_eq!(failure.slug(), errors::server::read_task::SLUG);
+        Ok(())
+    }
+
+    /// The identity of a registered tool failure.
+    fn failure_identity(answer: &CallToolResult) -> Option<&str> {
+        answer
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.0.get("rift/error"))
+            .and_then(|failure| failure["identity"].as_str())
+    }
+
+    /// A request-time capture refused while the initial preparation is the publication is
+    /// each read tool's own indexing state, never the capture's failure: `symbols` answers
+    /// the symbol as preparing, `facets` refuses with the indexing message, and `flows`
+    /// refuses with the missing coverage of an unready walk.
+    #[tokio::test]
+    async fn a_refused_capture_during_preparation_answers_each_read_tool_indexing_state()
+    -> TestResult {
+        let (_directory, assembled) = starting_fixture().await?;
+        let _initial = crate::validation::discover_initial_workspace(&assembled.context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        let publication = Arc::clone(&assembled.server.published.read().await.current);
+        assert!(publication.preparation.is_some());
+        drop(publication);
+        assembled.server.force_capture(|_| {
+            errors::server::read_unavailable()
+                .operation("workspace capture")
+                .detail("captured build paths changed during validation")
+                .fail()
+        });
+        let server = assembled.server.clone();
+        let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(async move {
+            let service = server
+                .serve(server_transport)
+                .await
+                .expect("server initializes");
+            service.waiting().await.expect("server stops")
+        });
+        let client = ().serve(client_transport).await?;
+        let beacon = "rift://symbol/local/~/rust/beacon";
+
+        let symbols = client
+            .call_tool(
+                CallToolRequestParams::new("symbols")
+                    .with_arguments(arguments(&json!({"fqdn": beacon}))?),
+            )
+            .await?;
+        assert_ne!(symbols.is_error, Some(true), "{symbols:?}");
+        let text = symbols
+            .content
+            .iter()
+            .filter_map(|content| content.as_text())
+            .map(|content| content.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains(crate::output::INDEXING_MESSAGE), "{text}");
+
+        let facets = call_facets(&client).await?;
+        assert_preparing_facets_refusal(&facets)?;
+
+        let flows = client
+            .call_tool(
+                CallToolRequestParams::new("flows")
+                    .with_arguments(arguments(&json!({"from": beacon, "to": beacon}))?),
+            )
+            .await?;
+        assert_eq!(flows.is_error, Some(true), "{flows:?}");
+        assert_eq!(
+            failure_identity(&flows),
+            Some("rift.server.search_coverage_unavailable"),
+            "{flows:?}"
+        );
+        client.cancel().await?;
+        serving.await?;
+        Ok(())
+    }
+
+    /// A real request-time capture failure during preparation still fails `symbols`,
+    /// `facets`, and `flows` with that failure.
+    #[tokio::test]
+    async fn a_real_failure_during_preparation_still_fails_each_read_tool() -> TestResult {
+        let (_directory, assembled) = starting_fixture().await?;
+        let _initial = crate::validation::discover_initial_workspace(&assembled.context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        assembled.server.force_capture(|_| {
+            errors::server::read_task()
+                .operation("workspace capture")
+                .detail("forced internal failure")
+                .fail()
+        });
+        let server = assembled.server.clone();
+        let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(async move {
+            let service = server
+                .serve(server_transport)
+                .await
+                .expect("server initializes");
+            service.waiting().await.expect("server stops")
+        });
+        let client = ().serve(client_transport).await?;
+        let beacon = "rift://symbol/local/~/rust/beacon";
+        for (tool, parameters) in [
+            ("symbols", json!({"fqdn": beacon})),
+            ("facets", json!({"fqdn": beacon})),
+            ("flows", json!({"from": beacon, "to": beacon})),
+        ] {
+            let answer = client
+                .call_tool(CallToolRequestParams::new(tool).with_arguments(arguments(&parameters)?))
+                .await?;
+            assert_eq!(answer.is_error, Some(true), "{tool}: {answer:?}");
+            assert_eq!(
+                failure_identity(&answer),
+                Some("rift.server.read_task"),
+                "{tool}: {answer:?}"
+            );
+        }
         client.cancel().await?;
         serving.await?;
         Ok(())

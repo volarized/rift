@@ -4,7 +4,8 @@
 //! definition the cfg-if crate publishes, up to the macro and metavariable names) emits
 //! each branch's items under the branch's own condition and the negation of every earlier
 //! one. The `mod` items of an invocation of such a macro declare modules like ordinary
-//! `#[cfg]` items do.
+//! `#[cfg]` items do, each under its own `cfg` attributes too. The cfg-if crate's own
+//! macro, imported or named by its crate path, is the same chain.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -104,7 +105,8 @@ fn rename<'a>(
 }
 
 /// The `mod` names of one conditional item chain invocation, each with the condition under
-/// which its branch's items exist. `None` when the invocation is not a complete chain.
+/// which its branch's items exist and its own `cfg` attributes hold. `None` when the
+/// invocation is not a complete chain.
 pub(crate) fn modules<'a>(tokens: &[&'a str], depth: usize) -> Option<ModuleBranches<'a>> {
     let mut body = invocation_body(tokens)?;
     let mut previous: Vec<&[&'a str]> = Vec::new();
@@ -120,7 +122,9 @@ pub(crate) fn modules<'a>(tokens: &[&'a str], depth: usize) -> Option<ModuleBran
         let metas = metas(predicate)?;
         let items = group(&mut body, "{", "}")?;
         let branch = condition(&metas, &previous);
-        branch_modules(items, depth, |name| modules.push((name, branch.clone())))?;
+        branch_modules(items, depth, |name, item| {
+            modules.push((name, guarded(&branch, item)));
+        })?;
         previous.extend(metas);
         if body.is_empty() {
             return Some(modules);
@@ -131,7 +135,9 @@ pub(crate) fn modules<'a>(tokens: &[&'a str], depth: usize) -> Option<ModuleBran
         if body.first() != Some(&RustKeyword::IF) {
             let items = group(&mut body, "{", "}")?;
             let branch = condition(&[], &previous);
-            branch_modules(items, depth, |name| modules.push((name, branch.clone())))?;
+            branch_modules(items, depth, |name, item| {
+                modules.push((name, guarded(&branch, item)));
+            })?;
             return body.is_empty().then_some(modules);
         }
     }
@@ -226,8 +232,8 @@ pub(super) fn captured_predicate_modules<'a>(
     let (predicate, body) = captured_predicate_body(invocation_body(tokens)?)?;
     let selection = selected(predicate);
     let mut modules = Vec::new();
-    let active_scope = branch_modules(body, depth, |name| {
-        if selection == Some(true) {
+    let active_scope = branch_modules(body, depth, |name, item| {
+        if selection == Some(true) && item.is_none() {
             modules.push((name, predicate.to_vec()));
         }
     })?;
@@ -270,6 +276,17 @@ pub(super) fn invocation_body<'tokens, 'source>(
     let body = group(&mut input, open, close)?;
     let _ = consume(&mut input, &[";"]);
     input.is_empty().then_some(body)
+}
+
+/// The invocation from its macro name on when it names the cfg-if crate's macro by its
+/// crate path, `cfg_if::cfg_if!` or `::cfg_if::cfg_if!`.
+pub(super) fn registry_path<'tokens, 'a>(
+    mut tokens: &'tokens [&'a str],
+) -> Option<&'tokens [&'a str]> {
+    let _ = consume(&mut tokens, &[":", ":"]);
+    (consume(&mut tokens, &[RustMacroName::CFG_IF, ":", ":"])
+        && tokens.starts_with(&[RustMacroName::CFG_IF, "!"]))
+    .then_some(tokens)
 }
 
 /// The comma-separated predicates of `cfg(..)`; an empty predicate refuses the chain.
@@ -318,11 +335,13 @@ fn condition<'a>(metas: &[&[&'a str]], previous: &[&[&'a str]]) -> Vec<&'a str> 
     condition
 }
 
-/// Names of plain outline modules and the known bindings added by other checked items.
+/// Names of plain outline modules, each with its own `cfg` predicates when it has checked
+/// outer attributes, and the known bindings added by other checked items. An attribute
+/// leaves the scope after the branch unknown.
 fn branch_modules<'a>(
     items: &[&'a str],
     depth: usize,
-    mut module: impl FnMut(&'a str),
+    mut module: impl FnMut(&'a str, Option<&[Vec<&'a str>]>),
 ) -> Option<ScopeAfter> {
     let mut distinct = BTreeSet::new();
     let mut bindings = BTreeSet::new();
@@ -330,6 +349,15 @@ fn branch_modules<'a>(
     let mut complete = true;
     super::scope::items(items, depth, |item| {
         let mut input = item;
+        let attributes = if input.first() == Some(&"#") {
+            complete = false;
+            let Some(predicates) = outer_attributes(&mut input, depth) else {
+                return Some(());
+            };
+            Some(predicates)
+        } else {
+            None
+        };
         if super::scope::visibility(&mut input).is_none() {
             complete = false;
         } else if consume(&mut input, &[RustKeyword::MOD])
@@ -337,7 +365,7 @@ fn branch_modules<'a>(
             && super::super::source_identifier(name).as_deref() == Some(*name)
         {
             complete &= distinct.insert(*name);
-            module(name);
+            module(name, attributes.as_deref());
         } else if let [
             RustKeyword::USE,
             RustKeyword::SELF_VALUE,
@@ -373,6 +401,82 @@ fn branch_modules<'a>(
             modules: globs.into_iter().map(str::to_owned).collect(),
         }
     })
+}
+
+/// The `cfg` predicates of an item's outer attributes, consumed from `input`. The attributes
+/// that leave a plain `mod` item in place, and a `cfg_attr` over only such attributes, leave
+/// the item unchanged apart from the conditions their `cfg` attributes add; any other
+/// attribute, `path` or `macro_use` among them, refuses the item.
+fn outer_attributes<'a>(input: &mut &[&'a str], depth: usize) -> Option<Vec<Vec<&'a str>>> {
+    let mut predicates = Vec::new();
+    while consume(input, &["#"]) {
+        let value = group(input, "[", "]")?;
+        attribute_predicates(value, depth, &mut predicates)?;
+    }
+    Some(predicates)
+}
+
+/// Adds to `predicates` the conditions under which one attribute keeps its item, none when
+/// it always does. `None` when the attribute refuses the item.
+fn attribute_predicates<'a>(
+    value: &[&'a str],
+    depth: usize,
+    predicates: &mut Vec<Vec<&'a str>>,
+) -> Option<()> {
+    let depth = depth.checked_sub(1)?;
+    match value {
+        [RustAttribute::CFG, "(", predicate @ .., ")"] => {
+            metas(predicate).filter(|metas| metas.len() == 1)?;
+            predicates.push(predicate.to_vec());
+        }
+        [RustAttribute::CFG, ..] => return None,
+        [RustAttribute::CFG_ATTR, "(", body @ .., ")"] => {
+            let parts = super::super::configuration::split(body)?;
+            let (predicate, nested) = parts.split_first()?;
+            if nested.is_empty() {
+                return None;
+            }
+            let mut kept = Vec::new();
+            for attribute in nested {
+                attribute_predicates(attribute, depth, &mut kept)?;
+            }
+            if !kept.is_empty() {
+                // `cfg_attr(p, cfg(q)..)` removes the item when `p` holds and a nested `q`
+                // fails.
+                let mut condition = vec![RustAttribute::ANY, "(", RustAttribute::NOT, "("];
+                condition.extend_from_slice(predicate);
+                condition.extend([")", ",", RustAttribute::ALL, "("]);
+                for (index, nested) in kept.iter().enumerate() {
+                    if index > 0 {
+                        condition.push(",");
+                    }
+                    condition.extend_from_slice(nested);
+                }
+                condition.extend([")", ")"]);
+                predicates.push(condition);
+            }
+        }
+        _ if super::super::configuration::module_attribute(value) => {}
+        _ => return None,
+    }
+    Some(())
+}
+
+/// `all(branch, item..)`, the condition of an item that keeps its own `cfg` attributes
+/// inside a branch.
+fn guarded<'a>(branch: &[&'a str], item: Option<&[Vec<&'a str>]>) -> Vec<&'a str> {
+    let item = item.unwrap_or_default();
+    if item.is_empty() {
+        return branch.to_vec();
+    }
+    let mut condition = vec![RustAttribute::ALL, "("];
+    condition.extend_from_slice(branch);
+    for predicate in item {
+        condition.push(",");
+        condition.extend_from_slice(predicate);
+    }
+    condition.push(")");
+    condition
 }
 
 #[cfg(test)]
@@ -434,6 +538,62 @@ mod tests {
             "pick! { if #[other(a)] { mod first; } }",
         ] {
             assert!(super::modules(&texts(refused), 32).is_none(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn conditional_chain_modules_keep_their_own_cfg_and_refuse_unknown_attributes() {
+        let source = "pick! { if #[cfg(a)] { /// Documented.\n #[cfg(b)] #[allow(unused)] mod first; #[path = \"x.rs\"] mod moved; #[macro_use] mod imported; } else { #[doc = \"d\"] #[cfg_attr(docsrs, doc(cfg(c)))] pub mod second; } }";
+        let modules = super::modules(&texts(source), 32).expect("chain");
+        let rendered = modules
+            .iter()
+            .map(|(name, condition)| format!("{name}: {}", condition.concat()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered,
+            [
+                "first: all(all(a,not(any())),b)",
+                "second: all(not(any(a)))",
+            ]
+        );
+        let empty = super::modules(&texts("pick! { if #[cfg(a)] { #[cfg()] mod first; } }"), 32)
+            .expect("chain");
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn conditional_chain_modules_accept_the_plain_module_attributes() {
+        let source = "pick! { if #[cfg(a)] { #[deprecated] mod first; #[cfg_attr(b, allow(unused), cfg(c), cfg(d))] mod second; #[cfg_attr(b, path = \"x.rs\")] mod moved; } }";
+        let modules = super::modules(&texts(source), 32).expect("chain");
+        let rendered = modules
+            .iter()
+            .map(|(name, condition)| format!("{name}: {}", condition.concat()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered,
+            [
+                "first: all(a,not(any()))",
+                "second: all(all(a,not(any())),any(not(b),all(c,d)))",
+            ]
+        );
+    }
+
+    #[test]
+    fn registry_chain_path_names_the_crate_macro_only() {
+        for (source, named) in [
+            ("cfg_if::cfg_if! { if #[cfg(a)] { mod first; } }", true),
+            ("::cfg_if::cfg_if! { if #[cfg(a)] { mod first; } }", true),
+            ("cfg_if! { if #[cfg(a)] { mod first; } }", false),
+            ("other::cfg_if! { if #[cfg(a)] { mod first; } }", false),
+            ("cfg_if::other! { if #[cfg(a)] { mod first; } }", false),
+        ] {
+            let tokens = texts(source);
+            let invocation = super::registry_path(&tokens);
+            assert_eq!(invocation.is_some(), named, "{source}");
+            if let Some(invocation) = invocation {
+                let modules = super::modules(invocation, 32).expect("chain");
+                assert_eq!(modules.len(), 1, "{source}");
+            }
         }
     }
 }

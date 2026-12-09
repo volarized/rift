@@ -156,6 +156,7 @@ impl GraphQuery {
             })
             .filter(|requirements| {
                 requirements.edges.relations
+                    || requirements.edges.metadata
                     || !requirements.edges.reification.is_empty()
                     || requirements.adjacency.calls
                     || requirements.adjacency.references

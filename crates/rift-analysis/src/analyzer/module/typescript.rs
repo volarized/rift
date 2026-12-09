@@ -23,6 +23,7 @@ pub(crate) mod commonjs;
 mod entry;
 mod internal_modules;
 mod observations;
+mod resolution;
 mod scoped_assignment_properties;
 mod scoped_returns;
 
@@ -32,6 +33,7 @@ pub(crate) use entry::{
     Manifest, PACKAGE_MANIFEST, PackageFileField, PackageFileFields, PackageFiles, folder_path,
     manifest_directory, nested_runtime_candidates, package_file_candidates,
 };
+pub(crate) use resolution::ResolutionModes;
 
 /// Establishes declarations in an entry module from captured owner and metadata.
 /// Conditional targets no static consumer selects and uncaptured module roots remain unresolved.
@@ -699,7 +701,7 @@ fn selected_source_is_valid(files: &PackageFiles<'_>, file: &SelectedFile<'_>) -
 /// Whether the selected package manifest permits `CommonJS` resolution of `.js` files.
 pub(crate) fn checked_commonjs_package(input: &ModulePlacementInput<'_>) -> bool {
     captured_metadata(input)
-        .is_some_and(|metadata| matches!(metadata.module_type.as_deref(), None | Some("commonjs")))
+        .is_some_and(|metadata| matches!(metadata.module_type, None | Some(ModuleType::CommonJs)))
 }
 
 #[derive(Default)]
@@ -712,13 +714,6 @@ pub(crate) struct JavaScriptModulePaths<'input> {
 pub(crate) fn checked_javascript_module_paths<'input>(
     input: &'input ModulePlacementInput<'_>,
 ) -> JavaScriptModulePaths<'input> {
-    #[derive(Deserialize)]
-    struct NestedMode {
-        name: Option<String>,
-        #[serde(rename = "type")]
-        module_type: Option<String>,
-    }
-
     let Some(metadata) = captured_metadata(input) else {
         return JavaScriptModulePaths::default();
     };
@@ -742,7 +737,7 @@ pub(crate) fn checked_javascript_module_paths<'input>(
             continue;
         };
         let mode = (source.text().len() <= input.syntax().source_bytes_max())
-            .then(|| serde_json::from_str::<NestedMode>(source.text()).ok())
+            .then(|| serde_json::from_str::<internal_modules::NestedManifest>(source.text()).ok())
             .flatten()
             .filter(|manifest| {
                 manifest
@@ -750,13 +745,13 @@ pub(crate) fn checked_javascript_module_paths<'input>(
                     .as_deref()
                     .is_none_or(|name| name == metadata.name)
             })
-            .map(|manifest| manifest.module_type.as_deref() == Some("module"));
+            .map(|manifest| manifest.module_type == Some(ModuleType::Module));
         scopes
             .entry(directory)
             .and_modify(|previous| *previous = None)
             .or_insert(mode);
     }
-    let root = metadata.module_type.as_deref() == Some("module");
+    let root = metadata.module_type == Some(ModuleType::Module);
     let mut paths = JavaScriptModulePaths::default();
     for source in input.files() {
         let path = source.path().as_str();
@@ -1326,6 +1321,26 @@ fn entry_target<'metadata>(
     }
 }
 
+/// The package manifest's module kind, decoded by every manifest reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(from = "serde_json::Value")]
+pub(crate) enum ModuleType {
+    Module,
+    CommonJs,
+    Other,
+}
+
+impl From<serde_json::Value> for ModuleType {
+    fn from(value: serde_json::Value) -> Self {
+        use rift_syntax::EcmaScriptWellKnownName;
+        match value.as_str().and_then(EcmaScriptWellKnownName::parse) {
+            Some(EcmaScriptWellKnownName::Module) => Self::Module,
+            Some(EcmaScriptWellKnownName::Commonjs) => Self::CommonJs,
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct PackageMetadata {
     name: String,
@@ -1341,7 +1356,7 @@ struct PackageMetadata {
     #[serde(rename = "typesVersions")]
     types_versions: Option<serde_json::Value>,
     #[serde(rename = "type")]
-    module_type: Option<String>,
+    module_type: Option<ModuleType>,
 }
 
 impl PackageMetadata {
@@ -1352,6 +1367,24 @@ impl PackageMetadata {
                 && matches!(metadata.exports, Some(Exports::Subpaths(_))))
             .then_some(metadata),
             _ => Some(metadata),
+        }
+    }
+
+    fn package_loader(&self) -> Loader {
+        if self.module_type == Some(ModuleType::Module) {
+            Loader::Module
+        } else {
+            Loader::CommonJs
+        }
+    }
+
+    /// The loaders of the package root's typesVersions redirects. In
+    /// `loadNodeModuleFromDirectoryWorker` the redirect loader clears ESM mode only for a
+    /// package that is not type module, so a module package keeps either importer mode.
+    fn root_redirect_loaders(&self) -> &'static [Loader] {
+        match self.package_loader() {
+            Loader::Module => &[Loader::Module, Loader::CommonJs],
+            Loader::CommonJs => &[Loader::CommonJs],
         }
     }
 
@@ -1750,8 +1783,8 @@ impl<'a> PackageCondition<'a> {
 }
 
 /// How a static consumer loads a module. Node matches exactly one of `import` and `require`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Loader {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum Loader {
     Module,
     CommonJs,
 }

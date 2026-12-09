@@ -4,7 +4,7 @@
 
 use crate::harness;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use harness::{
     FailureWindow, LIBRARY, RelayedStderr, StopOnDrop, TestResult, await_workspace_ready,
     laid_out_workspace, proxied_call, proxy_client, require_success, run_rift, within, workspace,
 };
-use rift_mcp::{BuildCheckout, PRESENCE_POLL_INTERVAL, ServerPresence};
+use rift_mcp::{PRESENCE_POLL_INTERVAL, ServerPresence};
 use rift_protocol::lock::SERVER_LOCK_FILE_NAME;
 use rift_tracing::{LogQuery, LogRecord, LogStore};
 use rmcp::model::ReadResourceRequestParams;
@@ -494,18 +494,7 @@ fn fixture_git(root: &Path, arguments: &[&str]) -> TestResult {
     require_success(&output, "repository fixture Git command")
 }
 
-/// The repository's election directory for the `rift` binary under test.
-fn repository_state_directory(main: &Path) -> TestResult<PathBuf> {
-    let common = rift_mcp::repository::discover_common_directory(main)
-        .ok_or("the fixture repository has a common Git directory")?;
-    let checkout = BuildCheckout::recorded(env!("RIFT_BUILD_COMMIT"), env!("RIFT_BUILD_DIRTY"));
-    let identity = rift_mcp::product_identity_of(checkout, &harness::rift_binary())?;
-    Ok(rift_mcp::repository::repository_election_directory(
-        &common, &identity,
-    )?)
-}
-
-/// Starts `rift server start --foreground --repository` in `root` and waits until its
+/// Starts `rift server start --foreground` in `root` and waits until its
 /// election document names it; answers the child and its relayed stderr.
 async fn repository_foreground(
     root: &Path,
@@ -514,15 +503,14 @@ async fn repository_foreground(
     let mut command = Command::new(harness::rift_binary());
     let mut child = RepositoryForeground(
         harness::with_child_log_variables(&mut command)
-            .args(["server", "start", "--foreground", "--repository"])
+            .args(["server", "start", "--foreground"])
             .current_dir(root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?,
     );
-    let stderr =
-        harness::relayed_child_stderr(&mut child.0, "rift server start --foreground --repository")?;
+    let stderr = harness::relayed_child_stderr(&mut child.0, "rift server start --foreground")?;
     let published = state_directory.join(SERVER_LOCK_FILE_NAME);
     for _ in 0..REPOSITORY_START_ATTEMPTS {
         if child.0.try_wait()?.is_some() {
@@ -550,15 +538,11 @@ async fn repository_foreground(
     .into())
 }
 
-/// Stops the repository server through `rift server stop --repository` in `root` and
+/// Stops the repository server through `rift server stop` in `root` and
 /// waits for a clean exit, both within [`REPOSITORY_STOP_MAX`].
 async fn stop_repository_foreground(root: &Path, child: &mut RepositoryForeground) -> TestResult {
     let deadline = tokio::time::Instant::now() + REPOSITORY_STOP_MAX;
-    let stopped = tokio::time::timeout_at(
-        deadline,
-        run_rift(root, &["server", "stop", "--repository"]),
-    )
-    .await??;
+    let stopped = tokio::time::timeout_at(deadline, run_rift(root, &["server", "stop"])).await??;
     require_success(&stopped, "repository foreground stop")?;
     loop {
         if let Some(status) = child.0.try_wait()? {
@@ -711,7 +695,7 @@ async fn a_repository_served_workspace_answers_its_own_records() -> TestResult {
         std::fs::canonicalize(&linked)?,
     ];
     let failure_window = FailureWindow::begin_over(&[roots[0].as_path(), roots[1].as_path()]);
-    let state_directory = repository_state_directory(main.path())?;
+    let state_directory = rift_mcp::repository::serving_state_directory(main.path());
     let (mut child, stderr) = repository_foreground(&roots[0], &state_directory).await?;
 
     let mut clients = Vec::new();
@@ -730,7 +714,7 @@ async fn a_repository_served_workspace_answers_its_own_records() -> TestResult {
             "{own} answers a record naming it: {records:?}"
         );
         assert!(
-            !records.iter().any(|record| record.contains(&other)),
+            !records.iter().any(|record| is_record_of(record, &other)),
             "{own} answers no record of {other}: {records:?}"
         );
     }
@@ -765,13 +749,23 @@ async fn a_repository_served_workspace_answers_its_own_records() -> TestResult {
             printed.contains(&root.display().to_string()),
             "the stopped workspace's store answers its records: {printed}"
         );
+        let other = roots[1 - index].display().to_string();
         assert!(
-            !printed.contains(&roots[1 - index].display().to_string()),
+            !printed.lines().any(|record| is_record_of(record, &other)),
             "the stopped workspace's store holds no record of the other: {printed}"
         );
     }
     failure_window.passed();
     Ok(())
+}
+
+/// Whether `record` is a record of the workspace at `root`: it names that workspace as its
+/// own `workspace` or `root`. A record of one worktree may name another as the peer it was
+/// seeded from without being that worktree's record.
+fn is_record_of(record: &str, root: &str) -> bool {
+    [format!("workspace={root} "), format!("root={root} ")]
+        .iter()
+        .any(|field| record.contains(field.as_str()))
 }
 
 /// A stopped workspace's persisted records remain readable with invalid configuration and a held election.

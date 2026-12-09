@@ -11,6 +11,7 @@
 //! The boundary is deliberate. Resolving an identity to a declaration needs the
 //! store that published it; deciding which identities win does not.
 
+mod bm25;
 mod body;
 mod document;
 mod fusion;
@@ -21,6 +22,11 @@ mod reader;
 mod tokenizer;
 mod trigram;
 
+pub use bm25::{
+    BM25_PROBE_EXPRESSIONS, BM25_PROBE_ROWS, Bm25Arithmetic, ColumnWeights, CorpusFrequencies,
+    InverseFrequencies, MatchExpression, MatchPhrase, RowFrequencies, RowScores, ScoreRefusal,
+    bm25,
+};
 pub use body::{BODY_MATCH_FILE_ROWS_MAX, BodyMatchPool, BodyTerms, FileRowFrequencies};
 pub use document::{
     CORPUS_TOKENIZER, CorpusRevision, DOCUMENTATION_BYTES_MAX, DocumentFields, DocumentIdentity,

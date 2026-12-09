@@ -62,7 +62,7 @@ pub(super) fn is_commonjs(
     scopes: &PackageScopes<'_>,
 ) -> bool {
     let loader = match nearest_scope(file.path.as_str(), scopes) {
-        None => runtime::loader(file, metadata.module_type.as_deref()),
+        None => runtime::loader(file, metadata.module_type),
         Some((_, manifest)) => manifest.and_then(|manifest| runtime::nested_loader(file, manifest)),
     };
     loader == Some(Loader::CommonJs)

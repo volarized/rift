@@ -95,8 +95,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Method<'source>> {
         let written = site.arguments(file, position, work)?;
-        let site = (file, written);
-        let arguments = argument_ranges(site.0, site.1)?;
+        let arguments = argument_ranges(file, written)?;
         let mut selected = None;
         for method in methods {
             if !work.charge() {
@@ -104,29 +103,61 @@ impl<'source> Namespaces<'source> {
             }
             let declared = self.source_files.get(method.target.file.path.as_str())?;
             let header = arguments_after(declared, method.implementation.type_path, work)?;
-            let parameters = argument_ranges(declared, header)?;
-            if arguments.len() != parameters.len() {
-                continue;
-            }
-            let mut admits = true;
-            let mut bindings = BTreeMap::new();
-            for (&argument, &parameter) in arguments.iter().zip(&parameters) {
-                if !self.same_argument(
-                    (site.0, argument),
-                    (declared, parameter),
-                    &mut bindings,
-                    work,
-                    RECEIVER_DEPTH_MAX,
-                )? {
-                    admits = false;
-                    break;
-                }
-            }
-            if admits && selected.replace(*method).is_some() {
+            if self.header_admits((file, &arguments), (declared, header), work)?
+                && selected.replace(*method).is_some()
+            {
                 return None;
             }
         }
         selected
+    }
+
+    /// Whether the generic arguments a call writes after the trait path at `site` admit the
+    /// ones an implementation header writes after its trait path at `declared`, each impl
+    /// parameter bound to one written type. No written arguments admit any; an unknown
+    /// written argument refuses, as `same_argument` does.
+    pub(super) fn trait_arguments_admitted(
+        &self,
+        site: (&File<'source>, ByteRange),
+        declared: (&File<'source>, ByteRange),
+        work: &mut Work,
+    ) -> Option<bool> {
+        let Some(written) = arguments_after(site.0, site.1, work) else {
+            return Some(true);
+        };
+        let Some(header) = arguments_after(declared.0, declared.1, work) else {
+            return Some(false);
+        };
+        let arguments = argument_ranges(site.0, written)?;
+        self.header_admits((site.0, &arguments), (declared.0, header), work)
+    }
+
+    /// Whether the written generic `arguments` at `site` admit the ones an implementation
+    /// writes in `header` at `declared`, each impl parameter bound to one written type. A
+    /// different number of arguments refuses.
+    fn header_admits(
+        &self,
+        (site, arguments): (&File<'source>, &[ByteRange]),
+        (declared, header): (&File<'source>, ByteRange),
+        work: &mut Work,
+    ) -> Option<bool> {
+        let parameters = argument_ranges(declared, header)?;
+        if arguments.len() != parameters.len() {
+            return Some(false);
+        }
+        let mut bindings = BTreeMap::new();
+        for (&argument, &parameter) in arguments.iter().zip(&parameters) {
+            if !self.same_argument(
+                (site, argument),
+                (declared, parameter),
+                &mut bindings,
+                work,
+                RECEIVER_DEPTH_MAX,
+            )? {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     /// Match type structure, binding each impl parameter to one concrete site type.
@@ -215,7 +246,22 @@ impl<'source> Namespaces<'source> {
                             left.file.path == right.file.path
                                 && left.symbol.item_range == right.symbol.item_range
                         }
-                        (None, None) => site.0.text(*argument)? == declared.0.text(*parameter)?,
+                        (None, None) => {
+                            let left_text = site.0.text(*argument)?;
+                            let right_text = declared.0.text(*parameter)?;
+                            // A prelude name and its path through a runtime crate name one
+                            // standard type; a package type of that name resolves first.
+                            let left = self.standard_name(site.0, argument.start, left_text, work);
+                            let right =
+                                self.standard_name(declared.0, parameter.start, right_text, work);
+                            if work.exhausted {
+                                return None;
+                            }
+                            match (left, right) {
+                                (Some(left), Some(right)) => left == right,
+                                _ => left_text == right_text,
+                            }
+                        }
                         _ => false,
                     }
                 }

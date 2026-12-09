@@ -46,8 +46,9 @@ use rift_protocol::read::{
     SymbolKind, SymbolOrigin, TextRange,
 };
 use rift_syntax::{
-    ByteRange, DocumentPlacement, EcmaScriptNodeKind, EcmaScriptWellKnownName, ShippedLanguage,
-    StaticBinding, StaticBindingKind, SyntaxFacts, SyntaxSymbol,
+    ByteRange, DocumentPlacement, EcmaScriptKeyword, EcmaScriptNodeKind, EcmaScriptSymbolKind,
+    EcmaScriptSyntheticKind, EcmaScriptWellKnownName, ShippedLanguage, StaticBinding,
+    StaticBindingKind, SyntaxFacts, SyntaxSymbol,
 };
 use rift_syntax::{RustGrammarSyntaxKind, RustKeyword};
 use serde::Serialize;
@@ -3714,10 +3715,6 @@ pub enum PackageLanguage {
     Jsonc,
 }
 
-/// JavaScript container kinds whose members an exported container exports: a class's
-/// methods carry no `export` of their own.
-const JAVASCRIPT_PUBLIC_MEMBER_CONTAINERS: [&str; 1] = ["class"];
-
 /// The prefix of an ES private element's name (`#secret`), which nothing outside its
 /// class reaches.
 const PRIVATE_ELEMENT_PREFIX: char = '#';
@@ -3801,10 +3798,14 @@ impl PackageLanguage {
             Self::Rust => symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str()),
             Self::Java | Self::Kotlin => is_exported(symbol),
             Self::Python | Self::Cython => python.is_some_and(|exports| exports.is_public(symbol)),
-            Self::TypeScript | Self::Vue | Self::Svelte => !symbol
-                .visibility
-                .as_deref()
-                .is_some_and(|visibility| matches!(visibility, "private" | "protected")),
+            Self::TypeScript | Self::Vue | Self::Svelte => {
+                !symbol.visibility.as_deref().is_some_and(|visibility| {
+                    matches!(
+                        EcmaScriptKeyword::parse(visibility),
+                        Some(EcmaScriptKeyword::Private | EcmaScriptKeyword::Protected)
+                    )
+                })
+            }
             Self::Html | Self::HtmlAngular | Self::Css | Self::C | Self::Cpp | Self::Jsonc => true,
         }
     }
@@ -3837,11 +3838,14 @@ impl ExportRule {
         symbol: &SyntaxSymbol,
         by_name: &BTreeMap<&str, &SyntaxSymbol>,
         classes: &BTreeMap<ByteRange, ByteRange>,
+        function_bodies: &[ByteRange],
         python: Option<&PythonExports<'_>>,
     ) -> bool {
         match self {
             Self::Language(rules) => rules.is_public(symbol, python),
-            Self::JavaScriptModule => is_javascript_export(symbol, by_name, classes),
+            Self::JavaScriptModule => {
+                is_javascript_export(symbol, by_name, classes, function_bodies)
+            }
         }
     }
 }
@@ -4176,6 +4180,7 @@ pub(crate) fn is_python_identifier(text: &str) -> bool {
 /// top-level body contains an export list or assignment, as an ambient namespace does.
 /// An ambient module named by a string (`declare module "m"`) and a `declare global` block
 /// stay public wherever they stand.
+/// Function locals stay private, including declarations inside anonymous callbacks.
 ///
 /// A member of a namespace or module body is public when its body is public and exports it:
 /// by an `export` on the member, or implicitly, as an ambient body with no export list or
@@ -4184,10 +4189,16 @@ pub(crate) fn is_python_identifier(text: &str) -> bool {
 struct TypeScriptExports<'facts> {
     module: bool,
     by_name: BTreeMap<&'facts str, &'facts SyntaxSymbol>,
+    function_bodies: Vec<ByteRange>,
+    classes: &'facts BTreeMap<ByteRange, ByteRange>,
 }
 
 impl<'facts> TypeScriptExports<'facts> {
-    fn new(path: &str, facts: &'facts SyntaxFacts) -> Self {
+    fn new(
+        path: &str,
+        facts: &'facts SyntaxFacts,
+        classes: &'facts BTreeMap<ByteRange, ByteRange>,
+    ) -> Self {
         let module = [EcmaScriptExtension::Mts, EcmaScriptExtension::Cts]
             .iter()
             .any(|extension| path.ends_with(extension.as_str()))
@@ -4196,6 +4207,8 @@ impl<'facts> TypeScriptExports<'facts> {
                 .is_some_and(rift_syntax::StaticFacts::has_javascript_module_statement);
         Self {
             module,
+            function_bodies: ecmascript_function_bodies(facts),
+            classes,
             by_name: facts
                 .symbols()
                 .iter()
@@ -4208,9 +4221,15 @@ impl<'facts> TypeScriptExports<'facts> {
         if !PackageLanguage::TypeScript.is_public(symbol, None) {
             return false;
         }
+        // Anonymous callbacks need not have a named container. Look up their range once
+        // for the original declaration, then reuse it for its named ancestors.
+        let enclosing_function = ecmascript_enclosing_function(symbol, &self.function_bodies);
         let mut current = symbol;
         // Each container name is a proper prefix of its declaration's name.
         loop {
+            if is_ecmascript_callable_local(current, None, self.classes, enclosing_function) {
+                return false;
+            }
             let Some(container) = current.container.as_deref() else {
                 return !self.module
                     || is_exported(current)
@@ -4237,9 +4256,80 @@ impl<'facts> TypeScriptExports<'facts> {
             {
                 return false;
             }
+            if is_ecmascript_callable_local(current, Some(owner), self.classes, None) {
+                return false;
+            }
             current = owner;
         }
     }
+}
+
+/// Outermost function value ranges, sorted and disjoint for binary lookup. A nested
+/// function adds no coverage: its declarations are already inside the outer function.
+fn ecmascript_function_bodies(facts: &SyntaxFacts) -> Vec<ByteRange> {
+    let mut ranges = facts
+        .static_facts()
+        .into_iter()
+        .flat_map(rift_syntax::StaticFacts::function_values)
+        .map(|(function, _)| *function)
+        .collect::<Vec<_>>();
+    ranges.sort_unstable_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
+    let mut bodies = Vec::<ByteRange>::new();
+    for range in ranges {
+        if !bodies.last().is_some_and(|body| body.encloses(range)) {
+            bodies.push(range);
+        }
+    }
+    bodies
+}
+
+/// The outermost function value enclosing a declaration, found with one binary search.
+fn ecmascript_enclosing_function(
+    symbol: &SyntaxSymbol,
+    function_bodies: &[ByteRange],
+) -> Option<ByteRange> {
+    let after = function_bodies.partition_point(|body| body.start <= symbol.item_range.start);
+    after
+        .checked_sub(1)
+        .and_then(|index| function_bodies.get(index))
+        .copied()
+        .filter(|body| body.encloses(symbol.item_range))
+}
+
+/// Implementation locals cannot inherit a callable's visibility. Anonymous function
+/// values are checked once per declaration; named ancestors need only their own bodies.
+/// Signature members describe the API, and authored member assignments remain members.
+fn is_ecmascript_callable_local(
+    symbol: &SyntaxSymbol,
+    owner: Option<&SyntaxSymbol>,
+    classes: &BTreeMap<ByteRange, ByteRange>,
+    enclosing_function: Option<ByteRange>,
+) -> bool {
+    if is_ecmascript_signature_member(symbol) {
+        return false;
+    }
+    let enclosed = enclosing_function
+        .is_some_and(|body| body != symbol.item_range && body.encloses(symbol.item_range));
+    enclosed
+        || owner.is_some_and(|owner| {
+            owner.kinds.contains(&SymbolKind::Callable)
+                && !is_ecmascript_member(symbol, owner, classes)
+                && owner
+                    .body_range
+                    .is_some_and(|body| body.encloses(symbol.item_range))
+        })
+}
+
+/// Parameters and inline signature members describe the callable's API, rather than its
+/// implementation locals. A local type's own declaration still has to pass its owner.
+fn is_ecmascript_signature_member(symbol: &SyntaxSymbol) -> bool {
+    symbol.syntax_element_kind.is_some_and(|kind| {
+        EcmaScriptSyntheticKind::parse(kind).is_some()
+            || matches!(
+                EcmaScriptNodeKind::parse(kind),
+                Some(EcmaScriptNodeKind::PropertySignature | EcmaScriptNodeKind::MethodSignature)
+            )
+    })
 }
 
 /// Whether `symbol` is a TypeScript namespace or module declaration, whose body scopes its
@@ -4267,31 +4357,47 @@ fn is_javascript_export(
     symbol: &SyntaxSymbol,
     by_name: &BTreeMap<&str, &SyntaxSymbol>,
     classes: &BTreeMap<ByteRange, ByteRange>,
+    function_bodies: &[ByteRange],
 ) -> bool {
-    let exported = is_exported(symbol);
-    let private_element = symbol.name.starts_with(PRIVATE_ELEMENT_PREFIX);
-    let assigned_member = symbol.syntax_element_kind == Some("assignment_expression")
-        && matches!(symbol.kind, "method" | "property");
-    let member_of_exported_declaration = symbol
+    let container = symbol
         .container
         .as_deref()
-        .and_then(|container| by_name.get(container))
-        .is_some_and(|container| {
-            let class_member = container
-                .name_range
-                .and_then(|name| classes.get(&name))
-                .is_some_and(|body| {
-                    body.encloses(symbol.item_range)
-                        && container
-                            .body_range
-                            .is_some_and(|initializer| initializer.encloses(*body))
-                });
-            (assigned_member
-                || class_member
-                || JAVASCRIPT_PUBLIC_MEMBER_CONTAINERS.contains(&container.kind))
-                && is_exported(container)
-        });
+        .and_then(|container| by_name.get(container).copied());
+    let enclosing_function = ecmascript_enclosing_function(symbol, function_bodies);
+    if is_ecmascript_callable_local(symbol, container, classes, enclosing_function) {
+        return false;
+    }
+    let exported = is_exported(symbol);
+    let private_element = symbol.name.starts_with(PRIVATE_ELEMENT_PREFIX);
+    let member_of_exported_declaration = container.is_some_and(|container| {
+        is_ecmascript_member(symbol, container, classes) && is_exported(container)
+    });
     exported || (member_of_exported_declaration && !private_element)
+}
+
+/// Class members and authored member assignments can inherit visibility. A function's
+/// implementation locals cannot, even when the function itself is exported.
+fn is_ecmascript_member(
+    symbol: &SyntaxSymbol,
+    container: &SyntaxSymbol,
+    classes: &BTreeMap<ByteRange, ByteRange>,
+) -> bool {
+    let assigned_member = symbol.syntax_element_kind
+        == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+        && matches!(
+            EcmaScriptSymbolKind::parse(symbol.kind),
+            Some(EcmaScriptSymbolKind::Method | EcmaScriptSymbolKind::Property)
+        );
+    let class_member = container
+        .name_range
+        .and_then(|name| classes.get(&name))
+        .is_some_and(|body| {
+            body.encloses(symbol.item_range)
+                && container
+                    .body_range
+                    .is_some_and(|initializer| initializer.encloses(*body))
+        });
+    assigned_member || class_member || EcmaScriptSymbolKind::Class.matches(container.kind)
 }
 
 /// Whether the provider marks `symbol` public, as an export of it does.
@@ -4333,8 +4439,24 @@ pub fn public_qualified_names(
             .map(|symbol| symbol.qualified_name.clone())
             .collect();
     };
+    let classes = if matches!(
+        rule,
+        ExportRule::JavaScriptModule | ExportRule::Language(PackageLanguage::TypeScript)
+    ) {
+        facts
+            .static_facts()
+            .into_iter()
+            .flat_map(rift_syntax::StaticFacts::bindings)
+            .filter_map(|binding| match binding.kind {
+                StaticBindingKind::JavaScriptClassValue { body } => Some((binding.name, body)),
+                _ => None,
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     if rule == ExportRule::Language(PackageLanguage::TypeScript) {
-        let exports = TypeScriptExports::new(path, facts);
+        let exports = TypeScriptExports::new(path, facts, &classes);
         return symbols
             .iter()
             .filter(|symbol| exports.is_public(symbol))
@@ -4354,19 +4476,6 @@ pub fn public_qualified_names(
     } else {
         BTreeMap::new()
     };
-    let classes = if rule == ExportRule::JavaScriptModule {
-        facts
-            .static_facts()
-            .into_iter()
-            .flat_map(rift_syntax::StaticFacts::bindings)
-            .filter_map(|binding| match binding.kind {
-                StaticBindingKind::JavaScriptClassValue { body } => Some((binding.name, body)),
-                _ => None,
-            })
-            .collect()
-    } else {
-        BTreeMap::new()
-    };
     let jvm = matches!(
         rule,
         ExportRule::Language(PackageLanguage::Java | PackageLanguage::Kotlin)
@@ -4380,9 +4489,19 @@ pub fn public_qualified_names(
     } else {
         BTreeMap::new()
     };
+    let function_bodies = if rule == ExportRule::JavaScriptModule {
+        ecmascript_function_bodies(facts)
+    } else {
+        Vec::new()
+    };
     let public = |symbol: &SyntaxSymbol| {
-        rule.is_public(symbol, &by_name, &classes, python.as_ref())
-            && (!jvm || jvm_public_scope(symbol, &jvm_scopes))
+        rule.is_public(
+            symbol,
+            &by_name,
+            &classes,
+            &function_bodies,
+            python.as_ref(),
+        ) && (!jvm || jvm_public_scope(symbol, &jvm_scopes))
     };
     if python.is_some() || jvm {
         // Name-keyed visibility must hold for every physical declaration that shares it.

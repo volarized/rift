@@ -7,7 +7,7 @@ use std::path::Path;
 use rift_core::ReferenceRole;
 use rift_syntax::{ByteRange, StaticBindingKind};
 
-use super::super::super::{Loader, binding_name, observations};
+use super::super::super::{Loader, ModuleType, binding_name, observations};
 use super::{
     NestedManifest, PackageFiles, PackageImports, PackageMetadata, PackageScopes, ProjectPath,
     SelectedFile, is_foreign, nearest_scope, selected_source_is_valid,
@@ -28,7 +28,7 @@ pub(super) fn modules(
         let path = file.path.as_str();
         match nearest_scope(path, scopes) {
             None if file.source.contains('#') => {
-                let Some(loader) = loader(file, metadata.module_type.as_deref()) else {
+                let Some(loader) = loader(file, metadata.module_type) else {
                     continue;
                 };
                 pending.extend(
@@ -84,28 +84,21 @@ fn checked(files: &PackageFiles<'_>, file: &SelectedFile<'_>) -> bool {
 }
 
 pub(super) fn nested_loader(file: &SelectedFile<'_>, manifest: &NestedManifest) -> Option<Loader> {
-    let module_type = match manifest.module_type.as_ref() {
-        None => None,
-        Some(value) => Some(value.as_str()?),
-    };
-    loader(file, module_type)
+    loader(file, manifest.module_type)
 }
 
-pub(super) fn loader(file: &SelectedFile<'_>, module_type: Option<&str>) -> Option<Loader> {
+pub(super) fn loader(file: &SelectedFile<'_>, module_type: Option<ModuleType>) -> Option<Loader> {
     let path = file.path.as_str();
     let extension = Path::new(path).extension()?.to_str()?;
     match EcmaScriptExtension::parse(&path[path.len() - extension.len() - 1..]) {
         Some(EcmaScriptExtension::Cjs) => Some(Loader::CommonJs),
         Some(EcmaScriptExtension::Mjs) => Some(Loader::Module),
         Some(EcmaScriptExtension::Js) => match module_type {
-            Some(value) if EcmaScriptWellKnownName::Module.matches(value) => Some(Loader::Module),
+            Some(ModuleType::Module) => Some(Loader::Module),
             None if file.syntax.static_facts()?.has_javascript_module_syntax() => {
                 Some(Loader::Module)
             }
-            None => Some(Loader::CommonJs),
-            Some(value) if EcmaScriptWellKnownName::Commonjs.matches(value) => {
-                Some(Loader::CommonJs)
-            }
+            None | Some(ModuleType::CommonJs) => Some(Loader::CommonJs),
             Some(_) => None,
         },
         _ => None,

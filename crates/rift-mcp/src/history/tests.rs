@@ -94,10 +94,10 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
     )()
     .ok_or("a committed workspace opens its history store")?;
     Ok(HistoryTask {
+        writer: Arc::new(super::StoreWriter::unserved().0),
+        gave_way: std::sync::atomic::AtomicBool::new(false),
         store: Arc::new(opened.store),
         analysis: Arc::new(opened.analysis),
-        bounded_analysis: opened.bounded,
-        pass_queued: Arc::default(),
         progress: Arc::new(FillProgress::default()),
         bounds: FillBounds::from_configuration(&history),
         activity: Arc::new(IdleTracker::new()),
@@ -263,9 +263,23 @@ async fn a_served_sync_pass_holds_at_most_its_revision_bound_across_worktrees() 
         answer,
     };
 
-    let filler = task
-        .bounded_pass(None, pass, &CancellationToken::new())
-        .await;
+    let configuration = ConfigurationState::accept(root);
+    let opened = OpenedStore::open_with_owner(
+        (root, &rift_protocol::identity::SymbolNamespace::Local),
+        &configuration,
+        &configuration.history_configuration(),
+        ANALYZER_A,
+    );
+    let opened = tokio::task::spawn_blocking(opened)
+        .await?
+        .ok_or("a committed workspace opens its history store")?;
+    let work = super::PassWork {
+        store: Arc::clone(&task.store),
+        open: opened.bounded,
+        stop: CancellationToken::new(),
+    };
+
+    let filler = super::run_pass(None, &work, pass).await;
 
     assert!(filler.is_some(), "the pass hands the fill lock back");
     assert_eq!(answered.await??, 1);
@@ -329,7 +343,7 @@ async fn a_running_fill_gives_way_to_a_served_pass_at_its_batch_boundary() -> Te
         let lane = lane.clone();
         async move { lane.sync_bounded(1, false).await }
     });
-    while !lane.pass_queued.load(std::sync::atomic::Ordering::Acquire) {
+    while !lane.writer.pass_waits() {
         tokio::time::sleep(FILL_POLL).await;
     }
     release.send(())?;
@@ -384,6 +398,216 @@ async fn a_lane_fills_each_analyzer_scope_in_one_repository_database() -> TestRe
     let scopes: i64 = db.query_row("SELECT count(*) FROM history_scopes", [], |row| row.get(0))?;
     assert_eq!(scopes, 2);
     assert!(!root.join(".rift").join(index).is_file());
+    cancellation.cancel();
+    Ok(())
+}
+
+/// Two worktrees of one repository open one store. The lane of the second writes the
+/// commit only its branch holds, through the filler the first lane's task took.
+#[tokio::test]
+async fn the_lanes_of_two_worktrees_write_one_store_through_one_filler() -> TestResult {
+    let directory = committed_workspace("")?;
+    let root = directory.path();
+    let parent = tempfile::tempdir()?;
+    let linked = parent.path().join("linked");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().ok_or("the fixture path is UTF-8")?,
+        ],
+    );
+    let cancellation = CancellationToken::new();
+    let first = start(
+        root,
+        ANALYZER_A,
+        Arc::new(IdleTracker::new()),
+        &cancellation,
+    )
+    .await?;
+    // The first lane's task holds the fill lock from its first fill on.
+    wait_until_held(root, ANALYZER_A, &head_of(root)?).await?;
+    fs::write(
+        linked.join("lib.rs"),
+        "pub fn beacon() { let _linked = 2; }\n",
+    )?;
+    commit_all(&linked, "grow beacon in the linked worktree");
+    let linked_head = head_of(&linked)?;
+
+    let second = start(
+        &linked,
+        ANALYZER_A,
+        Arc::new(IdleTracker::new()),
+        &cancellation,
+    )
+    .await?;
+    let revisions = tokio::time::timeout(FILL_WAIT_MAX, second.sync_bounded(3, false)).await??;
+
+    assert_eq!(revisions, 3, "the pass wrote every commit it selects");
+    assert!(Arc::ptr_eq(&first.writer, &second.writer));
+    let reads = lane_store(root, ANALYZER_A)?.reader().connect()?;
+    assert!(
+        reads.commit(&linked_head)?.is_some(),
+        "the linked worktree's pass wrote its own commit"
+    );
+    cancellation.cancel();
+    Ok(())
+}
+
+/// A lane stopped while its bounded pass waits behind another lane's fill leaves nothing
+/// that keeps the store's other lanes from filling: the fill it interrupted ends, and a
+/// lane started afterwards writes a new commit.
+#[tokio::test]
+async fn a_lane_that_stops_with_a_pass_waiting_leaves_the_other_lanes_filling() -> TestResult {
+    let directory = committed_workspace("")?;
+    let root = directory.path();
+    let parent = tempfile::tempdir()?;
+    let linked = parent.path().join("linked");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().ok_or("the fixture path is UTF-8")?,
+        ],
+    );
+    let (entered, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let called = std::sync::atomic::AtomicBool::new(false);
+    // The first analysis waits for the test, so the first lane holds the filler meanwhile.
+    let gate: AnalysisGate = Arc::new(move || {
+        if !called.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = entered.send(());
+            let _ = released.lock().expect("gate").recv();
+        }
+    });
+    let configuration = ConfigurationState::accept(root);
+    let cancellation = CancellationToken::new();
+    let first = HistoryLane::start(
+        root,
+        &configuration,
+        ANALYZER_A,
+        (
+            Arc::new(IdleTracker::new()),
+            cancellation.clone(),
+            Some(gate),
+        ),
+    )
+    .await
+    .ok_or("a committed workspace opens its history store")?;
+    tokio::task::spawn_blocking(move || entered_rx.recv()).await??;
+    let stopped = CancellationToken::new();
+    let second = start(&linked, ANALYZER_A, Arc::new(IdleTracker::new()), &stopped).await?;
+    let pass = tokio::spawn({
+        let second = second.clone();
+        async move { second.sync_bounded(1, false).await }
+    });
+    while !first.writer.pass_waits() {
+        tokio::time::sleep(FILL_POLL).await;
+    }
+
+    stopped.cancel();
+    pass.abort();
+    drop(second);
+    release.send(())?;
+
+    wait_until_held(root, ANALYZER_A, &head_of(root)?).await?;
+    fs::write(root.join("lib.rs"), "pub fn beacon() { let _later = 3; }\n")?;
+    commit_all(root, "grow beacon after the stop");
+    let _third = start(
+        root,
+        ANALYZER_A,
+        Arc::new(IdleTracker::new()),
+        &cancellation,
+    )
+    .await?;
+    wait_until_held(root, ANALYZER_A, &head_of(root)?).await?;
+    assert!(!first.writer.pass_waits());
+    cancellation.cancel();
+    Ok(())
+}
+
+/// A lane stopped in the middle of a batch hands the filler back when the batch ends, so
+/// the pass of another lane that waited for it writes its commit.
+#[tokio::test]
+async fn a_pass_writes_after_another_lane_stopped_in_the_middle_of_a_batch() -> TestResult {
+    let directory = committed_workspace("")?;
+    let root = directory.path();
+    let parent = tempfile::tempdir()?;
+    let linked = parent.path().join("linked");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().ok_or("the fixture path is UTF-8")?,
+        ],
+    );
+    fs::write(
+        linked.join("lib.rs"),
+        "pub fn beacon() { let _linked = 2; }\n",
+    )?;
+    commit_all(&linked, "grow beacon in the linked worktree");
+    let linked_head = head_of(&linked)?;
+    let (entered, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let called = std::sync::atomic::AtomicBool::new(false);
+    // The first analysis waits for the test on its blocking thread, with the filler.
+    let gate: AnalysisGate = Arc::new(move || {
+        if !called.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = entered.send(());
+            let _ = released.lock().expect("gate").recv();
+        }
+    });
+    let configuration = ConfigurationState::accept(root);
+    let stopped = CancellationToken::new();
+    let first = HistoryLane::start(
+        root,
+        &configuration,
+        ANALYZER_A,
+        (Arc::new(IdleTracker::new()), stopped.clone(), Some(gate)),
+    )
+    .await
+    .ok_or("a committed workspace opens its history store")?;
+    tokio::task::spawn_blocking(move || entered_rx.recv()).await??;
+    let cancellation = CancellationToken::new();
+    let second = start(
+        &linked,
+        ANALYZER_A,
+        Arc::new(IdleTracker::new()),
+        &cancellation,
+    )
+    .await?;
+
+    stopped.cancel();
+    let pass = tokio::spawn({
+        let second = second.clone();
+        async move { second.sync_bounded(3, false).await }
+    });
+    while !first.writer.pass_waits() {
+        tokio::time::sleep(FILL_POLL).await;
+    }
+    release.send(())?;
+    let revisions = tokio::time::timeout(FILL_WAIT_MAX, pass).await???;
+
+    assert_eq!(revisions, 3, "the pass wrote every commit it selects");
+    let reads = lane_store(root, ANALYZER_A)?.reader().connect()?;
+    assert!(
+        reads.commit(&linked_head)?.is_some(),
+        "the pass wrote with the filler the stopped lane handed back"
+    );
     cancellation.cancel();
     Ok(())
 }

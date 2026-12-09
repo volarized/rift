@@ -18,6 +18,7 @@ from rift_dev.rift_test_client import (
     Json,
     JsonObject,
     array_value,
+    git_directories,
     object_value,
     only_symbol,
     require,
@@ -541,24 +542,6 @@ REPOSITORY_LIVE = """WITH RECURSIVE ancestors(id, depth) AS (
 )"""
 """The paths a repository generation serves, each with the projection its nearest
 generation published. The query mirrors `rift-index/src/repository_lexical/search.rs`."""
-
-
-def git_directories(root: Path) -> tuple[Path, Path] | None:
-    """The administrative and common Git directories of the checkout at `root`."""
-    git = root / ".git"
-    if git.is_file():
-        line = git.read_text(encoding="utf-8").strip()
-        require(line.startswith("gitdir: "), f"invalid worktree pointer: {git}")
-        git = (root / line.removeprefix("gitdir: ")).resolve(strict=True)
-    elif not git.is_dir():
-        return None
-    pointer = git / "commondir"
-    common = (
-        (git / pointer.read_text(encoding="utf-8").strip()).resolve(strict=True)
-        if pointer.exists()
-        else git
-    )
-    return git, common
 
 
 def index_database(root: Path) -> Path:

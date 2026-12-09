@@ -895,18 +895,31 @@ impl SyntaxFacts {
             }
             facts.validate(source, limits)?;
             validate_member_aliases(&parts, facts.member_aliases())?;
-            if let Some(export) = facts.commonjs_export()
-                && (parts.has_errors
-                    || !matches!(parts.language.name.as_str(), "javascript" | "typescript")
-                    || !parts.export_bindings.iter().flatten().any(|binding| {
+            if let Some(export) = facts.commonjs_export() {
+                let witnessed = match export.literal {
+                    Some(literal) => {
+                        parts.language == ShippedLanguage::JavaScript.language()
+                            && crate::ecmascript::EcmaScriptKinds::checked_commonjs_literal(
+                                source,
+                                limits,
+                                export.assignment,
+                                literal,
+                            )
+                    }
+                    None => parts.export_bindings.iter().flatten().any(|binding| {
                         binding.kind == SyntaxExportKind::Default
                             && binding.range == export.assignment
                             && binding.container.is_none()
                             && binding.source.is_none()
                             && binding.local.is_some()
-                    }))
-            {
-                return errors::syntax::facts_structure_invalid().fail();
+                    }),
+                };
+                if parts.has_errors
+                    || !matches!(parts.language.name.as_str(), "javascript" | "typescript")
+                    || !witnessed
+                {
+                    return errors::syntax::facts_structure_invalid().fail();
+                }
             }
         }
         if let Some(markdown) = &parts.markdown_facts {

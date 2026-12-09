@@ -85,7 +85,7 @@ impl RiftMcp {
         }
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_workspace(super::super::wire::ErrorPhase::Read, deadline)
+            .published_or_preparing(super::super::wire::ErrorPhase::Read, deadline)
             .await?;
         let resolved = self.with_known_dependency_context(resolved, deadline).await;
         resolved
@@ -143,9 +143,21 @@ impl RiftMcp {
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
         .map_err(read_failure)?;
-        let resolved = self
+        let resolved = match self
             .published_workspace(super::super::wire::ErrorPhase::Read, deadline)
-            .await?;
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(failure) => {
+                if let Some(preparing) = self.preparing_refusal(&failure).await
+                    && let Some(preparation) = &preparing.published.preparation
+                {
+                    let unavailable = QueryReadResult::Unavailable(preparation.unavailable());
+                    return Ok(Json(unavailable.into()));
+                }
+                return Err(failure);
+            }
+        };
         let resolved = self.with_known_dependency_context(resolved, deadline).await;
         resolved
             .published

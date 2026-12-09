@@ -539,6 +539,25 @@ impl TextSourceFile {
         }
     }
 
+    /// One catalog file holding the `content` another index holds for the same bytes
+    /// under `digest`, so every fact keyed by it is shared. `read` is what this read saw.
+    pub(crate) fn holding(
+        path: ProjectPath,
+        content: Arc<String>,
+        digest: FileDigest,
+        executable: bool,
+        read: ReadRecord,
+    ) -> Self {
+        Self {
+            path,
+            content,
+            digest,
+            state_digest: digest.file_state(executable),
+            executable,
+            read: Some(read),
+        }
+    }
+
     /// The same file under a new read of the same bytes: the identity key stays, so every
     /// fact keyed by it is shared, and the stat and executable bit this read observed are
     /// recorded.
@@ -1863,6 +1882,9 @@ pub struct WorkspaceIndexPreparation {
     pages: Option<Arc<DocumentationCollection>>,
     /// How many pages [`Self::read_pages`] read ahead of the sources.
     pages_ahead: usize,
+    /// The complete index of another checkout of the same repository, when
+    /// [`Self::seed_from_peer`] accepted one.
+    peer: Option<Arc<WorkspaceIndex>>,
 }
 
 /// Counts of one running preparation, read without waiting for it.
@@ -2013,7 +2035,51 @@ impl WorkspaceIndexPreparation {
             pending: BTreeSet::new(),
             pages: None,
             pages_ahead: 0,
+            peer: None,
         })
+    }
+
+    /// Seeds this preparation with `peer`, the complete index of another checkout of the
+    /// same repository, and answers whether the preparation accepted it.
+    ///
+    /// An accepted peer changes what the preparation reads and derives, never what it
+    /// publishes. A selected file whose stat equals its Git index entry, and whose blob the
+    /// peer holds at the same path, is taken from the peer: its bytes are not read and it
+    /// is not parsed. Every other file is read. One whose bytes equal what the peer holds at
+    /// the same path keeps the peer's content key and is not parsed either. The semantic
+    /// facts, declarations, and documentation are built as a rebuild of the peer's. The
+    /// preparation publishes once, with every file.
+    ///
+    /// The preparation accepts a peer built under the same owner, bounds, text selection,
+    /// language selection, and provider composition, whose documentation holds its
+    /// declarations. Any other peer is left out and the preparation derives everything.
+    ///
+    /// A file the preparation read before it was seeded stays as it was read.
+    pub fn seed_from_peer(&mut self, peer: Arc<WorkspaceIndex>) -> bool {
+        let accepted = self.accepts_peer(&peer);
+        self.peer = accepted.then_some(peer);
+        self.read = std::mem::take(&mut self.read).beside(self.peer.clone());
+        accepted
+    }
+
+    /// Whether the preparation accepted a peer.
+    #[must_use]
+    pub const fn is_seeded(&self) -> bool {
+        self.peer.is_some()
+    }
+
+    /// How many selected files this preparation took from its peer without reading their
+    /// bytes: Git proved each one holds the blob the peer holds at the same path.
+    #[must_use]
+    pub fn files_taken_from_peer(&self) -> usize {
+        self.read.taken_from_peer()
+    }
+
+    /// How many selected files this preparation read and found equal, byte for byte, to
+    /// its peer's: files Git could not prove by stat. None of them was parsed again.
+    #[must_use]
+    pub fn files_equal_to_peer(&self) -> usize {
+        self.read.equal_to_peer()
     }
 
     /// The live counts: files found while discovery runs, then files prepared, and the
@@ -2072,7 +2138,7 @@ impl WorkspaceIndexPreparation {
             self.discovered.is_none(),
             "discovery runs once per preparation"
         );
-        self.read = self.lineage.read(&self.root);
+        self.read = self.lineage.read(&self.root).beside(self.peer.clone());
         self.discovered = Some(discover_counted(
             &self.root,
             self.limits,
@@ -2094,6 +2160,11 @@ impl WorkspaceIndexPreparation {
     /// publishes the first batch for early reads and then the complete index.
     #[must_use]
     pub fn next_checkpoint(&self) -> Option<usize> {
+        if self.peer.is_some() {
+            // A seeded preparation derives little, so it publishes once, complete.
+            let total = self.total()?;
+            return (self.prepared() < total).then_some(total);
+        }
         let ahead = self.pages_read_ahead();
         checkpoint_after(
             self.prepared().saturating_sub(ahead),
@@ -2167,6 +2238,7 @@ impl WorkspaceIndexPreparation {
                 &paths.text[..text_count],
                 (self.limits, &self.read),
                 &mut self.workspace_bytes,
+                None,
                 (&*self.progress, cancelled),
             );
             self.text_position = batch_completed(&completed);
@@ -2600,7 +2672,7 @@ impl WorkspaceIndexPreparation {
             &paths.source[self.source_position..end],
             (self.limits, &self.read),
             &mut self.workspace_bytes,
-            None,
+            self.peer.as_deref(),
             &self.content_cache,
             (&*self.progress, cancelled),
         );
@@ -2620,6 +2692,7 @@ impl WorkspaceIndexPreparation {
             &paths.text[self.text_position..end],
             (self.limits, &self.read),
             &mut self.workspace_bytes,
+            None,
             (&*self.progress, cancelled),
         );
         self.text_position += batch_completed(&completed);
@@ -2638,6 +2711,7 @@ impl WorkspaceIndexPreparation {
             &paths.lockfiles[self.lockfile_position..end],
             (self.limits, &self.read),
             &mut self.workspace_bytes,
+            None,
             (&*self.progress, cancelled),
         );
         self.lockfile_position += batch_completed(&completed);
@@ -2673,7 +2747,10 @@ impl WorkspaceIndexPreparation {
                 self.lineage.clone(),
                 self.read.proof(),
             ),
-            previous.filter(|index| self.accepts_previous(index)),
+            match &self.peer {
+                Some(peer) if complete => Some(peer.as_ref()),
+                _ => previous.filter(|index| self.accepts_previous(index)),
+            },
         )?;
         Ok(match (&self.pages, complete) {
             (Some(pages), false) => index.with_pages(Arc::clone(pages)),
@@ -2689,6 +2766,19 @@ impl WorkspaceIndexPreparation {
             && Arc::ptr_eq(&self.language, &previous.language)
             && self.composition.id() == previous.composition.id()
             && self.composition.steps() == previous.composition.steps()
+    }
+
+    /// Whether `peer`, an index of another root, was derived under the inputs this
+    /// preparation derives under. Every derived fact is keyed by a project-relative path
+    /// and the bytes at it, so the root itself is no input.
+    fn accepts_peer(&self, peer: &WorkspaceIndex) -> bool {
+        self.owner == peer.owner
+            && self.limits == peer.limits
+            && self.text_inclusion == peer.text_inclusion
+            && self.language.selects_as(&peer.language)
+            && self.composition.id() == peer.composition.id()
+            && self.composition.steps() == peer.composition.steps()
+            && peer.documentation_phase == DocumentationPhase::Attached
     }
 }
 
@@ -2998,6 +3088,7 @@ impl IndexContents {
         texts: &[PathBuf],
         limits: (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
+        previous: Option<&WorkspaceIndex>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
         for batch in texts.chunks(SOURCE_BATCH_FILES) {
@@ -3006,6 +3097,7 @@ impl IndexContents {
                 batch,
                 limits,
                 workspace_bytes,
+                previous,
                 (&PreparationProgress::default(), cancelled),
             )
             .map_err(|(_, error)| error)?;
@@ -3019,13 +3111,14 @@ impl IndexContents {
         texts: &[PathBuf],
         (limits, read): (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
+        previous: Option<&WorkspaceIndex>,
         (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
         let read: Vec<Result<IndexRead<TextSourceFile>, RiftError>> = texts
             .par_iter()
             .map(|path| {
                 check_cancelled(cancelled)?;
-                let file = catalog_file(root, path, limits, read);
+                let file = catalog_file_beside(root, path, limits, read, previous);
                 progress.found_file();
                 file
             })
@@ -3064,6 +3157,7 @@ impl IndexContents {
         lockfiles: &[PathBuf],
         limits: (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
+        previous: Option<&WorkspaceIndex>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
         self.hold_read_lockfiles_progress(
@@ -3071,6 +3165,7 @@ impl IndexContents {
             lockfiles,
             limits,
             workspace_bytes,
+            previous,
             (&PreparationProgress::default(), cancelled),
         )
         .map(|_| ())
@@ -3083,6 +3178,7 @@ impl IndexContents {
         lockfiles: &[PathBuf],
         (limits, read): (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
+        previous: Option<&WorkspaceIndex>,
         (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
         let mut completed = 0;
@@ -3091,7 +3187,7 @@ impl IndexContents {
             if let Err(error) = check_cancelled(cancelled) {
                 return Err((completed, error));
             }
-            match catalog_file(root, path, limits, read) {
+            match catalog_file_beside(root, path, limits, read, previous) {
                 Ok(IndexRead::Included(text_file)) => {
                     let length = text_file.content().len();
                     if let Err(error) = count_workspace_bytes(workspace_bytes, length, path, limits)
@@ -3695,6 +3791,7 @@ impl WorkspaceIndex {
                 &classified.text,
                 (limits, read),
                 &mut workspace_bytes,
+                previous,
                 cancelled,
             )?;
             contents.hold_read_lockfiles(
@@ -3702,6 +3799,7 @@ impl WorkspaceIndex {
                 &classified.lockfiles,
                 (limits, read),
                 &mut workspace_bytes,
+                previous,
                 cancelled,
             )?;
             check_cancelled(cancelled)?;
@@ -3717,6 +3815,37 @@ impl WorkspaceIndex {
                 )
                 .map(|(built, frameworks)| (built, frameworks, (revision, read.proof())))
         })
+    }
+
+    /// The content this index holds at `path` under the content key `digest` and the same
+    /// executable bit, when it holds one.
+    fn held_content(
+        &self,
+        path: &ProjectPath,
+        digest: FileDigest,
+        executable: bool,
+    ) -> Option<Arc<String>> {
+        self.keyed_content(path, executable)
+            .filter(|(_, held)| *held == digest)
+            .map(|(content, _)| content)
+    }
+
+    /// The content this index holds at `path` with the same executable bit, and the
+    /// content key it holds it under.
+    fn keyed_content(
+        &self,
+        path: &ProjectPath,
+        executable: bool,
+    ) -> Option<(Arc<String>, FileDigest)> {
+        if let Some(file) = self.files.get(path) {
+            return (file.executable() == executable)
+                .then(|| (Arc::clone(file.source_content()), file.digest()));
+        }
+        let text = self
+            .text_files
+            .get(path)
+            .or_else(|| self.framework_sources.get(path))?;
+        (text.executable() == executable).then(|| (Arc::clone(&text.content), text.digest()))
     }
 
     /// The file this index parsed from the same bytes, with the same executable bit, at
@@ -4009,13 +4138,13 @@ impl WorkspaceIndex {
         };
         let file = match (self.language.excludes_lockfile(&absolute), class) {
             (true, _) => self
-                .catalog_reread(path, &absolute, read)?
+                .catalog_reread(&absolute, read)?
                 .map(ChangedFile::Lockfile),
-            (false, ClassifiedPath::Text) => self
-                .catalog_reread(path, &absolute, read)?
-                .map(ChangedFile::Text),
+            (false, ClassifiedPath::Text) => {
+                self.catalog_reread(&absolute, read)?.map(ChangedFile::Text)
+            }
             (false, ClassifiedPath::Source(provider)) => {
-                self.catalog_reread(path, &absolute, read)?.map(|file| {
+                self.catalog_reread(&absolute, read)?.map(|file| {
                     ChangedFile::Source(ParsedSource::parse(
                         file,
                         &absolute,
@@ -4035,19 +4164,31 @@ impl WorkspaceIndex {
     /// stat the read observed is recorded.
     fn catalog_reread(
         &self,
-        path: &ProjectPath,
         absolute: &Path,
         read: &BuildRead,
     ) -> Result<IndexRead<TextSourceFile>, RiftError> {
-        Ok(
-            catalog_file(&self.root, absolute, self.limits, read)?.map(|file| {
-                self.held_text(path)
-                    .filter(|held| held.content() == file.content())
-                    .map_or(file.clone(), |held| {
-                        held.reread(file.read_record(), file.executable())
-                    })
-            }),
-        )
+        Ok(catalog_file(&self.root, absolute, self.limits, read)?.map(|file| self.reread(file)))
+    }
+
+    /// `file`, just read, under the identity key this index holds its path under when the
+    /// bytes are equal: every fact keyed by it is shared, and the stat the read observed
+    /// is recorded. A file with other bytes stays as it was read.
+    ///
+    /// A file read under the key this index holds, or holding the very content this index
+    /// holds, is the held file, and no byte is compared: a file taken from a peer arrives
+    /// so. The bytes are compared only when the keys differ.
+    fn reread(&self, file: TextSourceFile) -> TextSourceFile {
+        let Some(held) = self.held_text(file.path()) else {
+            return file;
+        };
+        if held.digest() == file.digest()
+            || Arc::ptr_eq(&held.content, &file.content)
+            || held.content() == file.content()
+        {
+            held.reread(file.read_record(), file.executable())
+        } else {
+            file
+        }
     }
 
     /// The catalog file this index holds at `path`, the files it left out after reading
@@ -4110,7 +4251,12 @@ impl WorkspaceIndex {
     ) -> Result<Self, RiftError> {
         validate_project_owner(&owner)?;
         let revision = lineage.next()?;
-        let previous = previous.filter(|index| index.root == root && index.owner == owner);
+        // The previous index may be one of another root: a peer the preparation accepted.
+        // Its owner is the same, and every fact reused from it is found by a
+        // project-relative path and the content key held there, so none of them depends
+        // on the root. A previous index of the same preparation's root is checked by
+        // `WorkspaceIndexPreparation::accepts_previous`, root included.
+        let previous = previous.filter(|index| index.owner == owner);
         let frameworks =
             contents.apply_frameworks(&root, &language, limits.syntax(), previous, &|| false)?;
         let BuiltContents {
@@ -4149,9 +4295,14 @@ impl WorkspaceIndex {
             reusable_documentation(previous),
         )?;
         let documentation_declarations = declarations.into_filed();
-        let lexical_projection_changes = previous.map_or_else(Vec::new, |prior| {
-            prior.projection_changes(&files, &raw_syntax, &frameworks)
-        });
+        // The projection changes name what moved since this root's own last publication.
+        // A peer of another root is no such publication, so beside one the list is the
+        // empty list of a first publication.
+        let lexical_projection_changes = previous
+            .filter(|prior| prior.root == root)
+            .map_or_else(Vec::new, |prior| {
+                prior.projection_changes(&files, &raw_syntax, &frameworks)
+            });
         Ok(Self {
             root,
             owner,
@@ -4446,6 +4597,21 @@ impl WorkspaceIndex {
     #[must_use]
     pub fn file_count(&self) -> usize {
         self.files.len()
+    }
+
+    /// How many source files this index holds as the very parsed file `other` holds at the
+    /// same path: the files one of the two took from the other instead of parsing them.
+    #[must_use]
+    pub fn sources_shared_with(&self, other: &Self) -> usize {
+        self.files
+            .iter()
+            .filter(|(path, file)| {
+                other
+                    .files
+                    .get(*path)
+                    .is_some_and(|held| Arc::ptr_eq(held, file))
+            })
+            .count()
     }
 
     /// How many baseline text files this index holds.
@@ -9119,6 +9285,12 @@ impl ChangedFile {
 impl ParsedSource {
     /// Reads one source file and parses it with the provider that claimed it, or takes the
     /// file `previous` parsed from the same bytes at the same path.
+    ///
+    /// A read whose bytes equal what `previous` holds at the path keeps that file's
+    /// identity key, whatever identity the read itself observed. A file a preparation
+    /// took from its peer is held under the peer's key, and a touched file under the key
+    /// of its earlier stat: without this, a whole scan would key each one anew and parse it
+    /// again.
     fn read(
         root: &Path,
         path: &Path,
@@ -9127,16 +9299,18 @@ impl ParsedSource {
         previous: Option<&WorkspaceIndex>,
         content_cache: &WorkspaceContentCache,
     ) -> Result<IndexRead<Self>, RiftError> {
-        Ok(catalog_file(root, path, limits, read)?.map(|file| {
-            Self::parse(
-                file,
-                path,
-                provider,
-                (limits.syntax(), limits.files_max()),
-                previous,
-                content_cache,
-            )
-        }))
+        Ok(
+            catalog_file_beside(root, path, limits, read, previous)?.map(|file| {
+                Self::parse(
+                    file,
+                    path,
+                    provider,
+                    (limits.syntax(), limits.files_max()),
+                    previous,
+                    content_cache,
+                )
+            }),
+        )
     }
 
     fn parse(
@@ -9242,6 +9416,22 @@ fn read_catalog_file(
     Ok(read)
 }
 
+/// Reads one catalog candidate as [`catalog_file`] does. A read whose bytes equal what
+/// `previous` holds at the path keeps the identity key `previous` holds it under.
+fn catalog_file_beside(
+    root: &Path,
+    path: &Path,
+    limits: WorkspaceIndexLimits,
+    read: &BuildRead,
+    previous: Option<&WorkspaceIndex>,
+) -> Result<IndexRead<TextSourceFile>, RiftError> {
+    let file = catalog_file(root, path, limits, read)?;
+    Ok(match previous {
+        Some(index) => file.map(|file| index.reread(file)),
+        None => file,
+    })
+}
+
 /// Reads one baseline catalog candidate with bounded binary detection, counting no bytes.
 ///
 /// The file is keyed by its identity, never by a hash of its bytes: the blob the Git
@@ -9256,12 +9446,15 @@ fn catalog_file(
     let metadata = handle
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
+    let project_path = project_path_below(root, path)?;
+    if let Some(file) = read.take_from_peer(&project_path, &handle, &metadata) {
+        return Ok(IndexRead::Included(file));
+    }
     let bytes = read_file_bytes(&mut handle, path, limits)?;
     after_catalog_read(path);
     let after = handle
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
-    let project_path = project_path_below(root, path)?;
     if bytes.len() > limits.file_bytes_max() {
         let error = errors::index::workspace_file_too_large()
             .path(&project_path)
@@ -9299,11 +9492,15 @@ fn catalog_file(
         FileStat::of(&metadata),
         FileStat::of(&after),
     );
+    let executable = metadata_is_executable(&metadata);
+    if let Some(file) = read.equal_in_peer(&project_path, &content, executable, record) {
+        return Ok(IndexRead::Included(file));
+    }
     Ok(IndexRead::Included(TextSourceFile::from_identity(
         project_path,
         content,
         record.identity,
-        metadata_is_executable(&metadata),
+        executable,
         Some(record),
     )))
 }
@@ -19562,10 +19759,59 @@ mod tests {
         }
     }
 
+    /// One facet as a test compares it: its file, name, and byte range.
+    type ComparedFacet = (ProjectPath, String, u64, u64);
+
+    /// The facets of every identity `index` samples.
+    fn sampled_facets(index: &WorkspaceIndex) -> Vec<(SymbolFqdn, Vec<ComparedFacet>)> {
+        index
+            .canonical_examples
+            .iter()
+            .map(|identity| {
+                let (facets, _) = index
+                    .facets_by_identity_page(identity, 0, 16)
+                    .expect("facets of a sampled identity");
+                let facets = facets
+                    .iter()
+                    .map(|facet| {
+                        (
+                            facet.file.path().clone(),
+                            facet.symbol.name.clone(),
+                            facet.symbol.range.start,
+                            facet.symbol.range.end,
+                        )
+                    })
+                    .collect();
+                (identity.clone(), facets)
+            })
+            .collect()
+    }
+
     /// What one publication answers with, revisions and identity keys excluded: held
-    /// bytes, declarations, edges, lexical rows, and warnings.
+    /// bytes, declarations, edges, lexical rows, warnings, the published documentation
+    /// with the blocks declarations attach and their references, sampled identities with
+    /// their facets, and the files left out.
     fn assert_publishes_as_cold(published: &WorkspaceIndex, root: &Path, case: &str) {
         let cold = indexed(root, &TextFileInclusion::default());
+        assert_eq!(
+            published.documentation().index(),
+            cold.documentation().index(),
+            "documentation: {case}"
+        );
+        assert_eq!(
+            published.canonical_examples, cold.canonical_examples,
+            "sampled identities: {case}"
+        );
+        assert_eq!(
+            sampled_facets(published),
+            sampled_facets(&cold),
+            "facets: {case}"
+        );
+        assert_eq!(
+            published.left_out.keys().collect::<Vec<_>>(),
+            cold.left_out.keys().collect::<Vec<_>>(),
+            "left out: {case}"
+        );
         let declarations = |index: &WorkspaceIndex| {
             index
                 .files()
@@ -19600,6 +19846,403 @@ mod tests {
                 .is_current(),
             "the publication answers for the tree: {case}"
         );
+    }
+
+    /// A main checkout and a linked worktree of it, each clean file proven by its Git
+    /// index entry. The linked worktree then edits a module, the library root, and a page,
+    /// adds a module, and removes one.
+    fn edited_linked_checkout() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        use rift_history::fixture::git;
+
+        let first = tempfile::tempdir().expect("main checkout");
+        let parent = tempfile::tempdir().expect("linked checkout parent");
+        let second = parent.path().join("linked");
+        fs::create_dir(first.path().join("src")).expect("source directory");
+        let files = [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"seeded\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod a;\npub mod b;\npub mod gone;\npub mod mode;\npub mod user;\n\npub fn entry() {\n    a::first();\n    b::second();\n}\n",
+            ),
+            ("src/a.rs", "/// The first.\npub fn first() {}\n"),
+            (
+                "src/b.rs",
+                "/// The second.\npub fn second() {\n    crate::a::first();\n}\n",
+            ),
+            // Unchanged in the linked worktree, while both declarations it calls change.
+            (
+                "src/user.rs",
+                "pub fn user() {\n    crate::gone::gone();\n    crate::b::second();\n}\n",
+            ),
+            // Unchanged in the linked worktree but for its executable bit.
+            ("src/mode.rs", "/// The mode.\npub fn mode() {}\n"),
+            ("src/gone.rs", "pub fn gone() {}\n"),
+            ("README.md", "# Seeded\n\nText.\n"),
+            ("notes.txt", "Notes.\n"),
+        ];
+        for (path, text) in files {
+            fs::write(first.path().join(path), text).expect("fixture file");
+        }
+        commit_settled(
+            first.path(),
+            &files.map(|(path, _)| first.path().join(path)),
+        );
+        git(
+            first.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "linked",
+                second.to_str().expect("UTF-8 path"),
+            ],
+        );
+        // The checkout wrote the files and the index in one moment; settled, each clean
+        // file names its blob in the linked worktree as it does in the main one.
+        for (path, _) in files {
+            fs::File::options()
+                .write(true)
+                .open(second.join(path))
+                .expect("settled file")
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+                .expect("settle the modification time");
+        }
+        git(&second, &["update-index", "--refresh"]);
+        fs::write(
+            second.join("src/b.rs"),
+            "/// The second, by way of the third.\npub fn second() {\n    crate::c::third();\n}\n",
+        )
+        .expect("edited module");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(
+                second.join("src/mode.rs"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .expect("executable bit");
+        }
+        fs::write(
+            second.join("src/c.rs"),
+            "pub fn third() {\n    crate::a::first();\n}\n",
+        )
+        .expect("added module");
+        fs::write(
+            second.join("src/lib.rs"),
+            "pub mod a;\npub mod b;\npub mod c;\npub mod mode;\npub mod user;\n\npub fn entry() {\n    a::first();\n    b::second();\n}\n",
+        )
+        .expect("edited library root");
+        fs::remove_file(second.join("src/gone.rs")).expect("removed module");
+        fs::write(second.join("README.md"), "# Seeded\n\nOther text.\n").expect("edited page");
+
+        (first, parent, second)
+    }
+
+    /// The sources of `seeded` that are not the files `peer` parsed.
+    fn parsed_apart_from<'index>(
+        seeded: &'index WorkspaceIndex,
+        peer: &WorkspaceIndex,
+    ) -> Vec<&'index str> {
+        seeded
+            .files
+            .iter()
+            .filter(|(path, file)| {
+                !peer
+                    .files
+                    .get(*path)
+                    .is_some_and(|held| Arc::ptr_eq(held, file))
+            })
+            .map(|(path, _)| path.as_str())
+            .collect()
+    }
+
+    /// A linked worktree seeded with the main checkout's index publishes what a cold build
+    /// of its own tree publishes, reads only the files that differ from the main checkout,
+    /// and parses only the sources among them.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_seeded_preparation_reads_only_the_files_that_differ_from_its_peer() {
+        let (first, _parent, second) = edited_linked_checkout();
+        let peer = Arc::new(indexed(first.path(), &TextFileInclusion::default()));
+        let mut preparation = WorkspaceIndexPreparation::new(
+            &second,
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation configuration");
+        assert!(
+            preparation.seed_from_peer(Arc::clone(&peer)),
+            "the same accepted inputs permit a peer of another root"
+        );
+        let total = preparation
+            .discover(&SourceVisibility::default(), &|| false)
+            .expect("selected paths");
+        assert_eq!(total, 9);
+        assert_eq!(
+            preparation.next_checkpoint(),
+            Some(total),
+            "a seeded preparation publishes once"
+        );
+        let seeded = preparation
+            .advance_to(total, &|| false)
+            .expect("seeded publication");
+
+        assert_publishes_as_cold(&seeded, &second, "seeded from a peer");
+        assert!(
+            seeded.lexical_projection_changes().is_empty(),
+            "a first publication names no projection change, beside a peer or not"
+        );
+        assert_eq!(
+            preparation.files_taken_from_peer(),
+            4,
+            "the manifest, the first module, the calling module, and the notes hold the \
+             blobs the peer holds"
+        );
+        let parsed = parsed_apart_from(&seeded, &peer);
+        assert_eq!(
+            parsed,
+            [
+                "README.md",
+                "src/b.rs",
+                "src/c.rs",
+                "src/lib.rs",
+                "src/mode.rs"
+            ],
+            "the file whose executable bit alone moved is read and parsed again"
+        );
+        assert_eq!(seeded.sources_shared_with(&peer), 3);
+        let notes = project("notes.txt");
+        assert!(
+            Arc::ptr_eq(
+                &seeded.text_file(&notes).expect("seeded notes").content,
+                &peer.text_file(&notes).expect("peer notes").content
+            ),
+            "a text file taken from the peer shares its content"
+        );
+        assert_eq!(
+            peer.file_count(),
+            8,
+            "the peer keeps the file the linked worktree removed"
+        );
+    }
+
+    /// A checkout whose files Git cannot prove by stat, as right after `git worktree add`,
+    /// is read and compared with the peer: only the file whose bytes differ is parsed.
+    #[test]
+    fn test_a_seeded_preparation_parses_only_the_files_whose_bytes_differ_from_its_peer() {
+        let first = tempfile::tempdir().expect("first checkout");
+        let second = tempfile::tempdir().expect("second checkout");
+        for root in [first.path(), second.path()] {
+            fs::write(root.join("lib.rs"), "pub mod kept;\npub fn entry() {}\n").expect("source");
+            fs::write(root.join("kept.rs"), "pub fn kept() {}\n").expect("source");
+            fs::write(root.join("README.md"), "# Kept\n").expect("page");
+        }
+        fs::write(
+            second.path().join("lib.rs"),
+            "pub mod kept;\npub fn entry() {\n    kept::kept();\n}\n",
+        )
+        .expect("edited source");
+        let peer = Arc::new(indexed(first.path(), &TextFileInclusion::default()));
+        let mut preparation = WorkspaceIndexPreparation::new(
+            second.path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation configuration");
+        assert!(preparation.seed_from_peer(Arc::clone(&peer)));
+        let total = preparation
+            .discover(&SourceVisibility::default(), &|| false)
+            .expect("selected paths");
+        let seeded = preparation
+            .advance_to(total, &|| false)
+            .expect("seeded publication");
+
+        assert_publishes_as_cold(&seeded, second.path(), "seeded by equal bytes");
+        assert_eq!(
+            preparation.files_taken_from_peer(),
+            0,
+            "no Git index proves a file"
+        );
+        assert_eq!(preparation.files_equal_to_peer(), 2);
+        let parsed = parsed_apart_from(&seeded, &peer);
+        assert_eq!(parsed, ["lib.rs"]);
+    }
+
+    /// A main checkout of six committed Rust sources, a page, a text file no provider
+    /// parses, and a lockfile, and a linked worktree of it whose `b.rs` holds one more
+    /// declaration.
+    fn main_and_linked_checkouts() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        use rift_history::fixture::{commit_all, git, init};
+
+        let main = tempfile::tempdir().expect("main checkout");
+        let parent = tempfile::tempdir().expect("linked checkout parent");
+        let linked = parent.path().join("linked");
+        let modules = ["a", "b", "c", "d", "e"];
+        init(main.path());
+        let library = modules
+            .map(|module| format!("pub mod {module};\n"))
+            .concat();
+        fs::write(main.path().join("lib.rs"), library).expect("source");
+        for module in modules {
+            fs::write(
+                main.path().join(format!("{module}.rs")),
+                format!("pub fn {module}() {{}}\n"),
+            )
+            .expect("source");
+        }
+        fs::write(main.path().join("README.md"), "# Kept\n").expect("page");
+        fs::write(main.path().join("notes.rst"), "Kept notes.\n").expect("text file");
+        fs::write(main.path().join("Cargo.lock"), "version = 4\n").expect("lockfile");
+        commit_all(main.path(), "add sources");
+        git(
+            main.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().expect("temporary path is UTF-8"),
+                "HEAD",
+            ],
+        );
+        fs::write(linked.join("b.rs"), "pub fn b() {}\npub fn added() {}\n")
+            .expect("edited source");
+        (main, parent, linked)
+    }
+
+    /// The complete publication of the checkout at `root`, seeded from `peer`.
+    fn seeded_publication(root: &Path, peer: &Arc<WorkspaceIndex>) -> WorkspaceIndex {
+        let mut preparation = WorkspaceIndexPreparation::new(
+            root,
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation configuration");
+        assert!(preparation.seed_from_peer(Arc::clone(peer)));
+        let total = preparation
+            .discover(&SourceVisibility::default(), &|| false)
+            .expect("selected paths");
+        preparation
+            .advance_to(total, &|| false)
+            .expect("seeded publication")
+    }
+
+    /// Issue #1807: a whole scan of a seeded checkout that changed nothing keeps every
+    /// parsed file and every file's declarations. The files taken from the peer are held
+    /// under the peer's identity key, which the scan's own read does not observe.
+    #[test]
+    fn test_a_whole_scan_of_a_seeded_checkout_keeps_the_files_taken_from_its_peer() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, &peer);
+
+        let scanned = seeded
+            .rescanned(&SourceVisibility::default())
+            .expect("whole scan");
+
+        assert_eq!(scanned.file_count(), 7, "six sources and the page");
+        assert_eq!(
+            scanned.sources_shared_with(&seeded),
+            7,
+            "no file is parsed again"
+        );
+        assert_eq!(
+            scanned
+                .documentation_declarations
+                .shared_with(&seeded.documentation_declarations),
+            7,
+            "every file keeps its declarations"
+        );
+        assert_publishes_as_cold(&scanned, &linked, "a whole scan of a seeded checkout");
+    }
+
+    /// Issue #1807: a whole scan keeps the identity key of a text file no provider parses
+    /// and of a lockfile, when it reads their bytes again unchanged. The text file was
+    /// taken from the peer, and the lockfile was touched.
+    #[test]
+    fn test_a_whole_scan_of_a_seeded_checkout_keeps_the_keys_of_text_files_and_lockfiles() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, &peer);
+        let notes = ProjectPath::new("notes.rst").expect("text path");
+        let lock = ProjectPath::new("Cargo.lock").expect("lockfile path");
+        assert!(
+            seeded.files().all(|file| file.path() != &notes),
+            "no provider parses the text file"
+        );
+        let held = seeded.text_file(&notes).expect("seeded text file").digest();
+        let held_lock = seeded.digest(&lock).expect("seeded lockfile");
+        // The lockfile is keyed by this checkout's own read, so its key moves only with
+        // its stat: the same bytes under another modification time.
+        fs::File::options()
+            .write(true)
+            .open(linked.join("Cargo.lock"))
+            .expect("lockfile handle")
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(90))
+            .expect("lockfile modification time");
+
+        let scanned = seeded
+            .rescanned(&SourceVisibility::default())
+            .expect("whole scan");
+
+        assert_eq!(
+            scanned
+                .text_file(&notes)
+                .expect("scanned text file")
+                .digest(),
+            held
+        );
+        assert!(Arc::ptr_eq(
+            &scanned
+                .text_file(&notes)
+                .expect("scanned text file")
+                .content,
+            &seeded.text_file(&notes).expect("seeded text file").content,
+        ));
+        assert_eq!(scanned.digest(&lock), Some(held_lock));
+        assert_publishes_as_cold(&scanned, &linked, "a whole scan beside text files");
+    }
+
+    /// A peer derived under other inputs is left out, and the preparation publishes what
+    /// a cold build publishes.
+    #[test]
+    fn test_a_preparation_leaves_out_a_peer_derived_under_other_inputs() {
+        let first = tempfile::tempdir().expect("first checkout");
+        let second = tempfile::tempdir().expect("second checkout");
+        for root in [first.path(), second.path()] {
+            fs::write(root.join("lib.rs"), "pub fn held() {}\n").expect("source");
+            fs::write(root.join("notes.txt"), "Notes\n").expect("text");
+        }
+        let peer = Arc::new(indexed(
+            first.path(),
+            &TextFileInclusion::new(vec!["**/*.txt".to_owned()], 1_024),
+        ));
+        let mut preparation = WorkspaceIndexPreparation::new(
+            second.path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation configuration");
+        assert!(
+            !preparation.seed_from_peer(Arc::clone(&peer)),
+            "another text selection derives other facts"
+        );
+        let total = preparation
+            .discover(&SourceVisibility::default(), &|| false)
+            .expect("selected paths");
+        let cold = preparation
+            .advance_to(total, &|| false)
+            .expect("unseeded publication");
+        assert_publishes_as_cold(&cold, second.path(), "unseeded");
+        assert_eq!(cold.sources_shared_with(&peer), 0);
     }
 
     /// Captures the tree against `published` and publishes what the capture found.

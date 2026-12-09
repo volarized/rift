@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use rift_core::ProjectPath;
 use rift_syntax::{
     ByteRange, CssSyntaxProvider, DocumentPlacement, JavaScriptSyntaxProvider, PlacedAlias,
-    ShippedLanguage, StaticBindingKind, StaticFacts, StaticFunctionContext, SyntaxDocument,
-    SyntaxExportKind, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, SyntaxProvider, SyntaxSource,
-    TypeScriptDialect, tailwind_symbols,
+    ShippedLanguage, StaticBindingKind, StaticCommonJsExport, StaticFacts, StaticFactsParts,
+    StaticFunctionContext, SyntaxDocument, SyntaxExportKind, SyntaxFacts, SyntaxFactsParts,
+    SyntaxLimits, SyntaxProvider, SyntaxSource, TypeScriptDialect, tailwind_symbols,
 };
 
 fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
@@ -66,6 +66,165 @@ fn statics(document: &SyntaxDocument) -> &StaticFacts {
 
 fn spelled(text: &str, range: ByteRange) -> &str {
     &text[usize::try_from(range.start).expect("start")..usize::try_from(range.end).expect("end")]
+}
+
+/// Restores the facts of a fresh parse of `text` with `export` as their closed `CommonJS`
+/// export, through both checked constructions.
+fn restores_with_export(text: &str, export: Option<StaticCommonJsExport>) -> bool {
+    let document = parsed(ShippedLanguage::JavaScript, text);
+    let stored = serde_json::to_value(statics(&document)).expect("stored static facts");
+    let mut static_parts: StaticFactsParts =
+        serde_json::from_value(stored).expect("static facts parts");
+    static_parts.commonjs_export = export;
+    let Ok(facts) = StaticFacts::from_parts(text, SyntaxLimits::default(), static_parts) else {
+        return false;
+    };
+    let mut restored = parts(document.facts());
+    restored.static_facts = Some(facts);
+    SyntaxFacts::from_parts(text, SyntaxLimits::default(), restored).is_ok()
+}
+
+/// A closed export of an object literal restores without a default binding, with comments
+/// on either side of its `=`.
+#[test]
+fn exported_object_literals_restore_with_their_literal() {
+    for (text, written) in [
+        (
+            "module.exports = { exist: checkExistence };\nfunction checkExistence() {}\n",
+            "{ exist: checkExistence }",
+        ),
+        ("module.exports = { kDirect: 1 };\n", "{ kDirect: 1 }"),
+        ("const kept = 1;\nmodule.exports = { kept };\n", "{ kept }"),
+        (
+            "module.exports = { run, other: later };\nfunction run() {}\nfunction later() {}\n",
+            "{ run, other: later }",
+        ),
+        (
+            "module.exports/* a = b */= // c = d\n{ kDirect: 1 };\n",
+            "{ kDirect: 1 }",
+        ),
+    ] {
+        let document = restored(ShippedLanguage::JavaScript, text);
+        let export = statics(&document)
+            .commonjs_export()
+            .expect("checked export");
+        let literal = export.literal.expect("exported literal");
+        assert_eq!(spelled(text, literal), written, "{text:?}");
+    }
+}
+
+/// A literal range that is no object literal at the assignment's right side is refused, as is
+/// a closed export with neither a literal nor a default binding.
+#[test]
+fn exported_object_literal_ranges_are_checked_against_the_source() {
+    let text = "module.exports = { exist: checkExistence };\nfunction checkExistence() {}\n";
+    let document = parsed(ShippedLanguage::JavaScript, text);
+    let export = statics(&document)
+        .commonjs_export()
+        .expect("checked export")
+        .clone();
+    let literal = export.literal.expect("exported literal");
+    assert!(restores_with_export(text, Some(export.clone())));
+    let at = |written: &str| {
+        let start = u64::try_from(text.find(written).expect("written text")).expect("start");
+        let length = u64::try_from(written.len()).expect("length");
+        ByteRange {
+            start,
+            end: start + length,
+        }
+    };
+    let beyond = u64::try_from(text.len() + 1).expect("source length");
+    for range in [
+        ByteRange {
+            start: literal.start,
+            end: literal.start,
+        },
+        ByteRange {
+            start: literal.end,
+            end: literal.start,
+        },
+        ByteRange {
+            start: literal.start,
+            end: beyond,
+        },
+        at("{}"),
+        at("checkExistence"),
+        at("exist: checkExistence"),
+    ] {
+        let forged = StaticCommonJsExport {
+            literal: Some(range),
+            ..export.clone()
+        };
+        assert!(!restores_with_export(text, Some(forged)), "{range:?}");
+    }
+    let without_binding = StaticCommonJsExport {
+        literal: None,
+        ..export
+    };
+    assert!(!restores_with_export(text, Some(without_binding)));
+}
+
+/// A literal range covering a conditional or binary right side is refused, though that side
+/// starts and ends with an object literal.
+#[test]
+fn exported_object_literal_ranges_refuse_composite_right_sides() {
+    for (text, right) in [
+        ("module.exports = {a} ? b : {c};\n", "{a} ? b : {c}"),
+        ("module.exports = {a} + {b};\n", "{a} + {b}"),
+    ] {
+        let at = |written: &str| {
+            let start = u64::try_from(text.find(written).expect("written text")).expect("start");
+            let length = u64::try_from(written.len()).expect("length");
+            ByteRange {
+                start,
+                end: start + length,
+            }
+        };
+        let export = StaticCommonJsExport {
+            assignment: at(&format!("module.exports = {right}")),
+            synchronized: false,
+            initialized: Vec::new(),
+            literal: Some(at(right)),
+            anonymous_callable: None,
+        };
+        assert!(!restores_with_export(text, Some(export)), "{text:?}");
+    }
+}
+
+/// A TypeScript file whose restored facts carry a closed export literal is refused, since the
+/// parse writes that literal only for JavaScript.
+#[test]
+fn typescript_exported_object_literals_are_refused() {
+    let text = "module.exports = { a };\n";
+    let document = parsed(ShippedLanguage::TypeScript, text);
+    assert!(
+        statics(&document)
+            .commonjs_export()
+            .is_none_or(|export| export.literal.is_none())
+    );
+    let at = |written: &str| {
+        let start = u64::try_from(text.find(written).expect("written text")).expect("start");
+        let length = u64::try_from(written.len()).expect("length");
+        ByteRange {
+            start,
+            end: start + length,
+        }
+    };
+    let stored = serde_json::to_value(statics(&document)).expect("stored static facts");
+    let mut static_parts: StaticFactsParts =
+        serde_json::from_value(stored).expect("static facts parts");
+    static_parts.commonjs_export = Some(StaticCommonJsExport {
+        assignment: at("module.exports = { a }"),
+        synchronized: false,
+        initialized: Vec::new(),
+        literal: Some(at("{ a }")),
+        anonymous_callable: None,
+    });
+    let facts = StaticFacts::from_parts(text, SyntaxLimits::default(), static_parts)
+        .expect("checked static facts");
+    let mut restored = parts(document.facts());
+    restored.static_facts = Some(facts);
+    assert!(SyntaxFacts::from_parts(text, SyntaxLimits::default(), restored).is_err());
 }
 
 #[test]
@@ -764,7 +923,32 @@ fn defined_exports_after_a_replacement_follow_the_exported_object() {
 fn javascript_jsdoc_type_reference_sites_restore() {
     let text = "/** @param {Input} value @returns {Output} */\nfunction run(value) {}\n/** @type {Value} */\nlet value;\n/** @typedef {{ first: First, second: Second[] }} Pair */\n/** @type {import('x').T | Local} */\nlet imported;\n";
     let document = restored(ShippedLanguage::JavaScript, text);
-    let references = statics(&document)
+    let facts = statics(&document);
+    let expected = [
+        ByteRange { start: 12, end: 17 },
+        ByteRange { start: 35, end: 41 },
+        ByteRange { start: 80, end: 85 },
+        ByteRange {
+            start: 115,
+            end: 149,
+        },
+        ByteRange {
+            start: 170,
+            end: 191,
+        },
+    ];
+    assert_eq!(facts.javascript_documented_types(), expected);
+    let rebuilt = StaticFacts::from_parts(
+        text,
+        SyntaxLimits::default(),
+        StaticFactsParts {
+            javascript_documented_types: facts.javascript_documented_types().to_vec(),
+            ..StaticFactsParts::default()
+        },
+    )
+    .expect("documented type ranges restore");
+    assert_eq!(rebuilt.javascript_documented_types(), expected);
+    let references = facts
         .references()
         .iter()
         .filter(|reference| reference.role == rift_core::ReferenceRole::Type)

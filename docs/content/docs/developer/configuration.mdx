@@ -120,16 +120,16 @@ workspaces = 16
   no rebuild.
 - `version_control_timeout` bounds the wait for the worktree's Git `index.lock`, 1ms to 30s.
   A lock retained past the bound is passed and named in the log. The server leaves the lock in place.
-- `workspaces` caps the workspaces retained by one repository process, 1 to 64.
+- `workspaces` caps the worktrees one repository's server retains, 1 to 64.
   A new workspace is refused once that limit is reached. Concurrent admission waits within
   `worker_queue_timeout` for an available worker.
 
-An explicitly started repository server accepts its `[server]` table from the main Git worktree,
-including environment overrides. A workspace uses that process only when its accepted table
-matches those startup settings. Conflicting keys are logged, and the proxy starts a workspace server.
-
-A missing, bare, removed, or unreadable main worktree, or invalid main-worktree configuration,
-also selects a workspace server. Existing connections retain their startup settings until restart.
+The server of a Git repository accepts its `[server]` table from the main worktree, including
+environment overrides, and serves every worktree under it. A `[server]` table in a linked
+worktree does not apply, and the server logs a warning when it differs. A repository without a
+main worktree takes the table from the worktree that starts the server. While the main worktree's
+`rift.toml` is invalid, the server runs under the default table. A running server keeps its
+startup settings until restart.
 
 ## Logs
 

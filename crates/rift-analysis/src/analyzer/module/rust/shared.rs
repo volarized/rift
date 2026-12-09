@@ -197,6 +197,7 @@ impl Routes {
                     file.syntax,
                     &scope,
                     (&BTreeSet::new(), replaced.all()),
+                    configurations.file(&path).global_paths_are_crate_rooted(),
                 );
                 placed.push(SharedRustModule {
                     module: module_identity(input, &scope)?,
