@@ -578,6 +578,30 @@ fn test_listed_imports_record_export_bindings() {
     }
 }
 
+/// Many local bindings of a listed name in one function body keep its re-export, and a
+/// `global` for another listed name in that body drops that name's re-export.
+#[test]
+fn test_listed_imports_read_function_globals_beside_many_local_bindings() {
+    let locals = "    Client = None\n".repeat(1000);
+    let text = format!(
+        "from ._client import Client\nfrom ._server import Server\n__all__ = [\"Client\", \"Server\"]\ndef load():\n    global Server\n{locals}    Server = None\n"
+    );
+    let reexports = analyze(&text)
+        .facts()
+        .export_bindings()
+        .expect("Python captures export bindings")
+        .iter()
+        .filter_map(|binding| {
+            Some((
+                spelled(&text, binding.local?),
+                spelled(&text, binding.exported?),
+                spelled(&text, binding.source?),
+            ))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reexports, [("Client", "Client", "._client")]);
+}
+
 #[test]
 fn test_module_declaration_retains_documentation_and_distinct_bound_names() {
     let text = "# Module comment.\n\"\"\"Module docstring.\"\"\"\nmodule = 1\n";

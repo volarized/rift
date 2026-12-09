@@ -77,6 +77,9 @@ enum BindingSite<'tree> {
     Name,
 }
 
+/// The names each function or class body declares `global`, by the body's node id.
+type GlobalNames<'text> = BTreeMap<usize, BTreeSet<&'text str>>;
+
 /// The export bindings a module's `__all__` states: one for the assigned name, then one for
 /// each listed name, then the re-export of each listed name an import binds.
 ///
@@ -248,6 +251,7 @@ impl PythonKinds {
         // `None` marks a name that more than one statement may bind.
         let mut found = BTreeMap::<&str, Option<ListedImport<'tree>>>::new();
         let mut wildcards = Vec::new();
+        let mut globals = GlobalNames::new();
         let mut cursor = root.walk();
         'walk: loop {
             let element = cursor.node();
@@ -259,7 +263,7 @@ impl PythonKinds {
                     .get(element.byte_range())
                     .filter(|name| listed.contains(name))
             {
-                match self.listed_use(element, root, name, text) {
+                match self.listed_use(element, root, name, text, &mut globals) {
                     ListedUse::Read => {}
                     ListedUse::Import(import) => {
                         found
@@ -302,18 +306,19 @@ impl PythonKinds {
     /// How `identifier`, spelled `name`, meets the module's binding of that name. An
     /// identifier at no binding site reads the name, and a binding site counts only where it
     /// binds in the module's scope.
-    fn listed_use<'tree>(
+    fn listed_use<'tree, 'text>(
         &self,
         identifier: Node<'tree>,
         root: Node<'tree>,
         name: &str,
-        text: &str,
+        text: &'text str,
+        globals: &mut GlobalNames<'text>,
     ) -> ListedUse<'tree> {
         let Some(site) = self.binding_site(identifier, root) else {
             return ListedUse::Read;
         };
         let expression = matches!(site, BindingSite::AssignmentExpression);
-        if !self.binds_in_module(identifier, expression, name, text) {
+        if !self.binds_in_module(identifier, expression, name, text, globals) {
             return ListedUse::Read;
         }
         match site {
@@ -415,12 +420,14 @@ impl PythonKinds {
     /// function, lambda and class body and every comprehension, or in a function or class body
     /// that declares the name `global`. The target of `:=` binds past its comprehensions, and
     /// module-level `if`, `try`, `for`, `while` and `with` suites stay in the module's scope.
-    fn binds_in_module(
+    /// `globals` keeps the `global` names of each body already read, so each body is read once.
+    fn binds_in_module<'text>(
         &self,
         identifier: Node<'_>,
         expression: bool,
         name: &str,
-        text: &str,
+        text: &'text str,
+        globals: &mut GlobalNames<'text>,
     ) -> bool {
         let mut inner = identifier;
         while let Some(outer) = inner.parent() {
@@ -430,7 +437,11 @@ impl PythonKinds {
             if (definition || id == self.lambda)
                 && outer.child_by_field_id(self.body.get()) == Some(inner)
             {
-                return definition && self.declares_global(inner, name, text);
+                return definition
+                    && globals
+                        .entry(inner.id())
+                        .or_insert_with(|| self.global_names(inner, text))
+                        .contains(name);
             }
             if !expression && self.comprehensions.contains(&id) {
                 return false;
@@ -440,25 +451,25 @@ impl PythonKinds {
         true
     }
 
-    /// Whether the suite `body` declares `name` global outside the functions and classes it
+    /// The names the suite `body` declares `global` outside the functions and classes it
     /// holds.
-    fn declares_global(&self, body: Node<'_>, name: &str, text: &str) -> bool {
+    fn global_names<'text>(&self, body: Node<'_>, text: &'text str) -> BTreeSet<&'text str> {
+        let mut names = BTreeSet::new();
         let mut cursor = body.walk();
         let mut pending = vec![body];
         while let Some(element) = pending.pop() {
             let id = element.kind_id();
             if id == self.global_statement {
-                if element
-                    .named_children(&mut cursor)
-                    .any(|declared| text.get(declared.byte_range()) == Some(name))
-                {
-                    return true;
-                }
+                names.extend(
+                    element
+                        .named_children(&mut cursor)
+                        .filter_map(|declared| text.get(declared.byte_range())),
+                );
             } else if id != self.function && id != self.class && id != self.lambda {
                 pending.extend(element.named_children(&mut cursor));
             }
         }
-        false
+        names
     }
 
     /// Whether `module` is the module the `from` import `statement` reads.
