@@ -492,20 +492,32 @@ root folder gone, the process stops that workspace and releases its lease.
 process shares its bounded worker pool and content cache.
 Workspace source, configuration, publications, and language processes retain their own owners.
 
-The process prepares the first index of one workspace at a time. A workspace admitted while
-another checkout's index is published prepares beside that index. The preparation accepts the
-peer only when both derive under the same owner, limits, text inclusion, language selections,
-and index composition.
+The process derives one whole index at a time. A workspace admitted while another derives its
+whole index waits for it, then prepares beside it. A workspace admitted once another checkout's
+index is published prepares beside that index at once. The preparation accepts the peer only
+when both derive under the same owner, limits, text inclusion, language selections, and index
+composition.
 
 For a tracked file, the preparation reads the blob id of its Git index entry and compares it
-with the peer's file at the same path. On a match it takes the peer's content and parsed form
+with the peer's file at the same path. On a match it takes the peer's content and parsed file
 and reads no bytes. Git proves an index entry by its timestamps, so an entry written in the same
 second as the index, as after `git worktree add`, proves nothing.
 
 The preparation reads every file Git does not prove and compares its bytes with the peer's file
-at the same path. Equal bytes keep the peer's content key and parsed form. The preparation
+at the same path. Equal bytes keep the peer's content key and parsed file. The preparation
 parses the files that differ, and the semantic pass analyzes what those files change. It
 publishes once, with every file.
+
+The workspaces share file content and parsed files. Each workspace still builds and holds its
+own semantic facts, declarations, documentation, and lexical documents, so its memory grows with
+the whole tree. [Issue #1797](https://github.com/volarized/rift/issues/1797) tracks one shared
+base index per repository with the changes of each worktree laid over it.
+
+A server from a release before v0.0.123 serves one worktree alone and holds that worktree's
+lease. The repository process refuses such a worktree with `409` and the
+`x-rift-workspace-refusal: held` header. `rift index sync` and the proxy print the remedy, `rift
+server status` in that worktree names that server, and `rift server stop` there stops it. A root
+outside the repository is refused with the value `outside`.
 
 Each database's thread retains the workspace lease until it exits, including after a shutdown
 wait expires. A workspace's stop closes the index database, then its metrics
@@ -515,10 +527,11 @@ slow close spends none of another's bound. Each workspace's records sit under a 
 carrying its `root`.
 
 History keeps one store under the common Git directory, with its fill and live locks. Each
-workspace has a history task of its own, because its `HEAD` selects its own commits. The tasks of
-one process share the store's one filler: a task takes it for one fill or one bounded pass and
-hands it back. A bounded pass that waits makes the running fill of any workspace give way at its
-next batch, and that fill plans again when the pass ends.
+workspace has a history task of its own, because its `HEAD` selects its own commits. One writer
+task per store owns the store's filler in the process. It runs each bounded pass itself and lends
+the filler to one history task at a time for a fill. A bounded pass that arrives during a fill
+makes that fill give way at its next batch. The writer task runs the pass, and the fill plans
+again after it.
 
 ### Local index preparation
 
