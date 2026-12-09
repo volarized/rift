@@ -404,8 +404,10 @@ pub(super) enum SelectedModulePath {
 }
 
 impl Configuration<'_> {
-    pub(super) const fn captured_registry_cfg_if(&self) -> bool {
-        self.registry_cfg_if && self.flags.is_some()
+    /// Whether the package depends on the crates.io cfg-if 1.x crate under its extern
+    /// prelude name, so that `cfg_if::cfg_if` names that crate's conditional item chain.
+    pub(super) const fn registry_cfg_if(&self) -> bool {
+        self.registry_cfg_if
     }
 
     /// Whether the manifest leaves the extern prelude name `std` to the standard library.
@@ -465,17 +467,7 @@ impl Configuration<'_> {
                     }
                 }
             }
-            [
-                RustAttribute::CFG
-                | RustAttribute::ALLOW
-                | RustAttribute::EXPECT
-                | RustAttribute::WARN
-                | RustAttribute::DENY
-                | RustAttribute::FORBID
-                | RustAttribute::DOC
-                | RustAttribute::DEPRECATED,
-                ..,
-            ] => {}
+            _ if module_attribute(input) => {}
             _ => return None,
         }
         Some(())
@@ -582,6 +574,25 @@ fn and(left: Option<bool>, right: Option<bool>) -> Option<bool> {
         (Some(true), Some(true)) => Some(true),
         _ => None,
     }
+}
+
+/// Whether `input`, the contents of one attribute, leaves a plain `mod` item where it is:
+/// a `cfg`, lint, documentation or deprecation attribute.
+pub(super) fn module_attribute(input: &[&str]) -> bool {
+    matches!(
+        input,
+        [
+            RustAttribute::CFG
+                | RustAttribute::ALLOW
+                | RustAttribute::EXPECT
+                | RustAttribute::WARN
+                | RustAttribute::DENY
+                | RustAttribute::FORBID
+                | RustAttribute::DOC
+                | RustAttribute::DEPRECATED,
+            ..,
+        ]
+    )
 }
 
 pub(super) fn split<'tokens, 'source>(
