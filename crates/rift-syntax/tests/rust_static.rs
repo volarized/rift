@@ -106,6 +106,38 @@ fn test_rust_impl_is_a_facet_of_its_named_type() {
 }
 
 #[test]
+fn test_rust_pointer_impls_name_their_pointee_like_references() {
+    let path = ProjectPath::new("src/lib.rs").expect("path");
+    let source = "impl<T> Pointer for *const T { fn p(self) {} } impl<T> Pointer for *mut Vec<T> { fn p(self) {} } impl<T> Pointer for *const &mut T { fn p(self) {} }";
+    let document = RustSyntaxProvider::default()
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text: source,
+            },
+            SyntaxLimits::default(),
+        )
+        .expect("syntax");
+    let implementations = document
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.kind == "impl_item")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        implementations
+            .iter()
+            .map(|symbol| symbol.name.as_str())
+            .collect::<Vec<_>>(),
+        ["*constT", "*mutVec", "*const&mut T"]
+    );
+    for implementation in implementations {
+        assert!(implementation.is_rust_structural_impl());
+        assert!(document.symbols().iter().any(|member| member.name == "p"
+            && member.container.as_deref() == Some(implementation.name.as_str())));
+    }
+}
+
+#[test]
 fn test_rust_cfg_attr_without_cfg_keeps_items_unconditional() {
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "#![cfg_attr(docsrs, feature(doc_cfg))]\n#![cfg_attr(not(feature = \"std\"), no_std)]\nfn leaf() {}";

@@ -3948,7 +3948,15 @@ fn export_paths_answer_and_charge_what_a_scan_in_order_does() {
 
 /// Anchors of one library, as the path after `crate_root/` by file and declared name.
 fn placed(files: &[(&str, &str)]) -> BTreeMap<(String, String), String> {
-    selected_anchors(&[("Cargo.toml", MANIFEST)], files, None, false)
+    placed_with_manifest(MANIFEST, files)
+}
+
+/// [`placed`] under the package manifest `manifest`.
+fn placed_with_manifest(
+    manifest: &str,
+    files: &[(&str, &str)],
+) -> BTreeMap<(String, String), String> {
+    selected_anchors(&[("Cargo.toml", manifest)], files, None, false)
         .into_iter()
         .flat_map(|(path, anchors)| {
             std::sync::Arc::unwrap_or_clone(anchors)
@@ -4058,6 +4066,103 @@ fn implementations_outside_the_type_module_take_the_type_identity() {
                 "nested::super::Inner::up".to_owned()
             )],
             "types/Inner/up"
+        );
+    }
+}
+
+#[test]
+fn leading_global_paths_name_the_crate_root_only_in_edition_2015() {
+    // #976: edition 2015 reads `::data::CFData` as `crate::data::CFData`. Later editions
+    // read a leading `::` as an extern crate, which owns no local type.
+    let edition_2015 = format!("{MANIFEST}edition='2015'\n");
+    let library = "pub mod data { pub struct CFData; } pub trait Sub { fn s(&self); }";
+    let root = format!("{library} impl Sub for ::data::CFData {{ fn s(&self) {{}} }}");
+    let found = placed_with_manifest(&edition_2015, &[("src/lib.rs", &root)]);
+    for (name, path) in [
+        ("::data::CFData", "data/CFData"),
+        ("::data::CFData::s", "data/CFData/s"),
+    ] {
+        assert_eq!(
+            found
+                .get(&("src/lib.rs".to_owned(), name.to_owned()))
+                .map(String::as_str),
+            Some(path),
+            "{found:?}"
+        );
+    }
+    let root = format!("{library} pub mod user;");
+    let found = placed_with_manifest(
+        &edition_2015,
+        &[
+            ("src/lib.rs", &root),
+            (
+                "src/user.rs",
+                "impl super::Sub for ::data::CFData { fn s(&self) {} }",
+            ),
+        ],
+    );
+    assert_eq!(
+        found
+            .get(&("src/user.rs".to_owned(), "::data::CFData::s".to_owned()))
+            .map(String::as_str),
+        Some("data/CFData/s"),
+        "{found:?}"
+    );
+    let edition_2021 = format!("{MANIFEST}edition='2021'\n");
+    let found = placed_with_manifest(
+        &edition_2021,
+        &[(
+            "src/lib.rs",
+            "pub mod serde { pub struct Value; } pub trait Tr { fn t(&self); } impl Tr for ::serde::Value { fn t(&self) {} }",
+        )],
+    );
+    assert_eq!(
+        found
+            .get(&("src/lib.rs".to_owned(), "serde::Value".to_owned()))
+            .map(String::as_str),
+        Some("serde/Value"),
+        "{found:?}"
+    );
+    for name in ["::serde::Value", "::serde::Value::t"] {
+        assert!(
+            found
+                .get(&("src/lib.rs".to_owned(), name.to_owned()))
+                .is_none_or(|path| !path.starts_with("serde/Value")),
+            "{name}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn inherited_workspace_editions_select_where_leading_global_paths_start() {
+    // #976: `edition.workspace = true` takes `[workspace.package] edition`, as Cargo
+    // resolves it. A member that inherits edition 2015 reads `::data::CFData` as
+    // `crate::data::CFData`; one that inherits a later edition reads an extern crate there.
+    let member = "[package]\nname='member'\nversion='1.0.0'\nedition.workspace=true\n";
+    let root = "pub mod data { pub struct CFData; } pub trait Sub { fn s(&self); } \
+                impl Sub for ::data::CFData { fn s(&self) {} }";
+    for edition in ["2015", "2021"] {
+        let workspace =
+            format!("[workspace]\nmembers=['member']\n[workspace.package]\nedition='{edition}'\n");
+        let anchors = project_anchors(
+            &rift_protocol::identity::SymbolNamespace::Local,
+            &[("Cargo.toml", &workspace), ("member/Cargo.toml", member)],
+            &[("member/src/lib.rs", root)],
+        );
+        let file = anchors
+            .get("member/src/lib.rs")
+            .expect("anchored member root");
+        assert!(file.contains_key("data::CFData"), "{edition}");
+        let placed = file.get("::data::CFData").map(|identity| {
+            SymbolFqdn::parse(identity.as_str())
+                .expect("identity")
+                .qualified_path()[1..]
+                .join("/")
+        });
+        assert_eq!(
+            placed.as_deref() == Some("data/CFData"),
+            edition == "2015",
+            "{edition}: {placed:?}"
         );
     }
 }
