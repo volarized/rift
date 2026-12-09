@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{ByteRange, SyntaxElement};
+use super::{ByteRange, ScopeRange, SyntaxElement};
 use crate::rust::{RustGrammarSyntaxKind, RustKeyword};
 
 pub(super) fn capture(
@@ -814,7 +814,7 @@ pub(super) fn capture_scope(
         RustGrammarSyntaxKind::SourceFile.matches(syntax_element.kind)
             && syntax_element.parent.is_none()
     })?;
-    let mut rows = BTreeMap::<usize, (ByteRange, Vec<ByteRange>, bool)>::new();
+    let mut rows = BTreeMap::<usize, (ScopeRange, Vec<ByteRange>, bool)>::new();
     for (index, syntax_element) in syntax_elements.iter().enumerate() {
         let root = RustGrammarSyntaxKind::SourceFile.matches(syntax_element.kind)
             && syntax_element.parent.is_none();
@@ -826,17 +826,20 @@ pub(super) fn capture_scope(
         if root || module {
             // The parsed root starts at the first token; the scope is the whole file.
             let range = if root {
-                ByteRange {
-                    start: 0,
-                    end: u64::try_from(source.len()).ok()?,
-                }
+                ScopeRange::File
             } else {
-                syntax_element.range
+                ScopeRange::Inner(syntax_element.range)
             };
             rows.insert(index, (range, Vec::new(), !syntax_element.has_error));
         }
     }
     for syntax_element in syntax_elements {
+        // Comments hold no token: a comment edit leaves the scope rows equal.
+        if RustGrammarSyntaxKind::LineComment.matches(syntax_element.kind)
+            || RustGrammarSyntaxKind::BlockComment.matches(syntax_element.kind)
+        {
+            continue;
+        }
         if let Some(parent) = syntax_element.parent.and_then(|index| rows.get_mut(&index)) {
             parent.1.push(syntax_element.range);
             parent.2 &= !syntax_element.has_error;
@@ -845,62 +848,68 @@ pub(super) fn capture_scope(
     let mut scopes = rows
         .into_values()
         .map(|(range, children, valid)| {
-            let root = range.start == 0 && usize::try_from(range.end).ok() == Some(source.len());
             let complete = !has_errors
                 && valid
-                && scope_children_valid(source, range, &children, root, syntax_elements.len());
+                && scope_children_valid(source, range, &children, syntax_elements.len());
             (range, complete.then_some(children))
         })
         .collect::<Vec<_>>();
-    scopes.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
+    scopes.sort_by_key(|(range, _)| {
+        range
+            .resolve(source)
+            .map(|range| (range.start, std::cmp::Reverse(range.end)))
+    });
     Some(scopes)
 }
 
 pub(crate) fn scope_children_valid(
     source: &str,
-    range: ByteRange,
+    scope: ScopeRange,
     children: &[ByteRange],
-    root: bool,
     depth_max: usize,
 ) -> bool {
-    let Some(scope) = text(source, range) else {
-        return false;
-    };
-    let (start, end) = if root {
-        if range.start != 0 || usize::try_from(range.end).ok() != Some(source.len()) {
-            return false;
+    let (start, end) = match scope {
+        ScopeRange::File => {
+            let Ok(end) = u64::try_from(source.len()) else {
+                return false;
+            };
+            (
+                after_file_bom(source, ByteRange { start: 0, end }).start,
+                end,
+            )
         }
-        (after_file_bom(source, range).start, range.end)
-    } else {
-        if !scope.starts_with('{')
-            || !scope.ends_with('}')
-            || group_end(scope, depth_max) != Some(scope.len())
-        {
-            return false;
+        ScopeRange::Inner(range) => {
+            let Some(scope) = text(source, range) else {
+                return false;
+            };
+            if !scope.starts_with('{')
+                || !scope.ends_with('}')
+                || group_end(scope, depth_max) != Some(scope.len())
+            {
+                return false;
+            }
+            let Some(start) = range.start.checked_add(1) else {
+                return false;
+            };
+            let Some(end) = range.end.checked_sub(1) else {
+                return false;
+            };
+            (start, end)
         }
-        let Some(start) = range.start.checked_add(1) else {
-            return false;
-        };
-        let Some(end) = range.end.checked_sub(1) else {
-            return false;
-        };
-        (start, end)
     };
     let mut previous = start;
     for child in children {
         if child.start < previous || child.start == child.end || child.end > end {
             return false;
         }
-        let Some(gap) = text(
+        if !gap_holds_no_token(
             source,
             ByteRange {
                 start: previous,
                 end: child.start,
             },
-        ) else {
-            return false;
-        };
-        if !gap.chars().all(char::is_whitespace) {
+            depth_max,
+        ) {
             return false;
         }
         let Some(value) = text(source, *child) else {
@@ -915,14 +924,30 @@ pub(crate) fn scope_children_valid(
         }
         previous = child.end;
     }
-    text(
+    gap_holds_no_token(
         source,
         ByteRange {
             start: previous,
             end,
         },
+        depth_max,
     )
-    .is_some_and(|gap| gap.chars().all(char::is_whitespace))
+}
+
+/// Whether `gap` holds only whitespace and comments: the scanner visits no token in it, so
+/// an item left out of the children still fails.
+fn gap_holds_no_token(source: &str, gap: ByteRange, depth_max: usize) -> bool {
+    let Some(value) = text(source, gap) else {
+        return false;
+    };
+    if value.chars().all(char::is_whitespace) {
+        return true;
+    }
+    let Some(mut context) = Context::new(source, gap) else {
+        return false;
+    };
+    context.depth_max = Some(depth_max);
+    context.scan_to(value, None, Some(&mut |_| false)) && context.stack.is_empty()
 }
 
 /// Visits bounded original token ranges with the existing literal source scanner.

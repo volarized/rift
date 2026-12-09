@@ -39,7 +39,7 @@ pub use contribution::{
 };
 pub use css::CssSyntaxProvider;
 pub use document::{
-    ByteRange, MacroInvocation, PythonOverload, RustModulePath, Scope, SyntaxDocument,
+    ByteRange, MacroInvocation, PythonOverload, RustModulePath, Scope, ScopeRange, SyntaxDocument,
     SyntaxElement, SyntaxExportBinding, SyntaxExportKind, SyntaxFacts, SyntaxHolder, SyntaxMatch,
     SyntaxOrigin, SyntaxPlace, SyntaxSymbol,
 };

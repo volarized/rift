@@ -2028,7 +2028,7 @@ fn rust_scope_preserves_original_root_and_module_children() {
             .iter()
             .enumerate()
             .find(|(_, syntax_element)| {
-                syntax_element.range == *range
+                syntax_element.range == range.resolve(source).expect("scope range")
                     && matches!(syntax_element.kind, "source_file" | "declaration_list")
             })
             .expect("original scope syntax element");
@@ -2060,7 +2060,7 @@ fn rust_scope_and_tokens_skip_one_bom_at_byte_zero() {
             document.facts().scope(),
             Some(
                 [(
-                    root,
+                    rift_syntax::ScopeRange::File,
                     Some(vec![ByteRange {
                         start,
                         end: end - 1
@@ -2201,17 +2201,32 @@ fn rust_scope_restore_refuses_wrong_ownership_ranges_and_bounds() {
         let mut invalid = captured.clone();
         let rows = invalid.scope.as_mut().expect("scope rows");
         match mutation {
-            0 => rows[0].0.start = 1,
-            1 => {
-                rows[1].0 = document
-                    .symbols()
-                    .iter()
-                    .find(|symbol| symbol.name == "call")
-                    .expect("function")
-                    .body_range
-                    .expect("function body");
+            0 => {
+                rows[0].0 = rift_syntax::ScopeRange::Inner(ByteRange {
+                    start: 1,
+                    end: u64::try_from(source.len()).expect("source end"),
+                });
             }
-            2 => rows[2].0.end = rows[1].0.end + 1,
+            1 => {
+                rows[1].0 = rift_syntax::ScopeRange::Inner(
+                    document
+                        .symbols()
+                        .iter()
+                        .find(|symbol| symbol.name == "call")
+                        .expect("function")
+                        .body_range
+                        .expect("function body"),
+                );
+            }
+            2 => {
+                let rift_syntax::ScopeRange::Inner(outer) = rows[1].0 else {
+                    panic!("module scope");
+                };
+                let rift_syntax::ScopeRange::Inner(inner) = &mut rows[2].0 else {
+                    panic!("nested module scope");
+                };
+                inner.end = outer.end + 1;
+            }
             3 => rows[0].1.as_mut().expect("root children")[0].end = u64::MAX,
             4 => rows[0].1.as_mut().expect("root children").reverse(),
             _ => rows[1].1.as_mut().expect("module children")[0].start = 0,
@@ -2287,6 +2302,96 @@ fn rust_scope_charge_keeps_owned_rows_and_direct_children() {
         get_size2::GetSize::get_heap_size(&known),
         get_size2::GetSize::get_heap_size(&without_scope).saturating_add(scope_charge)
     );
+}
+
+#[test]
+fn scope_rows_ignore_trailing_and_inner_comments() {
+    let source = "use core::fmt;\n          \nstruct Client;\nmod client {\n            \n    fn open() {}\n}\n";
+    let trailing = format!("{source}\n// note\n");
+    // Same length as `source`: blank lines hold comments in their place.
+    let inner = "use core::fmt;\n/* note */\nstruct Client;\nmod client {\n// note text\n    fn open() {}\n}\n";
+    assert_eq!(inner.len(), source.len());
+    let original = parsed(ShippedLanguage::Rust, source);
+    let scopes = original.facts().scope().expect("original scopes");
+    assert_eq!(scopes.len(), 2);
+    assert_eq!(scopes[0].0, rift_syntax::ScopeRange::File);
+    assert_eq!(scopes[0].1.as_ref().map(Vec::len), Some(3));
+    assert!(scopes.iter().all(|(_, children)| children.is_some()));
+    for text in [trailing.as_str(), inner] {
+        let document = parsed(ShippedLanguage::Rust, text);
+        assert_eq!(document.facts().scope(), Some(scopes), "{text:?}");
+        let restored =
+            SyntaxFacts::from_parts(text, SyntaxLimits::default(), parts(document.facts()))
+                .expect("commented scopes restore");
+        assert_eq!(&restored, document.facts());
+    }
+}
+
+#[test]
+fn restore_refuses_a_root_scope_that_is_a_range() {
+    let source = "mod client { struct Client; }\n";
+    let end = u64::try_from(source.len()).expect("source end");
+    let document = parsed(ShippedLanguage::Rust, source);
+    let captured = parts(document.facts());
+    for mutation in 0..2 {
+        let mut invalid = captured.clone();
+        let rows = invalid.scope.as_mut().expect("scope rows");
+        if mutation == 0 {
+            rows[0].0 = rift_syntax::ScopeRange::Inner(ByteRange { start: 0, end });
+        } else {
+            rows[1].0 = rift_syntax::ScopeRange::File;
+        }
+        assert_eq!(
+            SyntaxFacts::from_parts(source, SyntaxLimits::default(), invalid)
+                .expect_err("the file scope has no range")
+                .slug()
+                .as_str(),
+            "rift.syntax.facts_range_invalid",
+            "mutation {mutation}"
+        );
+    }
+    // A stored row from before the file scope lost its range fails to decode.
+    let encoded =
+        String::from_utf8(document.facts().encode().expect("encoded facts")).expect("JSON facts");
+    let file_row = "\"scope\":[[\"File\",";
+    assert!(encoded.contains(file_row));
+    let stored = encoded.replacen(
+        file_row,
+        &format!("\"scope\":[[{{\"start\":0,\"end\":{end}}},"),
+        1,
+    );
+    assert!(SyntaxFacts::decode(source, SyntaxLimits::default(), stored.as_bytes()).is_err());
+    assert!(SyntaxFacts::decode(source, SyntaxLimits::default(), encoded.as_bytes()).is_ok());
+}
+
+#[test]
+fn a_gap_with_an_item_left_out_is_refused() {
+    let source = "use core::fmt;\n// note\nstruct Client;\n/* block */\nmod client {\n    // inner\n    fn open() {}\n    fn close() {}\n}\n";
+    let document = parsed(ShippedLanguage::Rust, source);
+    let captured = parts(document.facts());
+    SyntaxFacts::from_parts(source, SyntaxLimits::default(), captured.clone())
+        .expect("commented scopes restore");
+    let scopes = captured.scope.as_ref().expect("scopes");
+    assert_eq!(scopes.len(), 2);
+    for (row, count) in [(0, 3), (1, 2)] {
+        assert_eq!(scopes[row].1.as_ref().map(Vec::len), Some(count));
+        for index in 0..count {
+            let mut invalid = captured.clone();
+            invalid.scope.as_mut().expect("scopes")[row]
+                .1
+                .as_mut()
+                .expect("children")
+                .remove(index);
+            assert_eq!(
+                SyntaxFacts::from_parts(source, SyntaxLimits::default(), invalid)
+                    .expect_err("an item left out of the children")
+                    .slug()
+                    .as_str(),
+                "rift.syntax.facts_range_invalid",
+                "row {row}, child {index}"
+            );
+        }
+    }
 }
 
 #[test]

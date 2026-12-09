@@ -61,13 +61,11 @@ pub(super) fn collect(
         .collect::<Vec<_>>();
     let items = scopes
         .iter()
-        .enumerate()
-        .filter_map(|(index, (scope, children))| {
-            // Captured file scopes start at byte zero; use facts start at the first token.
-            let scope = if index == 0 {
-                module_scope.file_scope()?
-            } else {
-                *scope
+        .filter_map(|(scope, children)| {
+            // The captured file scope has no range; use facts start at the first token.
+            let scope = match scope {
+                rift_syntax::ScopeRange::File => module_scope.file_scope()?,
+                rift_syntax::ScopeRange::Inner(range) => *range,
             };
             Some((scope, children.as_deref()?))
         })

@@ -1155,9 +1155,12 @@ fn validate_scope(
     if parts.language != ShippedLanguage::Rust.language() {
         return errors::syntax::facts_structure_invalid().fail();
     }
-    let end =
-        u64::try_from(source.len()).map_err(|_| errors::syntax::facts_range_invalid().error())?;
-    if scopes.first().map(|(range, _)| *range) != Some(ByteRange { start: 0, end }) {
+    // The first row is the file, every other row an inline module body.
+    if scopes.is_empty()
+        || scopes.iter().enumerate().any(|(index, (place, _))| {
+            (index == 0) != (*place == crate::document::ScopeRange::File)
+        })
+    {
         return errors::syntax::facts_range_invalid().fail();
     }
     let scope_count = scopes
@@ -1181,10 +1184,19 @@ fn validate_scope(
         })
         .ok_or_else(|| errors::syntax::facts_count_exceeded().error())?;
     count(retained_count, limits)?;
-    ordered(scopes.iter().map(|(range, _)| *range))?;
+    let resolve = |place: crate::document::ScopeRange| {
+        place
+            .resolve(source)
+            .ok_or_else(|| errors::syntax::facts_range_invalid().error())
+    };
+    let resolved = scopes
+        .iter()
+        .map(|(place, _)| resolve(*place))
+        .collect::<Result<Vec<_>, _>>()?;
+    ordered(resolved.iter().copied())?;
     let mut enclosing = Vec::<ByteRange>::new();
-    for (index, (scope, children)) in scopes.iter().enumerate() {
-        range(source, *scope)?;
+    for (index, ((place, children), scope)) in scopes.iter().zip(resolved).enumerate() {
+        range(source, scope)?;
         while enclosing
             .last()
             .is_some_and(|parent| parent.end <= scope.start)
@@ -1203,7 +1215,7 @@ fn validate_scope(
                         RustSymbolKind::Module.matches(symbol.kind)
                             && symbol.syntax_element_kind
                                 == Some(RustGrammarSyntaxKind::ModItem.as_str())
-                            && symbol.body_range == Some(*scope)
+                            && symbol.body_range == Some(scope)
                     }))
         {
             return errors::syntax::facts_range_invalid().fail();
@@ -1215,15 +1227,14 @@ fn validate_scope(
             ordered(children.iter().copied())?;
             if !crate::document::rust_macros::scope_children_valid(
                 source,
-                *scope,
+                *place,
                 children,
-                index == 0,
                 limits.syntax_depth_max(),
             ) {
                 return errors::syntax::facts_range_invalid().fail();
             }
         }
-        enclosing.push(*scope);
+        enclosing.push(scope);
         if enclosing.len() > limits.syntax_depth_max() {
             return errors::syntax::facts_count_exceeded().fail();
         }

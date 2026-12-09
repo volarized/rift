@@ -487,8 +487,35 @@ pub enum SyntaxOrigin {
 /// Captured invocation, direct module items, and optional complete direct token ranges.
 pub type MacroInvocation = (ByteRange, Vec<ByteRange>, Option<Vec<ByteRange>>);
 
-/// Original Rust scope range and optional complete direct child ranges.
-pub type Scope = (ByteRange, Option<Vec<ByteRange>>);
+/// Place of one Rust scope row: the whole file, or the braces of an inline module body.
+///
+/// The file scope carries no range, so an edit elsewhere in the file leaves its row equal.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum ScopeRange {
+    /// The whole source file.
+    File,
+    /// The original braces of an inline module body.
+    Inner(ByteRange),
+}
+
+impl ScopeRange {
+    /// Returns the original byte range of the scope in `source`: the whole text for the file.
+    #[must_use]
+    pub fn resolve(self, source: &str) -> Option<ByteRange> {
+        match self {
+            Self::File => Some(ByteRange {
+                start: 0,
+                end: u64::try_from(source.len()).ok()?,
+            }),
+            Self::Inner(range) => Some(range),
+        }
+    }
+}
+
+/// Rust scope place and optional complete direct child ranges. Comments are not children.
+pub type Scope = (ScopeRange, Option<Vec<ByteRange>>);
 
 /// Immutable syntax facts and complete named syntax elements shared by documents at different paths.
 ///

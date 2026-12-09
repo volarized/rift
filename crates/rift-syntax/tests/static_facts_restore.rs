@@ -485,13 +485,17 @@ fn sibling_rust_module_scopes_restore() {
     let text = "mod first { mod inner {} }\nmod second { fn open() {} }\n";
     let document = restored(ShippedLanguage::Rust, text);
     let scopes = document.facts().scope().expect("module scopes");
-    let spelled_scopes = scopes
+    assert_eq!(scopes[0].0, rift_syntax::ScopeRange::File);
+    let spelled_scopes = scopes[1..]
         .iter()
-        .map(|(range, _)| spelled(text, *range))
+        .map(|(range, _)| match range {
+            rift_syntax::ScopeRange::Inner(range) => spelled(text, *range),
+            rift_syntax::ScopeRange::File => panic!("one file scope"),
+        })
         .collect::<Vec<_>>();
     assert_eq!(
         spelled_scopes,
-        [text, "{ mod inner {} }", "{}", "{ fn open() {} }"]
+        ["{ mod inner {} }", "{}", "{ fn open() {} }"]
     );
 }
 
