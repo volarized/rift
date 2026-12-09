@@ -44,6 +44,55 @@ fn files_bytes(directory: &Path) -> Result<u64, std::io::Error> {
 }
 
 #[tokio::test]
+async fn sync_writes_documentation_pages_while_source_preparation_is_held() -> TestResult {
+    let repository = tempfile::tempdir()?;
+    let root = repository.path().canonicalize()?;
+    fixture(&root)?;
+    let held = crate::validation::source_hold::hold(&root);
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = std::sync::Arc::clone(&progress);
+    let sync_root = root.clone();
+    let running = tokio::spawn(async move {
+        sync(
+            &sync_root,
+            BuildCheckout::Unversioned,
+            SyncMode::Initial,
+            3,
+            &move |event| recorded.lock().expect("progress").push(event),
+        )
+        .await
+    });
+    let (pages, source_indexed) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let steps = progress.lock().expect("progress").clone();
+            if let Some(pages) = steps.iter().find_map(|step| match step {
+                IndexProgress::DocumentationWritten { pages } => Some(*pages),
+                _ => None,
+            }) {
+                return (pages, steps.contains(&IndexProgress::SourceIndexed));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    assert!(
+        !source_indexed,
+        "the source step stays held while the pages are written"
+    );
+    assert_eq!(pages, 1, "the held publication holds the README page");
+    drop(held);
+    let synced = running.await??;
+    assert_eq!(synced.pages, 1, "the README is the one documentation page");
+    assert!(
+        progress
+            .lock()
+            .expect("progress")
+            .contains(&IndexProgress::SourceIndexed)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResult {
     let repository = tempfile::tempdir()?;
     let root = repository.path();
@@ -74,16 +123,28 @@ async fn sync_builds_counts_and_reuses_or_refreshes_git_revisions() -> TestResul
     };
     assert!(*total > 0);
     assert_eq!(done, total);
+    // The docs line runs beside the source step, so only the source steps keep an order.
+    let source_steps: Vec<_> = steps
+        .iter()
+        .copied()
+        .filter(|step| !matches!(step, IndexProgress::DocumentationWritten { .. }))
+        .collect();
     assert_eq!(
-        steps,
+        source_steps,
         [
             IndexProgress::SourcePrepared {
                 symbols: first.counts.symbols,
                 edges: first.counts.edges,
             },
-            IndexProgress::DocumentationWritten { pages: first.pages },
             IndexProgress::SourceIndexed,
         ]
+    );
+    assert_eq!(
+        steps
+            .iter()
+            .filter(|step| **step == IndexProgress::DocumentationWritten { pages: first.pages })
+            .count(),
+        1
     );
     let mut indexed = info(root)?;
     assert!(indexed.shared_index_bytes > 0);

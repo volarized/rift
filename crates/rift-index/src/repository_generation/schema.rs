@@ -119,6 +119,7 @@ pub(crate) fn compact(
     db: &mut Connection,
     common_directory: &std::path::Path,
     retire: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()>,
+    progress: &dyn Fn(rift_protocol::lock::IndexCompactStep),
 ) -> rusqlite::Result<()> {
     initialize(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -160,7 +161,7 @@ pub(crate) fn compact(
     }
     tx.execute("DELETE FROM repo_paths WHERE source IS NULL AND generation IN (SELECT id FROM repo_generations WHERE parent IS NULL)", [])?;
     release_unreferenced(&tx)?;
-    crate::repository_lexical::optimize(&tx)?;
+    crate::repository_lexical::optimize(&tx, progress)?;
     tx.commit()
 }
 

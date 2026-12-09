@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Weak};
 
-use rift_syntax::SyntaxFacts;
+use rift_syntax::{EcmaScriptExtension, SyntaxFacts};
 use sha2::{Digest as _, Sha256};
 
 use crate::{ArchiveMemberKind, IndexedFile, ModulePlacementInput};
@@ -251,7 +251,11 @@ fn checks_source(file: &IndexedFile) -> bool {
     !(ecmascript
         && matches!(
             extension,
-            Some("js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx")
+            Some(extension) if [
+                EcmaScriptExtension::Js, EcmaScriptExtension::Mjs, EcmaScriptExtension::Cjs,
+                EcmaScriptExtension::Jsx, EcmaScriptExtension::Ts, EcmaScriptExtension::Mts,
+                EcmaScriptExtension::Cts, EcmaScriptExtension::Tsx,
+            ].iter().any(|known| extension == &known.as_str()[1..])
         ))
 }
 

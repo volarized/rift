@@ -1,6 +1,6 @@
 //! Runtime modules reached from an exact private import in the same archive.
 
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptWellKnownName};
+use rift_syntax::{EcmaScriptExtension, EcmaScriptLanguage, EcmaScriptWellKnownName};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -92,10 +92,12 @@ pub(super) fn nested_loader(file: &SelectedFile<'_>, manifest: &NestedManifest) 
 }
 
 pub(super) fn loader(file: &SelectedFile<'_>, module_type: Option<&str>) -> Option<Loader> {
-    match Path::new(file.path.as_str()).extension()?.to_str()? {
-        "cjs" => Some(Loader::CommonJs),
-        "mjs" => Some(Loader::Module),
-        "js" => match module_type {
+    let path = file.path.as_str();
+    let extension = Path::new(path).extension()?.to_str()?;
+    match EcmaScriptExtension::parse(&path[path.len() - extension.len() - 1..]) {
+        Some(EcmaScriptExtension::Cjs) => Some(Loader::CommonJs),
+        Some(EcmaScriptExtension::Mjs) => Some(Loader::Module),
+        Some(EcmaScriptExtension::Js) => match module_type {
             Some(value) if EcmaScriptWellKnownName::Module.matches(value) => Some(Loader::Module),
             None if file.syntax.static_facts()?.has_javascript_module_syntax() => {
                 Some(Loader::Module)

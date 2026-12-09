@@ -366,11 +366,11 @@ async fn a_workspace_past_workspace_size_refuses_to_build_naming_the_key() -> Te
         }
         tokio::time::sleep(ANSWER_POLL).await;
     };
-    let refused_path = directory.path().canonicalize()?.join("bulk-15.txt");
+    let refused_path = directory.path().canonicalize()?.join("bulk-16.txt");
     assert!(
         refusal.message
             == format!(
-                "workspace source bytes exceed their accepted limit of 16777216: field source.workspace_size, observed 16777289, path {}; reduce workspace source bytes below 16777216 and retry",
+                "workspace source bytes exceed their accepted limit of 16777216: field source.workspace_size, observed 17825775, path {}; reduce workspace source bytes below 16777216 and retry",
                 refused_path.display()
             ),
         "the read refusal must retain its exact bound and path: {}",
@@ -381,7 +381,7 @@ async fn a_workspace_past_workspace_size_refuses_to_build_naming_the_key() -> Te
     assert!(
         refusal
             .text
-            .contains("limit source.workspace_size: 16777289 over 16777216"),
+            .contains("limit source.workspace_size: 17825775 over 16777216"),
         "the refusal must carry exact bound evidence: {}",
         refusal.text
     );

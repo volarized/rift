@@ -85,6 +85,70 @@ fn javascript_documented_type_imports_name_types_and_never_values() {
 }
 
 #[test]
+fn javascript_jsdoc_import_types_resolve_to_the_exported_type() {
+    let source = "/** @type {import('./types.mjs').Thing} */\nexport let value;\n";
+    let result = resolution(
+        "javascript",
+        &[
+            ("main.mjs", source),
+            ("types.mjs", "export class Thing {}\n"),
+        ],
+        &[],
+        WORK_MAX,
+    );
+    let found = written(&result, "main.mjs", source);
+    assert!(
+        found.iter().any(|(text, role, target)| {
+            *text == "Thing"
+                && *role == ReferenceRole::Type
+                && target == "rift://symbol/local/~/javascript/@file/types.mjs#Thing"
+        }),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn javascript_jsdoc_types_resolve_through_destructured_require_bindings() {
+    let source = "const { Thing } = require('./types.cjs');\n/** @param {Thing} value */\nexports.use = function(value) {};\n";
+    let result = resolution(
+        "javascript",
+        &[
+            ("main.cjs", source),
+            ("types.cjs", "exports.Thing = class Thing {};\n"),
+        ],
+        &[],
+        WORK_MAX,
+    );
+    let found = written(&result, "main.cjs", source);
+    assert!(
+        found.iter().any(|(text, role, target)| {
+            *text == "Thing"
+                && *role == ReferenceRole::Type
+                && target == "rift://symbol/local/~/javascript/@file/types.cjs#Thing"
+        }),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn javascript_unbound_jsdoc_names_are_unresolved_type_sites() {
+    let result = resolution(
+        "javascript",
+        &[(
+            "main.js",
+            "/** @param {Missing} value */\nfunction use(value) {}\n",
+        )],
+        &[],
+        WORK_MAX,
+    );
+    assert_eq!(
+        result.omitted.get(&rift_protocol::read::EdgeKind::HasType),
+        Some(&1)
+    );
+    assert_eq!(result.unresolved_sites, 1);
+}
+
+#[test]
 fn javascript_instances_of_unknown_classes_and_missing_members_stay_unresolved() {
     let source = "class Task { run() {} }\n\
                   function go() {\n\
@@ -456,4 +520,78 @@ fn commonjs_required_nested_members_resolve_no_literal_property() {
         "{found:?}"
     );
     assert_eq!(call_target(&found, "add()"), None, "{found:?}");
+}
+
+#[test]
+fn javascript_jsdoc_declarations_bind_in_their_declaration_scope() {
+    let source = "/** @template T @param {T} x */\nfunction identity(x) {}\n/** @typedef {{ value: string }} Foo */\n/** @callback Handler */\n/** @param {Foo} x @param {Handler} h */\nfunction use(x,h) {}";
+    let result = resolution("javascript", &[("main.js", source)], &[], WORK_MAX);
+    assert_eq!(
+        result.omitted.get(&rift_protocol::read::EdgeKind::HasType),
+        None
+    );
+    let values = "function Foo() {}\n/** @typedef {{ value: string }} Foo */\n/** @callback Handler */\nfunction Handler() {}\nfunction run() { Foo(); Handler(); }";
+    let result = resolution("javascript", &[("main.js", values)], &[], WORK_MAX);
+    let found = written(&result, "main.js", values);
+    assert_eq!(
+        call_target(&found, "Foo()").as_deref(),
+        Some("rift://symbol/local/~/javascript/@file/main.js#Foo")
+    );
+    assert_eq!(
+        call_target(&found, "Handler()").as_deref(),
+        Some("rift://symbol/local/~/javascript/@file/main.js#Handler")
+    );
+    let scoped = resolution(
+        "javascript",
+        &[(
+            "main.js",
+            "/** @template T @param {T} x */\nfunction identity(x) { /** @param {T} value */ function inside(value) {} }\n/** @param {T} x */\nfunction outside(x) {}",
+        )],
+        &[],
+        WORK_MAX,
+    );
+    assert_eq!(
+        scoped.omitted.get(&rift_protocol::read::EdgeKind::HasType),
+        Some(&1)
+    );
+    for source in [
+        "/** @template [T=object] */ class Cache { /** @param {T} initial */ constructor(initial) {} }",
+        "/** @template T */ class Cache { /** @param {T} initial */ constructor(initial) {} /** @returns {T} */ get() {} }",
+        "/** @template T */ const identity = function(x) { /** @type {T} */ let inner; };",
+    ] {
+        let result = resolution("javascript", &[("main.js", source)], &[], WORK_MAX);
+        assert_eq!(result.unresolved_sites, 0, "{source}");
+        assert_eq!(
+            result.omitted.get(&rift_protocol::read::EdgeKind::HasType),
+            None,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn javascript_jsdoc_unbound_type_names_are_counted() {
+    let source = "/** @param {Object} a @param {Array<string>} b @param {Promise<string>} c @param {Error} d @param {Map<string, Date>} e */ function use(a,b,c,d,e) {}";
+    let result = resolution("javascript", &[("main.js", source)], &[], WORK_MAX);
+    assert_eq!(
+        result.omitted.get(&rift_protocol::read::EdgeKind::HasType),
+        Some(&6)
+    );
+}
+
+#[test]
+fn javascript_jsdoc_typedef_templates_bind_inside_their_own_comment() {
+    for comment in [
+        "/** @template T @typedef {{value: T}} Box */",
+        "/** @template T\n * @callback Handle\n * @param {T} value\n * @returns {T}\n */",
+    ] {
+        let source = format!("{comment}\n/** @param {{T}} value */\nfunction next(value) {{}}");
+        let result = resolution("javascript", &[("main.js", &source)], &[], WORK_MAX);
+        assert_eq!(result.unresolved_sites, 1, "{source}");
+        assert_eq!(
+            result.omitted.get(&rift_protocol::read::EdgeKind::HasType),
+            Some(&1),
+            "{source}"
+        );
+    }
 }

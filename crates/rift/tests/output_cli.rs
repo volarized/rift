@@ -72,15 +72,41 @@ fn a_piped_failure_keeps_the_ascii_error_tree() -> TestResult {
     let output = rift(root.path(), &["update"])?;
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8(output.stderr)?;
-    assert!(stderr.starts_with("[error] "), "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .next()
+            .is_some_and(|line| line.ends_with("Checking the latest rift release...")),
+        "{stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .nth(1)
+            .is_some_and(|line| line.starts_with("[error] ")),
+        "{stderr}"
+    );
     assert!(stderr.contains("\n\n    code: update_"), "{stderr}");
     assert!(stderr.contains("\n    hint: "), "{stderr}");
     assert_eq!(stderr.matches("retry `rift update`").count(), 1, "{stderr}");
     assert!(!stderr.contains('\u{1b}'), "{stderr}");
     let forced = rift(root.path(), &["update", "--color", "always"])?;
     let stderr = String::from_utf8(forced.stderr)?;
-    assert!(stderr.starts_with("[error] "), "{stderr}");
-    assert!(stderr.is_ascii(), "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .next()
+            .is_some_and(|line| line.ends_with("Checking the latest rift release...")),
+        "{stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .nth(1)
+            .is_some_and(|line| line.starts_with("[error] ")),
+        "{stderr}"
+    );
+    assert!(stderr.lines().skip(1).all(str::is_ascii), "{stderr}");
     assert!(!stderr.contains('\u{1b}'), "{stderr}");
     Ok(())
 }
@@ -166,5 +192,54 @@ fn recommendation_pipe_color_and_quiet_share_one_command_layout() -> TestResult 
         plain.contains("command listed above (roots: docs)"),
         "{plain}"
     );
+    Ok(())
+}
+
+/// Each finite command prints its action before either its report or a typed refusal.
+#[test]
+fn io_commands_print_their_start_line_first() -> TestResult {
+    let root = tempfile::tempdir()?;
+    for (arguments, action) in [
+        (vec!["index", "info"], "Reading index information"),
+        (vec!["index", "compact"], "Compacting the index"),
+        (vec!["index", "prune"], "Pruning indexed Git revisions"),
+        (
+            vec!["config", "recommend"],
+            "Checking configuration recommendations",
+        ),
+        (
+            vec!["config", "set", "telemetry.disabled", "true"],
+            "Writing the configuration",
+        ),
+        (
+            vec!["server", "stop"],
+            "Stopping the rift server for this workspace...",
+        ),
+        (vec!["server", "list"], "Reading running rift servers"),
+        (vec!["server", "status"], "Reading the rift server status"),
+        (vec!["server", "logs"], "Reading the rift server logs"),
+        (vec!["configure", "skill"], "Writing the Rift skill"),
+        (
+            vec!["configure", "skill", "--remove"],
+            "Removing the Rift skill",
+        ),
+        (
+            vec!["configure", "mcp"],
+            "Writing the rift MCP server entry",
+        ),
+        (
+            vec!["configure", "mcp", "--remove"],
+            "Removing the rift MCP server entry",
+        ),
+        (vec!["update"], "Checking the latest rift release..."),
+    ] {
+        let output = rift(root.path(), &arguments)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        let first = stderr.lines().next().ok_or("start line")?;
+        assert!(
+            first.starts_with("[rift][") && first.ends_with(action),
+            "{arguments:?}: {stderr}"
+        );
+    }
     Ok(())
 }

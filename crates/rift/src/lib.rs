@@ -93,6 +93,63 @@ enum CliCommand {
     __CleanupUpdate { parent_pid: u32 },
 }
 
+impl CliCommand {
+    /// The action printed before command dispatch, using the command tree's variants.
+    fn start_line(&self) -> StatusLine {
+        let (glyph, text) = match self {
+            Self::Config {
+                command: config::ConfigCommand::Set { .. },
+            } => (Glyph::Write, "Writing the configuration"),
+            Self::Config {
+                command: config::ConfigCommand::Recommend,
+            } => (Glyph::Info, "Checking configuration recommendations"),
+            Self::Mcp { .. } => (Glyph::Start, "Starting the rift MCP proxy"),
+            Self::Index { command } => match command {
+                index::IndexCommand::Sync { .. } => (Glyph::Data, "Syncing the index"),
+                index::IndexCommand::Compact { .. } => (Glyph::Clean, "Compacting the index"),
+                index::IndexCommand::Prune { .. } => {
+                    (Glyph::Clean, "Pruning indexed Git revisions")
+                }
+                index::IndexCommand::Info { .. } => (Glyph::Info, "Reading index information"),
+            },
+            Self::Server { command } => match command {
+                server::ServerCommand::Start { .. } => return server::starting_line(),
+                server::ServerCommand::Stop { .. } => (
+                    Glyph::Stop,
+                    "Stopping the rift server for this workspace...",
+                ),
+                server::ServerCommand::Restart => (
+                    Glyph::Wait,
+                    "Restarting the rift server for this workspace...",
+                ),
+                server::ServerCommand::List => (Glyph::Info, "Reading running rift servers"),
+                server::ServerCommand::Status { .. } => {
+                    (Glyph::Info, "Reading the rift server status")
+                }
+                server::ServerCommand::Logs { .. } => (Glyph::Info, "Reading the rift server logs"),
+            },
+            Self::Update => return progress::checking_release(),
+            Self::Configure { command } => match command {
+                configure::ConfigureCommand::Skill { remove: true, .. } => {
+                    (Glyph::Clean, "Removing the Rift skill")
+                }
+                configure::ConfigureCommand::Skill { remove: false, .. } => {
+                    (Glyph::Write, "Writing the Rift skill")
+                }
+                configure::ConfigureCommand::Mcp { remove: true, .. } => {
+                    (Glyph::Clean, "Removing the rift MCP server entry")
+                }
+                configure::ConfigureCommand::Mcp { remove: false, .. } => {
+                    (Glyph::Write, "Writing the rift MCP server entry")
+                }
+            },
+            #[cfg(windows)]
+            Self::__CleanupUpdate { .. } => (Glyph::Clean, "Removing the backup binary"),
+        };
+        StatusLine::new(glyph).text(text)
+    }
+}
+
 impl Cli {
     /// The answer format the flags select.
     const fn format(&self) -> Format {
@@ -255,6 +312,9 @@ const FAILED_EXIT_STATUS: i32 = 1;
 pub async fn run_process() -> ExitCode {
     let (cli, path) = parse();
     let output = Output::of_process(cli.color, cli.format(), cli.verbosity());
+    if let Some(command) = &cli.command {
+        output.start_line(&command.start_line());
+    }
     let serves = cli.records_logs();
     let logs = serves.then(|| rift_mcp::logs_configuration(&logs_root(&cli, Path::new("."))));
     let mut tracing_builder = tracing_builder(serves, cli.stderr_audience(), logs.as_ref())

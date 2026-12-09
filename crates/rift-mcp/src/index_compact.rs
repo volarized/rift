@@ -50,6 +50,8 @@ impl ServedCompactions {
             id,
             state: IndexJobState::Running,
             step: None,
+            tables_done: 0,
+            tables_total: 0,
             repository: false,
             failure: None,
         });
@@ -68,7 +70,14 @@ impl ServedCompactions {
 /// The compaction counts as an active request until it ends.
 async fn run(server: RiftMcp, idle: Arc<IdleTracker>, status: Arc<Mutex<IndexCompactStatus>>) {
     let _active = idle.begin();
-    let record = |step: IndexCompactStep| locked(&status).step = Some(step);
+    let record = |step: IndexCompactStep| {
+        let mut status = locked(&status);
+        status.step = Some(step);
+        if let IndexCompactStep::Tables { done, total } = step {
+            status.tables_done = done;
+            status.tables_total = total;
+        }
+    };
     let result = server.compact_served(&record).await;
     let mut held = locked(&status);
     match result {

@@ -24,13 +24,13 @@ const PACKAGE_FILE_FIELDS: [PackageFileField; 3] = [
 ];
 /// The manifest fields TypeScript's `readPackageJsonTypesFields` reads, in order.
 const TYPES_FIELDS: [PackageFileField; 2] = [PackageFileField::Typings, PackageFileField::Types];
-/// Extensions Node tries after an exact file name, in its order.
-const RUNTIME_EXTENSIONS: [EcmaScriptExtension; 3] = [
+/// Node `Module._findPath` / `tryExtensions` uses `Module._extensions`: JS, JSON, native.
+pub(super) const RUNTIME_EXTENSIONS: [EcmaScriptExtension; 3] = [
     EcmaScriptExtension::Js,
     EcmaScriptExtension::Json,
     EcmaScriptExtension::Node,
 ];
-/// Extensions TypeScript tries for a path without one, in its order.
+/// TypeScript `tryAddingExtensions`, TypeScript | Declaration flags, for no extension.
 const TYPES_EXTENSIONS: [EcmaScriptExtension; 3] = [
     EcmaScriptExtension::Ts,
     EcmaScriptExtension::Tsx,
@@ -428,9 +428,14 @@ impl<'input> PackageFiles<'input> {
         {
             return None;
         }
-        let mut candidates = [format!("{path}.js"), format!("{path}/index.js")]
-            .into_iter()
-            .filter(|candidate| self.presence(candidate) == Presence::File);
+        // Node `Module._findPath` / `tryPackage` probes a source file before an index.
+        // Keep the existing requirement that only one captured source names this target.
+        let mut candidates = [
+            format!("{path}{}", EcmaScriptExtension::Js.as_str()),
+            format!("{path}/index{}", EcmaScriptExtension::Js.as_str()),
+        ]
+        .into_iter()
+        .filter(|candidate| self.presence(candidate) == Presence::File);
         let target = candidates.next()?;
         candidates
             .next()
@@ -706,7 +711,17 @@ pub(crate) fn nested_runtime_candidates(
         .extension()
         .and_then(std::ffi::OsStr::to_str)
     {
-        Some("js" | "cjs" | "mjs") => true,
+        Some(extension)
+            if [
+                EcmaScriptExtension::Js,
+                EcmaScriptExtension::Cjs,
+                EcmaScriptExtension::Mjs,
+            ]
+            .iter()
+            .any(|known| extension == &known.as_str()[1..]) =>
+        {
+            true
+        }
         None => false,
         Some(_) => return None,
     };

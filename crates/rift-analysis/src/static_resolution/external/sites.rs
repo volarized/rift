@@ -98,10 +98,25 @@ impl<'source> Index<'source> {
             // Python's written root already accounts for an unresolved read.
             result.record_unit_omission(file.document.placement.unit(), role_kind(reference.role));
         } else if reference.role == ReferenceRole::Type
-            && Self::names_local_declaration(file, reference, work)
+            && (Self::names_local_declaration(file, reference, work)
+                || (rift_syntax::EcmaScriptLanguage::parse(language)
+                    == Some(rift_syntax::EcmaScriptLanguage::JavaScript)
+                    && file.facts.is_javascript_documented_type(reference.target)
+                    && file.text(reference.target).is_some_and(|name| {
+                        matches!(
+                            file.binding(
+                                name.split('.').next().unwrap_or_default(),
+                                reference.target.start,
+                                |_| true,
+                                work
+                            ),
+                            Binding::Missing
+                        )
+                    })))
         {
-            // A type naming a declared value, such as `type Held = plain` after
-            // `const plain = 1`, is a type use left without a target.
+            // JavaScript documentation types without bindings are unresolved type sites.
+            // So is a type naming a declared value, such as `type Held = plain`
+            // after `const plain = 1`.
             result.record_unit_omission(file.document.placement.unit(), role_kind(reference.role));
         }
     }

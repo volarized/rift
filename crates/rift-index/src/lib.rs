@@ -60,11 +60,12 @@ pub use rift_analysis::{
 pub use rift_error::RiftError;
 pub use trigram_store::{PatternCandidate, PatternCandidates, TrigramBatch, UnindexedRows};
 pub use workspace::{
-    IndexRead, IndexedFile, IndexedFileSyntax, PreparationProgress, ReadableSymbol, SymbolMatch,
-    TextSourceFile, TreeCapture, WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexPreparation,
-    WorkspaceIndexWarning, WorkspaceMapPaths, WorkspaceRevision, WorkspaceSourcePolicy,
-    capture_changes, capture_changes_with_languages, capture_changes_with_languages_cancellable,
-    capture_selected_paths_cancellable, capture_visible_digests_with_languages_cancellable,
+    DocumentationPhase, IndexRead, IndexedFile, IndexedFileSyntax, PreparationProgress,
+    ReadableSymbol, SymbolMatch, TextSourceFile, TreeCapture, WorkspaceIndex, WorkspaceIndexLimits,
+    WorkspaceIndexPreparation, WorkspaceIndexWarning, WorkspaceMapPaths, WorkspaceRevision,
+    WorkspaceSourcePolicy, capture_changes, capture_changes_with_languages,
+    capture_changes_with_languages_cancellable, capture_selected_paths_cancellable,
+    capture_visible_digests_with_languages_cancellable,
     capture_visible_file_states_retaining_with_languages_cancellable, checkpoint_after,
     declaration_identity, relative_path, source_line_matches, symbol_matches, text_line_matches,
     validate_project_owner,

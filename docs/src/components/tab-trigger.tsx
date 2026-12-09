@@ -10,8 +10,10 @@ import { cn } from "@/lib/utils";
  * scrolling list does not clip it.
  *
  * The Radix trigger calls `focus()` on mouse down, which the browser counts as
- * `:focus-visible`. `data-pointer` marks focus that came from a pointer, and the ring skips it
- * until the next key press or blur.
+ * `:focus-visible`. `data-pointer` marks focus that came from a pointer (mouse, pen, or touch),
+ * and the ring skips it until the next key press or until focus moves elsewhere in the page. A
+ * blur from leaving the window or app keeps the mark, so the browser's focus restore on return
+ * draws no ring either.
  */
 export function TabTrigger({
   className,
@@ -37,7 +39,9 @@ export function TabTrigger({
         onKeyDown?.(event);
       }}
       onBlur={(event) => {
-        setPointer(false);
+        if (document.hasFocus()) {
+          setPointer(false);
+        }
         onBlur?.(event);
       }}
       {...props}
