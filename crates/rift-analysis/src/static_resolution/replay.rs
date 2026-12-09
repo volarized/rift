@@ -825,6 +825,9 @@ pub(super) struct Replay<'index, 'source> {
     recomputed: usize,
     reused_work: usize,
     recomputed_work: usize,
+    /// The largest count of files and graph targets one evaluated file pass recorded,
+    /// before its positive reads are compacted. Bounded by `READS_MAX`.
+    recorded_file_reads_max: usize,
     primary: PrimaryLanguages,
     index: &'index Index<'source>,
     artifacts: Option<&'index StaticReplaySource<'index>>,
@@ -1078,6 +1081,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             recomputed: 0,
             reused_work: 0,
             recomputed_work: 0,
+            recorded_file_reads_max: 0,
             primary: PrimaryLanguages::default(),
             index,
             artifacts,
@@ -1385,6 +1389,11 @@ impl<'index, 'source> Replay<'index, 'source> {
         self.reused += usize::from(reused);
         self.recomputed += usize::from(!reused);
         if let Some(mut entry) = entry {
+            if !reused {
+                self.recorded_file_reads_max = self
+                    .recorded_file_reads_max
+                    .max(entry.files.len().saturating_add(entry.targets.len()));
+            }
             if let Some(rows) = rows
                 && Entry::anchor_primary(&mut entry, rows)
             {
@@ -1605,6 +1614,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             recomputed_files = self.recomputed,
             reused_work = self.reused_work,
             recomputed_work = self.recomputed_work,
+            recorded_file_reads_max = self.recorded_file_reads_max,
             retained_files = self.current.entries.len(),
             reserved_ecmascript_files,
             reserved_ecmascript_bytes,
