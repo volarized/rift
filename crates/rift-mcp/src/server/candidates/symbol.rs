@@ -332,7 +332,7 @@ impl RiftMcp {
         }
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_workspace(super::wire::ErrorPhase::Read, deadline)
+            .published_or_preparing(super::wire::ErrorPhase::Read, deadline)
             .await?;
         let resolved = self.with_known_dependency_context(resolved, deadline).await;
         self.mcp_symbol_in_publication(&resolved, exact, sections)

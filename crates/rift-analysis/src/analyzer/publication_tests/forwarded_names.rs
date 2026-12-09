@@ -1,6 +1,6 @@
 //! Names an npm package file gives to declarations of its other files.
 
-use super::internal_modules::{MAIN, analyze, edges, path, public};
+use super::internal_modules::{MAIN, analyze, declared, edges, path, public};
 use super::*;
 use rift_protocol::read::EdgeKind;
 use std::collections::BTreeSet;
@@ -578,5 +578,115 @@ fn a_declaration_file_names_the_types_of_a_folder() {
                 .collect::<BTreeSet<_>>(),
             "{manifest}"
         );
+    }
+}
+
+/// The declaration paths `file` publishes in the entry module `beacon`.
+fn entry_rows(analysis: &PackageAnalysis, file: &str) -> BTreeSet<Vec<String>> {
+    declared(analysis)
+        .into_keys()
+        .filter(|(segments, unit)| unit == file && segments[0] == "beacon")
+        .map(|(segments, _)| segments[1..].to_vec())
+        .collect()
+}
+
+#[test]
+fn an_export_from_keeps_its_name_beside_an_unexported_local_1014() {
+    const JAVASCRIPT: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","main":"index.js"}"#;
+    const TYPESCRIPT: &str =
+        r#"{"name":"beacon","version":"1.0.0","type":"module","types":"./index.ts"}"#;
+    const INNER_JS: &str = "export function helper() {}\n";
+    const INNER_TS: &str = "export function helper() {}\nexport interface Task { name: string }\n";
+    // `export .. from` binds no local name: a same-named local the file does not export
+    // is another symbol, under the spelling of a separate local group.
+    for (language, entry, local, names, member) in [
+        (
+            ShippedLanguage::JavaScript,
+            "const helper = 1;\nexport { helper } from './x.js';\n",
+            Some("helper"),
+            &[("helper", "beacon/x.js/helper")][..],
+            None,
+        ),
+        (
+            ShippedLanguage::JavaScript,
+            "export * as ns from './x.js';\nconst ns = 1;\n",
+            Some("ns"),
+            &[("ns", "beacon/x.js")],
+            None,
+        ),
+        (
+            ShippedLanguage::JavaScript,
+            "export { helper } from './x.js';\n",
+            None,
+            &[("helper", "beacon/x.js/helper")],
+            None,
+        ),
+        (
+            ShippedLanguage::TypeScript,
+            "const helper = 1;\nexport { helper } from './x.js';\n",
+            Some("helper"),
+            &[("helper", "beacon/x.ts/helper")],
+            None,
+        ),
+        (
+            ShippedLanguage::TypeScript,
+            "export * as ns from './x.js';\nconst ns = 1;\n",
+            Some("ns"),
+            &[("ns", "beacon/x.ts")],
+            None,
+        ),
+        (
+            ShippedLanguage::TypeScript,
+            "export { Task } from './x';\ninterface Task { name: string }\n",
+            Some("Task"),
+            &[("Task", "beacon/x.ts/Task")],
+            Some("name"),
+        ),
+        (
+            ShippedLanguage::TypeScript,
+            "export { helper } from './x.js';\n",
+            None,
+            &[("helper", "beacon/x.ts/helper")],
+            None,
+        ),
+    ] {
+        let (manifest, files) = if language == ShippedLanguage::TypeScript {
+            (TYPESCRIPT, [("index.ts", entry), ("x.ts", INNER_TS)])
+        } else {
+            (JAVASCRIPT, [("index.js", entry), ("x.js", INNER_JS)])
+        };
+        let analysis = fixture::package_result_with_metadata(
+            language,
+            files.to_vec(),
+            None,
+            Some(("package.json", manifest)),
+        )
+        .expect("selected npm package");
+        assert_eq!(
+            aliases(&analysis, "beacon"),
+            expected(names),
+            "{entry}: {:?}",
+            edges(&analysis)
+        );
+        let rows = entry_rows(&analysis, files[0].0);
+        let name = local.unwrap_or("helper");
+        let group = format!("{name}#");
+        let locals = rows
+            .iter()
+            .filter(|row| row.len() == 1 && row[0].starts_with(&group))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            locals.len(),
+            usize::from(local.is_some()),
+            "{entry}: {rows:?}"
+        );
+        if let (Some(group), Some(member)) = (locals.first(), member) {
+            assert!(
+                rows.contains(&path(&[group[0].as_str(), member])),
+                "{entry}: {rows:?}"
+            );
+            assert!(!rows.contains(&path(&[name, member])), "{entry}: {rows:?}");
+        }
     }
 }
