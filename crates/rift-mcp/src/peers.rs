@@ -90,6 +90,29 @@ impl PeerIndexes {
         None
     }
 
+    /// The complete index the main worktree publishes now, as the base of the checkout at
+    /// `root`. Waits for nothing.
+    ///
+    /// Answers nothing for the main worktree itself, while the main worktree is not
+    /// served or still prepares, and while its publication is being replaced: the next
+    /// complete capture of `root` asks again.
+    pub(crate) fn base_for(&self, root: &Path) -> Option<Arc<rift_index::WorkspaceIndex>> {
+        if self.is_base(root) {
+            return None;
+        }
+        let state = self
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&*self.authority_root)?
+            .upgrade()?;
+        let current = Arc::clone(&state.try_read().ok()?.current);
+        current
+            .preparation
+            .is_none()
+            .then(|| current.reads.workspace_index_handle())
+    }
+
     /// Whether `root` is the main worktree, whose publication the other checkouts are
     /// layered over.
     pub(crate) fn is_base(&self, root: &Path) -> bool {

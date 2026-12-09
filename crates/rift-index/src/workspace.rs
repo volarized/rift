@@ -4608,8 +4608,24 @@ impl WorkspaceIndex {
             .count()
     }
 
-    /// This index over the base `published`, the publication of another checkout, holds.
-    fn layered_over(mut self, published: &Self) -> Self {
+    /// This index over the base `published`, the publication of the repository's main
+    /// worktree, holds: it shares what the base holds for every path the two hold alike
+    /// and holds apart only the paths that differ. What the index answers stays the same.
+    ///
+    /// An index already layered over an earlier publication moves to `published`. A base
+    /// derived under another owner, other bounds, another text or language selection, or
+    /// another provider composition is left out, and the index stays as it is.
+    #[must_use]
+    pub fn layered_over(mut self, published: &Self) -> Self {
+        let derived_alike = self.owner == published.owner
+            && self.limits == published.limits
+            && self.text_inclusion == published.text_inclusion
+            && self.language.selects_as(&published.language)
+            && self.composition.id() == published.composition.id()
+            && self.composition.steps() == published.composition.steps();
+        if !derived_alike {
+            return self;
+        }
         self.documentation_declarations = self
             .documentation_declarations
             .layered_over(&published.documentation_declarations);

@@ -663,6 +663,26 @@ impl ReadService {
         languages: &LanguageFileSelections,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
+        self.rescanned_over(root, visibility, text_inclusion, languages, None, cancelled)
+    }
+
+    /// Rescans one current-tree snapshot as [`Self::rescanned_cancellable`] does, and
+    /// layers the rescanned index over `base`, the publication of the repository's main
+    /// worktree, when one is given.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the root, policy, or a visible file cannot be indexed
+    /// within bounds, or when indexing is cancelled.
+    pub fn rescanned_over(
+        &self,
+        root: &Path,
+        visibility: &SourceVisibility,
+        text_inclusion: &TextFileInclusion,
+        languages: &LanguageFileSelections,
+        base: Option<&WorkspaceIndex>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
         let span = rift_tracing::info_span!(
             "index.build",
             component = "index",
@@ -675,6 +695,10 @@ impl ReadService {
             let built = self
                 .index
                 .rescanned_cancellable(visibility, cancelled)
+                .map(|index| match base {
+                    Some(base) => index.layered_over(base),
+                    None => index,
+                })
                 .and_then(|index| {
                     let source_policy = WorkspaceSourcePolicy::build_with_languages_cancellable(
                         root,

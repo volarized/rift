@@ -2691,11 +2691,20 @@ pub(crate) fn workspace_capture() -> impl CaptureWorkspace + Clone + Send + 'sta
     build_workspace_candidate
 }
 
+/// The capture of one served checkout. A complete capture of a linked worktree takes the
+/// main worktree's latest publication from `peers` as its base.
 fn workspace_capture_with_cache(
     content_cache: rift_index::WorkspaceContentCache,
+    peers: Option<crate::peers::PeerIndexes>,
 ) -> impl CaptureWorkspace + Clone + Send + 'static {
     move |root, limits, request| {
-        build_workspace_candidate_with_cache(root, limits, request, &content_cache)
+        let base = peers.as_ref().and_then(|peers| peers.base_for(root));
+        build_workspace_candidate_with_cache(
+            root,
+            limits,
+            request,
+            (&content_cache, base.as_deref()),
+        )
     }
 }
 
@@ -2798,7 +2807,7 @@ pub(crate) fn build_workspace_candidate(
         root,
         limits,
         request,
-        &rift_index::WorkspaceContentCache::default(),
+        (&rift_index::WorkspaceContentCache::default(), None),
     )
 }
 
@@ -2806,7 +2815,10 @@ fn build_workspace_candidate_with_cache(
     root: &Path,
     limits: WorkspaceIndexLimits,
     request: &RebuildRequest,
-    content_cache: &rift_index::WorkspaceContentCache,
+    (content_cache, base): (
+        &rift_index::WorkspaceContentCache,
+        Option<&rift_index::WorkspaceIndex>,
+    ),
 ) -> Result<WorkspaceCandidate, RiftError> {
     rift_tracing::debug!(
         component = "index",
@@ -2831,7 +2843,7 @@ fn build_workspace_candidate_with_cache(
                 limits,
                 configuration,
                 request.epoch,
-                sharing,
+                (sharing, base),
                 &cancelled,
                 content_cache,
             )
@@ -2934,7 +2946,10 @@ fn whole_workspace_candidate(
     limits: WorkspaceIndexLimits,
     configuration: ConfigurationState,
     epoch: u64,
-    sharing: Option<&PublishedWorkspace>,
+    (sharing, base): (
+        Option<&PublishedWorkspace>,
+        Option<&rift_index::WorkspaceIndex>,
+    ),
     cancelled: &(dyn Fn() -> bool + Sync),
     content_cache: &rift_index::WorkspaceContentCache,
 ) -> Result<PublishedWorkspace, RiftError> {
@@ -2955,11 +2970,12 @@ fn whole_workspace_candidate(
         &configuration,
     );
     let reads = match sharing {
-        Some(previous) => previous.reads.rescanned_cancellable(
+        Some(previous) => previous.reads.rescanned_over(
             root,
             &visibility,
             &text_inclusion,
             &languages,
+            base,
             cancelled,
         )?,
         None => ReadService::build_awaiting_context(ReadServiceBuild {
@@ -4591,7 +4607,8 @@ pub(crate) async fn run_index_supervisor(
     invalidations: mpsc::Receiver<()>,
     context: IndexSupervisorContext,
 ) {
-    let capture = workspace_capture_with_cache(context.blocking.content_cache());
+    let capture =
+        workspace_capture_with_cache(context.blocking.content_cache(), context.peers.clone());
     run_index_supervisor_with(watcher, invalidations, context, capture).await;
 }
 
