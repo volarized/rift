@@ -4486,11 +4486,14 @@ fn registry_conditional_chain_admits_the_authored_nested_module() {
             true,
             false,
         ),
+        // Without captured flags no branch condition is decided, so every branch keeps
+        // its module as an unknown `#[cfg]` item does, and edges stay refused while
+        // admission is unknown.
         (
             "[dependencies]\ncfg-if = '1'\n",
             "use cfg_if::cfg_if;",
             false,
-            false,
+            true,
         ),
         (
             "[dependencies]\ncfg-if = '1'\n",
@@ -4502,13 +4505,16 @@ fn registry_conditional_chain_admits_the_authored_nested_module() {
     for (dependency, import, captured, selected) in cases {
         let analysis = registry_conditional_chain_analysis(dependency, import, captured);
         let publication = analysis.publication();
-        let found = publication.objects.iter().any(|object| {
-            object
-                .fqdn
-                .as_ref()
-                .is_some_and(|id| id.as_str().ends_with("/crate_root/engines/chosen#Chosen"))
-        });
-        assert_eq!(found, selected, "{dependency} {import}");
+        let identity = |module: &str| {
+            let suffix = format!("/crate_root/engines/{module}");
+            publication.objects.iter().any(|object| {
+                object
+                    .fqdn
+                    .as_ref()
+                    .is_some_and(|id| id.as_str().ends_with(&suffix))
+            })
+        };
+        assert_eq!(identity("chosen#Chosen"), selected, "{dependency} {import}");
         if selected {
             assert!(publication.declarations.iter().any(|declaration| {
                 declaration
@@ -4526,8 +4532,22 @@ fn registry_conditional_chain_admits_the_authored_nested_module() {
                     && edge.to.as_str().ends_with(&target)
             })
         };
-        assert_eq!(call("chosen"), selected, "{dependency} {import}");
-        assert!(!call("alternate") && !call("fallback"));
+        // Edges stay refused while admission is unknown.
+        assert_eq!(
+            call("chosen"),
+            selected && captured,
+            "{dependency} {import}"
+        );
+        assert!(
+            !call("alternate") && !call("fallback"),
+            "{dependency} {import}"
+        );
+        if selected && !captured {
+            assert!(
+                identity("alternate#Alternate") && identity("fallback#Fallback"),
+                "{dependency} {import}"
+            );
+        }
     }
 }
 
@@ -4601,6 +4621,194 @@ fn registry_conditional_chain_analysis(
             .expect("checked flags");
     }
     crate::PackageAnalyzer::analyze(input, 1).expect("published package")
+}
+
+const REGISTRY_CFG_IF: &str = "[dependencies]\ncfg-if = '1'\n";
+
+/// Anchors of a crate root that declares `modules` through the cfg-if crate, with
+/// `dependency` in its edition 2021 manifest.
+fn registry_cfg_if_anchors(
+    dependency: &str,
+    root: &str,
+    modules: &[(&str, &str)],
+) -> super::super::Anchors {
+    let manifest = format!("{MANIFEST}edition='2021'\n{dependency}");
+    let mut selected = vec![("src/lib.rs", root)];
+    selected.extend_from_slice(modules);
+    selected_anchors(&[("Cargo.toml", manifest.as_str())], &selected, None, false)
+}
+
+/// The qualified path of `name` in the module file `path`, `None` when it has no identity.
+fn declared_path(found: &super::super::Anchors, path: &str, name: &str) -> Option<Vec<String>> {
+    let identity = found.get(path)?.get(name)?;
+    Some(
+        SymbolFqdn::parse(identity.as_str())
+            .expect("module identity")
+            .qualified_path(),
+    )
+}
+
+#[test]
+fn registry_cfg_if_path_declares_branch_modules() {
+    let root = r#"cfg_if::cfg_if! {
+    if #[cfg(feature = "std")] {
+        mod inner;
+    }
+}
+"#;
+    let modules = [("src/inner.rs", "pub struct Inner;")];
+    let found = registry_cfg_if_anchors(REGISTRY_CFG_IF, root, &modules);
+    assert_eq!(
+        declared_path(&found, "src/inner.rs", "Inner").expect("cfg-if branch module identity"),
+        ["crate_root", "inner", "Inner"]
+    );
+    // Without the registry dependency the path names no known macro.
+    let found = registry_cfg_if_anchors("", root, &modules);
+    assert_eq!(declared_path(&found, "src/inner.rs", "Inner"), None);
+    // A `cfg_if` the crate root binds itself, or may bind through a glob, comes before the
+    // extern prelude, so the relative path no longer names the registry macro.
+    for binding in [
+        "use other::cfg_if;",
+        "use other::thing as cfg_if;",
+        "extern crate other as cfg_if;",
+        "use other::*;",
+    ] {
+        let shadowed = format!("{binding}\n{root}");
+        let found = registry_cfg_if_anchors(REGISTRY_CFG_IF, &shadowed, &modules);
+        assert_eq!(
+            declared_path(&found, "src/inner.rs", "Inner"),
+            None,
+            "{binding}"
+        );
+    }
+    // A leading `::` names the extern crate whatever the module binds.
+    let global = format!("use other::cfg_if;\n::{root}");
+    let found = registry_cfg_if_anchors(REGISTRY_CFG_IF, &global, &modules);
+    assert_eq!(
+        declared_path(&found, "src/inner.rs", "Inner").expect("global cfg-if path identity"),
+        ["crate_root", "inner", "Inner"]
+    );
+}
+
+#[test]
+fn imported_registry_cfg_if_declares_modules_in_every_branch() {
+    let root = r#"use cfg_if::cfg_if;
+
+cfg_if! {
+    if #[cfg(feature = "std")] {
+        mod inner;
+    } else {
+        pub mod other;
+    }
+}
+"#;
+    let modules = [
+        ("src/inner.rs", "pub struct Inner;"),
+        ("src/other.rs", "pub struct Other;"),
+    ];
+    let found = registry_cfg_if_anchors(REGISTRY_CFG_IF, root, &modules);
+    for (path, name, module) in [
+        ("src/inner.rs", "Inner", "inner"),
+        ("src/other.rs", "Other", "other"),
+    ] {
+        let declared = declared_path(&found, path, name).unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(declared, ["crate_root", module, name], "{path}");
+    }
+}
+
+#[test]
+fn grouped_registry_cfg_if_imports_declare_branch_modules() {
+    let chain = r#"{
+    if #[cfg(feature = "std")] {
+        mod inner;
+    }
+}
+"#;
+    let modules = [("src/inner.rs", "pub struct Inner;")];
+    // A group that holds the macro, or the macro and the crate itself, imports the registry
+    // macro and binds no other `cfg_if` before the extern prelude.
+    for import in [
+        "use cfg_if::{cfg_if};",
+        "use cfg_if::{self, cfg_if};",
+        "use ::cfg_if::{cfg_if};",
+    ] {
+        for invocation in ["cfg_if!", "cfg_if::cfg_if!"] {
+            let root = format!("{import}\n\n{invocation} {chain}");
+            let found = registry_cfg_if_anchors(REGISTRY_CFG_IF, &root, &modules);
+            assert_eq!(
+                declared_path(&found, "src/inner.rs", "Inner").unwrap_or_else(|| panic!("{root}")),
+                ["crate_root", "inner", "Inner"],
+                "{root}"
+            );
+        }
+    }
+    // An import of the crate itself binds no other `cfg_if` before the extern prelude.
+    for import in ["use cfg_if;", "use ::cfg_if;"] {
+        let root = format!("{import}\n\ncfg_if::cfg_if! {chain}");
+        let found = registry_cfg_if_anchors(REGISTRY_CFG_IF, &root, &modules);
+        assert_eq!(
+            declared_path(&found, "src/inner.rs", "Inner").unwrap_or_else(|| panic!("{root}")),
+            ["crate_root", "inner", "Inner"],
+            "{root}"
+        );
+    }
+    // A group of another path still binds its own `cfg_if` before the extern prelude.
+    let root = format!("use other::{{cfg_if}};\n\ncfg_if::cfg_if! {chain}");
+    let found = registry_cfg_if_anchors(REGISTRY_CFG_IF, &root, &modules);
+    assert_eq!(declared_path(&found, "src/inner.rs", "Inner"), None);
+}
+
+#[test]
+fn registry_cfg_if_chains_keep_documented_and_attributed_branch_modules() {
+    let root = r#"use cfg_if::cfg_if;
+
+cfg_if! {
+    if #[cfg(loom)] {
+        /// Model-checked support.
+        #[cfg(feature = "std")]
+        mod first;
+    } else if #[cfg(miri)] {
+        #[doc = "Interpreted support."]
+        #[allow(dead_code)]
+        pub(crate) mod second;
+        #[path = "elsewhere.rs"]
+        mod moved;
+    } else {
+        #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+        pub mod third;
+        #[deprecated]
+        mod fourth;
+        #[cfg_attr(feature = "std", allow(dead_code), doc = "Conditionally documented.")]
+        mod fifth;
+        #[macro_use]
+        mod imported;
+    }
+}
+"#;
+    let modules = [
+        ("src/first.rs", "pub struct First;"),
+        ("src/second.rs", "pub struct Second;"),
+        ("src/third.rs", "pub struct Third;"),
+        ("src/fourth.rs", "pub struct Fourth;"),
+        ("src/fifth.rs", "pub struct Fifth;"),
+        ("src/moved.rs", "pub struct Moved;"),
+        ("src/imported.rs", "pub struct Imported;"),
+    ];
+    let found = registry_cfg_if_anchors(REGISTRY_CFG_IF, root, &modules);
+    for (path, name, module) in [
+        ("src/first.rs", "First", "first"),
+        ("src/second.rs", "Second", "second"),
+        ("src/third.rs", "Third", "third"),
+        ("src/fourth.rs", "Fourth", "fourth"),
+        ("src/fifth.rs", "Fifth", "fifth"),
+    ] {
+        let declared = declared_path(&found, path, name).unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(declared, ["crate_root", module, name], "{path}");
+    }
+    // A `path` attribute moves the module away from its default file.
+    assert_eq!(declared_path(&found, "src/moved.rs", "Moved"), None);
+    // A `macro_use` attribute is not one a plain module keeps unchecked.
+    assert_eq!(declared_path(&found, "src/imported.rs", "Imported"), None);
 }
 
 const GUARDED_MACRO: &str = r"

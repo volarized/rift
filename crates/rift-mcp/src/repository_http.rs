@@ -139,6 +139,7 @@ pub(crate) async fn serve_repository_http(
         workspaces: AsyncMutex::new(std::collections::BTreeMap::new()),
         stopped_readings: std::sync::Mutex::default(),
     });
+    registry.route_server_records();
     let router =
         authenticated_repository_router(Arc::clone(&registry), &token, check, &stop, &idle);
     let serving = tokio::spawn(
@@ -276,6 +277,14 @@ fn refusal_response(refusal: (StatusCode, &'static str)) -> Response {
 }
 
 impl RepositoryWorkspaceRegistry {
+    /// Routes the records of the server itself, which belong to no one workspace, to the
+    /// store of the main worktree the server registers at, the authority root. The root is
+    /// spelled in its display form, as the `workspace` field and its consumer spell it. A
+    /// process with no routing drain routes nothing.
+    fn route_server_records(&self) {
+        let _ = RunningLogDrain::route_unnamed_to(&self.authority_root.display().to_string());
+    }
+
     /// Forwards one MCP request to the service of the workspace it names.
     async fn route(&self, mut request: Request) -> Response {
         let (cell, _activity) = match self.requested_workspace(&mut request).await {
@@ -430,9 +439,17 @@ impl RepositoryWorkspaceRegistry {
             _admission = self.admit().await?;
             self.validate_membership(root.clone()).await?;
             cell = self.workspace_cell(&root).await?;
-            workspace = cell
-                .get_or_try_init(|| self.build_workspace(root.clone()))
-                .await;
+            let named = root.display().to_string();
+            workspace = rift_tracing::traced!(
+                component = "mcp",
+                operation = "repository.workspace",
+                workspace = named,
+                async {
+                    cell.get_or_try_init(|| self.build_workspace(root.clone()))
+                        .await
+                }
+            )
+            .await;
         });
         let elapsed_ms = elapsed
             .ok()
@@ -442,6 +459,7 @@ impl RepositoryWorkspaceRegistry {
                 rift_tracing::info!(
                     component = "mcp",
                     root = %root.display(),
+                    workspace = %root.display(),
                     elapsed_ms,
                     "repository workspace ready for its first request"
                 );
@@ -452,6 +470,7 @@ impl RepositoryWorkspaceRegistry {
                 rift_tracing::warn!(
                     component = "mcp",
                     root = %root.display(),
+                    workspace = %root.display(),
                     elapsed_ms,
                     status = %error.0,
                     refusal = error.1,
@@ -2435,6 +2454,127 @@ mod tests {
             "the readings of each stopped workspace's databases stay for the final export"
         );
         Ok(())
+    }
+
+    /// Under the routing log drain, the records of one workspace's rebuild, which the
+    /// supervisor's `index.build` span names, land in that workspace's store, and a record
+    /// of the server itself, which names no workspace, lands in the store of the main
+    /// worktree the server routes such records to.
+    #[tokio::test]
+    async fn a_routed_build_lands_in_its_workspace_and_server_records_in_the_main_worktree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const SERVER_RECORD: &str = "a record of the repository server itself";
+        let directory = tempfile::tempdir()?;
+        let main_root = directory.path().join("a-main");
+        let other_root = directory.path().join("b-other");
+        std::fs::create_dir_all(&main_root)?;
+        std::fs::create_dir_all(&other_root)?;
+        let main_root = committed_workspace(&main_root)?;
+        let other_root = committed_workspace(&other_root)?;
+        let (_recorder, drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("rift_mcp=info")
+            .install()?;
+        let routing = rift_tracing::RunningLogDrain::spawn_routed(drain, 1_000);
+        let mut registry = unserved_registry(&main_root)?;
+        registry.workspaces_max = 2;
+        registry.route_server_records();
+        let mut cells = Vec::new();
+        for root in [&main_root, &other_root] {
+            let cell = registry
+                .workspace_cell(root)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            cell.get_or_try_init(|| registry.build_workspace(root.clone()))
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            cells.push(cell);
+        }
+        let main = cells[0].get().ok_or("the main worktree is built")?;
+        let other = cells[1].get().ok_or("the other workspace is built")?;
+
+        // A source edit makes the other workspace's supervisor rebuild under its own
+        // `index.build` span, whose close record names the workspace only through the span.
+        std::fs::write(other_root.join("routed.rs"), "pub fn routed() {}\n")?;
+        let built_deadline = tokio::time::Instant::now() + STEP_MAX;
+        loop {
+            let records = stored_records(&other.logs)?;
+            if records.iter().any(is_supervised_build) {
+                break;
+            }
+            if tokio::time::Instant::now() >= built_deadline {
+                return Err(format!(
+                    "the supervisor's build never reached the store of the workspace it \
+                     names: {records:?}"
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        rift_tracing::info!(
+            component = "mcp",
+            "a record of the repository server itself"
+        );
+
+        let deadline = tokio::time::Instant::now() + STEP_MAX;
+        for workspace in [main, other] {
+            let consumer = workspace.log_consumer.lock().await.take();
+            let consumer = consumer.ok_or("the routing drain started the workspace's consumer")?;
+            assert_eq!(
+                consumer.stop(deadline).await,
+                None,
+                "the consumer flushed by its deadline"
+            );
+        }
+        let main_records = stored_records(&main.logs)?;
+        let other_records = stored_records(&other.logs)?;
+        assert!(
+            other_records.iter().any(is_supervised_build),
+            "the build's records reach the store of the workspace they name: {other_records:?}"
+        );
+        assert!(
+            !main_records.iter().any(is_supervised_build),
+            "no record of the other workspace's build reaches the main worktree's store: \
+             {main_records:?}"
+        );
+        assert!(
+            holds_message(&main_records, SERVER_RECORD),
+            "a record that names no workspace reaches the main worktree's store: {main_records:?}"
+        );
+        assert!(
+            !holds_message(&other_records, SERVER_RECORD),
+            "a record that names no workspace stays out of the other workspace's store: \
+             {other_records:?}"
+        );
+        registry.shutdown(deadline).await?;
+        let _ = routing.stop(deadline).await;
+        Ok(())
+    }
+
+    /// The newest records `logs` holds, read back from the store.
+    fn stored_records(
+        logs: &rift_tracing::LogStore,
+    ) -> Result<Vec<rift_tracing::StoredLogRecord>, Box<dyn std::error::Error>> {
+        Ok(logs
+            .reader()
+            .connect()
+            .and_then(|reads| reads.recent(&rift_tracing::LogQuery::newest(1_000)))
+            .map_err(|error| format!("{error:?}"))?)
+    }
+
+    /// Whether one of `records` carries `message`.
+    fn holds_message(records: &[rift_tracing::StoredLogRecord], message: &str) -> bool {
+        records
+            .iter()
+            .any(|stored| stored.record().message() == message)
+    }
+
+    /// Whether `stored` is a record of the `index.build` span the index supervisor opens.
+    fn is_supervised_build(stored: &rift_tracing::StoredLogRecord) -> bool {
+        stored.record().message() == "index.build"
+            && stored
+                .record()
+                .fields()
+                .contains("rift_mcp::validation::supervise")
     }
 
     /// A request that waits for the repository's only admission past `[server]

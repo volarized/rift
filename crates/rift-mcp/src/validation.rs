@@ -5050,6 +5050,7 @@ fn offer_peer(
         component = "index",
         operation = "index.build",
         root = %root.display(),
+        workspace = %root.display(),
         peer = %peer_root.display(),
         seeded,
         base,
@@ -5849,6 +5850,7 @@ async fn supervise(
         let result = rift_tracing::info_span!(
             "index.build",
             component = "index",
+            workspace = %context.root.display(),
             trigger = request.work.rebuild_trigger(),
             epoch
         )

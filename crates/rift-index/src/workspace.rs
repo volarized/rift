@@ -2254,6 +2254,7 @@ impl WorkspaceIndexPreparation {
                 &paths.text[..text_count],
                 (self.limits, &self.read),
                 &mut self.workspace_bytes,
+                None,
                 (&*self.progress, cancelled),
             );
             self.text_position = batch_completed(&completed);
@@ -2707,6 +2708,7 @@ impl WorkspaceIndexPreparation {
             &paths.text[self.text_position..end],
             (self.limits, &self.read),
             &mut self.workspace_bytes,
+            None,
             (&*self.progress, cancelled),
         );
         self.text_position += batch_completed(&completed);
@@ -2725,6 +2727,7 @@ impl WorkspaceIndexPreparation {
             &paths.lockfiles[self.lockfile_position..end],
             (self.limits, &self.read),
             &mut self.workspace_bytes,
+            None,
             (&*self.progress, cancelled),
         );
         self.lockfile_position += batch_completed(&completed);
@@ -3102,6 +3105,7 @@ impl IndexContents {
         texts: &[PathBuf],
         limits: (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
+        previous: Option<&WorkspaceIndex>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
         for batch in texts.chunks(SOURCE_BATCH_FILES) {
@@ -3110,6 +3114,7 @@ impl IndexContents {
                 batch,
                 limits,
                 workspace_bytes,
+                previous,
                 (&PreparationProgress::default(), cancelled),
             )
             .map_err(|(_, error)| error)?;
@@ -3123,13 +3128,14 @@ impl IndexContents {
         texts: &[PathBuf],
         (limits, read): (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
+        previous: Option<&WorkspaceIndex>,
         (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
         let read: Vec<Result<IndexRead<TextSourceFile>, RiftError>> = texts
             .par_iter()
             .map(|path| {
                 check_cancelled(cancelled)?;
-                let file = catalog_file(root, path, limits, read);
+                let file = catalog_file_beside(root, path, limits, read, previous);
                 progress.found_file();
                 file
             })
@@ -3168,6 +3174,7 @@ impl IndexContents {
         lockfiles: &[PathBuf],
         limits: (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
+        previous: Option<&WorkspaceIndex>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
         self.hold_read_lockfiles_progress(
@@ -3175,6 +3182,7 @@ impl IndexContents {
             lockfiles,
             limits,
             workspace_bytes,
+            previous,
             (&PreparationProgress::default(), cancelled),
         )
         .map(|_| ())
@@ -3187,6 +3195,7 @@ impl IndexContents {
         lockfiles: &[PathBuf],
         (limits, read): (WorkspaceIndexLimits, &BuildRead),
         workspace_bytes: &mut usize,
+        previous: Option<&WorkspaceIndex>,
         (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
         let mut completed = 0;
@@ -3195,7 +3204,7 @@ impl IndexContents {
             if let Err(error) = check_cancelled(cancelled) {
                 return Err((completed, error));
             }
-            match catalog_file(root, path, limits, read) {
+            match catalog_file_beside(root, path, limits, read, previous) {
                 Ok(IndexRead::Included(text_file)) => {
                     let length = text_file.content().len();
                     if let Err(error) = count_workspace_bytes(workspace_bytes, length, path, limits)
@@ -3799,6 +3808,7 @@ impl WorkspaceIndex {
                 &classified.text,
                 (limits, read),
                 &mut workspace_bytes,
+                previous,
                 cancelled,
             )?;
             contents.hold_read_lockfiles(
@@ -3806,6 +3816,7 @@ impl WorkspaceIndex {
                 &classified.lockfiles,
                 (limits, read),
                 &mut workspace_bytes,
+                previous,
                 cancelled,
             )?;
             check_cancelled(cancelled)?;
@@ -4179,13 +4190,21 @@ impl WorkspaceIndex {
     /// `file`, just read, under the identity key this index holds its path under when the
     /// bytes are equal: every fact keyed by it is shared, and the stat the read observed
     /// is recorded. A file with other bytes stays as it was read.
+    ///
+    /// A file read under the key this index holds, or holding the very content this index
+    /// holds, is the held file, and no byte is compared: a file taken from a peer arrives
+    /// so. The bytes are compared only when the keys differ.
     fn reread(&self, file: TextSourceFile) -> TextSourceFile {
-        match self
-            .held_text(file.path())
-            .filter(|held| held.content() == file.content())
+        let Some(held) = self.held_text(file.path()) else {
+            return file;
+        };
+        if held.digest() == file.digest()
+            || Arc::ptr_eq(&held.content, &file.content)
+            || held.content() == file.content()
         {
-            Some(held) => held.reread(file.read_record(), file.executable()),
-            None => file,
+            held.reread(file.read_record(), file.executable())
+        } else {
+            file
         }
     }
 
@@ -9197,19 +9216,18 @@ impl ParsedSource {
         previous: Option<&WorkspaceIndex>,
         content_cache: &WorkspaceContentCache,
     ) -> Result<IndexRead<Self>, RiftError> {
-        Ok(catalog_file(root, path, limits, read)?.map(|file| {
-            Self::parse(
-                match previous {
-                    Some(index) => index.reread(file),
-                    None => file,
-                },
-                path,
-                provider,
-                (limits.syntax(), limits.files_max()),
-                previous,
-                content_cache,
-            )
-        }))
+        Ok(
+            catalog_file_beside(root, path, limits, read, previous)?.map(|file| {
+                Self::parse(
+                    file,
+                    path,
+                    provider,
+                    (limits.syntax(), limits.files_max()),
+                    previous,
+                    content_cache,
+                )
+            }),
+        )
     }
 
     fn parse(
@@ -9313,6 +9331,22 @@ fn read_catalog_file(
         count_workspace_bytes(workspace_bytes, file.content().len(), path, limits)?;
     }
     Ok(read)
+}
+
+/// Reads one catalog candidate as [`catalog_file`] does. A read whose bytes equal what
+/// `previous` holds at the path keeps the identity key `previous` holds it under.
+fn catalog_file_beside(
+    root: &Path,
+    path: &Path,
+    limits: WorkspaceIndexLimits,
+    read: &BuildRead,
+    previous: Option<&WorkspaceIndex>,
+) -> Result<IndexRead<TextSourceFile>, RiftError> {
+    let file = catalog_file(root, path, limits, read)?;
+    Ok(match previous {
+        Some(index) => file.map(|file| index.reread(file)),
+        None => file,
+    })
 }
 
 /// Reads one baseline catalog candidate with bounded binary detection, counting no bytes.
@@ -20036,8 +20070,9 @@ mod tests {
         assert_eq!(beside.declaration_overlay_paths().count(), 0);
     }
 
-    /// A main checkout of six committed Rust sources and a linked worktree of it whose
-    /// `b.rs` holds one more declaration.
+    /// A main checkout of six committed Rust sources, a page, a text file no provider
+    /// parses, and a lockfile, and a linked worktree of it whose `b.rs` holds one more
+    /// declaration.
     fn main_and_linked_checkouts() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
         use rift_history::fixture::{commit_all, git, init};
 
@@ -20057,6 +20092,9 @@ mod tests {
             )
             .expect("source");
         }
+        fs::write(main.path().join("README.md"), "# Kept\n").expect("page");
+        fs::write(main.path().join("notes.rst"), "Kept notes.\n").expect("text file");
+        fs::write(main.path().join("Cargo.lock"), "version = 4\n").expect("lockfile");
         commit_all(main.path(), "add sources");
         git(
             main.path(),
@@ -20089,17 +20127,17 @@ mod tests {
             .rescanned(&SourceVisibility::default())
             .expect("whole scan");
 
-        assert_eq!(scanned.file_count(), 6);
+        assert_eq!(scanned.file_count(), 7, "six sources and the page");
         assert_eq!(
             scanned.sources_shared_with(&seeded),
-            6,
+            7,
             "no file is parsed again"
         );
         assert_eq!(
             scanned
                 .documentation_declarations
                 .shared_with(&seeded.documentation_declarations),
-            6,
+            7,
             "every file keeps its declarations"
         );
         assert!(scanned.declarations_share_base_with(&base));
@@ -20162,6 +20200,55 @@ mod tests {
             earlier_base.upgrade().is_none(),
             "the earlier base is released with its last reader"
         );
+    }
+
+    /// Issue #1807: a whole scan keeps the identity key of a text file no provider parses
+    /// and of a lockfile, when it reads their bytes again unchanged. The text file was
+    /// taken from the peer, and the lockfile was touched.
+    #[test]
+    fn test_a_whole_scan_of_a_seeded_checkout_keeps_the_keys_of_text_files_and_lockfiles() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, |preparation| {
+            preparation.seed_from_peer(Arc::clone(&peer))
+        });
+        let notes = ProjectPath::new("notes.rst").expect("text path");
+        let lock = ProjectPath::new("Cargo.lock").expect("lockfile path");
+        assert!(
+            seeded.files().all(|file| file.path() != &notes),
+            "no provider parses the text file"
+        );
+        let held = seeded.text_file(&notes).expect("seeded text file").digest();
+        let held_lock = seeded.digest(&lock).expect("seeded lockfile");
+        // The lockfile is keyed by this checkout's own read, so its key moves only with
+        // its stat: the same bytes under another modification time.
+        fs::File::options()
+            .write(true)
+            .open(linked.join("Cargo.lock"))
+            .expect("lockfile handle")
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(90))
+            .expect("lockfile modification time");
+
+        let scanned = seeded
+            .rescanned(&SourceVisibility::default())
+            .expect("whole scan");
+
+        assert_eq!(
+            scanned
+                .text_file(&notes)
+                .expect("scanned text file")
+                .digest(),
+            held
+        );
+        assert!(Arc::ptr_eq(
+            &scanned
+                .text_file(&notes)
+                .expect("scanned text file")
+                .content,
+            &seeded.text_file(&notes).expect("seeded text file").content,
+        ));
+        assert_eq!(scanned.digest(&lock), Some(held_lock));
+        assert_publishes_as_cold(&scanned, &linked, "a whole scan beside text files");
     }
 
     /// A peer derived under other inputs is left out, and the preparation publishes what
