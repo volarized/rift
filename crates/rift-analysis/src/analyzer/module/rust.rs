@@ -1,6 +1,7 @@
 //! Rust library namespaces established by captured Cargo metadata.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use rift_core::{FileDigest, ProjectPath};
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
@@ -175,6 +176,7 @@ impl ModuleWalk {
         configurations: &configuration::Configurations<'_>,
         crate_preludes: &BTreeMap<String, rift_syntax::RustPreludeMacros>,
     ) -> bool {
+        let mut steps = WalkSteps::default();
         while let Some((path, namespace, directory, scope, library)) = self.pending.pop_front() {
             let Some(file) = original_file(inventory, originals, &path) else {
                 self.walks.open(&path);
@@ -183,21 +185,28 @@ impl ModuleWalk {
             let mut admitted = std::collections::BTreeSet::new();
             let (mut exports, mut conditioned) = (Vec::new(), Vec::new());
             let configuration = configurations.file(path.as_str());
-            let mut ordinary =
-                module_children(file, &directory, inventory, input.syntax(), &configuration);
-            retain_selected_module_routes(file, &configuration, &mut ordinary);
-            let statics =
-                thread_locals::collect(file, &configuration, &scope, library, input.syntax());
+            steps.files += 1;
+            let ordinary = WalkSteps::time(&mut steps.module_children, || {
+                let mut ordinary =
+                    module_children(file, &directory, inventory, input.syntax(), &configuration);
+                retain_selected_module_routes(file, &configuration, &mut ordinary);
+                ordinary
+            });
+            let statics = WalkSteps::time(&mut steps.thread_locals, || {
+                thread_locals::collect(file, &configuration, &scope, library, input.syntax())
+            });
             let textual = scope.prelude_macros();
-            let (children, defined) = macros::children(
-                file,
-                &directory,
-                inventory,
-                originals,
-                (scope, &mut admitted, &mut exports, &mut conditioned),
-                input.syntax(),
-                (library, &ordinary, configurations),
-            );
+            let (children, defined) = WalkSteps::time(&mut steps.macro_children, || {
+                macros::children(
+                    file,
+                    &directory,
+                    inventory,
+                    originals,
+                    (scope, &mut admitted, &mut exports, &mut conditioned),
+                    input.syntax(),
+                    (library, &ordinary, configurations),
+                )
+            });
             self.routes.record(file, &namespace, &ordinary, &children);
             let prelude = file_prelude(crate_preludes, &namespace, textual, defined);
             self.walks
@@ -210,12 +219,14 @@ impl ModuleWalk {
                 conditioned,
                 &configuration,
             );
-            retain_file_declarations(
-                (input, file, &namespace, (&admitted, prelude)),
-                statics,
-                &configuration,
-                &mut self.files,
-            );
+            WalkSteps::time(&mut steps.declarations, || {
+                retain_file_declarations(
+                    (input, file, &namespace, (&admitted, prelude)),
+                    statics,
+                    &configuration,
+                    &mut self.files,
+                );
+            });
             if !queue_module_children(
                 input.namespace(),
                 file.syntax.language(),
@@ -228,7 +239,41 @@ impl ModuleWalk {
                 return false;
             }
         }
+        steps.report();
         true
+    }
+}
+
+/// Time the module walk spent in each step it runs per file, summed over its files.
+#[derive(Default)]
+struct WalkSteps {
+    files: usize,
+    module_children: Duration,
+    thread_locals: Duration,
+    macro_children: Duration,
+    declarations: Duration,
+}
+
+impl WalkSteps {
+    fn time<R>(total: &mut Duration, step: impl FnOnce() -> R) -> R {
+        let started = Instant::now();
+        let result = step();
+        *total = total.saturating_add(started.elapsed());
+        result
+    }
+
+    fn report(&self) {
+        let micros = |step: Duration| u64::try_from(step.as_micros()).unwrap_or(u64::MAX);
+        rift_tracing::info!(
+            component = "analysis",
+            operation = "analysis.rust_prepare_walk",
+            files = self.files,
+            module_children_us = micros(self.module_children),
+            thread_locals_us = micros(self.thread_locals),
+            macro_children_us = micros(self.macro_children),
+            declarations_us = micros(self.declarations),
+            "Walked the Rust module trees"
+        );
     }
 }
 
