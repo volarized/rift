@@ -234,7 +234,7 @@ A checkpoint syncs the database file, and on a slow disk that flush took up to 3
 4 s stop, so no stop closes a database with a checkpoint: a flush that started would hold the exit
 past the bound. The checkpoint runs at the next open instead, where no stop deadline runs.
 
-A foreground repository server opens no metrics database of its own. Its log drain routes each
+A repository's server opens no metrics database of its own. Its log drain routes each
 record to the consumer of the workspace the record names. Each workspace stops inside the serving
 stage `repository workspaces shutdown`, every workspace at once. Within a workspace, the engines,
 the index supervisor, then the index database stops by the workspace deadline minus
@@ -460,29 +460,36 @@ Shutdown cancels the wait.
 
 ### Repository serving
 
-<VersionBadge version="v0.0.47" />
+<VersionBadge version="v0.0.123" />
 
-Repository serving requires an explicit foreground start:
-
-```sh
-rift server start --foreground --repository
-rift server status --repository
-rift server stop --repository
-```
+A workspace inside a Git repository is served by the repository's process. `rift mcp` and
+`rift server start` in any worktree start that process when none serves, and `rift server
+status`, `rift server stop`, and `rift index sync` in any worktree reach it. A workspace outside
+Git has a process of its own, with its election under `<root>/.rift`.
 
 The repository process accepts server settings from the main worktree and records them at
-startup. A proxy adopts it only when the workspace and main worktree accept those same settings.
-Otherwise the workspace starts its own process, as the
-[`[server]` configuration](/docs/developer/configuration#server) describes.
+startup, as the [`[server]` configuration](/docs/developer/configuration#server) describes. A
+detached start enters the main worktree before it serves, so the process outlives the worktree
+it started in.
 
-The process holds its election under `<common git directory>/.rift/<product identity digest>/`.
-The digest is SHA-256 of the canonical product identity, and the directory contains `server.lock`
-and `server.json`. Workspace routing remains inside the proxy and HTTP transport.
+The process holds its election under `<common git directory>/.rift/`, in `server.lock` and
+`server.json`. A proxy weighs the recorded product identity as it does for any server: it adopts
+an equal identity and replaces an older version.
+
+Each request names its workspace root in the `x-rift-workspace-root` header: MCP requests, the
+status request, and the index job requests. The process admits a root whose common Git directory
+is its own, builds that workspace on its first request, and refuses any other root with `409`.
+A status request admits no workspace.
 
 Each admitted workspace holds an exclusive lease on its `.rift/server.lock` and keeps its own
-index and metrics databases. A competing serving process is refused before opening that
-workspace's databases until the lease is released. `rift server logs` still reads the metrics
-database, whose reads take no lock. The repository process shares its bounded worker pool and content cache.
+metrics database, `local` scope, and tree revision. A command that works on the workspace's
+databases in its own process, such as `rift index sync` with no server, takes the same lease.
+A competing process is refused before opening that workspace's databases until the lease is
+released. Once a pass every second finds a workspace idle past `[server] idle_timeout`, or its
+root folder gone, the process stops that workspace and releases its lease.
+
+`rift server logs` still reads the metrics database, whose reads take no lock. The repository
+process shares its bounded worker pool and content cache.
 Workspace source, configuration, publications, and language processes retain their own owners.
 
 Each database's thread retains the workspace lease until it exits, including after a shutdown
