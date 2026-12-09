@@ -169,10 +169,14 @@ fn typescript_anonymous_defaults_and_ambient_functions_keep_locals_private() {
             BTreeSet::from(["default".to_owned()]),
         ),
         (
-            "declare module \"m\" { function api() { const local = { value: 1 }; function nested() {} } interface Shape { value: number } }\n",
+            "declare module \"m\" { function api(): void; interface Shape { value: number } }\n",
             ["\"m\"", "\"m\".api", "\"m\".Shape", "\"m\".Shape.value"]
                 .map(str::to_owned)
                 .into(),
+        ),
+        (
+            "export function api() { const local = { value: 1 }; function nested() {} }\n",
+            BTreeSet::from(["api".to_owned()]),
         ),
     ] {
         for extension in ["ts", "tsx", "mts", "cts"] {
