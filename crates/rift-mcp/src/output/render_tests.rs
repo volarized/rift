@@ -158,6 +158,7 @@ fn search_hit(target: SearchHitTarget) -> SearchHit {
         traversal_path: None,
         distance: None,
         change: None,
+        last_revision: None,
     }
 }
 
@@ -471,6 +472,28 @@ fn one_result_has_no_marker_and_an_indent_of_two_spaces() {
             "\trift://symbol/local/~/rust/app/a#A",
             "",
             "\tstruct A;",
+        ],
+    );
+}
+
+#[test]
+fn a_history_hit_names_the_last_revision_that_held_it() {
+    let hit = SearchHit {
+        matched_by: vec![MatchedField::History],
+        last_revision: Some(
+            Revision::parse("rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1")
+                .expect("a commit revision"),
+        ),
+        ..placed_symbol_hit(symbol(Some(A_ID), "A"))
+    };
+    golden(
+        &only_page(vec![hit]),
+        &[
+            "1 result",
+            "\tstruct A",
+            "\ta.rs:1 | history",
+            "\trift://symbol/local/~/rust/app/a#A",
+            "\tlast revision 1f2080e4",
         ],
     );
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::WorkspaceContentCache;
+use crate::lexical::LexicalDocumentRecord;
 use crate::repository_generation::{
     GenerationChange, GenerationFile, PublishResult, RepositoryView,
 };
@@ -560,5 +561,177 @@ fn a_generation_past_units_max_is_refused_and_a_removal_frees_its_units() -> Tes
         )?,
         PublishResult::Published(_)
     ));
+    Ok(())
+}
+
+fn declaration(path: &str, identity: &str, name: &str, offset: i64) -> LexicalDocumentRecord {
+    LexicalDocumentRecord {
+        identity: identity.to_owned(),
+        path: path.to_owned(),
+        kind: "symbol".into(),
+        digest: "digest".into(),
+        byte_length: 8,
+        byte_offset: Some(offset),
+        name: Some(name.into()),
+        qualified_name: None,
+        identifier_terms: None,
+        signature: None,
+        documentation: None,
+        file_content: None,
+    }
+}
+
+/// Identity, first byte, and newest holding commit of one history answer.
+type HistoryRow = (String, u64, String);
+
+fn history(
+    read: &crate::repository_generation::RepositoryRead,
+    text: &str,
+) -> Result<Vec<HistoryRow>, Box<dyn std::error::Error>> {
+    Ok(read
+        .search_history(&ParsedQuery::parse(text)?, QueryPhase::Broad, None, 10)?
+        .iter()
+        .map(|hit| {
+            (
+                hit.lexical().identity().as_str().to_owned(),
+                hit.lexical().file_range().map_or(0, |range| range.start),
+                hit.commit().to_owned(),
+            )
+        })
+        .collect())
+}
+
+/// Encodes symbol rows the way the history fill takes them. History answers symbols
+/// alone, so each row carries the facts of its declaration.
+fn encode(records: &[LexicalDocumentRecord]) -> serde_json::Result<Vec<u8>> {
+    let rows = records
+        .iter()
+        .map(|record| {
+            let start = record
+                .byte_offset
+                .and_then(|offset| u64::try_from(offset).ok())
+                .unwrap_or(0);
+            crate::lexical::RepositoryLexicalRecord {
+                record: LexicalDocumentRecord {
+                    identity: record.identity.clone(),
+                    path: record.path.clone(),
+                    kind: record.kind.clone(),
+                    digest: record.digest.clone(),
+                    byte_length: record.byte_length,
+                    byte_offset: record.byte_offset,
+                    name: record.name.clone(),
+                    qualified_name: record.name.clone(),
+                    identifier_terms: None,
+                    signature: None,
+                    documentation: None,
+                    file_content: None,
+                },
+                declaration: Some(crate::lexical::RepositoryDeclaration {
+                    language: rift_core::Language {
+                        name: "rust".to_owned(),
+                        dialect: None,
+                    },
+                    exact_kind: rift_core::ExactKind("function".to_owned()),
+                    start,
+                    end: start + 8,
+                    line: 1,
+                }),
+            }
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_vec(&rows)
+}
+
+#[test]
+fn history_reads_rows_retained_commits_hold_and_the_served_tree_does_not() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = WorkspaceContentCache::default()
+        .for_workspace(tmp.path())?
+        .repository_view(&SymbolNamespace::Local, "history")?
+        .expect("repository");
+    let (a, b) = (ProjectPath::new("a.rs")?, ProjectPath::new("b.rs")?);
+    let a1 = encode(&[
+        declaration("a.rs", "sym/a/beacon", "signal older", 0),
+        declaration("a.rs", "sym/a/kept", "steady before", 10),
+    ])?;
+    let a2 = encode(&[
+        declaration("a.rs", "sym/a/beacon", "signal newer", 20),
+        declaration("a.rs", "sym/a/kept", "steady before", 10),
+    ])?;
+    let a3 = encode(&[declaration("a.rs", "sym/a/kept", "steady", 10)])?;
+    let b1 = encode(&[declaration("b.rs", "sym/b/retired", "retired", 0)])?;
+    // Retained commits publish source alone. The history fill gives the versions the
+    // served tree does not hold their rows; the served version keeps current rows.
+    let source = |path, text| GenerationChange {
+        path,
+        file: Some(GenerationFile::source(
+            text,
+            rift_core::FileDigest::of(text.as_bytes()),
+            false,
+        )),
+    };
+    let c1 = view.publish_commit("c1", None, &[source(&a, "a1"), source(&b, "b1 text")])?;
+    let c2 = view.publish_commit("c2", Some(c1.id), &[source(&a, "a2")])?;
+    let c3 = view.publish_commit(
+        "c3",
+        Some(c2.id),
+        &[
+            lexical_projection(&a, "a3", &a3),
+            GenerationChange {
+                path: &b,
+                file: None,
+            },
+        ],
+    )?;
+    let rows = |entries: &[(&ProjectPath, &Vec<u8>)]| {
+        entries
+            .iter()
+            .map(|(path, bytes)| ((*path).clone(), (*bytes).clone()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(view.fill_history(c1.id, &rows(&[(&a, &a1), (&b, &b1)]))?, 2);
+    assert_eq!(view.fill_history(c2.id, &rows(&[(&a, &a2)]))?, 1);
+    // A version that holds its rows takes none again.
+    assert_eq!(view.fill_history(c2.id, &rows(&[(&a, &a2)]))?, 0);
+    let served = match view.publish_with(None, Some(c3.id), "work", None, &[], mark_ready)? {
+        PublishResult::Published(head) => head,
+        PublishResult::Conflict => return Err("work conflicted".into()),
+    };
+    let read = view.pin_generation(served.id)?;
+
+    // A removed declaration names the newest commit whose tree still held it.
+    assert_eq!(
+        history(&read, "retired")?,
+        [("sym/b/retired".to_owned(), 0, "c2".to_owned())]
+    );
+    // One identity answers once, with the row of the newest generation that published it.
+    assert_eq!(
+        history(&read, "signal")?,
+        [("sym/a/beacon".to_owned(), 20, "c2".to_owned())]
+    );
+    // An identity the served tree holds stays out, even through words only older rows carry.
+    assert!(history(&read, "steady")?.is_empty());
+    assert!(history(&read, "before")?.is_empty());
+    // The declaration's text reads out of the file version its retained commit published.
+    let retired =
+        read.search_history(&ParsedQuery::parse("retired")?, QueryPhase::Broad, None, 10)?;
+    assert_eq!(retired[0].generation(), c1.id);
+    assert_eq!(read.history_text(&retired[0])?.as_deref(), Some("b1 text"));
+    // The limit is applied after one row stands for each identity.
+    let both = read.search_history(
+        &ParsedQuery::parse("signal retired")?,
+        QueryPhase::Broad,
+        None,
+        1,
+    )?;
+    assert_eq!(both.len(), 1);
+    // A second snapshot of the same generation answers the same rows on its own connection.
+    let second = read.second()?.expect("the store holds the generation");
+    assert_eq!(history(&second, "retired")?, history(&read, "retired")?);
+    // The served tree's own answer is unchanged.
+    let current =
+        read.search_lexical(&ParsedQuery::parse("steady")?, QueryPhase::Broad, None, 10)?;
+    assert_eq!(current.matches().len(), 1);
     Ok(())
 }

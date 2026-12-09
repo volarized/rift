@@ -67,6 +67,7 @@ impl TryFrom<&PackagePatternHit> for PackagePatternMatch {
             traversal_path: None,
             distance: None,
             change: None,
+            last_revision: None,
         };
         let declaration = value
             .declaration
@@ -118,6 +119,7 @@ fn declaration_hit(
         traversal_path: None,
         distance: None,
         change: None,
+        last_revision: None,
     })
 }
 
@@ -178,6 +180,7 @@ impl TryFrom<&PackageSearchHit> for PackageSearchCandidate {
             traversal_path: None,
             distance: None,
             change: None,
+            last_revision: None,
         };
         let mut candidate = canonical_candidate(hit)?;
         candidate.match_class = crate::search_match_class(&value.match_class)?;
@@ -247,6 +250,7 @@ fn documentation_candidate(
         traversal_path: None,
         distance: None,
         change: None,
+        last_revision: None,
     };
     Ok(PackageSearchCandidate {
         package: Some(package),

@@ -521,6 +521,7 @@ pub(crate) fn package_traversal_hit(
         traversal_path: Some(path),
         distance: Some(distance),
         change: None,
+        last_revision: None,
     }
 }
 

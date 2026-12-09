@@ -688,8 +688,8 @@ Each ranking scores in units nothing converts between: a match class and a BM25 
 agree on is the position they put a candidate in, so fusion reads positions
 alone and combines them by weighted reciprocal rank.
 [`[search.ranking]`](/docs/developer/configuration#search) carries that decision:
-`identifier_weight` and `lexical_weight` set each input's share, and a rank constant of 60
-flattens the head of each input. Only the inputs that answered take part.
+`identifier_weight`, `lexical_weight`, and `history_weight` set each input's share, and a rank
+constant of 60 flattens the head of each input. Only the inputs that answered take part.
 Several selected indexes may each contribute one kind. That kind's share then splits among
 them, so reaching for the global index does not double what full-text matching is worth.
 

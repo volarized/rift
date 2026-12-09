@@ -146,6 +146,7 @@ impl<'a> SearchDocumentation<'a> {
             traversal_path: None,
             distance: None,
             change: None,
+            last_revision: None,
         })
     }
 }

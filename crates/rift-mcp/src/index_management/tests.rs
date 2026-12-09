@@ -449,6 +449,69 @@ fn fixture(root: &Path) -> TestResult {
     Ok(())
 }
 
+/// A history fill that finds the repository store locked keeps no rows. The sync answers
+/// the versions it left in a `HistoryUnfilled` warning, and the next sync fills them.
+#[tokio::test]
+async fn a_locked_store_leaves_history_unfilled_until_the_next_sync() -> TestResult {
+    use super::{SyncWarning, SyncWarningKind};
+
+    let repository = tempfile::tempdir()?;
+    let root = repository.path();
+    fixture(root)?;
+    let store =
+        rift_index::WorkspaceContentCache::repository_database_path(root)?.ok_or("Git database")?;
+    let history = |warnings: &[SyncWarning]| {
+        warnings
+            .iter()
+            .filter(|warning| warning.kind == SyncWarningKind::HistoryUnfilled)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let versions = || -> rusqlite::Result<i64> {
+        rusqlite::Connection::open(&store)?.query_row(
+            "SELECT count(*) FROM repo_history_versions",
+            [],
+            |row| row.get(0),
+        )
+    };
+    // Another writer takes the store once the publication landed, before the fill runs.
+    let holder = std::sync::Mutex::new(None);
+    let lock = |event| {
+        if event == IndexProgress::SourceIndexed {
+            let connection = rusqlite::Connection::open(&store).expect("repository store");
+            connection
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("the store's write lock");
+            *holder.lock().expect("holder") = Some(connection);
+        }
+    };
+    let locked = sync(
+        root,
+        BuildCheckout::Unversioned,
+        SyncMode::Initial,
+        3,
+        &lock,
+    )
+    .await?;
+    drop(holder.lock().expect("holder").take());
+    let unfilled = history(&locked.warnings);
+    assert_eq!(unfilled.len(), 1, "{unfilled:?}");
+    assert!(unfilled[0].paths.iter().any(|path| path == "src/lib.rs"));
+    assert_eq!(versions()?, 0);
+
+    let filled = sync(
+        root,
+        BuildCheckout::Unversioned,
+        SyncMode::Initial,
+        3,
+        &|_| {},
+    )
+    .await?;
+    assert_eq!(history(&filled.warnings), []);
+    assert!(versions()? > 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn concurrent_source_history_and_workspace_open_the_same_fresh_wal_database() -> TestResult {
     use std::sync::{Arc, Barrier};

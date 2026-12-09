@@ -42,19 +42,19 @@ static REGEX_EDGE_SEARCH_REQUEST_VIEW: std::sync::LazyLock<regex::Regex> = std::
     regex::Regex::new("^(?:[0-9a-f]{64}|[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)$")
         .expect("invalid regex")
 });
-static REGEX_EDGE_TARGET_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-{
-    regex::Regex::new(
-            "^rift://revision/(?:git/[A-Za-z0-9._/-]+(?:~[0-9]*)*|tree/[0-9a-f]{16}\\.(?:0|[1-9][0-9]{0,19})|stdlib/[a-z][a-z0-9_-]*@[^/?#]+|[a-z][a-z0-9_-]*(?:/(?:~{2,}|~*[A-Za-z0-9._!$&'()*+,;=:@-][A-Za-z0-9._!$&'()*+,;=:@~-]*))+@[^@/?#]+)$",
-        )
-        .expect("invalid regex")
-});
 static REGEX_FACT_PRODUCER_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 regex::Regex::new("^[a-z][a-z0-9._-]*$").expect("invalid regex"));
 static REGEX_FACT_PRODUCER_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 regex::Regex::new("^[A-Za-z0-9][A-Za-z0-9._+-]*$").expect("invalid regex"));
 static REGEX_RELEASE_ORIGIN_OBJECT_COMMIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 regex::Regex::new("^(?:[0-9a-f]{40}|[0-9a-f]{64})$").expect("invalid regex"));
+static REGEX_SEARCH_HIT_LAST_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+{
+    regex::Regex::new(
+            "^rift://revision/(?:git/[A-Za-z0-9._/-]+(?:~[0-9]*)*|tree/[0-9a-f]{16}\\.(?:0|[1-9][0-9]{0,19})|stdlib/[a-z][a-z0-9_-]*@[^/?#]+|[a-z][a-z0-9_-]*(?:/(?:~{2,}|~*[A-Za-z0-9._!$&'()*+,;=:@-][A-Za-z0-9._!$&'()*+,;=:@~-]*))+@[^@/?#]+)$",
+        )
+        .expect("invalid regex")
+});
 static REGEX_SEARCH_HIT_UNIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new(
@@ -1806,6 +1806,12 @@ pub struct SearchHit {
     /// each side.
     #[validate(nested)]
     pub change: Option<SymbolChange>,
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    #[validate(
+        length(min = 1u64, max = 8_192u64),
+        regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
+    )]
+    pub last_revision: Option<String>,
 }
 /// What a search hit is. Tagged, so the payload correlation survives code generation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
@@ -1949,6 +1955,9 @@ pub enum MatchedField {
     /// A comparison `change` named found the declaration changed.
     #[serde(rename = "change")]
     Change,
+    /// A retained revision held the declaration and the served tree no longer does.
+    #[serde(rename = "history")]
+    History,
 }
 impl core::fmt::Display for MatchedField {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1961,6 +1970,7 @@ impl core::fmt::Display for MatchedField {
             Self::Path => write!(f, "path"),
             Self::Edge => write!(f, "edge"),
             Self::Change => write!(f, "change"),
+            Self::History => write!(f, "history"),
         }
     }
 }
@@ -1979,6 +1989,7 @@ impl<'de> serde::Deserialize<'de> for MatchedField {
             "path" => Ok(MatchedField::Path),
             "edge" => Ok(MatchedField::Edge),
             "change" => Ok(MatchedField::Change),
+            "history" => Ok(MatchedField::History),
             _ => {
                 Err(
                     serde::de::Error::unknown_variant(
@@ -1992,6 +2003,7 @@ impl<'de> serde::Deserialize<'de> for MatchedField {
                             "path",
                             "edge",
                             "change",
+                            "history",
                         ],
                     ),
                 )
@@ -2055,7 +2067,7 @@ pub struct Edge {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_EDGE_TARGET_REVISION")
+        regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
     )]
     pub target_revision: Option<String>,
     /// Sorted analyses that produced this edge, present when `include.providers` is `true`.
@@ -2653,7 +2665,7 @@ pub struct ExactSymbolsParams {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_EDGE_TARGET_REVISION")
+        regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
     )]
     pub revision: Option<String>,
     /// Declarations per page of each entry, at most 10,000.
@@ -3374,7 +3386,7 @@ pub struct FacetsParams {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_EDGE_TARGET_REVISION")
+        regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
     )]
     pub revision: Option<String>,
 }
@@ -3763,7 +3775,7 @@ pub struct SourcePosition {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_EDGE_TARGET_REVISION")
+        regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
     )]
     pub revision: Option<String>,
     /// The selected source of a package release's bytes.
@@ -3829,7 +3841,7 @@ pub struct FlowsParams {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_EDGE_TARGET_REVISION")
+        regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
     )]
     pub revision: Option<String>,
     /// Flows to return, at most 32.
@@ -6300,6 +6312,8 @@ pub struct PackageSearchItemVariant2 {
     /// How one declaration differs between the two compared revisions, and where it lives on
     /// each side.
     pub change: Option<SymbolChange>,
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    pub last_revision: Option<String>,
 }
 /// Optional fields to include. An omitted member is `false`.
 #[serde_with::skip_serializing_none]

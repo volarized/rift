@@ -35,6 +35,8 @@ const SEED_BATCH_FILES: usize = 32;
 
 mod generations;
 
+pub use generations::HistoryFill;
+
 impl WorkspaceIndex {
     /// Saves provider facts at the default branch tip and for blobs changed in its
     /// recent first-parent history. Git objects are read without a checkout. `files` grows

@@ -1,6 +1,6 @@
 //! Weighted reciprocal rank fusion over ordered document identities.
 //!
-//! The two inputs score in units nothing converts between: an identifier
+//! The identifier and lexical inputs score in units nothing converts between: an identifier
 //! match class and a BM25 rank. What both agree on is the
 //! position they put a candidate in, so fusion reads positions alone:
 //!
@@ -42,11 +42,13 @@ pub enum RankingInputKind {
     Identifier,
     /// `SQLite` FTS5 over the searchable fields.
     Lexical,
+    /// Matches from indexed history.
+    History,
 }
 
 impl RankingInputKind {
     /// Every ranking input, in declaration order.
-    pub const ALL: [Self; 2] = [Self::Identifier, Self::Lexical];
+    pub const ALL: [Self; 3] = [Self::Identifier, Self::Lexical, Self::History];
 
     /// The spelling an answer and a log field carry.
     #[must_use]
@@ -54,6 +56,7 @@ impl RankingInputKind {
         match self {
             Self::Identifier => "identifier",
             Self::Lexical => "lexical",
+            Self::History => "history",
         }
     }
 
@@ -62,6 +65,7 @@ impl RankingInputKind {
         match self {
             Self::Identifier => 0,
             Self::Lexical => 1,
+            Self::History => 2,
         }
     }
 }
@@ -223,34 +227,36 @@ impl RankingInput {
     }
 }
 
-/// The two configured shares, fused under [`RANK_CONSTANT`].
+/// The configured shares, fused under [`RANK_CONSTANT`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RankingWeights {
     identifier: f64,
     lexical: f64,
+    history: f64,
 }
 
 impl RankingWeights {
     /// The shares for an answer only the identifier ranking contributed to.
     ///
     /// Fusion normalizes against the kinds that answered, so one positive
-    /// share is the whole share and the other never applies.
+    /// share is the whole share and the others never apply.
     #[must_use]
     pub const fn identifier_only() -> Self {
         Self {
             identifier: 1.0,
             lexical: 0.0,
+            history: 0.0,
         }
     }
 
-    /// Names the two shares.
+    /// Names the shares.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when a share is negative or is not a finite
     /// number, or when every share is zero.
-    pub fn new(identifier: f64, lexical: f64) -> Result<Self, RiftError> {
-        if !shares_valid(identifier, lexical) {
+    pub fn new(identifier: f64, lexical: f64, history: f64) -> Result<Self, RiftError> {
+        if !shares_valid(identifier, lexical, history) {
             return errors::ranking::ranking_weights_invalid()
                 .subject("search.ranking")
                 .fail();
@@ -258,6 +264,7 @@ impl RankingWeights {
         Ok(Self {
             identifier,
             lexical,
+            history,
         })
     }
 
@@ -271,14 +278,15 @@ impl RankingWeights {
     /// Panics on the values [`Self::new`] refuses, which in a `const` item is a compile
     /// error.
     #[must_use]
-    pub const fn fixed(identifier: f64, lexical: f64) -> Self {
+    pub const fn fixed(identifier: f64, lexical: f64, history: f64) -> Self {
         assert!(
-            shares_valid(identifier, lexical),
+            shares_valid(identifier, lexical, history),
             "fixed ranking weights need shares from 0 to 1 with a positive sum"
         );
         Self {
             identifier,
             lexical,
+            history,
         }
     }
 
@@ -288,6 +296,7 @@ impl RankingWeights {
         match kind {
             RankingInputKind::Identifier => self.identifier,
             RankingInputKind::Lexical => self.lexical,
+            RankingInputKind::History => self.history,
         }
     }
 }
@@ -295,8 +304,11 @@ impl RankingWeights {
 /// Whether a set of shares holds: every share a finite number from 0 to 1, their sum
 /// positive. [`RankingWeights::new`] refuses a set that breaks it, and
 /// [`RankingWeights::fixed`] refuses it at compile time.
-const fn shares_valid(identifier: f64, lexical: f64) -> bool {
-    share_bounded(identifier) && share_bounded(lexical) && identifier + lexical > 0.0
+const fn shares_valid(identifier: f64, lexical: f64, history: f64) -> bool {
+    share_bounded(identifier)
+        && share_bounded(lexical)
+        && share_bounded(history)
+        && identifier + lexical + history > 0.0
 }
 
 /// Whether one share is a finite number from 0 to 1.
@@ -304,9 +316,29 @@ const fn share_bounded(share: f64) -> bool {
     share.is_finite() && 0.0 <= share && share <= 1.0
 }
 
+/// Whether a candidate occurs in the current index or only in history.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Presence {
+    /// A current input returned this candidate.
+    Current,
+    /// Only history inputs returned this candidate.
+    History,
+}
+
+impl Presence {
+    const fn from_inputs(inputs: RankingInputSet) -> Self {
+        if inputs.holds(RankingInputKind::Identifier) || inputs.holds(RankingInputKind::Lexical) {
+            Self::Current
+        } else {
+            Self::History
+        }
+    }
+}
+
 /// One fused result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FusedCandidate {
+    presence: Presence,
     identity: DocumentIdentity,
     fused: f64,
     score: f64,
@@ -318,6 +350,12 @@ pub struct FusedCandidate {
 }
 
 impl FusedCandidate {
+    /// Whether this candidate occurs in the current index or only in history.
+    #[must_use]
+    pub const fn presence(&self) -> Presence {
+        self.presence
+    }
+
     /// Retains the identity and match evidence for another ranking input.
     #[must_use]
     pub fn ranked_identity(&self) -> RankedIdentity {
@@ -381,6 +419,7 @@ impl FusedCandidate {
     fn body_match(identity: DocumentIdentity, row: &Self) -> Self {
         Self {
             identity,
+            presence: row.presence,
             fused: row.fused,
             score: 0.0,
             inputs: row.inputs,
@@ -422,6 +461,7 @@ impl RankedCandidates {
             .order
             .iter()
             .map(|ranked| FusedCandidate {
+                presence: Presence::from_inputs(RankingInputSet::of(input.kind)),
                 identity: ranked.identity.clone(),
                 fused: 0.0,
                 score: 0.0,
@@ -564,8 +604,9 @@ impl RankedCandidates {
 /// Several selected indexes may each place a list of one kind; that kind's
 /// share then splits evenly among them, so adding a second index does not
 /// double what full-text matching is worth. Every candidate is
-/// stamped with `phase` and with the fields and inputs that placed it. The
-/// Exact original identifier spelling precedes normalized fallback. Within each
+/// stamped with `phase` and with the fields and inputs that placed it.
+/// Current candidates precede every history candidate. Within each tier, exact
+/// original identifier spelling precedes normalized fallback. Within each
 /// group, descending fused value orders candidates, with identity ascending breaking
 /// ties. The answer is cut to `keep_max` after this ordering.
 ///
@@ -602,6 +643,7 @@ pub fn fuse(
     let mut candidates: Vec<FusedCandidate> = accumulated
         .into_iter()
         .map(|(identity, held)| FusedCandidate {
+            presence: Presence::from_inputs(held.inputs),
             identity: identity.clone(),
             fused: held.value,
             score: 0.0,
@@ -613,9 +655,13 @@ pub fn fuse(
         })
         .collect();
     candidates.sort_by(|left, right| {
-        right
-            .is_original_identifier_match()
-            .cmp(&left.is_original_identifier_match())
+        left.presence
+            .cmp(&right.presence)
+            .then_with(|| {
+                right
+                    .is_original_identifier_match()
+                    .cmp(&left.is_original_identifier_match())
+            })
             .then_with(|| right.fused.total_cmp(&left.fused))
             .then_with(|| left.identity.cmp(&right.identity))
     });
@@ -712,7 +758,7 @@ fn as_count(value: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        FileRowAnswer, FusedCandidate, RankedCandidates, RankedIdentity, RankingInput,
+        FileRowAnswer, FusedCandidate, Presence, RankedCandidates, RankedIdentity, RankingInput,
         RankingInputKind, RankingInputSet, RankingWeights, fuse,
     };
     use crate::document::{DocumentIdentity, FieldSet, SearchableField};
@@ -731,7 +777,7 @@ mod tests {
     }
 
     fn weights() -> RankingWeights {
-        RankingWeights::new(0.5, 0.5).expect("weights must be accepted")
+        RankingWeights::new(0.5, 0.5, 0.0).expect("weights must be accepted")
     }
 
     #[test]
@@ -873,9 +919,110 @@ mod tests {
     }
 
     #[test]
+    fn history_follows_current_before_identifier_match_score_and_identity() {
+        let exact =
+            crate::identifier_match("alpha", "alpha", "alpha").expect("original spelling matches");
+        let current = RankingInput::new(
+            RankingInputKind::Lexical,
+            order(&["zeta", "omega"], SearchableField::Name),
+        );
+        let identifier = RankingInput::new(
+            RankingInputKind::Identifier,
+            vec![
+                RankedIdentity::new(identity("gamma"), FieldSet::of(SearchableField::Name))
+                    .with_identifier_match(exact),
+            ],
+        );
+        let history = RankingInput::new(
+            RankingInputKind::History,
+            vec![
+                RankedIdentity::new(identity("beta"), FieldSet::of(SearchableField::Name)),
+                RankedIdentity::new(identity("alpha"), FieldSet::of(SearchableField::Name))
+                    .with_identifier_match(exact),
+            ],
+        );
+        let inputs = [history, current, identifier];
+        let weights = RankingWeights::fixed(0.001, 0.001, 1.0);
+        let ranked = fuse(&inputs, weights, QueryPhase::Precise, 10);
+        assert_eq!(
+            identities(&ranked),
+            ["gamma", "zeta", "omega", "alpha", "beta"]
+        );
+        for candidate in &ranked.candidates()[..3] {
+            assert_eq!(candidate.presence(), Presence::Current);
+            assert!(candidate.fused < ranked.candidates()[3].fused);
+        }
+        for candidate in &ranked.candidates()[3..] {
+            assert_eq!(candidate.presence(), Presence::History);
+        }
+        let cut = fuse(&inputs, weights, QueryPhase::Precise, 3);
+        assert_eq!(identities(&cut), ["gamma", "zeta", "omega"]);
+        assert_eq!(cut.truncated_at(), Some(3));
+    }
+
+    #[test]
+    fn zero_history_weight_keeps_current_order_and_evidence() {
+        let mut inputs = vec![
+            RankingInput::new(
+                RankingInputKind::Identifier,
+                order(&["zeta", "alpha"], SearchableField::Name),
+            ),
+            RankingInput::new(
+                RankingInputKind::Lexical,
+                order(&["alpha", "zeta"], SearchableField::FileContent),
+            ),
+        ];
+        let expected = fuse(&inputs, weights(), QueryPhase::Precise, 10);
+        inputs.push(RankingInput::new(
+            RankingInputKind::History,
+            order(&["beta", "zeta"], SearchableField::Documentation),
+        ));
+        assert_eq!(fuse(&inputs, weights(), QueryPhase::Precise, 10), expected);
+    }
+
+    #[test]
+    fn unanswered_history_input_keeps_current_order_and_evidence() {
+        let mut inputs = vec![
+            RankingInput::new(
+                RankingInputKind::Identifier,
+                order(&["zeta", "alpha"], SearchableField::Name),
+            ),
+            RankingInput::new(
+                RankingInputKind::Lexical,
+                order(&["alpha", "zeta"], SearchableField::FileContent),
+            ),
+        ];
+        let weights = RankingWeights::fixed(0.2, 0.8, 1.0);
+        let expected = fuse(&inputs, weights, QueryPhase::Precise, 10);
+        inputs.push(RankingInput::unanswered(RankingInputKind::History));
+        assert_eq!(fuse(&inputs, weights, QueryPhase::Precise, 10), expected);
+    }
+
+    #[test]
+    fn current_input_keeps_a_shared_identity_in_the_current_tier() {
+        for kinds in [
+            [RankingInputKind::History, RankingInputKind::Lexical],
+            [RankingInputKind::Lexical, RankingInputKind::History],
+        ] {
+            let inputs =
+                kinds.map(|kind| RankingInput::new(kind, order(&["alpha"], SearchableField::Name)));
+            let ranked = fuse(
+                &inputs,
+                RankingWeights::fixed(0.0, 0.5, 0.5),
+                QueryPhase::Precise,
+                10,
+            );
+            let candidate = &ranked.candidates()[0];
+            assert_eq!(candidate.presence(), Presence::Current);
+            assert!(candidate.inputs().holds(RankingInputKind::History));
+            assert!(candidate.inputs().holds(RankingInputKind::Lexical));
+        }
+    }
+
+    #[test]
     fn test_a_negative_share_is_refused() {
         assert_eq!(
-            RankingWeights::new(-0.1, 0.5)
+            RankingWeights::new(-0.1, 0.5, 0.0)
                 .expect_err("a negative share must be refused")
                 .slug(),
             ErrorSlug::new("rift.ranking.ranking_weights_invalid")
@@ -884,33 +1031,33 @@ mod tests {
 
     #[test]
     fn test_a_share_above_one_is_refused() {
-        assert!(RankingWeights::new(1.1, 0.0).is_err());
+        assert!(RankingWeights::new(1.1, 0.0, 0.0).is_err());
     }
 
     #[test]
     fn test_a_share_that_is_not_a_number_is_refused() {
-        assert!(RankingWeights::new(f64::NAN, 0.5).is_err());
+        assert!(RankingWeights::new(f64::NAN, 0.5, 0.0).is_err());
     }
 
     #[test]
-    fn test_two_zero_shares_are_refused() {
-        assert!(RankingWeights::new(0.0, 0.0).is_err());
+    fn test_all_zero_shares_are_refused() {
+        assert!(RankingWeights::new(0.0, 0.0, 0.0).is_err());
     }
 
     /// A weight set fixed in a `const` item, or at run time, holds the values `new` accepts
     /// for it.
     #[test]
     fn test_fixed_weights_equal_the_accepted_set() {
-        const FIXED: RankingWeights = RankingWeights::fixed(0.5, 0.5);
+        const FIXED: RankingWeights = RankingWeights::fixed(0.5, 0.5, 0.0);
         assert_eq!(FIXED, weights());
-        assert_eq!(RankingWeights::fixed(0.5, 0.5), weights());
+        assert_eq!(RankingWeights::fixed(0.5, 0.5, 0.0), weights());
     }
 
     /// Outside a `const` item, a set `new` refuses panics naming the rule it broke.
     #[test]
     #[should_panic(expected = "fixed ranking weights need shares from 0 to 1")]
     fn test_fixed_weights_refuse_shares_summing_to_zero() {
-        let _ = RankingWeights::fixed(0.0, 0.0);
+        let _ = RankingWeights::fixed(0.0, 0.0, 0.0);
     }
 
     #[test]
@@ -936,7 +1083,7 @@ mod tests {
 
     #[test]
     fn test_an_input_whose_share_is_zero_does_not_take_part() {
-        let held = RankingWeights::new(1.0, 0.0).expect("weights must be accepted");
+        let held = RankingWeights::new(1.0, 0.0, 0.0).expect("weights must be accepted");
         let inputs = [RankingInput::new(
             RankingInputKind::Lexical,
             order(&["only"], SearchableField::Name),
@@ -1019,7 +1166,7 @@ mod tests {
             RankingInputKind::Lexical,
             order(&["c", "b", "a"], SearchableField::FileContent),
         );
-        let weights = RankingWeights::new(0.2, 0.8).expect("weights must be accepted");
+        let weights = RankingWeights::new(0.2, 0.8, 0.0).expect("weights must be accepted");
         let without = fuse(
             std::slice::from_ref(&identifier),
             weights,
@@ -1138,7 +1285,7 @@ mod tests {
             RankingInputKind::Lexical,
             order(&["SearchHit", "searchHit"], SearchableField::Name),
         );
-        let weights = RankingWeights::fixed(0.1, 0.9);
+        let weights = RankingWeights::fixed(0.1, 0.9, 0.0);
         let ranked = fuse(
             &[identifier.into_input(10), lexical],
             weights,
@@ -1163,7 +1310,7 @@ mod tests {
             RankingInputKind::Lexical,
             order(&["SearchHit", "searchHit"], SearchableField::Name),
         );
-        let weights = RankingWeights::fixed(0.0, 1.0);
+        let weights = RankingWeights::fixed(0.0, 1.0, 0.0);
         let expected = fuse(
             std::slice::from_ref(&lexical),
             weights,
@@ -1295,7 +1442,7 @@ mod tests {
 
     #[test]
     fn test_two_indexes_of_one_kind_split_that_kinds_share() {
-        let held = RankingWeights::new(0.5, 0.5).expect("weights must be accepted");
+        let held = RankingWeights::new(0.5, 0.5, 0.0).expect("weights must be accepted");
         let identifier = RankingInput::new(
             RankingInputKind::Identifier,
             order(&["a"], SearchableField::Name),
@@ -1371,6 +1518,7 @@ mod tests {
     fn test_each_input_kind_names_itself() {
         assert_eq!(RankingInputKind::Identifier.label(), "identifier");
         assert_eq!(RankingInputKind::Lexical.label(), "lexical");
+        assert_eq!(RankingInputKind::History.label(), "history");
     }
 
     #[test]

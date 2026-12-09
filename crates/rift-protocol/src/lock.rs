@@ -220,6 +220,10 @@ pub enum SyncWarningKind {
     LeftOut,
     /// The file is held as text its syntax provider did not parse.
     HeldUnparsed,
+    /// The file is a version a retained revision holds, and its history rows were not
+    /// written. The next sync tries it again. No paths means the whole fill stopped
+    /// before it ended, so the versions it had not reached are not named.
+    HistoryUnfilled,
     /// The file exceeds `search.text.max_chunk` and was indexed in chunks.
     Chunked,
 }
@@ -241,6 +245,7 @@ impl SyncWarningKind {
             Self::HeldUnparsed => {
                 "the files answer text search alone; raise [providers.syntax] max_file to parse them"
             }
+            Self::HistoryUnfilled => "history search answers them after the next sync",
             Self::Chunked => CHUNKED_FILE_HINT,
         }
     }

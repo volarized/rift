@@ -23,6 +23,28 @@ impl RepositoryRead {
         self.generation
     }
 
+    /// Opens a second read transaction on the same generation, with its own connection.
+    /// One request can then read on both at once. The two snapshots serve the same tree.
+    /// History rows written between them may show in one only. `None` when the store no
+    /// longer holds the generation.
+    ///
+    /// # Errors
+    /// Returns a storage error when the snapshot cannot be opened.
+    pub fn second(&self) -> Result<Option<Self>, RiftError> {
+        let open = || -> rusqlite::Result<Option<Self>> {
+            let db = snapshot(&self.path)?;
+            let held = db
+                .prepare("SELECT 1 FROM repo_generations WHERE id=?1")?
+                .exists([self.generation])?;
+            Ok(held.then(|| Self {
+                generation: self.generation,
+                path: self.path.clone(),
+                reader: Arc::new(Mutex::new(db)),
+            }))
+        };
+        open().map_err(|error| storage_error(&self.path, "pin repository generation", error))
+    }
+
     pub(crate) fn read<T>(
         &self,
         operation: &'static str,
@@ -68,13 +90,7 @@ impl RepositoryView {
     ) -> Result<Option<RepositoryRead>, RiftError> {
         let path = &self.store.path;
         let open = || -> rusqlite::Result<Option<RepositoryRead>> {
-            let db = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )?;
-            db.busy_timeout(WRITE_WAIT)?;
-            db.pragma_update(None, "query_only", true)?;
-            db.execute_batch("BEGIN DEFERRED")?;
+            let db = snapshot(path)?;
             Ok(select(&db)?.map(|generation| RepositoryRead {
                 generation,
                 path: path.clone(),
@@ -83,4 +99,16 @@ impl RepositoryView {
         };
         open().map_err(|error| storage_error(path, "pin repository generation", error))
     }
+}
+
+/// A read-only connection inside a read transaction. Its first read fixes the snapshot.
+fn snapshot(path: &std::path::Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(WRITE_WAIT)?;
+    db.pragma_update(None, "query_only", true)?;
+    db.execute_batch("BEGIN DEFERRED")?;
+    Ok(db)
 }

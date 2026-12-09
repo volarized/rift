@@ -46,7 +46,7 @@ pub use producer::{
     ExtractionInput, FactExtractor, PRODUCER_FACTS_MAX, PublicationSyntax, accept_extracted_facts,
     accept_producer_facts,
 };
-pub use revision::RevisionPaths;
+pub use revision::{HistoryFill, RevisionPaths};
 pub use rift_analysis::documentation::{
     DocumentationCollection, documentation_context, documentation_context_with_budget,
 };

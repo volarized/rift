@@ -310,6 +310,7 @@ error_namespace! {
         message = "search ranking weights are not a usable set",
         action = "correct the reported configuration field, then retry",
         fields = {
+            history_weight: optional(string),
             identifier_weight: optional(string),
             lexical_weight: optional(string),
         },

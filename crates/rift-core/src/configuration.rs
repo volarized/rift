@@ -490,10 +490,15 @@ mod tests {
                 violation: ConfigurationViolation::SearchWeightsInvalid {
                     identifier: 0.0,
                     lexical: 0.0,
+                    history: 0.0,
                 },
                 slug: "rift.core.configuration_search_weights_invalid",
                 message: "search ranking weights are not a usable set",
-                evidence: &[("identifier_weight", "0"), ("lexical_weight", "0")],
+                evidence: &[
+                    ("identifier_weight", "0"),
+                    ("lexical_weight", "0"),
+                    ("history_weight", "0"),
+                ],
             },
             Case {
                 violation: ConfigurationViolation::SearchDefaultScopeInvalid {

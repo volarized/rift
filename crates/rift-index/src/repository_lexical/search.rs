@@ -1,6 +1,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 use rift_core::ProjectPath;
 use rift_error::RiftError;
@@ -11,7 +12,9 @@ use rift_ranking::{
 };
 use rusqlite::{Connection, params, params_from_iter, types::Value};
 
-use crate::lexical::{LexicalDocumentRecord, LexicalRanking, repository_lexical_match};
+use crate::lexical::{
+    LexicalDocumentRecord, LexicalMatch, LexicalRanking, repository_lexical_match,
+};
 use crate::repository_generation::{RepositoryRead, RepositoryView};
 
 // Filtering a missing or replaced projection before the window would resurrect a parent.
@@ -143,6 +146,324 @@ impl RepositoryRead {
             Ok(FileRowFrequencies::new(rows, counts))
         })
     }
+}
+
+/// The declaration a history row names, as the fill stored it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryDeclaration {
+    language: rift_core::Language,
+    exact_kind: rift_core::ExactKind,
+    name: String,
+    qualified_name: String,
+    range: std::ops::Range<u64>,
+    line: u64,
+}
+
+impl HistoryDeclaration {
+    /// The language the declaration is written in.
+    #[must_use]
+    pub const fn language(&self) -> &rift_core::Language {
+        &self.language
+    }
+
+    /// The kind the language names the declaration with.
+    #[must_use]
+    pub const fn exact_kind(&self) -> &rift_core::ExactKind {
+        &self.exact_kind
+    }
+
+    /// The declaration's own name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The declaration's qualified name.
+    #[must_use]
+    pub fn qualified_name(&self) -> &str {
+        &self.qualified_name
+    }
+
+    /// The declaration's byte range in its file.
+    #[must_use]
+    pub const fn range(&self) -> &std::ops::Range<u64> {
+        &self.range
+    }
+
+    /// The 1-based line the declaration begins on in its file.
+    #[must_use]
+    pub const fn line(&self) -> u64 {
+        self.line
+    }
+}
+
+/// One symbol row that a retained commit generation holds and the served generation does not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryMatch {
+    lexical: LexicalMatch,
+    commit: String,
+    generation: i64,
+    declaration: HistoryDeclaration,
+}
+
+impl HistoryMatch {
+    /// The retained commit generation that published the file version the row belongs to.
+    #[must_use]
+    pub const fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    /// The declaration the row names.
+    #[must_use]
+    pub const fn declaration(&self) -> &HistoryDeclaration {
+        &self.declaration
+    }
+
+    /// The newest row of the identity that matches the query, as its commit generation
+    /// stores it.
+    #[must_use]
+    pub const fn lexical(&self) -> &LexicalMatch {
+        &self.lexical
+    }
+
+    /// The Git commit id of the newest retained commit whose tree still held the
+    /// declaration, whether or not its version there matches the query.
+    #[must_use]
+    pub fn commit(&self) -> &str {
+        &self.commit
+    }
+}
+
+// The scope of the served generation.
+const SCOPE: &str = "(SELECT scope FROM repo_generations WHERE id=?1)";
+
+static HISTORY_QUERY: OnceLock<String> = OnceLock::new();
+
+/// The history query. Matching rows are scored by the history index alone, and the newest
+/// row of each identity stands for it. The served check then runs once per identity: the
+/// served file of each matched path is found through the path index, so no tree is
+/// scanned, and a query that matches no history row reads nothing else. The best `?4`
+/// rows are kept.
+///
+/// For each kept row the query then walks the retained commits that wrote its path, from
+/// the row's own commit on. The newest of them whose version holds the identity is the
+/// last version of the declaration, whether or not that version matches the query. The
+/// first later commit that wrote the path replaced or removed it, and its position is the
+/// last column. That walk reads only the kept rows' paths, through the path and commit
+/// generation indexes.
+fn history_query() -> String {
+    let weights = crate::lexical::rank_weights();
+    let mut sql = format!(
+        "WITH RECURSIVE ancestors(id,depth) AS (
+            VALUES(?1,0) UNION ALL SELECT g.parent,a.depth+1 FROM ancestors a
+            JOIN repo_generations g ON g.id=a.id WHERE g.parent IS NOT NULL
+        ), matched AS (
+            SELECT d.id,v.path,d.identity,d.kind,d.byte_offset,d.byte_length,
+            bm25(repo_history_fts,{weights}) AS rank"
+    );
+    for (index, field) in SearchableField::ALL.into_iter().enumerate() {
+        let isolated = crate::lexical::isolated_weights(field);
+        let _ = write!(sql, ",bm25(repo_history_fts,{isolated}) AS field{index}");
+    }
+    let _ = write!(
+        sql,
+        ",c.position,v.generation,d.language,d.exact_kind,d.name,d.qualified_name,
+            d.start,d.end,d.line
+            FROM repo_history_fts
+            CROSS JOIN repo_history_documents d
+            CROSS JOIN repo_history_versions v
+            CROSS JOIN repo_commits c
+            WHERE repo_history_fts MATCH ?2 AND d.id=repo_history_fts.rowid
+            AND v.id=d.version AND (?3 IS NULL OR v.path=?3)
+            AND c.generation=v.generation AND c.scope={SCOPE}
+        ), newest AS MATERIALIZED (
+            SELECT * FROM (
+                SELECT *,row_number() OVER (PARTITION BY identity ORDER BY position DESC) AS ordinal
+                FROM matched
+            ) WHERE ordinal=1
+        ), served AS MATERIALIZED (
+            SELECT path,lexical FROM (
+                SELECT p.path,p.lexical,
+                    row_number() OVER (PARTITION BY p.path ORDER BY a.depth) AS nearest
+                FROM (SELECT DISTINCT path FROM newest) n
+                JOIN repo_paths p ON p.path=n.path
+                JOIN ancestors a ON a.id=p.generation
+            ) WHERE nearest=1 AND lexical IS NOT NULL
+        ), kept AS MATERIALIZED (
+            SELECT n.* FROM newest n WHERE NOT EXISTS(
+                SELECT 1 FROM served s
+                JOIN repo_lexical_documents c ON c.projection=s.lexical AND c.identity=n.identity
+                WHERE s.path=n.path)
+            ORDER BY n.rank,n.identity LIMIT ?4
+        ), written AS MATERIALIZED (
+            SELECT k.identity,w.position,EXISTS(
+                SELECT 1 FROM repo_history_versions v
+                JOIN repo_history_documents d ON d.version=v.id
+                WHERE v.generation=p.generation AND v.path=p.path AND d.identity=k.identity
+            ) AS holds
+            FROM kept k
+            JOIN repo_paths p ON p.path=k.path
+            JOIN repo_commits w ON w.generation=p.generation
+            WHERE w.scope={SCOPE} AND w.position>k.position
+        )
+        SELECT k.*,(
+            SELECT min(r.position) FROM written r WHERE r.identity=k.identity
+            AND r.position>coalesce((
+                SELECT max(h.position) FROM written h WHERE h.identity=k.identity AND h.holds
+            ),k.position)
+        ) AS replaced
+        FROM kept k ORDER BY k.rank,k.identity"
+    );
+    sql
+}
+
+impl RepositoryRead {
+    /// Ranks symbol rows that retained commit generations hold and this snapshot does not
+    /// serve, best first, at most `limit` of them.
+    ///
+    /// Matching rows group by identity, and the row of the newest generation that
+    /// published one stands for the group. An identity this snapshot serves is left out.
+    /// Each answer names the newest retained commit whose tree still held the
+    /// declaration, whether or not that version matches the query. The grouping, the limit
+    /// and the last revision run in the store, so a search reads at most `limit` rows out
+    /// of it.
+    ///
+    /// # Errors
+    /// Returns an error for an unreadable index or invalid full-text expression.
+    pub fn search_history(
+        &self,
+        query: &ParsedQuery,
+        phase: QueryPhase,
+        path: Option<&ProjectPath>,
+        limit: u32,
+    ) -> Result<Vec<HistoryMatch>, RiftError> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = HISTORY_QUERY.get_or_init(history_query);
+        let rows = self.read("search retained history rows", |db| {
+            let mut stmt = db.prepare_cached(sql)?;
+            let kept = stmt
+                .query_map(
+                    params![
+                        self.generation(),
+                        query.render(phase),
+                        path.map(ProjectPath::as_str),
+                        i64::from(limit)
+                    ],
+                    |row| {
+                        let mut fields = FieldSet::EMPTY;
+                        for (index, field) in SearchableField::ALL.into_iter().enumerate() {
+                            if row.get::<_, f64>(7 + index)? != 0.0 {
+                                fields = fields.with(field);
+                            }
+                        }
+                        let column = 7 + SearchableField::ALL.len();
+                        let replaced = row.as_ref().column_count() - 1;
+                        Ok((
+                            Hit {
+                                record: metadata(row)?,
+                                rank: row.get(6)?,
+                                fields,
+                                members: 0,
+                            },
+                            row.get::<_, Option<i64>>(replaced)?,
+                            row.get::<_, i64>(column + 1)?,
+                            stored_declaration(row, column + 2)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if kept.is_empty() {
+                return Ok(Vec::new());
+            }
+            // Retained commits by position, read once for the rows that are returned.
+            let retained = db
+                .prepare_cached(&format!(
+                    "SELECT position,oid FROM repo_commits WHERE scope={SCOPE} ORDER BY position"
+                ))?
+                .query_map([self.generation()], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+            kept.into_iter()
+                .map(|(hit, replaced, generation, declaration)| {
+                    let before = retained
+                        .partition_point(|(held, _)| replaced.is_none_or(|next| *held < next));
+                    let commit = before
+                        .checked_sub(1)
+                        .and_then(|last| retained.get(last))
+                        .map(|(_, commit)| commit.clone())
+                        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                    Ok((hit, commit, generation, declaration))
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        rows.into_iter()
+            .map(|(hit, commit, generation, declaration)| {
+                Ok(HistoryMatch {
+                    lexical: repository_lexical_match(&hit.record, hit.rank, hit.fields)?,
+                    commit,
+                    generation,
+                    declaration,
+                })
+            })
+            .collect()
+    }
+
+    /// Reads the text of the declaration `matched` names out of the file version that
+    /// holds it. Only the declaration's bytes leave the store. `None` when the version is
+    /// gone or the bytes are not text.
+    ///
+    /// # Errors
+    /// Returns an error for an unreadable index.
+    pub fn history_text(&self, matched: &HistoryMatch) -> Result<Option<String>, RiftError> {
+        use rusqlite::OptionalExtension as _;
+        let range = matched.declaration().range();
+        let offset = |value: u64| i64::try_from(value).map_err(|_| rusqlite::Error::InvalidQuery);
+        let bytes = self.read("read history declaration text", |db| {
+            db.prepare_cached(
+                "SELECT substr(CAST(s.bytes AS BLOB),?3+1,?4-?3) FROM repo_paths p
+                 JOIN repo_payloads s ON s.digest=p.source
+                 WHERE p.generation=?1 AND p.path=?2",
+            )?
+            .query_row(
+                params![
+                    matched.generation(),
+                    matched.lexical().path().as_str(),
+                    offset(range.start)?,
+                    offset(range.end)?
+                ],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+        })?;
+        Ok(bytes.and_then(|bytes| String::from_utf8(bytes).ok()))
+    }
+}
+
+/// The declaration facts a history row stores from column `first` on.
+fn stored_declaration(
+    row: &rusqlite::Row<'_>,
+    first: usize,
+) -> rusqlite::Result<HistoryDeclaration> {
+    let language: String = row.get(first)?;
+    let language = rift_core::Language::from_identity_segment(&language).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            first,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })?;
+    let offset = |column: usize| {
+        u64::try_from(row.get::<_, i64>(column)?).map_err(|_| rusqlite::Error::InvalidQuery)
+    };
+    Ok(HistoryDeclaration {
+        language,
+        exact_kind: rift_core::ExactKind(row.get(first + 1)?),
+        name: row.get(first + 2)?,
+        qualified_name: row.get(first + 3)?,
+        range: offset(first + 4)?..offset(first + 5)?,
+        line: offset(first + 6)?,
+    })
 }
 
 fn count_row(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {

@@ -340,8 +340,6 @@ impl RepositoryContent {
     }
 }
 
-/// Whether rows of another analyzer revision remain: syntax facts it saved, or a generation
-/// whose scope `analyzer` did not register.
 /// Creates the store's tables and indexes where they are missing.
 fn create_schema(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
@@ -355,21 +353,25 @@ fn create_schema(db: &Connection) -> rusqlite::Result<()> {
     crate::repository_generation::initialize(db)
 }
 
-/// Every schema object `db` holds, by type and name.
-fn schema_objects(db: &Connection) -> rusqlite::Result<BTreeSet<(String, String)>> {
-    db.prepare("SELECT type, name FROM sqlite_schema")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+/// Every schema object `db` holds, by type, name and the statement `SQLite` stored for it.
+fn schema_objects(db: &Connection) -> rusqlite::Result<BTreeSet<(String, String, Option<String>)>> {
+    db.prepare("SELECT type, name, sql FROM sqlite_schema")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect()
 }
 
-/// Whether `db` holds every object [`create_schema`] makes: the objects an in-memory
-/// database holds after it, read from `db` without a write.
+/// Whether `db` holds every object [`create_schema`] makes, each with the statement it is
+/// made by: the objects an in-memory database holds after it, read from `db` without a
+/// write. An object of an earlier layout differs in its statement, so the open takes the
+/// write turn and [`create_schema`] drops and rebuilds that layout.
 fn holds_schema(db: &Connection) -> rusqlite::Result<bool> {
     let expected = Connection::open_in_memory()?;
     create_schema(&expected)?;
     Ok(schema_objects(&expected)?.is_subset(&schema_objects(db)?))
 }
 
+/// Whether rows of another analyzer revision remain: syntax facts it saved, or a generation
+/// whose scope `analyzer` did not register.
 fn foreign_rows(db: &Connection, analyzer: &AnalyzerDigest) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM source_syntax WHERE analyzer<?1)

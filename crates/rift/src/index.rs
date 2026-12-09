@@ -1466,10 +1466,18 @@ fn warn(output: &Output, warnings: &[SyncWarning]) {
 const WARNED_PATHS_MAX: usize = 5;
 
 /// The lines of `warnings`: per kind, a count, up to [`WARNED_PATHS_MAX`] paths and a count
-/// of the rest, then the kind's hint.
+/// of the rest, then the kind's hint. A history warning with no paths is a fill that
+/// stopped before it ended, so its line names no count.
 fn warning_lines(warnings: &[SyncWarning]) -> Vec<StatusLine> {
     let mut lines = Vec::new();
     for warning in warnings {
+        if warning.kind == SyncWarningKind::HistoryUnfilled && warning.paths.is_empty() {
+            lines.push(
+                StatusLine::new(Glyph::Warn).value("retained revisions left out of history search"),
+            );
+            lines.push(StatusLine::new(Glyph::Hint).text(warning.kind.hint()));
+            continue;
+        }
         let count = u64::try_from(warning.paths.len()).unwrap_or(u64::MAX);
         let (one, many) = match warning.kind {
             SyncWarningKind::LeftOut => {
@@ -1478,6 +1486,10 @@ fn warning_lines(warnings: &[SyncWarning]) -> Vec<StatusLine> {
             SyncWarningKind::HeldUnparsed => (
                 "file held unparsed in the index",
                 "files held unparsed in the index",
+            ),
+            SyncWarningKind::HistoryUnfilled => (
+                "retained revision file left out of history search",
+                "retained revision files left out of history search",
             ),
             SyncWarningKind::Chunked => (
                 "file past search.text.max_chunk, indexed in chunks",
@@ -2054,6 +2066,34 @@ mod tests {
             .iter()
             .map(|line| line.render(style))
             .collect()
+    }
+
+    /// A history warning names its files, and one with no files says the fill stopped
+    /// short without a count. Both give the same hint.
+    #[test]
+    fn history_warnings_name_their_files_or_the_stopped_fill() {
+        use rift_protocol::lock::{SyncWarning, SyncWarningKind};
+
+        let style = OutputStyle::plain();
+        let lines = |paths: Vec<String>| {
+            super::warning_lines(&[SyncWarning {
+                kind: SyncWarningKind::HistoryUnfilled,
+                paths,
+            }])
+            .iter()
+            .map(|line| line.render(style))
+            .collect::<Vec<_>>()
+        };
+        let hint = SyncWarningKind::HistoryUnfilled.hint();
+        let named = lines(vec!["src/lib.rs".to_owned()]);
+        assert_eq!(named.len(), 3, "{named:?}");
+        assert!(named[0].ends_with("1 retained revision file left out of history search"));
+        assert!(named[1].ends_with("src/lib.rs"));
+        assert!(named[2].ends_with(hint));
+        let stopped = lines(Vec::new());
+        assert_eq!(stopped.len(), 2, "{stopped:?}");
+        assert!(stopped[0].ends_with("retained revisions left out of history search"));
+        assert!(stopped[1].ends_with(hint));
     }
 
     #[test]

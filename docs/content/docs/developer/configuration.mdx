@@ -1390,6 +1390,7 @@ The rankings are combined by reciprocal-rank fusion: a result scores as the weig
 [search.ranking]
 identifier_weight = 0.35
 lexical_weight = 0.35
+history_weight = 0.35
 ```
 
 - each weight is that ranking's share of a fused score, 0.0 to 1.0. They don't have to sum
@@ -1398,6 +1399,7 @@ lexical_weight = 0.35
 - `identifier_weight` weighs identifier matching, which ranks the identifiers a query
   carried against the indexed declaration and qualified names. A question naming a
   declaration in prose reaches it through this ranking
+- `history_weight` weighs history matches; set it to `0.0` to exclude them from search results
 - `lexical_weight` weighs the full-text ranking over declaration names, signatures, and
   attached documentation, and over the text of every indexed file
 

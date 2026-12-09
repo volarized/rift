@@ -3,35 +3,68 @@
 mod pattern;
 mod search;
 
-use crate::lexical::LexicalDocumentRecord;
+pub use search::{HistoryDeclaration, HistoryMatch};
+
+use crate::lexical::{LexicalDocumentRecord, RepositoryLexicalRecord};
 use rusqlite::{CachedStatement, Connection, Transaction, params};
 
-pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(&format!(
-        "CREATE TABLE IF NOT EXISTS repo_lexical_ready(
+/// The statements that create the lexical projection tables, in order.
+pub(crate) fn layout() -> [String; 10] {
+    [
+        "CREATE TABLE repo_lexical_ready(
             generation INTEGER PRIMARY KEY REFERENCES repo_generations ON DELETE CASCADE
-        );
-        CREATE TABLE IF NOT EXISTS repo_lexical_projections(
+        )"
+        .to_owned(),
+        "CREATE TABLE repo_lexical_projections(
             id INTEGER PRIMARY KEY, path TEXT NOT NULL, documents INTEGER NOT NULL,
             tokens INTEGER NOT NULL, file_rows INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS repo_lexical_documents(
+        )"
+        .to_owned(),
+        "CREATE TABLE repo_lexical_documents(
             id INTEGER PRIMARY KEY, projection INTEGER NOT NULL, identity TEXT NOT NULL,
             kind TEXT NOT NULL, byte_offset INTEGER, byte_length INTEGER NOT NULL,
             tokens INTEGER NOT NULL, UNIQUE(projection,identity)
-        );
-        CREATE VIRTUAL TABLE IF NOT EXISTS repo_lexical_fts USING fts5(
+        )"
+        .to_owned(),
+        format!(
+            "CREATE VIRTUAL TABLE repo_lexical_fts USING fts5(
             name,qualified_name,identifier_terms,signature,documentation,file_content,
             content='', contentless_delete=1, tokenize='{}'
-        );
-        CREATE VIRTUAL TABLE IF NOT EXISTS repo_lexical_trigram USING fts5(
+        )",
+            rift_ranking::CORPUS_TOKENIZER
+        ),
+        format!(
+            "CREATE VIRTUAL TABLE repo_lexical_trigram USING fts5(
             file_content,content='',contentless_delete=1,detail=none,tokenize='{}'
-        );
-        CREATE VIRTUAL TABLE IF NOT EXISTS repo_lexical_words
-            USING fts5vocab(repo_lexical_fts,'instance');",
-        rift_ranking::CORPUS_TOKENIZER,
-        rift_ranking::TRIGRAM_TOKENIZER
-    ))
+        )",
+            rift_ranking::TRIGRAM_TOKENIZER
+        ),
+        "CREATE VIRTUAL TABLE repo_lexical_words USING fts5vocab(repo_lexical_fts,'instance')"
+            .to_owned(),
+        // History rows live apart from the rows of served trees. The tables above then
+        // hold current rows only, and their counts and scores never see history.
+        "CREATE TABLE repo_history_versions(
+            id INTEGER PRIMARY KEY, generation INTEGER NOT NULL, path TEXT NOT NULL,
+            UNIQUE(generation,path)
+        )"
+        .to_owned(),
+        "CREATE TABLE repo_history_documents(
+            id INTEGER PRIMARY KEY, version INTEGER NOT NULL, identity TEXT NOT NULL,
+            kind TEXT NOT NULL, byte_offset INTEGER, byte_length INTEGER NOT NULL,
+            language TEXT NOT NULL, exact_kind TEXT NOT NULL, name TEXT NOT NULL,
+            qualified_name TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
+            line INTEGER NOT NULL
+        )"
+        .to_owned(),
+        "CREATE INDEX repo_history_documents_version ON repo_history_documents(version)".to_owned(),
+        format!(
+            "CREATE VIRTUAL TABLE repo_history_fts USING fts5(
+            name,qualified_name,identifier_terms,signature,documentation,file_content,
+            content='', contentless_delete=1, tokenize='{}'
+        )",
+            rift_ranking::CORPUS_TOKENIZER
+        ),
+    ]
 }
 
 /// Marks a generation's projections ready once its publication transaction staged them.
@@ -41,6 +74,10 @@ pub(crate) fn mark_ready(tx: &Transaction<'_>, generation: i64) -> rusqlite::Res
         [generation],
     )?;
     Ok(())
+}
+
+fn stored_offset(offset: u64) -> rusqlite::Result<i64> {
+    i64::try_from(offset).map_err(|_| rusqlite::Error::InvalidQuery)
 }
 
 fn invalid_path() -> rusqlite::Error {
@@ -139,6 +176,83 @@ impl<'db> ProjectionWriter<'db> {
     }
 }
 
+/// Writes the symbol rows of one retained file version. The rows hold what a history hit
+/// shows, so a search reads no file to answer one.
+pub(crate) struct HistoryWriter<'db> {
+    db: &'db Connection,
+    version: CachedStatement<'db>,
+    document: CachedStatement<'db>,
+    words: CachedStatement<'db>,
+}
+
+impl<'db> HistoryWriter<'db> {
+    pub(crate) fn new(db: &'db Connection) -> rusqlite::Result<Self> {
+        Ok(Self {
+            db,
+            version: db.prepare_cached(
+                "INSERT OR IGNORE INTO repo_history_versions(generation,path) VALUES(?1,?2)",
+            )?,
+            document: db.prepare_cached(
+                "INSERT INTO repo_history_documents(version,identity,kind,byte_offset,byte_length,
+                 language,exact_kind,name,qualified_name,start,end,line)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            )?,
+            words: db.prepare_cached(
+                "INSERT INTO repo_history_fts(rowid,name,qualified_name,identifier_terms,signature,documentation)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+            )?,
+        })
+    }
+
+    /// Stages the symbol rows among the encoded records of `path` as `generation` holds
+    /// it. Answers false, and writes nothing, when the version already holds its rows.
+    pub(crate) fn stage(
+        &mut self,
+        generation: i64,
+        path: &str,
+        payload: &[u8],
+    ) -> rusqlite::Result<bool> {
+        if self.version.execute(params![generation, path])? == 0 {
+            return Ok(false);
+        }
+        let version = self.db.last_insert_rowid();
+        let records: Vec<RepositoryLexicalRecord> =
+            serde_json::from_slice(payload).map_err(invalid_payload)?;
+        for row in &records {
+            let rec = &row.record;
+            if rec.path != path {
+                return Err(invalid_path());
+            }
+            let Some(declaration) = &row.declaration else {
+                continue;
+            };
+            self.document.execute(params![
+                version,
+                rec.identity,
+                rec.kind,
+                rec.byte_offset,
+                rec.byte_length,
+                declaration.language.identity_segment(),
+                declaration.exact_kind.0.as_str(),
+                rec.name.as_deref().unwrap_or_default(),
+                rec.qualified_name.as_deref().unwrap_or_default(),
+                stored_offset(declaration.start)?,
+                stored_offset(declaration.end)?,
+                stored_offset(declaration.line)?
+            ])?;
+            self.words.execute(params![
+                self.db.last_insert_rowid(),
+                rec.name,
+                rec.qualified_name,
+                rec.identifier_terms,
+                rec.signature,
+                rec.documentation
+            ])?;
+        }
+        Ok(true)
+    }
+}
+
 // FTS5's documented %_docsize record contains one SQLite varint per indexed column.
 // Column token counts fit an unsigned 32-bit integer under SQLite's text length limit.
 fn column_tokens(bytes: &[u8]) -> rusqlite::Result<i64> {
@@ -165,6 +279,7 @@ fn column_tokens(bytes: &[u8]) -> rusqlite::Result<i64> {
 }
 
 /// Deletes projections no generation path references, with their documents and postings.
+/// History rows go with the retained commit that held them.
 pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "DELETE FROM repo_lexical_projections WHERE id NOT IN
@@ -177,17 +292,29 @@ pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()>
                 (SELECT 1 FROM repo_lexical_projections p WHERE p.id=d.projection));
         DELETE FROM repo_lexical_documents WHERE NOT EXISTS
             (SELECT 1 FROM repo_lexical_projections p
-             WHERE p.id=repo_lexical_documents.projection);",
+             WHERE p.id=repo_lexical_documents.projection);
+        DELETE FROM repo_history_versions WHERE generation NOT IN
+            (SELECT generation FROM repo_commits);
+        DELETE FROM repo_history_fts WHERE rowid IN (
+            SELECT id FROM repo_history_documents d WHERE NOT EXISTS
+                (SELECT 1 FROM repo_history_versions v WHERE v.id=d.version));
+        DELETE FROM repo_history_documents WHERE NOT EXISTS
+            (SELECT 1 FROM repo_history_versions v
+             WHERE v.id=repo_history_documents.version);",
     )
 }
 
-/// Merges the segments of both full-text indexes.
+/// Merges the segments of the full-text indexes.
 pub(crate) fn optimize(
     tx: &Transaction<'_>,
     progress: &dyn Fn(rift_protocol::lock::IndexCompactStep),
 ) -> rusqlite::Result<()> {
     use rift_protocol::lock::IndexCompactStep;
-    let tables = ["repo_lexical_fts", "repo_lexical_trigram"];
+    let tables = [
+        "repo_lexical_fts",
+        "repo_lexical_trigram",
+        "repo_history_fts",
+    ];
     progress(IndexCompactStep::Tables {
         done: 0,
         total: tables.len(),

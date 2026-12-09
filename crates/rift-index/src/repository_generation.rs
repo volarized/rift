@@ -16,6 +16,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use sha2::{Digest as _, Sha256};
 
 use crate::repository_content::{RepositoryContent, storage_error};
+pub use crate::repository_lexical::{HistoryDeclaration, HistoryMatch};
 pub use pinned::RepositoryRead;
 pub(crate) use schema::{compact, initialize, release_unreferenced, retire};
 
@@ -86,6 +87,32 @@ impl<'a> GenerationFile<'a> {
             semantic: None,
         }
     }
+}
+
+/// One committed file version a retained commit holds with no lexical rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryGap {
+    /// Path of the version.
+    pub path: ProjectPath,
+    /// Committed text.
+    pub source: String,
+    /// The key the commit recorded for `source`.
+    pub source_digest: FileDigest,
+    /// Executable state in the commit.
+    pub executable: bool,
+}
+
+/// One committed file version of a retained commit that holds no lexical rows yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfilledVersion {
+    /// The retained commit's generation.
+    pub generation: i64,
+    /// Path of the version.
+    pub path: String,
+    /// The key the commit recorded for the version's text.
+    pub source: FileDigest,
+    /// Byte length of the version's text.
+    pub bytes: usize,
 }
 
 /// Bytes restored for one path in one generation.
@@ -344,6 +371,21 @@ impl RepositoryView {
     pub fn commit(&self, oid: &str) -> Result<Option<GenerationHead>, RiftError> {
         self.read("read commit generation", |connection| {
             self.committed(connection, oid)
+        })
+    }
+
+    /// The first-parent position of a retained commit of this scope.
+    ///
+    /// # Errors
+    /// Returns a storage error if the commit cannot be read.
+    pub fn commit_position(&self, oid: &str) -> Result<Option<i64>, RiftError> {
+        self.read("read commit position", |db| {
+            db.query_row(
+                "SELECT position FROM repo_commits WHERE scope=?1 AND oid=?2",
+                params![self.scope, oid],
+                |row| row.get(0),
+            )
+            .optional()
         })
     }
 

@@ -416,15 +416,19 @@ fn lexical_index_limits(search: &SearchConfiguration) -> LexicalIndexLimits {
     )
 }
 
-/// The shares the two ranking inputs fuse under, as `[search.ranking]` set them.
+/// The shares the ranking inputs fuse under, as `[search.ranking]` set them.
 ///
-/// Acceptance already refused a share outside its range or a pair of zeroes,
+/// Acceptance already refused a share outside its range or an all-zero set,
 /// so the refusal arm here is a programmer invariant rather
 /// than an operating failure.
 fn ranking_weights(search: &SearchConfiguration) -> RankingWeights {
     let ranking = &search.ranking;
-    RankingWeights::new(ranking.identifier_weight, ranking.lexical_weight)
-        .unwrap_or_else(|error| unreachable!("accepted ranking shares must fuse: error={error}"))
+    RankingWeights::new(
+        ranking.identifier_weight,
+        ranking.lexical_weight,
+        ranking.history_weight,
+    )
+    .unwrap_or_else(|error| unreachable!("accepted ranking shares must fuse: error={error}"))
 }
 
 /// Attaches the search tier to the process's index database.
@@ -1184,6 +1188,21 @@ fn bounded_detail(mut detail: String, bytes_max: usize) -> String {
     detail
 }
 
+/// Whether one search request reads the rows retained revisions hold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HistoryRead {
+    /// The request reads retained revisions after the served tree.
+    Kept,
+    /// The request reads the served tree alone.
+    Skipped,
+}
+
+impl HistoryRead {
+    const fn of(kept: bool) -> Self {
+        if kept { Self::Kept } else { Self::Skipped }
+    }
+}
+
 /// What the search store answered for both query phases of one request.
 #[derive(Debug)]
 struct PhasedRanking {
@@ -1193,7 +1212,16 @@ struct PhasedRanking {
     /// The document frequencies a body match scores declarations with, read beside the
     /// ranking; absent for a query carrying no term.
     file_rows: Option<FileRowFrequencies>,
+    /// Rows retained revisions hold and the served tree does not, when the request read
+    /// some. Boxed, so an answer with none stays small.
+    history: Option<Box<HistoryRows>>,
 }
+
+/// History rows, best first, and the snapshot they were read in.
+type HistoryRows = (
+    Vec<rift_index::repository_generation::HistoryMatch>,
+    RepositoryRead,
+);
 
 /// The ranking one search request merges, and what the search index's own state adds to
 /// that answer's warnings.
@@ -1261,9 +1289,13 @@ fn ranking_of(
                 .map(lexical_truncated)
                 .into_iter()
                 .collect();
+            let answer = StoreAnswer::new(phased.precise, phased.broad, weights)
+                .with_file_rows(phased.file_rows);
             Some(SearchRanking {
-                answer: StoreAnswer::new(phased.precise, phased.broad, weights)
-                    .with_file_rows(phased.file_rows),
+                answer: match phased.history {
+                    Some(history) => answer.with_history(history.0, history.1),
+                    None => answer,
+                },
                 warnings,
                 lexical_commit_pending: false,
             })
@@ -3060,19 +3092,29 @@ impl RiftMcp {
             .repository_read(published)
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
+        // Retained revisions answer the served project alone, for the served tree alone, and
+        // only while their share is positive.
+        let history = HistoryRead::of(
+            params.scope == SearchScope::Local
+                && params.revision.is_none()
+                && self
+                    .ranking_weights
+                    .share(rift_ranking::RankingInputKind::History)
+                    > 0.0,
+        );
         let stored = rift_tracing::traced!(
             component = "search",
             operation = "search.store",
             async move {
                 rift_tracing::debug!("search store read started");
                 self.store_answer(tree_revision, || {
-                    self.read_store(
+                    Box::pin(self.read_store(
                         index,
                         tree_revision,
                         &parsed,
-                        path.as_ref(),
+                        (path.as_ref(), history),
                         generation.as_ref(),
-                    )
+                    ))
                 })
                 .await
             }
@@ -3199,6 +3241,54 @@ impl RiftMcp {
         index: &SearchIndex,
         tree_revision: &str,
         query: &ParsedQuery,
+        (path, history): (Option<&rift_core::ProjectPath>, HistoryRead),
+        generation: Option<&RepositoryRead>,
+    ) -> Result<RevisionScoped<PhasedRanking>, StoreReadFailure> {
+        // History rows are read on a second connection of the same generation, at the same
+        // time as the current reads. Both run on the one blocking executor, so no reader
+        // is added.
+        let history = async {
+            let (HistoryRead::Kept, Some(view)) = (history, generation.cloned()) else {
+                return Ok(None);
+            };
+            let asked = query.clone();
+            let path = path.cloned();
+            let limit = self.fetch_limit().min(index.lexical_limits().matches_max());
+            self.blocking
+                .run("repository history query", move || {
+                    let Some(snapshot) = view.second()? else {
+                        return Ok(None);
+                    };
+                    let rows = snapshot.search_history(
+                        &asked,
+                        QueryPhase::Precise,
+                        path.as_ref(),
+                        limit,
+                    )?;
+                    // The snapshot stays open only while a hit may still read its text.
+                    Ok((!rows.is_empty()).then(|| Box::new((rows, snapshot))))
+                })
+                .await
+                .map_err(StoreReadFailure::from)
+        };
+        let current = self.read_current(index, tree_revision, query, path, generation);
+        let (current, history) = tokio::join!(Box::pin(current), Box::pin(history));
+        Ok(match current? {
+            RevisionScoped::Matched(mut phased) => {
+                phased.history = history?;
+                RevisionScoped::Matched(phased)
+            }
+            other => other,
+        })
+    }
+
+    /// The served tree's answer in both query phases, and its file row frequencies. The
+    /// three reads share one connection and run one after another.
+    async fn read_current(
+        &self,
+        index: &SearchIndex,
+        tree_revision: &str,
+        query: &ParsedQuery,
         path: Option<&rift_core::ProjectPath>,
         generation: Option<&RepositoryRead>,
     ) -> Result<RevisionScoped<PhasedRanking>, StoreReadFailure> {
@@ -3255,6 +3345,7 @@ impl RiftMcp {
             precise: precise.into_inputs(),
             broad,
             file_rows,
+            history: None,
         }))
     }
 
@@ -6199,7 +6290,7 @@ done
     }
 
     /// Waits until one publication answers the current filesystem epoch without preparation.
-    async fn wait_for_complete_publication(server: &RiftMcp) -> TestResult {
+    pub(super) async fn wait_for_complete_publication(server: &RiftMcp) -> TestResult {
         if tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let changed = server.validation.changed.notified();
@@ -9435,6 +9526,203 @@ done
         Ok(())
     }
 
+    /// One search over the served server, as `params` names it.
+    async fn searched(server: &RiftMcp, params: serde_json::Value) -> TestResult<SearchResult> {
+        let params: SearchParams = serde_json::from_value(params)?;
+        Ok(tokio::time::timeout(
+            UNWAITED_READ_MAX,
+            server.answered_search(Parameters(params)),
+        )
+        .await
+        .map_err(|_| "a search waits on no fill")??
+        .0)
+    }
+
+    /// A served project whose second retained revision removed `beacon_vanished`, indexed with both
+    /// revisions retained, and the id of the first commit.
+    async fn removed_beacon_server(
+        root: &std::path::Path,
+    ) -> TestResult<(super::AssembledServer, String)> {
+        removed_file_server(root, "// kept\npub fn beacon_vanished() {}\n").await
+    }
+
+    /// A served project whose second retained revision removed `src/gone.rs`, first written
+    /// as `gone`, indexed with both revisions retained, and the id of the first commit.
+    pub(super) async fn removed_file_server(
+        root: &std::path::Path,
+        gone: &str,
+    ) -> TestResult<(super::AssembledServer, String)> {
+        rift_history::fixture::init(root);
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "pub fn beacon_current() {}\n")?;
+        fs::write(root.join("src/gone.rs"), gone)?;
+        super::hermetic_workspace(root, "")?;
+        rift_history::fixture::commit_all(root, "introduce beacons");
+        let base = rift_history::Repository::open(root)?
+            .resolve("HEAD")?
+            .commit_id();
+        fs::remove_file(root.join("src/gone.rs"))?;
+        rift_history::fixture::commit_all(root, "remove a beacon");
+        crate::index_management::sync(
+            root,
+            crate::identity::BuildCheckout::Unversioned,
+            crate::index_management::SyncMode::Initial,
+            2,
+            &|_| {},
+        )
+        .await?;
+        let assembled = RiftMcp::assemble_settled(
+            super::absolute_root(root)?,
+            WorkspaceIndexLimits::default(),
+            None,
+            crate::identity::BuildCheckout::Unversioned,
+            super::workspace_watcher,
+            LexicalLane::spawn,
+            None,
+        )
+        .await?;
+        Ok((assembled, base))
+    }
+
+    /// A declaration a later retained revision removed answers after every current hit, marked by
+    /// the retained revision that last held it, with the line and source of that commit's file.
+    #[tokio::test]
+    async fn a_removed_declaration_answers_after_current_hits_with_its_last_revision() -> TestResult
+    {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let (assembled, base) = removed_beacon_server(root).await?;
+        let server = assembled.supervised().await;
+        wait_for_complete_publication(&server).await?;
+        server.lexical_committed().await?;
+
+        let answer = searched(
+            &server,
+            json!({"query": "beacon", "target": "symbol", "include": {"source": true}}),
+        )
+        .await?;
+        let names = answer
+            .results
+            .iter()
+            .map(|hit| match &hit.hit {
+                rift_protocol::read::SearchHitTarget::Symbol { symbol } => symbol.name.as_str(),
+                _ => "",
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["beacon_current", "beacon_vanished"], "{answer:#?}");
+        let (current, removed) = (&answer.results[0], &answer.results[1]);
+        assert_eq!(current.last_revision, None);
+        assert_eq!(
+            removed.last_revision,
+            Some(rift_protocol::revision::Revision::commit(&base)?)
+        );
+        assert_eq!(
+            removed.matched_by,
+            [rift_protocol::read::MatchedField::History]
+        );
+        assert_eq!(
+            removed.path.as_ref().map(|path| path.0.as_str()),
+            Some("src/gone.rs")
+        );
+        assert_eq!(removed.line, Some(2));
+        assert_eq!(
+            removed.source.as_deref(),
+            Some("pub fn beacon_vanished() {}")
+        );
+
+        // A paths selector filters history rows by the path that held them.
+        let selected = searched(
+            &server,
+            json!({"query": "beacon", "target": "symbol", "paths": {"include": ["src/lib.rs"]}}),
+        )
+        .await?;
+        assert_eq!(selected.results.len(), 1, "{selected:#?}");
+        assert!(
+            selected
+                .results
+                .iter()
+                .all(|hit| hit.last_revision.is_none())
+        );
+
+        // A search at an exact revision reads that revision alone.
+        let head = rift_history::Repository::open(root)?
+            .resolve("HEAD")?
+            .commit_id();
+        let revision = rift_protocol::revision::Revision::commit(&head)?;
+        let exact = searched(
+            &server,
+            json!({"query": "beacon", "target": "symbol", "revision": revision}),
+        )
+        .await?;
+        assert!(!exact.results.is_empty(), "{exact:#?}");
+        assert!(exact.results.iter().all(|hit| hit.last_revision.is_none()));
+
+        // A query nothing kept matches answers the served tree as before.
+        let plain = searched(
+            &server,
+            json!({"query": "beacon_current", "target": "symbol"}),
+        )
+        .await?;
+        assert_eq!(plain.results.len(), 1, "{plain:#?}");
+        assert!(plain.results.iter().all(|hit| hit.last_revision.is_none()));
+        Ok(())
+    }
+
+    /// A current declaration only the broad phase matches still ranks before a history
+    /// hit the precise phase matches, and a path order puts history hits last.
+    #[tokio::test]
+    async fn history_hits_follow_broad_current_hits_and_every_path() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let (assembled, _) = removed_beacon_server(root).await?;
+        let server = assembled.supervised().await;
+        wait_for_complete_publication(&server).await?;
+        server.lexical_committed().await?;
+        let names = |answer: &SearchResult| {
+            answer
+                .results
+                .iter()
+                .map(|hit| match &hit.hit {
+                    rift_protocol::read::SearchHitTarget::Symbol { symbol } => {
+                        (symbol.name.clone(), hit.last_revision.is_some())
+                    }
+                    _ => (String::new(), hit.last_revision.is_some()),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Only the removed declaration holds both terms; the current one holds one.
+        let broad = searched(
+            &server,
+            json!({"query": "beacon vanished", "target": "symbol"}),
+        )
+        .await?;
+        assert_eq!(
+            names(&broad),
+            [
+                ("beacon_current".to_owned(), false),
+                ("beacon_vanished".to_owned(), true)
+            ],
+            "{broad:#?}"
+        );
+
+        // src/gone.rs sorts before src/lib.rs, yet the history hit stays last.
+        let by_path = searched(
+            &server,
+            json!({"query": "beacon", "target": "symbol", "order": "path"}),
+        )
+        .await?;
+        assert_eq!(
+            names(&by_path),
+            [
+                ("beacon_current".to_owned(), false),
+                ("beacon_vanished".to_owned(), true)
+            ],
+            "{by_path:#?}"
+        );
+        Ok(())
+    }
+
     /// One internal commit search for `beacon`.
     async fn beacon_commits(server: &RiftMcp) -> TestResult<SearchResult> {
         let params = serde_json::from_value(json!({"target": "commit", "query": "beacon"}))?;
@@ -11787,7 +12075,13 @@ done
         let (searched, commit) = server
             .store_answer(revision, || async {
                 let searched = server
-                    .read_store(index, revision, &query, None, None)
+                    .read_store(
+                        index,
+                        revision,
+                        &query,
+                        (None, super::HistoryRead::Skipped),
+                        None,
+                    )
                     .await?;
                 assert!(matches!(searched, RevisionScoped::NoRevision));
                 let landed = lane.landed();
@@ -13210,6 +13504,10 @@ done
             (weights.share(RankingInputKind::Lexical) - search.ranking.lexical_weight).abs()
                 < f64::EPSILON
         );
+        assert!(
+            (weights.share(RankingInputKind::History) - search.ranking.history_weight).abs()
+                < f64::EPSILON
+        );
     }
 
     /// The shares `[search.ranking]` ships, for the ranking cases that fuse a store
@@ -13231,6 +13529,7 @@ done
             broad: Vec::new(),
             lexical_truncated_at: None,
             file_rows: None,
+            history: None,
         }
     }
 
@@ -13768,14 +14067,14 @@ done
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
 
-        let wide = search_at_limit_after_population(&server, "helper", 50).await?;
+        let wide = Box::pin(search_at_limit_after_population(&server, "helper", 50)).await?;
         let pool_size = wide.results.len();
         assert!(
             pool_size >= 5,
             "the fixture must rank every declared helper: {wide:#?}"
         );
 
-        let narrow = search_at_limit_after_population(&server, "helper", 1).await?;
+        let narrow = Box::pin(search_at_limit_after_population(&server, "helper", 1)).await?;
         assert_eq!(
             usize::try_from(narrow.pagination.pages).unwrap_or(usize::MAX),
             pool_size,

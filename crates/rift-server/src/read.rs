@@ -1087,6 +1087,24 @@ impl ReadService {
             .seed_repository_syntax(visibility, commits_max, cache, progress)
     }
 
+    /// Derives lexical rows for retained commit file versions the served generation does
+    /// not serve.
+    ///
+    /// # Errors
+    /// Returns a storage, syntax or cancellation error.
+    pub fn fill_commit_history(
+        &self,
+        policy: &str,
+        derive: (usize, Option<&rayon::ThreadPool>),
+        cache: &WorkspaceContentCache,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<rift_index::HistoryFill, RiftError> {
+        match cache.repository_view(self.index.namespace(), policy)? {
+            Some(view) => self.index.fill_commit_history(&view, derive, cancelled),
+            None => Ok(rift_index::HistoryFill::default()),
+        }
+    }
+
     /// Publishes the complete captured source inventory in the shared repository index.
     ///
     /// # Errors

@@ -83,6 +83,7 @@ pub(crate) fn package_candidate_pool(
                 kind: RankingInputKind::Lexical,
                 order: project(captured.candidates.broad),
             }],
+            history: Vec::new(),
             warnings: captured.candidates.warnings,
         },
     }))
@@ -107,12 +108,14 @@ pub(crate) fn merge_candidate_pools(
     let mut payloads = BTreeMap::new();
     let mut precise = Vec::new();
     let mut broad = Vec::new();
+    let mut history = Vec::new();
     let mut warnings = Vec::new();
     for pool in pools {
         warnings.extend(pool.inputs.warnings.iter().cloned());
         for (inputs, destination) in [
             (&pool.inputs.precise, &mut precise),
             (&pool.inputs.broad, &mut broad),
+            (&pool.inputs.history, &mut history),
         ] {
             for input in inputs {
                 let mut order = Vec::with_capacity(input.order.len());
@@ -131,6 +134,13 @@ pub(crate) fn merge_candidate_pools(
     if ranked.len() < results_max {
         ranked.append_phase(
             fuse(&broad, weights, QueryPhase::Broad, results_max),
+            results_max,
+        );
+    }
+    // Rows only retained revisions hold take the slots both current phases left.
+    if ranked.len() < results_max && !history.is_empty() {
+        ranked.append_phase(
+            fuse(&history, weights, QueryPhase::Precise, results_max),
             results_max,
         );
     }
@@ -259,8 +269,9 @@ mod tests {
         .as_str()
         .to_owned();
         let pools = [pool("local", 0, Some(&id)), pool("extra", 0, Some(&id))];
-        let result = merge_candidate_pools(&params, &pools, RankingWeights::fixed(0.5, 0.5), 10)
-            .expect("combined pools");
+        let result =
+            merge_candidate_pools(&params, &pools, RankingWeights::fixed(0.5, 0.5, 0.0), 10)
+                .expect("combined pools");
         assert_eq!(result.results.len(), 2);
     }
 
@@ -271,8 +282,9 @@ mod tests {
         let first = pool("local", 0, None);
         let second = pool("local", 20, None);
         let pools = [first.clone(), first, second];
-        let result = merge_candidate_pools(&params, &pools, RankingWeights::fixed(0.5, 0.5), 10)
-            .expect("raw facts");
+        let result =
+            merge_candidate_pools(&params, &pools, RankingWeights::fixed(0.5, 0.5, 0.0), 10)
+                .expect("raw facts");
         assert_eq!(result.results.len(), 2);
         assert!(result.results.iter().all(|hit| matches!(&hit.hit, rift_protocol::read::SearchHitTarget::Symbol { symbol } if symbol.fqdn.is_none())));
     }
@@ -284,8 +296,9 @@ mod tests {
         let mut pool = pool("local", 0, None);
         pool.inputs.precise[0].order[0].hit.source =
             Some("\u{0001}".repeat(CANDIDATE_BYTES_MAX / 6));
-        let failure = merge_candidate_pools(&params, &[pool], RankingWeights::fixed(0.5, 0.5), 10)
-            .expect_err("escaped aggregate exceeds bound");
+        let failure =
+            merge_candidate_pools(&params, &[pool], RankingWeights::fixed(0.5, 0.5, 0.0), 10)
+                .expect_err("escaped aggregate exceeds bound");
         assert_eq!(
             failure.slug(),
             rift_error::errors::mcp::forward_failed::SLUG

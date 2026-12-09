@@ -1044,7 +1044,7 @@ fn search_request(
 
 /// The shares a merge fuses the project's own order and the global index's candidates
 /// under: equal parts for the two.
-const MERGE_WEIGHTS: RankingWeights = RankingWeights::fixed(0.5, 0.5);
+const MERGE_WEIGHTS: RankingWeights = RankingWeights::fixed(0.5, 0.5, 0.0);
 
 /// The declarations the global API named at one walk's package callee positions.
 #[derive(Debug, Default)]
@@ -1123,9 +1123,16 @@ pub(crate) fn merge_search(
         .and_then(|query| ParsedQuery::parse(query).ok());
     let mut payloads = std::collections::BTreeMap::new();
     let mut local_order = Vec::new();
+    let mut history_order = Vec::new();
     for hit in local.results.drain(..) {
         let identity = ranking_identity(&hit)?;
-        local_order.push(ranked_search_hit(
+        // A hit only retained revisions hold ranks after every current hit of both sides.
+        let order = if hit.last_revision.is_some() {
+            &mut history_order
+        } else {
+            &mut local_order
+        };
+        order.push(ranked_search_hit(
             identity.clone(),
             FieldSet::of(SearchableField::Name),
             parsed.as_ref(),
@@ -1170,6 +1177,16 @@ pub(crate) fn merge_search(
         let broad_input = RankingInput::new(RankingInputKind::Lexical, broad);
         let broad_ranked = fuse(&[broad_input], MERGE_WEIGHTS, QueryPhase::Broad, keep_max);
         ranked.append_phase(broad_ranked, keep_max);
+    }
+    if ranked.len() < keep_max && !history_order.is_empty() {
+        let history_input = RankingInput::new(RankingInputKind::Identifier, history_order);
+        let history_ranked = fuse(
+            &[history_input],
+            MERGE_WEIGHTS,
+            QueryPhase::Precise,
+            keep_max,
+        );
+        ranked.append_phase(history_ranked, keep_max);
     }
     let include_score = params.include.score;
     let mut ordered = ranked
@@ -1383,19 +1400,24 @@ fn unit_identity(
 }
 
 pub(crate) fn order_search_hits(hits: &mut [SearchHit], order: ResultOrder) {
+    // A hit only retained revisions hold follows every current hit in each order.
+    let history = |left: &SearchHit, right: &SearchHit| {
+        left.last_revision
+            .is_some()
+            .cmp(&right.last_revision.is_some())
+    };
     match order {
-        ResultOrder::Relevance => {}
+        ResultOrder::Relevance => hits.sort_by(history),
         ResultOrder::Path => hits.sort_by(|left, right| {
-            left.path
-                .is_none()
-                .cmp(&right.path.is_none())
+            history(left, right)
+                .then_with(|| left.path.is_none().cmp(&right.path.is_none()))
                 .then_with(|| left.path.cmp(&right.path))
                 .then_with(|| left.unit.cmp(&right.unit))
                 .then_with(|| search_hit_key(left).cmp(search_hit_key(right)))
         }),
-        ResultOrder::Identity => {
-            hits.sort_by(|left, right| search_hit_key(left).cmp(search_hit_key(right)));
-        }
+        ResultOrder::Identity => hits.sort_by(|left, right| {
+            history(left, right).then_with(|| search_hit_key(left).cmp(search_hit_key(right)))
+        }),
     }
 }
 

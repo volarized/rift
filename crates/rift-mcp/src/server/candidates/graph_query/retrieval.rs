@@ -16,9 +16,12 @@ impl RiftMcp {
         selection: &RetrievalSelection,
         limits: rift_search::sparql::GraphLimits,
     ) -> Result<Result<Box<SearchResult>, SearchUnavailable>, ToolFailure> {
-        collect_retrieval(selection.request.clone(), limits, read_failure, |request| {
-            self.graph_search(request)
-        })
+        Box::pin(collect_retrieval(
+            selection.request.clone(),
+            limits,
+            read_failure,
+            |request| self.graph_search(request),
+        ))
         .await
     }
 }

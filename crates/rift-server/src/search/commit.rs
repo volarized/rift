@@ -226,6 +226,7 @@ pub(super) fn commit_hit(reads: &StoreReads, id: &str) -> Result<Option<SearchHi
         traversal_path: None,
         distance: None,
         change: None,
+        last_revision: None,
     }))
 }
 

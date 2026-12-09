@@ -4,6 +4,7 @@
 
 use rift_protocol::documentation::DocumentationHit;
 use rift_protocol::read::{ProjectPath, SourceUnitId, Symbol, SymbolFqdn, TextRange};
+use rift_protocol::revision::Revision;
 use rift_protocol::search::{
     CommitHit, GraphHop, MatchedField, SearchHit, SearchHitTarget, SymbolChange,
 };
@@ -20,6 +21,8 @@ use crate::output::text::{TextError, TextWriter};
 const MESSAGE_TRUNCATED: &str = "message truncated";
 /// Heading of a documentation hit whose block has none.
 const DOCUMENTATION_HEADING: &str = "documentation";
+/// Label of the newest retained revision that held a hit the served tree no longer holds.
+const LAST_REVISION: &str = "last revision";
 /// Levels that indent a path under `paths:`.
 const PATH_INDENT: usize = 1;
 
@@ -34,6 +37,7 @@ struct HitView<'a> {
     unit: Option<&'a SourceUnitId>,
     traversal_path: Option<&'a [GraphHop]>,
     change: Option<&'a SymbolChange>,
+    last_revision: Option<&'a Revision>,
 }
 
 /// Splits a hit into its target and the fields every target shares.
@@ -50,6 +54,7 @@ fn split(hit: &SearchHit) -> (&SearchHitTarget, HitView<'_>) {
         traversal_path,
         distance: _,
         change,
+        last_revision,
     } = hit;
     let view = HitView {
         score: *score,
@@ -61,6 +66,7 @@ fn split(hit: &SearchHit) -> (&SearchHitTarget, HitView<'_>) {
         unit: unit.as_ref(),
         traversal_path: traversal_path.as_deref(),
         change: change.as_ref(),
+        last_revision: last_revision.as_ref(),
     };
     (target, view)
 }
@@ -202,11 +208,24 @@ fn symbol_hit(
     }
     lines.line(0, described.summary.unwrap_or_default())?;
     change_line(lines, view)?;
+    last_revision_line(lines, view)?;
     match view.source {
         Some(source) => {
             lines.blank()?;
             lines.verbatim(0, source)
         }
+        None => Ok(()),
+    }
+}
+
+/// Writes the last revision of a hit the served tree no longer holds: the newest kept
+/// commit whose tree held it.
+fn last_revision_line(lines: &mut Lines<'_>, view: &HitView<'_>) -> Result<(), TextError> {
+    match view.last_revision {
+        Some(revision) => match revision.git_revision() {
+            Some(commit) => lines.line(0, &format!("{LAST_REVISION} {}", cut_hash(&commit.0))),
+            None => lines.line(0, &format!("{LAST_REVISION} {revision}")),
+        },
         None => Ok(()),
     }
 }

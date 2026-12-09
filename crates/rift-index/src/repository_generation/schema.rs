@@ -1,52 +1,87 @@
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
-pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch("
-    CREATE TABLE IF NOT EXISTS repo_generations(
+/// The statements that create the repository generation tables, in order. `SQLite`
+/// stores each as written, so a store of another layout compares unequal at open.
+const LAYOUT: &[&str] = &[
+    "CREATE TABLE repo_generations(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         scope BLOB NOT NULL,
         parent INTEGER REFERENCES repo_generations,
         revision TEXT NOT NULL,
         git_commit TEXT,
         documents INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX IF NOT EXISTS repo_generation_parent ON repo_generations(parent);
-    CREATE TABLE IF NOT EXISTS repo_views(
+    )",
+    "CREATE INDEX repo_generation_parent ON repo_generations(parent)",
+    "CREATE TABLE repo_views(
         scope BLOB NOT NULL, registration BLOB NOT NULL,
         generation INTEGER NOT NULL REFERENCES repo_generations,
         PRIMARY KEY(scope,registration)
-    ) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS repo_commits(
+    ) WITHOUT ROWID",
+    "CREATE TABLE repo_commits(
         scope BLOB NOT NULL, oid TEXT NOT NULL, generation INTEGER NOT NULL REFERENCES repo_generations,
+        position INTEGER NOT NULL,
         PRIMARY KEY(scope,oid)
-    ) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS repo_payloads(
+    ) WITHOUT ROWID",
+    "CREATE INDEX repo_commits_generation ON repo_commits(generation)",
+    "CREATE TABLE repo_payloads(
         digest BLOB PRIMARY KEY, bytes BLOB NOT NULL
-    ) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS repo_semantic(
+    ) WITHOUT ROWID",
+    "CREATE TABLE repo_semantic(
         id INTEGER PRIMARY KEY, bytes BLOB NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS repo_paths(
+    )",
+    "CREATE TABLE repo_paths(
         generation INTEGER NOT NULL REFERENCES repo_generations ON DELETE CASCADE,
         path TEXT NOT NULL,
         source BLOB REFERENCES repo_payloads, executable INTEGER NOT NULL,
         lexical INTEGER, semantic INTEGER REFERENCES repo_semantic,
         PRIMARY KEY(generation,path),
         CHECK (source IS NOT NULL OR (executable=0 AND lexical IS NULL AND semantic IS NULL))
-    ) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS repo_lexical_contexts(
+    ) WITHOUT ROWID",
+    "CREATE INDEX repo_paths_path ON repo_paths(path,generation)",
+    "CREATE TABLE repo_lexical_contexts(
         generation INTEGER NOT NULL, path TEXT NOT NULL,
         context BLOB NOT NULL CHECK(length(context)=32),
         PRIMARY KEY(generation,path),
         FOREIGN KEY(generation,path) REFERENCES repo_paths(generation,path)
             ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
-    ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS repo_paths_semantic_source ON repo_paths(path,source,generation DESC)
-        WHERE semantic IS NOT NULL;
-    CREATE TABLE IF NOT EXISTS repo_scopes(
+    ) WITHOUT ROWID",
+    "CREATE INDEX repo_paths_semantic_source ON repo_paths(path,source,generation DESC)
+        WHERE semantic IS NOT NULL",
+    "CREATE TABLE repo_scopes(
         scope BLOB PRIMARY KEY, analyzer TEXT NOT NULL
-    ) WITHOUT ROWID;")?;
-    crate::repository_lexical::initialize(db)
+    ) WITHOUT ROWID",
+];
+
+/// Creates the repository index layout. A store whose layout objects differ from it has
+/// them dropped and created again, the rule [`crate::database`] applies to the workspace
+/// index: stale rows are rebuilt, never altered, and retained commits are seeded again.
+pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
+    let layout = LAYOUT
+        .iter()
+        .map(|statement| (*statement).to_owned())
+        .chain(crate::repository_lexical::layout())
+        .collect::<Vec<_>>();
+    let stored = {
+        let mut query = db.prepare(crate::database::LAYOUT_OBJECTS)?;
+        query
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(String, String, String, String)>>>()?
+    };
+    let Some(drops) = crate::database::stale_layout_drops(&stored, &layout) else {
+        return Ok(());
+    };
+    // One savepoint holds the rebuild, so references between dropped tables are checked
+    // once every table is gone.
+    db.execute_batch("SAVEPOINT layout_rebuild; PRAGMA defer_foreign_keys=ON;")?;
+    for drop in drops {
+        db.execute(&drop, [])?;
+    }
+    for statement in &layout {
+        db.execute(statement, [])?;
+    }
+    db.execute_batch("RELEASE layout_rebuild;")
 }
 
 /// Deletes the checkout views, retained commits and generations of every scope `analyzer`

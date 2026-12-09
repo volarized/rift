@@ -254,9 +254,12 @@ impl RiftMcp {
         results_max: usize,
         pools: &[crate::global::candidates::SearchCandidatePool],
     ) -> Result<rift_protocol::search_read::SearchReadResult, ToolFailure> {
-        let weights =
-            rift_ranking::RankingWeights::new(ranking.identifier_weight, ranking.lexical_weight)
-                .map_err(read_failure)?;
+        let weights = rift_ranking::RankingWeights::new(
+            ranking.identifier_weight,
+            ranking.lexical_weight,
+            ranking.history_weight,
+        )
+        .map_err(read_failure)?;
         let mut result =
             crate::global::candidates::merge_candidate_pools(params, pools, weights, results_max)
                 .map_err(read_failure)?;
@@ -1043,6 +1046,56 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_empty()
         );
+        Ok(())
+    }
+
+    /// A history candidate carries its declaration's text only when the requested page can
+    /// hold it, so a candidate answer reads no text a later page alone would show.
+    #[tokio::test]
+    async fn history_candidates_carry_text_only_within_the_requested_page() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (assembled, _) = super::super::tests::removed_file_server(
+            directory.path(),
+            "pub fn beacon_first() {}\npub fn beacon_second() {}\n",
+        )
+        .await?;
+        let server = assembled.supervised().await;
+        super::super::tests::wait_for_complete_publication(&server).await?;
+        server.lexical_committed().await?;
+        let mut texts = Vec::new();
+        for page in [1, 2] {
+            let request = CallToolRequestParams::new("search_candidates").with_arguments(
+                serde_json::from_value(serde_json::json!({
+                    "params": {
+                        "query": "beacon", "scope": "local", "target": "symbol",
+                        "include": {"source": true}, "max_results": 1, "page": page
+                    }
+                }))?,
+            );
+            let SearchCandidateResult::Captured(answer) =
+                server.search_candidates_request(request).await?
+            else {
+                return Err("a served project captures candidates".into());
+            };
+            let history = answer
+                .inputs
+                .history
+                .iter()
+                .flat_map(|input| &input.order)
+                .map(|item| item.hit.source.clone())
+                .collect::<Vec<_>>();
+            texts.push(history);
+        }
+        // The first page holds one hit, so only the best history candidate can reach it.
+        assert_eq!(texts[0].len(), 2, "{texts:?}");
+        assert_eq!(texts[0].iter().flatten().count(), 1, "{texts:?}");
+        assert!(
+            texts[0][0]
+                .as_deref()
+                .is_some_and(|text| text.starts_with("pub fn beacon_"))
+        );
+        // The second page can hold either one.
+        assert_eq!(texts[1].iter().flatten().count(), 2, "{texts:?}");
         Ok(())
     }
 
