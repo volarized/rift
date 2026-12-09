@@ -501,6 +501,73 @@ fn rust_trait_cast_arguments_match_a_prelude_name_and_its_standard_path() {
 }
 
 #[test]
+fn rust_trait_cast_nested_arguments_match_a_prelude_name_and_its_standard_path() {
+    let source = "pub trait Tr<T> { fn m(&self) -> u8; }\n\
+                  pub struct Item;\n\
+                  impl Tr<Vec<String>> for Item { fn m(&self) -> u8 { 1 } }\n\
+                  impl Tr<Vec<u8>> for Item { fn m(&self) -> u8 { 8 } }\n\
+                  pub fn run(x: &Item) -> u8 { <Item as Tr<std::vec::Vec<std::string::String>>>::m(x) }\n";
+    let result = rust(source);
+    // Both the outer and the nested argument name the prelude types of the impl.
+    assert_eq!(
+        call(
+            &result,
+            source,
+            "<Item as Tr<std::vec::Vec<std::string::String>>>::m(x)"
+        ),
+        [format!("{ROOT}#Item/m")]
+    );
+    assert_eq!(
+        called_declarations(
+            &result,
+            source,
+            "<Item as Tr<std::vec::Vec<std::string::String>>>::m(x)"
+        ),
+        ["fn m(&self) -> u8 { 1 }"]
+    );
+}
+
+#[test]
+fn rust_trait_cast_arguments_match_a_prelude_name_and_its_alloc_path() {
+    let source = "extern crate alloc;\n\
+                  pub trait Tr<T> { fn m(&self) -> u8; }\n\
+                  pub struct Item;\n\
+                  impl Tr<String> for Item { fn m(&self) -> u8 { 1 } }\n\
+                  impl Tr<u8> for Item { fn m(&self) -> u8 { 8 } }\n\
+                  pub fn run(x: &Item) -> u8 { <Item as Tr<alloc::string::String>>::m(x) }\n";
+    let result = rust(source);
+    // `alloc::string::String` is the type the prelude `String` re-exports.
+    assert_eq!(
+        call(&result, source, "<Item as Tr<alloc::string::String>>::m(x)"),
+        [format!("{ROOT}#Item/m")]
+    );
+    assert_eq!(
+        called_declarations(&result, source, "<Item as Tr<alloc::string::String>>::m(x)"),
+        ["fn m(&self) -> u8 { 1 }"]
+    );
+}
+
+#[test]
+fn rust_trait_cast_arguments_match_a_prelude_name_through_a_renamed_import() {
+    let source = "use std::string::String as S;\n\
+                  pub trait Tr<T> { fn m(&self) -> u8; }\n\
+                  pub struct Item;\n\
+                  impl Tr<String> for Item { fn m(&self) -> u8 { 1 } }\n\
+                  impl Tr<u8> for Item { fn m(&self) -> u8 { 8 } }\n\
+                  pub fn run(x: &Item) -> u8 { <Item as Tr<S>>::m(x) }\n";
+    let result = rust(source);
+    // `S` imports the standard `String` under another name.
+    assert_eq!(
+        call(&result, source, "<Item as Tr<S>>::m(x)"),
+        [format!("{ROOT}#Item/m")]
+    );
+    assert_eq!(
+        called_declarations(&result, source, "<Item as Tr<S>>::m(x)"),
+        ["fn m(&self) -> u8 { 1 }"]
+    );
+}
+
+#[test]
 fn rust_type_arguments_select_methods_by_a_prelude_name_and_its_standard_path() {
     let source = "pub struct Holder<T>(pub T);\n\
                   impl Holder<String> { pub fn make() -> u8 { 1 } }\n\
@@ -535,6 +602,23 @@ fn rust_trait_cast_arguments_keep_a_local_type_that_shadows_a_prelude_name() {
     assert_eq!(
         call(&result, source, "<Item as Tr<String>>::m(x)"),
         [format!("{ROOT}#Item/m")]
+    );
+}
+
+#[test]
+fn rust_type_arguments_keep_a_local_type_that_shadows_a_prelude_name() {
+    let source = "pub struct String;\n\
+                  pub struct Holder<T>(pub T);\n\
+                  impl Holder<String> { pub fn make() -> u8 { 1 } }\n\
+                  impl Holder<u8> { pub fn make() -> u8 { 8 } }\n\
+                  pub fn run() -> u8 { Holder::<std::string::String>::make() + Holder::<String>::make() }\n";
+    let result = rust(source);
+    // The impl names the local `String`, which is not the standard one.
+    let named = called_declarations(&result, source, "Holder::<std::string::String>::make()");
+    assert!(named.is_empty(), "{named:?}");
+    assert_eq!(
+        called_declarations(&result, source, "Holder::<String>::make()"),
+        ["pub fn make() -> u8 { 1 }"]
     );
 }
 
