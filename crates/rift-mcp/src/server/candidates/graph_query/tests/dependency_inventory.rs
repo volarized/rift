@@ -188,7 +188,7 @@ pub(in crate::server::candidates::graph_query) fn recorded_rust_workspace(
     )?;
     std::fs::write(
         package.join("src/ser.rs"),
-        "pub fn to_string(value: &i32) -> String { String::new() }\n",
+        "pub fn to_string(value: &i32) -> String { helper() }\npub fn helper() -> String { String::new() }\n",
     )?;
     let uri = |path: &str| -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         Ok(reqwest::Url::from_file_path(package.join(path))
@@ -279,6 +279,48 @@ async fn inventory_keeps_named_calls_when_another_engine_target_has_no_source() 
         return Err("bindings".into());
     };
     assert!(bindings.iter().any(|row| matches!(&row["target"], rift_protocol::query::RdfTerm::Iri { value } if value.ends_with("/ser#to_string"))), "{bindings:?}");
+    server.engine_pool().await.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn seeded_call_walk_reads_the_installed_source_of_a_dependency_target() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    recorded_rust_workspace(&root, cache.path(), false)?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    // With global access off, the second step reads `to_string` from its installed source
+    // instead of sending it to the remote steps, which refuse.
+    let result = query(
+        &server,
+        "SELECT DISTINCT ?target { <rift://symbol/local/~/rust/fixture#encode> :calls/:calls ?target }"
+            .to_owned(),
+    )
+    .await?;
+    let QueryAnswer::Bindings { bindings, .. } = result.answer else {
+        return Err("bindings".into());
+    };
+    assert!(
+        bindings.iter().any(|row| matches!(
+            &row["target"],
+            rift_protocol::query::RdfTerm::Iri { value }
+                if value == "rift://symbol/cargo/serde_json/~/rust/serde_json/ser#helper"
+        )),
+        "the installed callee's own callee: {bindings:?}"
+    );
+    // The re-exported path has no installed source of its own: its calls stay out with a
+    // warning naming calls.
+    assert!(
+        result.warnings.iter().any(|warning| matches!(
+            warning,
+            ReadWarning::EdgeCoverageMissing { kinds, .. }
+                if kinds.contains(&rift_protocol::read::EdgeKind::Calls)
+        )),
+        "{:?}",
+        result.warnings
+    );
     server.engine_pool().await.shutdown().await;
     Ok(())
 }
