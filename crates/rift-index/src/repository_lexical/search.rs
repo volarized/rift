@@ -1,12 +1,13 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::OnceLock;
 
 use rift_core::ProjectPath;
 use rift_error::RiftError;
 use rift_ranking::{
-    BodyTerms, FieldSet, FileRowFrequencies, ParsedQuery, QUERY_PREFIX_ALPHANUMERIC_MIN,
-    QueryPhase, SearchableField,
+    BodyTerms, ColumnWeights, CorpusFrequencies, FieldSet, FileRowFrequencies, InverseFrequencies,
+    ParsedQuery, QUERY_PREFIX_ALPHANUMERIC_MIN, QueryPhase, RowFrequencies, ScoreRefusal,
+    SearchableField, bm25,
 };
 use rusqlite::{Connection, params, params_from_iter, types::Value};
 
@@ -111,7 +112,7 @@ impl RepositoryRead {
             let mut live = HashSet::new();
             let mut rows = 0_u64;
             let projections = population.query_map([self.generation()], |row| {
-                Ok((count_row(row)?, row.get::<_, i64>(1)?))
+                Ok((count_row(row, 0)?, row.get::<_, i64>(1)?))
             })?;
             for entry in projections {
                 let (count, projection) = entry?;
@@ -144,8 +145,8 @@ impl RepositoryRead {
     }
 }
 
-fn count_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<u64> {
-    u64::try_from(row.get::<_, i64>(0)?).map_err(|_| rusqlite::Error::InvalidQuery)
+fn count_row(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    u64::try_from(row.get::<_, i64>(index)?).map_err(|_| rusqlite::Error::InvalidQuery)
 }
 
 struct Hit {
@@ -153,6 +154,13 @@ struct Hit {
     rank: f64,
     fields: FieldSet,
     members: u32,
+}
+
+/// One row's hit and the frequencies `bm25` reads for it, gathered phrase by phrase.
+struct Gathered {
+    hit: Hit,
+    length: u64,
+    instances: Vec<[u64; SearchableField::ALL.len()]>,
 }
 
 fn ranked(
@@ -163,7 +171,7 @@ fn ranked(
     path: Option<&ProjectPath>,
     limit: u32,
 ) -> rusqlite::Result<Vec<Hit>> {
-    let (documents, tokens, complete): (f64, f64, bool) = tx.query_row(
+    let (documents, tokens, complete): (i64, i64, bool) = tx.query_row(
         &format!(
             "{LIVE}
         SELECT coalesce(sum(v.documents),0),coalesce(sum(v.tokens),0),
@@ -173,7 +181,7 @@ fn ranked(
         [generation],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    if tokens == 0.0 {
+    if tokens == 0 {
         return Ok(Vec::new());
     }
     if complete {
@@ -181,18 +189,21 @@ fn ranked(
         // path, so equal posting and document counts prove the entire corpus is live.
         return native_ranking(tx, generation, query, phase, path, limit);
     }
-    let average = tokens / documents;
+    let documents = u64::try_from(documents).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let tokens = u64::try_from(tokens).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let tokenizer = QueryTokenizer::new()?;
-    let arithmetic = Bm25Arithmetic::sqlite(&tokenizer.0)?;
     let mut members: Vec<_> = query.members().iter().enumerate().collect();
     if phase == QueryPhase::Broad {
         // The native broad expression puts required phrases before its term alternation.
         members.sort_by_key(|(_, member)| !member.is_phrase());
     }
+    // Phrases are numbered in the order the native expression carries them.
+    let phrases = members.len();
     let mut required = 0u32;
     let mut optional = 0u32;
-    let mut hits = HashMap::<i64, Hit>::new();
-    for (index, member) in members {
+    let mut rows_holding = vec![0_u64; phrases];
+    let mut gathered = HashMap::<i64, Gathered>::new();
+    for (phrase, (index, member)) in members.into_iter().enumerate() {
         let mask = 1u32 << index;
         if phase == QueryPhase::Precise || member.is_phrase() {
             required |= mask;
@@ -208,51 +219,39 @@ fn ranked(
         let (sql, values) = occurrences(generation, terms, prefix);
         let mut stmt = tx.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(values))?;
-        let mut matched = Vec::new();
-        let mut frequency = 0.0;
         while let Some(row) = rows.next()? {
-            frequency += 1.0;
+            rows_holding[phrase] += 1;
             if let Some(path) = path
                 && row.get_ref(1)?.as_str()? != path.as_str()
             {
                 continue;
             }
             let id: i64 = row.get(0)?;
-            if let std::collections::hash_map::Entry::Vacant(entry) = hits.entry(id) {
-                entry.insert(Hit {
-                    record: metadata(row)?,
-                    rank: 0.0,
-                    fields: FieldSet::EMPTY,
-                    members: 0,
-                });
-            }
-            let hit = hits.get_mut(&id).expect("row was admitted");
-            hit.members |= mask;
-            let length: f64 = row.get(6)?;
-            let mut weight = 0.0;
+            let held = match gathered.entry(id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(Gathered {
+                    hit: Hit {
+                        record: metadata(row)?,
+                        rank: 0.0,
+                        fields: FieldSet::EMPTY,
+                        members: 0,
+                    },
+                    length: count_row(row, 6)?,
+                    instances: vec![[0; SearchableField::ALL.len()]; phrases],
+                }),
+            };
+            held.hit.members |= mask;
             for (position, field) in SearchableField::ALL.iter().enumerate() {
-                let count: f64 = row.get(7 + position)?;
-                if count != 0.0 {
-                    hit.fields = hit.fields.with(*field);
-                    weight += count * field.rank_weight();
+                let count = count_row(row, 7 + position)?;
+                if count != 0 {
+                    held.hit.fields = held.hit.fields.with(*field);
                 }
+                held.instances[phrase][position] = count;
             }
-            matched.push((id, weight, length));
-        }
-        let idf = ((documents - frequency + 0.5) / (frequency + 0.5)).ln();
-        let idf = if idf <= 0.0 { 1.0e-6 } else { idf };
-        for (id, weight, length) in matched {
-            let hit = hits.get_mut(&id).expect("member matched this row");
-            // Same operation order as SQLite's fts5Bm25Function, including fractional weights.
-            hit.rank = arithmetic.score(hit.rank, idf, weight, length, average);
         }
     }
-    let mut results: Vec<_> = hits
-        .into_values()
-        .filter(|hit| {
-            hit.members & required == required && (optional == 0 || hit.members & optional != 0)
-        })
-        .collect();
+    let corpus = CorpusFrequencies::new(documents, tokens, rows_holding);
+    let mut results = admitted(gathered, &corpus, required, optional)?;
     let order = |a: &Hit, b: &Hit| {
         a.rank
             .total_cmp(&b.rank)
@@ -269,59 +268,34 @@ fn ranked(
     Ok(results)
 }
 
-// The C compiler which built SQLite may fuse the denominator multiply-add or the
-// accumulator. Detect both independently using the same FTS5 binary as this query.
-// This preserves rank ties across compilers without choosing arithmetic by CPU name.
-#[derive(Clone, Copy)]
-struct Bm25Arithmetic {
-    denominator_fused: bool,
-    accumulation_fused: bool,
+/// The gathered rows that hold every required member and, when the query has optional
+/// members, at least one of them, each ranked by FTS5's `bm25` over `corpus` under the
+/// arithmetic the linked FTS5 uses. The inverse frequencies are computed once, not per row.
+fn admitted(
+    gathered: HashMap<i64, Gathered>,
+    corpus: &CorpusFrequencies,
+    required: u32,
+    optional: u32,
+) -> rusqlite::Result<Vec<Hit>> {
+    let arithmetic = crate::lexical::fts5_arithmetic()?;
+    let weights = ColumnWeights::ranked();
+    let inverse = InverseFrequencies::of(corpus).map_err(refused)?;
+    let mut results = Vec::new();
+    for held in gathered.into_values() {
+        let members = held.hit.members;
+        if members & required != required || (optional != 0 && members & optional == 0) {
+            continue;
+        }
+        let row = RowFrequencies::new(held.length, held.instances);
+        let rank = bm25(&inverse, &row, weights, arithmetic).map_err(refused)?;
+        results.push(Hit { rank, ..held.hit });
+    }
+    Ok(results)
 }
 
-impl Bm25Arithmetic {
-    fn sqlite(db: &Connection) -> rusqlite::Result<Self> {
-        static ARITHMETIC: OnceLock<Bm25Arithmetic> = OnceLock::new();
-        if let Some(value) = ARITHMETIC.get() {
-            return Ok(*value);
-        }
-        // 14 and 9 tokens give an average of 11.5. At those lengths each multiply-add
-        // produces a different final bit in its fused and separately rounded forms.
-        db.execute("INSERT INTO query_text(value) VALUES('x z z z z z z z z z z z a a'),('b b b b b b b b b')",[])?;
-        let probe = |expr| {
-            db.query_row(
-                "SELECT bm25(query_text) FROM query_text WHERE query_text MATCH ?1",
-                [expr],
-                |row| row.get::<_, f64>(0),
-            )
-        };
-        let first = probe("x")?;
-        let both = probe("x AND z")?;
-        let mut value = Self {
-            denominator_fused: true,
-            accumulation_fused: false,
-        };
-        value.denominator_fused =
-            first.to_bits() == value.score(0.0, 1.0e-6, 1.0, 14.0, 11.5).to_bits();
-        value.accumulation_fused = true;
-        value.accumulation_fused =
-            both.to_bits() == value.score(first, 1.0e-6, 11.0, 14.0, 11.5).to_bits();
-        let _ = ARITHMETIC.set(value);
-        Ok(value)
-    }
-    fn score(self, previous: f64, idf: f64, weight: f64, length: f64, average: f64) -> f64 {
-        let normalization = 0.25 + 0.75 * length / average;
-        let denominator = if self.denominator_fused {
-            1.2f64.mul_add(normalization, weight)
-        } else {
-            weight + 1.2 * normalization
-        };
-        let contribution = (weight * 2.2) / denominator;
-        if self.accumulation_fused {
-            (-idf).mul_add(contribution, previous)
-        } else {
-            previous - idf * contribution
-        }
-    }
+/// The `SQLite` error a refused score answers, carrying the refusal as its source.
+fn refused(refusal: ScoreRefusal) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(refusal))
 }
 
 fn native_ranking(
