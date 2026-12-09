@@ -34,6 +34,28 @@ fn tailwind_keeps_static_calls_and_references_in_jsx_and_tsx() {
     }
 }
 
+/// A framework file whose `module.exports` is an object literal keeps its checked export.
+#[test]
+fn tailwind_restores_an_exported_object_literal() {
+    let text = "const panel = <main className=\"flex\" />;\nmodule.exports = { panel };\n";
+    let limits = SyntaxLimits::default();
+    let path = ProjectPath::new("src/panel.jsx").expect("fixture path");
+    let source = SyntaxSource { path: &path, text };
+    let document = JavaScriptSyntaxProvider::default()
+        .analyze(source, limits)
+        .expect("source document");
+    let original = document.facts().static_facts().expect("static facts");
+    assert!(
+        original
+            .commonjs_export()
+            .is_some_and(|export| export.literal.is_some())
+    );
+    let framework = tailwind_symbols(source, &document, 4, limits).expect("Tailwind facts");
+    let interpreted = append_framework_symbols(source, limits, &document, framework.symbols)
+        .expect("Tailwind document");
+    assert_eq!(interpreted.facts().static_facts(), Some(original));
+}
+
 #[test]
 fn tailwind_static_classes_variants_and_dynamic_expressions_across_templates() {
     let html = HtmlSyntaxProvider::default();

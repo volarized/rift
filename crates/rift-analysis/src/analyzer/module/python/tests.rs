@@ -766,3 +766,19 @@ fn excluded_package_directories_do_not_establish_import_roots() {
         );
     }
 }
+
+/// An `__all__` that lists a name imported from a module the package does not hold leaves the
+/// re-export unresolved, so the package's identities are not complete.
+#[test]
+fn listed_import_of_an_uncaptured_module_leaves_identities_incomplete() {
+    let analysis = crate::analyzer::fixture::package_analysis(
+        rift_syntax::ShippedLanguage::Python,
+        vec![(
+            "pkg/__init__.py",
+            "from typing import Any\n__all__ = [\"Any\"]\n",
+        )],
+    );
+    let coverage = &analysis.publication().coverage;
+    assert!(!coverage.is_empty());
+    assert!(coverage.iter().all(|coverage| !coverage.identity_complete));
+}

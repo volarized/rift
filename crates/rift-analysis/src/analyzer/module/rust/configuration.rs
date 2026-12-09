@@ -41,6 +41,7 @@ pub(crate) struct Configuration<'input> {
     features: Option<&'input Features>,
     registry_cfg_if: bool,
     standard_crate: bool,
+    global_paths_are_crate_rooted: bool,
     flags: Option<&'input BTreeSet<&'input str>>,
     target: Option<RustTarget>,
     depth: usize,
@@ -63,18 +64,49 @@ struct ManifestConfiguration {
     features: Features,
     registry_cfg_if: bool,
     standard_crate: bool,
+    /// Whether a path's leading `::` names the crate root, as edition 2015 reads it.
+    global_paths_are_crate_rooted: bool,
+}
+
+impl ManifestConfiguration {
+    /// The configuration of the package manifest `metadata` in `directory`, with its
+    /// edition resolved against the parsed manifests `tables`.
+    fn new(
+        input: &ModulePlacementInput<'_>,
+        directory: &str,
+        metadata: Manifest,
+        tables: &BTreeMap<&str, toml::Table>,
+    ) -> Self {
+        let package = metadata.package.as_ref();
+        // The ancestor walk removes one path segment per step, under the source path bound.
+        let edition = package.and_then(|package| {
+            Configurations::workspace_edition(directory, package, tables, &mut || true).1
+        });
+        let registry_cfg_if = matches!(
+            input.namespace(),
+            rift_protocol::identity::SymbolNamespace::Package { manager, registry, .. }
+                if manager == "cargo" && registry == "crates.io"
+        ) && metadata.registry_cfg_if(edition);
+        // Cargo reads a manifest that names no edition as edition 2015.
+        let global_paths_are_crate_rooted = package
+            .is_some_and(|package| !package.contains_key("edition"))
+            || edition == Some("2015");
+        let standard_crate = metadata.standard_crate();
+        Self {
+            features: Features::new(metadata.declared_features()),
+            registry_cfg_if,
+            standard_crate,
+            global_paths_are_crate_rooted,
+        }
+    }
 }
 
 impl Manifest {
-    /// The direct, unmodified crates.io cfg-if 1.x dependency under the extern prelude.
-    fn registry_cfg_if(&self) -> bool {
-        if !matches!(
-            self.package
-                .as_ref()
-                .and_then(|package| package.get("edition"))
-                .and_then(toml::Value::as_str),
-            Some("2018" | "2021" | "2024")
-        ) || self.patch.is_some()
+    /// The direct, unmodified crates.io cfg-if 1.x dependency under the extern prelude of
+    /// a package of `edition`, the one it selects or inherits.
+    fn registry_cfg_if(&self, edition: Option<&str>) -> bool {
+        if !matches!(edition, Some("2018" | "2021" | "2024"))
+            || self.patch.is_some()
             || self.replace.is_some()
             || self.target.values().any(|target| {
                 target
@@ -189,7 +221,10 @@ impl Features {
 
 impl<'input> Configurations<'input> {
     pub(crate) fn new(input: &ModulePlacementInput<'input>) -> Self {
-        let mut manifests = BTreeMap::new();
+        let mut parsed = Vec::new();
+        // Every parsed manifest that declares a `[workspace]`, a workspace root without a
+        // package included, so that a member can read what it inherits.
+        let mut tables = BTreeMap::new();
         for file in input.files().iter().chain(input.context_sources()) {
             let manifest = file.path().as_str();
             let parent = if manifest == "Cargo.toml" {
@@ -199,22 +234,29 @@ impl<'input> Configurations<'input> {
             } else {
                 continue;
             };
-            let metadata = toml::from_str::<Manifest>(file.text()).ok();
+            let metadata = toml::from_str::<toml::Table>(file.text())
+                .ok()
+                .and_then(|table| {
+                    // A later manifest at the same path replaces an earlier one.
+                    if table.contains_key("workspace") {
+                        tables.insert(parent, table.clone());
+                    } else {
+                        tables.remove(parent);
+                    }
+                    Manifest::deserialize(toml::Value::Table(table)).ok()
+                });
+            parsed.push((parent, metadata));
+        }
+        let mut manifests = BTreeMap::new();
+        for (parent, metadata) in parsed {
             if metadata
                 .as_ref()
                 .is_some_and(|metadata| metadata.package.is_none())
             {
                 continue;
             }
-            let configuration = metadata.map(|metadata| ManifestConfiguration {
-                registry_cfg_if: matches!(
-                    input.namespace(),
-                    rift_protocol::identity::SymbolNamespace::Package { manager, registry, .. }
-                        if manager == "cargo" && registry == "crates.io"
-                ) && metadata.registry_cfg_if(),
-                standard_crate: metadata.standard_crate(),
-                features: Features::new(metadata.declared_features()),
-            });
+            let configuration = metadata
+                .map(|metadata| ManifestConfiguration::new(input, parent, metadata, &tables));
             manifests
                 .entry(parent)
                 .and_modify(|configuration| *configuration = None)
@@ -247,6 +289,8 @@ impl<'input> Configurations<'input> {
                         .is_some_and(|configuration| configuration.registry_cfg_if),
                     standard_crate: configuration
                         .is_some_and(|configuration| configuration.standard_crate),
+                    global_paths_are_crate_rooted: configuration
+                        .is_some_and(|configuration| configuration.global_paths_are_crate_rooted),
                     flags: self
                         .captured
                         .as_ref()
@@ -261,6 +305,7 @@ impl<'input> Configurations<'input> {
                     features: None,
                     registry_cfg_if: false,
                     standard_crate: false,
+                    global_paths_are_crate_rooted: false,
                     flags: None,
                     target: self.target,
                     depth: self.depth,
@@ -268,6 +313,88 @@ impl<'input> Configurations<'input> {
             }
             directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
         }
+    }
+
+    /// The workspace of the package manifest in `directory`, as its directory and its
+    /// `[workspace]` table, with the edition `package` selects. The workspace is the one
+    /// `package.workspace` names, else the nearest manifest at or above `directory` that
+    /// declares one. `edition.workspace = true` takes its `[workspace.package]` edition, as
+    /// Cargo resolves it. `charge` bounds the walk.
+    pub(crate) fn workspace_edition<'a>(
+        directory: &'a str,
+        package: &'a toml::Table,
+        manifests: &'a BTreeMap<&str, toml::Table>,
+        charge: &mut impl FnMut() -> bool,
+    ) -> (Option<(&'a str, &'a toml::Value)>, Option<&'a str>) {
+        let workspace = workspace(directory, package, manifests, charge);
+        let edition = package.get("edition").and_then(|edition| {
+            if edition.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                workspace?.1.get("package")?.get("edition")?.as_str()
+            } else {
+                edition.as_str()
+            }
+        });
+        (workspace, edition)
+    }
+
+    /// The project directory `relative` names from the directory `parent`, or `None` when
+    /// it leaves the project or `charge` stops the walk.
+    pub(crate) fn checked_directory(
+        parent: &str,
+        relative: &str,
+        charge: &mut impl FnMut() -> bool,
+    ) -> Option<ProjectPath> {
+        if relative.is_empty() || relative.starts_with('/') || relative.contains('\\') {
+            return None;
+        }
+        let mut segments = parent
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        for part in relative.split('/') {
+            if !charge() {
+                return None;
+            }
+            match part {
+                "." | "" => {}
+                ".." => {
+                    segments.pop()?;
+                }
+                name => segments.push(name),
+            }
+        }
+        ProjectPath::new(segments.join("/")).ok()
+    }
+}
+
+/// The directory and `[workspace]` table of the workspace a package manifest in `directory`
+/// belongs to: the one `package.workspace` names, else the nearest one at or above it.
+fn workspace<'a>(
+    directory: &'a str,
+    package: &toml::Table,
+    manifests: &'a BTreeMap<&str, toml::Table>,
+    charge: &mut impl FnMut() -> bool,
+) -> Option<(&'a str, &'a toml::Value)> {
+    if let Some(relative) = package.get("workspace") {
+        let path = Configurations::checked_directory(directory, relative.as_str()?, charge)?;
+        let (&directory, manifest) = manifests.get_key_value(path.as_str())?;
+        return Some((directory, manifest.get("workspace")?));
+    }
+    let mut ancestor = directory;
+    loop {
+        if !charge() {
+            return None;
+        }
+        if let Some(workspace) = manifests
+            .get(ancestor)
+            .and_then(|manifest| manifest.get("workspace"))
+        {
+            return Some((ancestor, workspace));
+        }
+        if ancestor.is_empty() {
+            return None;
+        }
+        ancestor = ancestor.rsplit_once('/').map_or("", |(parent, _)| parent);
     }
 }
 
@@ -284,6 +411,12 @@ impl Configuration<'_> {
     /// Whether the manifest leaves the extern prelude name `std` to the standard library.
     pub(super) const fn standard_crate(&self) -> bool {
         self.standard_crate
+    }
+
+    /// Whether a path's leading `::` names the crate root, as the package's edition 2015
+    /// reads it; later editions name an extern crate there.
+    pub(super) const fn global_paths_are_crate_rooted(&self) -> bool {
+        self.global_paths_are_crate_rooted
     }
 
     pub(super) fn module_path(
@@ -541,6 +674,7 @@ mod tests {
             features: Some(&features),
             registry_cfg_if: false,
             standard_crate: false,
+            global_paths_are_crate_rooted: false,
             flags: None,
             target: Some(crate::RustTarget::PACKAGE),
             depth: 32,

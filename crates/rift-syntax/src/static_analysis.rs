@@ -585,6 +585,12 @@ impl StaticCommonJsExport {
                     && self.literal.is_none()
                     && self.initialized.is_empty()
             })
+            && self.literal.is_none_or(|literal| {
+                valid(literal)
+                    && contains(self.assignment, literal)
+                    && !self.synchronized
+                    && self.initialized.is_empty()
+            })
             && self.initialized.iter().copied().all(valid)
             && self.initialized.windows(2).all(|pair| pair[0] < pair[1])
     }
