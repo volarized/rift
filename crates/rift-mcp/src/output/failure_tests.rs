@@ -47,7 +47,15 @@ fn an_operating_failure_completes_as_an_error_result_with_its_text() {
         panic!("an operating failure completes the call");
     };
     assert_eq!(result.is_error, Some(true));
-    assert_eq!(result.structured_content, None);
+    let structured = result
+        .structured_content
+        .clone()
+        .expect("a failed call carries its typed failure");
+    assert_eq!(
+        serde_json::from_value::<WireErrorData>(structured)
+            .expect("the structured content is the typed failure"),
+        limit_failure()
+    );
     assert_eq!(result.content.len(), 1, "one text block");
     let block = result.content[0].as_text().expect("a text block");
     assert_eq!(
@@ -68,13 +76,66 @@ fn an_operating_failure_completes_as_an_error_result_with_its_text() {
     assert_eq!(metadata["causes"][0]["retry"], "same_request");
 }
 
+#[test]
+fn a_failed_tool_call_carries_its_error_data_as_structured_content() {
+    let unavailable = WireErrorData {
+        code: ErrorCode::TemporarilyUnavailable,
+        message: "the index is preparing".to_owned(),
+        retry: RetryDirective::SameRequest,
+        phase: ErrorPhase::Read,
+        diagnostics: Vec::new(),
+        limit: None,
+        causes: Vec::new(),
+    };
+    let failure = ToolFailure::from(tool_path_error(&unavailable));
+    let Ok(CallToolResponse::Complete(result)) = failure.into_call_tool_result() else {
+        panic!("an operating failure completes the call");
+    };
+    assert_eq!(result.is_error, Some(true));
+    let text = &result.content[0].as_text().expect("a text block").text;
+    assert!(
+        text.starts_with("error - temporarily unavailable\n"),
+        "{text}"
+    );
+    let structured = result
+        .structured_content
+        .clone()
+        .expect("a failed call carries its typed failure");
+    let typed: WireErrorData =
+        serde_json::from_value(structured).expect("the structured content is ErrorData");
+    assert_eq!(typed.code, ErrorCode::TemporarilyUnavailable);
+    assert_eq!(typed.retry, RetryDirective::SameRequest);
+    assert_eq!(typed.message, "the index is preparing");
+    assert_eq!(typed, unavailable);
+
+    let registered = || errors::ranking::query_empty().mcp();
+    let Ok(CallToolResponse::Complete(result)) = registered()
+        .tool_failure(ErrorPhase::Read)
+        .into_call_tool_result()
+    else {
+        panic!("a registered failure completes the call");
+    };
+    let structured = result
+        .structured_content
+        .expect("a registered failure carries its typed failure");
+    let typed: WireErrorData =
+        serde_json::from_value(structured).expect("the structured content is ErrorData");
+    assert_eq!(typed.code, ErrorCode::InvalidRequest);
+    assert_eq!(typed, registered().wire_error(ErrorPhase::Read));
+}
+
 /// The only text block of the completed error result `failure` ends in.
 fn completed_text(failure: ToolFailure) -> String {
     let Ok(CallToolResponse::Complete(result)) = failure.into_call_tool_result() else {
         panic!("an operating failure completes the call");
     };
     assert_eq!(result.is_error, Some(true));
-    assert_eq!(result.structured_content, None);
+    let structured = result
+        .structured_content
+        .clone()
+        .expect("a failed call carries its typed failure");
+    serde_json::from_value::<WireErrorData>(structured)
+        .expect("the structured content is the typed failure");
     assert_eq!(result.content.len(), 1, "one text block");
     result.content[0]
         .as_text()
@@ -245,7 +306,13 @@ fn every_registered_error_served_by_a_tool_path_completes_as_an_execution_failur
             panic!("{slug} stays a protocol error");
         };
         assert_eq!(result.is_error, Some(true), "{slug}");
-        assert_eq!(result.structured_content, None, "{slug}");
+        let structured = result
+            .structured_content
+            .clone()
+            .unwrap_or_else(|| panic!("{slug} carries its typed failure"));
+        if let Err(error) = serde_json::from_value::<WireErrorData>(structured) {
+            panic!("{slug}: the structured content is not ErrorData: {error}");
+        }
         assert_eq!(result.content.len(), 1, "{slug}");
         let error = RiftError::new(ErrorSlug::new(slug), "message", "action", Vec::new());
         let Ok(CallToolResponse::Complete(registered)) = McpFailure::new(error)

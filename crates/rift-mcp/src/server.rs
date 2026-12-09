@@ -5580,7 +5580,11 @@ done
 
     fn assert_preparing_facets_refusal(answer: &CallToolResult) -> TestResult {
         assert_eq!(answer.is_error, Some(true));
-        assert!(answer.structured_content.is_none());
+        let structured = answer
+            .structured_content
+            .clone()
+            .ok_or("facets read refusal carries its typed failure")?;
+        let _typed: rift_protocol::error::ErrorData = serde_json::from_value(structured)?;
         let [content] = answer.content.as_slice() else {
             return Err("facets read refusal has one content block".into());
         };
@@ -7850,12 +7854,17 @@ done
         Ok(())
     }
 
-    /// Asserts a completed tool error: `isError`, no structured content, and one text
-    /// block whose first line names the failure class.
+    /// Asserts a completed tool error: `isError`, its typed failure with `code` as structured
+    /// content, and one text block whose first line names the failure class.
     /// Returns that text.
     fn assert_error_result(result: &CallToolResult, code: &str) -> TestResult<String> {
         assert_eq!(result.is_error, Some(true));
-        assert_eq!(result.structured_content, None);
+        let structured = result
+            .structured_content
+            .clone()
+            .ok_or("a completed error carries its typed failure")?;
+        let typed: rift_protocol::error::ErrorData = serde_json::from_value(structured)?;
+        assert_eq!(serde_json::to_value(typed.code)?, code);
         let [block] = result.content.as_slice() else {
             return Err("a completed error carries one content block".into());
         };

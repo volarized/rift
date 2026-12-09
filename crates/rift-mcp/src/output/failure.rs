@@ -1,6 +1,7 @@
 //! Tool failures: the one boundary from a failed tool path to the MCP result.
 //!
-//! A Rift operating failure is a completed result with `isError` set and its text in one block.
+//! A Rift operating failure is a completed result with `isError` set, its text in one block, and
+//! its typed `ErrorData` as structured content, so a client can read `code` and `retry`.
 //! Registered identities and machine guidance are available in client metadata. Other failures
 //! stay the JSON-RPC errors the tool path returned.
 
@@ -39,9 +40,12 @@ impl ToolFailure {
 /// Client-only evidence for a failed tool call.
 const ERROR_METADATA: &str = "rift/error";
 
+/// The completed `isError` result of `error`: its compact text in one block, the typed wire
+/// error as structured content, and the client evidence in metadata.
 fn completed_error(error: &wire::ErrorData, identity: Option<&str>) -> Option<CallToolResponse> {
     let text = text_of(error).ok()?;
-    let mut payload = serde_json::to_value(error).ok()?;
+    let structured = serde_json::to_value(error).ok()?;
+    let mut payload = structured.clone();
     if let Some(identity) = identity {
         payload
             .as_object_mut()?
@@ -50,6 +54,7 @@ fn completed_error(error: &wire::ErrorData, identity: Option<&str>) -> Option<Ca
     let mut meta = MetaObject::new();
     meta.0.insert(ERROR_METADATA.to_owned(), payload);
     let mut result = CallToolResult::error(vec![ContentBlock::text(text)]);
+    result.structured_content = Some(structured);
     result.meta = Some(meta);
     Some(result.into())
 }
@@ -103,7 +108,8 @@ impl From<ToolFailure> for ErrorData {
 }
 
 impl IntoCallToolResult for ToolFailure {
-    /// An operating failure completes with `isError` and its text. Any other failure, or one
+    /// An operating failure completes with `isError`, its text, and its typed error as
+    /// structured content. Any other failure, or one
     /// whose text cannot be written, stays the JSON-RPC error.
     fn into_call_tool_result(self) -> Result<CallToolResponse, ErrorData> {
         let completed = match &self {

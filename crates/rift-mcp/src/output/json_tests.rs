@@ -57,7 +57,12 @@ fn failure_of<T: Render + Serialize>(answer: T) -> CallToolResult {
         panic!("the answer must end in a completed error result");
     };
     assert_eq!(result.is_error, Some(true));
-    assert_eq!(result.structured_content, None);
+    let structured = result
+        .structured_content
+        .clone()
+        .expect("a failed answer carries its typed failure");
+    serde_json::from_value::<WireErrorData>(structured)
+        .expect("the structured content is the typed failure");
     result
 }
 

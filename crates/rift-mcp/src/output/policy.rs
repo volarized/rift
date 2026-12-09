@@ -14,7 +14,8 @@ pub enum OutputPolicy {
     /// Forwards `content` and `structuredContent`, lists `outputSchema`, and forwards every
     /// content of a resource read.
     All,
-    /// Forwards `content` alone, lists no `outputSchema`, and forwards the contents of a
+    /// Forwards `content` alone, except that a failed call keeps its typed failure as
+    /// `structuredContent`. Lists no `outputSchema`, and forwards the contents of a
     /// resource read that are not JSON when another representation is present.
     #[default]
     Text,
@@ -40,12 +41,14 @@ impl OutputPolicy {
 
     /// One completed tool result, as this policy forwards it.
     ///
-    /// `Text` removes `structured_content`; `content`, `is_error`, and the
-    /// other fields stay as received.
+    /// `Text` removes `structured_content` from a result that succeeded; a result with
+    /// `is_error` keeps its typed failure, so a client can read its `code` and `retry`.
+    /// `content`, `is_error`, and the other fields stay as received.
     #[must_use]
     pub fn select_result(self, mut result: CallToolResult) -> CallToolResult {
         match self {
             Self::All => {}
+            Self::Text if result.is_error == Some(true) => {}
             Self::Text => result.structured_content = None,
         }
         result
@@ -188,12 +191,12 @@ mod tests {
     }
 
     #[test]
-    fn text_keeps_is_error_on_an_error_result_with_structured_content() {
+    fn text_keeps_an_error_result_with_its_structured_content() {
         let result = CallToolResult::structured_error(json!({"code": "invalid_request"}));
         assert_eq!(OutputPolicy::All.select_result(result.clone()), result);
         let selected = OutputPolicy::Text.select_result(result.clone());
         assert_eq!(selected.is_error, Some(true));
-        assert_eq!(selected.structured_content, None);
+        assert_eq!(selected.structured_content, result.structured_content);
         assert_eq!(selected.content, result.content);
     }
 

@@ -4899,7 +4899,7 @@ mod tests {
             .call_tool(CallToolRequestParams::new("failing"))
             .await?;
         assert_eq!(result.is_error, Some(true));
-        assert_eq!(result.structured_content, None);
+        assert_eq!(result.structured_content, Some(json!({"code": "failed"})));
         assert_eq!(result.content.len(), 1, "content must stay: {result:?}");
         Ok(())
     }
