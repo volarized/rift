@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_syntax::{
     ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustMacroName, RustStdName,
-    StaticRustMacroBarrier,
+    ScopeRange, StaticRustMacroBarrier,
 };
 
 use super::{Scope, SelectedFile, consume, group};
@@ -69,7 +69,7 @@ impl<'a> Tokens<'a> {
                 .checked_mul(limits.syntax_depth_max())?,
         };
         let scopes = file.syntax.scope()?;
-        if scopes.first().map(|(range, _)| *range) != Some(range) {
+        if !matches!(scopes.first(), Some((ScopeRange::File, _))) {
             return None;
         }
         let isolated = match (selected, configuration) {
@@ -82,15 +82,19 @@ impl<'a> Tokens<'a> {
             }
             _ => Vec::new(),
         };
-        for (scope_range, children) in scopes {
-            if within_module(&isolated, *scope_range) {
+        for (place, children) in scopes {
+            let scope_range = match place {
+                ScopeRange::File => range,
+                ScopeRange::Inner(inner) => *inner,
+            };
+            if within_module(&isolated, scope_range) {
                 continue;
             }
             let Some(children) = children else {
                 result.complete = false;
                 continue;
             };
-            let top_level = *scope_range == range
+            let top_level = *place == ScopeRange::File
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0;
             for child in children {
@@ -197,11 +201,13 @@ impl<'a> Tokens<'a> {
         )?;
         let complete_scopes = scopes
             .iter()
-            .filter_map(|(range, children)| children.as_ref().map(|_| *range))
-            .collect::<BTreeSet<_>>();
+            .filter(|(_, children)| children.is_some())
+            .map(|(place, _)| *place)
+            .collect::<BTreeSet<ScopeRange>>();
         let incomplete_scopes = scopes
             .iter()
-            .filter_map(|(range, children)| children.is_none().then_some(*range))
+            .filter(|(_, children)| children.is_none())
+            .filter_map(|(place, _)| place.resolve(file.source))
             .collect::<Vec<_>>();
         let function_prefixes = symbols
             .iter()
@@ -237,7 +243,7 @@ impl<'a> Tokens<'a> {
             // A nested inline module has its own import namespace. Only omit
             // its checked scope from the enclosing derive proof, and keep any
             // explicit macro declarations or possible module-level effects.
-            if complete_scopes.contains(&body)
+            if complete_scopes.contains(&ScopeRange::Inner(body))
                 && self.configured_item(symbol.item_range, Some(configuration)) == Some(true)
                 && self
                     .charge(effects.len().checked_add(incomplete_scopes.len())?)
@@ -455,6 +461,12 @@ impl<'a> Tokens<'a> {
         }
         self.work.set(work);
         Some(())
+    }
+
+    /// The original tokens this value scanned. Comments are not tokens, so a comment
+    /// changes neither this count nor a budget charged with it.
+    pub(super) fn visited(&self) -> usize {
+        self.rows.len()
     }
 
     fn names(

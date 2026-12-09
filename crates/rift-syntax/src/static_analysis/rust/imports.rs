@@ -151,7 +151,7 @@ impl Kinds {
             facts.rust_uses.push(StaticRustUse {
                 range: byte_range(element)?,
                 path: prefix,
-                scope: byte_range(scope)?,
+                scope: self.static_scope(scope)?,
                 glob: true,
                 visibility,
             });
@@ -177,7 +177,7 @@ impl Kinds {
         facts.rust_uses.push(StaticRustUse {
             range,
             path: prefix,
-            scope: byte_range(scope)?,
+            scope: self.static_scope(scope)?,
             glob,
             visibility,
         });

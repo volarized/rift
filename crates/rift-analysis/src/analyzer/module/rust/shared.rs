@@ -108,6 +108,7 @@ impl Routes {
         true
     }
 
+    #[rift_tracing::timed("analysis.rust_prepare_projections", component = "analysis")]
     pub(super) fn projections(
         self,
         input: &ModulePlacementInput<'_>,

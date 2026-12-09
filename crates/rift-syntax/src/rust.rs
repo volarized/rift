@@ -793,18 +793,28 @@ impl RustQuery {
         source: &str,
         captures_max: usize,
     ) -> Result<Vec<RustQueryCapture>, RiftError> {
-        if captures_max == 0 {
-            return errors::syntax::zero_limit().bound("captures_max").fail();
-        }
-        if source.len() > SOURCE_BYTES_MAX_DEFAULT {
-            return errors::syntax::source_too_large()
-                .source_bytes(source.len())
-                .source_bytes_max(SOURCE_BYTES_MAX_DEFAULT)
-                .fail();
-        }
+        admit_query(source, captures_max)?;
         let mut parser = rust_parser()?;
         let tree = parse_tree(&mut parser, source, SyntaxLimits::DEFAULT)
             .ok_or_else(|| errors::syntax::parse_cancelled().error())?;
+        self.captures_in(&tree, source, captures_max)
+    }
+
+    /// Executes query over `tree`, already parsed from `source`, under the bounds
+    /// [`Self::captures`] applies.
+    ///
+    /// The answer equals the one [`Self::captures`] gives when `tree` is the tree it parses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] for zero bound, oversized source, or capture overflow.
+    pub(crate) fn captures_in(
+        &self,
+        tree: &tree_sitter::Tree,
+        source: &str,
+        captures_max: usize,
+    ) -> Result<Vec<RustQueryCapture>, RiftError> {
+        admit_query(source, captures_max)?;
         let mut cursor = QueryCursor::new();
         let mut query_captures = cursor.captures(&self.inner, tree.root_node(), source.as_bytes());
         let mut captures = Vec::new();
@@ -895,7 +905,10 @@ impl SyntaxProvider for RustSyntaxProvider {
         let generic_references =
             generics::references(source.text, &syntax_elements, &symbols, &facts);
         facts.set_rust_generic_references(generic_references);
-        Ok(SyntaxDocument::new_rust(
+        // The tree in hand answers the invocation ranges, so a later read parses no second time.
+        let invocation_ranges = parses_as_query(source.text, limits)
+            .then(|| macro_invocation_ranges(source.text, Some(&tree), usize::MAX));
+        let document = SyntaxDocument::new_rust(
             self.language.clone(),
             source,
             limits,
@@ -903,7 +916,11 @@ impl SyntaxProvider for RustSyntaxProvider {
             symbols,
             tree.root_node().has_error(),
         )
-        .with_static_facts(Some(facts)))
+        .with_static_facts(Some(facts));
+        Ok(match invocation_ranges {
+            Some(ranges) => document.with_rust_macro_invocation_ranges(ranges),
+            None => document,
+        })
     }
 
     fn syntax_element_kinds(&self, kind: &str) -> Vec<SyntaxKind> {
@@ -1255,6 +1272,54 @@ fn rust_parser() -> Result<Parser, RiftError> {
             .error()
     })?;
     Ok(parser)
+}
+
+/// Refuses a query run [`RustQuery::captures`] refuses before it reads a tree.
+fn admit_query(source: &str, captures_max: usize) -> Result<(), RiftError> {
+    if captures_max == 0 {
+        return errors::syntax::zero_limit().bound("captures_max").fail();
+    }
+    if source.len() > SOURCE_BYTES_MAX_DEFAULT {
+        return errors::syntax::source_too_large()
+            .source_bytes(source.len())
+            .source_bytes_max(SOURCE_BYTES_MAX_DEFAULT)
+            .fail();
+    }
+    Ok(())
+}
+
+/// Query that captures every Rust macro invocation, nested ones included.
+const MACRO_INVOCATIONS: &str = "(macro_invocation) @invocation";
+
+/// Ranges of every Rust macro invocation in `source`, in source order.
+///
+/// Reads `tree` when the caller holds the tree [`RustQuery::captures`] parses, and parses
+/// `source` otherwise. `None` is a refusal, as [`RustQuery::captures`] refuses.
+pub(crate) fn macro_invocation_ranges(
+    source: &str,
+    tree: Option<&tree_sitter::Tree>,
+    ranges_max: usize,
+) -> Option<std::sync::Arc<[ByteRange]>> {
+    static QUERY: OnceLock<Option<RustQuery>> = OnceLock::new();
+    let query = QUERY
+        .get_or_init(|| RustQuery::new(MACRO_INVOCATIONS).ok())
+        .as_ref()?;
+    match tree {
+        Some(tree) => query.captures_in(tree, source, ranges_max),
+        None => query.captures(source, ranges_max),
+    }
+    .ok()
+    .map(|captures| captures.into_iter().map(|capture| capture.range).collect())
+}
+
+/// Whether the tree parsed from `source` under `limits` is the tree [`RustQuery::captures`]
+/// parses under the default bounds.
+///
+/// Only the empty trait bound repair reads the bounds, and it runs only on a source that
+/// names `where`.
+fn parses_as_query(source: &str, limits: SyntaxLimits) -> bool {
+    limits.syntax_elements_max() == SyntaxLimits::DEFAULT.syntax_elements_max()
+        || !source.contains(RustKeyword::Where.as_str())
 }
 
 fn declaration_name(syntax_element: Node<'_>, text: &str) -> Option<String> {

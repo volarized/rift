@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use rift_protocol::read::{Documentation, Language, Signature, SymbolKind};
 use rift_syntax::{
-    ByteRange, RustModulePath, SyntaxFacts, SyntaxFactsParts, SyntaxNames, SyntaxSymbol,
+    ByteRange, RustModulePath, ScopeRange, SyntaxFacts, SyntaxFactsParts, SyntaxNames, SyntaxSymbol,
 };
 use serde::{Deserialize, Serialize};
 
@@ -150,7 +150,8 @@ impl CapturedSymbol {
 
 type MacroInvocation = ([u64; 2], Vec<[u64; 2]>, Option<Vec<[u64; 2]>>);
 
-type Scope = ([u64; 2], Option<Vec<[u64; 2]>>);
+/// A scope row: `None` for the file scope, the braces of an inline module otherwise.
+type Scope = (Option<[u64; 2]>, Option<Vec<[u64; 2]>>);
 
 #[derive(Serialize, Deserialize)]
 struct CapturedFacts {
@@ -208,7 +209,10 @@ impl CapturedFacts {
                 rows.iter()
                     .map(|(range, children)| {
                         (
-                            [range.start, range.end],
+                            match range {
+                                ScopeRange::File => None,
+                                ScopeRange::Inner(range) => Some([range.start, range.end]),
+                            },
                             children.as_ref().map(|children| {
                                 children
                                     .iter()
@@ -272,9 +276,11 @@ impl CapturedFacts {
                 }),
                 scope: self.scope.map(|rows| {
                     rows.into_iter()
-                        .map(|([start, end], children)| {
+                        .map(|(range, children)| {
                             (
-                                ByteRange { start, end },
+                                range.map_or(ScopeRange::File, |[start, end]| {
+                                    ScopeRange::Inner(ByteRange { start, end })
+                                }),
                                 children.map(|children| {
                                     children
                                         .into_iter()
