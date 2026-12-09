@@ -4228,6 +4228,11 @@ impl WorkspaceIndex {
     ) -> Result<Self, RiftError> {
         validate_project_owner(&owner)?;
         let revision = lineage.next()?;
+        // The previous index may be one of another root: a peer the preparation accepted.
+        // Its owner is the same, and every fact reused from it is found by a
+        // project-relative path and the content key held there, so none of them depends
+        // on the root. A previous index of the same preparation's root is checked by
+        // `WorkspaceIndexPreparation::accepts_previous`, root included.
         let previous = previous.filter(|index| index.owner == owner);
         let frameworks =
             contents.apply_frameworks(&root, &language, limits.syntax(), previous, &|| false)?;
@@ -4267,9 +4272,14 @@ impl WorkspaceIndex {
             reusable_documentation(previous),
         )?;
         let documentation_declarations = declarations.into_filed();
-        let lexical_projection_changes = previous.map_or_else(Vec::new, |prior| {
-            prior.projection_changes(&files, &raw_syntax, &frameworks)
-        });
+        // The projection changes name what moved since this root's own last publication.
+        // A peer of another root is no such publication, so beside one the list is the
+        // empty list of a first publication.
+        let lexical_projection_changes = previous
+            .filter(|prior| prior.root == root)
+            .map_or_else(Vec::new, |prior| {
+                prior.projection_changes(&files, &raw_syntax, &frameworks)
+            });
         Ok(Self {
             root,
             owner,
@@ -19551,10 +19561,64 @@ mod tests {
         }
     }
 
+    /// The facets of every identity `index` samples, each as its file and its declaration.
+    fn sampled_facets(index: &WorkspaceIndex) -> Vec<(SymbolFqdn, Vec<(ProjectPath, String)>)> {
+        index
+            .canonical_examples
+            .iter()
+            .map(|identity| {
+                let (facets, _) = index
+                    .facets_by_identity_page(identity, 0, 16)
+                    .expect("facets of a sampled identity");
+                let facets = facets
+                    .iter()
+                    .map(|facet| (facet.file.path().clone(), format!("{:?}", facet.symbol)))
+                    .collect();
+                (identity.clone(), facets)
+            })
+            .collect()
+    }
+
     /// What one publication answers with, revisions and identity keys excluded: held
-    /// bytes, declarations, edges, lexical rows, and warnings.
+    /// bytes, declarations, edges, lexical rows, warnings, documentation with the blocks
+    /// declarations attach, sampled identities with their facets, framework facts, and
+    /// the files left out.
     fn assert_publishes_as_cold(published: &WorkspaceIndex, root: &Path, case: &str) {
         let cold = indexed(root, &TextFileInclusion::default());
+        assert_eq!(
+            format!("{:?}", published.documentation),
+            format!("{:?}", cold.documentation),
+            "documentation: {case}"
+        );
+        assert_eq!(
+            format!("{:?}", published.documentation_declarations),
+            format!("{:?}", cold.documentation_declarations),
+            "attached declarations: {case}"
+        );
+        assert_eq!(
+            published.canonical_examples, cold.canonical_examples,
+            "sampled identities: {case}"
+        );
+        assert_eq!(
+            sampled_facets(published),
+            sampled_facets(&cold),
+            "facets: {case}"
+        );
+        assert_eq!(
+            format!("{:?}", published.frameworks),
+            format!("{:?}", cold.frameworks),
+            "framework context: {case}"
+        );
+        assert_eq!(
+            format!("{:?}", published.raw_syntax),
+            format!("{:?}", cold.raw_syntax),
+            "framework facts: {case}"
+        );
+        assert_eq!(
+            published.left_out.keys().collect::<Vec<_>>(),
+            cold.left_out.keys().collect::<Vec<_>>(),
+            "left out: {case}"
+        );
         let declarations = |index: &WorkspaceIndex| {
             index
                 .files()
@@ -19608,10 +19672,20 @@ mod tests {
             ),
             (
                 "src/lib.rs",
-                "pub mod a;\npub mod b;\npub mod gone;\n\npub fn entry() {\n    a::first();\n    b::second();\n}\n",
+                "pub mod a;\npub mod b;\npub mod gone;\npub mod mode;\npub mod user;\n\npub fn entry() {\n    a::first();\n    b::second();\n}\n",
             ),
             ("src/a.rs", "/// The first.\npub fn first() {}\n"),
-            ("src/b.rs", "pub fn second() {\n    crate::a::first();\n}\n"),
+            (
+                "src/b.rs",
+                "/// The second.\npub fn second() {\n    crate::a::first();\n}\n",
+            ),
+            // Unchanged in the linked worktree, while both declarations it calls change.
+            (
+                "src/user.rs",
+                "pub fn user() {\n    crate::gone::gone();\n    crate::b::second();\n}\n",
+            ),
+            // Unchanged in the linked worktree but for its executable bit.
+            ("src/mode.rs", "/// The mode.\npub fn mode() {}\n"),
             ("src/gone.rs", "pub fn gone() {}\n"),
             ("README.md", "# Seeded\n\nText.\n"),
             ("notes.txt", "Notes.\n"),
@@ -19647,9 +19721,18 @@ mod tests {
         git(&second, &["update-index", "--refresh"]);
         fs::write(
             second.join("src/b.rs"),
-            "pub fn second() {\n    crate::c::third();\n}\n",
+            "/// The second, by way of the third.\npub fn second() {\n    crate::c::third();\n}\n",
         )
         .expect("edited module");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(
+                second.join("src/mode.rs"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .expect("executable bit");
+        }
         fs::write(
             second.join("src/c.rs"),
             "pub fn third() {\n    crate::a::first();\n}\n",
@@ -19657,7 +19740,7 @@ mod tests {
         .expect("added module");
         fs::write(
             second.join("src/lib.rs"),
-            "pub mod a;\npub mod b;\npub mod c;\n\npub fn entry() {\n    a::first();\n    b::second();\n}\n",
+            "pub mod a;\npub mod b;\npub mod c;\npub mod mode;\npub mod user;\n\npub fn entry() {\n    a::first();\n    b::second();\n}\n",
         )
         .expect("edited library root");
         fs::remove_file(second.join("src/gone.rs")).expect("removed module");
@@ -19687,6 +19770,7 @@ mod tests {
     /// A linked worktree seeded with the main checkout's index publishes what a cold build
     /// of its own tree publishes, reads only the files that differ from the main checkout,
     /// and parses only the sources among them.
+    #[cfg(unix)]
     #[test]
     fn test_a_seeded_preparation_reads_only_the_files_that_differ_from_its_peer() {
         let (first, _parent, second) = edited_linked_checkout();
@@ -19705,7 +19789,7 @@ mod tests {
         let total = preparation
             .discover(&SourceVisibility::default(), &|| false)
             .expect("selected paths");
-        assert_eq!(total, 7);
+        assert_eq!(total, 9);
         assert_eq!(
             preparation.next_checkpoint(),
             Some(total),
@@ -19716,14 +19800,29 @@ mod tests {
             .expect("seeded publication");
 
         assert_publishes_as_cold(&seeded, &second, "seeded from a peer");
+        assert!(
+            seeded.lexical_projection_changes().is_empty(),
+            "a first publication names no projection change, beside a peer or not"
+        );
         assert_eq!(
             preparation.files_taken_from_peer(),
-            3,
-            "the manifest, the first module, and the notes hold the blobs the peer holds"
+            4,
+            "the manifest, the first module, the calling module, and the notes hold the \
+             blobs the peer holds"
         );
         let parsed = parsed_apart_from(&seeded, &peer);
-        assert_eq!(parsed, ["README.md", "src/b.rs", "src/c.rs", "src/lib.rs"]);
-        assert_eq!(seeded.sources_shared_with(&peer), 2);
+        assert_eq!(
+            parsed,
+            [
+                "README.md",
+                "src/b.rs",
+                "src/c.rs",
+                "src/lib.rs",
+                "src/mode.rs"
+            ],
+            "the file whose executable bit alone moved is read and parsed again"
+        );
+        assert_eq!(seeded.sources_shared_with(&peer), 3);
         let notes = project("notes.txt");
         assert!(
             Arc::ptr_eq(
@@ -19734,7 +19833,7 @@ mod tests {
         );
         assert_eq!(
             peer.file_count(),
-            6,
+            8,
             "the peer keeps the file the linked worktree removed"
         );
     }

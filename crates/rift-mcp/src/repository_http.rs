@@ -1529,6 +1529,37 @@ mod tests {
         Ok(())
     }
 
+    /// Builds the tree at `root` with no peer and compares what `index` holds with it:
+    /// files, edges, lexical rows, and warnings.
+    async fn assert_holds_what_a_cold_build_holds(
+        index: &rift_index::WorkspaceIndex,
+        root: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cold_root = root.to_path_buf();
+        let cold = tokio::task::spawn_blocking(move || {
+            rift_index::WorkspaceIndex::build(
+                &cold_root,
+                rift_index::WorkspaceIndexLimits::default(),
+                &rift_core::SourceVisibility::default(),
+                &rift_core::TextFileInclusion::default(),
+            )
+        })
+        .await??;
+        assert_eq!(index.file_count(), cold.file_count());
+        assert_eq!(
+            index.edges(),
+            cold.edges(),
+            "the index beside a peer holds the edges a cold build of the worktree holds"
+        );
+        assert_eq!(
+            index.index_documents(),
+            cold.index_documents(),
+            "and the lexical rows"
+        );
+        assert_eq!(index.warnings(), cold.warnings());
+        Ok(())
+    }
+
     /// A linked worktree admitted beside the main worktree prepares its index from the
     /// main one's: it reads only the file it changed, parses only that file, and still
     /// answers for its own tree.
@@ -1615,6 +1646,7 @@ mod tests {
             content(main_index, "lib.rs"),
             "the changed file was read"
         );
+        assert_holds_what_a_cold_build_holds(linked_index, &linked).await?;
         server.stop.cancel();
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
         stopped?;
