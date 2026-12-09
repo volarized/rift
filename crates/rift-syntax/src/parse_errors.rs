@@ -614,7 +614,7 @@ mod tests {
             .rust_macro_invocation_ranges("", max)
             .expect("kept ranges");
         assert!(std::sync::Arc::ptr_eq(&kept, &again));
-        // Another bound is captured again: three invocations refuse a bound of two.
+        // Another bound applies to the kept answer: three invocations refuse a bound of two.
         assert_eq!(facts.rust_macro_invocation_ranges(text, 2), None);
         assert_eq!(
             facts
