@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rift_core::ProjectPath;
 use rift_protocol::read::ProjectPath as ObservationPath;
 
-use super::{Loader, PackageMetadata, entry_path, export_subpath_is_valid};
+use super::{Loader, PackageMetadata, ResolutionModes, entry_path, export_subpath_is_valid};
 use crate::static_resolution::{
     Spelling, declared_extensions, is_declaration_file, written_typescript,
 };
@@ -38,7 +38,19 @@ const TYPES_EXTENSIONS: [EcmaScriptExtension; 3] = [
 ];
 
 /// A package manifest as JSON.
-pub(crate) type Manifest = serde_json::Map<String, serde_json::Value>;
+#[derive(serde::Deserialize)]
+pub(crate) struct Manifest {
+    #[serde(rename = "type")]
+    pub(crate) module_type: Option<super::ModuleType>,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Manifest {
+    pub(crate) fn get(&self, key: &str) -> Option<&serde_json::Value> {
+        self.fields.get(key)
+    }
+}
 
 /// A manifest field TypeScript reads as a package file path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +98,12 @@ pub(crate) trait PackageFileFields {
 
 impl PackageFileFields for Manifest {
     fn string(&self, field: PackageFileField) -> Option<&str> {
+        self.fields.string(field)
+    }
+}
+
+impl PackageFileFields for serde_json::Map<String, serde_json::Value> {
+    fn string(&self, field: PackageFileField) -> Option<&str> {
         self.get(field.name())?.as_str()
     }
 }
@@ -123,6 +141,7 @@ pub(crate) struct PackageFiles<'input> {
     captured: BTreeSet<(&'input str, Option<usize>)>,
     manifests: BTreeMap<&'input str, &'input str>,
     observed: Option<&'input BTreeMap<ObservationPath, Option<ArchiveMemberKind>>>,
+    resolution: ResolutionModes,
 }
 
 impl<'input> PackageFiles<'input> {
@@ -150,6 +169,7 @@ impl<'input> PackageFiles<'input> {
                 .map(|source| (source.path().as_str(), source.text()))
                 .collect(),
             observed,
+            resolution: ResolutionModes::captured(sources.iter().chain(context).copied()),
         }
     }
 
@@ -331,8 +351,14 @@ impl<'input> PackageFiles<'input> {
         if !export_subpath_is_valid(&path) {
             return None;
         }
-        if let Some(file) = self.first_type_file(type_file_candidates(&path), declarations_only) {
+        let loader = self.resolution.mode(from.as_str());
+        if let Some(file) =
+            self.first_type_file(type_file_candidates(&path, loader), declarations_only)
+        {
             return Some(file);
+        }
+        if loader == Loader::Module {
+            return None;
         }
         // A folder's own manifest names one package file; the folder index follows when that
         // file is not found or the manifest names none.
@@ -342,8 +368,10 @@ impl<'input> PackageFiles<'input> {
                 serde_json::from_str::<Manifest>(self.manifests.get(manifest.as_str())?)
             && let Some(file) = metadata.package_file()
             && let Some(target) = folder_path(&path, file)
-            && let Some(found) =
-                self.first_type_file(package_file_candidates(&target, declarations_only), false)
+            && let Some(found) = self.first_type_file(
+                package_file_candidates(&target, declarations_only, loader),
+                false,
+            )
         {
             return Some(found);
         }
@@ -470,6 +498,7 @@ impl<'input> PackageFiles<'input> {
         &self,
         metadata: &PackageMetadata,
         entry: &ProjectPath,
+        loader: Loader,
     ) -> Vec<ProjectPath> {
         let Some(versions) = metadata
             .types_versions
@@ -506,8 +535,10 @@ impl<'input> PackageFiles<'input> {
                     .iter()
                     .filter_map(serde_json::Value::as_str)
                     .find_map(|target| {
-                        let candidates =
-                            written_file_candidates(&normalized(&target.replace('*', matched))?);
+                        let candidates = written_file_candidates(
+                            &normalized(&target.replace('*', matched))?,
+                            loader,
+                        );
                         match self.first(candidates) {
                             Entry::File(path) => Some(path),
                             Entry::Absent | Entry::Unknown => None,
@@ -518,7 +549,11 @@ impl<'input> PackageFiles<'input> {
     }
 
     /// Each versioned subpath can be imported even when exports is not consulted.
-    pub(super) fn versioned_type_roots(&self, metadata: &PackageMetadata) -> BTreeSet<ProjectPath> {
+    pub(super) fn versioned_type_roots(
+        &self,
+        metadata: &PackageMetadata,
+        loader: Loader,
+    ) -> BTreeSet<ProjectPath> {
         let mut requests = BTreeSet::new();
         let mut roots = BTreeSet::new();
         if let Some(versions) = metadata
@@ -542,7 +577,7 @@ impl<'input> PackageFiles<'input> {
                         if !target.contains('*') {
                             if let Some(path) = normalized(target)
                                 && let Entry::File(path) =
-                                    self.first(written_file_candidates(&path))
+                                    self.first(written_file_candidates(&path, loader))
                             {
                                 roots.insert(path);
                                 break;
@@ -562,14 +597,18 @@ impl<'input> PackageFiles<'input> {
             requests
                 .into_iter()
                 .filter_map(|path| ProjectPath::new(path).ok())
-                .flat_map(|entry| self.versioned_types(metadata, &entry)),
+                .flat_map(|entry| self.versioned_types(metadata, &entry, loader)),
         );
         roots
     }
 
-    /// The TypeScript entry before compiler-version redirects.
+    /// `CommonJS` candidates include every ESM candidate for this package inventory.
     pub(super) fn unversioned_types(&self, metadata: &PackageMetadata) -> Entry {
-        package_types_candidates(metadata.package_file())
+        self.types_for_loader(metadata, Loader::CommonJs)
+    }
+
+    fn types_for_loader(&self, metadata: &PackageMetadata, loader: Loader) -> Entry {
+        package_types_candidates(metadata.package_file(), loader, metadata.package_loader())
             .map_or(Entry::Absent, |candidates| self.first(candidates))
     }
 }
@@ -607,44 +646,80 @@ fn substitutions(path: &str, spelling: Spelling) -> Option<impl Iterator<Item = 
     )
 }
 
-/// TypeScript's `loadModuleFromFile`: the written extension substituted, then each supported
-/// extension appended.
-fn type_file_candidates(path: &str) -> Vec<String> {
-    substitutions(path, Spelling::Relative)
+/// TypeScript's `loadModuleFromFile`: substitute the written extension, then append
+/// supported extensions in `CommonJS` mode.
+fn type_file_candidates(path: &str, loader: Loader) -> Vec<String> {
+    let mut candidates = substitutions(path, Spelling::Relative)
         .into_iter()
         .flatten()
-        .chain(TYPES_EXTENSIONS.map(|extension| format!("{path}{}", extension.as_str())))
-        .collect()
+        .collect::<Vec<_>>();
+    if loader == Loader::CommonJs {
+        candidates
+            .extend(TYPES_EXTENSIONS.map(|extension| format!("{path}{}", extension.as_str())));
+    }
+    candidates
 }
 
 /// TypeScript's order for a package's types: the package file its manifest names, then the
-/// package's index, as `loadNodeModuleFromDirectoryWorker` tries them. `None` for a target
-/// outside the package.
-fn package_types_candidates(file: Option<&str>) -> Option<Vec<String>> {
+/// package's index in `CommonJS` mode, as `loadNodeModuleFromDirectoryWorker` tries them.
+/// A `CommonJS` package permits extension and folder lookup for its manifest path in either
+/// consumer mode. An ESM import of the package root still tries `index.js`, substituted, when
+/// the manifest has no `exports` (moduleNameResolver.ts:3121). The `Module` branch assumes a
+/// manifest without `exports`. `None` for a target outside the package.
+fn package_types_candidates(
+    file: Option<&str>,
+    loader: Loader,
+    package: Loader,
+) -> Option<Vec<String>> {
     let mut candidates = match file {
-        Some(file) => written_file_candidates(&normalized(file)?),
+        Some(file) => written_file_candidates(
+            &normalized(file)?,
+            if package == Loader::Module {
+                loader
+            } else {
+                Loader::CommonJs
+            },
+        ),
         None => Vec::new(),
     };
-    candidates.extend(TYPES_EXTENSIONS.map(|extension| format!("index{}", extension.as_str())));
+    if loader == Loader::CommonJs {
+        candidates.extend(TYPES_EXTENSIONS.map(|extension| format!("index{}", extension.as_str())));
+    } else {
+        candidates.extend(
+            substitutions(
+                &format!("index{}", EcmaScriptExtension::Js.as_str()),
+                Spelling::Relative,
+            )
+            .into_iter()
+            .flatten(),
+        );
+    }
     Some(candidates)
 }
 
 /// TypeScript's loader for a package path a manifest writes. The package folder itself names
 /// only its index.
-fn written_file_candidates(path: &str) -> Vec<String> {
+fn written_file_candidates(path: &str, loader: Loader) -> Vec<String> {
     if path.is_empty() {
+        if loader == Loader::Module {
+            return Vec::new();
+        }
         return TYPES_EXTENSIONS
             .map(|extension| format!("index{}", extension.as_str()))
             .to_vec();
     }
-    package_file_candidates(path, false)
+    package_file_candidates(path, false, loader)
 }
 
 /// TypeScript's loader for a manifest's package file (`loadFileNameFromPackageJsonField`, then
 /// `nodeLoadModuleByRelativeName` with `tryFile` probing). The file is first read as
 /// written: exactly with a TypeScript extension, else substituted, keeping declarations for a
-/// declarations-only lookup. Sources then join, with appended extensions and the file's index.
-pub(crate) fn package_file_candidates(file: &str, declarations_only: bool) -> Vec<String> {
+/// declarations-only lookup. `CommonJS` mode also tries appended extensions and the file's index.
+pub(crate) fn package_file_candidates(
+    file: &str,
+    declarations_only: bool,
+    loader: Loader,
+) -> Vec<String> {
     let mut candidates = Vec::new();
     if written_typescript(file) && (is_declaration_file(file) || !declarations_only) {
         candidates.push(file.to_owned());
@@ -656,9 +731,12 @@ pub(crate) fn package_file_candidates(file: &str, declarations_only: bool) -> Ve
                 .filter(|path| !declarations_only || is_declaration_file(path)),
         );
     }
-    candidates.extend(type_file_candidates(file));
-    candidates
-        .extend(TYPES_EXTENSIONS.map(|extension| format!("{file}/index{}", extension.as_str())));
+    candidates.extend(type_file_candidates(file, loader));
+    if loader == Loader::CommonJs {
+        candidates.extend(
+            TYPES_EXTENSIONS.map(|extension| format!("{file}/index{}", extension.as_str())),
+        );
+    }
     candidates
 }
 
@@ -784,7 +862,12 @@ pub(in crate::analyzer) fn build_paths(
     if metadata.exports.is_some() {
         return None;
     }
-    let declared = package_types_candidates(metadata.package_file()).unwrap_or_default();
+    let declared = package_types_candidates(
+        metadata.package_file(),
+        Loader::CommonJs,
+        metadata.package_loader(),
+    )
+    .unwrap_or_default();
     Some(requested_paths(
         runtime_candidates(metadata.main(), "")
             .unwrap_or_default()
@@ -805,6 +888,283 @@ fn requested_paths(paths: impl Iterator<Item = String>) -> Vec<ObservationPath> 
 #[cfg(test)]
 mod tests {
     use super::{PackageFiles, PackageSource, Presence, ProjectPath};
+
+    #[test]
+    fn manifest_1738_non_string_type_keeps_package_fields() {
+        for value in ["1", "true", "[]", "{}", r#""unknown""#] {
+            let text = format!(
+                r#"{{"type":{value},"name":"fixture","version":"1.0.0","main":"main.js","exports":"./main.js","workspaces":["packages/*"]}}"#
+            );
+            let manifest: super::Manifest = serde_json::from_str(&text).expect("manifest");
+            assert_eq!(manifest.module_type, Some(super::super::ModuleType::Other));
+            assert_eq!(
+                super::PackageFileFields::package_file(&manifest),
+                Some("main.js")
+            );
+            assert_eq!(
+                manifest.get("name").and_then(serde_json::Value::as_str),
+                Some("fixture")
+            );
+            assert_eq!(
+                manifest.get("exports").and_then(serde_json::Value::as_str),
+                Some("./main.js")
+            );
+            assert_eq!(
+                manifest.get("workspaces"),
+                Some(&serde_json::json!(["packages/*"]))
+            );
+            assert!(super::PackageMetadata::parse(&text).is_some());
+        }
+    }
+
+    #[test]
+    fn package_files_1738_follow_the_importer_and_package_modes() {
+        use super::{Entry, Loader, package_types_candidates};
+        let paths = ["lib/entry.ts", "lib/entry/index.d.ts", "index.d.ts"]
+            .map(|path| ProjectPath::new(path).expect("candidate path"));
+        let sources = paths.each_ref().map(|path| PackageSource::new(path, ""));
+        let observed =
+            package_types_candidates(Some("lib/entry"), Loader::CommonJs, Loader::Module)
+                .expect("candidates")
+                .into_iter()
+                .map(|path| (super::ObservationPath(path), None))
+                .collect();
+        let files = PackageFiles::from_sources(&sources, &[], Some(&observed));
+        for (importer, package, expected) in [
+            // The ESM package file is not found, so the root `index.js` substitution applies.
+            (Loader::Module, Loader::Module, &paths[2]),
+            (Loader::Module, Loader::CommonJs, &paths[0]),
+            (Loader::CommonJs, Loader::Module, &paths[0]),
+            (Loader::CommonJs, Loader::CommonJs, &paths[0]),
+        ] {
+            let module_type = if package == Loader::Module {
+                "module"
+            } else {
+                "commonjs"
+            };
+            let metadata = super::PackageMetadata::parse(&format!(r#"{{"name":"fixture","version":"1.0.0","type":"{module_type}","main":"lib/entry"}}"#)).expect("manifest");
+            let Entry::File(found) = files.types_for_loader(&metadata, importer) else {
+                panic!("importer {importer:?}, package {package:?}")
+            };
+            assert_eq!(
+                &found, expected,
+                "importer {importer:?}, package {package:?}"
+            );
+        }
+        for package in [Loader::Module, Loader::CommonJs] {
+            for file in [None, Some("missing")] {
+                let observed = package_types_candidates(file, Loader::CommonJs, package)
+                    .expect("candidates")
+                    .into_iter()
+                    .map(|path| (super::ObservationPath(path), None))
+                    .collect();
+                let files = PackageFiles::from_sources(&sources, &[], Some(&observed));
+                for loader in [Loader::Module, Loader::CommonJs] {
+                    let Entry::File(found) = files.first(
+                        package_types_candidates(file, loader, package).expect("candidates"),
+                    ) else {
+                        panic!("{file:?}, {loader:?}, {package:?}")
+                    };
+                    assert_eq!(found, paths[2], "{file:?}, {loader:?}, {package:?}");
+                }
+            }
+        }
+        assert_eq!(
+            package_types_candidates(None, Loader::Module, Loader::Module).expect("candidates"),
+            ["index.ts", "index.tsx", "index.d.ts"]
+        );
+    }
+
+    #[test]
+    fn package_files_1738_keep_exact_types_and_extension_substitution_in_esm() {
+        use super::{Loader, package_file_candidates};
+        for (written, available, expected) in [
+            (
+                "lib/entry.ts",
+                &["lib/entry.ts", "lib/entry.tsx"][..],
+                Some("lib/entry.ts"),
+            ),
+            (
+                "lib/entry.js",
+                &["lib/entry.d.ts", "lib/entry.js.ts"][..],
+                Some("lib/entry.d.ts"),
+            ),
+            (
+                "lib/entry",
+                &["lib/entry.ts", "lib/entry/index.d.ts"][..],
+                None,
+            ),
+            (
+                "lib/entry.js",
+                &["lib/entry.js.ts", "lib/entry.js/index.d.ts"][..],
+                None,
+            ),
+        ] {
+            let paths = available
+                .iter()
+                .map(|path| ProjectPath::new(*path).expect("path"))
+                .collect::<Vec<_>>();
+            let sources = paths
+                .iter()
+                .map(|path| PackageSource::new(path, ""))
+                .collect::<Vec<_>>();
+            let files = PackageFiles::from_sources(&sources, &[], None);
+            assert_eq!(
+                files
+                    .first_type_file(
+                        package_file_candidates(written, false, Loader::Module),
+                        false
+                    )
+                    .as_ref()
+                    .map(ProjectPath::as_str),
+                expected,
+                "{written}"
+            );
+        }
+    }
+
+    #[test]
+    fn versioned_types_1738_keep_the_importer_loader() {
+        use super::{Loader, PackageMetadata};
+        let paths =
+            ["target/index.d.ts", "exact.d.ts"].map(|path| ProjectPath::new(path).expect("path"));
+        let sources = paths.each_ref().map(|path| PackageSource::new(path, ""));
+        let observed = super::written_file_candidates("target", Loader::CommonJs)
+            .into_iter()
+            .map(|path| (super::ObservationPath(path), None))
+            .collect();
+        let files = PackageFiles::from_sources(&sources, &[], Some(&observed));
+        for mapping in [
+            r#""feature":["target","exact.d.ts"]"#,
+            r#""*":["target","exact.d.ts"]"#,
+        ] {
+            let metadata = PackageMetadata::parse(&format!(
+                r#"{{"name":"fixture","version":"1.0.0","type":"module","typesVersions":{{"*":{{{mapping}}}}}}}"#
+            )).expect("metadata");
+            let entry = ProjectPath::new("feature").expect("entry");
+            for (loader, expected) in [(Loader::Module, &paths[1]), (Loader::CommonJs, &paths[0])] {
+                assert_eq!(
+                    files.versioned_types(&metadata, &entry, loader).as_slice(),
+                    std::slice::from_ref(expected)
+                );
+                assert_eq!(
+                    files.versioned_type_roots(&metadata, loader),
+                    std::collections::BTreeSet::from([expected.clone()])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn root_redirects_1738_keep_the_importer_mode_in_module_packages() {
+        use super::Loader;
+        let paths = ["index.d.ts", "target/index.d.ts", "exact.d.ts"]
+            .map(|path| ProjectPath::new(path).expect("path"));
+        let sources = paths.each_ref().map(|path| PackageSource::new(path, ""));
+        let observed = super::written_file_candidates("target", Loader::CommonJs)
+            .into_iter()
+            .map(|path| (super::ObservationPath(path), None))
+            .collect();
+        let files = PackageFiles::from_sources(&sources, &[], Some(&observed));
+        for (kind, expected) in [
+            ("module", &[&paths[1], &paths[2]][..]),
+            ("commonjs", &[&paths[1]][..]),
+        ] {
+            let metadata = super::PackageMetadata::parse(&format!(
+                r#"{{"name":"fixture","version":"1.0.0","type":"{kind}","types":"index.d.ts","typesVersions":{{"*":{{"index.d.ts":["target","exact.d.ts"]}}}}}}"#
+            )).expect("metadata");
+            let super::Entry::File(entry) = files.unversioned_types(&metadata) else {
+                panic!("types entry")
+            };
+            let found = metadata
+                .root_redirect_loaders()
+                .iter()
+                .flat_map(|loader| files.versioned_types(&metadata, &entry, *loader))
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(found, expected.iter().copied().cloned().collect(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn relative_directories_1738_follow_the_importer_mode() {
+        let manifest = ProjectPath::new("package.json").expect("manifest");
+        let config = ProjectPath::new("tsconfig.json").expect("config");
+        let nested_manifest = ProjectPath::new("folder/package.json").expect("folder manifest");
+        let paths = [
+            "folder/main.d.ts",
+            "folder/index.d.ts",
+            "file.d.mts",
+            "bare/index.d.ts",
+        ]
+        .map(|path| ProjectPath::new(path).expect("source path"));
+        let sources = paths.each_ref().map(|path| PackageSource::new(path, ""));
+        for (options, importer, package, expected) in [
+            (
+                r#"{"moduleResolution":"node16"}"#,
+                "main.d.ts",
+                "module",
+                None,
+            ),
+            (
+                r#"{"moduleResolution":"nodenext"}"#,
+                "main.d.mts",
+                "commonjs",
+                None,
+            ),
+            (r#"{"module":"NodeNext"}"#, "main.d.ts", "module", None),
+            (
+                r#"{"moduleResolution":"node16"}"#,
+                "main.d.cts",
+                "module",
+                Some(&paths[0]),
+            ),
+            (
+                r#"{"moduleResolution":"nodenext"}"#,
+                "main.d.ts",
+                "commonjs",
+                Some(&paths[0]),
+            ),
+            (
+                r#"{"moduleResolution":"bundler","module":"nodenext"}"#,
+                "main.d.mts",
+                "module",
+                Some(&paths[0]),
+            ),
+            (
+                r#"{"moduleResolution":"node10"}"#,
+                "main.d.mts",
+                "module",
+                Some(&paths[0]),
+            ),
+        ] {
+            let manifest_text = format!(r#"{{"type":"{package}"}}"#);
+            let config_text = format!(r#"{{"compilerOptions":{options}}}"#);
+            let context = [
+                PackageSource::new(&manifest, &manifest_text),
+                PackageSource::new(&config, &config_text),
+                PackageSource::new(
+                    &nested_manifest,
+                    r#"{"type":"commonjs","types":"main.d.ts"}"#,
+                ),
+            ];
+            let files = PackageFiles::from_sources(&sources, &context, None);
+            let from = ProjectPath::new(importer).expect("importer");
+            assert_eq!(
+                files.relative_type_module(&from, "./folder").as_ref(),
+                expected,
+                "{options}, {importer}, {package}"
+            );
+            assert_eq!(
+                files.relative_type_module(&from, "./file.mjs").as_ref(),
+                Some(&paths[2])
+            );
+            assert_eq!(
+                files.relative_type_module(&from, "./bare").as_ref(),
+                expected.map(|_| &paths[3]),
+                "implicit index: {options}, {importer}, {package}"
+            );
+        }
+    }
 
     #[test]
     fn indexed_sources_match_path_and_byte_length_for_every_capture() {
@@ -981,7 +1341,12 @@ mod tests {
     #[test]
     fn package_types_1723_probe_an_extensionless_file_in_typescript_order() {
         assert_eq!(
-            super::package_types_candidates(Some("./lib/entry")).expect("package path"),
+            super::package_types_candidates(
+                Some("./lib/entry"),
+                super::Loader::CommonJs,
+                super::Loader::CommonJs
+            )
+            .expect("package path"),
             [
                 "lib/entry.ts",
                 "lib/entry.tsx",

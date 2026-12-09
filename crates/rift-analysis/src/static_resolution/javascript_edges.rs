@@ -17,10 +17,11 @@ use rift_syntax::{
     TypeScriptSyntaxProvider,
 };
 
-use super::javascript::{AssignedMemberSite, MemberMode, ModuleMode, js_binding};
+use super::javascript::{AssignedMemberSite, ImportKind, MemberMode, ModuleMode, js_binding};
 use super::javascript_exports::{self, is_declaration_file, matches_export_form};
 use super::javascript_parameters::ParameterReads;
 use super::{Binding, File, Index, StaticOccurrence, StaticResolution, Target, Work};
+use crate::analyzer::module::typescript::Loader;
 
 impl<'source> Index<'source> {
     /// References local export names at their written declaration namespace sites.
@@ -373,7 +374,7 @@ impl<'source> Index<'source> {
         if !(specifier.starts_with("./") || specifier.starts_with("../")) {
             return None;
         }
-        let destination = self.javascript_specifier_file(file, module, false, work)?;
+        let destination = self.javascript_specifier_file(file, module, ImportKind::Static, work)?;
         let type_target =
             typed.and_then(|_| self.javascript_target(file, range, ReferenceRole::Type, work));
         let value_target =
@@ -465,6 +466,17 @@ impl<'source> Index<'source> {
         parameter_reads: &mut ParameterReads,
     ) {
         self.javascript_references(file, work, result, parameter_reads);
+        for &module in file.facts.javascript_dynamic_imports() {
+            if !work.charge() {
+                return;
+            }
+            result.record(self.javascript_module_specifier(
+                file,
+                module,
+                ImportKind::Dynamic,
+                work,
+            ));
+        }
         if work.exhausted {
             return;
         }
@@ -695,7 +707,7 @@ impl<'source> Index<'source> {
             if !(specifier.starts_with("./") || specifier.starts_with("../")) {
                 return None;
             }
-            self.javascript_specifier_file(file, module, false, work)?
+            self.javascript_specifier_file(file, module, ImportKind::Static, work)?
                 .typescript_direct_namespace_export_pair(file.text(export)?, work)?
         } else {
             file.typescript_local_namespace_pair(name, range.start, work, |kind| {
@@ -1141,6 +1153,17 @@ impl<'source> Index<'source> {
         module: ByteRange,
         work: &mut Work,
     ) -> Option<StaticOccurrence> {
+        // Node ESM file lookup applies to JavaScript only under node16 or nodenext.
+        if EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+            && self
+                .javascript
+                .typescript_loader(file.document.path.as_str())
+                == Loader::Module
+        {
+            let imported =
+                self.javascript_specifier_file(file, module, ImportKind::Static, work)?;
+            return self.javascript_import_module_occurrence(file, range, imported, work);
+        }
         let path = super::javascript_exports::relative_path(
             file.document.path.as_str(),
             file.text(module)?,
@@ -1416,7 +1439,7 @@ impl<'source> Index<'source> {
                     && let Some(module) = commonjs_literal_require(file.document.source, call)
                     && self.builtin_require(file, call.callee_range.start, work)
                     && let Some(imported) =
-                        self.javascript_module_specifier(file, module, true, work)
+                        self.javascript_module_specifier(file, module, ImportKind::Require, work)
                 {
                     result.record(Some(imported));
                 }
@@ -1480,7 +1503,7 @@ impl<'source> Index<'source> {
                     && let Some(module) = commonjs_literal_require(file.document.source, call)
                     && self.builtin_require(file, call.callee_range.start, work)
                     && let Some(imported) =
-                        self.javascript_module_specifier(file, module, true, work)
+                        self.javascript_module_specifier(file, module, ImportKind::Require, work)
                 {
                     result.record(Some(imported));
                 }
@@ -1500,18 +1523,22 @@ impl<'source> Index<'source> {
             if !work.charge() {
                 return;
             }
-            let (module, require) = match binding.kind {
+            let (module, kind) = match binding.kind {
                 StaticBindingKind::JavaScriptImport { module, .. }
-                | StaticBindingKind::JavaScriptEdgeNamespace { module } => (module, false),
+                | StaticBindingKind::JavaScriptEdgeNamespace { module } => {
+                    (module, ImportKind::Static)
+                }
                 StaticBindingKind::JavaScriptRequire {
                     module, require, ..
-                } if self.builtin_require(file, require.start, work) => (module, true),
+                } if self.builtin_require(file, require.start, work) => {
+                    (module, ImportKind::Require)
+                }
                 _ => continue,
             };
             if file.inactive(binding.name, work) || !selected.insert(module) {
                 continue;
             }
-            let occurrence = self.javascript_module_specifier(file, module, require, work);
+            let occurrence = self.javascript_module_specifier(file, module, kind, work);
             if occurrence.is_some() {
                 result.record(occurrence);
             }
@@ -1536,7 +1563,8 @@ impl<'source> Index<'source> {
             {
                 continue;
             }
-            let occurrence = self.javascript_module_specifier(file, module, false, work);
+            let occurrence =
+                self.javascript_module_specifier(file, module, ImportKind::Static, work);
             if occurrence.is_some() {
                 result.record(occurrence);
             }
@@ -1547,7 +1575,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         module: ByteRange,
-        require: bool,
+        kind: ImportKind,
         work: &mut Work,
     ) -> Option<StaticOccurrence> {
         let range = ByteRange {
@@ -1555,12 +1583,12 @@ impl<'source> Index<'source> {
             end: module.end.checked_add(1)?,
         };
         let literal = file.text(range)?.as_bytes();
-        if !matches!(literal.first().copied(), Some(b'\'' | b'"'))
+        if !matches!(literal.first().copied(), Some(b'\'' | b'"' | b'`'))
             || literal.first() != literal.last()
         {
             return None;
         }
-        let imported = self.javascript_specifier_file(file, module, require, work)?;
+        let imported = self.javascript_specifier_file(file, module, kind, work)?;
         self.javascript_import_module_occurrence(file, range, imported, work)
     }
 
@@ -1568,7 +1596,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         module: ByteRange,
-        require: bool,
+        kind: ImportKind,
         work: &mut Work,
     ) -> Option<&File<'source>> {
         let current = file.document.path.as_str();
@@ -1579,16 +1607,17 @@ impl<'source> Index<'source> {
                 &self.javascript,
                 file,
                 specifier,
-                require,
+                kind,
                 work,
             );
         }
-        if !require
+        if kind != ImportKind::Require
             && let Some(imported) = javascript_exports::workspace_import_file(
                 &self.files,
                 &self.javascript,
                 file,
                 specifier,
+                kind,
                 work,
             )
         {
@@ -1596,15 +1625,40 @@ impl<'source> Index<'source> {
         }
         let path = javascript_exports::relative_path(current, specifier, work)?;
         let declaration_only = javascript_exports::is_declaration_file(current);
-        let imported = if declaration_only {
+        let loader = kind.loader(&self.javascript, current);
+        // TypeScript applies Node ESM file lookup to JavaScript only under node16 or
+        // nodenext. Bundler and node10 projects keep extension and folder probing.
+        if EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+            && loader == Loader::Module
+        {
+            let imported = javascript_exports::javascript_esm_extension(&path)
+                .then(|| self.files.get(&path))
+                .flatten()?;
+            imported.document.placement.logical_identity(".")?;
+            return Some(imported);
+        }
+        let imported = if declaration_only
+            || (kind != ImportKind::Require
+                && loader == Loader::Module
+                && EcmaScriptLanguage::TypeScript.matches(&file.document.facts.language().name))
+        {
             javascript_exports::declared_file(
                 &self.files,
                 &self.javascript,
                 &path,
                 javascript_exports::Spelling::Relative,
+                loader,
             )
+            .or_else(|| {
+                (loader == Loader::Module && javascript_exports::module_extension(&path))
+                    .then(|| self.files.get(&path))
+                    .flatten()
+            })
         } else {
-            if !require && self.javascript.mode(current, work) == ModuleMode::CommonJs {
+            if kind != ImportKind::Require
+                && !kind.is_esm_dynamic(&self.javascript, current)
+                && self.javascript.mode(current, work) == ModuleMode::CommonJs
+            {
                 return None;
             }
             javascript_exports::module_file_with_runtime_observations(
@@ -1612,7 +1666,7 @@ impl<'source> Index<'source> {
                 &self.javascript,
                 &path,
                 false,
-                require,
+                kind == ImportKind::Require,
             )
         }?;
         imported.document.placement.logical_identity(".")?;

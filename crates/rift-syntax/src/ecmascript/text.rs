@@ -117,6 +117,8 @@ text_enum! {
         Const => "const",
         Var => "var",
         Null => "null",
+        Private => "private",
+        Protected => "protected",
     }
 }
 
@@ -124,6 +126,10 @@ text_enum! {
     /// Well-known ECMAScript names and exact standard constructs recognized by resolution.
     EcmaScriptWellKnownName, ecmascript_well_known_names_round_trip {
         Commonjs => "commonjs",
+        Node16 => "node16",
+        Node18 => "node18",
+        Node20 => "node20",
+        NodeNext => "nodenext",
         Undefined => "undefined",
         Module => "module",
         Exports => "exports",
@@ -303,6 +309,8 @@ text_enum! {
         StatementBlock => "statement_block",
         String => "string",
         StringFragment => "string_fragment",
+        TemplateString => "template_string",
+        TemplateInterpolation => "template_substitution",
         TernaryExpression => "ternary_expression",
         TypeAliasDeclaration => "type_alias_declaration",
         TypeIdentifier => "type_identifier",

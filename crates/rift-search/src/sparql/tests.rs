@@ -9,8 +9,8 @@ use rift_protocol::revision::Revision;
 
 use super::{
     GraphAnswer, GraphDataset, GraphDatasetBuilder, GraphFact, GraphLimits, GraphQuery, GraphTerm,
-    HistoryEvent, QueryCancellation, RevisionIri, SymbolRelation, SymbolSelection, SyntaxAddress,
-    SyntaxFact, SyntaxLocation,
+    HistoryEvent, QueryCancellation, RevisionIri, SemanticEdges, SemanticInventory, SymbolRelation,
+    SymbolSelection, SyntaxAddress, SyntaxFact, SyntaxLocation,
 };
 
 const MAIN: &str = "rift://symbol/local/~/rust/app/main";
@@ -312,6 +312,28 @@ fn reifier_metadata_in_an_optional_pattern_selects_the_captured_edges() {
             .reification
             .includes(super::VocabularyProperty::Derivation)
     );
+}
+
+#[test]
+fn edge_records_alone_select_the_captured_edge_inventory() {
+    let limits = GraphLimits::default();
+    let metadata_only = SemanticInventory {
+        edges: SemanticEdges {
+            metadata: true,
+            ..SemanticEdges::default()
+        },
+        ..SemanticInventory::default()
+    };
+    for text in [
+        "SELECT ?from ?kind ?to { ?e a :Edge; :from ?from; :to ?to; :kinds ?kind; :provider 'static' }",
+        "SELECT ?from ?kind ?to { ?e a :Edge; :from ?from; :to ?to; :kinds ?kind }",
+    ] {
+        let query = GraphQuery::parse(text, &limits).expect("edge record query parses");
+        let required = query
+            .semantic_inventory()
+            .expect("edge records select the captured inventory");
+        assert_eq!(required, metadata_only, "{text}");
+    }
 }
 
 #[test]

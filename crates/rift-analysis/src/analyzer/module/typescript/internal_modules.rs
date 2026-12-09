@@ -2,7 +2,7 @@
 
 use super::entry::{Entry, PackageFiles};
 use super::{
-    BTreeMap, BTreeSet, Exports, ModulePlacementInput, PackageMetadata, PreparedModule,
+    BTreeMap, BTreeSet, Exports, Loader, ModulePlacementInput, PackageMetadata, PreparedModule,
     ProjectPath, SelectedFile, SymbolFqdn, SymbolNamespace, binding_name, declaration_anchors,
     observations, prepare_anchors, selected_source_is_valid,
 };
@@ -190,9 +190,14 @@ fn entry_imported_modules(
         pending.extend(export_roots(files, exports));
     }
     // Resolution modes that do not read exports still apply typesVersions.
-    pending.extend(files.versioned_type_roots(metadata));
+    for loader in [Loader::Module, Loader::CommonJs] {
+        pending.extend(files.versioned_type_roots(metadata, loader));
+    }
     if let Entry::File(path) = files.unversioned_types(metadata) {
-        pending.extend(files.versioned_types(metadata, &path));
+        // Package-root redirects keep the importer mode only in a module package.
+        for loader in metadata.root_redirect_loaders() {
+            pending.extend(files.versioned_types(metadata, &path, *loader));
+        }
         pending.push(path);
     }
     let mut reached = BTreeSet::new();
@@ -585,10 +590,10 @@ fn held_modules(prepared: &PreparedModule) -> BTreeMap<(String, String), Option<
 }
 
 #[derive(Deserialize)]
-struct NestedManifest {
-    name: Option<String>,
+pub(super) struct NestedManifest {
+    pub(super) name: Option<String>,
     #[serde(rename = "type")]
-    module_type: Option<serde_json::Value>,
+    pub(super) module_type: Option<super::ModuleType>,
 }
 
 /// Directories below the package root whose own manifest names another package, or cannot

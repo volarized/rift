@@ -1828,6 +1828,24 @@ impl Kinds {
         else {
             return Ok(());
         };
+        // The TypeScript grammar aliases inline import types to call expressions.
+        if EcmaScriptNodeKind::Import.matches(callee.kind())
+            && syntax_element.grammar_id() == self.call
+        {
+            if !syntax_element.has_error()
+                && let Some(arguments) = syntax_element.child_by_field_id(self.arguments)
+                && let Some(literal) = {
+                    let mut cursor = arguments.walk();
+                    arguments
+                        .named_children(&mut cursor)
+                        .find(|child| !child.is_extra())
+                }
+                && let Some(module) = self.dynamic_import_literal(literal, source)?
+            {
+                facts.javascript_dynamic_imports.push(module);
+            }
+            return Ok(());
+        }
         let shape = if callee.kind_id() == self.identifier {
             if text(callee, source) == Some(EcmaScriptWellKnownName::Eval.as_str()) {
                 let root = enclosing(visited, &self.scopes[..1])
@@ -2608,6 +2626,35 @@ impl Kinds {
             return Ok(None);
         }
         let range = byte_range(syntax_element)?;
+        Ok(Some(ByteRange {
+            start: range.start + 1,
+            end: range.end - 1,
+        }))
+    }
+
+    /// Reads a string literal or a template literal without substitutions.
+    fn dynamic_import_literal(
+        &self,
+        literal: Node<'_>,
+        source: &str,
+    ) -> Result<Option<ByteRange>, RiftError> {
+        if !EcmaScriptNodeKind::TemplateString.matches(literal.kind()) {
+            return self.literal(literal, source);
+        }
+        let mut cursor = literal.walk();
+        if literal
+            .named_children(&mut cursor)
+            .any(|child| EcmaScriptNodeKind::TemplateInterpolation.matches(child.kind()))
+        {
+            return Ok(None);
+        }
+        if !text(literal, source)
+            .and_then(|value| value.strip_prefix('`')?.strip_suffix('`'))
+            .is_some_and(|value| !value.is_empty() && !value.contains('\\'))
+        {
+            return Ok(None);
+        }
+        let range = byte_range(literal)?;
         Ok(Some(ByteRange {
             start: range.start + 1,
             end: range.end - 1,
