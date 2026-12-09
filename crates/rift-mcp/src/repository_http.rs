@@ -122,6 +122,7 @@ pub(crate) async fn serve_repository_http(
     let stop = shutdown.child_token();
     let idle = Arc::new(IdleTracker::new());
     let registry = Arc::new(RepositoryWorkspaceRegistry {
+        peers: crate::peers::PeerIndexes::new(&authority_root),
         authority_root,
         common_directory,
         server_configuration: server_configuration.clone(),
@@ -217,6 +218,9 @@ pub(crate) struct RepositoryWorkspaceRegistry {
     idle_timeout: Duration,
     admissions: Arc<Semaphore>,
     workspaces_max: usize,
+    /// The index states the served worktrees publish, which a worktree admitted later
+    /// prepares beside.
+    peers: crate::peers::PeerIndexes,
     build_gate: AsyncMutex<()>,
     workspaces: AsyncMutex<
         std::collections::BTreeMap<std::path::PathBuf, Arc<OnceCell<RepositoryWorkspace>>>,
@@ -554,7 +558,7 @@ impl RepositoryWorkspaceRegistry {
             self.limits,
             storage,
             self.checkout,
-            self.blocking.clone(),
+            (self.blocking.clone(), self.peers.clone()),
         )
         .await
         else {
@@ -1496,6 +1500,111 @@ mod tests {
         Ok(())
     }
 
+    /// Moves the modification time of every one of `files` below `root` a minute back,
+    /// so the Git index written after them is never racy and each clean file names its
+    /// blob.
+    fn settle(root: &Path, files: &[&str]) -> std::io::Result<()> {
+        for file in files {
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(file))?
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))?;
+        }
+        Ok(())
+    }
+
+    /// A linked worktree admitted beside the main worktree prepares its index from the
+    /// main one's: it reads only the file it changed, parses only that file, and still
+    /// answers for its own tree.
+    #[tokio::test]
+    async fn a_worktree_admitted_beside_another_reads_only_the_files_that_differ()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const FILES: [&str; 5] = ["Cargo.toml", "lib.rs", "steady.rs", "wide.rs", "notes.txt"];
+
+        let _log = diagnostic_log()?;
+        let directory = tempfile::tempdir()?;
+        let main = committed_workspace(directory.path())?;
+        std::fs::write(
+            main.join("Cargo.toml"),
+            "[package]\nname='workspace_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        std::fs::write(main.join("steady.rs"), "pub fn steady() {}\n")?;
+        std::fs::write(main.join("wide.rs"), "pub fn wide() {}\n")?;
+        std::fs::write(main.join("notes.txt"), "Notes.\n")?;
+        settle(&main, &FILES)?;
+        rift_history::fixture::commit_all(&main, "add the shared files");
+        let linked_parent = tempfile::tempdir()?;
+        let linked = std::fs::canonicalize(linked_parent.path())?.join("linked");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        settle(&linked, &FILES)?;
+        rift_history::fixture::git(&linked, &["update-index", "--refresh"]);
+        std::fs::write(linked.join("lib.rs"), "pub fn cedar() {}\n")?;
+
+        let server = repository_server(&main).await?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        let _ = repository_symbol(&server, &linked, "cedar").await?;
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let mut indexes = Vec::new();
+        for root in [&main, &linked] {
+            let cell = registry
+                .workspaces
+                .lock()
+                .await
+                .get(root)
+                .cloned()
+                .ok_or("both worktrees are served")?;
+            let workspace = cell.get().ok_or("both worktrees are built")?;
+            indexes.push(workspace.server.published_index().await);
+        }
+        let [main_index, linked_index] = indexes.as_slice() else {
+            return Err("two indexes".into());
+        };
+
+        assert!(
+            linked_index.symbols("amber", 10)?.is_empty(),
+            "the linked worktree answers for its own tree"
+        );
+        assert_eq!(linked_index.file_count(), main_index.file_count());
+        assert_eq!(
+            linked_index.sources_shared_with(main_index),
+            linked_index.file_count() - 1,
+            "every source but the changed one is the file the main worktree parsed"
+        );
+        let content = |index: &rift_index::WorkspaceIndex, path: &str| {
+            let path = rift_core::ProjectPath::new(path).ok()?;
+            Some(index.text_file(&path)?.content().as_ptr())
+        };
+        for unchanged in ["Cargo.toml", "steady.rs", "wide.rs", "notes.txt"] {
+            assert_eq!(
+                content(linked_index, unchanged).ok_or("the linked worktree holds the file")?,
+                content(main_index, unchanged).ok_or("the main worktree holds the file")?,
+                "{unchanged} was taken from the main worktree, not read"
+            );
+        }
+        assert_ne!(
+            content(linked_index, "lib.rs"),
+            content(main_index, "lib.rs"),
+            "the changed file was read"
+        );
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
     /// A worktree whose folder is removed stops being served on the next release pass,
     /// active or not, and the process keeps serving the main worktree.
     #[tokio::test]
@@ -1557,6 +1666,7 @@ mod tests {
         let server_configuration =
             crate::validation::ConfigurationState::accept(root).server_configuration();
         Ok(super::RepositoryWorkspaceRegistry {
+            peers: crate::peers::PeerIndexes::new(root),
             authority_root: root.to_path_buf(),
             common_directory: root.to_path_buf(),
             blocking: crate::server::BlockingExecutor::for_configuration(&server_configuration)?,

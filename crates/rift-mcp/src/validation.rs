@@ -969,6 +969,9 @@ pub(crate) struct IndexSupervisorContext {
     /// Reads the dependency context of the complete selected set, after the complete
     /// publication; see [`publish_dependency_context_after`].
     pub(crate) context_reader: DependencyContextReader,
+    /// The other checkouts of the same repository this process serves. A process that
+    /// serves one workspace passes none.
+    pub(crate) peers: Option<crate::peers::PeerIndexes>,
 }
 
 /// Reads one workspace's dependency context under a compiled source policy and the
@@ -4707,6 +4710,14 @@ pub(crate) async fn discover_initial_workspace(
     let text_inclusion = configuration.text_inclusion();
     let languages = configuration.language_file_selections();
     let effective_limits = configuration.index_limits(limits)?;
+    // A checkout already published is taken before anything is read, so the pages read
+    // ahead of the sources come from it too. One still preparing is waited for later,
+    // after this checkout published its names.
+    let published_peer = match &context.peers {
+        Some(peers) => peers.published_beside(&context.root).await,
+        None => None,
+    };
+    let seeded_root = context.root.clone();
     let (preparation, source_policy, total, map_source_paths, map_text_paths, empty_index) =
         context
             .blocking
@@ -4725,6 +4736,9 @@ pub(crate) async fn discover_initial_workspace(
                         &cancelled,
                     )?;
                     let mut preparation = preparation;
+                    if let Some((peer, peer_root)) = published_peer {
+                        offer_peer(&mut preparation, &seeded_root, peer, &peer_root);
+                    }
                     let total = preparation.discover(&visibility, &cancelled)?;
                     let map_paths = preparation.discovered_map_paths()?;
                     // The first publication carries the documentation pages, read ahead
@@ -4900,6 +4914,18 @@ async fn prepare_initial_workspace_steps(
     let validation = Arc::clone(&context.validation);
     let cancellation = validation.cancellation.clone();
     let total = initial.total;
+    // Held until this preparation ends: while it derives its whole index, the other
+    // checkouts of the repository wait for that index instead of deriving their own.
+    let (_whole, seeded) = match &context.peers {
+        Some(_) if initial.preparation.is_seeded() => (None, true),
+        Some(peers) => {
+            let Some(seed) = peers.seed_for(&context.root, &cancellation).await else {
+                return Ok(());
+            };
+            seed_initial_preparation(context, &mut initial, seed)
+        }
+        None => (None, false),
+    };
     rift_tracing::info!(
         component = "index",
         operation = "index.build",
@@ -4927,6 +4953,17 @@ async fn prepare_initial_workspace_steps(
             "index preparation progressed"
         );
     }
+    if seeded {
+        rift_tracing::info!(
+            component = "index",
+            operation = "index.build",
+            total,
+            taken = initial.preparation.files_taken_from_peer(),
+            equal = initial.preparation.files_equal_to_peer(),
+            "index prepared beside another checkout of the repository; taken counts the \
+             files whose bytes were not read, equal the files read and found unchanged"
+        );
+    }
     let current = Arc::clone(&read_published(&context.published).await.current);
     if current.preparation.is_none() {
         start_dependency_context_read(context, &current);
@@ -4935,6 +4972,43 @@ async fn prepare_initial_workspace_steps(
         }
     }
     Ok(())
+}
+
+/// Gives `seed` to the initial preparation and answers the guard of a whole derivation,
+/// for its holder to keep, and whether the preparation accepted a peer to read and derive
+/// beside.
+fn seed_initial_preparation(
+    context: &IndexSupervisorContext,
+    initial: &mut InitialWorkspacePreparation,
+    seed: crate::peers::PeerSeed,
+) -> (Option<tokio::sync::OwnedMutexGuard<()>>, bool) {
+    match seed {
+        crate::peers::PeerSeed::Whole(whole) => (Some(whole), false),
+        crate::peers::PeerSeed::Peer(peer, peer_root) => (
+            None,
+            offer_peer(&mut initial.preparation, &context.root, peer, &peer_root),
+        ),
+    }
+}
+
+/// Offers `peer`, the complete index of the checkout at `peer_root`, to the preparation
+/// of the checkout at `root`, and answers whether the preparation accepted it.
+fn offer_peer(
+    preparation: &mut rift_index::WorkspaceIndexPreparation,
+    root: &Path,
+    peer: Arc<rift_index::WorkspaceIndex>,
+    peer_root: &Path,
+) -> bool {
+    let seeded = preparation.seed_from_peer(peer);
+    rift_tracing::info!(
+        component = "index",
+        operation = "index.build",
+        root = %root.display(),
+        peer = %peer_root.display(),
+        seeded,
+        "index preparation offered the index of another checkout of the repository"
+    );
+    seeded
 }
 
 async fn prepare_initial_workspace_batch(
@@ -7018,6 +7092,7 @@ pub(crate) mod tests {
         Ok((
             super::IndexSupervisorContext {
                 context_reader: super::workspace_context_reader(),
+                peers: None,
                 root: root.to_path_buf(),
                 limits,
                 published,
@@ -10740,6 +10815,7 @@ pub(crate) mod tests {
             invalidations,
             super::IndexSupervisorContext {
                 context_reader: super::workspace_context_reader(),
+                peers: None,
                 root: directory.path().to_path_buf(),
                 limits: WorkspaceIndexLimits::default(),
                 published: Arc::clone(&published),
@@ -10854,6 +10930,7 @@ pub(crate) mod tests {
             invalidations,
             super::IndexSupervisorContext {
                 context_reader: super::workspace_context_reader(),
+                peers: None,
                 root: directory.path().to_path_buf(),
                 limits: WorkspaceIndexLimits::default(),
                 published,
@@ -10919,6 +10996,7 @@ pub(crate) mod tests {
             invalidations,
             super::IndexSupervisorContext {
                 context_reader: super::workspace_context_reader(),
+                peers: None,
                 root: directory.path().join("vanished"),
                 limits: WorkspaceIndexLimits::default(),
                 published: Arc::clone(&published),
@@ -12363,6 +12441,7 @@ pub(crate) mod tests {
         let request = validation.take_pending();
         let context = super::IndexSupervisorContext {
             context_reader: super::workspace_context_reader(),
+            peers: None,
             root: root.to_path_buf(),
             limits: WorkspaceIndexLimits::default(),
             published: Arc::clone(state),
@@ -14536,6 +14615,7 @@ pub(crate) mod tests {
     ) -> super::IndexSupervisorContext {
         super::IndexSupervisorContext {
             context_reader: super::workspace_context_reader(),
+            peers: None,
             root: root.to_path_buf(),
             limits: WorkspaceIndexLimits::default(),
             published: Arc::clone(published),

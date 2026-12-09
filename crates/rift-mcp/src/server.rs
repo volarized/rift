@@ -454,6 +454,7 @@ fn index_supervisor_context(
         population: Some(population.clone()),
         lexical: Some(lexical.clone()),
         context_reader: crate::validation::workspace_context_reader(),
+        peers: None,
     }
 }
 
@@ -949,6 +950,16 @@ impl RiftMcp {
             "the fixture's dependency context stayed pending"
         );
         self
+    }
+
+    /// The index of the current publication.
+    pub(crate) async fn published_index(&self) -> Arc<rift_index::WorkspaceIndex> {
+        self.published
+            .read()
+            .await
+            .current
+            .reads
+            .workspace_index_handle()
     }
 
     /// Replaces the fixture's complete publication with a new preparation snapshot.
@@ -1693,6 +1704,8 @@ struct AssembleOptions {
     history_gate: Option<AnalysisGate>,
     blocking: Option<BlockingExecutor>,
     one_shot: bool,
+    /// The other checkouts of the repository the serving process serves.
+    peers: Option<crate::peers::PeerIndexes>,
 }
 
 /// One server built and not yet supervised: the watcher, the invalidations it feeds, and
@@ -1797,19 +1810,21 @@ impl RiftMcp {
                 history_gate: None,
                 blocking: None,
                 one_shot: false,
+                peers: None,
             },
         )
         .await?;
         Ok(assembled.supervised().await)
     }
 
-    /// Builds one workspace with a worker pool shared by its serving process.
+    /// Builds one workspace with a worker pool shared by its serving process, beside the
+    /// other checkouts of its repository that process serves.
     pub(crate) async fn build_with_storage_and_executor(
         root: &Path,
         limits: WorkspaceIndexLimits,
         storage: WorkspaceStorage,
         checkout: BuildCheckout,
-        blocking: BlockingExecutor,
+        (blocking, peers): (BlockingExecutor, crate::peers::PeerIndexes),
     ) -> Result<Self, RiftError> {
         let assembled = Self::assemble_with_executor(
             absolute_root(root)?,
@@ -1823,6 +1838,7 @@ impl RiftMcp {
                 history_gate: None,
                 blocking: Some(blocking),
                 one_shot: false,
+                peers: Some(peers),
             },
         )
         .await?;
@@ -1906,6 +1922,7 @@ impl RiftMcp {
                 history_gate,
                 blocking: None,
                 one_shot: false,
+                peers: None,
             },
         )
         .await
@@ -2018,7 +2035,7 @@ impl RiftMcp {
             current: published,
             failure: None,
         }));
-        let context = index_supervisor_context(
+        let mut context = index_supervisor_context(
             &root,
             limits,
             &published,
@@ -2027,6 +2044,10 @@ impl RiftMcp {
             &population,
             &lexical,
         );
+        if let Some(peers) = options.peers {
+            peers.serve(&root, &published);
+            context.peers = Some(peers);
+        }
         let supervisor_cancellation = Arc::new(validation.cancellation.clone().drop_guard());
         let (definitions, bindings) = startup_configuration.lsp_runtime_configuration();
         let engines = Arc::new(EngineHold::new(root.clone(), definitions, bindings));

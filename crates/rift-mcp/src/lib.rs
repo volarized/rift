@@ -15,6 +15,7 @@ pub mod logs;
 mod metrics;
 mod output;
 mod parameters;
+mod peers;
 mod proxy;
 pub mod repository;
 mod repository_http;

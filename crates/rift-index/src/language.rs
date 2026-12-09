@@ -78,6 +78,8 @@ pub struct WorkspaceLanguagePolicy {
     root: PathBuf,
     languages: Vec<EffectiveLanguage>,
     text: Option<PathMatcher>,
+    /// The patterns `text` was compiled from.
+    text_include: Vec<String>,
     excluded_lockfiles: BTreeSet<String>,
     frameworks: Vec<rift_protocol::configuration::SyntaxFrameworkConfiguration>,
 }
@@ -158,6 +160,7 @@ impl WorkspaceLanguagePolicy {
             root: root.to_path_buf(),
             languages,
             text,
+            text_include: text_inclusion.include().to_vec(),
             excluded_lockfiles: text_inclusion_lockfiles(text_inclusion),
             frameworks: selections.frameworks().to_vec(),
         })
@@ -184,6 +187,30 @@ impl WorkspaceLanguagePolicy {
             provider,
             matcher,
         })
+    }
+
+    /// Whether `other` selects the paths of its root as this policy selects the paths of
+    /// its own: the same effective language entries, text patterns, left-out lockfiles,
+    /// and frameworks. The roots may differ.
+    #[must_use]
+    pub fn selects_as(&self, other: &Self) -> bool {
+        let entry = |language: &'_ EffectiveLanguage| {
+            (
+                language.identity.clone(),
+                language.enabled,
+                language.stdlib,
+                language.include.clone(),
+                language.exclude.clone(),
+                language.provider.is_some(),
+            )
+        };
+        self.languages
+            .iter()
+            .map(entry)
+            .eq(other.languages.iter().map(entry))
+            && self.text_include == other.text_include
+            && self.excluded_lockfiles == other.excluded_lockfiles
+            && self.frameworks == other.frameworks
     }
 
     /// Effective entries in exact identity order.
