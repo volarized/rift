@@ -1243,6 +1243,12 @@ pub(super) fn children<'a>(
     if file.syntax.macro_invocations().is_none() || tokens.is_none() {
         scope.clear();
     }
+    // The cfg-if macro import leaves of the file, read once for its top-level use items.
+    let cfg_if_imports = if registry_cfg_if {
+        cfg_if_macro_imports(file)
+    } else {
+        Vec::new()
+    };
     for event in events(file) {
         match event {
             Event::Symbol(symbol) if symbol.kind == RustSymbolKind::MACRO => {
@@ -1273,28 +1279,10 @@ pub(super) fn children<'a>(
                     && tokens
                         .as_ref()
                         .and_then(|tokens| tokens.range(range))
-                        .is_some_and(|item| {
-                            matches!(
-                                item.as_slice(),
-                                [
-                                    RustKeyword::USE,
-                                    RustMacroName::CFG_IF,
-                                    ":",
-                                    ":",
-                                    RustMacroName::CFG_IF,
-                                    ";"
-                                ] | [
-                                    RustKeyword::USE,
-                                    ":",
-                                    ":",
-                                    RustMacroName::CFG_IF,
-                                    ":",
-                                    ":",
-                                    RustMacroName::CFG_IF,
-                                    ";"
-                                ]
-                            )
-                        })
+                        .is_some_and(|item| item.first() == Some(&RustKeyword::USE))
+                    && cfg_if_imports
+                        .iter()
+                        .any(|path| range.start <= path.start && path.end <= range.end)
                     && configuration.admitted(file.syntax, file.source, range) == Some(true);
                 context.item(
                     (file, &configuration),
@@ -1400,7 +1388,7 @@ fn top_level(file: &SelectedFile<'_>, range: ByteRange) -> bool {
 
 /// Whether a name of the file module may come before the extern prelude crate `cfg_if` at
 /// `range`, as a name bound in the module does in edition 2018 and later: a named `use` or
-/// `use .. as cfg_if` other than the import of the cfg-if macro itself, an
+/// `use .. as cfg_if` other than the import of the cfg-if macro or crate itself, an
 /// `extern crate .. as cfg_if`, or a glob import, whose names are unknown. Missing facts
 /// count as such a name.
 fn binds_cfg_if(file: &SelectedFile<'_>, range: ByteRange) -> bool {
@@ -1419,29 +1407,68 @@ fn binds_cfg_if(file: &SelectedFile<'_>, range: ByteRange) -> bool {
             named
                 && encloses(binding.scope)
                 && match binding.kind {
-                    // The cfg-if crate's macro import binds only the macro namespace.
+                    // The cfg-if crate's macro import binds only the macro namespace, and a
+                    // group's `self` binds the crate `cfg_if` itself.
                     rift_syntax::StaticBindingKind::RustUse { path } => {
-                        !text_range(file.source, path)
-                            .and_then(tokens)
-                            .is_some_and(|path| {
-                                matches!(
-                                    path.as_slice(),
-                                    [RustMacroName::CFG_IF, ":", ":", RustMacroName::CFG_IF]
-                                        | [
-                                            ":",
-                                            ":",
-                                            RustMacroName::CFG_IF,
-                                            ":",
-                                            ":",
-                                            RustMacroName::CFG_IF
-                                        ]
-                                )
-                            })
+                        !names_cfg_if(file, path, true)
                     }
                     rift_syntax::StaticBindingKind::RustExternCrate { .. } => true,
                     _ => false,
                 }
         })
+}
+
+/// The use leaves of `file` that import the cfg-if macro under its own name, alone or
+/// inside a group.
+fn cfg_if_macro_imports(file: &SelectedFile<'_>) -> Vec<ByteRange> {
+    file.syntax.static_facts().map_or_else(Vec::new, |facts| {
+        facts
+            .bindings()
+            .iter()
+            .filter_map(|binding| match binding.kind {
+                rift_syntax::StaticBindingKind::RustUse { path }
+                    if text_range(file.source, binding.name) == Some(RustMacroName::CFG_IF)
+                        && names_cfg_if(file, path, false) =>
+                {
+                    Some(path)
+                }
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Whether the use leaf at `leaf` of `file`, read with the prefixes of its enclosing groups,
+/// is `cfg_if::cfg_if` or `::cfg_if::cfg_if`, as in `use cfg_if::{self, cfg_if};`. With
+/// `itself`, the group's `self` that names the crate `cfg_if` counts too, as do `use cfg_if;`
+/// and `use ::cfg_if;`.
+fn names_cfg_if(file: &SelectedFile<'_>, leaf: ByteRange, itself: bool) -> bool {
+    let Some(imported) = file.syntax.static_facts().and_then(|facts| {
+        facts
+            .rust_uses()
+            .iter()
+            .find(|imported| imported.range == leaf && !imported.glob)
+    }) else {
+        return false;
+    };
+    let mut written = Vec::new();
+    for (index, part) in imported.path.iter().enumerate() {
+        let Some(part) = text_range(file.source, *part).and_then(tokens) else {
+            return false;
+        };
+        if index > 0 {
+            written.extend([":", ":"]);
+        }
+        written.extend(part);
+    }
+    match written.as_slice() {
+        [RustMacroName::CFG_IF, ":", ":", last]
+        | [":", ":", RustMacroName::CFG_IF, ":", ":", last] => {
+            *last == RustMacroName::CFG_IF || (itself && *last == RustKeyword::SELF_VALUE)
+        }
+        [RustMacroName::CFG_IF] | [":", ":", RustMacroName::CFG_IF] => itself,
+        _ => false,
+    }
 }
 
 impl Context<'_, '_> {

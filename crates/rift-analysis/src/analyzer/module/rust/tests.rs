@@ -4717,6 +4717,48 @@ cfg_if! {
 }
 
 #[test]
+fn grouped_registry_cfg_if_imports_declare_branch_modules() {
+    let chain = r#"{
+    if #[cfg(feature = "std")] {
+        mod inner;
+    }
+}
+"#;
+    let modules = [("src/inner.rs", "pub struct Inner;")];
+    // A group that holds the macro, or the macro and the crate itself, imports the registry
+    // macro and binds no other `cfg_if` before the extern prelude.
+    for import in [
+        "use cfg_if::{cfg_if};",
+        "use cfg_if::{self, cfg_if};",
+        "use ::cfg_if::{cfg_if};",
+    ] {
+        for invocation in ["cfg_if!", "cfg_if::cfg_if!"] {
+            let root = format!("{import}\n\n{invocation} {chain}");
+            let found = registry_cfg_if_anchors(REGISTRY_CFG_IF, &root, &modules);
+            assert_eq!(
+                declared_path(&found, "src/inner.rs", "Inner").unwrap_or_else(|| panic!("{root}")),
+                ["crate_root", "inner", "Inner"],
+                "{root}"
+            );
+        }
+    }
+    // An import of the crate itself binds no other `cfg_if` before the extern prelude.
+    for import in ["use cfg_if;", "use ::cfg_if;"] {
+        let root = format!("{import}\n\ncfg_if::cfg_if! {chain}");
+        let found = registry_cfg_if_anchors(REGISTRY_CFG_IF, &root, &modules);
+        assert_eq!(
+            declared_path(&found, "src/inner.rs", "Inner").unwrap_or_else(|| panic!("{root}")),
+            ["crate_root", "inner", "Inner"],
+            "{root}"
+        );
+    }
+    // A group of another path still binds its own `cfg_if` before the extern prelude.
+    let root = format!("use other::{{cfg_if}};\n\ncfg_if::cfg_if! {chain}");
+    let found = registry_cfg_if_anchors(REGISTRY_CFG_IF, &root, &modules);
+    assert_eq!(declared_path(&found, "src/inner.rs", "Inner"), None);
+}
+
+#[test]
 fn registry_cfg_if_chains_keep_documented_and_attributed_branch_modules() {
     let root = r#"use cfg_if::cfg_if;
 
