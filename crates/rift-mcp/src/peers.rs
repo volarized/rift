@@ -90,6 +90,12 @@ impl PeerIndexes {
         None
     }
 
+    /// Whether `root` is the main worktree, whose publication the other checkouts are
+    /// layered over.
+    pub(crate) fn is_base(&self, root: &Path) -> bool {
+        root == &*self.authority_root
+    }
+
     /// Every served checkout but the one at `root`, the main worktree first.
     fn served_beside(&self, root: &Path) -> Vec<(PathBuf, Arc<RwLock<IndexState>>)> {
         let checkouts = self

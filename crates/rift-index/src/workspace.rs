@@ -1885,6 +1885,9 @@ pub struct WorkspaceIndexPreparation {
     /// The complete index of another checkout of the same repository, when
     /// [`Self::seed_from_peer`] accepted one.
     peer: Option<Arc<WorkspaceIndex>>,
+    /// Whether the peer is the base this preparation's complete publication is layered
+    /// over: [`Self::seed_from_base`] accepted it.
+    layered: bool,
 }
 
 /// Counts of one running preparation, read without waiting for it.
@@ -2036,6 +2039,7 @@ impl WorkspaceIndexPreparation {
             pages: None,
             pages_ahead: 0,
             peer: None,
+            layered: false,
         })
     }
 
@@ -2060,6 +2064,18 @@ impl WorkspaceIndexPreparation {
         self.peer = accepted.then_some(peer);
         self.read = std::mem::take(&mut self.read).beside(self.peer.clone());
         accepted
+    }
+
+    /// Seeds this preparation with `base`, the complete publication of the repository's
+    /// main worktree, as [`Self::seed_from_peer`] does, and answers whether the
+    /// preparation accepted it.
+    ///
+    /// The complete publication of an accepted base is layered over it: it shares what
+    /// the base holds for every path the two hold alike and holds apart only the paths
+    /// that differ. What it publishes is what [`Self::seed_from_peer`] publishes.
+    pub fn seed_from_base(&mut self, base: Arc<WorkspaceIndex>) -> bool {
+        self.layered = self.seed_from_peer(base);
+        self.layered
     }
 
     /// Whether the preparation accepted a peer.
@@ -2749,8 +2765,9 @@ impl WorkspaceIndexPreparation {
                 _ => previous.filter(|index| self.accepts_previous(index)),
             },
         )?;
-        Ok(match (&self.pages, complete) {
-            (Some(pages), false) => index.with_pages(Arc::clone(pages)),
+        Ok(match (&self.pages, complete, &self.peer) {
+            (Some(pages), false, _) => index.with_pages(Arc::clone(pages)),
+            (_, true, Some(base)) if self.layered => index.layered_over(base),
             _ => index,
         })
     }
@@ -4591,8 +4608,16 @@ impl WorkspaceIndex {
             .count()
     }
 
+    /// This index over the base `published`, the publication of another checkout, holds.
+    fn layered_over(mut self, published: &Self) -> Self {
+        self.documentation_declarations = self
+            .documentation_declarations
+            .layered_over(&published.documentation_declarations);
+        self
+    }
+
     /// Whether this index and `other` read the declarations of their files from one base:
-    /// one of the two was rebuilt from the other, or both from a third.
+    /// one of the two is layered over the other, or both over a third.
     #[must_use]
     pub fn declarations_share_base_with(&self, other: &Self) -> bool {
         self.documentation_declarations
@@ -19890,14 +19915,37 @@ mod tests {
         assert_eq!(parsed, ["lib.rs"]);
     }
 
-    /// Two checkouts that differ in one file read the declarations of their files from one
-    /// base. The second holds that one file apart, and reads what a cold build of its own
-    /// tree publishes.
+    /// The complete publication of the checkout at `root`, seeded by `seed`.
+    fn seeded_publication(
+        root: &Path,
+        seed: impl FnOnce(&mut WorkspaceIndexPreparation) -> bool,
+    ) -> WorkspaceIndex {
+        let mut preparation = WorkspaceIndexPreparation::new(
+            root,
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation configuration");
+        assert!(seed(&mut preparation), "the preparation accepts its seed");
+        let total = preparation
+            .discover(&SourceVisibility::default(), &|| false)
+            .expect("selected paths");
+        preparation
+            .advance_to(total, &|| false)
+            .expect("seeded publication")
+    }
+
+    /// A main checkout and two linked ones, each linked one differing from the main one
+    /// in one file of its own. Both linked indexes read the declarations of their files
+    /// from the main publication's base, each holds its one file apart, and each reads
+    /// what a cold build of its own tree publishes. A peer that is no base shares nothing.
     #[test]
-    fn test_a_seeded_index_holds_the_declarations_of_only_the_file_that_differs() {
-        let first = tempfile::tempdir().expect("first checkout");
+    fn test_linked_checkouts_hold_only_the_declarations_that_differ_from_the_main_publication() {
+        let main = tempfile::tempdir().expect("main checkout");
         let second = tempfile::tempdir().expect("second checkout");
-        for root in [first.path(), second.path()] {
+        let third = tempfile::tempdir().expect("third checkout");
+        for root in [main.path(), second.path(), third.path()] {
             fs::write(
                 root.join("lib.rs"),
                 "pub mod kept;\npub mod other;\npub fn entry() {}\n",
@@ -19911,37 +19959,39 @@ mod tests {
             "pub fn other() {}\npub fn added() {}\n",
         )
         .expect("edited source");
-        let peer = Arc::new(indexed(first.path(), &TextFileInclusion::default()));
-        assert_eq!(
-            peer.declaration_overlay_paths().count(),
-            0,
-            "a cold build is its own base"
-        );
-        let mut preparation = WorkspaceIndexPreparation::new(
-            second.path(),
-            WorkspaceIndexLimits::default(),
-            &TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
+        fs::write(
+            third.path().join("kept.rs"),
+            "pub fn kept() {}\npub fn beside() {}\n",
         )
-        .expect("preparation configuration");
-        assert!(preparation.seed_from_peer(Arc::clone(&peer)));
-        let total = preparation
-            .discover(&SourceVisibility::default(), &|| false)
-            .expect("selected paths");
-        let seeded = preparation
-            .advance_to(total, &|| false)
-            .expect("seeded publication");
-
-        assert!(seeded.declarations_share_base_with(&peer));
+        .expect("edited source");
+        let base = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
         assert_eq!(
-            seeded
-                .declaration_overlay_paths()
-                .map(ProjectPath::as_str)
-                .collect::<Vec<_>>(),
-            ["other.rs"]
+            base.declaration_overlay_paths().count(),
+            0,
+            "the main publication is the base"
         );
-        assert_publishes_as_cold(&seeded, second.path(), "declarations over a shared base");
-        assert_publishes_as_cold(&peer, first.path(), "the base beside an overlay");
+
+        for (root, changed) in [(second.path(), "other.rs"), (third.path(), "kept.rs")] {
+            let layered = seeded_publication(root, |preparation| {
+                preparation.seed_from_base(Arc::clone(&base))
+            });
+            assert!(layered.declarations_share_base_with(&base), "{changed}");
+            assert_eq!(
+                layered
+                    .declaration_overlay_paths()
+                    .map(ProjectPath::as_str)
+                    .collect::<Vec<_>>(),
+                [changed]
+            );
+            assert_publishes_as_cold(&layered, root, "declarations over the main publication");
+        }
+        assert_publishes_as_cold(&base, main.path(), "the base beside two overlays");
+
+        let beside = seeded_publication(second.path(), |preparation| {
+            preparation.seed_from_peer(Arc::clone(&base))
+        });
+        assert!(!beside.declarations_share_base_with(&base));
+        assert_eq!(beside.declaration_overlay_paths().count(), 0);
     }
 
     /// A peer derived under other inputs is left out, and the preparation publishes what

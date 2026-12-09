@@ -4717,6 +4717,10 @@ pub(crate) async fn discover_initial_workspace(
         Some(peers) => peers.published_beside(&context.root).await,
         None => None,
     };
+    let published_peer = published_peer.map(|(peer, peer_root)| {
+        let base = is_base(context, &peer_root);
+        (peer, peer_root, base)
+    });
     let seeded_root = context.root.clone();
     let (preparation, source_policy, total, map_source_paths, map_text_paths, empty_index) =
         context
@@ -4736,8 +4740,8 @@ pub(crate) async fn discover_initial_workspace(
                         &cancelled,
                     )?;
                     let mut preparation = preparation;
-                    if let Some((peer, peer_root)) = published_peer {
-                        offer_peer(&mut preparation, &seeded_root, peer, &peer_root);
+                    if let Some((peer, peer_root, base)) = published_peer {
+                        offer_peer(&mut preparation, &seeded_root, peer, (&peer_root, base));
                     }
                     let total = preparation.discover(&visibility, &cancelled)?;
                     let map_paths = preparation.discovered_map_paths()?;
@@ -4986,26 +4990,46 @@ fn seed_initial_preparation(
         crate::peers::PeerSeed::Whole(whole) => (Some(whole), false),
         crate::peers::PeerSeed::Peer(peer, peer_root) => (
             None,
-            offer_peer(&mut initial.preparation, &context.root, peer, &peer_root),
+            offer_peer(
+                &mut initial.preparation,
+                &context.root,
+                peer,
+                (&peer_root, is_base(context, &peer_root)),
+            ),
         ),
     }
 }
 
+/// Whether `peer_root` is the main worktree of the repository `context` serves.
+fn is_base(context: &IndexSupervisorContext, peer_root: &Path) -> bool {
+    context
+        .peers
+        .as_ref()
+        .is_some_and(|peers| peers.is_base(peer_root))
+}
+
 /// Offers `peer`, the complete index of the checkout at `peer_root`, to the preparation
-/// of the checkout at `root`, and answers whether the preparation accepted it.
+/// of the checkout at `root`, and answers whether the preparation accepted it. When
+/// `base` holds, the peer is the main worktree's publication, and the preparation's
+/// complete publication is layered over it.
 fn offer_peer(
     preparation: &mut rift_index::WorkspaceIndexPreparation,
     root: &Path,
     peer: Arc<rift_index::WorkspaceIndex>,
-    peer_root: &Path,
+    (peer_root, base): (&Path, bool),
 ) -> bool {
-    let seeded = preparation.seed_from_peer(peer);
+    let seeded = if base {
+        preparation.seed_from_base(peer)
+    } else {
+        preparation.seed_from_peer(peer)
+    };
     rift_tracing::info!(
         component = "index",
         operation = "index.build",
         root = %root.display(),
         peer = %peer_root.display(),
         seeded,
+        base,
         "index preparation offered the index of another checkout of the repository"
     );
     seeded

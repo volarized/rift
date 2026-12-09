@@ -79,14 +79,17 @@ pub(crate) struct AcceptedDeclarations<'source> {
 
 /// Readable declaration identities retained with the source publication that proved them.
 ///
-/// The files are held as a base and an overlay. The base is one immutable map that every
-/// index rebuilt from the same index shares, a peer of another root included. The overlay
-/// holds only the paths this index changes: a replaced or added file, or `None` for a path
-/// the base holds and this index does not. A read resolves the overlay first, then the base.
+/// The files are held as a base and an overlay. The base is one immutable map. An index
+/// layered over the publication of another checkout shares that publication's base and
+/// holds in the overlay only the paths it changes: a replaced or added file, or `None` for
+/// a path the base holds and this index does not. A read resolves the overlay first, then
+/// the base. An index that is not layered is its own base and holds no overlay.
 #[derive(Debug, Default)]
 pub(crate) struct DeclarationFiles {
     base: Arc<BTreeMap<CoreProjectPath, Arc<FileDeclarations>>>,
     overlay: BTreeMap<CoreProjectPath, Option<Arc<FileDeclarations>>>,
+    /// Whether the base is the one another checkout published.
+    layered: bool,
 }
 
 /// An overlay that reaches one part in this many of the paths its index holds starts a
@@ -103,47 +106,68 @@ impl DeclarationFiles {
         }
     }
 
-    /// Files `by_path`, the declarations of every file of one index, over the base of
+    /// `by_path`, the declarations of every file of one index, as its own base.
+    fn own(by_path: BTreeMap<CoreProjectPath, Arc<FileDeclarations>>) -> Self {
+        Self {
+            base: Arc::new(by_path),
+            overlay: BTreeMap::new(),
+            layered: false,
+        }
+    }
+
+    /// Files `by_path`, the declarations of every file of one index rebuilt from
     /// `previous`.
     ///
-    /// The overlay keeps the files that are not the very files the base holds at the same
-    /// path, and names the base paths `by_path` leaves out. Without `previous`, or when
-    /// the overlay would reach one part in [`OVERLAY_SHARE_DIVISOR`] of the paths
-    /// `by_path` holds, `by_path` becomes a new base.
+    /// A rebuild of a layered index stays over the same base. Any other index is its own
+    /// base.
     fn over(
         by_path: BTreeMap<CoreProjectPath, Arc<FileDeclarations>>,
         previous: Option<&Self>,
     ) -> Self {
-        let Some(previous) = previous else {
-            return Self {
-                base: Arc::new(by_path),
-                overlay: BTreeMap::new(),
-            };
-        };
+        match previous.filter(|previous| previous.layered) {
+            Some(previous) => Self::layered(by_path, &previous.base),
+            None => Self::own(by_path),
+        }
+    }
+
+    /// These files over the base `published`, the publication of another checkout, holds.
+    pub(crate) fn layered_over(self, published: &Self) -> Self {
+        let by_path = self
+            .files()
+            .into_iter()
+            .map(|(path, filed)| (path.clone(), Arc::clone(filed)))
+            .collect();
+        Self::layered(by_path, &published.base)
+    }
+
+    /// Files `by_path` over `base`.
+    ///
+    /// The overlay keeps the files that are not the very files the base holds at the same
+    /// path, and names the base paths `by_path` leaves out. When the overlay would reach
+    /// one part in [`OVERLAY_SHARE_DIVISOR`] of the paths `by_path` holds, `by_path`
+    /// becomes a base of its own.
+    fn layered(
+        by_path: BTreeMap<CoreProjectPath, Arc<FileDeclarations>>,
+        base: &Arc<BTreeMap<CoreProjectPath, Arc<FileDeclarations>>>,
+    ) -> Self {
         let mut overlay = BTreeMap::new();
         for (path, filed) in &by_path {
-            if previous
-                .base
-                .get(path)
-                .is_none_or(|held| !Arc::ptr_eq(held, filed))
-            {
+            if base.get(path).is_none_or(|held| !Arc::ptr_eq(held, filed)) {
                 overlay.insert(path.clone(), Some(Arc::clone(filed)));
             }
         }
-        for path in previous.base.keys() {
+        for path in base.keys() {
             if !by_path.contains_key(path) {
                 overlay.insert(path.clone(), None);
             }
         }
         if overlay.len() >= by_path.len().div_ceil(OVERLAY_SHARE_DIVISOR) {
-            return Self {
-                base: Arc::new(by_path),
-                overlay: BTreeMap::new(),
-            };
+            return Self::own(by_path);
         }
         Self {
-            base: Arc::clone(&previous.base),
+            base: Arc::clone(base),
             overlay,
+            layered: true,
         }
     }
 
