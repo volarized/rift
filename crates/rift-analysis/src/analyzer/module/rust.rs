@@ -178,13 +178,18 @@ impl ModuleWalk {
     ) -> bool {
         let mut steps = WalkSteps::default();
         while let Some((path, namespace, directory, scope, library)) = self.pending.pop_front() {
-            let Some(file) = original_file(inventory, originals, &path) else {
+            let original = WalkSteps::time(&mut steps.original_file, || {
+                original_file(inventory, originals, &path)
+            });
+            let Some(file) = original else {
                 self.walks.open(&path);
                 continue;
             };
             let mut admitted = std::collections::BTreeSet::new();
             let (mut exports, mut conditioned) = (Vec::new(), Vec::new());
-            let configuration = configurations.file(path.as_str());
+            let configuration = WalkSteps::time(&mut steps.configuration, || {
+                configurations.file(path.as_str())
+            });
             steps.files += 1;
             let ordinary = WalkSteps::time(&mut steps.module_children, || {
                 let mut ordinary =
@@ -195,7 +200,7 @@ impl ModuleWalk {
             let statics = WalkSteps::time(&mut steps.thread_locals, || {
                 thread_locals::collect(file, &configuration, &scope, library, input.syntax())
             });
-            let textual = scope.prelude_macros();
+            let textual = WalkSteps::time(&mut steps.prelude_macros, || scope.prelude_macros());
             let (children, defined) = WalkSteps::time(&mut steps.macro_children, || {
                 macros::children(
                     file,
@@ -207,18 +212,26 @@ impl ModuleWalk {
                     (library, &ordinary, configurations),
                 )
             });
-            self.routes.record(file, &namespace, &ordinary, &children);
+            WalkSteps::time(&mut steps.routes, || {
+                self.routes.record(file, &namespace, &ordinary, &children);
+            });
             let prelude = file_prelude(crate_preludes, &namespace, textual, defined);
-            self.walks
-                .record(&path, file, (&ordinary, &admitted, &children));
-            self.files.request(&namespace, exports);
-            record_module_declarations(
-                &mut self.declaring,
-                &path,
-                ordinary,
-                conditioned,
-                &configuration,
-            );
+            WalkSteps::time(&mut steps.traversal, || {
+                self.walks
+                    .record(&path, file, (&ordinary, &admitted, &children));
+            });
+            WalkSteps::time(&mut steps.requests, || {
+                self.files.request(&namespace, exports);
+            });
+            WalkSteps::time(&mut steps.module_declarations, || {
+                record_module_declarations(
+                    &mut self.declaring,
+                    &path,
+                    ordinary,
+                    conditioned,
+                    &configuration,
+                );
+            });
             WalkSteps::time(&mut steps.declarations, || {
                 retain_file_declarations(
                     (input, file, &namespace, (&admitted, prelude)),
@@ -227,15 +240,18 @@ impl ModuleWalk {
                     &mut self.files,
                 );
             });
-            if !queue_module_children(
-                input.namespace(),
-                file.syntax.language(),
-                &namespace,
-                library,
-                children,
-                (&mut self.assigned, &mut self.routes),
-                &mut self.pending,
-            ) {
+            let queued = WalkSteps::time(&mut steps.queue, || {
+                queue_module_children(
+                    input.namespace(),
+                    file.syntax.language(),
+                    &namespace,
+                    library,
+                    children,
+                    (&mut self.assigned, &mut self.routes),
+                    &mut self.pending,
+                )
+            });
+            if !queued {
                 return false;
             }
         }
@@ -252,6 +268,14 @@ struct WalkSteps {
     thread_locals: Duration,
     macro_children: Duration,
     declarations: Duration,
+    original_file: Duration,
+    configuration: Duration,
+    prelude_macros: Duration,
+    routes: Duration,
+    traversal: Duration,
+    requests: Duration,
+    module_declarations: Duration,
+    queue: Duration,
 }
 
 impl WalkSteps {
@@ -272,6 +296,14 @@ impl WalkSteps {
             thread_locals_us = micros(self.thread_locals),
             macro_children_us = micros(self.macro_children),
             declarations_us = micros(self.declarations),
+            original_file_us = micros(self.original_file),
+            configuration_us = micros(self.configuration),
+            prelude_macros_us = micros(self.prelude_macros),
+            routes_us = micros(self.routes),
+            traversal_us = micros(self.traversal),
+            requests_us = micros(self.requests),
+            module_declarations_us = micros(self.module_declarations),
+            queue_us = micros(self.queue),
             "Walked the Rust module trees"
         );
     }
