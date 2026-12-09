@@ -171,12 +171,14 @@ pub(crate) fn cardinality_view(
 /// export ends it through its own `shutdown`, never through a drop.
 ///
 /// It then builds the counters a `tracing` layer records into, which record through
-/// [`Counter::add_built`] alone: `log.queue.dropped` and `operation.untracked`. Their
-/// scope, `rift-tracing`'s, takes the first slot of [`METERS`].
+/// [`Counter::add_built`] alone: `log.queue.dropped`, `operation.untracked`, and
+/// `log.stderr.discarded`. Their scope, `rift-tracing`'s, takes the first slot of
+/// [`METERS`].
 pub(crate) fn install_meter(provider: SdkMeterProvider, cardinality_limit: usize) {
     let _ = PROVIDER.set((provider, cardinality_limit));
     crate::capture::LOG_QUEUE_DROPPED.build();
     crate::flight::OPERATION_UNTRACKED.build();
+    crate::stderr::LOG_STDERR_DISCARDED.build();
 }
 
 /// Whether a meter provider is installed, so a recording reaches an instrument.
