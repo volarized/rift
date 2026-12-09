@@ -143,9 +143,18 @@ impl RiftMcp {
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
         .map_err(read_failure)?;
-        let resolved = self
+        let resolved = match self
             .published_workspace(super::super::wire::ErrorPhase::Read, deadline)
-            .await?;
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(failure) => {
+                if let Some(unavailable) = self.preparing_refusal(&failure).await {
+                    return Ok(Json(QueryReadResult::Unavailable(unavailable).into()));
+                }
+                return Err(failure);
+            }
+        };
         let resolved = self.with_known_dependency_context(resolved, deadline).await;
         resolved
             .published
@@ -208,6 +217,38 @@ impl RiftMcp {
             Json(output)
         })
         .map_err(read_failure)
+    }
+
+    /// The indexing answer a refused publication read stands for, when the refusal is the
+    /// preparation window itself.
+    ///
+    /// While the initial preparation is still the publication, a transient refusal
+    /// (`temporarily_unavailable`, retried with the same request) from the reconciliation
+    /// is the indexing state: the read answers it as the read before it did, never as a
+    /// failure between two preparing answers. Any other failure, a stopped supervisor, or
+    /// a failed watcher stays a failure.
+    async fn preparing_refusal(&self, failure: &ToolFailure) -> Option<SearchUnavailable> {
+        use crate::failure::WireFailure as _;
+        use std::sync::atomic::Ordering;
+
+        let ToolFailure::Registered(failure, phase) = failure else {
+            return None;
+        };
+        let wire = failure.wire_error(*phase);
+        if wire.code != rift_protocol::error::ErrorCode::TemporarilyUnavailable
+            || wire.retry != rift_protocol::error::RetryDirective::SameRequest
+            || self.validation.watch_failed.load(Ordering::Acquire)
+            || !self.validation.supervisor_running.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let state = crate::validation::read_published(&self.published).await;
+        let (current, _failure) = state.snapshot();
+        drop(state);
+        current
+            .preparation
+            .as_ref()
+            .map(crate::validation::LocalIndexPreparation::unavailable)
     }
 
     async fn retained_query_page(
