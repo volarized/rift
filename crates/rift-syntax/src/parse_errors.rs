@@ -572,6 +572,67 @@ mod tests {
     }
 
     #[test]
+    fn facts_keep_the_macro_invocation_ranges_of_their_source() {
+        let path = ProjectPath::new("src/lib.rs").expect("source path");
+        let text = "outer! { inner!(); }\nfn body() { let value = vec![format!(\"{}\", 1)]; }\n\
+                    mod nested { item!(); }\n";
+        let source = SyntaxSource { path: &path, text };
+        let facts = crate::RustSyntaxProvider::default()
+            .analyze(source, SyntaxLimits::DEFAULT)
+            .expect("source facts")
+            .into_facts();
+        let max = SyntaxLimits::DEFAULT.syntax_elements_max();
+        let expected = crate::RustQuery::new("(macro_invocation) @invocation")
+            .and_then(|query| query.captures(text, max))
+            .expect("query captures")
+            .into_iter()
+            .map(|capture| capture.range)
+            .collect::<Vec<_>>();
+        let texts = expected
+            .iter()
+            .map(|range| {
+                let start = usize::try_from(range.start).expect("range start");
+                let end = usize::try_from(range.end).expect("range end");
+                &text[start..end]
+            })
+            .collect::<Vec<_>>();
+        // The token tree of `outer!` is opaque, so `inner!` is no invocation of its own.
+        assert_eq!(
+            texts,
+            [
+                "outer! { inner!(); }",
+                "vec![format!(\"{}\", 1)]",
+                "item!()"
+            ]
+        );
+        let kept = facts
+            .rust_macro_invocation_ranges(text, max)
+            .expect("invocation ranges");
+        assert_eq!(kept.as_ref(), expected.as_slice());
+        // The kept answer serves the next call without the source it was computed from.
+        let again = facts
+            .rust_macro_invocation_ranges("", max)
+            .expect("kept ranges");
+        assert!(std::sync::Arc::ptr_eq(&kept, &again));
+        // Another bound is captured again: three invocations refuse a bound of two.
+        assert_eq!(facts.rust_macro_invocation_ranges(text, 2), None);
+        assert_eq!(
+            facts
+                .rust_macro_invocation_ranges(text, 3)
+                .expect("ranges at the bound")
+                .as_ref(),
+            expected.as_slice()
+        );
+        let copy = facts.as_ref().clone();
+        assert_eq!(
+            copy.rust_macro_invocation_ranges("", max)
+                .expect("an empty source")
+                .len(),
+            0
+        );
+    }
+
+    #[test]
     fn declaration_validation_preserves_syntax_bounds() {
         let path = ProjectPath::new("main.py").expect("source path");
         let source = SyntaxSource {

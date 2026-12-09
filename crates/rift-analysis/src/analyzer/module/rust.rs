@@ -667,13 +667,9 @@ fn module_traversal_is_closed(
     }
     // Retained invocations cover crate-level items only. Check nested invocations too:
     // include! and unexpanded macros can introduce modules in any library scope.
-    rift_syntax::RustQuery::new("(macro_invocation) @invocation")
-        .and_then(|query| query.captures(file.source, limits.syntax_elements_max()))
-        .is_ok_and(|invocations| {
-            invocations
-                .iter()
-                .all(|invocation| admitted.contains(&invocation.range))
-        })
+    file.syntax
+        .rust_macro_invocation_ranges(file.source, limits.syntax_elements_max())
+        .is_some_and(|invocations| invocations.iter().all(|range| admitted.contains(range)))
 }
 
 /// The Cargo packages of a workspace and whether each one's library walk is closed.

@@ -521,6 +521,33 @@ pub struct SyntaxFacts {
     syntax_limits: Option<crate::SyntaxLimits>,
     #[serde(skip)]
     invalid_declarations: InvalidDeclarations,
+    #[serde(skip)]
+    macro_invocation_ranges: MacroInvocationRanges,
+}
+
+/// Every Rust macro invocation range of one facts value's source, answered once and kept.
+///
+/// A clone starts empty, as [`InvalidDeclarations`] does.
+#[derive(Debug, Default)]
+struct MacroInvocationRanges(std::sync::OnceLock<(usize, Option<Arc<[ByteRange]>>)>);
+
+impl Clone for MacroInvocationRanges {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl MacroInvocationRanges {
+    fn retained_bytes(&self) -> usize {
+        self.0
+            .get()
+            .and_then(|(_, ranges)| ranges.as_ref())
+            .map_or(0, |ranges| {
+                ranges
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ByteRange>())
+            })
+    }
 }
 
 /// Parse-error validation of one facts value's declarations, answered once and kept.
@@ -573,6 +600,7 @@ impl PartialEq for SyntaxFacts {
             source_digest,
             syntax_limits,
             invalid_declarations: _,
+            macro_invocation_ranges: _,
         } = self;
         *origin == other.origin
             && *language == other.language
@@ -798,6 +826,7 @@ impl SyntaxDocument {
                 source_digest: None,
                 syntax_limits: None,
                 invalid_declarations: InvalidDeclarations::default(),
+                macro_invocation_ranges: MacroInvocationRanges::default(),
             }),
         }
     }
@@ -1232,6 +1261,37 @@ impl SyntaxFacts {
         }
     }
 
+    /// Returns the range of every Rust macro invocation in `source`, nested ones included,
+    /// in source order.
+    ///
+    /// `source` must be the bytes these facts were parsed from. The first call under
+    /// `ranges_max` parses `source` again; later calls under the same bound reuse that
+    /// answer, so a pass that runs on every index build reads a held file once. `None` is a
+    /// refusal: a source over the source bound, a cancelled parse, or more than `ranges_max`
+    /// invocations.
+    #[must_use]
+    pub fn rust_macro_invocation_ranges(
+        &self,
+        source: &str,
+        ranges_max: usize,
+    ) -> Option<Arc<[ByteRange]>> {
+        let capture = || {
+            crate::RustQuery::new("(macro_invocation) @invocation")
+                .and_then(|query| query.captures(source, ranges_max))
+                .ok()
+                .map(|captures| captures.into_iter().map(|capture| capture.range).collect())
+        };
+        let (captured, ranges) = self
+            .macro_invocation_ranges
+            .0
+            .get_or_init(|| (ranges_max, capture()));
+        if *captured == ranges_max {
+            ranges.clone()
+        } else {
+            capture()
+        }
+    }
+
     /// Whether the provider explained every parser error by a checked TypeScript variance
     /// annotation.
     #[must_use]
@@ -1317,6 +1377,7 @@ impl SyntaxFacts {
             source_digest: Some(parts.source_digest),
             syntax_limits: Some(limits),
             invalid_declarations: InvalidDeclarations::default(),
+            macro_invocation_ranges: MacroInvocationRanges::default(),
         }
     }
 }
