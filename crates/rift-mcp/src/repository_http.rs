@@ -137,6 +137,7 @@ pub(crate) async fn serve_repository_http(
         workspaces_max: usize::try_from(server_configuration.workspaces).unwrap_or(1),
         build_gate: AsyncMutex::new(()),
         workspaces: AsyncMutex::new(std::collections::BTreeMap::new()),
+        stopped_readings: std::sync::Mutex::default(),
     });
     let router =
         authenticated_repository_router(Arc::clone(&registry), &token, check, &stop, &idle);
@@ -225,6 +226,20 @@ pub(crate) struct RepositoryWorkspaceRegistry {
     workspaces: AsyncMutex<
         std::collections::BTreeMap<std::path::PathBuf, Arc<OnceCell<RepositoryWorkspace>>>,
     >,
+    /// The database readings of the workspaces the process's stop closed.
+    stopped_readings: std::sync::Mutex<StoppedReadings>,
+}
+
+/// The readings of the index and metrics databases of the workspaces a process's stop
+/// closed. While they are held, the final export of the process still reports each
+/// database as its close left it.
+///
+/// A workspace released while the process keeps serving leaves none: its readings end
+/// with it.
+#[derive(Default)]
+pub(crate) struct StoppedReadings {
+    pub(crate) index: Vec<Arc<rift_index::DatabaseReadings>>,
+    pub(crate) metrics: Vec<Arc<rift_tracing::StoreReadings>>,
 }
 
 impl std::fmt::Debug for RepositoryWorkspaceRegistry {
@@ -675,6 +690,7 @@ impl RepositoryWorkspaceRegistry {
         for cell in workspaces.values() {
             if let Some(workspace) = cell.get() {
                 workspace.stop.cancel();
+                self.retain_readings(workspace);
             }
         }
         let mut stopping = tokio::task::JoinSet::new();
@@ -713,6 +729,31 @@ impl RepositoryWorkspaceRegistry {
             }
         }
         outcome
+    }
+
+    /// Keeps the database readings of `workspace` for [`Self::take_stopped_readings`], each
+    /// database once: the worktrees of a repository share one index database.
+    fn retain_readings(&self, workspace: &RepositoryWorkspace) {
+        let mut stopped = self
+            .stopped_readings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = workspace.database.readings();
+        if !stopped.index.iter().any(|held| Arc::ptr_eq(held, &index)) {
+            stopped.index.push(index);
+        }
+        stopped.metrics.push(workspace.logs.readings());
+    }
+
+    /// The readings of the databases [`Self::shutdown`] closed, for the caller to hold
+    /// until the process's final export.
+    pub(crate) fn take_stopped_readings(&self) -> StoppedReadings {
+        std::mem::take(
+            &mut *self
+                .stopped_readings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Releases each retained workspace that is idle past the idle timeout or whose root
@@ -1803,6 +1844,7 @@ mod tests {
             stop: CancellationToken::new(),
             build_gate: tokio::sync::Mutex::new(()),
             workspaces: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
+            stopped_readings: std::sync::Mutex::default(),
         })
     }
 
@@ -2124,6 +2166,12 @@ mod tests {
         assert!(
             held.lease.lock().await.is_none(),
             "the held workspace stops once released"
+        );
+        let readings = registry.take_stopped_readings();
+        assert_eq!(
+            (readings.index.len(), readings.metrics.len()),
+            (2, 2),
+            "the readings of each stopped workspace's databases stay for the final export"
         );
         Ok(())
     }

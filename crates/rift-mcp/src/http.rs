@@ -337,7 +337,7 @@ pub struct DeferredDatabaseShutdown(
     Option<Arc<SearchIndex>>,
     Option<Arc<rift_tracing::LogStore>>,
     Vec<Arc<DatabaseReadings>>,
-    Option<Arc<StoreReadings>>,
+    Vec<Arc<StoreReadings>>,
 );
 
 impl DeferredDatabaseShutdown {
@@ -413,7 +413,7 @@ impl DeferredDatabaseShutdown {
     pub async fn close_logs(&mut self, deadline: Instant) -> Result<(), RiftError> {
         let logs = self.1.take();
         if let Some(store) = &logs {
-            self.3 = Some(store.readings());
+            self.3.push(store.readings());
         }
         close_logs(logs.as_deref(), deadline).await
     }
@@ -701,16 +701,19 @@ impl HttpServer {
         } else {
             Ok(())
         };
-        let repository_outcome = match self.repository_workspaces {
+        // The readings of the workspace databases this stage closes stay with the caller,
+        // as those of the process's own databases do.
+        let (repository_outcome, workspace_readings) = match self.repository_workspaces {
             Some(registry) => {
-                stop_stage(
+                let outcome = stop_stage(
                     "repository workspaces shutdown",
                     stages_deadline,
                     registry.shutdown(stages_deadline),
                 )
-                .await
+                .await;
+                (outcome, registry.take_stopped_readings())
             }
-            None => Ok(()),
+            None => (Ok(()), crate::repository_http::StoppedReadings::default()),
         };
         // The last supervisor can own the whole published index. Freeing it here
         // would block this future before the caller drains logs and releases its
@@ -739,7 +742,12 @@ impl HttpServer {
         (
             deadline,
             stopped,
-            DeferredDatabaseShutdown(self.search_index, self.logs, Vec::new(), None),
+            DeferredDatabaseShutdown(
+                self.search_index,
+                self.logs,
+                workspace_readings.index,
+                workspace_readings.metrics,
+            ),
         )
     }
 }
@@ -2677,7 +2685,7 @@ mod tests {
         let search =
             rift_search::SearchIndex::attached(database, rift_index::LexicalIndexLimits::default());
         let mut shutdown =
-            super::DeferredDatabaseShutdown(Some(Arc::new(search)), None, Vec::new(), None);
+            super::DeferredDatabaseShutdown(Some(Arc::new(search)), None, Vec::new(), Vec::new());
 
         shutdown
             .close_search(Instant::now() + Duration::from_millis(200))

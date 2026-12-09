@@ -488,6 +488,10 @@ A competing process is refused before opening that workspace's databases until t
 released. Once a pass every second finds a workspace idle past `[server] idle_timeout`, or its
 root folder gone, the process stops that workspace and releases its lease.
 
+A process stop keeps the size and page readings of each workspace's index and metrics databases
+until its final export, so the export reports each database as its close left it. A workspace
+released while the process keeps serving keeps none.
+
 `rift server logs` still reads the metrics database, whose reads take no lock. The repository
 process shares its bounded worker pool and content cache.
 Workspace source, configuration, publications, and language processes retain their own owners.
