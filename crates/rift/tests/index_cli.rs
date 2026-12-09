@@ -773,7 +773,12 @@ fn repository_compact_reports_completed_search_tables() -> TestResult {
         .collect();
     assert_eq!(
         tables,
-        ["0 of 2 tables", "1 of 2 tables", "2 of 2 tables"],
+        [
+            "0 of 3 tables",
+            "1 of 3 tables",
+            "2 of 3 tables",
+            "3 of 3 tables"
+        ],
         "{stderr}"
     );
     Ok(())
