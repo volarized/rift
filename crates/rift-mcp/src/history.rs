@@ -232,6 +232,8 @@ impl StoreWriter {
             return writer;
         }
         let (writer, passes, fills) = Self::unserved();
+        // Detached, as each lane's own task is: no lane outlives the others to join it.
+        // It ends when the last lane drops this writer, which closes both queues.
         tokio::spawn(write_turns(passes, fills, Arc::clone(&writer.pass_waits)));
         let writer = Arc::new(writer);
         writers.insert(path, Arc::downgrade(&writer));
@@ -264,8 +266,10 @@ impl StoreWriter {
 /// and lends the filler to one lane at a time for a fill. Ends when every lane is gone.
 ///
 /// A pass that arrives while a fill has the filler sets `pass_waits` and runs as soon as
-/// the filler is back. A lane that stopped is skipped: its pass is not run, and a turn it
-/// never took or never ended costs the next turn only a new take of the fill lock.
+/// the filler is back. A lane that stops during its fill ends the fill at the next batch
+/// boundary and hands the filler back, so the pass that waits writes with it. A lane that
+/// stopped is skipped: its pass is not run, and a turn it never took hands the filler
+/// straight back. A filler lost to a panicked batch is taken again from the fill lock.
 async fn write_turns(
     mut passes: mpsc::Receiver<PassRequest>,
     mut fills: mpsc::Receiver<FillRequest>,
@@ -670,27 +674,34 @@ impl HistoryTask {
     ///
     /// # Cancel safety
     ///
-    /// The task ends at its next await once `cancellation` fires; a commit
-    /// already parsing on a blocking thread stops at its next changed path.
+    /// The task ends once `cancellation` fires: at its next await while it rests or waits
+    /// for the filler, and at the next batch boundary while it fills, after it handed the
+    /// filler back. A commit already parsing on a blocking thread stops at its next
+    /// changed path.
     async fn run(mut self, wake: Arc<Notify>, cancellation: CancellationToken) {
         let writer = Arc::clone(&self.writer);
         loop {
             // One turn with the store's filler: the writer task lends it, after the turns
             // asked for earlier and every waiting pass, and takes it back.
-            let turn = async {
+            let asked = async {
                 let (grant, granted) = oneshot::channel();
-                if writer.fills.send(FillRequest { grant }).await.is_err() {
-                    return;
-                }
-                let Ok(FillTurn { filler, back }) = granted.await else {
-                    return;
-                };
+                writer.fills.send(FillRequest { grant }).await.ok()?;
+                granted.await.ok()
+            };
+            let lent = tokio::select! {
+                () = cancellation.cancelled() => return,
+                lent = asked => lent,
+            };
+            if let Some(FillTurn { filler, back }) = lent {
+                // The fill runs to its end even when the lane stops: it stops at its next
+                // batch boundary and hands the filler back. A turn dropped here would drop
+                // the filler on the blocking thread a batch runs on, and the fill lock
+                // would stay held until that batch ended, with no filler for a pass.
                 let held = self.fill(filler, &cancellation).await;
                 let _ = back.send(held);
-            };
-            tokio::select! {
-                () = cancellation.cancelled() => return,
-                () = turn => {}
+            }
+            if cancellation.is_cancelled() {
+                return;
             }
             if self.gave_way.swap(false, Ordering::AcqRel) {
                 continue;
