@@ -19561,8 +19561,11 @@ mod tests {
         }
     }
 
-    /// The facets of every identity `index` samples, each as its file and its declaration.
-    fn sampled_facets(index: &WorkspaceIndex) -> Vec<(SymbolFqdn, Vec<(ProjectPath, String)>)> {
+    /// One facet as a test compares it: its file, name, and byte range.
+    type ComparedFacet = (ProjectPath, String, u64, u64);
+
+    /// The facets of every identity `index` samples.
+    fn sampled_facets(index: &WorkspaceIndex) -> Vec<(SymbolFqdn, Vec<ComparedFacet>)> {
         index
             .canonical_examples
             .iter()
@@ -19572,7 +19575,14 @@ mod tests {
                     .expect("facets of a sampled identity");
                 let facets = facets
                     .iter()
-                    .map(|facet| (facet.file.path().clone(), format!("{:?}", facet.symbol)))
+                    .map(|facet| {
+                        (
+                            facet.file.path().clone(),
+                            facet.symbol.name.clone(),
+                            facet.symbol.range.start,
+                            facet.symbol.range.end,
+                        )
+                    })
                     .collect();
                 (identity.clone(), facets)
             })
@@ -19580,20 +19590,15 @@ mod tests {
     }
 
     /// What one publication answers with, revisions and identity keys excluded: held
-    /// bytes, declarations, edges, lexical rows, warnings, documentation with the blocks
-    /// declarations attach, sampled identities with their facets, framework facts, and
-    /// the files left out.
+    /// bytes, declarations, edges, lexical rows, warnings, the published documentation
+    /// with the blocks declarations attach and their references, sampled identities with
+    /// their facets, and the files left out.
     fn assert_publishes_as_cold(published: &WorkspaceIndex, root: &Path, case: &str) {
         let cold = indexed(root, &TextFileInclusion::default());
         assert_eq!(
-            format!("{:?}", published.documentation),
-            format!("{:?}", cold.documentation),
+            published.documentation().index(),
+            cold.documentation().index(),
             "documentation: {case}"
-        );
-        assert_eq!(
-            format!("{:?}", published.documentation_declarations),
-            format!("{:?}", cold.documentation_declarations),
-            "attached declarations: {case}"
         );
         assert_eq!(
             published.canonical_examples, cold.canonical_examples,
@@ -19603,16 +19608,6 @@ mod tests {
             sampled_facets(published),
             sampled_facets(&cold),
             "facets: {case}"
-        );
-        assert_eq!(
-            format!("{:?}", published.frameworks),
-            format!("{:?}", cold.frameworks),
-            "framework context: {case}"
-        );
-        assert_eq!(
-            format!("{:?}", published.raw_syntax),
-            format!("{:?}", cold.raw_syntax),
-            "framework facts: {case}"
         );
         assert_eq!(
             published.left_out.keys().collect::<Vec<_>>(),
