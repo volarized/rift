@@ -5550,9 +5550,14 @@ fn carrying_known_context(
 /// Publishes one preparation batch's candidate under the publication lane, unless the
 /// observation the lane holds supersedes it.
 ///
-/// A pathless full observation, a `rift.toml` that moved, or an observation the candidate
-/// cannot answer leaves the publication to the supervisor's next rebuild. The refusal
-/// records `index preparation superseded` once with the pending work's trigger.
+/// A `rift.toml` that moved, an observation the candidate cannot answer, or a pathless
+/// full observation over a batch that is not the complete one leaves the publication to
+/// the supervisor's next rebuild. The refusal records `index preparation superseded` once
+/// with the pending work's trigger.
+///
+/// The complete batch publishes behind a pathless full observation, under its own epoch
+/// alone: the whole capture the observation is owed then shares every file the batch
+/// prepared, instead of reading and parsing the tree a second time.
 fn publish_preparation_after(
     root: &Path,
     published: &RwLock<IndexState>,
@@ -5564,8 +5569,8 @@ fn publish_preparation_after(
 }
 
 /// Publishes as [`publish_preparation_after`] documents. A complete batch whose
-/// `selection_moved` never answers a later observation: it publishes under its own epoch
-/// alone, whatever the paths the lane holds.
+/// `selection_moved`, like one behind a pathless full observation, never answers a later
+/// observation: it publishes under its own epoch alone, whatever the paths the lane holds.
 fn publish_preparation(
     root: &Path,
     published: &RwLock<IndexState>,
@@ -5576,14 +5581,17 @@ fn publish_preparation(
 ) -> RebuildOutcome {
     let mut pending = validation.locked_pending();
     let observed_epoch = validation.observed_epoch();
-    if pending.is_unscoped()
+    let complete = candidate.preparation.is_none();
+    // Owed a whole capture, which this publication stands behind and never answers.
+    let owed_whole = selection_moved || (complete && pending.is_unscoped());
+    if (pending.is_unscoped() && !complete)
         || candidate.configuration.fingerprint != configuration_fingerprint(root)
     {
         trace_preparation_superseded(candidate.epoch, observed_epoch, &pending);
         drop(pending);
         return RebuildOutcome::Superseded;
     }
-    let answer = if selection_moved {
+    let answer = if owed_whole {
         // The same build-path proof every other answer starts with.
         let cancelled = || validation.cancellation.is_cancelled();
         matches!(
@@ -5624,9 +5632,9 @@ fn publish_preparation(
     if let Some(handoff) = lexical {
         handoff.hand_over(Arc::clone(&answer));
     }
-    // A moved selection is owed a whole capture. Observed under the publication lane and
-    // the state lock, so no read meets this publication as current.
-    let observed_epoch = if selection_moved {
+    // The whole capture is observed under the publication lane and the state lock, so no
+    // read meets this publication as current.
+    let observed_epoch = if owed_whole {
         pending.escalate();
         match validation.observe_locked(&mut pending, WATCH_ROUTE_WHOLE_WORKSPACE) {
             Ok(epoch) => epoch,
@@ -5638,7 +5646,7 @@ fn publish_preparation(
                     operation = "index.build",
                     error.slug = error.slug().as_str(),
                     error = %error,
-                    "whole-workspace observation after a moved selection failed"
+                    "whole-workspace observation after a publication owed a whole capture failed"
                 );
                 observed_epoch
             }
@@ -11082,16 +11090,20 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A preparation batch superseded by whole-workspace work publishes nothing and
-    /// records `index preparation superseded` once, naming the epochs and the `rescan`
-    /// trigger the supervisor's next rebuild runs under.
+    /// A preparation batch short of the whole index, superseded by whole-workspace work,
+    /// publishes nothing and records `index preparation superseded` once, naming the
+    /// epochs and the `rescan` trigger the supervisor's next rebuild runs under.
     #[test]
     fn superseded_preparation_emits_no_startup_publication() -> TestResult {
         let directory = pinned_workspace()?;
         let root = directory.path();
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
         let (context, _invalidations) = initial_preparation_context(root)?;
-        let complete = stable_candidate(root, 0)?;
+        let partial = Arc::clone(&context.published.blocking_read().current);
+        assert!(
+            partial.preparation.is_some(),
+            "the batch is short of the whole index"
+        );
         let observed_epoch = context.validation.observe_whole_workspace()?;
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
             .capture("info")
@@ -11102,7 +11114,7 @@ pub(crate) mod tests {
                 root,
                 &context.published,
                 &context.validation,
-                &complete,
+                &partial,
                 None,
             ),
             RebuildOutcome::Superseded
@@ -11122,13 +11134,50 @@ pub(crate) mod tests {
         assert_eq!(records[0].operation(), "index.build");
         assert_eq!(records[0].message(), "index preparation superseded");
         let fields: serde_json::Value = serde_json::from_str(records[0].fields())?;
-        assert_eq!(fields["epoch"], complete.epoch.to_string(), "{fields}");
+        assert_eq!(fields["epoch"], partial.epoch.to_string(), "{fields}");
         assert_eq!(
             fields["observed_epoch"],
             observed_epoch.to_string(),
             "{fields}"
         );
         assert_eq!(fields["trigger"], "rescan", "{fields}");
+        Ok(())
+    }
+
+    /// The complete preparation batch publishes behind whole-workspace work: the index it
+    /// prepared is the one the whole capture then shares, and the publication answers no
+    /// observation, so the capture is still owed.
+    #[test]
+    fn complete_preparation_publishes_behind_whole_workspace_work() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        let (context, _invalidations) = initial_preparation_context(root)?;
+        let complete = stable_candidate(root, 0)?;
+        let observed_epoch = context.validation.observe_whole_workspace()?;
+
+        assert_eq!(
+            super::publish_preparation_after(
+                root,
+                &context.published,
+                &context.validation,
+                &complete,
+                None,
+            ),
+            RebuildOutcome::Published
+        );
+        assert!(Arc::ptr_eq(
+            &context.published.blocking_read().current,
+            &complete
+        ));
+        assert!(
+            context.validation.locked_pending().is_unscoped(),
+            "the whole capture is still owed"
+        );
+        assert!(
+            context.validation.observed_epoch() > observed_epoch.max(complete.epoch),
+            "no read meets the publication as the current tree"
+        );
         Ok(())
     }
 

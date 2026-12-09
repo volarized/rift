@@ -508,6 +508,12 @@ at the same path. Equal bytes keep the peer's content key and parsed file. The p
 parses the files that differ, and the semantic pass analyzes what those files change. It
 publishes once, with every file.
 
+A Git control file that changes during a preparation asks for a capture of the whole workspace.
+The complete preparation publishes first, under its own epoch. The capture then compares the
+tree with that publication and parses only the files that differ. This holds for every
+workspace, inside a repository or outside one. A preparation batch that does not hold the whole
+index publishes nothing while the capture is owed.
+
 The workspaces share file content and parsed files. Each workspace still builds and holds its
 own semantic facts, declarations, documentation, and lexical documents, so its memory grows with
 the whole tree. [Issue #1797](https://github.com/volarized/rift/issues/1797) tracks one shared
