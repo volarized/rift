@@ -485,6 +485,99 @@ fn test_redundant_import_aliases_record_export_bindings() {
     );
 }
 
+/// A name a static `__all__` lists that one unconditional module-level `from`
+/// import binds, and nothing else binds in the module's scope, records the export
+/// binding of the explicit re-export; the explicit form keeps its single binding.
+/// Reads, parameters, annotations without a value, `global` declarations, and the
+/// bindings of a function, class, lambda or comprehension keep it. A computed list, another module-level binding or deletion of the name, a
+/// later star import, a removed entry, a name nothing binds, and an import in a
+/// function, class, `if` or `try` body record none.
+#[test]
+fn test_listed_imports_record_export_bindings() {
+    fn reexports(text: &str) -> Vec<(&str, &str, &str)> {
+        analyze(text)
+            .facts()
+            .export_bindings()
+            .expect("Python captures export bindings")
+            .iter()
+            .filter_map(|binding| {
+                Some((
+                    spelled(text, binding.local?),
+                    spelled(text, binding.exported?),
+                    spelled(text, binding.source?),
+                ))
+            })
+            .collect()
+    }
+
+    let text = "from ._client import Client\n\
+                from .base import Base as Alias\n\
+                from .explicit import Explicit as Explicit\n\
+                __all__ = [\"Client\", \"Alias\", \"Explicit\", \"Missing\"]\n\
+                default = Client()\n\
+                Client.limit = print(Alias)\n";
+    assert_eq!(
+        reexports(text),
+        [
+            ("Client", "Client", "._client"),
+            ("Base", "Alias", ".base"),
+            ("Explicit", "Explicit", ".explicit"),
+        ]
+    );
+    assert_eq!(
+        reexports("from ._client import Client as Public\n__all__ = [\"Public\"]\n"),
+        [("Client", "Public", "._client")]
+    );
+    for text in [
+        "from ._client import Client\n__all__ = [\"Client\"]\n@Client\ndef run(): pass\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\ntry:\n    pass\nexcept Client:\n    pass\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\ndef f(Client): ...\n",
+        "from ._client import Client\n__all__ = []\n__all__ += [\"Client\"]\n",
+        "from ._other import *\nfrom ._client import Client\n__all__ = [\"Client\"]\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\ndef load():\n    Client = None\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\nclass Holder:\n    Client = None\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\nitems = [Client for Client in ()]\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\nmake = lambda Client: Client\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\nClient\nvalue = (Client or None, [Client], Client[int], Client if Client else None)\nkinds = {\"key\": Client}\ndef f(x=Client): ...\nmake = lambda: Client\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\nClient: int\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\ndef f():\n    global Client\n    return Client\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\nimport os.Client\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\ndef f():\n    [(Client := i) for i in ()]\n",
+    ] {
+        assert_eq!(
+            reexports(text),
+            [("Client", "Client", "._client")],
+            "{text}"
+        );
+    }
+    for text in [
+        "from ._client import Client\n__all__ = [\"Client\"] + names()\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\nClient = wrap(Client)\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\ndef Client(): pass\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\nclass Client: pass\n",
+        "from ._client import Client\nfrom ._other import Client\n__all__ = [\"Client\"]\n",
+        "from ._client import Client\nfrom ._other import *\n__all__ = [\"Client\"]\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\ndel Client\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\n__all__.remove(\"Client\")\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\ndef load():\n    global Client\n    Client = None\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\nfor Client in ():\n    pass\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\nwith open() as Client:\n    pass\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\nitems = [(Client := item) for item in ()]\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\nimport Client\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\nimport Client.sub\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\ntry:\n    pass\nexcept E as Client:\n    pass\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\ntry:\n    pass\nexcept* E as Client:\n    pass\n",
+        "from ._client import Client\n__all__ = [\"Client\"]\nmatch v:\n    case Client: pass\n",
+        "__all__ = [\"Client\"]\n",
+        "def load():\n    from ._client import Client\n__all__ = [\"Client\"]\n",
+        "class Holder:\n    from ._client import Client\n__all__ = [\"Client\"]\n",
+        "if flag:\n    from ._client import Client\n__all__ = [\"Client\"]\n",
+        "try:\n    from ._client import Client\nexcept ImportError:\n    pass\n__all__ = [\"Client\"]\n",
+    ] {
+        assert!(reexports(text).is_empty(), "{text}");
+    }
+}
+
 #[test]
 fn test_module_declaration_retains_documentation_and_distinct_bound_names() {
     let text = "# Module comment.\n\"\"\"Module docstring.\"\"\"\nmodule = 1\n";

@@ -1,6 +1,7 @@
 //! Names a module lists in `__all__`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::num::NonZeroU16;
 
 use rift_error::RiftError;
 use tree_sitter::Node;
@@ -43,12 +44,49 @@ struct DeclaredExports<'tree, 'text> {
     places: BTreeMap<&'text str, VecDeque<usize>>,
 }
 
+/// The unconditional module-level `from` import that binds one listed name.
+#[derive(Clone, Copy)]
+struct ListedImport<'tree> {
+    /// The import statement, directly in the module body.
+    statement: Node<'tree>,
+    /// The module the statement imports from, as written.
+    module: Node<'tree>,
+    /// The imported name.
+    name: Node<'tree>,
+    /// The name the import binds: its alias, or the imported name itself.
+    bound: Node<'tree>,
+}
+
+/// How one identifier spelled as a listed name meets the module's binding of that name.
+enum ListedUse<'tree> {
+    /// Binds the name through a `from` import directly in the module body.
+    Import(ListedImport<'tree>),
+    /// Reads the name, or binds it in a scope other than the module's.
+    Read,
+    /// Binds the name in the module's scope some other way.
+    Other,
+}
+
+/// A site that binds the name an identifier spells.
+enum BindingSite<'tree> {
+    /// A name a `from` import directly in the module body binds.
+    Import(ListedImport<'tree>),
+    /// The target of `:=`, which binds in the scope around its comprehensions.
+    AssignmentExpression,
+    /// Any other binding site.
+    Name,
+}
+
 /// The export bindings a module's `__all__` states: one for the assigned name, then one for
-/// each listed name.
+/// each listed name, then the re-export of each listed name an import binds.
 ///
 /// A statement directly in the module body may assign a list or tuple of plain string
 /// literals, extend it with `+=` or `extend`, or change it with `append` or `remove`. Any other
 /// write, and any use that may share the list, leaves it unknown and records nothing.
+///
+/// A listed name that one `from` import directly in the module body binds, that nothing else
+/// binds in the module's scope, and that no later star import may bind, records the binding the
+/// explicit `from module import name as name` records: the module re-exports what it imported.
 pub(super) fn declared_exports(
     kinds: &PythonKinds,
     root: Node<'_>,
@@ -67,10 +105,29 @@ pub(super) fn declared_exports(
         return Ok(Vec::new());
     };
     let mut bindings = vec![binding(statement, byte_range(name)?)?];
+    let mut listed = BTreeSet::new();
     for (statement, content) in declared.names.into_iter().flatten() {
         bindings.push(binding(statement, byte_range(content)?)?);
+        listed.extend(text.get(content.byte_range()));
+    }
+    for import in kinds.listed_imports(root, text, &listed) {
+        bindings.push(reexport(import)?);
     }
     Ok(bindings)
+}
+
+/// The binding of a listed name its import re-exports, shaped as the explicit
+/// `from module import name as name` records it.
+fn reexport(import: ListedImport<'_>) -> Result<SyntaxExportBinding, RiftError> {
+    Ok(SyntaxExportBinding {
+        kind: SyntaxExportKind::Named,
+        range: byte_range(import.statement)?,
+        local: Some(byte_range(import.name)?),
+        exported: Some(byte_range(import.bound)?),
+        source: Some(byte_range(import.module)?),
+        container: None,
+        type_only: false,
+    })
 }
 
 fn binding(statement: Node<'_>, name: ByteRange) -> Result<SyntaxExportBinding, RiftError> {
@@ -173,6 +230,262 @@ impl PythonKinds {
                 || self.apply_method(parent, &rest, root, text, declared);
         }
         self.reads(name, parent, rest[0], text)
+    }
+
+    /// The import of each listed name that one `from` import directly in the module body
+    /// binds, when no other identifier binds the name in the module's scope and no star import
+    /// follows. The explicit `from module import name as name` is left out: it records its
+    /// re-export itself.
+    fn listed_imports<'tree>(
+        &self,
+        root: Node<'tree>,
+        text: &str,
+        listed: &BTreeSet<&str>,
+    ) -> Vec<ListedImport<'tree>> {
+        if listed.is_empty() {
+            return Vec::new();
+        }
+        // `None` marks a name that more than one statement may bind.
+        let mut found = BTreeMap::<&str, Option<ListedImport<'tree>>>::new();
+        let mut wildcards = Vec::new();
+        let mut cursor = root.walk();
+        'walk: loop {
+            let element = cursor.node();
+            let kind = element.kind_id();
+            if kind == self.wildcard_import {
+                wildcards.push(element.start_byte());
+            } else if kind == self.identifier
+                && let Some(name) = text
+                    .get(element.byte_range())
+                    .filter(|name| listed.contains(name))
+            {
+                match self.listed_use(element, root, name, text) {
+                    ListedUse::Read => {}
+                    ListedUse::Import(import) => {
+                        found
+                            .entry(name)
+                            .and_modify(|held| *held = None)
+                            .or_insert(Some(import));
+                    }
+                    ListedUse::Other => {
+                        found.insert(name, None);
+                    }
+                }
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            loop {
+                if cursor.goto_next_sibling() {
+                    continue 'walk;
+                }
+                if !cursor.goto_parent() {
+                    break 'walk;
+                }
+            }
+        }
+        let spelled = |element: Node<'_>| text.get(element.byte_range());
+        found
+            .into_values()
+            .flatten()
+            .filter(|import| {
+                // A star import after the import may bind the name again.
+                wildcards
+                    .iter()
+                    .all(|&start| start < import.statement.start_byte())
+                    && (import.name == import.bound
+                        || spelled(import.name) != spelled(import.bound))
+            })
+            .collect()
+    }
+
+    /// How `identifier`, spelled `name`, meets the module's binding of that name. An
+    /// identifier at no binding site reads the name, and a binding site counts only where it
+    /// binds in the module's scope.
+    fn listed_use<'tree>(
+        &self,
+        identifier: Node<'tree>,
+        root: Node<'tree>,
+        name: &str,
+        text: &str,
+    ) -> ListedUse<'tree> {
+        let Some(site) = self.binding_site(identifier, root) else {
+            return ListedUse::Read;
+        };
+        let expression = matches!(site, BindingSite::AssignmentExpression);
+        if !self.binds_in_module(identifier, expression, name, text) {
+            return ListedUse::Read;
+        }
+        match site {
+            BindingSite::Import(import) => ListedUse::Import(import),
+            BindingSite::AssignmentExpression | BindingSite::Name => ListedUse::Other,
+        }
+    }
+
+    /// The binding site `identifier` stands at, or `None` where it reads the name: a target
+    /// of an assignment, a loop, `with`, `except`, `del` or `:=`, an imported name, the name
+    /// of a `def`, `class` or `type`, a `nonlocal` name, or a `match` capture.
+    /// Parameters and type parameters bind in a scope of their own, never the module's, so
+    /// they stand as reads here.
+    fn binding_site<'tree>(
+        &self,
+        identifier: Node<'tree>,
+        root: Node<'tree>,
+    ) -> Option<BindingSite<'tree>> {
+        let mut target = identifier;
+        let mut holder = identifier.parent()?;
+        // `a, b = ..`, `for (a, b) in ..` and `del a, b` bind each name they hold.
+        while self.target_containers.contains(&holder.kind_id()) {
+            target = holder;
+            holder = holder.parent()?;
+        }
+        let id = holder.kind_id();
+        let at = |field: NonZeroU16| holder.child_by_field_id(field.get()) == Some(target);
+        if id == self.dotted_name {
+            return self.dotted_use(holder, identifier, root);
+        }
+        if id == self.aliased_import {
+            // In `name as alias` the alias alone is bound.
+            let name = holder
+                .child_by_field_id(self.name.get())
+                .filter(|_| at(self.alias))?;
+            let import = self.module_import(holder, name, identifier, root);
+            return Some(import.map_or(BindingSite::Name, BindingSite::Import));
+        }
+        if id == self.named_expression && at(self.name) {
+            return Some(BindingSite::AssignmentExpression);
+        }
+        // `name: T` without a value only annotates the name.
+        let targets = (id == self.assignment
+            && holder.child_by_field_id(self.right.get()).is_some())
+            || id == self.augmented_assignment
+            || self.loop_kinds.contains(&id);
+        let binds = (targets && at(self.left))
+            || ((id == self.function || id == self.class) && at(self.name))
+            || self.binding_holders.contains(&id)
+            // `case pattern as name`; the expression form holds its target apart.
+            || (id == self.as_pattern
+                && holder
+                    .named_child(0)
+                    .is_some_and(|pattern| pattern.kind_id() == self.case_pattern))
+            || ((id == self.type_expression || id == self.generic_type)
+                && Self::type_alias_name(identifier));
+        binds.then_some(BindingSite::Name)
+    }
+
+    /// Whether `identifier` is the name a `type` statement declares.
+    fn type_alias_name(identifier: Node<'_>) -> bool {
+        std::iter::successors(identifier.parent(), Node::parent)
+            .take(3)
+            .any(|ancestor| {
+                super::type_alias_parts(ancestor).is_some_and(|(name, _)| name == identifier)
+            })
+    }
+
+    /// The binding site an identifier of the dotted name `dotted` stands at.
+    fn dotted_use<'tree>(
+        &self,
+        dotted: Node<'tree>,
+        identifier: Node<'tree>,
+        root: Node<'tree>,
+    ) -> Option<BindingSite<'tree>> {
+        let holder = dotted.parent()?;
+        // The module a `from` import reads, written plainly or after leading dots.
+        if self.imported_module(holder, dotted)
+            || holder
+                .parent()
+                .is_some_and(|statement| self.imported_module(statement, holder))
+        {
+            return None;
+        }
+        let id = holder.kind_id();
+        if id == self.import_from {
+            let import = self.module_import(dotted, dotted, dotted, root);
+            return Some(import.map_or(BindingSite::Name, BindingSite::Import));
+        }
+        // `import name.sub` binds its first name, a `__future__` import binds each name, and a
+        // plain name in a `match` pattern captures. In `name as alias` the alias alone is bound.
+        let binds = (id == self.import_statement && dotted.named_child(0) == Some(identifier))
+            || id == self.future_import
+            || (dotted.named_child_count() == 1 && self.capture_patterns.contains(&id));
+        binds.then_some(BindingSite::Name)
+    }
+
+    /// Whether a binding of `name` at `identifier` binds in the module's scope: outside every
+    /// function, lambda and class body and every comprehension, or in a function or class body
+    /// that declares the name `global`. The target of `:=` binds past its comprehensions, and
+    /// module-level `if`, `try`, `for`, `while` and `with` suites stay in the module's scope.
+    fn binds_in_module(
+        &self,
+        identifier: Node<'_>,
+        expression: bool,
+        name: &str,
+        text: &str,
+    ) -> bool {
+        let mut inner = identifier;
+        while let Some(outer) = inner.parent() {
+            let id = outer.kind_id();
+            let definition = id == self.function || id == self.class;
+            // A definition's name, decorators and defaults stand in the scope around it.
+            if (definition || id == self.lambda)
+                && outer.child_by_field_id(self.body.get()) == Some(inner)
+            {
+                return definition && self.declares_global(inner, name, text);
+            }
+            if !expression && self.comprehensions.contains(&id) {
+                return false;
+            }
+            inner = outer;
+        }
+        true
+    }
+
+    /// Whether the suite `body` declares `name` global outside the functions and classes it
+    /// holds.
+    fn declares_global(&self, body: Node<'_>, name: &str, text: &str) -> bool {
+        let mut cursor = body.walk();
+        let mut pending = vec![body];
+        while let Some(element) = pending.pop() {
+            let id = element.kind_id();
+            if id == self.global_statement {
+                if element
+                    .named_children(&mut cursor)
+                    .any(|declared| text.get(declared.byte_range()) == Some(name))
+                {
+                    return true;
+                }
+            } else if id != self.function && id != self.class && id != self.lambda {
+                pending.extend(element.named_children(&mut cursor));
+            }
+        }
+        false
+    }
+
+    /// Whether `module` is the module the `from` import `statement` reads.
+    fn imported_module(&self, statement: Node<'_>, module: Node<'_>) -> bool {
+        statement.kind_id() == self.import_from
+            && statement.child_by_field_id(self.module_name.get()) == Some(module)
+    }
+
+    /// The import of `name` that binds `bound`, when `holder`, the imported name or its
+    /// `name as alias`, sits in a `from` import directly in the module body.
+    fn module_import<'tree>(
+        &self,
+        holder: Node<'tree>,
+        name: Node<'tree>,
+        bound: Node<'tree>,
+        root: Node<'tree>,
+    ) -> Option<ListedImport<'tree>> {
+        let statement = holder.parent().filter(|statement| {
+            statement.kind_id() == self.import_from && statement.parent() == Some(root)
+        })?;
+        let module = statement.child_by_field_id(self.module_name.get())?;
+        (name.named_child_count() == 1).then_some(ListedImport {
+            statement,
+            module,
+            name,
+            bound,
+        })
     }
 
     /// Whether `name` stands where an expression reads its value without sharing the list.
