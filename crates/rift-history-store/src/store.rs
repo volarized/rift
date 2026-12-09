@@ -187,6 +187,14 @@ impl HistoryStore {
         StoreReader::new(self.location.database(), self.scope, Arc::clone(&self.live))
     }
 
+    /// The file whose lock names this store's one writer. Every open of the same store
+    /// answers the same path, so the lanes of one process share their filler by it.
+    #[must_use]
+    pub fn fill_lock_path(&self) -> PathBuf {
+        self.location
+            .file(&self.location.revision, FILL_LOCK_SUFFIX)
+    }
+
     /// Takes the fill lock and a write connection, or `None` while another
     /// server's history task fills this store.
     ///
@@ -199,9 +207,7 @@ impl HistoryStore {
     /// Returns [`RiftError`] when the fill lock cannot be opened or tried, or
     /// `SQLite` refuses the write connection.
     pub fn filler(&self) -> Result<Option<StoreFiller>, RiftError> {
-        let path = self
-            .location
-            .file(&self.location.revision, FILL_LOCK_SUFFIX);
+        let path = self.fill_lock_path();
         let lock = open_lock(&path).map_err(|source| {
             errors::history_store::folder()
                 .operation("open fill lock")

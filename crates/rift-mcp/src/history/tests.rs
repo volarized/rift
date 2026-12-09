@@ -94,10 +94,10 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
     )()
     .ok_or("a committed workspace opens its history store")?;
     Ok(HistoryTask {
+        writer: super::StoreWriter::of(&opened.store),
         store: Arc::new(opened.store),
         analysis: Arc::new(opened.analysis),
         bounded_analysis: opened.bounded,
-        pass_queued: Arc::default(),
         progress: Arc::new(FillProgress::default()),
         bounds: FillBounds::from_configuration(&history),
         activity: Arc::new(IdleTracker::new()),
@@ -329,7 +329,7 @@ async fn a_running_fill_gives_way_to_a_served_pass_at_its_batch_boundary() -> Te
         let lane = lane.clone();
         async move { lane.sync_bounded(1, false).await }
     });
-    while !lane.pass_queued.load(std::sync::atomic::Ordering::Acquire) {
+    while !lane.writer.pass_waits() {
         tokio::time::sleep(FILL_POLL).await;
     }
     release.send(())?;
@@ -384,6 +384,62 @@ async fn a_lane_fills_each_analyzer_scope_in_one_repository_database() -> TestRe
     let scopes: i64 = db.query_row("SELECT count(*) FROM history_scopes", [], |row| row.get(0))?;
     assert_eq!(scopes, 2);
     assert!(!root.join(".rift").join(index).is_file());
+    cancellation.cancel();
+    Ok(())
+}
+
+/// Two worktrees of one repository open one store. The lane of the second writes the
+/// commit only its branch holds, through the filler the first lane's task took.
+#[tokio::test]
+async fn the_lanes_of_two_worktrees_write_one_store_through_one_filler() -> TestResult {
+    let directory = committed_workspace("")?;
+    let root = directory.path();
+    let parent = tempfile::tempdir()?;
+    let linked = parent.path().join("linked");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().ok_or("the fixture path is UTF-8")?,
+        ],
+    );
+    let cancellation = CancellationToken::new();
+    let first = start(
+        root,
+        ANALYZER_A,
+        Arc::new(IdleTracker::new()),
+        &cancellation,
+    )
+    .await?;
+    // The first lane's task holds the fill lock from its first fill on.
+    wait_until_held(root, ANALYZER_A, &head_of(root)?).await?;
+    fs::write(
+        linked.join("lib.rs"),
+        "pub fn beacon() { let _linked = 2; }\n",
+    )?;
+    commit_all(&linked, "grow beacon in the linked worktree");
+    let linked_head = head_of(&linked)?;
+
+    let second = start(
+        &linked,
+        ANALYZER_A,
+        Arc::new(IdleTracker::new()),
+        &cancellation,
+    )
+    .await?;
+    let revisions = tokio::time::timeout(FILL_WAIT_MAX, second.sync_bounded(3, false)).await??;
+
+    assert_eq!(revisions, 3, "the pass wrote every commit it selects");
+    assert!(Arc::ptr_eq(&first.writer, &second.writer));
+    let reads = lane_store(root, ANALYZER_A)?.reader().connect()?;
+    assert!(
+        reads.commit(&linked_head)?.is_some(),
+        "the linked worktree's pass wrote its own commit"
+    );
     cancellation.cancel();
     Ok(())
 }
