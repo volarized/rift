@@ -4628,12 +4628,25 @@ impl WorkspaceIndex {
             && self.composition.id() == published.composition.id()
             && self.composition.steps() == published.composition.steps();
         if !derived_alike {
+            self.documentation_declarations = self
+                .documentation_declarations
+                .declining(&published.documentation_declarations);
             return self;
         }
         self.documentation_declarations = self
             .documentation_declarations
             .layered_over(&published.documentation_declarations);
         self
+    }
+
+    /// Whether this index was already weighed against `published`, the publication of the
+    /// repository's main worktree: it is layered over the base `published` holds, or it
+    /// declined that base because too many of its paths differ. A whole capture that finds
+    /// the tree unchanged has nothing to do for such an index.
+    #[must_use]
+    pub fn weighed_against(&self, published: &Self) -> bool {
+        self.documentation_declarations
+            .weighed_against(&published.documentation_declarations)
     }
 
     /// Whether this index and `other` read the declarations of their files from one base:

@@ -1768,6 +1768,195 @@ mod tests {
         Ok(())
     }
 
+    /// The index the served checkout at `root` publishes now.
+    async fn served_index(
+        server: &HttpServer,
+        root: &Path,
+    ) -> Result<Arc<rift_index::WorkspaceIndex>, Box<dyn std::error::Error>> {
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let cell = registry
+            .workspaces
+            .lock()
+            .await
+            .get(root)
+            .cloned()
+            .ok_or("the worktree is served")?;
+        let workspace = cell.get().ok_or("the worktree is built")?;
+        Ok(workspace.server.published_index().await)
+    }
+
+    /// Asks the served checkout at `root` for a whole capture and waits until the index
+    /// it publishes passes `settled`.
+    async fn whole_capture_until(
+        server: &HttpServer,
+        root: &Path,
+        settled: impl Fn(&rift_index::WorkspaceIndex) -> bool,
+    ) -> Result<Arc<rift_index::WorkspaceIndex>, Box<dyn std::error::Error>> {
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let cell = registry
+            .workspaces
+            .lock()
+            .await
+            .get(root)
+            .cloned()
+            .ok_or("the worktree is served")?;
+        cell.get()
+            .ok_or("the worktree is built")?
+            .supervisor
+            .validation
+            .observe_whole_workspace()
+            .map_err(|_| "the whole capture must be observed")?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let index = served_index(server, root).await?;
+            if settled(&index) {
+                return Ok(index);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the whole capture must publish the awaited index".into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A main worktree of eight sources and a linked one that changed `lib.rs` alone,
+    /// both served, the main one first.
+    async fn served_main_and_linked_worktree() -> Result<
+        (
+            (tempfile::TempDir, tempfile::TempDir),
+            HttpServer,
+            std::path::PathBuf,
+            std::path::PathBuf,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        const MODULES: [&str; 5] = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"];
+
+        let directory = tempfile::tempdir()?;
+        let main = committed_workspace(directory.path())?;
+        for module in MODULES {
+            let name = module.trim_end_matches(".rs");
+            std::fs::write(main.join(module), format!("pub fn module_{name}() {{}}\n"))?;
+        }
+        std::fs::write(
+            main.join("Cargo.toml"),
+            "[package]\nname='workspace_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        settle(&main, &MODULES)?;
+        settle(&main, &["lib.rs", "Cargo.toml"])?;
+        rift_history::fixture::commit_all(&main, "add the shared files");
+        let linked_parent = tempfile::tempdir()?;
+        let linked = add_linked_worktree(&main, linked_parent.path())?;
+        settle(&linked, &MODULES)?;
+        settle(&linked, &["lib.rs", "Cargo.toml"])?;
+        rift_history::fixture::git(&linked, &["update-index", "--refresh"]);
+        std::fs::write(linked.join("lib.rs"), "pub fn cedar() {}\n")?;
+        let server = repository_server(&main).await?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        let _ = repository_symbol(&server, &linked, "cedar").await?;
+        Ok(((directory, linked_parent), server, main, linked))
+    }
+
+    /// The paths `index` holds apart from its base.
+    fn overlay_paths(index: &rift_index::WorkspaceIndex) -> Vec<&str> {
+        index
+            .declaration_overlay_paths()
+            .map(rift_core::ProjectPath::as_str)
+            .collect()
+    }
+
+    /// A linked worktree admitted beside the main worktree is layered over the main
+    /// worktree's publication. After the main worktree publishes again, a whole capture
+    /// of the linked worktree that found one of its own files changed moves it to the
+    /// newer publication.
+    #[tokio::test]
+    async fn a_linked_worktree_moves_to_the_main_worktrees_newer_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_folders, server, main, linked) = served_main_and_linked_worktree().await?;
+        let first = served_index(&server, &main).await?;
+        let seeded = served_index(&server, &linked).await?;
+        assert!(seeded.declarations_share_base_with(&first));
+        assert_eq!(overlay_paths(&seeded), ["lib.rs"]);
+
+        std::fs::write(
+            main.join("a.rs"),
+            "pub fn module_a() {}\npub fn newer() {}\n",
+        )?;
+        let second = whole_capture_until(&server, &main, |index| {
+            index
+                .symbols("newer", 10)
+                .is_ok_and(|found| !found.is_empty())
+        })
+        .await?;
+        assert!(
+            overlay_paths(&second).is_empty(),
+            "the main worktree is the base"
+        );
+        std::fs::write(
+            linked.join("b.rs"),
+            "pub fn module_b() {}\npub fn birch() {}\n",
+        )?;
+        let moved = whole_capture_until(&server, &linked, |index| {
+            index
+                .symbols("birch", 10)
+                .is_ok_and(|found| !found.is_empty())
+        })
+        .await?;
+
+        assert!(moved.declarations_share_base_with(&second));
+        assert!(!moved.declarations_share_base_with(&first));
+        assert_eq!(overlay_paths(&moved), ["a.rs", "b.rs", "lib.rs"]);
+        assert_holds_what_a_cold_build_holds(&moved, &linked).await?;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// A linked worktree that changed nothing since its last publication still moves to
+    /// the main worktree's newer publication at its next whole capture.
+    #[tokio::test]
+    async fn an_unchanged_linked_worktree_moves_to_the_main_worktrees_newer_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_folders, server, main, linked) = served_main_and_linked_worktree().await?;
+        let first = served_index(&server, &main).await?;
+
+        std::fs::write(
+            main.join("a.rs"),
+            "pub fn module_a() {}\npub fn newer() {}\n",
+        )?;
+        let second = whole_capture_until(&server, &main, |index| {
+            index
+                .symbols("newer", 10)
+                .is_ok_and(|found| !found.is_empty())
+        })
+        .await?;
+        let moved = whole_capture_until(&server, &linked, |index| {
+            index.declarations_share_base_with(&second)
+        })
+        .await?;
+
+        assert!(!moved.declarations_share_base_with(&first));
+        assert_eq!(overlay_paths(&moved), ["a.rs", "lib.rs"]);
+        assert!(
+            moved.symbols("newer", 10)?.is_empty(),
+            "the linked worktree answers for its own tree"
+        );
+        assert_holds_what_a_cold_build_holds(&moved, &linked).await?;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
     /// Each path at or below `root` that Windows refuses to open for deletion, with the
     /// code of the refusal. A handle opened without `FILE_SHARE_DELETE` refuses a request
     /// for `DELETE` access with a sharing violation, whatever else the request shares.

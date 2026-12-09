@@ -1,7 +1,7 @@
 //! Builds one workspace documentation collection from held file bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use rift_analysis::DocumentationSelection;
 use rift_analysis::documentation::notebook::{
@@ -90,6 +90,9 @@ pub(crate) struct DeclarationFiles {
     overlay: BTreeMap<CoreProjectPath, Option<Arc<FileDeclarations>>>,
     /// Whether the base is the one another checkout published.
     layered: bool,
+    /// The base of the last publication this index was weighed against and did not take:
+    /// its overlay would have reached the share that starts a base of its own.
+    declined: Option<Weak<BTreeMap<CoreProjectPath, Arc<FileDeclarations>>>>,
 }
 
 /// An overlay that reaches one part in this many of the paths its index holds starts a
@@ -112,6 +115,7 @@ impl DeclarationFiles {
             base: Arc::new(by_path),
             overlay: BTreeMap::new(),
             layered: false,
+            declined: None,
         }
     }
 
@@ -124,8 +128,12 @@ impl DeclarationFiles {
         by_path: BTreeMap<CoreProjectPath, Arc<FileDeclarations>>,
         previous: Option<&Self>,
     ) -> Self {
-        match previous.filter(|previous| previous.layered) {
-            Some(previous) => Self::layered(by_path, &previous.base),
+        match previous {
+            Some(previous) if previous.layered => Self::layered(by_path, &previous.base),
+            Some(previous) => Self {
+                declined: previous.declined.clone(),
+                ..Self::own(by_path)
+            },
             None => Self::own(by_path),
         }
     }
@@ -162,12 +170,16 @@ impl DeclarationFiles {
             }
         }
         if overlay.len() >= by_path.len().div_ceil(OVERLAY_SHARE_DIVISOR) {
-            return Self::own(by_path);
+            return Self {
+                declined: Some(Arc::downgrade(base)),
+                ..Self::own(by_path)
+            };
         }
         Self {
             base: Arc::clone(base),
             overlay,
             layered: true,
+            declined: None,
         }
     }
 
@@ -202,6 +214,21 @@ impl DeclarationFiles {
     #[cfg(test)]
     pub(crate) fn base_readers(&self) -> std::sync::Weak<impl Sized + use<>> {
         Arc::downgrade(&self.base)
+    }
+
+    /// These files as they are, recording that the base `published` holds was declined.
+    pub(crate) fn declining(mut self, published: &Self) -> Self {
+        self.declined = Some(Arc::downgrade(&published.base));
+        self
+    }
+
+    /// Whether this index was weighed against the base `published` holds: it is layered
+    /// over that base, or it declined that base and became its own.
+    pub(crate) fn weighed_against(&self, published: &Self) -> bool {
+        self.shares_base_with(published)
+            || self.declined.as_ref().is_some_and(|declined| {
+                std::ptr::eq(declined.as_ptr(), Arc::as_ptr(&published.base))
+            })
     }
 
     /// Whether this index and `other` read one base.

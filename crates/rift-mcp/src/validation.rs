@@ -2958,8 +2958,14 @@ fn whole_workspace_candidate(
     let text_inclusion = configuration.text_inclusion();
     let languages = configuration.language_file_selections();
     let dependencies_configuration = configuration.dependencies_configuration();
+    // A linked worktree that was not yet weighed against the main worktree's current
+    // publication takes the scan, which layers it over that publication.
+    let weighed = base.is_none_or(|base| {
+        sharing.is_some_and(|previous| previous.reads.workspace_index().weighed_against(base))
+    });
     if let Some(previous) = sharing
         && previous.preparation.is_none()
+        && weighed
         && unchanged_whole_workspace(root, previous, &configuration, limits, cancelled)?
     {
         return Ok(previous.under(configuration, epoch));
