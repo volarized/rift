@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -156,30 +156,72 @@ pub(crate) fn owner_store_revision(
 #[derive(Clone, Debug)]
 pub(crate) struct HistoryLane {
     stored: StoredHistory,
-    bounded: mpsc::Sender<BoundedPass>,
+    /// What a bounded pass of this lane runs with.
+    pass: PassWork,
+    /// Wakes the lane's task, which plans again after a pass wrote for it.
+    wake: Arc<Notify>,
     writer: Arc<StoreWriter>,
+}
+
+/// What every bounded pass of one lane runs with: the store it reads when another
+/// process fills it, the lane's selection at another bound, and the lane's stop.
+#[derive(Clone)]
+struct PassWork {
+    store: Arc<HistoryStore>,
+    open: BoundedAnalysis,
+    stop: CancellationToken,
+}
+
+impl std::fmt::Debug for PassWork {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PassWork")
+            .field("store", &self.store)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The one writer of a history store inside this process.
 ///
 /// Every worktree of a repository opens the same store, and each has a lane of its own:
-/// its `HEAD` selects other commits. The store has one fill lock, so the lanes take turns
-/// with the one filler that holds it: a fill or a bounded pass of any lane writes that
-/// lane's commits and hands the filler back.
-#[derive(Debug, Default)]
+/// its `HEAD` selects other commits. The store has one fill lock, so one task per store
+/// owns the filler that holds it. That task runs each bounded pass itself and lends the
+/// filler to one lane at a time for a fill. A pass goes ahead of every waiting fill.
+#[derive(Debug)]
 struct StoreWriter {
-    /// The filler between two turns, once a lane of this process took the fill lock. A
-    /// lane holds the mutex for the whole of its turn.
-    filler: tokio::sync::Mutex<Option<StoreFiller>>,
-    /// The bounded passes that wait for a turn, so a running fill of any lane gives way at
-    /// its next batch.
-    passes_queued: AtomicUsize,
-    /// Signalled when a bounded pass ends, so a fill that gave way for it plans again.
-    pass_ended: Notify,
+    passes: mpsc::Sender<PassRequest>,
+    fills: mpsc::Sender<FillRequest>,
+    /// Set by the writer task while a pass waits behind a lent filler, so the lane that
+    /// fills gives way at its next batch. The task owns the flag: no lane counts with it,
+    /// so a lane that stops leaves nothing set.
+    pass_waits: Arc<AtomicBool>,
+}
+
+/// How many passes, and how many fill requests, wait for the writer task before a sender
+/// waits: a lane has at most one fill request out, and a pass waits for its answer anyway.
+const WRITER_QUEUE_LENGTH: usize = 8;
+
+/// One bounded pass for the writer task to run with its filler.
+struct PassRequest {
+    work: PassWork,
+    pass: BoundedPass,
+}
+
+/// One lane asking for the filler, for one fill.
+struct FillRequest {
+    grant: oneshot::Sender<FillTurn>,
+}
+
+/// The filler lent for one fill: the filler the writer task holds, when it holds one, and
+/// where the lane hands back what it ends with.
+struct FillTurn {
+    filler: Option<StoreFiller>,
+    back: oneshot::Sender<Option<StoreFiller>>,
 }
 
 impl StoreWriter {
-    /// The writer of `store` every lane of this process shares.
+    /// The writer of `store` every lane of this process shares. The first lane spawns its
+    /// task, which ends when the last lane is gone.
     fn of(store: &HistoryStore) -> Arc<Self> {
         static WRITERS: LazyLock<Mutex<HashMap<PathBuf, Weak<StoreWriter>>>> =
             LazyLock::new(Mutex::default);
@@ -189,35 +231,160 @@ impl StoreWriter {
         if let Some(writer) = writers.get(&path).and_then(Weak::upgrade) {
             return writer;
         }
-        let writer = Arc::new(Self::default());
+        let (writer, passes, fills) = Self::unserved();
+        tokio::spawn(write_turns(passes, fills, Arc::clone(&writer.pass_waits)));
+        let writer = Arc::new(writer);
         writers.insert(path, Arc::downgrade(&writer));
         writer
     }
 
-    /// Whether a bounded pass waits for a turn.
+    /// A writer with no task yet, and the two queues its task reads.
+    fn unserved() -> (
+        Self,
+        mpsc::Receiver<PassRequest>,
+        mpsc::Receiver<FillRequest>,
+    ) {
+        let (passes, pass_requests) = mpsc::channel(WRITER_QUEUE_LENGTH);
+        let (fills, fill_requests) = mpsc::channel(WRITER_QUEUE_LENGTH);
+        let writer = Self {
+            passes,
+            fills,
+            pass_waits: Arc::default(),
+        };
+        (writer, pass_requests, fill_requests)
+    }
+
+    /// Whether a bounded pass waits behind the fill that has the filler.
     fn pass_waits(&self) -> bool {
-        self.passes_queued.load(Ordering::Acquire) > 0
+        self.pass_waits.load(Ordering::Acquire)
     }
 }
 
+/// The writer task of one store: owns the filler between turns, runs each bounded pass,
+/// and lends the filler to one lane at a time for a fill. Ends when every lane is gone.
+///
+/// A pass that arrives while a fill has the filler sets `pass_waits` and runs as soon as
+/// the filler is back. A lane that stopped is skipped: its pass is not run, and a turn it
+/// never took or never ended costs the next turn only a new take of the fill lock.
+async fn write_turns(
+    mut passes: mpsc::Receiver<PassRequest>,
+    mut fills: mpsc::Receiver<FillRequest>,
+    pass_waits: Arc<AtomicBool>,
+) {
+    let mut filler: Option<StoreFiller> = None;
+    let mut waiting: Option<PassRequest> = None;
+    loop {
+        let PassRequest { work, pass } = if let Some(pass) = waiting.take() {
+            pass
+        } else {
+            tokio::select! {
+                biased;
+                Some(pass) = passes.recv() => pass,
+                Some(fill) = fills.recv() => {
+                    (filler, waiting) = lend(filler.take(), fill, &mut passes, &pass_waits).await;
+                    continue;
+                }
+                else => return,
+            }
+        };
+        if work.stop.is_cancelled() || pass.answer.is_closed() {
+            continue;
+        }
+        filler = run_pass(filler.take(), &work, pass).await;
+    }
+}
+
+/// Lends `filler` to the lane that asked with `fill` and waits for it to come back.
+/// Answers the filler the lane handed back and the first pass that arrived meanwhile,
+/// for which `pass_waits` stayed set until the filler was back.
+async fn lend(
+    filler: Option<StoreFiller>,
+    fill: FillRequest,
+    passes: &mut mpsc::Receiver<PassRequest>,
+    pass_waits: &AtomicBool,
+) -> (Option<StoreFiller>, Option<PassRequest>) {
+    let (back, mut returned) = oneshot::channel();
+    if let Err(refused) = fill.grant.send(FillTurn { filler, back }) {
+        return (refused.filler, None);
+    }
+    let mut waiting = None;
+    let filler = loop {
+        tokio::select! {
+            held = &mut returned => break held.ok().flatten(),
+            Some(pass) = passes.recv(), if waiting.is_none() => {
+                waiting = Some(pass);
+                pass_waits.store(true, Ordering::Release);
+            }
+        }
+    };
+    pass_waits.store(false, Ordering::Release);
+    (filler, waiting)
+}
+
+/// The fill lock of `store`, or `None` while another process holds it or the take failed,
+/// which is logged.
+async fn take_fill_lock(store: &Arc<HistoryStore>) -> Option<StoreFiller> {
+    let store = Arc::clone(store);
+    match blocking(move || store.filler()).await? {
+        Ok(filler) => filler,
+        Err(error) => {
+            fill_failed(&error.to_string());
+            None
+        }
+    }
+}
+
+/// Runs one bounded pass with `held`, or with the fill lock when it is free, and answers
+/// it; hands the filler back. While another process fills the store, the pass answers
+/// what the store holds of the bounded selection, read through a read connection.
+async fn run_pass(
+    held: Option<StoreFiller>,
+    work: &PassWork,
+    pass: BoundedPass,
+) -> Option<StoreFiller> {
+    let BoundedPass {
+        revisions,
+        full,
+        answer,
+    } = pass;
+    let filler = match held {
+        Some(filler) => Some(filler),
+        None => take_fill_lock(&work.store).await,
+    };
+    let open = Arc::clone(&work.open);
+    let Some(filler) = filler else {
+        let store = Arc::clone(&work.store);
+        let observed = blocking(move || observed_bounded(&store, &*open, revisions))
+            .await
+            .unwrap_or_else(|| Err("the history read panicked".to_owned()));
+        let _ = answer.send(observed);
+        return None;
+    };
+    let stop = work.stop.clone();
+    let done = blocking(move || {
+        let mut filler = filler;
+        let outcome = bounded_write(&mut filler, &*open, revisions, full, &|| {
+            stop.is_cancelled()
+        });
+        (filler, outcome)
+    })
+    .await;
+    let Some((filler, outcome)) = done else {
+        let _ = answer.send(Err("the history pass panicked".to_owned()));
+        return None;
+    };
+    let _ = answer.send(outcome);
+    Some(filler)
+}
+
 /// One served sync's history pass: at most `revisions` commits in total, analyzed by the
-/// lane's task under its fill lock and written without trimming, so the configured window
-/// stays the store's retention policy. `full` rewrites the selected commits the store holds.
+/// store's writer task under its fill lock and written without trimming, so the configured
+/// window stays the store's retention policy. `full` rewrites the selected commits the
+/// store holds.
 struct BoundedPass {
     revisions: u64,
     full: bool,
     answer: oneshot::Sender<Result<usize, String>>,
-}
-
-/// Takes the queued pass back on drop unless the pass reached the task.
-struct QueuedPass<'writer>(Option<&'writer StoreWriter>);
-
-impl Drop for QueuedPass<'_> {
-    fn drop(&mut self) {
-        if let Some(writer) = self.0 {
-            writer.passes_queued.fetch_sub(1, Ordering::Release);
-        }
-    }
 }
 
 /// Opens the analysis a bounded pass selects with: the lane's policy at another
@@ -230,9 +397,10 @@ impl HistoryLane {
         &self.stored
     }
 
-    /// Runs one history pass bounded to `revisions` commits in total, in the lane's task
-    /// between its fills, and answers how many of the selected commits the store holds
-    /// after it: never more than `revisions`. The lane resumes its configured fill after.
+    /// Runs one history pass bounded to `revisions` commits in total, in the store's writer
+    /// task ahead of every waiting fill, and answers how many of the selected commits the
+    /// store holds after it: never more than `revisions`. The lane plans its configured
+    /// fill again after.
     ///
     /// # Errors
     ///
@@ -244,25 +412,29 @@ impl HistoryLane {
         full: bool,
     ) -> Result<usize, RiftError> {
         let (answer, answered) = oneshot::channel();
-        // Queued before the send, so the task cannot take it back first; the guard takes
-        // it back when the pass never reaches the task, so no fill keeps giving way.
-        self.writer.passes_queued.fetch_add(1, Ordering::Release);
-        let mut queued = QueuedPass(Some(&self.writer));
         let failed =
             |detail: String| crate::index_management::unavailable("sync index history", detail);
-        self.bounded
-            .send(BoundedPass {
-                revisions,
-                full,
-                answer,
+        if self.pass.stop.is_cancelled() {
+            return Err(failed("the history lane stopped".to_owned()));
+        }
+        self.writer
+            .passes
+            .send(PassRequest {
+                work: self.pass.clone(),
+                pass: BoundedPass {
+                    revisions,
+                    full,
+                    answer,
+                },
             })
             .await
             .map_err(|_| failed("the history lane stopped".to_owned()))?;
-        queued.0 = None;
-        answered
+        let answered = answered
             .await
             .map_err(|_| failed("the history lane stopped".to_owned()))?
-            .map_err(failed)
+            .map_err(failed);
+        self.wake.notify_one();
+        answered
     }
 
     /// Opens the history store once and spawns the task that fills it, with
@@ -312,13 +484,18 @@ impl HistoryLane {
         if let Some(plan) = &opened.plan {
             progress.record_plan(plan.keep().len(), plan.pending().len());
         }
-        let (bounded, requests) = mpsc::channel(1);
         let writer = StoreWriter::of(&opened.store);
+        let store = Arc::new(opened.store);
+        let pass = PassWork {
+            store: Arc::clone(&store),
+            open: Arc::clone(&opened.bounded),
+            stop: cancellation.clone(),
+        };
         let task = HistoryTask {
-            store: Arc::new(opened.store),
+            store,
             analysis: Arc::new(opened.analysis),
-            bounded_analysis: opened.bounded,
             writer: Arc::clone(&writer),
+            gave_way: AtomicBool::new(false),
             progress,
             bounds: FillBounds::from_configuration(&history),
             activity,
@@ -326,10 +503,11 @@ impl HistoryLane {
             warned_past_bound: 0,
             gate,
         };
-        tokio::spawn(task.run(wake, requests, cancellation));
+        tokio::spawn(task.run(Arc::clone(&wake), cancellation));
         Some(Self {
             stored,
-            bounded,
+            pass,
+            wake,
             writer,
         })
     }
@@ -469,13 +647,15 @@ fn sweep(store: &HistoryStore) {
     }
 }
 
-/// The task's state across fills. The filler is not part of it: [`Self::run`] takes it
-/// from the store's [`StoreWriter`] for each turn.
+/// The task's state across fills. The filler is not part of it: the store's writer task
+/// lends it to [`Self::run`] for each fill.
 struct HistoryTask {
     store: Arc<HistoryStore>,
     analysis: Arc<HistoryAnalysis>,
-    bounded_analysis: BoundedAnalysis,
     writer: Arc<StoreWriter>,
+    /// Set by a fill that stopped at a batch boundary for a waiting pass, so the task asks
+    /// for its next turn at once: the writer task runs the pass first.
+    gave_way: AtomicBool,
     progress: Arc<FillProgress>,
     bounds: FillBounds,
     activity: Arc<IdleTracker>,
@@ -492,91 +672,35 @@ impl HistoryTask {
     ///
     /// The task ends at its next await once `cancellation` fires; a commit
     /// already parsing on a blocking thread stops at its next changed path.
-    async fn run(
-        mut self,
-        wake: Arc<Notify>,
-        mut requests: mpsc::Receiver<BoundedPass>,
-        cancellation: CancellationToken,
-    ) {
+    async fn run(mut self, wake: Arc<Notify>, cancellation: CancellationToken) {
         let writer = Arc::clone(&self.writer);
         loop {
-            // One turn with the store's filler: the lane takes the filler this process
-            // holds, waiting while another lane has its turn, and hands it back.
+            // One turn with the store's filler: the writer task lends it, after the turns
+            // asked for earlier and every waiting pass, and takes it back.
             let turn = async {
-                let mut held = writer.filler.lock().await;
-                *held = self.fill(held.take(), &cancellation).await;
+                let (grant, granted) = oneshot::channel();
+                if writer.fills.send(FillRequest { grant }).await.is_err() {
+                    return;
+                }
+                let Ok(FillTurn { filler, back }) = granted.await else {
+                    return;
+                };
+                let held = self.fill(filler, &cancellation).await;
+                let _ = back.send(held);
             };
             tokio::select! {
                 () = cancellation.cancelled() => return,
                 () = turn => {}
             }
-            // A queued pass goes first: a fill that gave way for it replans after it.
+            if self.gave_way.swap(false, Ordering::AcqRel) {
+                continue;
+            }
             tokio::select! {
-                biased;
                 () = cancellation.cancelled() => return,
-                Some(pass) = requests.recv() => {
-                    // The pass counts as waiting until it has its turn, so a fill of
-                    // another lane gives way for it.
-                    let mut held = writer.filler.lock().await;
-                    writer.passes_queued.fetch_sub(1, Ordering::Release);
-                    *held = self.bounded_pass(held.take(), pass, &cancellation).await;
-                    drop(held);
-                    writer.pass_ended.notify_waiters();
-                }
                 () = wake.notified() => {}
-                () = writer.pass_ended.notified() => {}
                 () = tokio::time::sleep(REPLAN_INTERVAL) => {}
             }
         }
-    }
-
-    /// Runs one bounded pass under the fill lock and answers it; hands the lock back.
-    async fn bounded_pass(
-        &self,
-        held: Option<StoreFiller>,
-        pass: BoundedPass,
-        cancellation: &CancellationToken,
-    ) -> Option<StoreFiller> {
-        let filler = match held {
-            Some(filler) => filler,
-            None => {
-                if let Some(filler) = self.take_filler().await {
-                    filler
-                } else {
-                    // Another server fills the shared store: answer what it holds of the
-                    // bounded selection through a read connection.
-                    let store = Arc::clone(&self.store);
-                    let open = Arc::clone(&self.bounded_analysis);
-                    let revisions = pass.revisions;
-                    let observed = blocking(move || observed_bounded(&store, &*open, revisions))
-                        .await
-                        .unwrap_or_else(|| Err("the history read panicked".to_owned()));
-                    let _ = pass.answer.send(observed);
-                    return None;
-                }
-            }
-        };
-        let open = Arc::clone(&self.bounded_analysis);
-        let stop = cancellation.clone();
-        let BoundedPass {
-            revisions,
-            full,
-            answer,
-        } = pass;
-        let done = blocking(move || {
-            let mut filler = filler;
-            let outcome = bounded_write(&mut filler, &*open, revisions, full, &|| {
-                stop.is_cancelled()
-            });
-            (filler, outcome)
-        })
-        .await;
-        let Some((filler, outcome)) = done else {
-            let _ = answer.send(Err("the history pass panicked".to_owned()));
-            return None;
-        };
-        let _ = answer.send(outcome);
-        Some(filler)
     }
 
     /// One fill: takes the fill lock unless another server holds it, plans,
@@ -651,14 +775,7 @@ impl HistoryTask {
     /// The fill lock, taken on the first turn that finds it free and held by this
     /// process from then on; `None` while another process fills the store.
     async fn take_filler(&self) -> Option<StoreFiller> {
-        let store = Arc::clone(&self.store);
-        match blocking(move || store.filler()).await? {
-            Ok(filler) => filler,
-            Err(error) => {
-                fill_failed(&error.to_string());
-                None
-            }
-        }
+        take_fill_lock(&self.store).await
     }
 
     /// Analyzes and writes every pending commit of `plan` in bounded batches,
@@ -678,7 +795,11 @@ impl HistoryTask {
         let mut carried: Option<AnalyzedCommit> = None;
         loop {
             // A served sync's bounded pass waits for this boundary; the next fill replans.
-            if cancellation.is_cancelled() || self.writer.pass_waits() {
+            if cancellation.is_cancelled() {
+                return Some(filler);
+            }
+            if self.writer.pass_waits() {
+                self.gave_way.store(true, Ordering::Release);
                 return Some(filler);
             }
             let settled = self.activity.settled(self.bounds.idle_wait);
