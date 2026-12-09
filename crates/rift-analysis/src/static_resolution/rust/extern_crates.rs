@@ -300,7 +300,7 @@ impl<'source> Namespaces<'source> {
                     position,
                     spelling,
                     Namespace::Type,
-                    Some(binding.scope),
+                    Some(Self::binding_scope(file, binding.scope)),
                     work,
                 )
                 .is_none()

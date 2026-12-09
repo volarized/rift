@@ -1273,7 +1273,17 @@ fn shadowed_scopes(
         .into_iter()
         .flat_map(rift_syntax::StaticFacts::rust_macro_barriers)
         .filter(|barrier| !barrier.expands && barrier.prelude.intersects(prelude));
-    rift_syntax::RustReplacedScopes::new(barriers.map(|barrier| (barrier.scope, barrier.block)))
+    // The file scope encloses every range of the file.
+    rift_syntax::RustReplacedScopes::new(barriers.map(|barrier| {
+        let scope = match barrier.scope {
+            rift_syntax::ScopeRange::File => rift_syntax::ByteRange {
+                start: 0,
+                end: u64::MAX,
+            },
+            rift_syntax::ScopeRange::Inner(range) => range,
+        };
+        (scope, barrier.block)
+    }))
 }
 
 /// Whether one of the sorted disjoint `scopes` encloses `range`.

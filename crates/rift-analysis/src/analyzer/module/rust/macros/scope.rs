@@ -202,8 +202,8 @@ impl<'a> Tokens<'a> {
         let complete_scopes = scopes
             .iter()
             .filter(|(_, children)| children.is_some())
-            .filter_map(|(place, _)| place.resolve(file.source))
-            .collect::<BTreeSet<_>>();
+            .map(|(place, _)| *place)
+            .collect::<BTreeSet<ScopeRange>>();
         let incomplete_scopes = scopes
             .iter()
             .filter(|(_, children)| children.is_none())
@@ -243,7 +243,7 @@ impl<'a> Tokens<'a> {
             // A nested inline module has its own import namespace. Only omit
             // its checked scope from the enclosing derive proof, and keep any
             // explicit macro declarations or possible module-level effects.
-            if complete_scopes.contains(&body)
+            if complete_scopes.contains(&ScopeRange::Inner(body))
                 && self.configured_item(symbol.item_range, Some(configuration)) == Some(true)
                 && self
                     .charge(effects.len().checked_add(incomplete_scopes.len())?)

@@ -39,7 +39,7 @@ pub(super) enum ReceiverOwner<'source> {
 #[derive(Default)]
 struct ImportQualifierSites {
     seen: BTreeSet<ByteRange>,
-    sources: BTreeMap<ByteRange, Option<SymbolFqdn>>,
+    sources: BTreeMap<rift_syntax::ScopeRange, Option<SymbolFqdn>>,
 }
 
 impl<'source> Index<'source> {
@@ -874,8 +874,7 @@ impl<'source> Index<'source> {
             .rust_uses()
             .iter()
             .find(|imported| work.charge() && imported.range == range)?;
-        let scope = crate::analyzer::module::rust_file_scope(file.document.source)?;
-        if imported.scope == scope {
+        if imported.scope == rift_syntax::ScopeRange::File {
             return file.document.placement.module().cloned();
         }
         let source = self.rust().import_source(file, range, work)?;

@@ -27,7 +27,7 @@ impl Kinds {
                 .push(StaticRustMacroDefinition {
                     name: byte_range(name)?,
                     item: byte_range(item)?,
-                    scope: byte_range(scope)?,
+                    scope: self.static_scope(scope)?,
                 });
         }
         Ok(())
@@ -87,7 +87,7 @@ impl Kinds {
         if let Some(scope) = self.macro_scope(visited) {
             facts.rust_macro_barriers.push(StaticRustMacroBarrier {
                 item: byte_range(visited.syntax_element())?,
-                scope: byte_range(scope)?,
+                scope: self.static_scope(scope)?,
                 block: scope.kind_id() == self.scopes[1],
                 expands,
                 prelude,
@@ -115,13 +115,26 @@ impl Kinds {
         } else if let Some(scope) = self.macro_scope(attribute) {
             facts.rust_macro_barriers.push(StaticRustMacroBarrier {
                 item: byte_range(attributed_item)?,
-                scope: byte_range(scope)?,
+                scope: self.static_scope(scope)?,
                 block: scope.kind_id() == self.scopes[1],
                 expands,
                 prelude,
             });
         }
         Ok(())
+    }
+
+    /// The static place of a scope node: the source file carries no range, so an edit
+    /// elsewhere in the file leaves its rows equal.
+    pub(super) fn static_scope(
+        &self,
+        scope: Node<'_>,
+    ) -> Result<crate::document::ScopeRange, RiftError> {
+        Ok(if scope.kind_id() == self.scopes[0] {
+            crate::document::ScopeRange::File
+        } else {
+            crate::document::ScopeRange::Inner(byte_range(scope)?)
+        })
     }
 
     fn macro_scope<'tree>(&self, visited: Visited<'_, 'tree>) -> Option<Node<'tree>> {

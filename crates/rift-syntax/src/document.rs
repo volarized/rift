@@ -512,6 +512,34 @@ impl ScopeRange {
             Self::Inner(range) => Some(range),
         }
     }
+
+    /// Whether `position` lies in the scope. The file holds every position of its source.
+    #[must_use]
+    pub fn contains(self, position: u64) -> bool {
+        match self {
+            Self::File => true,
+            Self::Inner(range) => range.contains(position),
+        }
+    }
+
+    /// Whether the scope encloses `range`. The file encloses every range of its source.
+    #[must_use]
+    pub fn encloses(self, range: ByteRange) -> bool {
+        match self {
+            Self::File => true,
+            Self::Inner(scope) => scope.encloses(range),
+        }
+    }
+
+    /// Whether the scope encloses `other`. Only the file encloses the file.
+    #[must_use]
+    pub fn encloses_scope(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::File, _) => true,
+            (Self::Inner(_), Self::File) => false,
+            (Self::Inner(scope), Self::Inner(range)) => scope.encloses(range),
+        }
+    }
 }
 
 /// Rust scope place and optional complete direct child ranges. Comments are not children.

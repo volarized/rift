@@ -1399,7 +1399,7 @@ fn binds_cfg_if(file: &SelectedFile<'_>, range: ByteRange) -> bool {
     facts
         .rust_uses()
         .iter()
-        .any(|imported| imported.glob && encloses(imported.scope))
+        .any(|imported| imported.glob && imported.scope.encloses(range))
         || facts.bindings().iter().any(|binding| {
             let named = text_range(file.source, binding.name).is_none_or(|name| {
                 name.strip_prefix("r#").unwrap_or(name) == RustMacroName::CFG_IF

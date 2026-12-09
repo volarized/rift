@@ -890,9 +890,10 @@ impl<'source> Namespaces<'source> {
             .iter()
             .find(|(_, inline)| inline.as_slice() == path)
             .and_then(|(symbol, _)| symbol.body_range)
-            .unwrap_or(crate::analyzer::module::rust_file_scope(
-                file.document.source,
-            )?);
+            .map_or(
+                rift_syntax::ScopeRange::File,
+                rift_syntax::ScopeRange::Inner,
+            );
         let imported = file
             .facts
             .rust_uses()
@@ -1102,7 +1103,7 @@ impl<'source> Namespaces<'source> {
                 position,
                 name,
                 Namespace::Value,
-                Some(binding.scope),
+                Some(Self::binding_scope(file, binding.scope)),
                 work,
             ) {
                 return imported.target().filter(callable_value);
@@ -1775,29 +1776,28 @@ impl<'source> Namespaces<'source> {
         Some(path)
     }
 
-    /// A glob in the nearest scope that imports this name. An equal-scope conflict
-    /// has an applicable binding but no one target.
     fn glob_target(
         &self,
         file: &File<'source>,
         position: u64,
         name: &str,
         namespace: Namespace,
-        outer: Option<ByteRange>,
+        outer: Option<rift_syntax::ScopeRange>,
         work: &mut Work,
     ) -> Option<GlobTarget<'source>> {
         let imports = self.imports.globs.get(file.document.path.as_str())?;
         let module = self.module(file, position, work)?;
-        let mut selected: Option<(ByteRange, GlobTarget<'source>)> = None;
+        let mut selected: Option<(rift_syntax::ScopeRange, GlobTarget<'source>)> = None;
         for imported in imports {
             if !work.charge() {
                 return None;
             }
             let scope = imported.scope;
             if !scope.contains(position)
-                || outer.is_some_and(|outer| scope == outer || !outer.encloses(scope))
-                || selected
-                    .is_some_and(|(previous, _)| previous != scope && scope.encloses(previous))
+                || outer.is_some_and(|outer| scope == outer || !outer.encloses_scope(scope))
+                || selected.is_some_and(|(previous, _)| {
+                    previous != scope && scope.encloses_scope(previous)
+                })
                 || self.module(file, imported.range.start, work)? != module
             {
                 continue;
@@ -1826,6 +1826,15 @@ impl<'source> Namespaces<'source> {
             selected = Some((scope, target));
         }
         selected.map(|(_, target)| target)
+    }
+
+    /// The static scope of a binding scope: the file scope when it spans the whole file.
+    fn binding_scope(file: &File<'_>, scope: ByteRange) -> rift_syntax::ScopeRange {
+        if crate::analyzer::module::rust_file_scope(file.document.source) == Some(scope) {
+            rift_syntax::ScopeRange::File
+        } else {
+            rift_syntax::ScopeRange::Inner(scope)
+        }
     }
 
     fn module(&self, file: &File<'source>, position: u64, work: &mut Work) -> Option<&[String]> {

@@ -86,7 +86,7 @@ pub struct StaticRustMacroDefinition {
     /// Complete declaration. It becomes visible after this range.
     pub item: ByteRange,
     /// Source region that inherits the declaration.
-    pub scope: ByteRange,
+    pub scope: crate::document::ScopeRange,
 }
 
 /// A Rust item or scope where expansion or module loading may introduce macros.
@@ -95,7 +95,7 @@ pub struct StaticRustMacroBarrier {
     /// Item or statement with unknown macro effects.
     pub item: ByteRange,
     /// Source region whose textual macro scope the item can change.
-    pub scope: ByteRange,
+    pub scope: crate::document::ScopeRange,
     /// Whether the scope is a block rather than a module or the file. An item added to a
     /// block can take a name that code in the block reads from outside it.
     pub block: bool,
@@ -477,7 +477,7 @@ pub struct StaticRustUse {
     /// Each group prefix followed by the leaf path.
     pub path: Vec<ByteRange>,
     /// Scope where the import applies.
-    pub scope: ByteRange,
+    pub scope: crate::document::ScopeRange,
     /// Whether the path imports every visible member.
     pub glob: bool,
     /// Authored visibility on the use declaration; absent for a private import.
@@ -1660,7 +1660,7 @@ impl StaticFacts {
         let imports = self.rust_uses().iter().all(|row| {
             valid(row.range)
                 && row.visibility.is_none_or(valid)
-                && valid(row.scope)
+                && Self::scope_valid(row.scope, valid)
                 && row.scope.encloses(row.range)
                 && !row.path.is_empty()
                 && row.path.len() <= limits.syntax_depth_max()
@@ -1739,13 +1739,23 @@ impl StaticFacts {
             && self.rust_macro_definitions().iter().all(|definition| {
                 valid(definition.name)
                     && valid(definition.item)
-                    && valid(definition.scope)
+                    && Self::scope_valid(definition.scope, valid)
                     && definition.item.encloses(definition.name)
                     && definition.scope.encloses(definition.item)
             })
             && self.rust_macro_barriers().iter().all(|barrier| {
-                valid(barrier.item) && valid(barrier.scope) && barrier.scope.encloses(barrier.item)
+                valid(barrier.item)
+                    && Self::scope_valid(barrier.scope, valid)
+                    && barrier.scope.encloses(barrier.item)
             })
+    }
+
+    /// The file scope carries no range; an inner scope must be a valid source range.
+    fn scope_valid(scope: crate::document::ScopeRange, valid: &impl Fn(ByteRange) -> bool) -> bool {
+        match scope {
+            crate::document::ScopeRange::File => true,
+            crate::document::ScopeRange::Inner(range) => valid(range),
+        }
     }
 
     /// Whether the facts that connect function values and bound names to written types

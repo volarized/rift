@@ -13,7 +13,6 @@ use crate::analyzer::module::SelectedFile;
 /// Shared scope lookup for reexports and implementation imports; block scopes stay out.
 pub(super) struct ModuleScope<'a> {
     namespace: &'a [String],
-    file: Option<ByteRange>,
     modules: BTreeMap<ByteRange, Vec<String>>,
     bindings: BTreeMap<ByteRange, ByteRange>,
 }
@@ -45,21 +44,15 @@ impl<'a> ModuleScope<'a> {
             .collect();
         Self {
             namespace,
-            file: file_scope(file.source),
             modules,
             bindings,
         }
     }
 
-    pub(super) const fn file_scope(&self) -> Option<ByteRange> {
-        self.file
-    }
-
-    pub(super) fn module_of(&self, scope: ByteRange) -> Option<&[String]> {
-        if self.file == Some(scope) {
-            Some(self.namespace)
-        } else {
-            self.modules.get(&scope).map(Vec::as_slice)
+    pub(super) fn module_of(&self, scope: rift_syntax::ScopeRange) -> Option<&[String]> {
+        match scope {
+            rift_syntax::ScopeRange::File => Some(self.namespace),
+            rift_syntax::ScopeRange::Inner(range) => self.modules.get(&range).map(Vec::as_slice),
         }
     }
 

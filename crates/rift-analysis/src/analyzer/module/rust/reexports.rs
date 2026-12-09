@@ -61,14 +61,7 @@ pub(super) fn collect(
         .collect::<Vec<_>>();
     let items = scopes
         .iter()
-        .filter_map(|(scope, children)| {
-            // The captured file scope has no range; use facts start at the first token.
-            let scope = match scope {
-                rift_syntax::ScopeRange::File => module_scope.file_scope()?,
-                rift_syntax::ScopeRange::Inner(range) => *range,
-            };
-            Some((scope, children.as_deref()?))
-        })
+        .filter_map(|(scope, children)| Some((*scope, children.as_deref()?)))
         .collect::<BTreeMap<_, _>>();
     let mut glob_modules = BTreeSet::new();
     for imported in facts.rust_uses() {
