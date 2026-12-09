@@ -89,6 +89,10 @@ pub(crate) struct DeclarationFiles {
     overlay: BTreeMap<CoreProjectPath, Option<Arc<FileDeclarations>>>,
 }
 
+/// An overlay that reaches one part in this many of the paths its index holds starts a
+/// new base: half of the file count.
+pub(crate) const OVERLAY_SHARE_DIVISOR: usize = 2;
+
 impl DeclarationFiles {
     /// The declarations filed at `path`: the overlay's when it names the path, otherwise
     /// the base's.
@@ -104,7 +108,8 @@ impl DeclarationFiles {
     ///
     /// The overlay keeps the files that are not the very files the base holds at the same
     /// path, and names the base paths `by_path` leaves out. Without `previous`, or when
-    /// the overlay would hold no fewer paths than `by_path`, `by_path` becomes a new base.
+    /// the overlay would reach one part in [`OVERLAY_SHARE_DIVISOR`] of the paths
+    /// `by_path` holds, `by_path` becomes a new base.
     fn over(
         by_path: BTreeMap<CoreProjectPath, Arc<FileDeclarations>>,
         previous: Option<&Self>,
@@ -130,7 +135,7 @@ impl DeclarationFiles {
                 overlay.insert(path.clone(), None);
             }
         }
-        if overlay.len() >= by_path.len() {
+        if overlay.len() >= by_path.len().div_ceil(OVERLAY_SHARE_DIVISOR) {
             return Self {
                 base: Arc::new(by_path),
                 overlay: BTreeMap::new(),
