@@ -1768,13 +1768,59 @@ mod tests {
         Ok(())
     }
 
+    /// Each path at or below `root` that Windows refuses to open for deletion, with the
+    /// code of the refusal. A handle opened without `FILE_SHARE_DELETE` refuses a request
+    /// for `DELETE` access with a sharing violation, whatever else the request shares.
+    #[cfg(windows)]
+    fn held_against_deletion(
+        root: &Path,
+    ) -> std::io::Result<Vec<(std::path::PathBuf, Option<i32>)>> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const DELETE: u32 = 0x0001_0000;
+        const SHARE_READ_WRITE_DELETE: u32 = 0x7;
+        // Opens a directory as a handle.
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_NOT_FOUND: i32 = 2;
+        const PATH_NOT_FOUND: i32 = 3;
+
+        let mut held = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(path) = pending.pop() {
+            let opened = std::fs::OpenOptions::new()
+                .access_mode(DELETE)
+                .share_mode(SHARE_READ_WRITE_DELETE)
+                .custom_flags(BACKUP_SEMANTICS)
+                .open(&path);
+            match opened.map_err(|error| error.raw_os_error()) {
+                // A journal file SQLite removed between the listing and the open.
+                Ok(_) | Err(Some(FILE_NOT_FOUND | PATH_NOT_FOUND)) => {}
+                Err(code) => held.push((path.clone(), code)),
+            }
+            if path.is_dir() {
+                for entry in std::fs::read_dir(&path)? {
+                    pending.push(entry?.path());
+                }
+            }
+        }
+        held.sort();
+        Ok(held)
+    }
+
     /// A worktree whose folder is removed stops being served on the next release pass,
     /// active or not, and the process keeps serving the main worktree.
+    ///
+    /// Windows deletes no file that a handle holds without `FILE_SHARE_DELETE`, and SQLite
+    /// opens the worktree's metrics database so. There the served worktree cannot be
+    /// removed: the test proves that the metrics database alone holds it, and removes the
+    /// worktree once the process released it as idle.
     #[tokio::test]
     async fn a_removed_worktree_is_released_and_the_others_stay_served()
     -> Result<(), Box<dyn std::error::Error>> {
         let _log = diagnostic_log()?;
         let (_main_directory, linked_parent, main, linked) = main_and_linked_worktree()?;
+        #[cfg(windows)]
+        crate::server::hermetic_workspace(&main, "[server]\nidle_timeout = \"10s\"\n")?;
         let server = repository_server(&main).await?;
         let _ = repository_symbol(&server, &main, "amber").await?;
         let _ = repository_symbol(&server, &linked, "cedar").await?;
@@ -1785,6 +1831,32 @@ mod tests {
                 .ok_or("repository server must retain its workspace registry")?,
         );
 
+        #[cfg(windows)]
+        {
+            const SHARING_VIOLATION: i32 = 32;
+            let held = held_against_deletion(&linked)?;
+            let metrics_database = |path: &Path| {
+                path.parent().is_some_and(|state| state.ends_with(".rift"))
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("metrics"))
+            };
+            assert!(
+                !held.is_empty()
+                    && held.iter().all(|(path, code)| {
+                        *code == Some(SHARING_VIOLATION) && metrics_database(path)
+                    }),
+                "the open metrics database alone holds the served worktree: {held:?}"
+            );
+            keep_one_until_others_release(&server, &main, "amber", 1, tokio::time::Instant::now())
+                .await?;
+            assert_eq!(
+                held_against_deletion(&linked)?,
+                Vec::new(),
+                "a released worktree holds nothing"
+            );
+        }
         // Named as it was added: Git refuses the verbatim path Windows canonicalizes to.
         let added = linked_parent.path().join("linked");
         rift_history::fixture::git(

@@ -69,6 +69,11 @@ A Git repository has one server, and it serves every worktree of the repository.
 start`, `stop`, `restart`, and `status` in any worktree act on that server. A folder outside Git
 has a server of its own.
 
+On Windows, run `rift server stop` before `git worktree remove` for a worktree the server
+serves. Windows does not delete the worktree's `.rift/metrics` database while the server holds
+it open. A worktree with no request for the `[server] idle_timeout` span is released, and Git
+then removes it without a stop.
+
 ### rift server start
 
 <CliCommand path="server start" />
