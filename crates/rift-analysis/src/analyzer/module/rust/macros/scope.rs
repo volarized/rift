@@ -457,6 +457,12 @@ impl<'a> Tokens<'a> {
         Some(())
     }
 
+    /// The original tokens this value scanned. Comments are not tokens, so a comment
+    /// changes neither this count nor a budget charged with it.
+    pub(super) fn visited(&self) -> usize {
+        self.rows.len()
+    }
+
     fn names(
         &mut self,
         range: ByteRange,
