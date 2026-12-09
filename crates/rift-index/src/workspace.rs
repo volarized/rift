@@ -4173,13 +4173,21 @@ impl WorkspaceIndex {
     /// `file`, just read, under the identity key this index holds its path under when the
     /// bytes are equal: every fact keyed by it is shared, and the stat the read observed
     /// is recorded. A file with other bytes stays as it was read.
+    ///
+    /// A file read under the key this index holds, or holding the very content this index
+    /// holds, is the held file, and no byte is compared: a file taken from a peer arrives
+    /// so. The bytes are compared only when the keys differ.
     fn reread(&self, file: TextSourceFile) -> TextSourceFile {
-        match self
-            .held_text(file.path())
-            .filter(|held| held.content() == file.content())
+        let Some(held) = self.held_text(file.path()) else {
+            return file;
+        };
+        if held.digest() == file.digest()
+            || Arc::ptr_eq(&held.content, &file.content)
+            || held.content() == file.content()
         {
-            Some(held) => held.reread(file.read_record(), file.executable()),
-            None => file,
+            held.reread(file.read_record(), file.executable())
+        } else {
+            file
         }
     }
 
@@ -19915,8 +19923,9 @@ mod tests {
         assert_eq!(parsed, ["lib.rs"]);
     }
 
-    /// A main checkout of six committed Rust sources and a page, and a linked worktree of
-    /// it whose `b.rs` holds one more declaration.
+    /// A main checkout of six committed Rust sources, a page, a text file no provider
+    /// parses, and a lockfile, and a linked worktree of it whose `b.rs` holds one more
+    /// declaration.
     fn main_and_linked_checkouts() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
         use rift_history::fixture::{commit_all, git, init};
 
@@ -19937,6 +19946,8 @@ mod tests {
             .expect("source");
         }
         fs::write(main.path().join("README.md"), "# Kept\n").expect("page");
+        fs::write(main.path().join("notes.rst"), "Kept notes.\n").expect("text file");
+        fs::write(main.path().join("Cargo.lock"), "version = 4\n").expect("lockfile");
         commit_all(main.path(), "add sources");
         git(
             main.path(),
@@ -20001,29 +20012,51 @@ mod tests {
         assert_publishes_as_cold(&scanned, &linked, "a whole scan of a seeded checkout");
     }
 
-    /// Issue #1807: a whole scan keeps the identity key of a text file whose bytes it
-    /// reads again unchanged, a file taken from the peer included.
+    /// Issue #1807: a whole scan keeps the identity key of a text file no provider parses
+    /// and of a lockfile, when it reads their bytes again unchanged. The text file was
+    /// taken from the peer, and the lockfile was touched.
     #[test]
-    fn test_a_whole_scan_of_a_seeded_checkout_keeps_the_key_of_an_unchanged_text_file() {
+    fn test_a_whole_scan_of_a_seeded_checkout_keeps_the_keys_of_text_files_and_lockfiles() {
         let (main, _parent, linked) = main_and_linked_checkouts();
         let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
         let seeded = seeded_publication(&linked, &peer);
-        let page = ProjectPath::new("README.md").expect("page path");
-        let held = seeded.text_file(&page).expect("seeded page").digest();
+        let notes = ProjectPath::new("notes.rst").expect("text path");
+        let lock = ProjectPath::new("Cargo.lock").expect("lockfile path");
+        assert!(
+            seeded.files().all(|file| file.path() != &notes),
+            "no provider parses the text file"
+        );
+        let held = seeded.text_file(&notes).expect("seeded text file").digest();
+        let held_lock = seeded.digest(&lock).expect("seeded lockfile");
+        // The lockfile is keyed by this checkout's own read, so its key moves only with
+        // its stat: the same bytes under another modification time.
+        fs::File::options()
+            .write(true)
+            .open(linked.join("Cargo.lock"))
+            .expect("lockfile handle")
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(90))
+            .expect("lockfile modification time");
 
         let scanned = seeded
             .rescanned(&SourceVisibility::default())
             .expect("whole scan");
 
         assert_eq!(
-            scanned.text_file(&page).expect("scanned page").digest(),
+            scanned
+                .text_file(&notes)
+                .expect("scanned text file")
+                .digest(),
             held
         );
         assert!(Arc::ptr_eq(
-            &scanned.text_file(&page).expect("scanned page").content,
-            &seeded.text_file(&page).expect("seeded page").content,
+            &scanned
+                .text_file(&notes)
+                .expect("scanned text file")
+                .content,
+            &seeded.text_file(&notes).expect("seeded text file").content,
         ));
-        assert_publishes_as_cold(&scanned, &linked, "a whole scan beside a page");
+        assert_eq!(scanned.digest(&lock), Some(held_lock));
+        assert_publishes_as_cold(&scanned, &linked, "a whole scan beside text files");
     }
 
     /// A peer derived under other inputs is left out, and the preparation publishes what
