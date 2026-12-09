@@ -619,7 +619,7 @@ impl<'source> Forwarding<'_, '_, 'source> {
         binding: &SyntaxExportBinding,
         name: &str,
         resolved: ResolvedExport<'_>,
-        prepared: &PreparedModule,
+        prepared: &mut PreparedModule,
     ) -> Option<ExportBinding> {
         // The resolver already matched the written selectors. Decode the published name
         // when the existing decoder and the identity contract accept it.
@@ -630,6 +630,9 @@ impl<'source> Forwarding<'_, '_, 'source> {
         let name = decoded.as_deref().unwrap_or(name);
         if !self.commonjs && binding.kind == SyntaxExportKind::All && name == DEFAULT_NAME {
             return None;
+        }
+        if !self.commonjs && binding.source.is_some() && binding.kind != SyntaxExportKind::All {
+            release_unexported(self.file, name, prepared);
         }
         let identity = export_identity(self.file, name, prepared)?;
         placed_target(self.file, binding, name, identity, resolved, prepared)
@@ -775,6 +778,109 @@ fn export_identity(file: &File<'_>, name: &str, prepared: &PreparedModule) -> Op
         return None;
     }
     Some(identity)
+}
+
+/// `export .. from` binds no local name: a same-named top-level declaration that the file
+/// does not export is another symbol. It takes the spelling of a separate local group,
+/// `name#ordinal`, so that the exported name keeps the identity of the export.
+fn release_unexported(file: &File<'_>, name: &str, prepared: &mut PreparedModule) {
+    let path = file.document.path.as_str();
+    if prepared
+        .scoped_anchors
+        .get(path)
+        .is_some_and(|scoped| scoped.contains_key(name))
+    {
+        return;
+    }
+    let Some(original) = prepared
+        .anchors
+        .get(path)
+        .and_then(|anchors| anchors.get(name))
+        .cloned()
+    else {
+        return;
+    };
+    let Some(exported) = module_id(file.document, prepared)
+        .and_then(|module| module.with_path(&module.path().child(name.to_owned())).ok())
+    else {
+        return;
+    };
+    if original != exported {
+        return;
+    }
+    let declarations = file
+        .document
+        .facts
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.qualified_name == name)
+        .collect::<Vec<_>>();
+    let exported_locally = file
+        .document
+        .facts
+        .export_bindings()
+        .unwrap_or_default()
+        .iter()
+        .any(|binding| {
+            binding.source.is_none()
+                && binding
+                    .local
+                    .is_some_and(|local| file.text(local) == Some(name))
+        });
+    let Some(ordinal) = declarations
+        .iter()
+        .map(|symbol| symbol.declaration_ordinal)
+        .min()
+        .filter(|_| {
+            !exported_locally && declarations.iter().all(|symbol| symbol.container.is_none())
+        })
+    else {
+        return;
+    };
+    let base = original.path();
+    let prefix = base.declarations().to_vec();
+    let Some(last) = prefix.last() else {
+        return;
+    };
+    let mut renamed_prefix = prefix.clone();
+    if let Some(leaf) = renamed_prefix.last_mut() {
+        *leaf = format!("{last}#{ordinal}");
+    }
+    let Ok(renamed) = original.with_path(&base.with_declarations(renamed_prefix.clone())) else {
+        return;
+    };
+    let occupied = prepared
+        .anchors
+        .values()
+        .flat_map(|anchors| anchors.values())
+        .any(|identity| *identity == renamed)
+        || prepared
+            .scoped_anchors
+            .values()
+            .flat_map(|groups| groups.values())
+            .flat_map(|group| group.values())
+            .any(|identity| *identity == renamed)
+        || prepared
+            .exports
+            .iter()
+            .any(|export| export.identity == renamed);
+    if occupied {
+        return;
+    }
+    let Some(anchors) = prepared.anchors.get_mut(path) else {
+        return;
+    };
+    for identity in std::sync::Arc::make_mut(anchors).values_mut() {
+        let current = identity.path();
+        if current.module() != base.module() || !current.declarations().starts_with(&prefix) {
+            continue;
+        }
+        let mut moved_path = renamed_prefix.clone();
+        moved_path.extend_from_slice(&current.declarations()[prefix.len()..]);
+        if let Ok(moved) = identity.with_path(&current.with_declarations(moved_path)) {
+            *identity = moved;
+        }
+    }
 }
 
 fn identity_for(
