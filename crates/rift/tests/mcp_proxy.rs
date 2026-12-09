@@ -1159,8 +1159,8 @@ async fn assert_proxy_texts(
 }
 
 /// A failing tool call completes as an error result through both proxies: `is_error`, one
-/// text block, the same text in both, and no structured content, which the `text` proxy
-/// has none to strip. An empty `query` is the `invalid_request` the `error_contract` suite
+/// text block, the same text in both, and the same typed `ErrorData` as structured content,
+/// which the `text` proxy keeps. An empty `query` is the `invalid_request` the `error_contract` suite
 /// of `rift-mcp` provokes.
 #[tokio::test]
 async fn a_failing_tool_call_returns_the_same_error_text_through_both_proxies() -> TestResult {
@@ -1184,8 +1184,18 @@ async fn a_failing_tool_call_returns_the_same_error_text_through_both_proxies() 
 
     for result in [&all_result, &text_result] {
         assert_eq!(result.is_error, Some(true), "{result:?}");
-        assert!(result.structured_content.is_none(), "{result:?}");
+        let error: wire::ErrorData = serde_json::from_value(
+            result
+                .structured_content
+                .clone()
+                .ok_or("an error result must carry its ErrorData as structured content")?,
+        )?;
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{result:?}");
     }
+    assert_eq!(
+        all_result.structured_content, text_result.structured_content,
+        "the text proxy keeps the typed failure"
+    );
     let (all_failure, text_failure) = (tool_failure(&all_result)?, tool_failure(&text_result)?);
     assert_eq!(
         all_failure.code,

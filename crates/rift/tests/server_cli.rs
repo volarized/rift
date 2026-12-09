@@ -3156,7 +3156,13 @@ fn background_start_keeps_listening_and_reads_report_source_file_limit() -> Test
         std::thread::sleep(POLL_INTERVAL);
     }
     let (result, text) = refusal.ok_or("background discovery must report the files limit")?;
-    assert!(result.get("structuredContent").is_none(), "{result}");
+    let error: rift_protocol::error::ErrorData =
+        serde_json::from_value(result["structuredContent"].clone())?;
+    assert_eq!(
+        error.code,
+        rift_protocol::error::ErrorCode::LimitExceeded,
+        "{result}"
+    );
     assert_eq!(
         result["content"].as_array().map(Vec::len),
         Some(1),

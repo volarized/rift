@@ -1058,8 +1058,8 @@ fn traversal_refusal_corpus(target: &str, seed: &str) -> Vec<(Value, InputSchema
 }
 
 /// Every refused walk draws its code, and the served input schema admits exactly the ones
-/// the server alone refuses. A refusal carries no structured content, so the corpus walk
-/// above cannot hold these requests.
+/// the server alone refuses. A refusal's structured content is its `ErrorData`, not the
+/// tool's answer, so the corpus walk above cannot hold these requests.
 #[tokio::test]
 async fn every_refused_traversal_carries_its_code_and_the_schema_verdict() -> TestResult {
     let (_directory, client, server_task) = served_fixture().await?;
@@ -1241,7 +1241,8 @@ async fn a_runtime_walk_with_captured_sources_matches_the_served_schema() -> Tes
 /// Unknown symbol request members are refused by the schema. Search requests with
 /// `packages` beside the `local` scope or a revision are schema-valid and runtime-refused:
 /// project reads consult no package, and package facts follow the current tree alone.
-/// A refusal carries no structured content, so the corpus above cannot hold them.
+/// A refusal's structured content is its `ErrorData`, not the tool's answer, so the corpus
+/// above cannot hold them.
 #[tokio::test]
 async fn unknown_members_and_invalid_package_selections_are_refused() -> TestResult {
     let (_directory, client, server_task) = served_fixture().await?;

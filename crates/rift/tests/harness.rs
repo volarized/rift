@@ -1928,7 +1928,9 @@ pub(crate) struct ToolFailure {
 
 /// Reads the failure of an error result.
 ///
-/// Requires `is_error == Some(true)`, no structured content, and exactly one text block.
+/// Requires `is_error == Some(true)`, structured content that parses as the typed
+/// `rift_protocol::error::ErrorData` with the code and retry directive the text reports,
+/// and exactly one text block.
 /// Client metadata carries the code and retry directive. For older responses,
 /// line 1 is `N error(s)`; line 2 is the first entry head `  <code> | retry <directive>`;
 /// line 3 is its message at 4 spaces, on one line.
@@ -1936,8 +1938,25 @@ pub(crate) fn tool_failure(result: &CallToolResult) -> TestResult<ToolFailure> {
     if result.is_error != Some(true) {
         return Err(format!("is_error must be Some(true), got {:?}", result.is_error).into());
     }
-    if result.structured_content.is_some() {
-        return Err("an error result must carry no structured content".into());
+    let structured = result
+        .structured_content
+        .clone()
+        .ok_or("an error result must carry its ErrorData as structured content")?;
+    let error: rift_protocol::error::ErrorData = serde_json::from_value(structured)?;
+    let failure = text_failure(result)?;
+    if error.code != failure.code || error.retry != failure.retry {
+        return Err(format!(
+            "the structured error {error:?} must match the text failure {failure:?}"
+        )
+        .into());
+    }
+    Ok(failure)
+}
+
+/// Reads the failure the text block of an error result reports.
+fn text_failure(result: &CallToolResult) -> TestResult<ToolFailure> {
+    if result.is_error != Some(true) {
+        return Err(format!("is_error must be Some(true), got {:?}", result.is_error).into());
     }
     let [block] = result.content.as_slice() else {
         return Err(format!("content must be one block, got {:?}", result.content).into());
