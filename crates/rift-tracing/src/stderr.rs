@@ -86,7 +86,10 @@ const SERVER_STDERR_BOUND_NOTICE: &str =
     "rift: standard error reached its byte bound; later diagnostics are under `rift server logs`\n";
 /// `log.stderr.discarded`: the bytes the bounded standard error discarded past
 /// `[logs] stderr_limit`.
-static LOG_STDERR_DISCARDED: Counter<0> =
+///
+/// The stderr layer's write records it, so it records through [`Counter::add_built`] alone
+/// and [`install_meter`](crate::metrics::install_meter) builds it.
+pub(crate) static LOG_STDERR_DISCARDED: Counter<0> =
     Counter::declare(SCOPE, "log.stderr.discarded", "By", &[]);
 
 /// The byte bound of a server's standard error, and what passed and was discarded at it.
@@ -170,7 +173,7 @@ impl<Sink: Write> Write for BoundedWriter<'_, Sink> {
         let before = self.bound.written.fetch_add(length, Ordering::Relaxed);
         if before >= self.bound.limit {
             self.bound.discarded.fetch_add(length, Ordering::Relaxed);
-            LOG_STDERR_DISCARDED.add(length);
+            LOG_STDERR_DISCARDED.add_built([], length);
             return Ok(bytes.len());
         }
         self.sink.write_all(bytes)?;
@@ -190,9 +193,11 @@ mod tests {
     use std::io::Write as _;
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use tracing_subscriber::EnvFilter;
     use tracing_subscriber::Layer;
+    use tracing_subscriber::fmt::MakeWriter;
     use tracing_subscriber::layer::SubscriberExt as _;
 
     use super::{
@@ -524,6 +529,103 @@ mod tests {
             .ok_or("the discarded bytes are counted")?;
         assert_eq!(series.value(), &SeriesValue::Sum(13.0));
         assert_eq!(series.unit(), "By");
+        Ok(())
+    }
+
+    /// A bounded standard error whose writers pass into [`std::io::Sink`], so a test cuts
+    /// at the bound without printing on the process's own standard error.
+    struct BoundedSink(Arc<StderrBound>);
+
+    impl<'a> MakeWriter<'a> for BoundedSink {
+        type Writer = BoundedWriter<'a, std::io::Sink>;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            BoundedWriter::new(&self.0, std::io::sink())
+        }
+    }
+
+    /// Marks the child process [`a_write_past_the_bound_under_debug_logging_returns`]
+    /// starts to run the write under a global subscriber.
+    const GLOBAL_SUBSCRIBER_CHILD: &str = "RIFT_TRACING_STDERR_BOUND_CHILD";
+
+    /// Issue #1820: a write past the bound records `log.stderr.discarded` from inside the
+    /// stderr layer, which holds its lock. Building that counter there emits the SDK's
+    /// `Metrics.InstrumentCreated` event on the `opentelemetry_sdk` target, and under
+    /// `debug` for every target that event reaches the same layer, which locks again and
+    /// never returns. The meter's install builds the counter, so the write records through
+    /// it and returns.
+    ///
+    /// The event re-enters the layer only through a global subscriber while the process
+    /// holds no scoped one, as a server does: with a scoped default anywhere in the process,
+    /// `tracing-core` dispatches an event raised inside a dispatch to `Dispatch::none()`. So
+    /// the write runs in a child process that installs the meter, with a reader, and a
+    /// global subscriber, and nothing scoped.
+    #[test]
+    fn a_write_past_the_bound_under_debug_logging_returns() -> TestResult {
+        if std::env::var_os(GLOBAL_SUBSCRIBER_CHILD).is_some() {
+            return write_past_the_bound_under_a_global_subscriber();
+        }
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "stderr::tests::a_write_past_the_bound_under_debug_logging_returns",
+                "--nocapture",
+            ])
+            .env(GLOBAL_SUBSCRIBER_CHILD, "1")
+            .env_remove(crate::recorder::SCOPED_RECORDER_STREAM_VARIABLE)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while child.try_wait()?.is_none() {
+            if std::time::Instant::now() >= deadline {
+                child.kill()?;
+                child.wait()?;
+                return Err("the child test process did not exit".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "{}; stdout: {}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    /// The child of [`a_write_past_the_bound_under_debug_logging_returns`]: the meter the
+    /// server's install builds, a provider with a reader, then the bounded stderr layer
+    /// under `debug` as the global subscriber, and two lines from a guarded thread, the
+    /// second past the bound.
+    fn write_past_the_bound_under_a_global_subscriber() -> TestResult {
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(
+            opentelemetry_sdk::metrics::InMemoryMetricExporter::default(),
+        )
+        .build();
+        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_reader(reader)
+            .with_view(crate::metrics::cardinality_view(
+                crate::metrics::CARDINALITY_LIMIT,
+            ))
+            .build();
+        crate::metrics::install_meter(provider, crate::metrics::CARDINALITY_LIMIT);
+        let bound = Arc::new(StderrBound::new(16));
+        let layer = StderrLines::new(BoundedSink(Arc::clone(&bound)), LevelColor::Plain)
+            .with_filter(crate::runtime::stderr_filter(EnvFilter::new("debug")));
+        tracing::subscriber::set_global_default(crate::capture::registry().with(layer))?;
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tracing::debug!("crosses the bound");
+            tracing::debug!("discarded past the bound");
+            let _ = done.send(bound.discarded());
+        });
+        let discarded = finished
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("a write past the bound did not return: {error}"))?;
+        assert!(discarded > 0, "the second line is discarded past the bound");
         Ok(())
     }
 
