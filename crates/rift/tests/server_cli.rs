@@ -1019,6 +1019,63 @@ fn start_serves_stop_shuts_down_and_both_repeat_idempotently() -> TestResult {
     Ok(())
 }
 
+/// `rift index sync` in a linked worktree runs on the server the main worktree started:
+/// the one process indexes the linked worktree's own tree, and no second server starts.
+#[test]
+fn a_sync_in_a_linked_worktree_runs_on_the_server_the_main_worktree_started() -> TestResult {
+    let directory = workspace()?;
+    let main = directory.path();
+    rift_history::fixture::init(main);
+    rift_history::fixture::commit_all(main, "add the workspace");
+    let parent = tempfile::tempdir()?;
+    let linked = parent.path().join("linked");
+    rift_history::fixture::git(
+        main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().ok_or("temporary path is UTF-8")?,
+        ],
+    );
+    fs::write(
+        linked.join("lib.rs"),
+        "pub fn beacon() {}\npub fn lantern() {}\npub fn mirror() {}\n",
+    )?;
+    let _cleanup = StopOnDrop::new(main);
+    let failure_window = harness::FailureWindow::begin(main);
+    let started = rift(main, &["server", "start"])?;
+    require_success(&started, "start in the main worktree")?;
+    let (_, pid) = listening_facts(&stdout_of(&started))?;
+
+    let synced = rift(&linked, &["index", "sync", "--json"])?;
+    require_success(&synced, "sync in the linked worktree")?;
+
+    let document: serde_json::Value = serde_json::from_slice(&synced.stdout)?;
+    assert_eq!(document["outcome"], "synced", "{document}");
+    let serving = serving_document(&linked).ok_or("the linked worktree has a server")?;
+    assert_eq!(serving.pid, pid, "the main worktree's process serves it");
+    let main_synced = rift(main, &["index", "sync", "--json"])?;
+    require_success(&main_synced, "sync in the main worktree")?;
+    let main_document: serde_json::Value = serde_json::from_slice(&main_synced.stdout)?;
+    assert_eq!(
+        document["symbols"].as_u64(),
+        main_document["symbols"].as_u64().map(|symbols| symbols + 2),
+        "the linked worktree's sync counts its two added declarations: {document} beside \
+         {main_document}"
+    );
+    let stopped = rift(&linked, &["server", "stop"])?;
+    require_success(&stopped, "stop from the linked worktree")?;
+    assert!(
+        serving_document(main).is_none(),
+        "the stop reached the one process"
+    );
+    failure_window.passed();
+    Ok(())
+}
+
 /// `rift server list --json` run with `home` as the home folder.
 fn listed(root: &Path, home: &Path) -> TestResult<serde_json::Value> {
     let home = home.to_str().ok_or("temporary home is UTF-8")?;
