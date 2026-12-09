@@ -139,6 +139,7 @@ pub(crate) async fn serve_repository_http(
         workspaces: AsyncMutex::new(std::collections::BTreeMap::new()),
         stopped_readings: std::sync::Mutex::default(),
     });
+    registry.route_server_records();
     let router =
         authenticated_repository_router(Arc::clone(&registry), &token, check, &stop, &idle);
     let serving = tokio::spawn(
@@ -276,6 +277,14 @@ fn refusal_response(refusal: (StatusCode, &'static str)) -> Response {
 }
 
 impl RepositoryWorkspaceRegistry {
+    /// Routes the records of the server itself, which belong to no one workspace, to the
+    /// store of the main worktree the server registers at, the authority root, spelled as
+    /// the `workspace` field and its consumer spell it. A process with no routing drain
+    /// routes nothing.
+    fn route_server_records(&self) {
+        let _ = RunningLogDrain::route_unnamed_to(&self.authority_root.display().to_string());
+    }
+
     /// Forwards one MCP request to the service of the workspace it names.
     async fn route(&self, mut request: Request) -> Response {
         let (cell, _activity) = match self.requested_workspace(&mut request).await {
@@ -2245,6 +2254,87 @@ mod tests {
             (2, 2),
             "the readings of each stopped workspace's databases stay for the final export"
         );
+        Ok(())
+    }
+
+    /// Under the routing log drain, the records of one workspace's build land in that
+    /// workspace's store, and a record of the server itself, which names no workspace,
+    /// lands in the store of the main worktree the server routes such records to.
+    #[tokio::test]
+    async fn a_routed_build_lands_in_its_workspace_and_server_records_in_the_main_worktree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let main_root = directory.path().join("a-main");
+        let other_root = directory.path().join("b-other");
+        std::fs::create_dir_all(&main_root)?;
+        std::fs::create_dir_all(&other_root)?;
+        let main_root = committed_workspace(&main_root)?;
+        let other_root = committed_workspace(&other_root)?;
+        let (_recorder, drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("rift_mcp=info")
+            .install()?;
+        let routing = rift_tracing::RunningLogDrain::spawn_routed(drain, 1_000);
+        let mut registry = unserved_registry(&main_root)?;
+        registry.workspaces_max = 2;
+        registry.route_server_records();
+        let mut cells = Vec::new();
+        for root in [&main_root, &other_root] {
+            let cell = registry
+                .workspace_cell(root)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            cell.get_or_try_init(|| registry.build_workspace(root.clone()))
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            cells.push(cell);
+        }
+        let main = cells[0].get().ok_or("the main worktree is built")?;
+        let other = cells[1].get().ok_or("the other workspace is built")?;
+
+        let build = rift_tracing::info_span!(
+            "index.build",
+            component = "index",
+            workspace = %other_root.display()
+        );
+        build.in_scope(|| rift_tracing::info!(component = "index", "a record of the build"));
+        drop(build);
+        rift_tracing::info!(
+            component = "mcp",
+            "a record of the repository server itself"
+        );
+
+        let deadline = tokio::time::Instant::now() + STEP_MAX;
+        for workspace in [main, other] {
+            let consumer = workspace.log_consumer.lock().await.take();
+            let consumer = consumer.ok_or("the routing drain started the workspace's consumer")?;
+            assert_eq!(
+                consumer.stop(deadline).await,
+                None,
+                "the consumer flushed by its deadline"
+            );
+        }
+        let main_stored = main
+            .logs
+            .reader()
+            .connect()
+            .and_then(|reads| reads.count())
+            .map_err(|error| format!("{error:?}"))?;
+        let other_stored = other
+            .logs
+            .reader()
+            .connect()
+            .and_then(|reads| reads.count())
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(
+            other_stored > 0,
+            "the build's records reach the store of the workspace they name"
+        );
+        assert!(
+            main_stored > 0,
+            "a record that names no workspace reaches the main worktree's store"
+        );
+        registry.shutdown(deadline).await?;
+        let _ = routing.stop(deadline).await;
         Ok(())
     }
 

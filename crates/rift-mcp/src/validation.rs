@@ -5802,6 +5802,7 @@ async fn supervise(
         let result = rift_tracing::info_span!(
             "index.build",
             component = "index",
+            workspace = %context.root.display(),
             trigger = request.work.rebuild_trigger(),
             epoch
         )
