@@ -12,6 +12,7 @@ use crate::analyzer::module::{PreparedModule, SelectedFile};
 
 type ItemOwners<'a> = BTreeMap<ByteRange, &'a SymbolFqdn>;
 
+#[rift_tracing::timed("analysis.rust_prepare_module_sources", component = "analysis")]
 pub(super) fn retain(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &SelectedFile<'_>>,

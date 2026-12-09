@@ -334,6 +334,7 @@ fn retain_selected_module_routes(
     children.retain(|(_, _, item)| !inactive.contains(item));
 }
 
+#[rift_tracing::timed("analysis.rust_prepare_implementations", component = "analysis")]
 fn place_implementations(
     input: &ModulePlacementInput<'_>,
     selected: &[super::SelectedFile<'_>],
@@ -440,6 +441,7 @@ fn retain_root_anchor(
 /// a file reached only through inactive items is not; anything else unknown stays unknown.
 /// Files no ordinary `mod` item or conditional item chain declares (crate roots, other
 /// macro-produced modules) keep the admission of their own items.
+#[rift_tracing::timed("analysis.rust_prepare_admission", component = "analysis")]
 fn module_admission(
     configurations: &configuration::Configurations<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
@@ -1591,6 +1593,7 @@ struct CargoLibrary {
 }
 
 // Resolves only original public bindings against this inventory's admitted declarations.
+#[rift_tracing::timed("analysis.rust_prepare_exports", component = "analysis")]
 fn local_exports(
     input: &ModulePlacementInput<'_>,
     selected: &[super::SelectedFile<'_>],
