@@ -25,7 +25,10 @@
 //!   convention's explicit re-export, records an export binding; the
 //!   namespace places it as an alias in the importing module.
 //! - A module-level `__all__` written as string literals records an export
-//!   binding for the assigned name, then one for each listed name.
+//!   binding for the assigned name, then one for each listed name. A listed
+//!   name that one unconditional module-level `from module import name` binds,
+//!   and nothing else binds in the module's scope, and no later star import binds,
+//!   also records the binding of the explicit re-export.
 //! - Python states no authored visibility, so `visibility` stays `None`;
 //!   the leading-underscore convention is a reading habit, not syntax.
 
@@ -125,6 +128,39 @@ const DECLARING_CLAUSE_KINDS: [PythonNodeKind; 4] = [
     PythonNodeKind::ExceptClause,
     PythonNodeKind::FinallyClause,
 ];
+/// Elements that bind each name they hold through the target containers around it:
+/// `with .. as name`, `except .. as name`, `del name`, `nonlocal name` and `case [*name]`.
+const BINDING_HOLDER_KINDS: [PythonNodeKind; 4] = [
+    PythonNodeKind::AsPatternTarget,
+    PythonNodeKind::DeleteStatement,
+    PythonNodeKind::NonlocalStatement,
+    PythonNodeKind::SplatPattern,
+];
+/// Targets and displays that hold the names the statement around them binds.
+const TARGET_CONTAINER_KINDS: [PythonNodeKind; 8] = [
+    PythonNodeKind::PatternList,
+    PythonNodeKind::TuplePattern,
+    PythonNodeKind::ListPattern,
+    PythonNodeKind::ListSplatPattern,
+    PythonNodeKind::Tuple,
+    PythonNodeKind::List,
+    PythonNodeKind::ExpressionList,
+    PythonNodeKind::ParenthesizedExpression,
+];
+/// Patterns of a `match` statement whose plain name is a capture.
+const CAPTURE_PATTERN_KINDS: [PythonNodeKind; 4] = [
+    PythonNodeKind::CasePattern,
+    PythonNodeKind::UnionPattern,
+    PythonNodeKind::KeywordPattern,
+    PythonNodeKind::DictPattern,
+];
+/// Comprehensions, whose targets bind in a scope of their own.
+const COMPREHENSION_KINDS: [PythonNodeKind; 4] = [
+    PythonNodeKind::ListComprehension,
+    PythonNodeKind::SetComprehension,
+    PythonNodeKind::DictionaryComprehension,
+    PythonNodeKind::GeneratorExpression,
+];
 
 /// Decorators that bind a method to its class rather than an instance.
 const STATIC_DECORATORS: [PythonName; 2] = [PythonName::Staticmethod, PythonName::Classmethod];
@@ -199,6 +235,16 @@ struct PythonKinds {
     ellipsis: u16,
     aliased_import: u16,
     if_statement: u16,
+    wildcard_import: u16,
+    named_expression: u16,
+    as_pattern: u16,
+    case_pattern: u16,
+    global_statement: u16,
+    future_import: u16,
+    binding_holders: Vec<u16>,
+    target_containers: Vec<u16>,
+    capture_patterns: Vec<u16>,
+    comprehensions: Vec<u16>,
     target_patterns: Vec<u16>,
     declaring_statements: Vec<u16>,
     declaring_clauses: Vec<u16>,
@@ -271,6 +317,24 @@ impl PythonKinds {
             ellipsis: kind_id(language, PythonNodeKind::Ellipsis.as_str()),
             aliased_import: kind_id(language, PythonNodeKind::AliasedImport.as_str()),
             if_statement: kind_id(language, PythonNodeKind::IfStatement.as_str()),
+            wildcard_import: kind_id(language, PythonNodeKind::WildcardImport.as_str()),
+            named_expression: kind_id(language, PythonNodeKind::NamedExpression.as_str()),
+            as_pattern: kind_id(language, PythonNodeKind::AsPattern.as_str()),
+            case_pattern: kind_id(language, PythonNodeKind::CasePattern.as_str()),
+            global_statement: kind_id(language, PythonNodeKind::GlobalStatement.as_str()),
+            future_import: kind_id(language, PythonNodeKind::FutureImportStatement.as_str()),
+            binding_holders: BINDING_HOLDER_KINDS
+                .map(|kind| kind_id(language, kind.as_str()))
+                .to_vec(),
+            target_containers: TARGET_CONTAINER_KINDS
+                .map(|kind| kind_id(language, kind.as_str()))
+                .to_vec(),
+            capture_patterns: CAPTURE_PATTERN_KINDS
+                .map(|kind| kind_id(language, kind.as_str()))
+                .to_vec(),
+            comprehensions: COMPREHENSION_KINDS
+                .map(|kind| kind_id(language, kind.as_str()))
+                .to_vec(),
             target_patterns: TARGET_PATTERN_KINDS
                 .map(|kind| kind_id(language, kind.as_str()))
                 .to_vec(),

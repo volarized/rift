@@ -2,12 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use rift_core::ProjectPath;
 use rift_syntax::{RustAttribute, StaticCall};
 
 use super::{ArgumentSite, File, Namespaces, Target, Work};
 use crate::ModulePlacementInput;
-use crate::analyzer::module::cargo_library_target;
+use crate::analyzer::module::{RustConfigurations, cargo_library_target};
 
 #[derive(Default)]
 pub(super) struct LocalCrates {
@@ -59,14 +58,12 @@ impl LocalCrates {
                 return None;
             }
             let manifest = manifests.get(directory)?;
-            let workspace = workspace(directory, manifest, &manifests, work);
-            let edition = manifest.get("package")?.get("edition").and_then(|edition| {
-                if edition.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
-                    workspace?.1.get("package")?.get("edition")?.as_str()
-                } else {
-                    edition.as_str()
-                }
-            });
+            let (workspace, edition) = RustConfigurations::workspace_edition(
+                directory,
+                manifest.get("package")?.as_table()?,
+                &manifests,
+                &mut || work.charge(),
+            );
             if !matches!(edition, Some("2018" | "2021" | "2024"))
                 || files.get(root.as_str()).is_some_and(|file| {
                     file.document
@@ -163,7 +160,11 @@ fn local_dependency<'a>(
     }) {
         return None;
     }
-    let path = checked_directory(directory, selector.get("path")?.as_str()?, work)?;
+    let path = RustConfigurations::checked_directory(
+        directory,
+        selector.get("path")?.as_str()?,
+        &mut || work.charge(),
+    )?;
     let (package, library, _) = libraries.get(path.as_str())?;
     let selected = selector
         .get("package")
@@ -177,56 +178,4 @@ fn local_dependency<'a>(
         name.replace('-', "_")
     };
     Some((alias, library))
-}
-
-fn workspace<'a>(
-    directory: &'a str,
-    manifest: &toml::Table,
-    manifests: &'a BTreeMap<&str, toml::Table>,
-    work: &mut Work,
-) -> Option<(&'a str, &'a toml::Value)> {
-    if let Some(relative) = manifest.get("package")?.get("workspace") {
-        let path = checked_directory(directory, relative.as_str()?, work)?;
-        let (&directory, manifest) = manifests.get_key_value(path.as_str())?;
-        return Some((directory, manifest.get("workspace")?));
-    }
-    let mut ancestor = directory;
-    loop {
-        if !work.charge() {
-            return None;
-        }
-        if let Some(workspace) = manifests
-            .get(ancestor)
-            .and_then(|manifest| manifest.get("workspace"))
-        {
-            return Some((ancestor, workspace));
-        }
-        if ancestor.is_empty() {
-            return None;
-        }
-        ancestor = ancestor.rsplit_once('/').map_or("", |(parent, _)| parent);
-    }
-}
-
-fn checked_directory(parent: &str, relative: &str, work: &mut Work) -> Option<ProjectPath> {
-    if relative.is_empty() || relative.starts_with('/') || relative.contains('\\') {
-        return None;
-    }
-    let mut segments = parent
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    for part in relative.split('/') {
-        if !work.charge() {
-            return None;
-        }
-        match part {
-            "." | "" => {}
-            ".." => {
-                segments.pop()?;
-            }
-            name => segments.push(name),
-        }
-    }
-    ProjectPath::new(segments.join("/")).ok()
 }

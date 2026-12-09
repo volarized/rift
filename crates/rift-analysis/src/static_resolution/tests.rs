@@ -5505,6 +5505,177 @@ fn test_python_static_reexports_keep_module_import_owners() {
     }
 }
 
+/// The aliases the fixture's Python re-exports establish, each with its defining target.
+fn python_reexport_aliases(sources: &[(&str, &str)]) -> Vec<(String, String)> {
+    let language = Language::from_identity_segment("python").expect("fixture language");
+    let parsed = parse_sources(sources);
+    let selected = parsed
+        .iter()
+        .zip(sources)
+        .map(|((path, facts), (_, source))| SelectedFile {
+            path,
+            source,
+            syntax: facts,
+        })
+        .collect::<Vec<_>>();
+    let package_sources = selected
+        .iter()
+        .map(|source| PackageSource::new(source.path, source.source))
+        .collect::<Vec<_>>();
+    let input = ModulePlacementInput::project(
+        &SymbolNamespace::Local,
+        &language,
+        &package_sources,
+        &[],
+        &[],
+        ExactPackageLimits::new(32, 32_768),
+    )
+    .expect("fixture namespace");
+    let mut aliases = prepare_context(&input, &selected)
+        .exports
+        .iter()
+        .map(|export| {
+            (
+                export.identity.as_str().to_owned(),
+                export.target.as_str().to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    aliases.sort();
+    aliases
+}
+
+/// A package that imports a name and lists it in a static `__all__` aliases the defining
+/// declaration as the explicit `from m import X as X` does, whatever else reads the name. A
+/// computed list, a later module-level binding or deletion of the name, a removed entry, a name
+/// nothing binds, and an import that is not unconditional at module level alias nothing.
+#[test]
+fn test_python_static_all_reexports_alias_the_imported_declaration() {
+    let defining = ("pkg/_client.py", "class Client: pass\n");
+    let alias = (
+        "rift://symbol/local/~/python/pkg#Client".to_owned(),
+        "rift://symbol/local/~/python/pkg/_client#Client".to_owned(),
+    );
+    for (package, aliased) in [
+        (
+            "from ._client import Client\n__all__ = [\"Client\"]\n",
+            true,
+        ),
+        ("from ._client import Client as Client\n", true),
+        (
+            "from ._client import Client\n__all__ = [\"Client\"]\n@Client\ndef run(): pass\n",
+            true,
+        ),
+        (
+            "from ._client import Client\n__all__ = [\"Client\"]\ntry:\n    pass\nexcept Client:\n    pass\n",
+            true,
+        ),
+        (
+            "from ._client import Client\n__all__ = [\"Client\"]\ndef f(Client): ...\n",
+            true,
+        ),
+        (
+            "from ._client import Client\n__all__ = []\n__all__ += [\"Client\"]\n",
+            true,
+        ),
+        (
+            "from ._other import *\nfrom ._client import Client\n__all__ = [\"Client\"]\n",
+            true,
+        ),
+        (
+            "from ._client import Client\n__all__ = [\"Client\"] + names()\n",
+            false,
+        ),
+        (
+            "from ._client import Client\n__all__ = [\"Client\"]\nClient = None\n",
+            false,
+        ),
+        (
+            "from ._client import Client\n__all__ = [\"Client\"]\ndef Client(): pass\n",
+            false,
+        ),
+        (
+            "from ._client import Client\n__all__ = [\"Client\"]\nclass Client: pass\n",
+            false,
+        ),
+        (
+            "from ._client import Client\n__all__ = [\"Client\"]\nfrom ._other import Client\n",
+            false,
+        ),
+        (
+            "from ._client import Client\n__all__ = [\"Client\"]\ndel Client\n",
+            false,
+        ),
+        (
+            "from ._client import Client\n__all__ = [\"Client\"]\n__all__.remove(\"Client\")\n",
+            false,
+        ),
+        (
+            "from ._client import Client\n__all__ = [\"Client\"]\ndef load():\n    global Client\n    Client = None\n",
+            false,
+        ),
+        ("__all__ = [\"Client\"]\n", false),
+        (
+            "def load():\n    from ._client import Client\n__all__ = [\"Client\"]\n",
+            false,
+        ),
+        (
+            "class Holder:\n    from ._client import Client\n__all__ = [\"Client\"]\n",
+            false,
+        ),
+        (
+            "if flag:\n    from ._client import Client\n__all__ = [\"Client\"]\n",
+            false,
+        ),
+        (
+            "try:\n    from ._client import Client\nexcept ImportError:\n    pass\n__all__ = [\"Client\"]\n",
+            false,
+        ),
+    ] {
+        let aliases = python_reexport_aliases(&[("pkg/__init__.py", package), defining]);
+        let expected = if aliased {
+            vec![alias.clone()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(aliases, expected, "{package}");
+    }
+}
+
+/// A listed import aliases at the module that lists it, a plain module as a package does, under
+/// the name the import binds.
+#[test]
+fn test_python_static_all_reexports_alias_at_the_listing_module() {
+    let defining = ("pkg/_client.py", "class Client: pass\n");
+    let target = "rift://symbol/local/~/python/pkg/_client#Client".to_owned();
+    let aliases = python_reexport_aliases(&[
+        ("pkg/__init__.py", ""),
+        (
+            "pkg/api.py",
+            "from ._client import Client\n__all__ = [\"Client\"]\n",
+        ),
+        defining,
+    ]);
+    assert_eq!(
+        aliases,
+        [(
+            "rift://symbol/local/~/python/pkg/api#Client".to_owned(),
+            target.clone(),
+        )]
+    );
+    let aliases = python_reexport_aliases(&[
+        (
+            "pkg/__init__.py",
+            "from ._client import Client as Public\n__all__ = [\"Public\"]\n",
+        ),
+        defining,
+    ]);
+    assert_eq!(
+        aliases,
+        [("rift://symbol/local/~/python/pkg#Public".to_owned(), target)]
+    );
+}
+
 #[test]
 fn test_python_static_super_calls_and_typed_parameters() {
     let source = "class Base:\n    def __init__(self): pass\n    def run(self): pass\nclass Child(Base):\n    def __init__(self): super().__init__()\n    @classmethod\n    def build(cls): return cls()\n    @staticmethod\n    def invoke(value: Base): value.run()\ndef root(value: 'Base'):\n    value.run()\n";

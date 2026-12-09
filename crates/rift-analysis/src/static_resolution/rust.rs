@@ -1163,7 +1163,11 @@ impl<'source> Namespaces<'source> {
         call: &StaticCall,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let parts = path_segments(file.text(call.callee_range)?, work)?;
+        let written = file.text(call.callee_range)?;
+        if let Some(cast) = trait_cast(written, call.callee_range.start, work) {
+            return self.trait_cast_call(file, call.range.start, &cast, work);
+        }
+        let parts = path_segments(written, work)?;
         let position = call.range.start;
         // A struct declared in an enclosing body shadows module items of its name.
         if let [name] = parts.as_slice()
@@ -1284,6 +1288,120 @@ impl<'source> Namespaces<'source> {
             }
         }
         selected
+    }
+
+    /// `<Type as Trait>::member(..)` names the member of the implementation of `Trait` for
+    /// `Type`. A type parameter, or a type without a package-local declaration, names the
+    /// member `Trait` declares, as `Trait::member` does. A local type names the method of its
+    /// one implementation of the written trait whose arguments admit the written ones; a
+    /// trait outside the package is matched by its written name, as `trait_path_call` does.
+    /// A placeholder or a type parameter of the call site among the written arguments leaves
+    /// the call unresolved, since the compiler picks the bound per instantiation, and so does
+    /// an implementation of the trait for the type whose arguments admit none of the written
+    /// ones. Only when no implementation of the trait for the type declares the member does
+    /// the call name the trait's own member, which a default method or a blanket
+    /// implementation provides. Several implementations leave the call unresolved.
+    fn trait_cast_call(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        cast: &TraitCast<'_>,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        let written_trait = self
+            .edge_type_target(file, cast.written_trait, work)
+            .filter(|target| RustSymbolKind::Trait.matches(target.symbol.kind));
+        let self_type = file.text(cast.self_type)?.trim();
+        let parameter = matches!(
+            file.binding(self_type, position, is_type_binding, work),
+            Binding::Found(binding) if binding.kind == StaticBindingKind::RustTypeParameter
+        );
+        let owner = if parameter {
+            None
+        } else {
+            self.edge_type_target(file, cast.self_type, work)
+                .filter(|owner| {
+                    RustSymbolKind::Struct.matches(owner.symbol.kind)
+                        || RustSymbolKind::Enum.matches(owner.symbol.kind)
+                        || RustSymbolKind::Union.matches(owner.symbol.kind)
+                        || structural_owner(*owner)
+                })
+        };
+        let mut selected = None;
+        // Whether an implementation of the written trait for the type declares the member,
+        // whatever its arguments.
+        let mut implemented = false;
+        if let Some(owner) = owner {
+            let mut path = owner.admitted_path()?;
+            path.push(cast.member.to_owned());
+            for method in self.methods.get(&path).into_iter().flatten() {
+                if !work.charge() {
+                    return None;
+                }
+                let declared = self.source_files.get(method.target.file.path.as_str())?;
+                let facts = method.target.file.facts.static_facts()?;
+                let mut admitted = false;
+                for edge in facts.heritage_edges() {
+                    if edge.from != method.implementation.type_path
+                        || !self.implements_written_trait(
+                            (file, cast.written_trait),
+                            (declared, edge.target),
+                            written_trait,
+                            work,
+                        )?
+                    {
+                        continue;
+                    }
+                    implemented = true;
+                    if self.trait_arguments_admitted(
+                        (file, cast.written_trait),
+                        (declared, edge.target),
+                        work,
+                    )? {
+                        admitted = true;
+                    }
+                }
+                if !admitted {
+                    continue;
+                }
+                if !self.available(method.target) || selected.replace(method.target).is_some() {
+                    return None;
+                }
+            }
+        }
+        // An implementation of the trait that admits none of the written arguments refuses the
+        // call rather than leaving it to the trait's own member.
+        if selected.is_some() || implemented {
+            return selected;
+        }
+        self.inherent_method(
+            file,
+            position,
+            (written_trait?, cast.member),
+            ArgumentSite::Unknown,
+            work,
+        )
+    }
+
+    /// Whether the trait an implementation header writes at `implemented` is the trait a
+    /// call writes at `written`, whatever the arguments of either: the same local
+    /// declaration, or, for a trait outside the package, the same final name.
+    fn implements_written_trait(
+        &self,
+        (file, written): (&File<'source>, ByteRange),
+        (declared, implemented): (&File<'source>, ByteRange),
+        written_trait: Option<Target<'source>>,
+        work: &mut Work,
+    ) -> Option<bool> {
+        Some(match written_trait {
+            Some(written_trait) => self
+                .edge_type_target(declared, implemented, work)
+                .is_some_and(|target| {
+                    target.file.path == written_trait.file.path
+                        && target.symbol.item_range == written_trait.symbol.item_range
+                }),
+            None => trait_name(file.text(written)?) == trait_name(declared.text(implemented)?),
+        })
     }
 
     fn inherent_method(
@@ -2212,7 +2330,8 @@ fn insert<T>(index: &mut BTreeMap<Vec<String>, Option<T>>, path: Vec<String>, ta
 
 /// The segments of a written path. Generic arguments (`Holder::<A>::new`, `Holder<A>`) and
 /// a qualified self type without a trait (`<Holder<A>>::new`) name the same declarations
-/// as the plain path; a path through `<T as Trait>` or any other shape gives none.
+/// as the plain path; a path through `<T as Trait>` or any other shape gives none;
+/// `trait_cast` reads a call written through `<T as Trait>`.
 fn path_segments<'text>(source: &'text str, work: &mut Work) -> Option<Vec<&'text str>> {
     let mut rest = source.trim();
     let mut path = Vec::new();
@@ -2258,6 +2377,79 @@ fn path_segments<'text>(source: &'text str, work: &mut Work) -> Option<Vec<&'tex
     }
     push_segment(&mut path, &rest[start..])?;
     (!path.is_empty()).then_some(path)
+}
+
+/// A call path through a trait-qualified self type, `<Type as Trait>::member`.
+struct TraitCast<'text> {
+    /// The written self type.
+    self_type: ByteRange,
+    /// The written trait, with its arguments.
+    written_trait: ByteRange,
+    member: &'text str,
+}
+
+/// The parts of a call path `<Type as Trait>::member` written from `start`. A path without
+/// the `as` keyword at the top level of its qualified self type, or with more than one
+/// segment after the qualified self type, gives none.
+fn trait_cast<'text>(written: &'text str, start: u64, work: &mut Work) -> Option<TraitCast<'text>> {
+    let text = written.trim_start();
+    if !text.starts_with('<') {
+        return None;
+    }
+    let end = generic_end(text, work)?;
+    let inner = &text[1..end];
+    let segments = path_segments(text[end + 1..].trim_start().strip_prefix("::")?, work)?;
+    let [member] = segments.as_slice() else {
+        return None;
+    };
+    let bytes = inner.as_bytes();
+    let mut depth = 0_usize;
+    let mut token_start = None;
+    let mut keyword = None;
+    for index in 0..=bytes.len() {
+        if !work.charge() {
+            return None;
+        }
+        // The end of the qualified self type closes its last word.
+        let byte = bytes.get(index).copied().unwrap_or(b' ');
+        // Brackets nest as `references::split_top_level` counts them, so an `as` in an array
+        // length stays inside its brackets.
+        match byte {
+            b'(' | b'[' | b'{' | b'<' => depth = depth.checked_add(1)?,
+            b'>' if index > 0 && bytes[index - 1] == b'-' => {}
+            b')' | b']' | b'}' | b'>' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        if !byte.is_ascii_whitespace() {
+            token_start.get_or_insert(index);
+            continue;
+        }
+        if let Some(begin) = token_start.take()
+            && depth == 0
+            && RustKeyword::As.matches(&inner[begin..index])
+            && keyword.replace((begin, index)).is_some()
+        {
+            return None;
+        }
+    }
+    let (begin, finish) = keyword?;
+    let range = |part: &str| -> Option<ByteRange> {
+        let offset = written.as_bytes().subslice_range(part.as_bytes())?;
+        Some(ByteRange {
+            start: start.checked_add(u64::try_from(offset.start).ok()?)?,
+            end: start.checked_add(u64::try_from(offset.end).ok()?)?,
+        })
+    };
+    let self_type = inner[..begin].trim();
+    let written_trait = inner[finish..].trim();
+    if self_type.is_empty() || written_trait.is_empty() {
+        return None;
+    }
+    Some(TraitCast {
+        self_type: range(self_type)?,
+        written_trait: range(written_trait)?,
+        member,
+    })
 }
 
 /// Adds one written segment without its generic arguments; a turbofish argument list
@@ -2434,5 +2626,29 @@ mod call_admission_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod trait_cast_tests {
+    use rift_syntax::ByteRange;
+
+    use super::{Work, trait_cast};
+
+    #[test]
+    fn trait_casts_split_at_the_as_keyword_outside_every_bracket() {
+        let mut work = Work::new(4_096);
+        let written = "<[u8; 4 as usize] as Tr<(u8, u16)>>::m";
+        let cast = trait_cast(written, 0, &mut work).expect("a trait cast");
+        let text = |range: ByteRange| {
+            let start = usize::try_from(range.start).expect("fixture start");
+            let end = usize::try_from(range.end).expect("fixture end");
+            written.get(start..end)
+        };
+        assert_eq!(text(cast.self_type), Some("[u8; 4 as usize]"));
+        assert_eq!(text(cast.written_trait), Some("Tr<(u8, u16)>"));
+        assert_eq!(cast.member, "m");
+        assert!(trait_cast("<Item as Tr as Other>::m", 0, &mut work).is_none());
+        assert!(trait_cast("<Item>::m", 0, &mut work).is_none());
     }
 }

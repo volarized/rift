@@ -247,7 +247,13 @@ fn retain_file_declarations(
     files: &mut FileProducts,
 ) {
     let replaced = shadowed_scopes(file.syntax, prelude);
-    let declared = file_anchors(input, file.syntax, namespace, (admitted, replaced.all()));
+    let declared = file_anchors(
+        input,
+        file.syntax,
+        namespace,
+        (admitted, replaced.all()),
+        configuration.global_paths_are_crate_rooted(),
+    );
     let mut declared = super::retain_valid_declarations(input, file, declared);
     let mut retained = thread_locals::retain(input, namespace, file, statics, &mut declared);
     let types = macro_types::collect(file, configuration, input.syntax());
@@ -344,7 +350,7 @@ fn place_implementations(
     for path in shared.keys() {
         anchors.remove(path);
     }
-    implementations::place(input, selected, assigned, &modules, anchors);
+    implementations::place(input, selected, assigned, &modules, configurations, anchors);
     assigned
         .iter()
         .filter(|(path, _)| anchors.contains_key(*path))
@@ -1195,6 +1201,9 @@ impl<'syntax> LocalComponents<'syntax> {
     }
 }
 
+/// The anchors of one file's declarations. With `crate_rooted_globals`, as edition 2015
+/// reads paths, an owner written with a leading `::` starts at the crate root as `crate::`
+/// spells it; otherwise that owner names an extern crate and anchors nothing.
 fn file_anchors(
     input: &ModulePlacementInput<'_>,
     syntax: &SyntaxFacts,
@@ -1203,7 +1212,16 @@ fn file_anchors(
         &std::collections::BTreeSet<rift_syntax::ByteRange>,
         &[rift_syntax::ByteRange],
     ),
+    crate_rooted_globals: bool,
 ) -> BTreeMap<String, SymbolFqdn> {
+    let written_owner =
+        |base: &str, owners: &BTreeMap<String, Vec<String>>| match base.strip_prefix("::") {
+            Some(rooted) if crate_rooted_globals => owner_path(
+                &format!("{}::{rooted}", RustKeyword::Crate.as_str()),
+                owners,
+            ),
+            _ => owner_path(base, owners),
+        };
     let mut locals = LocalComponents::new(syntax, shadowed);
     let supported = |symbol: &rift_syntax::SyntaxSymbol| {
         let Some(invocations) = syntax.macro_invocations() else {
@@ -1229,7 +1247,7 @@ fn file_anchors(
             let Some(mut names) = symbol
                 .container
                 .as_deref()
-                .and_then(|owner| owner_path(owner, &owners))
+                .and_then(|owner| written_owner(owner, &owners))
             else {
                 continue;
             };
@@ -1260,7 +1278,7 @@ fn file_anchors(
         let structural = symbol.is_rust_structural_impl();
         let names = if structural {
             let mut names = match symbol.container.as_deref() {
-                Some(container) => owner_path(container, &owners),
+                Some(container) => written_owner(container, &owners),
                 None => Some(Vec::new()),
             };
             if let Some(names) = &mut names {
@@ -1268,7 +1286,7 @@ fn file_anchors(
             }
             names
         } else {
-            owner_path(&base, &owners)
+            written_owner(&base, &owners)
         };
         let Some(names) = names else {
             continue;

@@ -8,7 +8,9 @@ use rift_syntax::{ByteRange, RustSymbolKind, StaticBindingKind, StaticFacts, Syn
 
 use super::super::{Anchors, SelectedFile};
 use super::{
-    Modules, macros,
+    Modules,
+    configuration::Configurations,
+    macros,
     module_scope::{ModuleScope, import_segments, module_items},
     requested_path,
 };
@@ -63,12 +65,15 @@ impl Budget {
 /// is unknown, when two bindings compete, when an import or a glob competes with a type or a
 /// module whose own condition is unknown, or when it sits in a block. The implementation's own
 /// condition does not move it: an inactive one belongs to the type its imports name.
+/// A written type with a leading `::` starts at the crate root only in a package of edition
+/// 2015; later editions name an extern crate there, which owns no local type.
 /// Exhausting the work bound leaves every implementation in place.
 pub(super) fn place(
     input: &ModulePlacementInput<'_>,
     selected: &[SelectedFile<'_>],
     file_modules: &BTreeMap<String, Vec<String>>,
     modules: &Modules<'_, '_>,
+    configurations: &Configurations<'_>,
     anchors: &mut Anchors,
 ) {
     let Some(left) = input
@@ -79,7 +84,14 @@ pub(super) fn place(
         return;
     };
     let mut budget = Budget { left };
-    let Some(placed) = placements(selected, file_modules, modules, anchors, &mut budget) else {
+    let Some(placed) = placements(
+        selected,
+        file_modules,
+        modules,
+        configurations,
+        anchors,
+        &mut budget,
+    ) else {
         return;
     };
     for (file, name, owner) in placed {
@@ -126,6 +138,7 @@ fn placements<'source>(
     selected: &'source [SelectedFile<'source>],
     file_modules: &BTreeMap<String, Vec<String>>,
     modules: &Modules<'_, '_>,
+    configurations: &Configurations<'_>,
     anchors: &Anchors,
     budget: &mut Budget,
 ) -> Option<Vec<(&'source str, &'source str, SymbolPath)>> {
@@ -151,7 +164,10 @@ fn placements<'source>(
     }
     let mut placed = Vec::new();
     for (file, facts, module, anchors) in &files {
-        let written = WrittenOwners::new(file, facts, module, budget)?;
+        let crate_rooted_globals = configurations
+            .file(file.path.as_str())
+            .global_paths_are_crate_rooted();
+        let written = WrittenOwners::new(file, facts, module, crate_rooted_globals, budget)?;
         let mut owners = BTreeMap::<&str, Option<SymbolPath>>::new();
         let items = module_items(file)
             .map(|symbol| symbol.item_range)
@@ -190,6 +206,8 @@ fn placements<'source>(
 /// The types one file's implementations write, by implementation range.
 struct WrittenOwners<'source> {
     module: &'source [String],
+    /// Whether a leading `::` names the crate root, as edition 2015 reads it.
+    crate_rooted_globals: bool,
     implementations: BTreeMap<ByteRange, ByteRange>,
     parameters: BTreeSet<(ByteRange, &'source str)>,
     inline_modules: BTreeSet<&'source str>,
@@ -200,10 +218,12 @@ impl<'source> WrittenOwners<'source> {
         file: &SelectedFile<'source>,
         facts: &'source StaticFacts,
         module: &'source [String],
+        crate_rooted_globals: bool,
         budget: &mut Budget,
     ) -> Option<Self> {
         let mut owners = Self {
             module,
+            crate_rooted_globals,
             implementations: BTreeMap::new(),
             parameters: BTreeSet::new(),
             inline_modules: BTreeSet::new(),
@@ -250,12 +270,23 @@ impl<'source> WrittenOwners<'source> {
         {
             return None;
         }
-        match symbol.container.as_deref() {
-            None => requested_path(self.module, &segments),
+        let anchored;
+        let module = match symbol.container.as_deref() {
+            None => self.module,
             Some(container) if self.inline_modules.contains(container) => {
-                requested_path(&anchored_path(anchors, container)?, &segments)
+                anchored = anchored_path(anchors, container)?;
+                anchored.as_slice()
             }
-            Some(_) => None,
+            Some(_) => return None,
+        };
+        match segments.split_first() {
+            // A leading `::` names the crate root in edition 2015 and an extern crate in
+            // later editions, never a type relative to the current module.
+            Some((head, tail)) if head.is_empty() => self
+                .crate_rooted_globals
+                .then(|| requested_path(module.get(..1)?, tail))
+                .flatten(),
+            _ => requested_path(module, &segments),
         }
     }
 }
