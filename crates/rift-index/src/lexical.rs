@@ -1181,6 +1181,38 @@ pub(crate) fn isolated_weights(field: SearchableField) -> String {
         .join(", ")
 }
 
+/// How the linked FTS5 evaluates `bm25`'s two multiply-adds, read once per process by
+/// scoring [`rift_ranking::BM25_PROBE_EXPRESSIONS`] over [`rift_ranking::BM25_PROBE_ROWS`]
+/// in an in-memory table of its own, built with the corpus tokenizer.
+///
+/// # Errors
+/// Returns the `SQLite` error that kept the probe table from being built or read.
+pub(crate) fn fts5_arithmetic() -> rusqlite::Result<rift_ranking::Bm25Arithmetic> {
+    static ARITHMETIC: std::sync::OnceLock<rift_ranking::Bm25Arithmetic> =
+        std::sync::OnceLock::new();
+    if let Some(arithmetic) = ARITHMETIC.get() {
+        return Ok(*arithmetic);
+    }
+    let db = rusqlite::Connection::open_in_memory()?;
+    db.execute_batch(&format!(
+        "CREATE VIRTUAL TABLE probe USING fts5(value, tokenize='{}');",
+        rift_ranking::CORPUS_TOKENIZER
+    ))?;
+    for row in rift_ranking::BM25_PROBE_ROWS {
+        db.execute("INSERT INTO probe(value) VALUES(?1)", [row])?;
+    }
+    let mut scores = [0.0; 2];
+    for (score, expression) in scores.iter_mut().zip(rift_ranking::BM25_PROBE_EXPRESSIONS) {
+        *score = db.query_row(
+            "SELECT bm25(probe) FROM probe WHERE probe MATCH ?1",
+            [expression],
+            |row| row.get(0),
+        )?;
+    }
+    let arithmetic = rift_ranking::Bm25Arithmetic::probed(scores);
+    Ok(*ARITHMETIC.get_or_init(|| arithmetic))
+}
+
 /// Runs the ranked full-text statement for one rendered `MATCH` expression and decodes
 /// every row it answers, at most `probe_limit`.
 async fn ranked_rows(
@@ -2258,8 +2290,10 @@ mod tests {
     use rift_core::{ProjectPath, SourceUnitId};
     use rift_error::{ErrorSlug, errors};
     use rift_ranking::{
-        CORPUS_TOKENIZER, DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation,
-        FieldSet, IndexDocument, RankingInputKind, SearchableField,
+        CORPUS_TOKENIZER, CorpusFrequencies, DocumentFields, DocumentIdentity, DocumentKind,
+        DocumentLocation, FieldSet, IndexDocument, InverseFrequencies, MatchExpression,
+        ParsedQuery, QueryPhase, RankingInputKind, RowFrequencies, RowScores, SearchableField,
+        tokenize,
     };
     use toasty::stmt::Value;
 
@@ -2995,6 +3029,422 @@ mod tests {
         assert!(
             probe.starts_with("unexpected probe rows"),
             "the refusal carries the rows it read: {probe}"
+        );
+        Ok(())
+    }
+
+    /// One project document under `path` carrying `fields`, its identity the path and its
+    /// name.
+    fn scored_document(
+        path: &str,
+        kind: DocumentKind,
+        fields: &[(SearchableField, &str)],
+    ) -> IndexDocument {
+        let fields = fields
+            .iter()
+            .fold(DocumentFields::empty(), |held, (field, value)| {
+                held.with(*field, *value)
+            });
+        let name = fields
+            .get(SearchableField::Name)
+            .unwrap_or_default()
+            .to_owned();
+        let digest = fields.digest();
+        IndexDocument::new(
+            identity(&format!("{path}#{name}")),
+            DocumentLocation::Project(ProjectPath::new(path).expect("fixture path must be valid")),
+            kind,
+            digest,
+            fields,
+        )
+        .expect("fixture document must construct")
+    }
+
+    /// One symbol document under `path`: its name, qualified name, derived terms, signature,
+    /// and documentation, an empty value left absent.
+    fn scored_symbol(path: &str, values: [&str; 5]) -> IndexDocument {
+        let [name, qualified, terms, signature, documentation] = values;
+        scored_document(
+            path,
+            DocumentKind::Symbol,
+            &[
+                (SearchableField::Name, name),
+                (SearchableField::QualifiedName, qualified),
+                (SearchableField::IdentifierTerms, terms),
+                (SearchableField::Signature, signature),
+                (SearchableField::Documentation, documentation),
+            ],
+        )
+    }
+
+    /// One text file document under `path` named `name` whose text is `content`.
+    fn scored_text(path: &str, name: &str, content: &str) -> IndexDocument {
+        scored_document(
+            path,
+            DocumentKind::TextFile,
+            &[
+                (SearchableField::Name, name),
+                (SearchableField::FileContent, content),
+            ],
+        )
+    }
+
+    /// A small corpus over every searchable column: `signal` sits in nearly every row and
+    /// `guide` in one, several rows hold the phrase `beacon signal`, `listener` is a
+    /// prefix of a longer word, and one documentation column holds non-ASCII words.
+    fn scored_documents() -> Vec<IndexDocument> {
+        vec![
+            scored_symbol(
+                "src/beacon.rs",
+                [
+                    "Beacon",
+                    "crate::beacon::Beacon",
+                    "beacon",
+                    "pub struct Beacon",
+                    "A beacon signal sent to every listener.",
+                ],
+            ),
+            scored_symbol(
+                "src/beacon.rs",
+                [
+                    "send_beacon",
+                    "crate::beacon::send_beacon",
+                    "send beacon",
+                    "pub fn send_beacon(signal: Signal)",
+                    "Sends the beacon signal once, then the beacon signal again.",
+                ],
+            ),
+            scored_symbol(
+                "src/signal.rs",
+                [
+                    "Signal",
+                    "crate::signal::Signal",
+                    "signal",
+                    "pub enum Signal",
+                    "The signal a beacon carries.",
+                ],
+            ),
+            scored_symbol(
+                "src/listener.rs",
+                [
+                    "Listener",
+                    "crate::listener::Listener",
+                    "listener",
+                    "pub trait Listener",
+                    "Receives every signal.",
+                ],
+            ),
+            scored_symbol(
+                "src/config.rs",
+                [
+                    "Config",
+                    "crate::config::Config",
+                    "config",
+                    "",
+                    "Reads the configuration file.",
+                ],
+            ),
+            scored_symbol(
+                "src/locale.rs",
+                [
+                    "Locale",
+                    "crate::locale::Locale",
+                    "locale",
+                    "pub struct Locale",
+                    "Straße café naïve",
+                ],
+            ),
+            scored_text(
+                "src/beacon.rs",
+                "beacon.rs",
+                "pub struct Beacon;\n\npub fn send_beacon(signal: Signal) {\n    // send the beacon signal\n}\n",
+            ),
+            scored_text(
+                "src/signal.rs",
+                "signal.rs",
+                "pub enum Signal { Ping, Pong }\n// a signal travels\n",
+            ),
+            scored_text(
+                "README.md",
+                "README.md",
+                "Beacon sends a beacon signal. The signal reaches every listener.\nbeacon beacon beacon\n",
+            ),
+            scored_text(
+                "docs/guide.md",
+                "guide.md",
+                "A guide to listeners and signals.",
+            ),
+            scored_text("Cargo.toml", "Cargo.toml", "[package]\nname = \"demo\"\n"),
+        ]
+    }
+
+    /// One stored row: its identity and its searchable column texts, in column order.
+    type StoredRow = (String, [String; SearchableField::ALL.len()]);
+
+    /// Every stored row, an absent column read as empty text.
+    async fn stored_columns(
+        executor: &mut dyn toasty::Executor,
+    ) -> Result<Vec<StoredRow>, Box<dyn std::error::Error>> {
+        let columns = SearchableField::ALL
+            .map(|field| format!("coalesce({}, '')", field.column()))
+            .join(", ");
+        let rows = toasty::sql::query(format!(
+            "SELECT identity, {columns} FROM lexical_documents ORDER BY id"
+        ))
+        .column_types(
+            (0..=SearchableField::ALL.len())
+                .map(|_| toasty::stmt::Type::String)
+                .collect::<Vec<_>>(),
+        )
+        .exec(executor)
+        .await?;
+        rows.iter()
+            .map(|row| -> Result<StoredRow, Box<dyn std::error::Error>> {
+                let Value::Record(record) = row else {
+                    return Err(format!("a stored row is a record: {row:?}").into());
+                };
+                let mut texts = record.as_slice().iter().map(|value| match value {
+                    Value::String(text) => Ok(text.clone()),
+                    other => Err(format!("a stored column is text: {other:?}")),
+                });
+                let identity = texts.next().ok_or("a stored row names its identity")??;
+                let columns: Vec<String> = texts.collect::<Result<_, _>>()?;
+                let columns = <[String; SearchableField::ALL.len()]>::try_from(columns).map_err(
+                    |columns| format!("a stored row holds every searchable column: {columns:?}"),
+                )?;
+                Ok((identity, columns))
+            })
+            .collect()
+    }
+
+    /// One row the live ranked statement answers: its identity, its `rank`, and its isolated
+    /// score per column, in column order.
+    type ScoredRow = (String, f64, Vec<f64>);
+
+    /// Runs the live ranked statement for `expression` and reads every row it answers.
+    async fn ranked_scores(
+        executor: &mut dyn toasty::Executor,
+        expression: &str,
+    ) -> Result<Vec<ScoredRow>, Box<dyn std::error::Error>> {
+        let rows = toasty::sql::query(lexical_search_sql(false))
+            .bind(expression.to_owned())
+            .bind(100_i64)
+            .column_types(lexical_search_column_types())
+            .exec(executor)
+            .await?;
+        rows.iter()
+            .map(|row| -> Result<ScoredRow, Box<dyn std::error::Error>> {
+                let Value::Record(record) = row else {
+                    return Err(format!("a ranked row is a record: {row:?}").into());
+                };
+                let [
+                    Value::String(identity),
+                    _,
+                    _,
+                    _,
+                    _,
+                    Value::F64(rank),
+                    isolated @ ..,
+                ] = record.as_slice()
+                else {
+                    return Err(
+                        format!("a ranked row matches its declared columns: {row:?}").into(),
+                    );
+                };
+                let hits = isolated
+                    .iter()
+                    .map(|value| match value {
+                        Value::F64(score) => Ok(*score),
+                        other => Err(format!("an isolated score is a number: {other:?}")),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((identity.clone(), *rank, hits))
+            })
+            .collect()
+    }
+
+    /// Asserts two scores are the same `f64`, bit for bit.
+    fn assert_scores_agree(computed: f64, stored: f64, context: &str) {
+        assert_eq!(
+            computed.to_bits(),
+            stored.to_bits(),
+            "{context}: the scorer answers {computed:?}, `bm25` answers {stored:?}"
+        );
+    }
+
+    /// One stored row's frequencies for `expression`, counted by splitting its column texts
+    /// with the corpus tokenizer: the row's tokens over every column, and each phrase's
+    /// instances in each column. The read path reads these from its stores instead.
+    fn tokenized_row(
+        expression: &MatchExpression,
+        columns: &[String; SearchableField::ALL.len()],
+    ) -> RowFrequencies {
+        let columns = columns.each_ref().map(String::as_str).map(tokenize);
+        let length = columns
+            .iter()
+            .map(|column| u64::try_from(column.len()).unwrap_or(u64::MAX))
+            .sum();
+        let instances = expression
+            .phrases()
+            .iter()
+            .map(|phrase| columns.each_ref().map(|column| phrase.instances(column)))
+            .collect();
+        RowFrequencies::new(length, instances)
+    }
+
+    /// The frequencies of a corpus whose every row is in `rows`, each counted against
+    /// `expression`: the rows, their tokens, and the rows holding each phrase.
+    fn gathered_corpus<'row>(
+        expression: &MatchExpression,
+        rows: impl IntoIterator<Item = &'row RowFrequencies>,
+    ) -> CorpusFrequencies {
+        let mut count = 0_u64;
+        let mut tokens = 0_u64;
+        let mut rows_holding = vec![0_u64; expression.phrases().len()];
+        for row in rows {
+            count += 1;
+            tokens += row.length();
+            for (holding, instances) in rows_holding.iter_mut().zip(row.instances()) {
+                if instances.iter().any(|held| *held > 0) {
+                    *holding += 1;
+                }
+            }
+        }
+        CorpusFrequencies::new(count, tokens, rows_holding)
+    }
+
+    /// Asserts the BM25 scorer answers, for every row the live statement ranks for
+    /// `expression`, its `rank` and every isolated column score bit for bit, and orders the
+    /// rows alike.
+    async fn assert_scorer_answers_as_bm25(
+        executor: &mut dyn toasty::Executor,
+        stored: &[StoredRow],
+        indexed_tokens: i64,
+        expression: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let phrases = MatchExpression::parse(expression)?;
+        let rows: Vec<(&str, RowFrequencies)> = stored
+            .iter()
+            .map(|(identity, columns)| (identity.as_str(), tokenized_row(&phrases, columns)))
+            .collect();
+        let corpus = gathered_corpus(&phrases, rows.iter().map(|(_, row)| row));
+        assert_eq!(corpus.rows(), u64::try_from(stored.len())?);
+        assert_eq!(
+            i64::try_from(corpus.tokens())?,
+            indexed_tokens,
+            "the corpus tokenizer splits the rows as FTS5 indexed them"
+        );
+        let inverse = InverseFrequencies::of(&corpus)?;
+        let arithmetic = super::fts5_arithmetic()?;
+        let answered = ranked_scores(executor, expression).await?;
+        assert!(!answered.is_empty(), "{expression} matches a row");
+        let mut computed = Vec::new();
+        for (identity, rank, hits) in &answered {
+            let (_, row) = rows
+                .iter()
+                .find(|(held, _)| *held == identity.as_str())
+                .ok_or("the ranked row is stored")?;
+            let scores = RowScores::of(&inverse, row, arithmetic)?;
+            assert_scores_agree(
+                scores.rank(),
+                *rank,
+                &format!("{expression} ranks {identity}"),
+            );
+            for (field, hit) in SearchableField::ALL.into_iter().zip(hits) {
+                assert_scores_agree(
+                    scores.hit(field),
+                    *hit,
+                    &format!("{expression} isolates {} of {identity}", field.column()),
+                );
+            }
+            computed.push((scores.rank(), identity.as_str()));
+        }
+        computed
+            .sort_by(|left, right| left.0.total_cmp(&right.0).then_with(|| left.1.cmp(right.1)));
+        let order: Vec<&str> = answered
+            .iter()
+            .map(|(identity, _, _)| identity.as_str())
+            .collect();
+        assert_eq!(
+            computed
+                .into_iter()
+                .map(|(_, identity)| identity)
+                .collect::<Vec<_>>(),
+            order,
+            "{expression} orders as `bm25` orders"
+        );
+        Ok(())
+    }
+
+    /// The BM25 scorer answers the rank and every isolated column score the live
+    /// statement's `bm25` answers, bit for bit, row for row, and in the same order.
+    ///
+    /// The frequencies come from tokenizing the stored rows with the corpus tokenizer: the
+    /// vocabulary table counts tokens per column but cannot say how many rows hold a phrase
+    /// or a prefix in any column. Tokenizing is a test helper only; the read path reads its
+    /// frequencies from stores. The vocabulary table's token total confirms that split, the
+    /// non-ASCII documentation row included.
+    #[tokio::test]
+    async fn test_the_bm25_scorer_answers_what_bm25_answers_over_one_store()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let database = crate::WorkspaceDatabase::open(
+            &temp.path().join("index.db"),
+            crate::DatabaseName::Index,
+            crate::DatabasePool::new(2, 1000),
+        )
+        .await?;
+        {
+            let mut access = database.writing().await?;
+            let mut transaction = access.transaction().await?;
+            super::insert_documents(&mut transaction, &scored_documents()).await?;
+            transaction.commit().await?;
+        }
+        let mut connection = database.connection().await?;
+        let stored = stored_columns(&mut connection).await?;
+        let indexed_tokens = super::single_i64(
+            &mut connection,
+            "SELECT coalesce(sum(cnt), 0) FROM lexical_documents_vocabulary",
+            "tokens",
+        )
+        .await?;
+        let mut rendered = Vec::new();
+        for (text, phase) in [
+            ("beacon", QueryPhase::Precise),
+            ("fn", QueryPhase::Precise),
+            ("crate fn", QueryPhase::Precise),
+            ("signal beacon", QueryPhase::Precise),
+            ("signal beacon", QueryPhase::Broad),
+            ("\"beacon signal\"", QueryPhase::Precise),
+            ("\"beacon signal\" send listener", QueryPhase::Broad),
+            ("guide listeners", QueryPhase::Broad),
+            ("\"beacon beacon\"", QueryPhase::Precise),
+            ("\"beacon\" beacon", QueryPhase::Broad),
+            ("guide zzzz", QueryPhase::Broad),
+            ("Straße naïve", QueryPhase::Precise),
+        ] {
+            let expression = ParsedQuery::parse(text)?
+                .render(phase)
+                .ok_or("the query carries a member")?;
+            assert_scorer_answers_as_bm25(&mut connection, &stored, indexed_tokens, &expression)
+                .await?;
+            rendered.push(expression);
+        }
+        assert!(
+            rendered.iter().any(|expression| expression.contains('*')),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|expression| expression.contains(" OR ")),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|expression| expression.contains("\"beacon signal\"")),
+            "{rendered:?}"
         );
         Ok(())
     }
