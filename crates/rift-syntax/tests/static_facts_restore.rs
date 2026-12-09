@@ -485,14 +485,50 @@ fn sibling_rust_module_scopes_restore() {
     let text = "mod first { mod inner {} }\nmod second { fn open() {} }\n";
     let document = restored(ShippedLanguage::Rust, text);
     let scopes = document.facts().scope().expect("module scopes");
-    let spelled_scopes = scopes
+    assert_eq!(scopes[0].0, rift_syntax::ScopeRange::File);
+    let spelled_scopes = scopes[1..]
         .iter()
-        .map(|(range, _)| spelled(text, *range))
+        .map(|(range, _)| match range {
+            rift_syntax::ScopeRange::Inner(range) => spelled(text, *range),
+            rift_syntax::ScopeRange::File => panic!("one file scope"),
+        })
         .collect::<Vec<_>>();
     assert_eq!(
         spelled_scopes,
-        [text, "{ mod inner {} }", "{}", "{ fn open() {} }"]
+        ["{ mod inner {} }", "{}", "{ fn open() {} }"]
     );
+}
+
+/// File-level static scopes carry no range, so a comment appended to the file leaves the
+/// use, macro barrier and macro definition rows equal.
+#[test]
+fn rust_static_scopes_ignore_a_trailing_comment() {
+    let text = "use std::fmt;\nmacro_rules! local { () => {}; }\nlocal!();\nfn run() {}\n";
+    let commented = format!("{text}\n// note\n");
+    let plain = restored(ShippedLanguage::Rust, text);
+    let noted = restored(ShippedLanguage::Rust, &commented);
+    let (plain, noted) = (statics(&plain), statics(&noted));
+    assert!(!plain.rust_uses().is_empty());
+    assert!(!plain.rust_macro_barriers().is_empty());
+    assert!(!plain.rust_macro_definitions().is_empty());
+    assert_eq!(plain.rust_uses(), noted.rust_uses());
+    assert_eq!(plain.rust_macro_barriers(), noted.rust_macro_barriers());
+    assert_eq!(
+        plain.rust_macro_definitions(),
+        noted.rust_macro_definitions()
+    );
+}
+
+/// A stored file scope written as a byte range is the old form and no longer decodes.
+#[test]
+fn rust_static_scope_rows_with_a_file_range_fail_to_decode() {
+    let text = "macro_rules! local { () => {}; }\n";
+    let document = restored(ShippedLanguage::Rust, text);
+    let definition = statics(&document).rust_macro_definitions()[0];
+    assert_eq!(definition.scope, rift_syntax::ScopeRange::File);
+    let mut value = serde_json::to_value(definition).expect("definition row");
+    value["scope"] = value["item"].clone();
+    assert!(serde_json::from_value::<rift_syntax::StaticRustMacroDefinition>(value).is_err());
 }
 
 /// Every direct token of a macro body is checked, numeric, byte, C string and escaped

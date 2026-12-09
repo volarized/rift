@@ -1811,6 +1811,21 @@ fn resolution_from_parsed(
     parsed: &[ParsedSource],
     pass: Pass<'_>,
 ) -> StaticResolution {
+    resolution_with_contents(language, sources, metadata, work_max, parsed, &[], pass)
+}
+
+/// Resolves `parsed` as `resolution_from_parsed` does, with the replay content of each
+/// document taken from `contents` at its index. A shared content must hold the source text
+/// beside it, as a captured publication shares its text with the replay.
+fn resolution_with_contents(
+    language: &str,
+    sources: &[(&str, &str)],
+    metadata: &[(&str, &str)],
+    work_max: usize,
+    parsed: &[ParsedSource],
+    contents: &[Option<&std::sync::Arc<String>>],
+    pass: Pass<'_>,
+) -> StaticResolution {
     let language = Language::from_identity_segment(language).expect("fixture language");
     let metadata_paths = metadata
         .iter()
@@ -1890,18 +1905,45 @@ fn resolution_from_parsed(
         .iter()
         .zip(&selected)
         .zip(parsed)
-        .map(|((placed, source), (_, facts))| StaticSource {
+        .enumerate()
+        .map(|(index, ((placed, source), (_, facts)))| StaticSource {
             path: source.path,
             source: source.source,
             facts: source.syntax,
             captured: None,
             replay_facts: Some(facts),
-            replay_content: None,
+            replay_content: contents.get(index).copied().flatten(),
             replay_placement: None,
             placement: &placed.placement,
         })
         .collect::<Vec<_>>();
     pass(semantics.graph(), &documents, &input, work_max)
+}
+
+/// Resolves Rust sources whose replay content is the shared text beside each path, reusing
+/// `previous`, as a captured publication resolves them.
+fn resolve_rust_shared(
+    texts: &[(&str, std::sync::Arc<String>)],
+    parsed: &[ParsedSource],
+    manifest: (&str, &str),
+    previous: Option<&super::StaticReplay>,
+) -> StaticResolution {
+    let sources = texts
+        .iter()
+        .map(|(path, text)| (*path, text.as_str()))
+        .collect::<Vec<_>>();
+    let contents = texts.iter().map(|(_, text)| Some(text)).collect::<Vec<_>>();
+    resolution_with_contents(
+        "rust",
+        &sources,
+        &[manifest],
+        WORK_MAX,
+        parsed,
+        &contents,
+        &|graph, documents, namespace, work_max| {
+            super::resolve_reusing(graph, documents, &[], namespace, work_max, previous)
+        },
+    )
 }
 
 fn calls<'source>(

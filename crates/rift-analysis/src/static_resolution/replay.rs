@@ -297,6 +297,25 @@ impl Source {
             && self.content.matches(document)
     }
 
+    /// Whether `file` differs from the source this was captured from by a body edit
+    /// (`SyntaxFacts::body_edit`) under the same package binding admissions. The earlier
+    /// facts and the earlier shared text must still be held; a digest alone answers no.
+    fn body_edit(&self, file: &File<'_>) -> bool {
+        let SourceContent::Shared(text) = &self.content else {
+            return false;
+        };
+        self.package_binding_admission == file.package_binding_admission
+            && self
+                .facts
+                .upgrade()
+                .zip(text.upgrade())
+                .is_some_and(|(facts, old)| {
+                    facts
+                        .body_edit(&old, file.document.facts, file.document.source)
+                        .is_some()
+                })
+    }
+
     fn matches(&self, file: &File<'_>) -> bool {
         self.same_syntax_and_content(file.document)
             && (file.document.replay_placement.is_some_and(|placement| {
@@ -802,11 +821,19 @@ pub(crate) struct StaticReplay {
     pub(crate) built_rust_namespaces: bool,
     #[cfg(test)]
     pub(super) reused_rust_passes: usize,
+    #[cfg(test)]
+    pub(super) recomputed_rust: usize,
+    #[cfg(test)]
+    pub(super) shifted_rust: usize,
 }
 
 pub(super) struct Replay<'index, 'source> {
     previous: Option<&'index StaticReplay>,
     changed: BTreeSet<&'index str>,
+    /// The changed paths that differ from their previous source by a body edit
+    /// (`SyntaxFacts::body_edit`). They are still in `changed`; they only keep the Rust
+    /// context shared (`StaticReplay::shares_rust_context`).
+    shifted: BTreeSet<&'index str>,
     checks: GraphChecks<'index, 'source>,
     javascript_matches: bool,
     rust_matches: bool,
@@ -825,6 +852,9 @@ pub(super) struct Replay<'index, 'source> {
     recomputed: usize,
     reused_work: usize,
     recomputed_work: usize,
+    /// The largest count of files and graph targets one evaluated file pass recorded,
+    /// before its positive reads are compacted. Bounded by `READS_MAX`.
+    recorded_file_reads_max: usize,
     primary: PrimaryLanguages,
     index: &'index Index<'source>,
     artifacts: Option<&'index StaticReplaySource<'index>>,
@@ -995,6 +1025,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         let mut reused_declarations = 0_usize;
         let mut rust_paths = Vec::new();
         let mut changed = BTreeSet::new();
+        let mut shifted = BTreeSet::new();
         let sources = index
             .files
             .0
@@ -1003,14 +1034,17 @@ impl<'index, 'source> Replay<'index, 'source> {
                 if file.document.facts.language().name == "rust" {
                     rust_paths.push(file.document.path.clone());
                 }
-                let prior = previous
+                let held = previous
                     .and_then(|previous| previous.sources.get(path))
-                    .and_then(Option::as_ref)
-                    .filter(|prior| prior.matches(file));
+                    .and_then(Option::as_ref);
+                let prior = held.filter(|prior| prior.matches(file));
                 let source = if let Some(prior) = prior {
                     Some(Arc::clone(prior))
                 } else {
                     changed.insert(path);
+                    if held.is_some_and(|held| held.body_edit(file)) {
+                        shifted.insert(path);
+                    }
                     Source::of(file).map(Arc::new)
                 };
                 reused_declarations += usize::from(file.reused_declarations);
@@ -1034,7 +1068,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         let javascript_matches =
             previous.is_some_and(|previous| previous.javascript.as_ref() == Some(&javascript));
         let rust_matches = previous.is_some_and(|previous| {
-            previous.shares_rust_context(rust.as_ref(), &rust_paths, &changed)
+            previous.shares_rust_context(rust.as_ref(), &rust_paths, &changed, &shifted)
         });
         let checks = GraphChecks::new(
             index,
@@ -1048,6 +1082,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         Self {
             previous,
             changed,
+            shifted,
             checks,
             javascript_matches,
             rust_matches,
@@ -1078,6 +1113,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             recomputed: 0,
             reused_work: 0,
             recomputed_work: 0,
+            recorded_file_reads_max: 0,
             primary: PrimaryLanguages::default(),
             index,
             artifacts,
@@ -1385,6 +1421,11 @@ impl<'index, 'source> Replay<'index, 'source> {
         self.reused += usize::from(reused);
         self.recomputed += usize::from(!reused);
         if let Some(mut entry) = entry {
+            if !reused {
+                self.recorded_file_reads_max = self
+                    .recorded_file_reads_max
+                    .max(entry.files.len().saturating_add(entry.targets.len()));
+            }
             if let Some(rows) = rows
                 && Entry::anchor_primary(&mut entry, rows)
             {
@@ -1567,7 +1608,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         if let Some(previous) = shared {
             self.current.graph_reads = Arc::clone(&previous.graph_reads);
         } else {
-            self.current.intern_paths();
+            self.current.intern_paths(self.previous);
             self.current.graph_reads = self.proofs.probes.into_ordered();
         }
         // The late Rust passes read the Rust files, the Rust namespaces and graph rows of
@@ -1597,6 +1638,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             reused_rust_returns = rust.returns,
             rust_namespaces_built = self.index.rust_namespaces.get().is_some(),
             recomputed_rust_files = self.rust_recomputed,
+            shifted_rust_files = self.shifted.len(),
             reused_rust_passes = self.reused_rust_passes,
             rust_settled = self.current.rust_settled,
             rust_carried = self.index.rust_carried,
@@ -1605,6 +1647,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             recomputed_files = self.recomputed,
             reused_work = self.reused_work,
             recomputed_work = self.recomputed_work,
+            recorded_file_reads_max = self.recorded_file_reads_max,
             retained_files = self.current.entries.len(),
             reserved_ecmascript_files,
             reserved_ecmascript_bytes,
@@ -1660,6 +1703,10 @@ impl<'index, 'source> Replay<'index, 'source> {
             built_rust_namespaces: self.index.rust_namespaces.get().is_some(),
             #[cfg(test)]
             reused_rust_passes: self.reused_rust_passes,
+            #[cfg(test)]
+            recomputed_rust: self.rust_recomputed,
+            #[cfg(test)]
+            shifted_rust: self.shifted.len(),
             ..self.current
         })
     }
@@ -1901,16 +1948,25 @@ impl StaticReplay {
         );
     }
 
+    /// Whether the Rust namespace lookups, which the passes do not record, answer as they did
+    /// for this publication: the same Rust context and paths, and no Rust path changed but by a
+    /// body edit. A body edit adds, removes or changes no declaration, `use`, macro or scope
+    /// row apart from its position, so no namespace key answers with another declaration. Each
+    /// changed path, shifted or not, stays in `changed`: its own passes run again, and every
+    /// entry that read it is refused through its recorded files, unit claims and graph reads.
     fn shares_rust_context(
         &self,
         context: Option<&RustContext>,
         paths: &[ProjectPath],
         changed: &BTreeSet<&str>,
+        shifted: &BTreeSet<&str>,
     ) -> bool {
         context.is_some()
             && self.rust.as_ref() == context
             && self.rust_paths == paths
-            && !paths.iter().any(|path| changed.contains(path.as_str()))
+            && !paths
+                .iter()
+                .any(|path| changed.contains(path.as_str()) && !shifted.contains(path.as_str()))
     }
 
     /// A full cache already selected the most useful passes from this inventory.
@@ -2015,6 +2071,15 @@ impl StaticReplay {
         self.entries.contains_key(path)
     }
 
+    /// Whether this publication holds the very primary entry `previous` held for `path`.
+    #[cfg(test)]
+    pub(super) fn holds_same_primary(&self, previous: &Self, path: &str) -> bool {
+        self.entries
+            .get(path)
+            .zip(previous.entries.get(path))
+            .is_some_and(|(current, previous)| Arc::ptr_eq(current, previous))
+    }
+
     /// The retained size, the retained size once every held declaration table is already
     /// counted elsewhere, and the number of those tables.
     #[cfg(test)]
@@ -2076,9 +2141,40 @@ impl StaticReplay {
             .saturating_add(standalone)
     }
 
+    /// Shares one path allocation per path across the held entries. The paths of entries
+    /// carried unchanged from `previous` go first, so a carried entry keeps its allocation
+    /// rather than being copied to adopt the path of a recomputed one.
     #[rift_tracing::timed("analysis.static_replay_intern_paths", component = "analysis")]
-    fn intern_paths(&mut self) {
+    fn intern_paths(&mut self, previous: Option<&Self>) {
         let mut paths = BTreeSet::<Arc<str>>::new();
+        if let Some(previous) = previous {
+            let carried = self
+                .entries
+                .iter()
+                .filter(|(path, entry)| {
+                    previous
+                        .entries
+                        .get(*path)
+                        .is_some_and(|old| Arc::ptr_eq(old, entry))
+                })
+                .map(|(_, entry)| entry)
+                .chain(
+                    self.rust_references
+                        .iter()
+                        .filter(|(key, entry)| {
+                            previous
+                                .rust_references
+                                .get(*key)
+                                .is_some_and(|old| Arc::ptr_eq(&old.result, &entry.result))
+                        })
+                        .map(|(_, entry)| &entry.result),
+                );
+            for entry in carried {
+                for path in &entry.files {
+                    paths.insert(Arc::clone(path));
+                }
+            }
+        }
         let rust_entries = self
             .rust_references
             .values_mut()

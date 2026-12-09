@@ -11,9 +11,11 @@ use rift_protocol::read::{
 use crate::markdown::MarkdownFacts;
 use crate::rust::{RustGrammarSyntaxKind, RustSymbolKind};
 
+mod edit_shift;
 mod retained_size;
 mod syntax_element_places;
 
+pub use edit_shift::{EditShift, Mapped};
 pub use syntax_element_places::{SyntaxHolder, SyntaxPlace};
 pub(crate) mod rust_macros;
 
@@ -487,8 +489,63 @@ pub enum SyntaxOrigin {
 /// Captured invocation, direct module items, and optional complete direct token ranges.
 pub type MacroInvocation = (ByteRange, Vec<ByteRange>, Option<Vec<ByteRange>>);
 
-/// Original Rust scope range and optional complete direct child ranges.
-pub type Scope = (ByteRange, Option<Vec<ByteRange>>);
+/// Place of one Rust scope row: the whole file, or the braces of an inline module body.
+///
+/// The file scope carries no range, so an edit elsewhere in the file leaves its row equal.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum ScopeRange {
+    /// The whole source file.
+    File,
+    /// The original braces of an inline module body.
+    Inner(ByteRange),
+}
+
+impl ScopeRange {
+    /// Returns the original byte range of the scope in `source`: the whole text for the file.
+    #[must_use]
+    pub fn resolve(self, source: &str) -> Option<ByteRange> {
+        match self {
+            Self::File => Some(ByteRange {
+                start: 0,
+                end: u64::try_from(source.len()).ok()?,
+            }),
+            Self::Inner(range) => Some(range),
+        }
+    }
+
+    /// Whether `position` lies in the scope. The file holds every position of its source.
+    #[must_use]
+    pub fn contains(self, position: u64) -> bool {
+        match self {
+            Self::File => true,
+            Self::Inner(range) => range.contains(position),
+        }
+    }
+
+    /// Whether the scope encloses `range`. The file encloses every range of its source.
+    #[must_use]
+    pub fn encloses(self, range: ByteRange) -> bool {
+        match self {
+            Self::File => true,
+            Self::Inner(scope) => scope.encloses(range),
+        }
+    }
+
+    /// Whether the scope encloses `other`. Only the file encloses the file.
+    #[must_use]
+    pub fn encloses_scope(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::File, _) => true,
+            (Self::Inner(_), Self::File) => false,
+            (Self::Inner(scope), Self::Inner(range)) => scope.encloses(range),
+        }
+    }
+}
+
+/// Rust scope place and optional complete direct child ranges. Comments are not children.
+pub type Scope = (ScopeRange, Option<Vec<ByteRange>>);
 
 /// Immutable syntax facts and complete named syntax elements shared by documents at different paths.
 ///
@@ -521,6 +578,33 @@ pub struct SyntaxFacts {
     syntax_limits: Option<crate::SyntaxLimits>,
     #[serde(skip)]
     invalid_declarations: InvalidDeclarations,
+    #[serde(skip)]
+    macro_invocation_ranges: MacroInvocationRanges,
+}
+
+/// Every Rust macro invocation range of one facts value's source, answered once and kept.
+///
+/// A clone starts empty, as [`InvalidDeclarations`] does.
+#[derive(Debug, Default)]
+struct MacroInvocationRanges(std::sync::OnceLock<(usize, Option<Arc<[ByteRange]>>)>);
+
+impl Clone for MacroInvocationRanges {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl MacroInvocationRanges {
+    fn retained_bytes(&self) -> usize {
+        self.0
+            .get()
+            .and_then(|(_, ranges)| ranges.as_ref())
+            .map_or(0, |ranges| {
+                ranges
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ByteRange>())
+            })
+    }
 }
 
 /// Parse-error validation of one facts value's declarations, answered once and kept.
@@ -573,6 +657,7 @@ impl PartialEq for SyntaxFacts {
             source_digest,
             syntax_limits,
             invalid_declarations: _,
+            macro_invocation_ranges: _,
         } = self;
         *origin == other.origin
             && *language == other.language
@@ -798,6 +883,7 @@ impl SyntaxDocument {
                 source_digest: None,
                 syntax_limits: None,
                 invalid_declarations: InvalidDeclarations::default(),
+                macro_invocation_ranges: MacroInvocationRanges::default(),
             }),
         }
     }
@@ -854,6 +940,19 @@ impl SyntaxDocument {
 
     pub(crate) fn with_static_facts(mut self, facts: Option<crate::StaticFacts>) -> Self {
         Arc::make_mut(&mut self.facts).static_facts = facts;
+        self
+    }
+
+    /// Keeps the Rust macro invocation ranges the parse that built these facts answered, so
+    /// [`SyntaxFacts::rust_macro_invocation_ranges`] reads them without parsing again.
+    ///
+    /// `ranges` is the answer under no bound; `None` is a refusal.
+    pub(crate) fn with_rust_macro_invocation_ranges(
+        mut self,
+        ranges: Option<Arc<[ByteRange]>>,
+    ) -> Self {
+        Arc::make_mut(&mut self.facts).macro_invocation_ranges =
+            MacroInvocationRanges(std::sync::OnceLock::from((usize::MAX, ranges)));
         self
     }
 
@@ -1232,6 +1331,37 @@ impl SyntaxFacts {
         }
     }
 
+    /// Returns the range of every Rust macro invocation in `source`, nested ones included,
+    /// in source order.
+    ///
+    /// `source` must be the bytes these facts were parsed from. Facts built by a Rust parse
+    /// already hold the answer; other facts parse `source` again on the first call and keep
+    /// that answer, so a pass that runs on every index build reads a held file once. A kept
+    /// list answers every bound; a kept refusal answers every bound up to its own. `None` is a
+    /// refusal: a zero bound, a source over the source bound, a cancelled parse, or more than
+    /// `ranges_max` invocations.
+    #[must_use]
+    pub fn rust_macro_invocation_ranges(
+        &self,
+        source: &str,
+        ranges_max: usize,
+    ) -> Option<Arc<[ByteRange]>> {
+        let capture = || crate::rust::macro_invocation_ranges(source, None, ranges_max);
+        let (captured, ranges) = self
+            .macro_invocation_ranges
+            .0
+            .get_or_init(|| (ranges_max, capture()));
+        match ranges {
+            // A kept list holds every invocation, so the bound applies as a capture under it refuses.
+            Some(ranges) => {
+                (ranges_max != 0 && ranges.len() <= ranges_max).then(|| Arc::clone(ranges))
+            }
+            // A refusal under one bound holds under every smaller bound.
+            None if ranges_max <= *captured => None,
+            None => capture(),
+        }
+    }
+
     /// Whether the provider explained every parser error by a checked TypeScript variance
     /// annotation.
     #[must_use]
@@ -1317,6 +1447,7 @@ impl SyntaxFacts {
             source_digest: Some(parts.source_digest),
             syntax_limits: Some(limits),
             invalid_declarations: InvalidDeclarations::default(),
+            macro_invocation_ranges: MacroInvocationRanges::default(),
         }
     }
 }
@@ -1645,6 +1776,84 @@ mod tests {
         assert!(released.syntax_element_places(|_, _| true).is_empty());
         assert_eq!(
             released.syntax_element_at(ByteRange { start: 0, end: 1 }, SyntaxMatch::Enclosing),
+            None
+        );
+    }
+
+    /// Rust source with invocations at crate level, in blocks and closures, and inside
+    /// inline modules nested in one another.
+    const INVOCATIONS_SOURCE: &str = "outer! { inner!(); }\n\
+        fn body() {\n    let value = vec![format!(\"{}\", 1)];\n    \
+        if value.is_empty() { println!(\"{}\", line!()); }\n    \
+        let check = || assert!(true);\n}\n\
+        mod nested {\n    item!();\n    mod deeper {\n        \
+        fn depth() -> u8 { first!(second!()) }\n    }\n}\n";
+
+    #[test]
+    fn parsed_rust_facts_hold_the_macro_invocation_ranges_of_their_parse() {
+        let path = ProjectPath::new("src/lib.rs").expect("valid path");
+        let document = rust_document(&path, INVOCATIONS_SOURCE);
+        // The parse that built the facts already answered: no read parses again.
+        let (bound, parsed) = document
+            .facts()
+            .macro_invocation_ranges
+            .0
+            .get()
+            .cloned()
+            .expect("a fresh parse keeps the invocation ranges");
+        assert_eq!(bound, usize::MAX);
+        let parsed = parsed.expect("the parse answers every invocation");
+        let texts = parsed
+            .iter()
+            .map(|range| {
+                let start = usize::try_from(range.start).expect("range start");
+                let end = usize::try_from(range.end).expect("range end");
+                &INVOCATIONS_SOURCE[start..end]
+            })
+            .collect::<Vec<_>>();
+        assert!(texts.contains(&"assert!(true)"));
+        assert!(texts.contains(&"item!()"));
+        assert!(texts.contains(&"first!(second!())"));
+
+        let max = SyntaxLimits::DEFAULT.syntax_elements_max();
+        let kept = document
+            .facts()
+            .rust_macro_invocation_ranges("", max)
+            .expect("kept ranges");
+        assert!(Arc::ptr_eq(&kept, &parsed));
+
+        // A copy starts empty and answers through the lazy parse: the answers agree.
+        let copy = document.facts().clone();
+        assert!(copy.macro_invocation_ranges.0.get().is_none());
+        let lazy = copy
+            .rust_macro_invocation_ranges(INVOCATIONS_SOURCE, max)
+            .expect("lazy ranges");
+        assert_eq!(lazy, parsed);
+        let queried = crate::RustQuery::new("(macro_invocation) @invocation")
+            .and_then(|query| query.captures(INVOCATIONS_SOURCE, max))
+            .expect("query captures")
+            .into_iter()
+            .map(|capture| capture.range)
+            .collect::<Vec<_>>();
+        assert_eq!(parsed.as_ref(), queried.as_slice());
+
+        // The bound applies at read, refusing as the lazy call refuses.
+        let count = parsed.len();
+        assert_eq!(
+            document.facts().rust_macro_invocation_ranges("", count - 1),
+            None
+        );
+        assert_eq!(
+            document
+                .facts()
+                .rust_macro_invocation_ranges("", count)
+                .as_deref(),
+            Some(parsed.as_ref())
+        );
+        assert_eq!(document.facts().rust_macro_invocation_ranges("", 0), None);
+        let fresh = document.facts().clone();
+        assert_eq!(
+            fresh.rust_macro_invocation_ranges(INVOCATIONS_SOURCE, count - 1),
             None
         );
     }

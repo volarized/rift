@@ -15,6 +15,7 @@ use super::configuration::Configurations;
 use super::macros::{consume, group, inert_attribute, module_shadows_macros, text_range};
 use super::{Modules, source_identifier};
 
+#[rift_tracing::timed("analysis.rust_prepare_macro_methods", component = "analysis")]
 pub(super) fn retain(
     input: &crate::ModulePlacementInput<'_>,
     files: &[SelectedFile<'_>],

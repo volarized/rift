@@ -33,7 +33,7 @@ pub(super) struct Export {
 #[derive(Debug)]
 pub(super) struct Glob {
     pub(super) range: ByteRange,
-    pub(super) scope: ByteRange,
+    pub(super) scope: rift_syntax::ScopeRange,
 }
 
 #[derive(Debug)]
@@ -177,9 +177,10 @@ impl Imports {
                     .iter()
                     .find(|(_, path)| path.as_slice() == module.as_slice())
                     .and_then(|(symbol, _)| symbol.body_range)
-                    .unwrap_or(crate::analyzer::module::rust_file_scope(
-                        file.document.source,
-                    )?);
+                    .map_or(
+                        rift_syntax::ScopeRange::File,
+                        rift_syntax::ScopeRange::Inner,
+                    );
                 if imported.scope != scope {
                     continue;
                 }

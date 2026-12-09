@@ -209,7 +209,7 @@ fn test_rust_use_paths_stay_inside_their_recorded_scope() {
         rust_uses: vec![StaticRustUse {
             range: ByteRange { start: 2, end: 3 },
             path: vec![ByteRange { start: 0, end: 1 }],
-            scope: ByteRange { start: 2, end: 3 },
+            scope: rift_syntax::ScopeRange::Inner(ByteRange { start: 2, end: 3 }),
             glob: false,
             visibility: None,
         }],
@@ -253,7 +253,7 @@ fn test_rust_use_path_components_share_the_syntax_bound() {
             StaticRustUse {
                 range,
                 path: vec![range; 3],
-                scope: range,
+                scope: rift_syntax::ScopeRange::Inner(range),
                 glob: false,
                 visibility: None,
             };

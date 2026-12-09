@@ -61,16 +61,7 @@ pub(super) fn collect(
         .collect::<Vec<_>>();
     let items = scopes
         .iter()
-        .enumerate()
-        .filter_map(|(index, (scope, children))| {
-            // Captured file scopes start at byte zero; use facts start at the first token.
-            let scope = if index == 0 {
-                module_scope.file_scope()?
-            } else {
-                *scope
-            };
-            Some((scope, children.as_deref()?))
-        })
+        .filter_map(|(scope, children)| Some((*scope, children.as_deref()?)))
         .collect::<BTreeMap<_, _>>();
     let mut glob_modules = BTreeSet::new();
     for imported in facts.rust_uses() {

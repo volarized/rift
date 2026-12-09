@@ -454,7 +454,7 @@ pub(super) fn prepare(
 fn glob_scope(
     symbol: &SyntaxSymbol,
     elements: &[SyntaxElement],
-    glob_scopes: &BTreeSet<ByteRange>,
+    glob_scopes: &BTreeSet<crate::document::ScopeRange>,
 ) -> bool {
     let Some(index) = elements
         .partition_point(|element| element.range.start <= symbol.item_range.start)
@@ -469,7 +469,10 @@ fn glob_scope(
             current = element.parent.and_then(|parent| elements.get(parent));
             continue;
         }
-        if glob_scopes.contains(&element.range) {
+        if K::SourceFile.matches(element.kind) {
+            return glob_scopes.contains(&crate::document::ScopeRange::File);
+        }
+        if glob_scopes.contains(&crate::document::ScopeRange::Inner(element.range)) {
             return true;
         }
         if K::SourceFile.matches(element.kind)
@@ -509,13 +512,19 @@ fn opaque_macro_scopes(
         return None;
     }
     // Module loading changes only the textual macro scope, whose calls are hazards above.
-    hazards.extend(
-        facts
-            .rust_macro_barriers()
-            .iter()
-            .filter(|barrier| barrier.expands)
-            .map(|barrier| barrier.scope),
-    );
+    // An expanding item at file level has no enclosing callable.
+    for barrier in facts
+        .rust_macro_barriers()
+        .iter()
+        .filter(|barrier| barrier.expands)
+    {
+        match barrier.scope {
+            crate::document::ScopeRange::File => return None,
+            crate::document::ScopeRange::Inner(range) => {
+                hazards.insert(range);
+            }
+        }
+    }
     if hazards.is_empty() {
         return Some(Vec::new());
     }

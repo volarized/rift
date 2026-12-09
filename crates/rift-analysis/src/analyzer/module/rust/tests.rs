@@ -5430,6 +5430,8 @@ fn rust_captured_predicate_keeps_scope_after_a_checked_ordinary_sibling_glob() {
         "{GUARDED_CHILD} macro_rules! select {{ ($($rest:tt)*) => {{}} }} pub(crate) use select;"
     );
     let opaque = format!("{GUARDED_CHILD} unknown! {{}}");
+    // The glob target is charged by its tokens, so a trailing comment changes no charge.
+    let commented = format!("{GUARDED_CHILD}\n// {}\n", "trailing ".repeat(64));
     let ambiguous = "pub mod chosen; pub mod chosen; pub use self::chosen::*;";
     for (label, prefix, child, expected) in [
         (
@@ -5492,6 +5494,12 @@ fn rust_captured_predicate_keeps_scope_after_a_checked_ordinary_sibling_glob() {
             "pub mod chosen; pub use self::chosen::*;",
             opaque.as_str(),
             false,
+        ),
+        (
+            "commented child",
+            "pub mod chosen; pub use self::chosen::*;",
+            commented.as_str(),
+            true,
         ),
     ] {
         let branch = format!("{prefix} {next}");

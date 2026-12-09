@@ -153,7 +153,10 @@ impl<'source> Namespaces<'source> {
         self.module(file, position, work)?;
         let rank = |definition: &StaticRustMacroDefinition| {
             (
-                Reverse(definition.scope.end - definition.scope.start),
+                Reverse(match definition.scope {
+                    rift_syntax::ScopeRange::File => u64::MAX,
+                    rift_syntax::ScopeRange::Inner(scope) => scope.end - scope.start,
+                }),
                 definition.item.end,
             )
         };

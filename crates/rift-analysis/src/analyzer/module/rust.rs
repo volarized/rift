@@ -1,6 +1,7 @@
 //! Rust library namespaces established by captured Cargo metadata.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use rift_core::{FileDigest, ProjectPath};
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
@@ -79,59 +80,36 @@ pub(super) fn prepare(
     };
     let originals = original_sources(input);
     let configurations = configuration::Configurations::new(input);
-    let Some((mut assigned, mut pending, root, crate_preludes, mut walks)) =
+    let Some((assigned, pending, root, crate_preludes, walks)) =
         library_roots_pending(input, &inventory, &configurations)
     else {
         return super::PreparedModule::default();
     };
-    let mut routes = shared::Routes::default();
-    let mut files = FileProducts::default();
-    let mut declaring = BTreeMap::<String, Vec<(String, Declaring)>>::new();
-    while let Some((path, namespace, directory, scope, library)) = pending.pop_front() {
-        let Some(file) = original_file(&inventory, &originals, &path) else {
-            walks.open(&path);
-            continue;
-        };
-        let mut admitted = std::collections::BTreeSet::new();
-        let (mut exports, mut conditioned) = (Vec::new(), Vec::new());
-        let configuration = configurations.file(path.as_str());
-        let mut ordinary =
-            module_children(file, &directory, &inventory, input.syntax(), &configuration);
-        retain_selected_module_routes(file, &configuration, &mut ordinary);
-        let statics = thread_locals::collect(file, &configuration, &scope, library, input.syntax());
-        let textual = scope.prelude_macros();
-        let (children, defined) = macros::children(
-            file,
-            &directory,
-            &inventory,
-            &originals,
-            (scope, &mut admitted, &mut exports, &mut conditioned),
-            input.syntax(),
-            (library, &ordinary, &configurations),
-        );
-        routes.record(file, &namespace, &ordinary, &children);
-        let prelude = file_prelude(&crate_preludes, &namespace, textual, defined);
-        walks.record(&path, file, (&ordinary, &admitted, &children));
-        files.request(&namespace, exports);
-        record_module_declarations(&mut declaring, &path, ordinary, conditioned, &configuration);
-        retain_file_declarations(
-            (input, file, &namespace, (&admitted, prelude)),
-            statics,
-            &configuration,
-            &mut files,
-        );
-        if !queue_module_children(
-            input.namespace(),
-            file.syntax.language(),
-            &namespace,
-            library,
-            children,
-            (&mut assigned, &mut routes),
-            &mut pending,
-        ) {
-            return super::PreparedModule::default();
-        }
+    let mut walk = ModuleWalk {
+        assigned,
+        pending,
+        walks,
+        routes: shared::Routes::default(),
+        files: FileProducts::default(),
+        declaring: BTreeMap::new(),
+    };
+    if !walk.run(
+        input,
+        &inventory,
+        &originals,
+        &configurations,
+        &crate_preludes,
+    ) {
+        return super::PreparedModule::default();
     }
+    let ModuleWalk {
+        assigned,
+        mut walks,
+        routes,
+        mut files,
+        declaring,
+        ..
+    } = walk;
     let admitted = module_admission(&configurations, &inventory, &declaring, assigned.len());
     let Some(shared_rust_modules) = routes.projections(
         input,
@@ -173,6 +151,162 @@ pub(super) fn prepare(
     );
     retain_root_anchor(input, root, &inventory, &assigned, &mut prepared);
     prepared
+}
+
+/// The module walk over every selected library root and what it accumulates.
+struct ModuleWalk {
+    /// The crate namespace of each file a walk reached.
+    assigned: BTreeMap<String, Vec<String>>,
+    pending: Pending,
+    walks: PackageWalks,
+    routes: shared::Routes,
+    files: FileProducts,
+    declaring: BTreeMap<String, Vec<(String, Declaring)>>,
+}
+
+impl ModuleWalk {
+    /// Walks the module tree of each queued root in queue order. Answers `false` when a
+    /// child module has no valid name, which refuses the whole inventory.
+    #[rift_tracing::timed("analysis.rust_prepare_walk", component = "analysis")]
+    fn run(
+        &mut self,
+        input: &ModulePlacementInput<'_>,
+        inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
+        originals: &BTreeMap<&str, &str>,
+        configurations: &configuration::Configurations<'_>,
+        crate_preludes: &BTreeMap<String, rift_syntax::RustPreludeMacros>,
+    ) -> bool {
+        let mut steps = WalkSteps::default();
+        while let Some((path, namespace, directory, scope, library)) = self.pending.pop_front() {
+            let original = WalkSteps::time(&mut steps.original_file, || {
+                original_file(inventory, originals, &path)
+            });
+            let Some(file) = original else {
+                self.walks.open(&path);
+                continue;
+            };
+            let mut admitted = std::collections::BTreeSet::new();
+            let (mut exports, mut conditioned) = (Vec::new(), Vec::new());
+            let configuration = WalkSteps::time(&mut steps.configuration, || {
+                configurations.file(path.as_str())
+            });
+            steps.files += 1;
+            let ordinary = WalkSteps::time(&mut steps.module_children, || {
+                let mut ordinary =
+                    module_children(file, &directory, inventory, input.syntax(), &configuration);
+                retain_selected_module_routes(file, &configuration, &mut ordinary);
+                ordinary
+            });
+            let statics = WalkSteps::time(&mut steps.thread_locals, || {
+                thread_locals::collect(file, &configuration, &scope, library, input.syntax())
+            });
+            let textual = WalkSteps::time(&mut steps.prelude_macros, || scope.prelude_macros());
+            let (children, defined) = WalkSteps::time(&mut steps.macro_children, || {
+                macros::children(
+                    file,
+                    &directory,
+                    inventory,
+                    originals,
+                    (scope, &mut admitted, &mut exports, &mut conditioned),
+                    input.syntax(),
+                    (library, &ordinary, configurations),
+                )
+            });
+            WalkSteps::time(&mut steps.routes, || {
+                self.routes.record(file, &namespace, &ordinary, &children);
+            });
+            let prelude = file_prelude(crate_preludes, &namespace, textual, defined);
+            WalkSteps::time(&mut steps.traversal, || {
+                self.walks
+                    .record(&path, file, (&ordinary, &admitted, &children));
+            });
+            WalkSteps::time(&mut steps.requests, || {
+                self.files.request(&namespace, exports);
+            });
+            WalkSteps::time(&mut steps.module_declarations, || {
+                record_module_declarations(
+                    &mut self.declaring,
+                    &path,
+                    ordinary,
+                    conditioned,
+                    &configuration,
+                );
+            });
+            WalkSteps::time(&mut steps.declarations, || {
+                retain_file_declarations(
+                    (input, file, &namespace, (&admitted, prelude)),
+                    statics,
+                    &configuration,
+                    &mut self.files,
+                );
+            });
+            let queued = WalkSteps::time(&mut steps.queue, || {
+                queue_module_children(
+                    input.namespace(),
+                    file.syntax.language(),
+                    &namespace,
+                    library,
+                    children,
+                    (&mut self.assigned, &mut self.routes),
+                    &mut self.pending,
+                )
+            });
+            if !queued {
+                return false;
+            }
+        }
+        steps.report();
+        true
+    }
+}
+
+/// Time the module walk spent in each step it runs per file, summed over its files.
+#[derive(Default)]
+struct WalkSteps {
+    files: usize,
+    module_children: Duration,
+    thread_locals: Duration,
+    macro_children: Duration,
+    declarations: Duration,
+    original_file: Duration,
+    configuration: Duration,
+    prelude_macros: Duration,
+    routes: Duration,
+    traversal: Duration,
+    requests: Duration,
+    module_declarations: Duration,
+    queue: Duration,
+}
+
+impl WalkSteps {
+    fn time<R>(total: &mut Duration, step: impl FnOnce() -> R) -> R {
+        let started = Instant::now();
+        let result = step();
+        *total = total.saturating_add(started.elapsed());
+        result
+    }
+
+    fn report(&self) {
+        let micros = |step: Duration| u64::try_from(step.as_micros()).unwrap_or(u64::MAX);
+        rift_tracing::info!(
+            component = "analysis",
+            operation = "analysis.rust_prepare_walk",
+            files = self.files,
+            module_children_us = micros(self.module_children),
+            thread_locals_us = micros(self.thread_locals),
+            macro_children_us = micros(self.macro_children),
+            declarations_us = micros(self.declarations),
+            original_file_us = micros(self.original_file),
+            configuration_us = micros(self.configuration),
+            prelude_macros_us = micros(self.prelude_macros),
+            routes_us = micros(self.routes),
+            traversal_us = micros(self.traversal),
+            requests_us = micros(self.requests),
+            module_declarations_us = micros(self.module_declarations),
+            queue_us = micros(self.queue),
+            "Walked the Rust module trees"
+        );
+    }
 }
 
 /// The crate of each file one library namespace reaches: the first component of its
@@ -334,6 +468,7 @@ fn retain_selected_module_routes(
     children.retain(|(_, _, item)| !inactive.contains(item));
 }
 
+#[rift_tracing::timed("analysis.rust_prepare_implementations", component = "analysis")]
 fn place_implementations(
     input: &ModulePlacementInput<'_>,
     selected: &[super::SelectedFile<'_>],
@@ -440,6 +575,7 @@ fn retain_root_anchor(
 /// a file reached only through inactive items is not; anything else unknown stays unknown.
 /// Files no ordinary `mod` item or conditional item chain declares (crate roots, other
 /// macro-produced modules) keep the admission of their own items.
+#[rift_tracing::timed("analysis.rust_prepare_admission", component = "analysis")]
 fn module_admission(
     configurations: &configuration::Configurations<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
@@ -531,13 +667,9 @@ fn module_traversal_is_closed(
     }
     // Retained invocations cover crate-level items only. Check nested invocations too:
     // include! and unexpanded macros can introduce modules in any library scope.
-    rift_syntax::RustQuery::new("(macro_invocation) @invocation")
-        .and_then(|query| query.captures(file.source, limits.syntax_elements_max()))
-        .is_ok_and(|invocations| {
-            invocations
-                .iter()
-                .all(|invocation| admitted.contains(&invocation.range))
-        })
+    file.syntax
+        .rust_macro_invocation_ranges(file.source, limits.syntax_elements_max())
+        .is_some_and(|invocations| invocations.iter().all(|range| admitted.contains(range)))
 }
 
 /// The Cargo packages of a workspace and whether each one's library walk is closed.
@@ -1141,7 +1273,17 @@ fn shadowed_scopes(
         .into_iter()
         .flat_map(rift_syntax::StaticFacts::rust_macro_barriers)
         .filter(|barrier| !barrier.expands && barrier.prelude.intersects(prelude));
-    rift_syntax::RustReplacedScopes::new(barriers.map(|barrier| (barrier.scope, barrier.block)))
+    // The file scope encloses every range of the file.
+    rift_syntax::RustReplacedScopes::new(barriers.map(|barrier| {
+        let scope = match barrier.scope {
+            rift_syntax::ScopeRange::File => rift_syntax::ByteRange {
+                start: 0,
+                end: u64::MAX,
+            },
+            rift_syntax::ScopeRange::Inner(range) => range,
+        };
+        (scope, barrier.block)
+    }))
 }
 
 /// Whether one of the sorted disjoint `scopes` encloses `range`.
@@ -1591,6 +1733,7 @@ struct CargoLibrary {
 }
 
 // Resolves only original public bindings against this inventory's admitted declarations.
+#[rift_tracing::timed("analysis.rust_prepare_exports", component = "analysis")]
 fn local_exports(
     input: &ModulePlacementInput<'_>,
     selected: &[super::SelectedFile<'_>],
