@@ -4,7 +4,12 @@ use std::fmt::Write as _;
 
 use rift_core::ProjectPath;
 
-use super::{WORK_MAX, parse_sources, resolve_replayed};
+use std::sync::Arc;
+
+use super::{
+    ParsedSource, WORK_MAX, calls, parse_sources, resolution_from_parsed, resolve_replayed,
+    resolve_rust_shared, resolve_unshared,
+};
 
 /// The ECMAScript tier keeps at most this many charged bytes.
 const TIER_BYTES_MAX: usize = 8 * 1024 * 1024;
@@ -103,4 +108,87 @@ fn the_ecmascript_tier_releases_its_weakest_passes_at_its_byte_bound() {
         let held = if kept.len() > fills { added } else { 0 };
         assert_eq!(bytes, fills * unit + held, "{fill} then {newcomer}");
     }
+}
+
+#[test]
+fn a_body_edit_recomputes_the_file_and_its_readers_only() {
+    const MANIFEST: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = 'shift'\nversion = '0.1.0'\n",
+    );
+    // Each module file reads its `mod` declaration in the crate root, so the edited file is
+    // a leaf module rather than the root.
+    const ROOT: &str = "mod edited;\nmod other;\nmod reader;\n";
+    const EDITED: &str = "pub fn first() -> u8 {\n    1\n}\n\npub fn second() -> u8 {\n    2\n}\n";
+    // Reads `second`, which lies below the edit, so its position moves.
+    const READER: &str = "pub fn read() -> u8 {\n    crate::edited::second()\n}\n";
+    // Reads nothing of the edited file.
+    const OTHER: &str =
+        "fn helper() -> u8 {\n    3\n}\n\npub fn alone() -> u8 {\n    helper()\n}\n";
+    const PATHS: [&str; 4] = [
+        "src/lib.rs",
+        "src/edited.rs",
+        "src/reader.rs",
+        "src/other.rs",
+    ];
+    fn sources<'text>(texts: &'text [(&str, Arc<String>)]) -> Vec<(&'text str, &'text str)> {
+        texts
+            .iter()
+            .map(|(path, text)| (*path, text.as_str()))
+            .collect()
+    }
+    let texts = |edited: &Arc<String>, rest: &[Arc<String>; 3]| {
+        [
+            (PATHS[0], Arc::clone(&rest[0])),
+            (PATHS[1], Arc::clone(edited)),
+            (PATHS[2], Arc::clone(&rest[1])),
+            (PATHS[3], Arc::clone(&rest[2])),
+        ]
+    };
+    // Every file but the edited one keeps its text and facts; the edited one gains a call.
+    let rest = [ROOT, READER, OTHER].map(|text| Arc::new(text.to_owned()));
+    let library = Arc::new(EDITED.to_owned());
+    let edited = Arc::new(EDITED.replacen("    1\n", "    second();\n    1\n", 1));
+    let before = texts(&library, &rest);
+    let after = texts(&edited, &rest);
+    let parsed_before: Vec<ParsedSource> = parse_sources(&sources(&before));
+    let mut parsed_after = parsed_before.clone();
+    parsed_after[1] = parse_sources(&sources(&after[1..2])).remove(0);
+
+    // The earlier publication stays held while the next one builds, as the server holds it.
+    let first = resolve_rust_shared(&before, &parsed_before, MANIFEST, None);
+    let held = first.replay.as_deref().expect("retained Rust passes");
+    for path in [PATHS[0], PATHS[2], PATHS[3]] {
+        assert!(held.holds_primary(path), "{path}");
+    }
+
+    let mut warm = resolve_rust_shared(&after, &parsed_after, MANIFEST, Some(held));
+    let cold = resolution_from_parsed(
+        "rust",
+        &sources(&after),
+        &[MANIFEST],
+        WORK_MAX,
+        &parsed_after,
+        &resolve_unshared,
+    );
+    let replay = warm.replay.take().expect("retained Rust passes");
+    assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+    let reads_edited = calls(&cold, PATHS[2]).any(|occurrence| {
+        occurrence
+            .target_binding
+            .as_ref()
+            .is_some_and(|binding| binding.unit().key().as_str() == PATHS[1])
+    });
+    assert!(reads_edited, "the reader calls into the edited file");
+
+    // The edited file and its reader run again; the root and the other file are replayed.
+    let counts = (
+        replay.shifted_rust,
+        replay.recomputed_rust,
+        replay.reused_rust,
+    );
+    assert_eq!(counts, (1, 2, 2), "(shifted, recomputed, reused)");
+    assert!(replay.holds_same_primary(held, PATHS[0]));
+    assert!(replay.holds_same_primary(held, PATHS[3]));
+    assert!(!replay.holds_same_primary(held, PATHS[2]));
 }
