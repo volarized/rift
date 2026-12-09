@@ -79,59 +79,36 @@ pub(super) fn prepare(
     };
     let originals = original_sources(input);
     let configurations = configuration::Configurations::new(input);
-    let Some((mut assigned, mut pending, root, crate_preludes, mut walks)) =
+    let Some((assigned, pending, root, crate_preludes, walks)) =
         library_roots_pending(input, &inventory, &configurations)
     else {
         return super::PreparedModule::default();
     };
-    let mut routes = shared::Routes::default();
-    let mut files = FileProducts::default();
-    let mut declaring = BTreeMap::<String, Vec<(String, Declaring)>>::new();
-    while let Some((path, namespace, directory, scope, library)) = pending.pop_front() {
-        let Some(file) = original_file(&inventory, &originals, &path) else {
-            walks.open(&path);
-            continue;
-        };
-        let mut admitted = std::collections::BTreeSet::new();
-        let (mut exports, mut conditioned) = (Vec::new(), Vec::new());
-        let configuration = configurations.file(path.as_str());
-        let mut ordinary =
-            module_children(file, &directory, &inventory, input.syntax(), &configuration);
-        retain_selected_module_routes(file, &configuration, &mut ordinary);
-        let statics = thread_locals::collect(file, &configuration, &scope, library, input.syntax());
-        let textual = scope.prelude_macros();
-        let (children, defined) = macros::children(
-            file,
-            &directory,
-            &inventory,
-            &originals,
-            (scope, &mut admitted, &mut exports, &mut conditioned),
-            input.syntax(),
-            (library, &ordinary, &configurations),
-        );
-        routes.record(file, &namespace, &ordinary, &children);
-        let prelude = file_prelude(&crate_preludes, &namespace, textual, defined);
-        walks.record(&path, file, (&ordinary, &admitted, &children));
-        files.request(&namespace, exports);
-        record_module_declarations(&mut declaring, &path, ordinary, conditioned, &configuration);
-        retain_file_declarations(
-            (input, file, &namespace, (&admitted, prelude)),
-            statics,
-            &configuration,
-            &mut files,
-        );
-        if !queue_module_children(
-            input.namespace(),
-            file.syntax.language(),
-            &namespace,
-            library,
-            children,
-            (&mut assigned, &mut routes),
-            &mut pending,
-        ) {
-            return super::PreparedModule::default();
-        }
+    let mut walk = ModuleWalk {
+        assigned,
+        pending,
+        walks,
+        routes: shared::Routes::default(),
+        files: FileProducts::default(),
+        declaring: BTreeMap::new(),
+    };
+    if !walk.run(
+        input,
+        &inventory,
+        &originals,
+        &configurations,
+        &crate_preludes,
+    ) {
+        return super::PreparedModule::default();
     }
+    let ModuleWalk {
+        assigned,
+        mut walks,
+        routes,
+        mut files,
+        declaring,
+        ..
+    } = walk;
     let admitted = module_admission(&configurations, &inventory, &declaring, assigned.len());
     let Some(shared_rust_modules) = routes.projections(
         input,
@@ -173,6 +150,86 @@ pub(super) fn prepare(
     );
     retain_root_anchor(input, root, &inventory, &assigned, &mut prepared);
     prepared
+}
+
+/// The module walk over every selected library root and what it accumulates.
+struct ModuleWalk {
+    /// The crate namespace of each file a walk reached.
+    assigned: BTreeMap<String, Vec<String>>,
+    pending: Pending,
+    walks: PackageWalks,
+    routes: shared::Routes,
+    files: FileProducts,
+    declaring: BTreeMap<String, Vec<(String, Declaring)>>,
+}
+
+impl ModuleWalk {
+    /// Walks the module tree of each queued root in queue order. Answers `false` when a
+    /// child module has no valid name, which refuses the whole inventory.
+    #[rift_tracing::timed("analysis.rust_prepare_walk", component = "analysis")]
+    fn run(
+        &mut self,
+        input: &ModulePlacementInput<'_>,
+        inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
+        originals: &BTreeMap<&str, &str>,
+        configurations: &configuration::Configurations<'_>,
+        crate_preludes: &BTreeMap<String, rift_syntax::RustPreludeMacros>,
+    ) -> bool {
+        while let Some((path, namespace, directory, scope, library)) = self.pending.pop_front() {
+            let Some(file) = original_file(inventory, originals, &path) else {
+                self.walks.open(&path);
+                continue;
+            };
+            let mut admitted = std::collections::BTreeSet::new();
+            let (mut exports, mut conditioned) = (Vec::new(), Vec::new());
+            let configuration = configurations.file(path.as_str());
+            let mut ordinary =
+                module_children(file, &directory, inventory, input.syntax(), &configuration);
+            retain_selected_module_routes(file, &configuration, &mut ordinary);
+            let statics =
+                thread_locals::collect(file, &configuration, &scope, library, input.syntax());
+            let textual = scope.prelude_macros();
+            let (children, defined) = macros::children(
+                file,
+                &directory,
+                inventory,
+                originals,
+                (scope, &mut admitted, &mut exports, &mut conditioned),
+                input.syntax(),
+                (library, &ordinary, configurations),
+            );
+            self.routes.record(file, &namespace, &ordinary, &children);
+            let prelude = file_prelude(crate_preludes, &namespace, textual, defined);
+            self.walks
+                .record(&path, file, (&ordinary, &admitted, &children));
+            self.files.request(&namespace, exports);
+            record_module_declarations(
+                &mut self.declaring,
+                &path,
+                ordinary,
+                conditioned,
+                &configuration,
+            );
+            retain_file_declarations(
+                (input, file, &namespace, (&admitted, prelude)),
+                statics,
+                &configuration,
+                &mut self.files,
+            );
+            if !queue_module_children(
+                input.namespace(),
+                file.syntax.language(),
+                &namespace,
+                library,
+                children,
+                (&mut self.assigned, &mut self.routes),
+                &mut self.pending,
+            ) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// The crate of each file one library namespace reaches: the first component of its
