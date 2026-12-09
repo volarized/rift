@@ -191,6 +191,11 @@ async fn decode_response(
     ) {
         return Ok(StreamableHttpPostResponse::Accepted);
     }
+    if status == reqwest::StatusCode::CONFLICT
+        && let Some(refusal) = crate::http::WorkspaceRefusal::named_by(response.headers())
+    {
+        return Err(refused(refusal.remedy()));
+    }
     if status == reqwest::StatusCode::NOT_FOUND && session_attached {
         if matches!(
             message,

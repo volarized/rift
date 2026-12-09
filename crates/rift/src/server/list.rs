@@ -213,7 +213,10 @@ async fn listed(path: PathBuf, pid: u32, deadline: Instant) -> Option<ListedServ
         })
     });
     let (status, disk) = tokio::join!(
-        tokio::time::timeout_at(deadline.into(), rift_mcp::request_status(&lock)),
+        tokio::time::timeout_at(
+            deadline.into(),
+            rift_mcp::request_status(&lock, &registration.root)
+        ),
         disk,
     );
     let status = status.ok().flatten();

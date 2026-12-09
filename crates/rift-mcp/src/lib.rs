@@ -15,6 +15,7 @@ pub mod logs;
 mod metrics;
 mod output;
 mod parameters;
+mod peers;
 mod proxy;
 pub mod repository;
 mod repository_http;
@@ -38,6 +39,7 @@ pub use election::{
     validate_workspace_lock,
 };
 pub use failure::{McpErrorExt, McpErrorFailExt, McpFailure};
+pub use http::WorkspaceRefusal;
 pub use http::{
     DeferredDatabaseShutdown, HttpServer, STOP_REQUEST_TIMEOUT, StopRequestFailure, TokenCheck,
     request_status, request_stop, serve_http, stop_stage,

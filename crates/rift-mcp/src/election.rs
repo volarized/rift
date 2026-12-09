@@ -1,6 +1,12 @@
-//! Election and lock-file plumbing for one workspace's rift server.
+//! Election and lock-file plumbing for one rift server.
 //!
-//! Two files under `<root>/.rift` carry the election. `server.lock` is a
+//! One server serves every worktree of a Git repository, and its election lives under
+//! `<common git directory>/.rift`. A folder outside Git has its own server, whose election
+//! lives under `<root>/.rift`. [`crate::repository::serving_state_directory`] selects the
+//! folder. Inside a repository, the server also holds each served worktree's own
+//! `<root>/.rift/server.lock`, the lease on that worktree's databases.
+//!
+//! Two files under the state directory carry the election. `server.lock` is a
 //! zero-byte file the serving process holds an exclusive advisory lock on
 //! for its whole life; `server.json` is the published [`ServerLock`]
 //! document, always written through a temp file and an atomic rename so a
@@ -18,7 +24,6 @@ use std::time::Duration;
 use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_error::{ErrorContext, RiftError, causes, errors};
 use rift_index::WorkspaceIndexLimits;
-use rift_protocol::configuration::ServerConfiguration;
 use rift_protocol::lock::{
     SERVER_LOCK_FILE_NAME, ServerLock, ServerLockViolation, ServerRegistration,
 };
@@ -30,7 +35,7 @@ use crate::http::serve_http;
 use crate::http::{DeferredDatabaseShutdown, HttpServer, TokenCheck, serve_repository_http};
 use crate::identity::BuildCheckout;
 use crate::metrics::SCOPE;
-use crate::repository::repository_election_directory;
+use crate::repository::{RepositoryServing, serving_state_directory};
 use crate::storage::WorkspaceStorage;
 
 /// The zero-byte election file's name under the `.rift` state directory.
@@ -80,7 +85,8 @@ fn election_document_invalid(violation: &ServerLockViolation) -> RiftError {
     builder.error()
 }
 
-/// Claims the workspace's election for this process.
+/// Claims the election under `<root>/.rift` for this process: the serving election of a
+/// folder outside Git, and inside a repository the lease on one worktree's databases.
 ///
 /// Creates the `.rift` state directory when absent, opens or creates the
 /// election file, and takes its exclusive advisory lock without blocking.
@@ -478,7 +484,7 @@ enum ElectionState {
 /// records through [`rift_tracing::lock`] into `lock.held.duration`.
 #[must_use]
 pub fn probe(root: &Path) -> ServerPresence {
-    let state = root.join(RIFT_STATE_DIRECTORY);
+    let state = serving_state_directory(root);
     if let Ok(lock) = published_document_in(&state)
         && validate_workspace_lock(
             root,
@@ -609,10 +615,10 @@ pub fn probe_registered_server(registration: &ServerRegistration) -> RegisteredS
     }
 }
 
-/// One probe of the workspace at `root`, with the reads that decided it.
+/// One probe of the server that serves `root`, with the reads that decided it.
 #[must_use]
 pub(crate) fn observe(root: &Path) -> ElectionObservation {
-    observe_state_directory(&root.join(RIFT_STATE_DIRECTORY))
+    observe_state_directory(&serving_state_directory(root))
 }
 
 /// One probe of an election whose files live in `state_directory`, with the
@@ -750,10 +756,11 @@ fn port_answers(port: u16) -> bool {
     TcpStream::connect_timeout(&address, PRESENCE_CONNECT_TIMEOUT).is_ok()
 }
 
-/// The workspace's lock document path, `.rift/server.json` below `root`.
+/// The lock document path of the server that serves `root`: `server.json` in the state
+/// directory [`serving_state_directory`] selects.
 #[must_use]
 pub fn document_path(root: &Path) -> PathBuf {
-    document_path_in(&root.join(RIFT_STATE_DIRECTORY))
+    document_path_in(&serving_state_directory(root))
 }
 
 /// The lock document in an explicit `.rift` state directory.
@@ -1088,46 +1095,28 @@ pub async fn serve_elected_with_storage_for_owner(
     .await
 }
 
-/// Serves repository workspaces under one repository election.
+/// Serves every worktree of one repository under the repository's election.
+///
+/// The election lives in the state directory under `serving.common_directory`. The
+/// process serves under the `[server]` table of `serving`.
+///
+/// # Errors
+///
+/// Returns a registered error when another process holds the election or the claim,
+/// transport, or publish operation fails.
 #[doc(hidden)]
 pub async fn serve_repository_elected(
-    authority_root: &Path,
-    common_directory: &Path,
-    server_configuration: ServerConfiguration,
+    serving: RepositoryServing,
     shutdown: CancellationToken,
     limits: WorkspaceIndexLimits,
     check: TokenCheck,
     checkout: BuildCheckout,
 ) -> Result<ElectedServer, RiftError> {
-    let identity = crate::identity::product_identity(checkout)
-        .await
-        .map_err(|source| {
-            errors::mcp::election_storage_failed()
-                .operation("read product identity")
-                .path(common_directory)
-                .source(source)
-                .error()
-        })?;
-    let state_directory =
-        repository_election_directory(common_directory, &identity).map_err(|error| {
-            errors::mcp::election_storage_failed()
-                .operation("select repository election")
-                .path(common_directory)
-                .source(io::Error::other(error))
-                .error()
-        })?;
+    let state_directory = serving.common_directory.join(RIFT_STATE_DIRECTORY);
     let guard = Arc::new(claim_state_directory(&state_directory)?);
     let serving_stop = shutdown.child_token();
-    let server = serve_repository_http(
-        authority_root,
-        common_directory,
-        server_configuration,
-        serving_stop.clone(),
-        limits,
-        check,
-        checkout,
-    )
-    .await?;
+    let server =
+        serve_repository_http(serving, serving_stop.clone(), limits, check, checkout).await?;
     let document = served_document(
         server.port(),
         server.token(),

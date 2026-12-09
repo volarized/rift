@@ -65,6 +65,15 @@ running server reads `indexing` only while a `rift index sync` process holds its
 
 ## rift server
 
+A Git repository has one server, and it serves every worktree of the repository. `rift server
+start`, `stop`, `restart`, and `status` in any worktree act on that server. A folder outside Git
+has a server of its own.
+
+On Windows, run `rift server stop` before `git worktree remove` for a worktree the server
+serves. Windows does not delete the worktree's `.rift/metrics` database while the server holds
+it open. A worktree with no request for the `[server] idle_timeout` span is released, and Git
+then removes it without a stop.
+
 ### rift server start
 
 <CliCommand path="server start" />
@@ -81,6 +90,7 @@ running server reads `indexing` only while a `rift index sync` process holds its
 
 Each server writes its registration under `~/.rift/servers/` when it starts.
 `rift server list` reads that folder and shows the registered servers that still serve.
+A repository's server has one row, and its path names the repository's main worktree.
 
 <CliCommand path="server list" />
 

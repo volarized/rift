@@ -128,6 +128,36 @@ def require(condition: bool, detail: str) -> None:
         raise AssertionError(detail)
 
 
+def git_directories(root: Path) -> tuple[Path, Path] | None:
+    """The administrative and common Git directories of the checkout at `root`."""
+    git = root / ".git"
+    if git.is_file():
+        line = git.read_text(encoding="utf-8").strip()
+        require(line.startswith("gitdir: "), f"invalid worktree pointer: {git}")
+        git = (root / line.removeprefix("gitdir: ")).resolve(strict=True)
+    elif not git.is_dir():
+        return None
+    pointer = git / "commondir"
+    common = (
+        (git / pointer.read_text(encoding="utf-8").strip()).resolve(strict=True)
+        if pointer.exists()
+        else git
+    )
+    return git, common
+
+
+def server_document(root: Path) -> Path:
+    """The document the server that serves `root` publishes its port and pid in.
+
+    One server serves every worktree of a Git repository and keeps its election in
+    the `.rift` folder of the common Git directory; an unversioned workspace keeps
+    its own below `.rift`.
+    """
+    directories = git_directories(root)
+    state = root if directories is None else directories[1]
+    return state / ".rift" / "server.json"
+
+
 def outside_workspace(path: Path, root: Path) -> None:
     """Reject output beneath the canonical served root, including symlinks."""
     require(
@@ -915,7 +945,7 @@ class Server:
         require(self._reader is None, "server has already been started")
         self.started_at = utc_now()
         require(
-            not (self.root / ".rift" / "server.json").exists(),
+            not server_document(self.root).exists(),
             "workspace already has a server document; use a disposable workspace",
         )
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1116,7 +1146,7 @@ class Server:
         """Wait at most startup_seconds, checking process ownership in server.json."""
         timeout_seconds = remaining_seconds(self.startup_seconds)
         deadline = time.monotonic() + timeout_seconds
-        document = self.root / ".rift" / "server.json"
+        document = server_document(self.root)
         while time.monotonic() < deadline:
             self.check_running()
             if document.exists():
