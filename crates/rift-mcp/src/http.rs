@@ -60,6 +60,83 @@ pub(crate) const INDEX_COMPACT_STATUS_PATH: &str = api_path!("/index/compact/{id
 const STATUS_RESPONSE_BYTES_MAX: usize = 512;
 /// Header selecting one workspace behind a repository server.
 pub(crate) const WORKSPACE_ROOT_HEADER: &str = "x-rift-workspace-root";
+/// Header naming why a repository server refused the workspace a request names. A client
+/// reads it before the body, which a refusal does not shape as the route's answer.
+pub(crate) const WORKSPACE_REFUSAL_HEADER: &str = "x-rift-workspace-refusal";
+
+/// Why a repository server refuses to serve the workspace a request names. Both answer
+/// `409 Conflict`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceRefusal {
+    /// Another process holds the workspace's lease on `.rift/server.lock`: a command that
+    /// works on its databases, or a server started before the repository shared one.
+    Held,
+    /// The workspace's common Git directory is not the one the server serves.
+    Outside,
+}
+
+impl WorkspaceRefusal {
+    /// The header value that names this refusal.
+    const fn token(self) -> &'static str {
+        match self {
+            Self::Held => "held",
+            Self::Outside => "outside",
+        }
+    }
+
+    /// The refusal `token` names.
+    fn from_token(token: &[u8]) -> Option<Self> {
+        match token {
+            b"held" => Some(Self::Held),
+            b"outside" => Some(Self::Outside),
+            _ => None,
+        }
+    }
+
+    /// The refusal the headers of a `409 Conflict` answer name.
+    pub(crate) fn named_by(headers: &reqwest::header::HeaderMap) -> Option<Self> {
+        Self::from_token(headers.get(WORKSPACE_REFUSAL_HEADER)?.as_bytes())
+    }
+
+    /// What was refused and what the operator does about it.
+    #[must_use]
+    pub const fn remedy(self) -> &'static str {
+        match self {
+            Self::Held => {
+                "another process holds this worktree's index; a rift server started before \
+                 the repository shared one server may still serve it: run `rift server stop` \
+                 in this worktree, or end that process, then retry"
+            }
+            Self::Outside => {
+                "this folder is outside the repository the server serves; run the command \
+                 inside a worktree of that repository"
+            }
+        }
+    }
+
+    /// The `409 Conflict` answer: the header, and a JSON body naming the refusal and its
+    /// remedy.
+    pub(crate) fn response(self) -> Response {
+        let body = serde_json::json!({ "refusal": self, "detail": self.remedy() });
+        (
+            StatusCode::CONFLICT,
+            [
+                (
+                    header::HeaderName::from_static(WORKSPACE_REFUSAL_HEADER),
+                    HeaderValue::from_static(self.token()),
+                ),
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                ),
+            ],
+            body.to_string(),
+        )
+            .into_response()
+    }
+}
+
 /// Bytes of entropy behind one minted bearer token.
 const TOKEN_ENTROPY_BYTES: usize = 32;
 /// The authentication scheme: the `WWW-Authenticate` refusal names it, and

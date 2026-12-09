@@ -236,12 +236,36 @@ impl std::fmt::Debug for RepositoryWorkspaceRegistry {
     }
 }
 
+/// The refusal of a workspace whose lease another process holds.
+const WORKSPACE_HELD: (StatusCode, &str) = (
+    StatusCode::CONFLICT,
+    "workspace already has a serving process",
+);
+
+/// The refusal of a workspace outside the served repository.
+const WORKSPACE_OUTSIDE: (StatusCode, &str) = (
+    StatusCode::CONFLICT,
+    "workspace is outside the served repository",
+);
+
+/// The answer of one refusal. The two workspace refusals carry the header and the JSON
+/// body a job client and a proxy classify; every other one is its status and its text.
+fn refusal_response(refusal: (StatusCode, &'static str)) -> Response {
+    if refusal == WORKSPACE_HELD {
+        crate::http::WorkspaceRefusal::Held.response()
+    } else if refusal == WORKSPACE_OUTSIDE {
+        crate::http::WorkspaceRefusal::Outside.response()
+    } else {
+        refusal.into_response()
+    }
+}
+
 impl RepositoryWorkspaceRegistry {
     /// Forwards one MCP request to the service of the workspace it names.
     async fn route(&self, mut request: Request) -> Response {
         let (cell, _activity) = match self.requested_workspace(&mut request).await {
             Ok(admitted) => admitted,
-            Err((status, message)) => return (status, message).into_response(),
+            Err(refusal) => return refusal_response(refusal),
         };
         let Some(workspace) = cell.get() else {
             return (StatusCode::SERVICE_UNAVAILABLE, "workspace is starting").into_response();
@@ -488,10 +512,7 @@ impl RepositoryWorkspaceRegistry {
         if common_directory.as_deref() == Some(self.common_directory.as_path()) {
             Ok(())
         } else {
-            Err((
-                StatusCode::CONFLICT,
-                "workspace is outside the served repository",
-            ))
+            Err(WORKSPACE_OUTSIDE)
         }
     }
 
@@ -541,12 +562,7 @@ impl RepositoryWorkspaceRegistry {
             })
             .await
             .map_err(|_| Self::stopping())?
-            .map_err(|_| {
-                (
-                    StatusCode::CONFLICT,
-                    "workspace already has a serving process",
-                )
-            })?;
+            .map_err(|_| WORKSPACE_HELD)?;
         let lease = Arc::new(lease);
         let storage = WorkspaceStorage::open_with_owner(&root, Some(Arc::clone(&lease)))
             .await
@@ -924,7 +940,7 @@ async fn repository_start_sync(
 ) -> Response {
     let (syncs, request, _activity) = match state.registry.job(request, |held| &held.syncs).await {
         Ok(job) => job,
-        Err(refusal) => return refusal.into_response(),
+        Err(refusal) => return refusal_response(refusal),
     };
     match axum::body::to_bytes(request.into_body(), JOB_REQUEST_BYTES_MAX).await {
         Ok(body) => crate::index_sync::start_sync(State(syncs), body).await,
@@ -941,7 +957,7 @@ async fn repository_sync_status(
         Ok((syncs, _, _activity)) => {
             crate::index_sync::sync_status(State(syncs), AxumPath(id)).await
         }
-        Err(refusal) => refusal.into_response(),
+        Err(refusal) => refusal_response(refusal),
     }
 }
 
@@ -953,7 +969,7 @@ async fn repository_start_compact(
         Ok((compactions, _, _activity)) => {
             crate::index_compact::start_compact(State(compactions)).await
         }
-        Err(refusal) => refusal.into_response(),
+        Err(refusal) => refusal_response(refusal),
     }
 }
 
@@ -966,7 +982,7 @@ async fn repository_compact_status(
         Ok((compactions, _, _activity)) => {
             crate::index_compact::compact_status(State(compactions), AxumPath(id)).await
         }
-        Err(refusal) => refusal.into_response(),
+        Err(refusal) => refusal_response(refusal),
     }
 }
 
@@ -2068,6 +2084,13 @@ mod tests {
                 axum::http::StatusCode::CONFLICT,
                 "workspace already has a serving process"
             )
+        );
+        let answer = super::refusal_response(refusal);
+        assert_eq!(answer.status(), axum::http::StatusCode::CONFLICT);
+        assert_eq!(
+            crate::http::WorkspaceRefusal::named_by(answer.headers()),
+            Some(crate::http::WorkspaceRefusal::Held),
+            "a client classifies the refusal by its header"
         );
         assert!(
             !registry.workspaces.lock().await.contains_key(&root),

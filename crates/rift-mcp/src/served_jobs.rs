@@ -11,7 +11,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use rift_protocol::lock::ServerLock;
 
-use crate::http::WORKSPACE_ROOT_HEADER;
+use crate::http::{WORKSPACE_ROOT_HEADER, WorkspaceRefusal};
 
 /// Bound on one job request: connect, send, and read the answer.
 const JOB_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -41,6 +41,8 @@ pub enum JobRequestFailure {
     Busy(rift_protocol::lock::IndexSyncMode),
     /// The answer was not a status document.
     Unreadable(String),
+    /// The repository's server refused the workspace the request names.
+    Workspace(WorkspaceRefusal),
 }
 
 impl std::fmt::Display for JobRequestFailure {
@@ -57,6 +59,7 @@ impl std::fmt::Display for JobRequestFailure {
                 }
             ),
             Self::Unreadable(detail) => write!(formatter, "the answer was unreadable: {detail}"),
+            Self::Workspace(refusal) => formatter.write_str(refusal.remedy()),
         }
     }
 }
@@ -157,13 +160,17 @@ fn client() -> Result<reqwest::Client, JobRequestFailure> {
 }
 
 /// The status a job route answered and the code it answered with; a code other than
-/// success or `409 Conflict` is refused.
+/// success or `409 Conflict` is refused, and so is a `409 Conflict` that names a refused
+/// workspace instead of a running job.
 async fn status_of<Status: serde::de::DeserializeOwned>(
     mut response: reqwest::Response,
 ) -> Result<(reqwest::StatusCode, Status), JobRequestFailure> {
     let answered = response.status();
     if !answered.is_success() && answered != reqwest::StatusCode::CONFLICT {
         return Err(JobRequestFailure::Refused(answered));
+    }
+    if let Some(refusal) = WorkspaceRefusal::named_by(response.headers()) {
+        return Err(JobRequestFailure::Workspace(refusal));
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(JobRequestFailure::Failed)? {

@@ -39,6 +39,7 @@ pub use election::{
     validate_workspace_lock,
 };
 pub use failure::{McpErrorExt, McpErrorFailExt, McpFailure};
+pub use http::WorkspaceRefusal;
 pub use http::{
     DeferredDatabaseShutdown, HttpServer, STOP_REQUEST_TIMEOUT, StopRequestFailure, TokenCheck,
     request_status, request_stop, serve_http, stop_stage,

@@ -1019,10 +1019,10 @@ fn start_serves_stop_shuts_down_and_both_repeat_idempotently() -> TestResult {
     Ok(())
 }
 
-/// `rift index sync` in a linked worktree runs on the server the main worktree started:
-/// the one process indexes the linked worktree's own tree, and no second server starts.
-#[test]
-fn a_sync_in_a_linked_worktree_runs_on_the_server_the_main_worktree_started() -> TestResult {
+/// A repository fixture: the [`workspace`] committed in a main worktree, and a linked
+/// worktree of it below the second folder, whose `lib.rs` declares two more functions.
+fn repository_with_linked_worktree() -> TestResult<(tempfile::TempDir, tempfile::TempDir, PathBuf)>
+{
     let directory = workspace()?;
     let main = directory.path();
     rift_history::fixture::init(main);
@@ -1044,6 +1044,15 @@ fn a_sync_in_a_linked_worktree_runs_on_the_server_the_main_worktree_started() ->
         linked.join("lib.rs"),
         "pub fn beacon() {}\npub fn lantern() {}\npub fn mirror() {}\n",
     )?;
+    Ok((directory, parent, linked))
+}
+
+/// `rift index sync` in a linked worktree runs on the server the main worktree started:
+/// the one process indexes the linked worktree's own tree, and no second server starts.
+#[test]
+fn a_sync_in_a_linked_worktree_runs_on_the_server_the_main_worktree_started() -> TestResult {
+    let (directory, _parent, linked) = repository_with_linked_worktree()?;
+    let main = directory.path();
     let _cleanup = StopOnDrop::new(main);
     let failure_window = harness::FailureWindow::begin(main);
     let started = rift(main, &["server", "start"])?;
@@ -1071,6 +1080,83 @@ fn a_sync_in_a_linked_worktree_runs_on_the_server_the_main_worktree_started() ->
     assert!(
         serving_document(main).is_none(),
         "the stop reached the one process"
+    );
+    failure_window.passed();
+    Ok(())
+}
+
+/// Answers the first `POST` that reaches `listener` with `202 Accepted`, as a server
+/// answers its stop request, and then drops `held`. Connections that send nothing, such as
+/// a probe's, are closed.
+fn accept_one_stop<Held: Send + 'static>(
+    listener: TcpListener,
+    held: Held,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut request = [0_u8; 1024];
+            let read = stream.read(&mut request).unwrap_or(0);
+            if request[..read].starts_with(b"POST ") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+                break;
+            }
+        }
+        drop(held);
+    })
+}
+
+/// A worktree still served by a server of its own, as a release before the repository
+/// shared one server started it, holds that worktree's lease. A sync there names the
+/// holder's remedy, the status names that server, and the stop reaches it.
+#[test]
+fn a_worktree_held_by_a_server_of_its_own_is_named_and_stopped() -> TestResult {
+    let (directory, _parent, linked) = repository_with_linked_worktree()?;
+    let main = directory.path();
+    let _cleanup = StopOnDrop::new(main);
+    let failure_window = harness::FailureWindow::begin(main);
+    let lease = rift_mcp::claim(&linked)?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let own = ServerLock {
+        port: listener.local_addr()?.port(),
+        token: "a".repeat(rift_protocol::lock::SERVER_TOKEN_LENGTH),
+        pid: std::process::id(),
+        identity: stale_identity(),
+        server: rift_protocol::configuration::ServerConfiguration::default(),
+        root: None,
+        namespace: None,
+    };
+    lease.publish(&own)?;
+    let started = rift(main, &["server", "start"])?;
+    require_success(&started, "start in the main worktree")?;
+    let (_, shared_pid) = listening_facts(&stdout_of(&started))?;
+    assert_ne!(shared_pid, own.pid);
+
+    let synced = rift(&linked, &["index", "sync"])?;
+    assert!(!synced.status.success(), "{synced:?}");
+    let refusal = String::from_utf8_lossy(&synced.stderr).into_owned();
+    assert!(
+        refusal.contains("another process holds this worktree's index")
+            && refusal.contains("rift server stop"),
+        "the refusal names the holder and the remedy: {refusal}"
+    );
+    let status = rift(&linked, &["server", "status", "--json"])?;
+    require_success(&status, "status in the held worktree")?;
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(status["pid"], own.pid, "{status}");
+
+    let answering = accept_one_stop(listener, lease);
+    let stopped = rift(&linked, &["server", "stop"])?;
+    require_success(&stopped, "stop in the held worktree")?;
+    answering
+        .join()
+        .map_err(|_| "the answering thread panicked")?;
+    assert!(
+        rift_mcp::claim(&linked).is_ok(),
+        "the worktree's own server released its lease"
     );
     failure_window.passed();
     Ok(())
