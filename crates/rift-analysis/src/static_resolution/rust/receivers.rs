@@ -246,7 +246,22 @@ impl<'source> Namespaces<'source> {
                             left.file.path == right.file.path
                                 && left.symbol.item_range == right.symbol.item_range
                         }
-                        (None, None) => site.0.text(*argument)? == declared.0.text(*parameter)?,
+                        (None, None) => {
+                            let left_text = site.0.text(*argument)?;
+                            let right_text = declared.0.text(*parameter)?;
+                            // A prelude name and its path through a runtime crate name one
+                            // standard type; a package type of that name resolves first.
+                            let left = self.standard_name(site.0, argument.start, left_text, work);
+                            let right =
+                                self.standard_name(declared.0, parameter.start, right_text, work);
+                            if work.exhausted {
+                                return None;
+                            }
+                            match (left, right) {
+                                (Some(left), Some(right)) => left == right,
+                                _ => left_text == right_text,
+                            }
+                        }
                         _ => false,
                     }
                 }
