@@ -262,6 +262,12 @@ impl SyntaxFacts {
     ///
     /// These facts must come from `old_source` and `new` from `new_source`; the sources are
     /// compared byte by byte, with no digest.
+    ///
+    /// The macro invocation ranges are compared last, so a miss on the held rows costs no
+    /// parse. Facts not built by a Rust parse (restored from storage) parse their source once
+    /// on that compare and keep the answer. A source pair with no `!` skips it: the namespace
+    /// pass reads the ranges only of a source holding one (`module_traversal_is_closed`,
+    /// `if !file.source.contains('!') { return true; }`).
     #[must_use]
     pub fn body_edit(&self, old_source: &str, new: &Self, new_source: &str) -> Option<EditShift> {
         let limits = self.syntax_limits?;
@@ -276,13 +282,19 @@ impl SyntaxFacts {
             return None;
         }
         let shift = EditShift::between(old_source, new_source)?;
-        let ranges_max = limits.syntax_elements_max();
-        let old_invocations = self.rust_macro_invocation_ranges(old_source, ranges_max)?;
-        let new_invocations = new.rust_macro_invocation_ranges(new_source, ranges_max)?;
-        let static_rows = match (&self.static_facts, &new.static_facts) {
+        let static_rows = || match (&self.static_facts, &new.static_facts) {
             (Some(old), Some(new)) => old.rust_namespace_rows_shift(new, shift),
             (None, None) => true,
             _ => false,
+        };
+        let invocation_ranges = || {
+            if !old_source.contains('!') && !new_source.contains('!') {
+                return true;
+            }
+            let ranges_max = limits.syntax_elements_max();
+            self.rust_macro_invocation_ranges(old_source, ranges_max)
+                .zip(new.rust_macro_invocation_ranges(new_source, ranges_max))
+                .is_some_and(|(old, new)| shift.ranges(&old, &new))
         };
         (shift.in_one_body(&self.symbols, &new.symbols)
             && self
@@ -298,9 +310,9 @@ impl SyntaxFacts {
                 new.macro_invocations(),
                 |old, new| shift.invocation(old, new),
             )
-            && shift.ranges(&old_invocations, &new_invocations)
-            && static_rows)
-            .then_some(shift)
+            && static_rows()
+            && invocation_ranges())
+        .then_some(shift)
     }
 }
 

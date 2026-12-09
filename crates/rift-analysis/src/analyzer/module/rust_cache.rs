@@ -47,6 +47,24 @@ impl RustModuleCache {
         Arc::ptr_eq(&self.prepared, &other.prepared)
     }
 
+    #[cfg(test)]
+    pub(crate) fn prepared(&self) -> &PreparedModule {
+        &self.prepared
+    }
+
+    /// Whether this preparation was kept from `other` rather than rebuilt: a rebuild
+    /// allocates the anchors of each file afresh, a kept one shares them.
+    #[cfg(test)]
+    pub(crate) fn shares_anchors(&self, other: &Self) -> bool {
+        let (mine, theirs) = (&self.prepared.anchors, &other.prepared.anchors);
+        !mine.is_empty()
+            && mine.len() == theirs.len()
+            && mine
+                .iter()
+                .zip(theirs)
+                .all(|((path, anchors), (other, kept))| path == other && Arc::ptr_eq(anchors, kept))
+    }
+
     fn retained_preparation<T: get_size2::GetSizeTracker>(
         prepared: &PreparedModule,
         tracker: T,
@@ -172,6 +190,10 @@ fn prepare_rust(
     (prepared, Some(held), outcome)
 }
 
+/// Keeps the previous preparation when every checked source is the one it was built from,
+/// or differs from it by a body edit (`SyntaxFacts::body_edit`): one change inside one
+/// function body that moves every row the namespace pass reads without changing it. The
+/// export positions of a body-edited file then move through its shift.
 fn reuse_preparation(
     previous: Option<&Arc<RustModuleCache>>,
     inventory: [u8; 32],
@@ -186,6 +208,7 @@ fn reuse_preparation(
         return Err("count");
     }
     let mut reopened = false;
+    let mut shifts = Vec::new();
     for (file, (source, facts)) in checked().zip(&previous.sources) {
         let same_bytes = std::ptr::eq(source.as_ptr(), file.source_content().as_ref());
         let same_facts = std::ptr::eq(facts.as_ptr(), file.syntax());
@@ -193,33 +216,62 @@ fn reuse_preparation(
             continue;
         }
         reopened = true;
-        if (!same_bytes
-            && source
-                .upgrade()
-                .is_none_or(|old| old.as_str() != file.source()))
-            || (!same_facts
-                && facts
-                    .upgrade()
-                    .is_none_or(|old| old.as_ref() != file.syntax()))
-        {
-            rift_tracing::info!(
-                component = "analysis",
-                operation = "analysis.rust_module_cache",
-                path = file.path().as_str(),
-                "Rust namespace source witness changed"
-            );
-            return Err("source");
+        // A witness equal by pointer is alive, so both upgrade whenever the old file is held.
+        let shift = source
+            .upgrade()
+            .zip(facts.upgrade())
+            .and_then(|(old, facts)| {
+                if old.as_str() == file.source() && facts.as_ref() == file.syntax() {
+                    Some(None)
+                } else {
+                    facts
+                        .body_edit(&old, file.syntax(), file.source())
+                        .map(Some)
+                }
+            });
+        match shift {
+            Some(None) => {}
+            Some(Some(shift)) => shifts.push((file.path().as_str(), shift)),
+            None => {
+                rift_tracing::info!(
+                    component = "analysis",
+                    operation = "analysis.rust_module_cache",
+                    path = file.path().as_str(),
+                    "Rust namespace source witness changed"
+                );
+                return Err("source");
+            }
         }
     }
-    Ok(if reopened {
-        Arc::new(RustModuleCache {
-            inventory,
-            sources: source_witnesses(documents),
-            prepared: Arc::clone(&previous.prepared),
-        })
+    if !reopened {
+        return Ok(Arc::clone(previous));
+    }
+    let prepared = if shifts.is_empty() {
+        Arc::clone(&previous.prepared)
     } else {
-        Arc::clone(previous)
-    })
+        let mut prepared = previous.prepared.as_ref().clone();
+        for (path, shift) in shifts {
+            if !prepared
+                .exports
+                .iter_mut()
+                .all(|row| row.shift(path, shift))
+            {
+                rift_tracing::info!(
+                    component = "analysis",
+                    operation = "analysis.rust_module_cache",
+                    path,
+                    "Rust export position lies inside a body edit"
+                );
+                return Err("source");
+            }
+        }
+        Arc::new(prepared)
+    };
+    Ok(Arc::new(RustModuleCache {
+        inventory,
+        sources: source_witnesses(documents),
+        prepared,
+    }))
 }
 
 fn source_witnesses(documents: &[&IndexedFile]) -> Vec<(Weak<String>, Weak<SyntaxFacts>)> {

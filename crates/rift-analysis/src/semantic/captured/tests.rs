@@ -919,6 +919,86 @@ fn captured_project_reexports_recheck_missing_targets_and_ambiguous_stars() {
 }
 
 /// Every observable static output of one publication, without the retained replay inputs.
+fn rust_preparation(view: &WorkspaceSemantics) -> &crate::analyzer::module::RustModuleCache {
+    view.rust_module_cache
+        .as_deref()
+        .expect("captured Rust namespace")
+}
+
+fn assert_same_preparation(
+    warm: &crate::analyzer::module::PreparedModule,
+    cold: &crate::analyzer::module::PreparedModule,
+) {
+    assert_eq!(warm.anchors, cold.anchors);
+    assert_eq!(warm.rust_modules, cold.rust_modules);
+    assert_eq!(warm.outside_modules, cold.outside_modules);
+    assert_eq!(warm.rust_crates, cold.rust_crates);
+    assert_eq!(warm.alias_visibilities, cold.alias_visibilities);
+    assert_eq!(warm.exports, cold.exports);
+    assert_eq!(warm.unresolved_exports, cold.unresolved_exports);
+}
+
+#[test]
+fn a_body_edit_keeps_the_rust_preparation_and_equals_cold() {
+    const LIBRARY: &str = "pub fn first() -> u8 {\n    1\n}\n\npub fn second() -> u8 {\n    2\n}\n\n\
+                           pub struct Third;\n\npub use crate::second as again;\n";
+    let paths = ["Cargo.toml", "a/Cargo.toml", "b/Cargo.toml"]
+        .map(|path| ProjectPath::new(path).expect("manifest path"));
+    let manifests = [
+        PackageSource::new(&paths[0], "[workspace]\nmembers = [\"a\", \"b\"]\n"),
+        PackageSource::new(
+            &paths[1],
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        PackageSource::new(
+            &paths[2],
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\na = { path = \"../a\" }\n",
+        ),
+    ];
+    let library = source_file("a/src/lib.rs", LIBRARY);
+    let caller = source_file(
+        "b/src/lib.rs",
+        "pub use a::{again, second, Third};\npub fn run() -> u8 { a::first() + second() + again() }\n",
+    );
+    // The previous publication stays held, as the server holds it while it builds the next.
+    let first = project_with_metadata(&[&library, &caller], &manifests, 1, None);
+    let held = rust_preparation(&first);
+    assert!(
+        held.prepared()
+            .exports
+            .iter()
+            .any(|row| row.path == "a/src/lib.rs"),
+        "{:?}",
+        held.prepared().exports
+    );
+    let outcome = |inserted: &str| {
+        let edited = source_file(
+            "a/src/lib.rs",
+            &LIBRARY.replacen("    1\n", &format!("    {inserted}\n    1\n"), 1),
+        );
+        let warm = project_with_metadata(&[&edited, &caller], &manifests, 2, Some(&first));
+        let cold = project_with_metadata(&[&edited, &caller], &manifests, 2, None);
+        let (kept, rebuilt) = (rust_preparation(&warm), rust_preparation(&cold));
+        assert_same_preparation(kept.prepared(), rebuilt.prepared());
+        // The export of `a/src/lib.rs` lies below the edit, so its position moved.
+        assert_ne!(kept.prepared().exports, held.prepared().exports);
+        assert_eq!(warm.graph().records(), cold.graph().records());
+        assert_eq!(warm.graph().edges(), cold.graph().edges());
+        if kept.shares_anchors(held) {
+            "reused"
+        } else {
+            "source"
+        }
+    };
+    assert_eq!(outcome("second();"), "reused");
+    // A `let` adds a local binding declaration and a `StaticBinding` row.
+    assert_eq!(outcome("let x = 1;"), "source");
+    // A `println!` adds a Rust macro invocation range.
+    assert_eq!(outcome("println!(\"x\");"), "source");
+    assert_eq!(outcome("impl Third {}"), "source");
+}
+
 fn static_outputs(view: &WorkspaceSemantics) -> String {
     let resolution = &view.static_resolution;
     format!(

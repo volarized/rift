@@ -51,6 +51,40 @@ pub(crate) struct ExportBinding {
     pub(crate) qualified_name: String,
 }
 
+impl ExportBinding {
+    /// Moves the positions this row holds in `path` through a body edit of that file: the
+    /// binding when the row is exported from `path`, the target range when it targets
+    /// `path`. `false` when a position lies inside the edit; the row is then left partly
+    /// moved and must be dropped.
+    pub(crate) fn shift(&mut self, path: &str, shift: rift_syntax::EditShift) -> bool {
+        fn moved(range: &mut rift_syntax::ByteRange, shift: rift_syntax::EditShift) -> bool {
+            match shift.map(*range) {
+                rift_syntax::Mapped::Moved(next) => {
+                    *range = next;
+                    true
+                }
+                rift_syntax::Mapped::Touched => false,
+            }
+        }
+        let binding = &mut self.binding;
+        (self.path != path
+            || (moved(&mut binding.range, shift)
+                && [
+                    &mut binding.local,
+                    &mut binding.exported,
+                    &mut binding.source,
+                ]
+                .into_iter()
+                .flatten()
+                .all(|range| moved(range, shift))))
+            && (self.target_path != path
+                || self
+                    .target_range
+                    .as_mut()
+                    .is_none_or(|range| moved(range, shift)))
+    }
+}
+
 /// Extension naming the invocation and definition of a statically expanded Rust macro item.
 pub(crate) const RUST_MACRO_EXPANSION: &str = "org.rift.rust-macro-expansion";
 
