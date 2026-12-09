@@ -1,5 +1,6 @@
 //! Reads of checked ECMAScript package modules.
 
+use super::javascript::ImportKind;
 use rift_core::ReferenceRole;
 use rift_syntax::EcmaScriptWellKnownName;
 use rift_syntax::{ByteRange, StaticBindingKind};
@@ -65,16 +66,16 @@ impl<'source> Index<'source> {
         {
             return None;
         }
-        let (module, require) = match binding.kind {
-            StaticBindingKind::JavaScriptEdgeNamespace { module } => (module, false),
+        let (module, kind) = match binding.kind {
+            StaticBindingKind::JavaScriptEdgeNamespace { module } => (module, ImportKind::Static),
             StaticBindingKind::JavaScriptRequire {
                 module,
                 export: None,
                 require,
-            } if self.builtin_require(file, require.start, work) => (module, true),
+            } if self.builtin_require(file, require.start, work) => (module, ImportKind::Require),
             _ => return None,
         };
-        self.javascript_specifier_file(file, module, require, work)
+        self.javascript_specifier_file(file, module, kind, work)
     }
 
     fn javascript_module_read(

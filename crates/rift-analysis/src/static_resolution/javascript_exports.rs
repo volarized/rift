@@ -1,9 +1,11 @@
 //! Resolves captured ECMAScript exports without a normalized graph.
 
-use super::javascript::{ModuleMode, PackageModes, javascript_or_typescript, js_binding};
+use super::javascript::{
+    ImportKind, ModuleMode, PackageModes, javascript_or_typescript, js_binding,
+};
 use super::{File, Target, Work};
 use crate::analyzer::module::typescript::{
-    binding_name_from_token, folder_path, package_file_candidates,
+    Loader, binding_name_from_token, folder_path, package_file_candidates,
 };
 use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::EcmaScriptToken;
@@ -141,13 +143,52 @@ impl<'source> Exports<'_, 'source> {
         module: &str,
         work: &mut Work,
     ) -> Option<&File<'source>> {
+        self.imported_with_loader(
+            from,
+            module,
+            self.modes.typescript_loader(from.document.path.as_str()),
+            work,
+        )
+    }
+
+    fn imported_with_loader(
+        &self,
+        from: &File<'source>,
+        module: &str,
+        loader: Loader,
+        work: &mut Work,
+    ) -> Option<&File<'source>> {
         if module.starts_with('#') {
-            return package_import_file(self.files, self.modes, from, module, false, work);
+            return package_import_file(
+                self.files,
+                self.modes,
+                from,
+                module,
+                ImportKind::Static,
+                work,
+            );
         }
         let from_path = from.document.path.as_str();
         let path = relative_path(from_path, module, work)?;
-        if is_declaration_file(from_path) {
-            return declared_file(self.files, self.modes, &path, Spelling::Relative);
+        // TypeScript applies Node ESM file lookup to JavaScript only under node16 or
+        // nodenext. Bundler and node10 projects keep extension and folder probing.
+        if EcmaScriptLanguage::JavaScript.matches(&from.document.facts.language().name)
+            && loader == Loader::Module
+        {
+            return javascript_esm_extension(&path)
+                .then(|| self.files.get(&path))
+                .flatten();
+        }
+        if is_declaration_file(from_path)
+            || (loader == Loader::Module
+                && EcmaScriptLanguage::TypeScript.matches(&from.document.facts.language().name))
+        {
+            return declared_file(self.files, self.modes, &path, Spelling::Relative, loader)
+                .or_else(|| {
+                    (loader == Loader::Module && module_extension(&path))
+                        .then(|| self.files.get(&path))
+                        .flatten()
+                });
         }
         let commonjs = self
             .modes
@@ -175,7 +216,13 @@ impl<'source> Exports<'_, 'source> {
         mode: ModuleMode,
         work: &mut Work,
     ) -> Option<&File<'source>> {
-        let imported = self.imported(from, module, work);
+        let imported = if mode == ModuleMode::CommonJs {
+            self.imported_with_loader(from, module, Loader::CommonJs, work)
+        } else {
+            self.imported(from, module, work)
+        };
+        let typescript =
+            EcmaScriptLanguage::TypeScript.matches(&from.document.facts.language().name);
         let from = from.document.path.as_str();
         let (name, _) = split_export_name(name, mode);
         if module.starts_with('#')
@@ -185,6 +232,15 @@ impl<'source> Exports<'_, 'source> {
             return imported;
         }
         let path = relative_path(from, module, work)?;
+        if typescript
+            && mode != ModuleMode::CommonJs
+            && self.modes.typescript_loader(from) == Loader::Module
+        {
+            return module_extension(&path)
+                .then(|| self.files.get(&path))
+                .flatten()
+                .or(imported);
+        }
         module_file(self.files, self.modes, &path, false).or(imported)
     }
 
@@ -231,12 +287,28 @@ impl<'source> Exports<'_, 'source> {
         work: &mut Work,
     ) -> Option<ResolvedExport<'source>> {
         let workspace = (mode == ModuleMode::Esm)
-            .then(|| workspace_import_file(self.files, self.modes, from, module, work))
+            .then(|| {
+                workspace_import_file(
+                    self.files,
+                    self.modes,
+                    from,
+                    module,
+                    ImportKind::Static,
+                    work,
+                )
+            })
             .flatten();
         let imported = if let Some(workspace) = workspace {
             workspace
         } else if mode == ModuleMode::CommonJs && self.modes.exact_import(module) {
-            package_import_file(self.files, self.modes, from, module, true, work)?
+            package_import_file(
+                self.files,
+                self.modes,
+                from,
+                module,
+                ImportKind::Require,
+                work,
+            )?
         } else {
             self.imported_for(from, module, name, mode, work)?
         };
@@ -945,17 +1017,35 @@ pub(super) fn package_import_file<'index, 'source>(
     modes: &PackageModes<'source>,
     from: &File<'source>,
     specifier: &str,
-    require: bool,
+    kind: ImportKind,
     work: &mut Work,
 ) -> Option<&'index File<'source>> {
     let typescript = from.document.facts.language().name == EcmaScriptLanguage::TypeScript.as_str();
     let current = from.document.path.as_str();
-    if !typescript && !require && modes.mode(current, work) == ModuleMode::CommonJs {
+    if !typescript
+        && kind != ImportKind::Require
+        && !kind.is_esm_dynamic(modes, current)
+        && modes.mode(current, work) == ModuleMode::CommonJs
+    {
         return None;
     }
-    let path = modes.import_alias(current, specifier, typescript, require, work)?;
+    let path = modes.import_alias(
+        current,
+        specifier,
+        typescript,
+        kind == ImportKind::Require,
+        work,
+    )?;
     let path = path.as_str();
-    if typescript && let Some(typed) = declared_file(files, modes, path, Spelling::PackageTarget) {
+    if typescript
+        && let Some(typed) = declared_file(
+            files,
+            modes,
+            path,
+            Spelling::PackageTarget,
+            kind.loader(modes, current),
+        )
+    {
         typed.document.placement.logical_identity(".")?;
         return Some(typed);
     }
@@ -971,15 +1061,17 @@ pub(super) fn workspace_import_file<'index, 'source>(
     modes: &PackageModes<'source>,
     from: &File<'source>,
     specifier: &str,
+    kind: ImportKind,
     work: &mut Work,
 ) -> Option<&'index File<'source>> {
     let current = from.document.path.as_str();
     let path = modes.workspace_entry(current, specifier, work)?.as_str();
+    let dynamic_esm = kind.is_esm_dynamic(modes, current);
     if is_declaration_file(current)
         || is_declaration_file(path)
-        || super::javascript::typescript_commonjs(current)
+        || (!dynamic_esm && super::javascript::typescript_commonjs(current))
         || super::javascript::typescript_commonjs(path)
-        || modes.mode(current, work) == ModuleMode::CommonJs
+        || (!dynamic_esm && modes.mode(current, work) == ModuleMode::CommonJs)
         || modes.mode(path, work) != ModuleMode::Esm
     {
         return None;
@@ -1008,6 +1100,7 @@ pub(super) fn declared_file<'index, 'source>(
     modes: &PackageModes<'source>,
     path: &str,
     spelling: Spelling,
+    loader: Loader,
 ) -> Option<&'index File<'source>> {
     let directory = path.strip_suffix('/');
     let mut stems = Vec::new();
@@ -1023,6 +1116,9 @@ pub(super) fn declared_file<'index, 'source>(
         }
         stems.push(path.to_owned());
     }
+    if loader == Loader::Module {
+        return None;
+    }
     let folder = directory.unwrap_or(path);
     let manifest = modes.folder(folder);
     if manifest.is_some_and(|manifest| !manifest.known) {
@@ -1035,7 +1131,7 @@ pub(super) fn declared_file<'index, 'source>(
             first_declared(files, std::slice::from_ref(stem), SOURCES, DECLARATIONS).is_none()
         })
         && let Some(file) = folder_path(folder, written).and_then(|written| {
-            package_file_candidates(&written, false)
+            package_file_candidates(&written, false, loader)
                 .into_iter()
                 .find_map(|candidate| typed_file(files, &candidate))
         })
@@ -1177,6 +1273,29 @@ fn first_declared<'index, 'source>(
         }
     }
     None
+}
+
+/// Whether the written path has a supported module extension.
+pub(super) fn module_extension(path: &str) -> bool {
+    path.rfind('.')
+        .and_then(|start| EcmaScriptExtension::parse(&path[start..]))
+        .is_some_and(|extension| !matches!(extension, EcmaScriptExtension::Node))
+}
+
+/// Node ESM runtime files. Node loads JSON only with a `type: 'json'` import attribute.
+/// This resolver does not record import attributes yet, so it admits JSON for every import.
+pub(super) fn javascript_esm_extension(path: &str) -> bool {
+    path.rfind('.')
+        .and_then(|start| EcmaScriptExtension::parse(&path[start..]))
+        .is_some_and(|extension| {
+            matches!(
+                extension,
+                EcmaScriptExtension::Js
+                    | EcmaScriptExtension::Mjs
+                    | EcmaScriptExtension::Cjs
+                    | EcmaScriptExtension::Json
+            )
+        })
 }
 
 pub(super) fn module_file<'index, 'source>(

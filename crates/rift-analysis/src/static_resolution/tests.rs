@@ -2160,6 +2160,681 @@ fn javascript_js_modules_follow_the_nearest_explicit_package_mode() {
 }
 
 #[test]
+fn typescript_1738_json_module_imports_keep_the_written_file() {
+    for options in [
+        r#"{"moduleResolution":"NodeNext","resolveJsonModule":true}"#,
+        r#"{"moduleResolution":"bundler","resolveJsonModule":true}"#,
+    ] {
+        let config = format!(r#"{{"compilerOptions":{options}}}"#);
+        let source = "import data from './data.json'; export { default as data } from './data.json'; import('./data.json');";
+        // Supply captured runtime facts at the JSON path to test lookup independently
+        // of JSON syntax extraction, which does not supply ECMAScript static facts.
+        let sources = [
+            ("main.mts", source),
+            ("data.json", "export default { value: 1 };"),
+        ];
+        let mut parsed = parse_sources(&[sources[0], ("data.js", sources[1].1)]);
+        parsed[1].0 = ProjectPath::new("data.json").expect("JSON path");
+        resolution_from_parsed(
+            "typescript",
+            &sources,
+            &[
+                ("package.json", r#"{"type":"module"}"#),
+                ("tsconfig.json", &config),
+            ],
+            WORK_MAX,
+            &parsed,
+            &|graph, documents, namespace, work_max| {
+                let mut work = super::Work::new(work_max);
+                let index = super::Index::new(graph, (documents, &[]), namespace, &mut work)
+                    .expect("index");
+                let from = index.files.get("main.mts").expect("importer");
+                let exports = super::javascript_exports::Exports {
+                    files: &index.files,
+                    modes: &index.javascript,
+                    names: None,
+                };
+                let imported = exports
+                    .imported(from, "./data.json", &mut work)
+                    .expect("JSON export lookup");
+                assert_eq!(imported.document.path.as_str(), "data.json", "{options}");
+                for (start, _) in source.match_indices("'./data.json'") {
+                    let range = rift_syntax::ByteRange {
+                        start: u64::try_from(start + 1).expect("start"),
+                        end: u64::try_from(start + "'./data.json'".len() - 1).expect("end"),
+                    };
+                    let imported = index
+                        .javascript_specifier_file(
+                            from,
+                            range,
+                            super::javascript::ImportKind::Static,
+                            &mut work,
+                        )
+                        .expect("JSON module lookup");
+                    assert_eq!(imported.document.path.as_str(), "data.json", "{options}");
+                }
+                resolve_unshared(graph, documents, namespace, work_max)
+            },
+        );
+    }
+}
+
+/// A config that selects Node ESM file lookup for JavaScript importers too.
+const NODENEXT_CONFIG: &str = r#"{"compilerOptions":{"module":"nodenext"}}"#;
+
+const DYNAMIC_IMPORT_CONFIGS: [(Option<&str>, bool); 7] = [
+    (Some(NODENEXT_CONFIG), true),
+    (Some(r#"{"compilerOptions":{"module":"node16"}}"#), true),
+    (Some(r#"{"compilerOptions":{"module":"node18"}}"#), true),
+    (Some(r#"{"compilerOptions":{"module":"node20"}}"#), true),
+    (
+        Some(r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#),
+        false,
+    ),
+    (
+        Some(r#"{"compilerOptions":{"moduleResolution":"node10"}}"#),
+        false,
+    ),
+    (None, false),
+];
+
+#[test]
+fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
+    let source = "export { run } from './tasks.js'; export { wrong } from './tasks'; import('./tasks'); import('./tasks.js'); import('./other.mjs'); import('./common.cjs'); export { typed } from './typed.ts'; import('./typed.ts'); import('./typed.tsx'); import('./typed.mts'); import('./typed.cts'); import('./typed.d.ts'); import('./typed.d.mts'); import('./typed.d.cts'); import('./jsx.jsx'); import data from './data.json'; export { default as data } from './data.json'; import('./data.json');";
+    let sources = [
+        ("main.js", source),
+        (
+            "consumer.js",
+            "import { run, wrong, typed } from './main.js'; export function use() { run(); wrong(); typed(); }",
+        ),
+        (
+            "tasks.js",
+            "export function run() {} export function wrong() {}",
+        ),
+        ("other.mjs", "export const value = 1;"),
+        ("common.cjs", "module.exports = {};"),
+        ("typed.ts", "export function typed() {}"),
+        ("typed.tsx", "export const value = 1;"),
+        ("typed.mts", "export const value = 1;"),
+        ("typed.cts", "export const value = 1;"),
+        ("typed.d.ts", "export declare const value: number;"),
+        ("typed.d.mts", "export declare const value: number;"),
+        ("typed.d.cts", "export declare const value: number;"),
+        ("jsx.jsx", "export const value = 1;"),
+        ("data.json", "export default { value: 1 };"),
+        ("tasks", "export function wrong() {}"),
+        ("tasks/index.js", "export function wrong() {}"),
+    ];
+    let mut parsed = sources[..sources.len() - 2]
+        .iter()
+        .map(|&(path, text)| {
+            let syntax_path = if path == "data.json" { "data.js" } else { path };
+            let mut parsed = parse_sources(&[(syntax_path, text)]);
+            parsed[0].0 = ProjectPath::new(path).expect("captured path");
+            parsed.remove(0)
+        })
+        .collect::<Vec<_>>();
+    let mut extensionless = parse_sources(&[("tasks.js", sources[sources.len() - 2].1)]);
+    extensionless[0].0 = ProjectPath::new("tasks").expect("extensionless path");
+    parsed.extend(extensionless);
+    parsed.extend(parse_sources(&sources[sources.len() - 1..]));
+    let result = resolution_from_parsed(
+        "javascript",
+        &sources,
+        &[
+            ("package.json", r#"{"type":"module"}"#),
+            ("tsconfig.json", NODENEXT_CONFIG),
+        ],
+        WORK_MAX,
+        &parsed,
+        &resolve_unshared,
+    );
+    let mut imports = result
+        .occurrences
+        .iter()
+        .filter(|edge| {
+            edge.role == ReferenceRole::Import && edge.binding.unit().key().as_str() == "main.js"
+        })
+        .map(|edge| (source_of(edge, source), target(edge)))
+        .collect::<Vec<_>>();
+    imports.sort_unstable();
+    // JSON imports keep their edges while import attributes are not recorded.
+    assert_eq!(
+        imports,
+        [
+            (
+                "'./common.cjs'",
+                "rift://symbol/local/~/javascript/@file/common.cjs"
+            ),
+            (
+                "'./data.json'",
+                "rift://symbol/local/~/javascript/@file/data.json"
+            ),
+            (
+                "'./other.mjs'",
+                "rift://symbol/local/~/javascript/@file/other.mjs"
+            ),
+            (
+                "'./tasks.js'",
+                "rift://symbol/local/~/javascript/@file/tasks.js"
+            ),
+            (
+                "data",
+                "rift://symbol/local/~/javascript/@file/data.json#default"
+            ),
+            (
+                "export { default as data } from './data.json';",
+                "rift://symbol/local/~/javascript/@file/data.json"
+            ),
+            (
+                "export { run } from './tasks.js';",
+                "rift://symbol/local/~/javascript/@file/tasks.js"
+            ),
+        ],
+        "{:?}",
+        labelled(&result)
+    );
+    let found = calls(&result, "consumer.js")
+        .map(target)
+        .collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "{:?}", labelled(&result));
+    assert!(found[0].ends_with("tasks.js#run"));
+}
+
+#[test]
+fn javascript_dynamic_imports_from_commonjs_follow_configured_loader() {
+    let source = concat!(
+        "const loaded = import('./leaf.js'); import('./leaf'); import('./folder');\n",
+        "function load() { return import(`./other.mjs`); }\n",
+        "import(name); import('./' + name); import(`./${name}.js`);\n",
+    );
+    let sources = [
+        ("main.cjs", source),
+        ("control.mjs", "import('./leaf.js');"),
+        ("leaf.js", "export const value = 1;"),
+        ("folder/index.js", "export const value = 2;"),
+        ("other.mjs", "export const value = 3;"),
+    ];
+    for (config, dynamic_esm) in DYNAMIC_IMPORT_CONFIGS {
+        let metadata = config.map(|config| ("tsconfig.json", config));
+        let result = resolution("javascript", &sources, metadata.as_slice(), WORK_MAX);
+        let imports = result
+            .occurrences
+            .iter()
+            .filter(|edge| edge.role == ReferenceRole::Import)
+            .collect::<Vec<_>>();
+        let mut found = imports
+            .iter()
+            .map(|edge| {
+                let path = edge.binding.unit().key().as_str();
+                let text = sources
+                    .iter()
+                    .find(|(from, _)| *from == path)
+                    .expect("importing fixture source")
+                    .1;
+                (path, source_of(edge, text), target(edge))
+            })
+            .collect::<Vec<_>>();
+        found.sort_unstable();
+        let mut expected = vec![(
+            "control.mjs",
+            "'./leaf.js'",
+            "rift://symbol/local/~/javascript/@file/leaf.js",
+        )];
+        if dynamic_esm {
+            expected.extend([
+                (
+                    "main.cjs",
+                    "'./leaf.js'",
+                    "rift://symbol/local/~/javascript/@file/leaf.js",
+                ),
+                (
+                    "main.cjs",
+                    "`./other.mjs`",
+                    "rift://symbol/local/~/javascript/@file/other.mjs",
+                ),
+            ]);
+        }
+        assert_eq!(found, expected, "{config:?}: {:?}", labelled(&result));
+        for edge in imports {
+            assert_eq!(
+                edge.edge_from.as_ref().expect("importing file").as_str(),
+                format!(
+                    "rift://symbol/local/~/javascript/@file/{}",
+                    edge.binding.unit().key().as_str()
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn javascript_dynamic_imports_apply_static_package_and_workspace_importer_guards() {
+    let source = "import('#leaf'); import('workspace-leaf');";
+    for (language, importer) in [
+        (rift_syntax::EcmaScriptLanguage::JavaScript, "main.cjs"),
+        (rift_syntax::EcmaScriptLanguage::JavaScript, "main.js"),
+        (rift_syntax::EcmaScriptLanguage::TypeScript, "main.cts"),
+    ] {
+        let sources = [
+            (importer, source),
+            ("control.mjs", "import('#leaf'); import('workspace-leaf');"),
+            ("leaf.js", "export const value = 1;"),
+            ("packages/leaf/index.mjs", "export const value = 2;"),
+        ];
+        for (config, dynamic_esm) in DYNAMIC_IMPORT_CONFIGS {
+            let mut metadata = vec![
+                (
+                    "package.json",
+                    r##"{"name":"fixture","version":"1.0.0","type":"commonjs","imports":{"#leaf":"./leaf.js"},"workspaces":["packages/*"],"dependencies":{"workspace-leaf":"workspace:*"}}"##,
+                ),
+                (
+                    "packages/leaf/package.json",
+                    r#"{"name":"workspace-leaf","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+                ),
+            ];
+            if let Some(config) = config {
+                metadata.push(("tsconfig.json", config));
+            }
+            let result = resolution(language.as_str(), &sources, &metadata, WORK_MAX);
+            let mut found = result
+                .occurrences
+                .iter()
+                .filter(|edge| edge.role == ReferenceRole::Import)
+                .map(|edge| {
+                    let path = edge.binding.unit().key().as_str();
+                    let text = sources
+                        .iter()
+                        .find(|(from, _)| *from == path)
+                        .expect("importing fixture source")
+                        .1;
+                    (path, source_of(edge, text), target(edge))
+                })
+                .collect::<Vec<_>>();
+            found.sort_unstable();
+            let mut expected = vec![
+                (
+                    "control.mjs",
+                    "'#leaf'",
+                    "rift://symbol/local/~/javascript/@file/leaf.js",
+                ),
+                (
+                    "control.mjs",
+                    "'workspace-leaf'",
+                    "rift://symbol/local/~/javascript/@file/packages/leaf/index.mjs",
+                ),
+            ];
+            if language == rift_syntax::EcmaScriptLanguage::TypeScript || dynamic_esm {
+                expected.push((
+                    importer,
+                    "'#leaf'",
+                    "rift://symbol/local/~/javascript/@file/leaf.js",
+                ));
+            }
+            if dynamic_esm {
+                expected.push((
+                    importer,
+                    "'workspace-leaf'",
+                    "rift://symbol/local/~/javascript/@file/packages/leaf/index.mjs",
+                ));
+            }
+            assert_eq!(
+                found,
+                expected,
+                "{importer}, {config:?}: {:?}",
+                labelled(&result)
+            );
+        }
+    }
+}
+
+#[test]
+fn javascript_dynamic_imports_require_logical_module_identity() {
+    let source = "import('./leaf.js'); import('./unplaced.js');";
+    let sources = [
+        ("main.mjs", source),
+        ("leaf.js", "export const value = 1;"),
+        ("unplaced.js", "export const value = 2;"),
+    ];
+    for config in [None, Some(NODENEXT_CONFIG)] {
+        let metadata = config.map(|config| ("tsconfig.json", config));
+        let result = resolution_by(
+            "javascript",
+            &sources,
+            metadata.as_slice(),
+            WORK_MAX,
+            &|graph, documents, namespace, work_max| {
+                let unplaced = DocumentPlacement::project_path(documents[2].path)
+                    .expect("physical placement without a logical identity");
+                let documents = [
+                    StaticSource { ..documents[0] },
+                    StaticSource { ..documents[1] },
+                    StaticSource {
+                        placement: &unplaced,
+                        ..documents[2]
+                    },
+                ];
+                resolve_unshared(graph, &documents, namespace, work_max)
+            },
+        );
+        let found = result
+            .occurrences
+            .iter()
+            .filter(|edge| edge.role == ReferenceRole::Import)
+            .map(|edge| (source_of(edge, source), target(edge)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [(
+                "'./leaf.js'",
+                "rift://symbol/local/~/javascript/@file/leaf.js"
+            )],
+            "{config:?}: {:?}",
+            labelled(&result)
+        );
+    }
+}
+
+#[test]
+fn javascript_dynamic_import_edges_cover_js_ts_jsx_and_tsx() {
+    let source = "import('./leaf.js'); import(`./leaf.js`); import(name); import(`./${name}.js`);";
+    for (language, path) in [
+        ("javascript", "main.js"),
+        ("javascript", "main.jsx"),
+        ("typescript", "main.ts"),
+        ("typescript", "main.tsx"),
+    ] {
+        let result = resolution(
+            language,
+            &[(path, source), ("leaf.js", "export const value = 1;")],
+            &[("tsconfig.json", NODENEXT_CONFIG)],
+            WORK_MAX,
+        );
+        let found = result
+            .occurrences
+            .iter()
+            .filter(|edge| {
+                edge.role == ReferenceRole::Import && edge.binding.unit().key().as_str() == path
+            })
+            .map(|edge| (source_of(edge, source), target(edge)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [
+                (
+                    "'./leaf.js'",
+                    "rift://symbol/local/~/javascript/@file/leaf.js"
+                ),
+                (
+                    "`./leaf.js`",
+                    "rift://symbol/local/~/javascript/@file/leaf.js"
+                ),
+            ],
+            "{path}: {:?}",
+            labelled(&result)
+        );
+    }
+}
+
+#[test]
+fn typescript_1738_esm_imports_and_reexports_keep_exact_runtime_files() {
+    let source = "import { run } from './bridge.mjs'; export function use() { run(); }";
+    let result = resolution(
+        "typescript",
+        &[
+            ("main.mts", source),
+            ("bridge.mts", "export { run } from './tasks.js';"),
+            ("tasks.js", "export function run() {}"),
+            ("tasks/index.ts", "export function run() {}"),
+        ],
+        &[
+            ("tsconfig.json", r#"{"extends":"./base.json"}"#),
+            (
+                "base.json",
+                "{ // inherited mode\n \"compilerOptions\": {\"moduleResolution\": \"nodenext\",}, }",
+            ),
+        ],
+        WORK_MAX,
+    );
+    let found = calls(&result, "main.mts").collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "{:?}", labelled(&result));
+    assert!(target(found[0]).ends_with("tasks.js#run"));
+}
+
+#[test]
+fn typescript_1738_importers_resolve_commonjs_extensionless_and_explicit_esm_files() {
+    let common = "import { run } from './tasks'; export function use() { run(); }";
+    let esm = "import { run } from './tasks.js'; export function use() { run(); }";
+    let body = "export function run() {}";
+    let sources = [
+        ("main.cts", common),
+        ("main.mts", esm),
+        ("tasks", body),
+        ("tasks.js", body),
+    ];
+    let mut parsed = parse_sources(&[
+        ("main.cts", common),
+        ("main.mts", esm),
+        ("tasks.js", body),
+        ("tasks.js", body),
+    ]);
+    parsed[2].0 = ProjectPath::new("tasks").expect("extensionless path");
+    let result = resolution_from_parsed(
+        "typescript",
+        &sources,
+        &[(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"moduleResolution":"node16"}}"#,
+        )],
+        WORK_MAX,
+        &parsed,
+        &resolve_unshared,
+    );
+    for (from, expected) in [("main.cts", "tasks#run"), ("main.mts", "tasks.js#run")] {
+        let found = calls(&result, from).map(target).collect::<Vec<_>>();
+        assert_eq!(found.len(), 1, "{:?}", labelled(&result));
+        assert!(found[0].ends_with(expected), "{found:?}");
+    }
+}
+
+#[test]
+fn javascript_1738_esm_uses_explicit_files_among_extensionless_imports() {
+    let source = "import { run } from './tasks.js'; import { decoy } from './other'; export function use() { run(); decoy(); }";
+    let sources = [
+        ("main.js", source),
+        ("tasks.js", "export function run() {}"),
+        ("other", "export function decoy() {}"),
+        ("other.js", "export function decoy() {}"),
+        ("other/index.js", "export function decoy() {}"),
+    ];
+    let mut parsed = parse_sources(&[
+        sources[0],
+        sources[1],
+        ("other.js", sources[2].1),
+        sources[3],
+        sources[4],
+    ]);
+    parsed[2].0 = ProjectPath::new("other").expect("extensionless path");
+    // Node ESM file lookup applies to JavaScript under nodenext: `./other` names no file.
+    let result = resolution_from_parsed(
+        "javascript",
+        &sources,
+        &[
+            ("package.json", r#"{"type":"module"}"#),
+            ("tsconfig.json", NODENEXT_CONFIG),
+        ],
+        WORK_MAX,
+        &parsed,
+        &resolve_unshared,
+    );
+    let found = calls(&result, "main.js").map(target).collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "{:?}", labelled(&result));
+    assert!(found[0].ends_with("tasks.js#run"));
+    // With no config, as in a bundler project, `./other` still probes extensions.
+    for configs in [
+        &[("package.json", r#"{"type":"module"}"#)][..],
+        &[
+            ("package.json", r#"{"type":"module"}"#),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+            ),
+        ][..],
+    ] {
+        let probed = resolution(
+            "javascript",
+            &[sources[0], sources[1], sources[3]],
+            configs,
+            WORK_MAX,
+        );
+        let found = calls(&probed, "main.js").map(target).collect::<Vec<_>>();
+        assert_eq!(found.len(), 2, "{configs:?}: {:?}", labelled(&probed));
+        assert!(found.iter().any(|found| found.ends_with("tasks.js#run")));
+        assert!(found.iter().any(|found| found.ends_with("other.js#decoy")));
+    }
+    let common = resolution(
+        "javascript",
+        &[
+            ("main.cjs", "const run = require('./tasks').run; run();"),
+            ("tasks.js", "function run() {} module.exports = {run};"),
+        ],
+        &[("package.json", r#"{"type":"commonjs"}"#)],
+        WORK_MAX,
+    );
+    let found = calls(&common, "main.cjs").map(target).collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "{:?}", labelled(&common));
+    assert!(found[0].ends_with("tasks.js#run"));
+}
+
+#[test]
+fn typescript_1738_esm_private_imports_substitute_the_written_extension() {
+    let source = "import { run } from '#run'; export function use() { run(); }";
+    let result = resolution(
+        "typescript",
+        &[
+            ("main.mts", source),
+            ("tasks.ts", "export function run() {}"),
+            ("tasks/index.ts", "export function run() {}"),
+        ],
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"moduleResolution":"node16"}}"#,
+            ),
+            (
+                "package.json",
+                r##"{"name":"fixture","version":"1.0.0","type":"module","imports":{"#run":"./tasks.js"}}"##,
+            ),
+        ],
+        WORK_MAX,
+    );
+    let found = calls(&result, "main.mts").collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "{:?}", labelled(&result));
+    assert!(target(found[0]).ends_with("tasks.ts#run"));
+}
+
+#[test]
+fn javascript_1738_esm_reexports_keep_runtime_module_lookup() {
+    let source = "import { run } from './bridge.js'; export function use() { run(); }";
+    let result = resolution(
+        "javascript",
+        &[
+            ("main.js", source),
+            ("bridge.js", "export { run } from './tasks.js';"),
+            ("tasks.js", "export function run() {}"),
+        ],
+        &[
+            ("package.json", r#"{"type":"module"}"#),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"moduleResolution":"nodenext"}}"#,
+            ),
+        ],
+        WORK_MAX,
+    );
+    let found = calls(&result, "main.js").collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "{:?}", labelled(&result));
+    assert!(target(found[0]).ends_with("tasks.js#run"));
+}
+
+#[test]
+fn typescript_1738_relative_imports_use_the_compiler_and_importer_modes() {
+    let source = "import { run } from './folder'; import { direct } from './file.mjs'; export function use() { run(); direct(); }";
+    for (options, importer, package, expected_calls) in [
+        (r#"{"moduleResolution":"node16"}"#, "main.d.ts", "module", 1),
+        (
+            r#"{"moduleResolution":"nodenext"}"#,
+            "main.d.mts",
+            "commonjs",
+            1,
+        ),
+        (
+            r#"{"moduleResolution":"node16"}"#,
+            "main.mts",
+            "commonjs",
+            1,
+        ),
+        (r#"{"module":"nodenext"}"#, "main.ts", "module", 1),
+        (
+            r#"{"moduleResolution":"nodenext"}"#,
+            "main.d.cts",
+            "module",
+            2,
+        ),
+        (
+            r#"{"moduleResolution":"node16"}"#,
+            "main.d.ts",
+            "commonjs",
+            2,
+        ),
+        (
+            r#"{"moduleResolution":"bundler"}"#,
+            "main.d.mts",
+            "module",
+            2,
+        ),
+        (
+            r#"{"moduleResolution":"node10"}"#,
+            "main.d.mts",
+            "module",
+            2,
+        ),
+    ] {
+        let config = format!(r#"{{"compilerOptions":{options}}}"#);
+        let manifest = format!(r#"{{"type":"{package}"}}"#);
+        let result = resolution(
+            "typescript",
+            &[
+                (importer, source),
+                ("folder/main.d.ts", "export declare function run(): number;"),
+                ("folder/main.ts", "export function run() { return 1; }"),
+                (
+                    "folder/index.d.ts",
+                    "export declare function run(): number;",
+                ),
+                ("file.mts", "export function direct() { return 1; }"),
+            ],
+            &[
+                ("tsconfig.json", &config),
+                ("package.json", &manifest),
+                (
+                    "folder/package.json",
+                    r#"{"type":"commonjs","types":"main.d.ts","main":"main.js"}"#,
+                ),
+            ],
+            WORK_MAX,
+        );
+        assert_eq!(
+            calls(&result, importer).count(),
+            expected_calls,
+            "{options}, {importer}, {package}: {:?}",
+            labelled(&result)
+        );
+        assert!(calls(&result, importer).any(|edge| target(edge).ends_with("file.mts#direct")));
+    }
+}
+
+#[test]
 fn test_typescript_merged_type_alias_keeps_raw_property_containment() {
     let source = "declare namespace Config {
   namespace Options { export type Mode = 'strict'; }

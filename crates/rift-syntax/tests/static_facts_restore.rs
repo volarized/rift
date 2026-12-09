@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use rift_core::ProjectPath;
 use rift_syntax::{
     ByteRange, CssSyntaxProvider, DocumentPlacement, JavaScriptSyntaxProvider, PlacedAlias,
-    ShippedLanguage, StaticBindingKind, StaticFacts, StaticFunctionContext, SyntaxDocument,
-    SyntaxExportKind, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, SyntaxProvider, SyntaxSource,
-    TypeScriptDialect, tailwind_symbols,
+    ShippedLanguage, StaticBindingKind, StaticFacts, StaticFactsParts, StaticFunctionContext,
+    SyntaxDocument, SyntaxExportKind, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, SyntaxProvider,
+    SyntaxSource, TypeScriptDialect, tailwind_symbols,
 };
 
 fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
@@ -764,7 +764,32 @@ fn defined_exports_after_a_replacement_follow_the_exported_object() {
 fn javascript_jsdoc_type_reference_sites_restore() {
     let text = "/** @param {Input} value @returns {Output} */\nfunction run(value) {}\n/** @type {Value} */\nlet value;\n/** @typedef {{ first: First, second: Second[] }} Pair */\n/** @type {import('x').T | Local} */\nlet imported;\n";
     let document = restored(ShippedLanguage::JavaScript, text);
-    let references = statics(&document)
+    let facts = statics(&document);
+    let expected = [
+        ByteRange { start: 12, end: 17 },
+        ByteRange { start: 35, end: 41 },
+        ByteRange { start: 80, end: 85 },
+        ByteRange {
+            start: 115,
+            end: 149,
+        },
+        ByteRange {
+            start: 170,
+            end: 191,
+        },
+    ];
+    assert_eq!(facts.javascript_documented_types(), expected);
+    let rebuilt = StaticFacts::from_parts(
+        text,
+        SyntaxLimits::default(),
+        StaticFactsParts {
+            javascript_documented_types: facts.javascript_documented_types().to_vec(),
+            ..StaticFactsParts::default()
+        },
+    )
+    .expect("documented type ranges restore");
+    assert_eq!(rebuilt.javascript_documented_types(), expected);
+    let references = facts
         .references()
         .iter()
         .filter(|reference| reference.role == rift_core::ReferenceRole::Type)
