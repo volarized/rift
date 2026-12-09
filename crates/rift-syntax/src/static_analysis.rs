@@ -562,6 +562,27 @@ impl StaticRustMacroDefinition {
 }
 
 impl StaticBinding {
+    /// Whether this is a `let` binding row (`Shadow`, `RustValue`) lying with its scope and
+    /// evidence inside `body` of `source`, and not named `std`.
+    fn is_body_local(&self, source: &str, body: ByteRange) -> bool {
+        let within = |range: ByteRange| body.start <= range.start && range.end <= body.end;
+        let evidence = match self.kind {
+            StaticBindingKind::Shadow => true,
+            StaticBindingKind::RustValue { initializer } => within(initializer),
+            _ => false,
+        };
+        let name = usize::try_from(self.name.start)
+            .ok()
+            .zip(usize::try_from(self.name.end).ok())
+            .and_then(|(start, end)| source.get(start..end));
+        evidence
+            && within(self.name)
+            && within(self.scope)
+            && body.start <= self.available_from
+            && self.available_from <= body.end
+            && name.is_some_and(|name| name.strip_prefix("r#").unwrap_or(name) != "std")
+    }
+
     /// The row moved through `shift`, or `None` when a position lies inside the edit.
     fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
         Some(Self {
@@ -1472,7 +1493,18 @@ impl StaticFacts {
     /// Whether every row the Rust namespace pass reads moves through `shift` onto the row at
     /// the same index of `new`: uses, macro barriers, macro definitions, bindings, conditional
     /// items, inherent impls and mutable locals, under equal prelude macros.
-    pub(crate) fn rust_namespace_rows_shift(&self, new: &Self, shift: crate::EditShift) -> bool {
+    ///
+    /// The `let` binding rows (`Shadow`, `RustValue`) inside the edited body, given with its
+    /// source for each side, are left out on both sides unless named `std`: the pass reads
+    /// a binding row by its `RustUse`, `RustExternCrate` or `RustTypeParameter` kind, and
+    /// otherwise only to ask whether it binds `std` (`Scope::new` in `rust/macros.rs`).
+    pub(crate) fn rust_namespace_rows_shift(
+        &self,
+        new: &Self,
+        shift: crate::EditShift,
+        (old_source, old_body): (&str, ByteRange),
+        (new_source, new_body): (&str, ByteRange),
+    ) -> bool {
         fn rows<T: PartialEq>(old: &[T], new: &[T], map: impl Fn(&T) -> Option<T>) -> bool {
             old.len() == new.len()
                 && old
@@ -1480,6 +1512,28 @@ impl StaticFacts {
                     .zip(new)
                     .all(|(old, new)| map(old).as_ref() == Some(new))
         }
+        let bindings = || {
+            fn kept<'a>(
+                facts: &'a StaticFacts,
+                source: &str,
+                body: ByteRange,
+            ) -> Vec<&'a StaticBinding> {
+                facts
+                    .bindings()
+                    .iter()
+                    .filter(|row| !row.is_body_local(source, body))
+                    .collect()
+            }
+            let (old, new) = (
+                kept(self, old_source, old_body),
+                kept(new, new_source, new_body),
+            );
+            old.len() == new.len()
+                && old
+                    .iter()
+                    .zip(&new)
+                    .all(|(old, new)| old.shifted(shift).as_ref() == Some(*new))
+        };
         self.rust_crate_prelude() == new.rust_crate_prelude()
             && self.rust_file_prelude() == new.rust_file_prelude()
             && rows(self.rust_uses(), new.rust_uses(), |row| row.shifted(shift))
@@ -1493,7 +1547,7 @@ impl StaticFacts {
                 new.rust_macro_definitions(),
                 |row| row.shifted(shift),
             )
-            && rows(self.bindings(), new.bindings(), |row| row.shifted(shift))
+            && bindings()
             && rows(self.conditional_items(), new.conditional_items(), |row| {
                 row.shifted(shift)
             })

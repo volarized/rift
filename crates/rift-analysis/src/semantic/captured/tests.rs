@@ -992,9 +992,11 @@ fn a_body_edit_keeps_the_rust_preparation_and_equals_cold() {
         }
     };
     assert_eq!(outcome("second();"), "reused");
-    // A `let` adds a local binding declaration and a `StaticBinding` row.
-    assert_eq!(outcome("let x = 1;"), "source");
-    // A `println!` adds a Rust macro invocation range.
+    // A `let` adds a local binding declaration and a `StaticBinding` row inside the body,
+    // which the namespace pass ignores.
+    assert_eq!(outcome("let x = 1;"), "reused");
+    // The first macro call nested in a function body turns the library walk of the file
+    // open: `module_traversal_is_closed` admits crate-level invocations only.
     assert_eq!(outcome("println!(\"x\");"), "source");
     assert_eq!(outcome("impl Third {}"), "source");
 }

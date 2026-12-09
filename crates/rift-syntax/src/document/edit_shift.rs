@@ -221,24 +221,29 @@ impl EditShift {
             })
     }
 
-    /// Whether a function body, at the same index in both symbol lists, strictly encloses the
-    /// changed region in both sources and moves its end by the length difference.
-    fn in_one_body(self, old: &[SyntaxSymbol], new: &[SyntaxSymbol]) -> bool {
+    /// The body ranges, old and new, of the function whose body strictly encloses the changed
+    /// region in both sources and moves its end by the length difference. Functions pair by
+    /// index among the symbols that are not local bindings, as an added local shifts the rest.
+    fn edited_body(
+        self,
+        old: &[SyntaxSymbol],
+        new: &[SyntaxSymbol],
+    ) -> Option<(ByteRange, ByteRange)> {
         let (old_inside, new_inside) = (self.old_inside(), self.new_inside());
         let encloses =
             |body: ByteRange, inside: ByteRange| body.start < inside.start && inside.end < body.end;
-        old.iter().zip(new).any(|(old, new)| {
-            RustSymbolKind::Function.matches(old.kind)
-                && RustSymbolKind::Function.matches(new.kind)
-                && old
-                    .body_range
-                    .zip(new.body_range)
-                    .is_some_and(|(old, new)| {
-                        encloses(old, old_inside)
-                            && encloses(new, new_inside)
-                            && old.start == new.start
-                            && self.range(old) == Some(new)
-                    })
+        declared(old).zip(declared(new)).find_map(|(old, new)| {
+            if !RustSymbolKind::Function.matches(old.kind)
+                || !RustSymbolKind::Function.matches(new.kind)
+            {
+                return None;
+            }
+            old.body_range.zip(new.body_range).filter(|(old, new)| {
+                encloses(*old, old_inside)
+                    && encloses(*new, new_inside)
+                    && old.start == new.start
+                    && self.range(*old) == Some(*new)
+            })
         })
     }
 }
@@ -254,11 +259,36 @@ fn rows<T>(old: Option<&[T]>, new: Option<&[T]>, row: impl Fn(&T, &T) -> bool) -
     }
 }
 
+/// The symbols that are not local bindings.
+fn declared(symbols: &[SyntaxSymbol]) -> impl Iterator<Item = &SyntaxSymbol> {
+    symbols
+        .iter()
+        .filter(|symbol| !symbol.is_rust_local_binding())
+}
+
+/// The symbols but the local bindings declared inside `body`.
+fn outside_body(symbols: &[SyntaxSymbol], body: ByteRange) -> impl Iterator<Item = &SyntaxSymbol> {
+    let within = move |range: ByteRange| body.start <= range.start && range.end <= body.end;
+    symbols.iter().filter(move |symbol| {
+        !(symbol.is_rust_local_binding() && within(symbol.range) && within(symbol.item_range))
+    })
+}
+
 impl SyntaxFacts {
     /// The shift from `old_source` to `new_source` when the change is a body edit: both Rust
     /// parses are free of errors, one function body encloses the whole change in both, and
     /// every row the Rust namespace pass reads moves through the shift onto the row at the same
     /// index of `new`. `None` is a miss: the caller treats the file as changed.
+    ///
+    /// Local binding declarations and their `let` binding rows (`Shadow`, `RustValue`) that
+    /// lie inside the edited body are left out of that compare on both sides, so a `let` may
+    /// be added or removed: the namespace pass anchors a local only for a package release
+    /// (`file_anchors`), reads crate-level symbols only for its macro and module events, and
+    /// reads a binding row only by kind (`RustUse`, `RustExternCrate`, `RustTypeParameter`)
+    /// or when it is named `std` (`Scope::new` in `rust/macros.rs`), which still refuses.
+    /// A macro invocation added in a body still refuses: `module_traversal_is_closed` reads
+    /// every invocation range and admits crate-level ones only, so the first one in a body
+    /// opens the library walk of the file.
     ///
     /// These facts must come from `old_source` and `new` from `new_source`; the sources are
     /// compared byte by byte, with no digest.
@@ -277,13 +307,27 @@ impl SyntaxFacts {
             || new.has_errors
             || new.syntax_limits != Some(limits)
             || self.left_out_declarations != new.left_out_declarations
-            || self.symbols.len() != new.symbols.len()
         {
             return None;
         }
         let shift = EditShift::between(old_source, new_source)?;
+        let (old_body, new_body) = shift.edited_body(&self.symbols, &new.symbols)?;
+        let symbols = || {
+            let old = outside_body(&self.symbols, old_body).collect::<Vec<_>>();
+            let new = outside_body(&new.symbols, new_body).collect::<Vec<_>>();
+            old.len() == new.len()
+                && old
+                    .iter()
+                    .zip(&new)
+                    .all(|(old, new)| shift.symbol(old, new))
+        };
         let static_rows = || match (&self.static_facts, &new.static_facts) {
-            (Some(old), Some(new)) => old.rust_namespace_rows_shift(new, shift),
+            (Some(old), Some(new)) => old.rust_namespace_rows_shift(
+                new,
+                shift,
+                (old_source, old_body),
+                (new_source, new_body),
+            ),
             (None, None) => true,
             _ => false,
         };
@@ -296,12 +340,7 @@ impl SyntaxFacts {
                 .zip(new.rust_macro_invocation_ranges(new_source, ranges_max))
                 .is_some_and(|(old, new)| shift.ranges(&old, &new))
         };
-        (shift.in_one_body(&self.symbols, &new.symbols)
-            && self
-                .symbols
-                .iter()
-                .zip(&new.symbols)
-                .all(|(old, new)| shift.symbol(old, new))
+        (symbols()
             && rows(self.scope(), new.scope(), |old, new| {
                 shift.scope_row(old, new)
             })
@@ -403,6 +442,35 @@ mod tests {
     #[test]
     fn a_use_added_in_a_body_is_not() {
         assert_eq!(body_edit(&edited("    use std::fmt;\n")), None);
+    }
+
+    #[test]
+    fn a_macro_rules_added_in_a_body_is_not() {
+        assert_eq!(
+            body_edit(&edited("    macro_rules! inner { () => {}; }\n")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_let_added_in_a_body_is_a_body_edit() {
+        let after = edited("    let x = 1;\n");
+        let shift = body_edit(&after).expect("a body edit");
+        let (old, new) = (facts(BEFORE), facts(&after));
+        for name in ["second", "Third"] {
+            let (old, new) = (declaration(&old, name), declaration(&new, name));
+            assert_eq!(shift.map(old.range), Mapped::Moved(new.range));
+        }
+    }
+
+    #[test]
+    fn a_local_named_std_is_not() {
+        assert_eq!(body_edit(&edited("    let std = 1;\n")), None);
+    }
+
+    #[test]
+    fn a_first_macro_call_in_a_body_is_not() {
+        assert_eq!(body_edit(&edited("    println!(\"x\");\n")), None);
     }
 
     #[test]
