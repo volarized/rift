@@ -189,6 +189,21 @@ impl DeclarationFiles {
         files
     }
 
+    /// How many paths this index and `other` file under the very same declarations.
+    #[cfg(test)]
+    pub(crate) fn shared_with(&self, other: &Self) -> usize {
+        self.files()
+            .into_iter()
+            .filter(|(path, filed)| other.get(path).is_some_and(|held| Arc::ptr_eq(held, filed)))
+            .count()
+    }
+
+    /// A handle that upgrades while any index still reads this base.
+    #[cfg(test)]
+    pub(crate) fn base_readers(&self) -> std::sync::Weak<impl Sized + use<>> {
+        Arc::downgrade(&self.base)
+    }
+
     /// Whether this index and `other` read one base.
     pub(crate) fn shares_base_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.base, &other.base)

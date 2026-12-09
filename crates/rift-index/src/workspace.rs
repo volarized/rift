@@ -4144,13 +4144,13 @@ impl WorkspaceIndex {
         };
         let file = match (self.language.excludes_lockfile(&absolute), class) {
             (true, _) => self
-                .catalog_reread(path, &absolute, read)?
+                .catalog_reread(&absolute, read)?
                 .map(ChangedFile::Lockfile),
-            (false, ClassifiedPath::Text) => self
-                .catalog_reread(path, &absolute, read)?
-                .map(ChangedFile::Text),
+            (false, ClassifiedPath::Text) => {
+                self.catalog_reread(&absolute, read)?.map(ChangedFile::Text)
+            }
             (false, ClassifiedPath::Source(provider)) => {
-                self.catalog_reread(path, &absolute, read)?.map(|file| {
+                self.catalog_reread(&absolute, read)?.map(|file| {
                     ChangedFile::Source(ParsedSource::parse(
                         file,
                         &absolute,
@@ -4170,19 +4170,23 @@ impl WorkspaceIndex {
     /// stat the read observed is recorded.
     fn catalog_reread(
         &self,
-        path: &ProjectPath,
         absolute: &Path,
         read: &BuildRead,
     ) -> Result<IndexRead<TextSourceFile>, RiftError> {
-        Ok(
-            catalog_file(&self.root, absolute, self.limits, read)?.map(|file| {
-                self.held_text(path)
-                    .filter(|held| held.content() == file.content())
-                    .map_or(file.clone(), |held| {
-                        held.reread(file.read_record(), file.executable())
-                    })
-            }),
-        )
+        Ok(catalog_file(&self.root, absolute, self.limits, read)?.map(|file| self.reread(file)))
+    }
+
+    /// `file`, just read, under the identity key this index holds its path under when the
+    /// bytes are equal: every fact keyed by it is shared, and the stat the read observed
+    /// is recorded. A file with other bytes stays as it was read.
+    fn reread(&self, file: TextSourceFile) -> TextSourceFile {
+        match self
+            .held_text(file.path())
+            .filter(|held| held.content() == file.content())
+        {
+            Some(held) => held.reread(file.read_record(), file.executable()),
+            None => file,
+        }
     }
 
     /// The catalog file this index holds at `path`, the files it left out after reading
@@ -9166,6 +9170,12 @@ impl ChangedFile {
 impl ParsedSource {
     /// Reads one source file and parses it with the provider that claimed it, or takes the
     /// file `previous` parsed from the same bytes at the same path.
+    ///
+    /// A read whose bytes equal what `previous` holds at the path keeps that file's
+    /// identity key, whatever identity the read itself observed. A file a preparation
+    /// took from its peer is held under the peer's key, and a touched file under the key
+    /// of its earlier stat: without this, a whole scan would key each one anew and parse it
+    /// again.
     fn read(
         root: &Path,
         path: &Path,
@@ -9176,7 +9186,10 @@ impl ParsedSource {
     ) -> Result<IndexRead<Self>, RiftError> {
         Ok(catalog_file(root, path, limits, read)?.map(|file| {
             Self::parse(
-                file,
+                match previous {
+                    Some(index) => index.reread(file),
+                    None => file,
+                },
                 path,
                 provider,
                 (limits.syntax(), limits.files_max()),
@@ -20008,6 +20021,134 @@ mod tests {
         });
         assert!(!beside.declarations_share_base_with(&base));
         assert_eq!(beside.declaration_overlay_paths().count(), 0);
+    }
+
+    /// A main checkout of six committed Rust sources and a linked worktree of it whose
+    /// `b.rs` holds one more declaration.
+    fn main_and_linked_checkouts() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        use rift_history::fixture::{commit_all, git, init};
+
+        let main = tempfile::tempdir().expect("main checkout");
+        let parent = tempfile::tempdir().expect("linked checkout parent");
+        let linked = parent.path().join("linked");
+        let modules = ["a", "b", "c", "d", "e"];
+        init(main.path());
+        let library = modules
+            .map(|module| format!("pub mod {module};\n"))
+            .concat();
+        fs::write(main.path().join("lib.rs"), library).expect("source");
+        for module in modules {
+            fs::write(
+                main.path().join(format!("{module}.rs")),
+                format!("pub fn {module}() {{}}\n"),
+            )
+            .expect("source");
+        }
+        commit_all(main.path(), "add sources");
+        git(
+            main.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().expect("temporary path is UTF-8"),
+                "HEAD",
+            ],
+        );
+        fs::write(linked.join("b.rs"), "pub fn b() {}\npub fn added() {}\n")
+            .expect("edited source");
+        (main, parent, linked)
+    }
+
+    /// Issue #1807: a whole scan of a seeded checkout that changed nothing keeps every
+    /// parsed file and every file's declarations. The files taken from the peer are held
+    /// under the peer's identity key, which the scan's own read does not observe.
+    #[test]
+    fn test_a_whole_scan_of_a_seeded_checkout_keeps_the_files_taken_from_its_peer() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        let base = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, |preparation| {
+            preparation.seed_from_base(Arc::clone(&base))
+        });
+
+        let scanned = seeded
+            .rescanned(&SourceVisibility::default())
+            .expect("whole scan");
+
+        assert_eq!(scanned.file_count(), 6);
+        assert_eq!(
+            scanned.sources_shared_with(&seeded),
+            6,
+            "no file is parsed again"
+        );
+        assert_eq!(
+            scanned
+                .documentation_declarations
+                .shared_with(&seeded.documentation_declarations),
+            6,
+            "every file keeps its declarations"
+        );
+        assert!(scanned.declarations_share_base_with(&base));
+        assert_eq!(
+            scanned
+                .declaration_overlay_paths()
+                .map(ProjectPath::as_str)
+                .collect::<Vec<_>>(),
+            ["b.rs"]
+        );
+        assert_publishes_as_cold(&scanned, &linked, "a whole scan of a seeded checkout");
+    }
+
+    /// The main checkout publishes again after an edit. The linked checkout's next whole
+    /// capture is layered over the new publication, the earlier base is released once no
+    /// index reads it, and the linked index reads what a cold build of its tree publishes.
+    #[test]
+    fn test_a_linked_checkout_moves_to_the_main_checkouts_newer_publication() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        let first = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let earlier_base = first.documentation_declarations.base_readers();
+        let layered = seeded_publication(&linked, |preparation| {
+            preparation.seed_from_base(Arc::clone(&first))
+        });
+        assert!(layered.declarations_share_base_with(&first));
+
+        fs::write(
+            main.path().join("a.rs"),
+            "pub fn a() {}\npub fn newer() {}\n",
+        )
+        .expect("edited main source");
+        let second = first
+            .rescanned(&SourceVisibility::default())
+            .expect("the main checkout publishes again");
+        assert_eq!(second.declaration_overlay_paths().count(), 0);
+        let moved = layered
+            .rescanned(&SourceVisibility::default())
+            .expect("the linked checkout's whole capture")
+            .layered_over(&second);
+
+        assert!(moved.declarations_share_base_with(&second));
+        assert!(!moved.declarations_share_base_with(&first));
+        assert_eq!(
+            moved
+                .declaration_overlay_paths()
+                .map(ProjectPath::as_str)
+                .collect::<Vec<_>>(),
+            ["a.rs", "b.rs"],
+            "the file the main checkout edited and the file the linked one edited"
+        );
+        assert_publishes_as_cold(&moved, &linked, "over the newer publication");
+        assert_publishes_as_cold(&second, main.path(), "the newer base");
+        assert!(
+            earlier_base.upgrade().is_some(),
+            "its readers still hold it"
+        );
+        drop(layered);
+        drop(first);
+        assert!(
+            earlier_base.upgrade().is_none(),
+            "the earlier base is released with its last reader"
+        );
     }
 
     /// A peer derived under other inputs is left out, and the preparation publishes what
