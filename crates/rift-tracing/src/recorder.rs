@@ -135,6 +135,91 @@ fn register_second_dispatcher() {
     });
 }
 
+/// Installs the dispatcher a span opened under as the thread's default while the span closes.
+///
+/// When `tracing-subscriber`'s `Registry` releases a span, it releases the span's parent
+/// through the thread's default dispatcher (`DataInner::clear`, `registry/sharded.rs`,
+/// 0.3.23). A span can close on a thread whose default is another dispatcher, such as a
+/// recorder a test installed after the span opened: that registry never issued the
+/// parent's id and panics, "tried to drop a ref to {:?}, but no such span exists!"
+/// (#1735). As a span with a parent closes, the layer installs the dispatcher it is part
+/// of, the dispatcher the span opened under, as the thread's default and leaves the guard
+/// in the span's extensions, which the registry clears after it releases the parent. The
+/// layers after this one, and the records emitted inside the clear, such as those of the
+/// parent's close, go to that dispatcher.
+///
+/// The registry does not always clear the span on the closing thread. Any reference to
+/// the span's slot, such as the one `Registry::try_close` holds across its `fetch_sub`
+/// (`registry/sharded.rs`, 0.3.23) or the one `span_data` returns, defers the clear:
+/// `sharded-slab` 0.1.7's `Pool::clear` states "if another thread is currently accessing
+/// that value, this marks it to be cleared by that thread when it is done accessing that
+/// value". The guard then drops on that thread, and [`SpanDispatchGuard`] forgets it
+/// there. The closing thread keeps the span's dispatcher as its default until its own
+/// recorder drops; the clearing thread's default stays its own.
+///
+/// Only the test subscribers carry this layer. The
+/// [`TracingRuntime`](crate::TracingRuntime) subscriber in `runtime.rs` carries none,
+/// because a production process holds one dispatcher.
+#[derive(Default)]
+struct SpanDispatchLayer {
+    /// The dispatcher this layer is part of, set when it registers.
+    dispatch: OnceLock<tracing::dispatcher::WeakDispatch>,
+}
+
+/// The default [`SpanDispatchLayer`] installs for a closing span, kept in the span's
+/// extensions until the registry clears them.
+struct SpanDispatchGuard {
+    /// The thread the default was installed on.
+    thread: std::thread::ThreadId,
+    /// Restores the default the thread had, when dropped on [`Self::thread`].
+    guard: Option<tracing::dispatcher::DefaultGuard>,
+}
+
+impl Drop for SpanDispatchGuard {
+    /// A `DefaultGuard` restores the default of the thread it drops on. On a thread that
+    /// clears the span for the closing one, it would install the closing thread's
+    /// previous default there, so it is forgotten instead.
+    fn drop(&mut self) {
+        let Some(guard) = self.guard.take() else {
+            return;
+        };
+        if std::thread::current().id() != self.thread {
+            std::mem::forget(guard);
+        }
+    }
+}
+
+impl<S> tracing_subscriber::layer::Layer<S> for SpanDispatchLayer
+where
+    S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
+{
+    fn on_register_dispatch(&self, subscriber: &tracing::Dispatch) {
+        let _ = self.dispatch.set(subscriber.downgrade());
+    }
+
+    /// The guard records this thread: the registry may clear the span on another one
+    /// (see [`SpanDispatchLayer`]).
+    fn on_close(&self, id: tracing::span::Id, context: tracing_subscriber::layer::Context<'_, S>) {
+        let Some(span) = context.span(&id) else {
+            return;
+        };
+        if span.parent().is_none() {
+            return;
+        }
+        let Some(own) = self
+            .dispatch
+            .get()
+            .and_then(tracing::dispatcher::WeakDispatch::upgrade)
+        else {
+            return;
+        };
+        span.extensions_mut().insert(SpanDispatchGuard {
+            thread: std::thread::current().id(),
+            guard: Some(tracing::dispatcher::set_default(&own)),
+        });
+    }
+}
+
 /// Installs the standard OTLP layer for a test without a scoped recorder.
 pub(crate) fn stream_unscoped() {
     if RECORDER_INSTALLED.load(Ordering::Relaxed)
@@ -156,6 +241,7 @@ pub(crate) fn stream_unscoped() {
         .with(FlightLayer::new(Arc::clone(&flights)))
         .with(layer)
         .with(filter)
+        .with(SpanDispatchLayer::default())
         .with(unscoped::StopAtRecorder);
     if tracing::subscriber::set_global_default(subscriber).is_err() {
         return;
@@ -429,7 +515,8 @@ impl ScopedRecorderBuilder {
             .with(
                 self.stderr_writer
                     .map(|writer| StderrLines::new(writer, LevelColor::Plain)),
-            );
+            )
+            .with(SpanDispatchLayer::default());
         let recorder = ScopedRecorder {
             _in_flight: in_flight,
             _default: tracing::subscriber::set_default(subscriber),

@@ -635,6 +635,25 @@ impl RiftMcp {
                     }
                     frontier.extend(reached);
                     visited.insert(seed);
+                } else if walk.step.direction == TraversalDirection::Out
+                    && walk.step.kind == EdgeKind::Calls
+                    && !walk.configuration.enabled
+                {
+                    // With global access off, an outgoing call step reads a dependency
+                    // target only from its installed source. A target without one leaves
+                    // its calls out of the walk, and every fact acquired so far stands.
+                    walk.acquired.partial = true;
+                    let warning = ReadWarning::EdgeCoverageMissing {
+                        kinds: vec![EdgeKind::Calls],
+                        detail:
+                            "global access is off and some dependency targets of this walk have \
+                                 no installed source, so their calls are missing from this answer"
+                                .to_owned(),
+                    };
+                    if !walk.acquired.warnings.contains(&warning) {
+                        walk.acquired.warnings.push(warning);
+                    }
+                    visited.insert(seed);
                 } else {
                     visited.insert(seed.clone());
                     remote_seeds.push(seed);
@@ -1013,6 +1032,7 @@ impl<'request> AdjacencyWalk<'request> {
                 deadline,
             ))
             .await?;
+            self.acquired.admit_package_details(&inventory)?;
             self.captured_readiness_only &= inventory.captured_readiness_only;
             self.acquired
                 .warnings
