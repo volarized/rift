@@ -124,6 +124,75 @@ fn nested_recorders_restore_the_previous_default_when_dropped() -> TestResult {
     Ok(())
 }
 
+/// A span closes under the dispatcher it opened under (#1735): a recorder installed after
+/// the child's parent and grandparent were dropped is the thread's default when the child
+/// drops. The closes the child's release sets off, the parent's and then the
+/// grandparent's, run in the registry that issued them, not in the recorder's. The
+/// recorder takes the thread's records again once the child closed.
+#[test]
+fn a_child_span_closes_under_its_dispatcher_after_a_recorder_installs() -> TestResult {
+    let (outer, mut outer_drain) = ScopedRecorder::builder().install()?;
+    let grandparent = tracing::info_span!("index.grandparent");
+    let parent = tracing::info_span!(parent: &grandparent, "index.parent");
+    let child = tracing::info_span!(parent: &parent, "index.child");
+    drop(parent);
+    drop(grandparent);
+    let (inner, mut inner_drain) = ScopedRecorder::builder().install()?;
+    drop(child);
+    crate::info!("after the child closed");
+    drop(inner);
+    drop(outer);
+
+    assert_eq!(
+        messages(&inner_drain.queued_records()),
+        ["after the child closed"]
+    );
+    assert!(!messages(&outer_drain.queued_records()).contains(&"after the child closed"));
+    Ok(())
+}
+
+/// The registry clears a closed span on a thread that still holds a reference to it when
+/// the close returns, once that thread lets go. The default the closing thread installed
+/// for the close is not restored there: the clearing thread keeps its own, and its records
+/// do not reach the recorder the closing thread held.
+#[test]
+fn a_span_cleared_on_another_thread_leaves_that_thread_its_own_default() -> TestResult {
+    use tracing_subscriber::registry::LookupSpan as _;
+
+    let (outer, _outer_drain) = ScopedRecorder::builder().install()?;
+    let parent = tracing::info_span!("index.parent");
+    let child = tracing::info_span!(parent: &parent, "index.child");
+    let child_id = child.id().ok_or("the recorder enables the child")?;
+    let dispatch = tracing::dispatcher::get_default(tracing::Dispatch::clone);
+    let (held, held_signal) = std::sync::mpsc::channel::<()>();
+    let (closed, closed_signal) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let registry = dispatch
+            .downcast_ref::<tracing_subscriber::Registry>()
+            .expect("the recorder's subscriber is a registry");
+        let data = registry.span_data(&child_id).expect("the child is open");
+        held.send(()).expect("the test thread waits for the hold");
+        closed_signal
+            .recv()
+            .expect("the test thread closes the child");
+        drop(data);
+        crate::info!("on the clearing thread");
+    });
+    held_signal.recv()?;
+    let (inner, mut inner_drain) = ScopedRecorder::builder().install()?;
+    drop(child);
+    closed.send(())?;
+    holder
+        .join()
+        .map_err(|_| "the holding thread does not panic")?;
+    drop(inner);
+    drop(parent);
+    drop(outer);
+
+    assert!(!messages(&inner_drain.queued_records()).contains(&"on the clearing thread"));
+    Ok(())
+}
+
 /// The callsite's first emit is on a thread without a recorder, which decides nothing for the
 /// recorder's thread.
 #[test]
