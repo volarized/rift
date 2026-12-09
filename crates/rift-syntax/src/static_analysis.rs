@@ -502,6 +502,175 @@ pub struct StaticConditionalItem {
     pub attribute: ByteRange,
 }
 
+impl StaticConditionalItem {
+    /// The row moved through `shift`, or `None` when an end lies inside the edit.
+    fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
+        Some(Self {
+            range: shift.range(self.range)?,
+            attribute: shift.range(self.attribute)?,
+        })
+    }
+}
+
+impl StaticInherentImpl {
+    /// The row moved through `shift`, or `None` when an end lies inside the edit.
+    fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
+        Some(Self {
+            range: shift.range(self.range)?,
+            type_path: shift.range(self.type_path)?,
+        })
+    }
+}
+
+impl StaticRustUse {
+    /// The row moved through `shift`, or `None` when an end lies inside the edit.
+    fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
+        Some(Self {
+            range: shift.range(self.range)?,
+            path: self
+                .path
+                .iter()
+                .map(|range| shift.range(*range))
+                .collect::<Option<Vec<_>>>()?,
+            scope: shift.scope(self.scope)?,
+            glob: self.glob,
+            visibility: shift.optional(self.visibility)?,
+        })
+    }
+}
+
+impl StaticRustMacroBarrier {
+    /// The row moved through `shift`, or `None` when an end lies inside the edit.
+    fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
+        Some(Self {
+            item: shift.range(self.item)?,
+            scope: shift.scope(self.scope)?,
+            ..*self
+        })
+    }
+}
+
+impl StaticRustMacroDefinition {
+    /// The row moved through `shift`, or `None` when an end lies inside the edit.
+    fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
+        Some(Self {
+            name: shift.range(self.name)?,
+            item: shift.range(self.item)?,
+            scope: shift.scope(self.scope)?,
+        })
+    }
+}
+
+impl StaticBinding {
+    /// The row moved through `shift`, or `None` when a position lies inside the edit.
+    fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
+        Some(Self {
+            name: shift.range(self.name)?,
+            scope: shift.range(self.scope)?,
+            available_from: shift.position(self.available_from)?,
+            kind: self.kind.shifted(shift)?,
+        })
+    }
+}
+
+impl StaticBindingKind {
+    /// The evidence moved through `shift`, or `None` when a range end lies inside the edit.
+    fn shifted(self, shift: crate::EditShift) -> Option<Self> {
+        let range = |range: ByteRange| shift.range(range);
+        Some(match self {
+            Self::JavaScriptImport { module, export } => Self::JavaScriptImport {
+                module: range(module)?,
+                export: shift.optional(export)?,
+            },
+            Self::JavaScriptEdgeNamespace { module } => Self::JavaScriptEdgeNamespace {
+                module: range(module)?,
+            },
+            Self::JavaScriptRequire {
+                require,
+                module,
+                export,
+            } => Self::JavaScriptRequire {
+                require: range(require)?,
+                module: range(module)?,
+                export: shift.optional(export)?,
+            },
+            Self::JavaScriptTypeImport { module, export } => Self::JavaScriptTypeImport {
+                module: range(module)?,
+                export: range(export)?,
+            },
+            Self::JavaScriptClassValue { body } => {
+                Self::JavaScriptClassValue { body: range(body)? }
+            }
+            Self::JavaScriptInstance { constructor } => Self::JavaScriptInstance {
+                constructor: range(constructor)?,
+            },
+            Self::JavaScriptConstInstance { constructor } => Self::JavaScriptConstInstance {
+                constructor: range(constructor)?,
+            },
+            Self::PythonImport { module, export } => Self::PythonImport {
+                module: range(module)?,
+                export: shift.optional(export)?,
+            },
+            Self::PythonReceiver { class_name } => Self::PythonReceiver {
+                class_name: range(class_name)?,
+            },
+            Self::PythonAnnotation { annotation } => Self::PythonAnnotation {
+                annotation: range(annotation)?,
+            },
+            Self::PythonInstance { constructor } => Self::PythonInstance {
+                constructor: range(constructor)?,
+            },
+            Self::PythonAlias { value } => Self::PythonAlias {
+                value: range(value)?,
+            },
+            Self::PythonElement { iterable, position } => Self::PythonElement {
+                iterable: range(iterable)?,
+                position,
+            },
+            Self::PythonUnpacked { value, position } => Self::PythonUnpacked {
+                value: range(value)?,
+                position,
+            },
+            Self::PythonMemberWrite { receiver } => Self::PythonMemberWrite {
+                receiver: range(receiver)?,
+            },
+            Self::PythonGuard { annotation } => Self::PythonGuard {
+                annotation: range(annotation)?,
+            },
+            Self::PythonFunction {
+                annotation,
+                decorator,
+            } => Self::PythonFunction {
+                annotation: range(annotation)?,
+                decorator: shift.optional(decorator)?,
+            },
+            Self::PythonModule { module } => Self::PythonModule {
+                module: range(module)?,
+            },
+            Self::RustUse { path } => Self::RustUse { path: range(path)? },
+            Self::RustExternCrate { crate_name } => Self::RustExternCrate {
+                crate_name: range(crate_name)?,
+            },
+            Self::RustReceiver { type_path } => Self::RustReceiver {
+                type_path: range(type_path)?,
+            },
+            Self::RustValue { initializer } => Self::RustValue {
+                initializer: range(initializer)?,
+            },
+            Self::Local
+            | Self::Shadow
+            | Self::TypeScriptInference
+            | Self::JavaScriptTypeDeclaration
+            | Self::PythonNone
+            | Self::PythonEmptyList
+            | Self::PythonGlobal
+            | Self::PythonNonlocal
+            | Self::RustBlockType
+            | Self::RustTypeParameter => self,
+        })
+    }
+}
+
 /// One simple parameter of function-like syntax, by position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StaticParameter {
@@ -1298,6 +1467,44 @@ impl StaticFacts {
     #[must_use]
     pub fn rust_macro_barriers(&self) -> &[StaticRustMacroBarrier] {
         &self.0.rust_macro_barriers
+    }
+
+    /// Whether every row the Rust namespace pass reads moves through `shift` onto the row at
+    /// the same index of `new`: uses, macro barriers, macro definitions, bindings, conditional
+    /// items, inherent impls and mutable locals, under equal prelude macros.
+    pub(crate) fn rust_namespace_rows_shift(&self, new: &Self, shift: crate::EditShift) -> bool {
+        fn rows<T: PartialEq>(old: &[T], new: &[T], map: impl Fn(&T) -> Option<T>) -> bool {
+            old.len() == new.len()
+                && old
+                    .iter()
+                    .zip(new)
+                    .all(|(old, new)| map(old).as_ref() == Some(new))
+        }
+        self.rust_crate_prelude() == new.rust_crate_prelude()
+            && self.rust_file_prelude() == new.rust_file_prelude()
+            && rows(self.rust_uses(), new.rust_uses(), |row| row.shifted(shift))
+            && rows(
+                self.rust_macro_barriers(),
+                new.rust_macro_barriers(),
+                |row| row.shifted(shift),
+            )
+            && rows(
+                self.rust_macro_definitions(),
+                new.rust_macro_definitions(),
+                |row| row.shifted(shift),
+            )
+            && rows(self.bindings(), new.bindings(), |row| row.shifted(shift))
+            && rows(self.conditional_items(), new.conditional_items(), |row| {
+                row.shifted(shift)
+            })
+            && rows(self.inherent_impls(), new.inherent_impls(), |row| {
+                row.shifted(shift)
+            })
+            && rows(
+                self.rust_mutable_locals(),
+                new.rust_mutable_locals(),
+                |row| shift.range(*row),
+            )
     }
 
     /// Sorted `let mut` declarations that this file names as plain locals. They keep
