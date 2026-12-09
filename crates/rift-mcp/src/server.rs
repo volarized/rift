@@ -5721,6 +5721,90 @@ done
         Ok(())
     }
 
+    /// A request-time capture refused while the initial preparation is the publication is
+    /// the indexing state: `search` answers it as the read before it did, never as a failure.
+    #[tokio::test]
+    async fn a_refused_capture_during_preparation_answers_indexing_in_progress() -> TestResult {
+        let (_directory, assembled) = starting_fixture().await?;
+        let _initial = crate::validation::discover_initial_workspace(&assembled.context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        let publication = Arc::clone(&assembled.server.published.read().await.current);
+        assert!(publication.preparation.is_some());
+        drop(publication);
+        assembled.server.force_capture(|_| {
+            errors::server::read_unavailable()
+                .operation("workspace capture")
+                .detail("captured build paths changed during validation")
+                .fail()
+        });
+        let server = assembled.server.clone();
+        let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(async move {
+            let service = server
+                .serve(server_transport)
+                .await
+                .expect("server initializes");
+            service.waiting().await.expect("server stops")
+        });
+        let client = ().serve(client_transport).await?;
+        let request = CallToolRequestParams::new("search").with_arguments(arguments(
+            &json!({"query": "ASK { ?s a :Symbol; :name \"beacon\" }"}),
+        )?);
+        let answer = client.call_tool(request).await?;
+        assert_ne!(answer.is_error, Some(true), "{answer:?}");
+        let text = answer
+            .content
+            .iter()
+            .filter_map(|content| content.as_text())
+            .map(|content| content.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains(crate::output::INDEXING_MESSAGE), "{text}");
+        client.cancel().await?;
+        serving.await?;
+        Ok(())
+    }
+
+    /// A failure that is not the transient preparation window still fails while the
+    /// initial preparation is the publication.
+    #[tokio::test]
+    async fn a_real_failure_during_preparation_still_fails() -> TestResult {
+        use rift_protocol::query::{QUERY_MAX_RESULTS, QueryParams};
+
+        let (_directory, assembled) = starting_fixture().await?;
+        let _initial = crate::validation::discover_initial_workspace(&assembled.context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        let limited = assembled
+            .server
+            .graph_query(QueryParams {
+                query: "ASK { ?s a :Symbol }".to_owned(),
+                max_results: QUERY_MAX_RESULTS + 1,
+                ..Default::default()
+            })
+            .await;
+        assert!(limited.is_err(), "a limit refusal must still fail");
+        assembled.server.force_capture(|_| {
+            errors::server::read_task()
+                .operation("workspace capture")
+                .detail("forced internal failure")
+                .fail()
+        });
+        let refused = assembled
+            .server
+            .graph_query(QueryParams {
+                query: "ASK { ?s a :Symbol }".to_owned(),
+                ..Default::default()
+            })
+            .await;
+        let Err(crate::output::ToolFailure::Registered(failure, _)) = refused else {
+            return Err("an internal capture failure must still fail".into());
+        };
+        assert_eq!(failure.slug(), errors::server::read_task::SLUG);
+        Ok(())
+    }
+
     fn assert_preparation_warnings_logged(
         drain: &mut rift_tracing::LogDrain,
         root: &std::path::Path,
