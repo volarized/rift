@@ -93,16 +93,30 @@ pub(super) fn prune(
         .iter()
         .map(rift_history::ResolvedRevision::commit_id)
         .collect();
+    // A refused configuration at `root` itself refuses the prune; only the other worktrees'
+    // refusals are skipped below.
+    if let Err(error) = ConfigurationState::accept(root).accepted {
+        return Err((*error).clone());
+    }
     let mut selected = BTreeSet::new();
     let mut pruned = super::Pruned::default();
     let total = roots.len();
-    for (visited, root) in roots.into_iter().enumerate() {
+    for (visited, worktree) in roots.into_iter().enumerate() {
         progress(visited + 1, total);
-        let configuration = ConfigurationState::accept(&root);
+        let configuration = ConfigurationState::accept(&worktree);
         if let Err(error) = &configuration.accepted {
-            return Err((**error).clone());
+            // A refused configuration names no store; the other worktrees go on, and this
+            // worktree's checked-out commit still stays through `checkouts`.
+            rift_tracing::warn!(
+                component = "history",
+                operation = "history.prune",
+                worktree = %worktree.display(),
+                error = %error,
+                "the worktree's configuration is refused, so the prune skips its history store"
+            );
+            continue;
         }
-        let revision = scoped_revision(&root, &configuration)?;
+        let revision = scoped_revision(&worktree, &configuration)?;
         let location = StoreLocation::repository(repository.common_directory(), &revision);
         state::ensure_directory(location.folder())?;
         let database = location.database();
@@ -121,7 +135,7 @@ pub(super) fn prune(
             // the default branch's newest first and then each worktree's changes, stay.
             let mut history = configuration.history_configuration();
             history.max_revisions = revisions;
-            let plan = analysis(&root, &configuration, &history)?
+            let plan = analysis(&worktree, &configuration, &history)?
                 .with_selection_bound(usize::try_from(revisions).unwrap_or(usize::MAX))
                 .plan(&HashMap::new())?;
             keep.extend(plan.keep().iter().cloned());

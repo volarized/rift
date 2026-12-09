@@ -661,6 +661,102 @@ fn pruning_keeps_a_locked_worktrees_checkout_after_its_folder_is_gone() -> TestR
 }
 
 #[test]
+fn pruning_skips_a_worktree_whose_configuration_is_refused_and_prunes_the_rest() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("project");
+    let worktree = directory.path().join("older");
+    fs::create_dir(&root)?;
+    fixture(&root)?;
+    // An older revision holds a key later removed; the default branch's head accepts.
+    fs::write(
+        root.join("rift.toml"),
+        "[search.vector]\ndisabled = false\n",
+    )?;
+    commit_all(&root, "removed key");
+    fs::write(root.join("rift.toml"), "[telemetry]\ndisabled = true\n")?;
+    commit_all(&root, "accepted configuration");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            worktree.to_str().expect("fixture path"),
+            "HEAD~1",
+        ],
+    );
+    assert!(
+        ConfigurationState::accept(&worktree).accepted.is_err(),
+        "the linked worktree checks out the refused configuration"
+    );
+    let configuration = ConfigurationState::accept(&root);
+    assert!(
+        configuration.accepted.is_ok(),
+        "the default branch's configuration accepts"
+    );
+    history::sync(
+        &root,
+        &configuration,
+        SyncMode::Initial,
+        3,
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
+    let shared =
+        StoreLocation::repository(&root.join(".git"), &history::store_revision(&configuration));
+    assert_eq!(held(&shared)?.len(), 3);
+    let repository = rift_history::Repository::open(&root)?;
+    let checkouts: std::collections::BTreeSet<_> = [
+        repository.resolve("HEAD")?.commit_id(),
+        repository.resolve("HEAD~1")?.commit_id(),
+    ]
+    .into_iter()
+    .collect();
+    drop(repository);
+    let visits = std::sync::Mutex::new(Vec::new());
+
+    let pruned = prune(&root, Some(1), &|visited, total| {
+        visits.lock().expect("visits").push((visited, total));
+    })?;
+
+    // Both worktrees are visited: the refused one is skipped with a warning rather than
+    // refusing the prune, and the accepted one's store is trimmed.
+    assert_eq!(*visits.lock().expect("visits"), [(1, 2), (2, 2)]);
+    assert_eq!(pruned.revisions, 1, "{pruned:?}");
+    // The skipped worktree's checkout stays through the checkouts every store keeps.
+    assert_eq!(
+        held(&shared)?
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        checkouts
+    );
+    Ok(())
+}
+
+#[test]
+fn pruning_refuses_a_refused_configuration_at_the_served_root_and_keeps_the_store() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, worktree, shared) = older_checkout(directory.path())?;
+    fs::write(
+        root.join("rift.toml"),
+        "[execution]\nmax_codes = \"16kb\"\n",
+    )?;
+    assert!(
+        ConfigurationState::accept(&worktree).accepted.is_ok(),
+        "the linked worktree's configuration accepts"
+    );
+
+    let error = prune(&root, None, &|_, _| {}).expect_err("the served tree's refusal refuses");
+
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::core::configuration_malformed::SLUG
+    );
+    assert_eq!(held(&shared)?.len(), 3);
+    Ok(())
+}
+
+#[test]
 fn pruning_refuses_a_locked_worktree_whose_checkout_cannot_be_read() -> TestResult {
     let directory = tempfile::tempdir()?;
     let (root, worktree, shared) = older_checkout(directory.path())?;

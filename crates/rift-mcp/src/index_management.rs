@@ -359,11 +359,13 @@ pub struct Pruned {
 /// worktree's checked-out commit stays; with `revisions`, so do that many in total of the
 /// commits a sync selects, the default branch's newest first and then each worktree's
 /// changes. Reports `progress` as each worktree's history store is visited, counted out of
-/// the worktrees. A project outside Git prunes nothing.
+/// the worktrees. A project outside Git prunes nothing. A worktree whose configuration is
+/// refused is skipped with a warning that names it, and the prune goes on; its checked-out
+/// commit still stays.
 ///
 /// # Errors
-/// Reports a refused repository or configuration, a worktree whose checked-out commit
-/// cannot be read, a held history writer, or a failed trim.
+/// Reports a refused repository or a refused configuration at `root`, a worktree whose
+/// checked-out commit cannot be read, a held history writer, or a failed trim.
 pub fn prune(
     root: &Path,
     revisions: Option<u64>,
