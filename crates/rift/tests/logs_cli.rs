@@ -714,7 +714,7 @@ async fn a_repository_served_workspace_answers_its_own_records() -> TestResult {
             "{own} answers a record naming it: {records:?}"
         );
         assert!(
-            !records.iter().any(|record| record.contains(&other)),
+            !records.iter().any(|record| is_record_of(record, &other)),
             "{own} answers no record of {other}: {records:?}"
         );
     }
@@ -749,13 +749,23 @@ async fn a_repository_served_workspace_answers_its_own_records() -> TestResult {
             printed.contains(&root.display().to_string()),
             "the stopped workspace's store answers its records: {printed}"
         );
+        let other = roots[1 - index].display().to_string();
         assert!(
-            !printed.contains(&roots[1 - index].display().to_string()),
+            !printed.lines().any(|record| is_record_of(record, &other)),
             "the stopped workspace's store holds no record of the other: {printed}"
         );
     }
     failure_window.passed();
     Ok(())
+}
+
+/// Whether `record` is a record of the workspace at `root`: it names that workspace as its
+/// own `workspace` or `root`. A record of one worktree may name another as the peer it was
+/// seeded from without being that worktree's record.
+fn is_record_of(record: &str, root: &str) -> bool {
+    [format!("workspace={root} "), format!("root={root} ")]
+        .iter()
+        .any(|field| record.contains(field.as_str()))
 }
 
 /// A stopped workspace's persisted records remain readable with invalid configuration and a held election.

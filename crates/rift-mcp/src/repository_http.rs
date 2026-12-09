@@ -439,9 +439,17 @@ impl RepositoryWorkspaceRegistry {
             _admission = self.admit().await?;
             self.validate_membership(root.clone()).await?;
             cell = self.workspace_cell(&root).await?;
-            workspace = cell
-                .get_or_try_init(|| self.build_workspace(root.clone()))
-                .await;
+            let named = root.display().to_string();
+            workspace = rift_tracing::traced!(
+                component = "mcp",
+                operation = "repository.workspace",
+                workspace = named,
+                async {
+                    cell.get_or_try_init(|| self.build_workspace(root.clone()))
+                        .await
+                }
+            )
+            .await;
         });
         let elapsed_ms = elapsed
             .ok()
@@ -451,6 +459,7 @@ impl RepositoryWorkspaceRegistry {
                 rift_tracing::info!(
                     component = "mcp",
                     root = %root.display(),
+                    workspace = %root.display(),
                     elapsed_ms,
                     "repository workspace ready for its first request"
                 );
@@ -461,6 +470,7 @@ impl RepositoryWorkspaceRegistry {
                 rift_tracing::warn!(
                     component = "mcp",
                     root = %root.display(),
+                    workspace = %root.display(),
                     elapsed_ms,
                     status = %error.0,
                     refusal = error.1,
