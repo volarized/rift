@@ -1385,6 +1385,30 @@ mod tests {
         Ok(())
     }
 
+    /// Adds a detached linked worktree of `main` in a new folder of `parent`, and answers
+    /// its canonical root.
+    ///
+    /// Git is given the folder as `parent` spells it: on Windows a canonical path is a
+    /// verbatim one, which Git refuses to create.
+    fn add_linked_worktree(
+        main: &Path,
+        parent: &Path,
+    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        let linked = parent.join("linked");
+        rift_history::fixture::git(
+            main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        Ok(std::fs::canonicalize(linked)?)
+    }
+
     /// A committed main worktree and one linked worktree of it holding another symbol,
     /// both canonical, with the folder that holds the linked one.
     fn main_and_linked_worktree() -> Result<
@@ -1404,18 +1428,7 @@ mod tests {
         )?;
         rift_history::fixture::commit_all(&main, "add package manifest");
         let linked_parent = tempfile::tempdir()?;
-        let linked = std::fs::canonicalize(linked_parent.path())?.join("linked");
-        rift_history::fixture::git(
-            &main,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--detach",
-                linked.to_str().ok_or("temporary path is UTF-8")?,
-                "HEAD",
-            ],
-        );
+        let linked = add_linked_worktree(&main, linked_parent.path())?;
         std::fs::write(linked.join("lib.rs"), "pub fn cedar() {}\n")?;
         Ok((directory, linked_parent, main, linked))
     }
@@ -1560,15 +1573,19 @@ mod tests {
         Ok(())
     }
 
-    /// A linked worktree admitted beside the main worktree prepares its index from the
-    /// main one's: it reads only the file it changed, parses only that file, and still
-    /// answers for its own tree.
-    #[tokio::test]
-    async fn a_worktree_admitted_beside_another_reads_only_the_files_that_differ()
-    -> Result<(), Box<dyn std::error::Error>> {
+    /// A main worktree and a linked one that changed `lib.rs` alone, with every file
+    /// settled: the two temporary folders, then the two roots.
+    fn main_and_edited_linked_worktree() -> Result<
+        (
+            tempfile::TempDir,
+            tempfile::TempDir,
+            std::path::PathBuf,
+            std::path::PathBuf,
+        ),
+        Box<dyn std::error::Error>,
+    > {
         const FILES: [&str; 5] = ["Cargo.toml", "lib.rs", "steady.rs", "wide.rs", "notes.txt"];
 
-        let _log = diagnostic_log()?;
         let directory = tempfile::tempdir()?;
         let main = committed_workspace(directory.path())?;
         std::fs::write(
@@ -1581,31 +1598,26 @@ mod tests {
         settle(&main, &FILES)?;
         rift_history::fixture::commit_all(&main, "add the shared files");
         let linked_parent = tempfile::tempdir()?;
-        let linked = std::fs::canonicalize(linked_parent.path())?.join("linked");
-        rift_history::fixture::git(
-            &main,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--detach",
-                linked.to_str().ok_or("temporary path is UTF-8")?,
-                "HEAD",
-            ],
-        );
+        let linked = add_linked_worktree(&main, linked_parent.path())?;
         settle(&linked, &FILES)?;
         rift_history::fixture::git(&linked, &["update-index", "--refresh"]);
         std::fs::write(linked.join("lib.rs"), "pub fn cedar() {}\n")?;
+        Ok((directory, linked_parent, main, linked))
+    }
 
-        let server = repository_server(&main).await?;
-        let _ = repository_symbol(&server, &main, "amber").await?;
-        let _ = repository_symbol(&server, &linked, "cedar").await?;
+    /// The linked worktree read and parsed `lib.rs` alone: every other file is the one the
+    /// main worktree holds, and the index is what a cold build of the linked tree holds.
+    async fn assert_linked_read_only_the_changed_file(
+        server: &HttpServer,
+        main: &Path,
+        linked: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let registry = server
             .repository_workspaces
             .as_ref()
             .ok_or("repository server must retain its workspace registry")?;
         let mut indexes = Vec::new();
-        for root in [&main, &linked] {
+        for root in [main, linked] {
             let cell = registry
                 .workspaces
                 .lock()
@@ -1646,7 +1658,69 @@ mod tests {
             content(main_index, "lib.rs"),
             "the changed file was read"
         );
-        assert_holds_what_a_cold_build_holds(linked_index, &linked).await?;
+        assert_holds_what_a_cold_build_holds(linked_index, linked).await
+    }
+
+    /// A linked worktree admitted beside the main worktree prepares its index from the
+    /// main one's: it reads only the file it changed, parses only that file, and still
+    /// answers for its own tree.
+    #[tokio::test]
+    async fn a_worktree_admitted_beside_another_reads_only_the_files_that_differ()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        let _ = repository_symbol(&server, &linked, "cedar").await?;
+        assert_linked_read_only_the_changed_file(&server, &main, &linked).await?;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// A Git control file that moves while a linked worktree prepares its index asks for a
+    /// whole capture. The capture stands on the index the preparation published: no file
+    /// the main worktree holds is read or parsed a second time.
+    #[tokio::test]
+    async fn a_whole_capture_asked_during_the_preparation_keeps_the_files_taken_from_the_peer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let held = crate::validation::source_hold::hold(&linked);
+        let observe = async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let admitted = loop {
+                let cell = registry.workspaces.lock().await.get(&linked).cloned();
+                if let Some(cell) = cell.filter(|cell| cell.get().is_some()) {
+                    break cell;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("the linked worktree must be admitted while it is held");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let observed = admitted
+                .get()
+                .ok_or("the admitted worktree is built")?
+                .supervisor
+                .validation
+                .observe_whole_workspace();
+            drop(held);
+            observed
+                .map(|_| ())
+                .map_err(|_| "the whole capture must be observed")
+        };
+        let (found, observed) = tokio::join!(repository_symbol(&server, &linked, "cedar"), observe);
+        observed?;
+        let _ = found?;
+        assert_linked_read_only_the_changed_file(&server, &main, &linked).await?;
         server.stop.cancel();
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
         stopped?;
@@ -1659,7 +1733,7 @@ mod tests {
     async fn a_removed_worktree_is_released_and_the_others_stay_served()
     -> Result<(), Box<dyn std::error::Error>> {
         let _log = diagnostic_log()?;
-        let (_main_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let (_main_directory, linked_parent, main, linked) = main_and_linked_worktree()?;
         let server = repository_server(&main).await?;
         let _ = repository_symbol(&server, &main, "amber").await?;
         let _ = repository_symbol(&server, &linked, "cedar").await?;
@@ -1670,13 +1744,15 @@ mod tests {
                 .ok_or("repository server must retain its workspace registry")?,
         );
 
+        // Named as it was added: Git refuses the verbatim path Windows canonicalizes to.
+        let added = linked_parent.path().join("linked");
         rift_history::fixture::git(
             &main,
             &[
                 "worktree",
                 "remove",
                 "--force",
-                linked.to_str().ok_or("temporary path is UTF-8")?,
+                added.to_str().ok_or("temporary path is UTF-8")?,
             ],
         );
         registry.evict_released().await;
