@@ -4591,6 +4591,20 @@ impl WorkspaceIndex {
             .count()
     }
 
+    /// Whether this index and `other` read the declarations of their files from one base:
+    /// one of the two was rebuilt from the other, or both from a third.
+    #[must_use]
+    pub fn declarations_share_base_with(&self, other: &Self) -> bool {
+        self.documentation_declarations
+            .shares_base_with(&other.documentation_declarations)
+    }
+
+    /// The paths whose declarations this index holds apart from its base, in path order:
+    /// the files it replaced or added, and the base paths it does not hold.
+    pub fn declaration_overlay_paths(&self) -> impl Iterator<Item = &ProjectPath> {
+        self.documentation_declarations.overlay_paths()
+    }
+
     /// How many baseline text files this index holds.
     #[must_use]
     pub fn text_file_count(&self) -> usize {
@@ -19874,6 +19888,60 @@ mod tests {
         assert_eq!(preparation.files_equal_to_peer(), 2);
         let parsed = parsed_apart_from(&seeded, &peer);
         assert_eq!(parsed, ["lib.rs"]);
+    }
+
+    /// Two checkouts that differ in one file read the declarations of their files from one
+    /// base. The second holds that one file apart, and reads what a cold build of its own
+    /// tree publishes.
+    #[test]
+    fn test_a_seeded_index_holds_the_declarations_of_only_the_file_that_differs() {
+        let first = tempfile::tempdir().expect("first checkout");
+        let second = tempfile::tempdir().expect("second checkout");
+        for root in [first.path(), second.path()] {
+            fs::write(
+                root.join("lib.rs"),
+                "pub mod kept;\npub mod other;\npub fn entry() {}\n",
+            )
+            .expect("source");
+            fs::write(root.join("kept.rs"), "pub fn kept() {}\n").expect("source");
+            fs::write(root.join("other.rs"), "pub fn other() {}\n").expect("source");
+        }
+        fs::write(
+            second.path().join("other.rs"),
+            "pub fn other() {}\npub fn added() {}\n",
+        )
+        .expect("edited source");
+        let peer = Arc::new(indexed(first.path(), &TextFileInclusion::default()));
+        assert_eq!(
+            peer.declaration_overlay_paths().count(),
+            0,
+            "a cold build is its own base"
+        );
+        let mut preparation = WorkspaceIndexPreparation::new(
+            second.path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation configuration");
+        assert!(preparation.seed_from_peer(Arc::clone(&peer)));
+        let total = preparation
+            .discover(&SourceVisibility::default(), &|| false)
+            .expect("selected paths");
+        let seeded = preparation
+            .advance_to(total, &|| false)
+            .expect("seeded publication");
+
+        assert!(seeded.declarations_share_base_with(&peer));
+        assert_eq!(
+            seeded
+                .declaration_overlay_paths()
+                .map(ProjectPath::as_str)
+                .collect::<Vec<_>>(),
+            ["other.rs"]
+        );
+        assert_publishes_as_cold(&seeded, second.path(), "declarations over a shared base");
+        assert_publishes_as_cold(&peer, first.path(), "the base beside an overlay");
     }
 
     /// A peer derived under other inputs is left out, and the preparation publishes what

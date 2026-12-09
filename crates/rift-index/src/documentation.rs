@@ -78,8 +78,98 @@ pub(crate) struct AcceptedDeclarations<'source> {
 }
 
 /// Readable declaration identities retained with the source publication that proved them.
+///
+/// The files are held as a base and an overlay. The base is one immutable map that every
+/// index rebuilt from the same index shares, a peer of another root included. The overlay
+/// holds only the paths this index changes: a replaced or added file, or `None` for a path
+/// the base holds and this index does not. A read resolves the overlay first, then the base.
 #[derive(Debug, Default)]
-pub(crate) struct DeclarationFiles(BTreeMap<CoreProjectPath, Arc<FileDeclarations>>);
+pub(crate) struct DeclarationFiles {
+    base: Arc<BTreeMap<CoreProjectPath, Arc<FileDeclarations>>>,
+    overlay: BTreeMap<CoreProjectPath, Option<Arc<FileDeclarations>>>,
+}
+
+impl DeclarationFiles {
+    /// The declarations filed at `path`: the overlay's when it names the path, otherwise
+    /// the base's.
+    fn get(&self, path: &CoreProjectPath) -> Option<&Arc<FileDeclarations>> {
+        match self.overlay.get(path) {
+            Some(changed) => changed.as_ref(),
+            None => self.base.get(path),
+        }
+    }
+
+    /// Files `by_path`, the declarations of every file of one index, over the base of
+    /// `previous`.
+    ///
+    /// The overlay keeps the files that are not the very files the base holds at the same
+    /// path, and names the base paths `by_path` leaves out. Without `previous`, or when
+    /// the overlay would hold no fewer paths than `by_path`, `by_path` becomes a new base.
+    fn over(
+        by_path: BTreeMap<CoreProjectPath, Arc<FileDeclarations>>,
+        previous: Option<&Self>,
+    ) -> Self {
+        let Some(previous) = previous else {
+            return Self {
+                base: Arc::new(by_path),
+                overlay: BTreeMap::new(),
+            };
+        };
+        let mut overlay = BTreeMap::new();
+        for (path, filed) in &by_path {
+            if previous
+                .base
+                .get(path)
+                .is_none_or(|held| !Arc::ptr_eq(held, filed))
+            {
+                overlay.insert(path.clone(), Some(Arc::clone(filed)));
+            }
+        }
+        for path in previous.base.keys() {
+            if !by_path.contains_key(path) {
+                overlay.insert(path.clone(), None);
+            }
+        }
+        if overlay.len() >= by_path.len() {
+            return Self {
+                base: Arc::new(by_path),
+                overlay: BTreeMap::new(),
+            };
+        }
+        Self {
+            base: Arc::clone(&previous.base),
+            overlay,
+        }
+    }
+
+    /// Every filed path with its declarations, in path order.
+    fn files(&self) -> Vec<(&CoreProjectPath, &Arc<FileDeclarations>)> {
+        let mut files = self
+            .base
+            .iter()
+            .filter(|(path, _)| !self.overlay.contains_key(*path))
+            .chain(
+                self.overlay
+                    .iter()
+                    .filter_map(|(path, changed)| Some((path, changed.as_ref()?))),
+            )
+            .collect::<Vec<_>>();
+        if !self.overlay.is_empty() {
+            files.sort_unstable_by_key(|(path, _)| *path);
+        }
+        files
+    }
+
+    /// Whether this index and `other` read one base.
+    pub(crate) fn shares_base_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.base, &other.base)
+    }
+
+    /// The paths this index holds apart from its base, in path order.
+    pub(crate) fn overlay_paths(&self) -> impl Iterator<Item = &CoreProjectPath> {
+        self.overlay.keys()
+    }
+}
 
 #[derive(Debug)]
 struct FileDeclarations {
@@ -111,7 +201,7 @@ impl<'files> DeclarationRows<'files> {
     fn validated(self) -> Result<Vec<DocumentationDeclaration<'files>>, RiftError> {
         let mut declarations = Vec::with_capacity(self.count);
         for (path, file) in self.files {
-            let saved = &self.filed.0[path];
+            let saved = self.filed.get(path).expect("every held file is filed");
             for (symbol, readable) in file.syntax().symbols().iter().zip(&saved.rows) {
                 let Some(readable) = readable else {
                     continue;
@@ -138,7 +228,7 @@ impl<'source> AcceptedDeclarations<'source> {
         let facts = self.facts.get_or_init(|| {
             let mut facts = Vec::with_capacity(self.count);
             for (path, file) in self.files {
-                let saved = &self.filed.0[path];
+                let saved = self.filed.get(path).expect("every held file is filed");
                 facts.extend(file.syntax().symbols().iter().zip(&saved.rows).filter_map(
                     |(symbol, readable)| {
                         let readable = readable.as_ref()?;
@@ -198,7 +288,7 @@ pub(crate) fn declarations<'source>(
         let symbols = file.syntax().symbols();
         let retained = previous
             .filter(|_| semantics.carries_declaration_identities(path))
-            .and_then(|previous| previous.0.get(path))
+            .and_then(|previous| previous.get(path))
             .filter(|prior| prior.rows.len() == symbols.len());
         let cached = if let Some(prior) = retained {
             carried_files += 1;
@@ -254,7 +344,7 @@ pub(crate) fn declarations<'source>(
             facts: OnceLock::new(),
             count,
             attachment_sources,
-            filed: DeclarationFiles(by_path),
+            filed: DeclarationFiles::over(by_path, previous),
         },
         examples,
     )
@@ -411,10 +501,9 @@ pub(crate) fn can_reuse_collection(
     // A kept file table proves every one of its accepted rows. For replaced tables, look
     // at both generations so a removed match and a new match each invalidate resolution.
     for (before, after) in [(&previous, &current), (&current, &previous)] {
-        for (path, declarations) in &before.declarations.0 {
+        for (path, declarations) in before.declarations.files() {
             if after
                 .declarations
-                .0
                 .get(path)
                 .is_some_and(|after| Arc::ptr_eq(declarations, after))
                 && (!declarations.attaches
@@ -436,7 +525,7 @@ pub(crate) fn can_reuse_collection(
             let counterpart = after
                 .files
                 .get(path)
-                .zip(after.declarations.0.get(path))
+                .zip(after.declarations.get(path))
                 .map(|(file, declarations)| (file.as_ref(), declarations.as_ref()));
             if before.files.get(path).is_none_or(|file| {
                 has_documentation_dependency(path, file, declarations, counterpart, &queries)
