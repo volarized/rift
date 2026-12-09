@@ -457,12 +457,85 @@ fn rust_trait_cast_calls_refused_by_the_implementation_do_not_name_the_trait_mem
     let source = "pub trait Tr<T> { fn m(&self) -> u8 { 0 } }\n\
                   pub struct Item;\n\
                   impl Tr<String> for Item { fn m(&self) -> u8 { 1 } }\n\
-                  pub fn a(x: &Item) -> u8 { <Item as Tr<std::string::String>>::m(x) }\n";
+                  pub fn a(x: &Item) -> u8 { <Item as Tr<std::string::String>>::m(x) }\n\
+                  pub fn b(x: &Item) -> u8 { <Item as Tr<u8>>::m(x) }\n";
     let result = rust(source);
-    let named = call(&result, source, "<Item as Tr<std::string::String>>::m(x)");
-    // Standard paths outside the package compare by their written text, so the written
-    // `std::string::String` does not match the impl's `String` and the impl refuses the call.
+    // The written `std::string::String` names the prelude `String` of the impl.
+    assert_eq!(
+        call(&result, source, "<Item as Tr<std::string::String>>::m(x)"),
+        [format!("{ROOT}#Item/m")]
+    );
+    // No implementation admits `u8`, so neither the impl nor the trait member is named.
+    let named = call(&result, source, "<Item as Tr<u8>>::m(x)");
     assert!(named.is_empty(), "{named:?}");
+}
+
+#[test]
+fn rust_trait_cast_arguments_match_a_prelude_name_and_its_standard_path() {
+    let source = "pub trait Tr<T> { fn m(&self) -> u8; }\n\
+                  pub struct Item;\n\
+                  impl Tr<String> for Item { fn m(&self) -> u8 { 1 } }\n\
+                  impl Tr<u8> for Item { fn m(&self) -> u8 { 8 } }\n\
+                  pub struct Other;\n\
+                  impl Tr<std::string::String> for Other { fn m(&self) -> u8 { 2 } }\n\
+                  impl Tr<u8> for Other { fn m(&self) -> u8 { 9 } }\n\
+                  pub fn run(x: &Item) -> u8 { <Item as Tr<std::string::String>>::m(x) }\n\
+                  pub fn back(x: &Other) -> u8 { <Other as Tr<String>>::m(x) }\n";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "<Item as Tr<std::string::String>>::m(x)"),
+        [format!("{ROOT}#Item/m")]
+    );
+    assert_eq!(
+        called_declarations(&result, source, "<Item as Tr<std::string::String>>::m(x)"),
+        ["fn m(&self) -> u8 { 1 }"]
+    );
+    assert_eq!(
+        call(&result, source, "<Other as Tr<String>>::m(x)"),
+        [format!("{ROOT}#Other/m")]
+    );
+    assert_eq!(
+        called_declarations(&result, source, "<Other as Tr<String>>::m(x)"),
+        ["fn m(&self) -> u8 { 2 }"]
+    );
+}
+
+#[test]
+fn rust_type_arguments_select_methods_by_a_prelude_name_and_its_standard_path() {
+    let source = "pub struct Holder<T>(pub T);\n\
+                  impl Holder<String> { pub fn make() -> u8 { 1 } }\n\
+                  impl Holder<u8> { pub fn make() -> u8 { 8 } }\n\
+                  pub struct Other<T>(pub T);\n\
+                  impl Other<std::string::String> { pub fn make() -> u8 { 2 } }\n\
+                  impl Other<u8> { pub fn make() -> u8 { 9 } }\n\
+                  pub fn run() -> u8 { Holder::<std::string::String>::make() + Other::<String>::make() }\n";
+    let result = rust(source);
+    assert_eq!(
+        called_declarations(&result, source, "Holder::<std::string::String>::make()"),
+        ["pub fn make() -> u8 { 1 }"]
+    );
+    assert_eq!(
+        called_declarations(&result, source, "Other::<String>::make()"),
+        ["pub fn make() -> u8 { 2 }"]
+    );
+}
+
+#[test]
+fn rust_trait_cast_arguments_keep_a_local_type_that_shadows_a_prelude_name() {
+    let source = "pub trait Tr<T> { fn m(&self) -> u8; }\n\
+                  pub struct String;\n\
+                  pub struct Item;\n\
+                  impl Tr<String> for Item { fn m(&self) -> u8 { 1 } }\n\
+                  pub fn run(x: &Item) -> u8 { <Item as Tr<std::string::String>>::m(x) }\n\
+                  pub fn local(x: &Item) -> u8 { <Item as Tr<String>>::m(x) }\n";
+    let result = rust(source);
+    // The impl names the local `String`, which is not the standard one.
+    let named = call(&result, source, "<Item as Tr<std::string::String>>::m(x)");
+    assert!(named.is_empty(), "{named:?}");
+    assert_eq!(
+        call(&result, source, "<Item as Tr<String>>::m(x)"),
+        [format!("{ROOT}#Item/m")]
+    );
 }
 
 #[test]
