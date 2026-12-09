@@ -492,12 +492,33 @@ root folder gone, the process stops that workspace and releases its lease.
 process shares its bounded worker pool and content cache.
 Workspace source, configuration, publications, and language processes retain their own owners.
 
+The process prepares the first index of one workspace at a time. A workspace admitted while
+another checkout's index is published prepares beside that index. The preparation accepts the
+peer only when both derive under the same owner, limits, text inclusion, language selections,
+and index composition.
+
+For a tracked file, the preparation reads the blob id of its Git index entry and compares it
+with the peer's file at the same path. On a match it takes the peer's content and parsed form
+and reads no bytes. Git proves an index entry by its timestamps, so an entry written in the same
+second as the index, as after `git worktree add`, proves nothing.
+
+The preparation reads every file Git does not prove and compares its bytes with the peer's file
+at the same path. Equal bytes keep the peer's content key and parsed form. The preparation
+parses the files that differ, and the semantic pass analyzes what those files change. It
+publishes once, with every file.
+
 Each database's thread retains the workspace lease until it exits, including after a shutdown
 wait expires. A workspace's stop closes the index database, then its metrics
 database, within `WORKSPACE_STOP_BOUND`, and releases the lease after a clean close. When a repository
 process stops, it stops every workspace at once, each by the shared deadline, so one workspace's
 slow close spends none of another's bound. Each workspace's records sit under a `server.stop` span
-carrying its `root`. History retains the existing common Git store and its fill and live locks.
+carrying its `root`.
+
+History keeps one store under the common Git directory, with its fill and live locks. Each
+workspace has a history task of its own, because its `HEAD` selects its own commits. The tasks of
+one process share the store's one filler: a task takes it for one fill or one bounded pass and
+hands it back. A bounded pass that waits makes the running fill of any workspace give way at its
+next batch, and that fill plans again when the pass ends.
 
 ### Local index preparation
 
