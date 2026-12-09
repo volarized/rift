@@ -106,7 +106,8 @@ impl WorkspaceRefusal {
             Self::Held => {
                 "another process holds this worktree's index; a rift server started before \
                  the repository shared one server may still serve it: run `rift server stop` \
-                 in this worktree, or end that process, then retry"
+                 in this worktree, which stops that server alone, or end that process, then \
+                 retry"
             }
             Self::Outside => {
                 "this folder is outside the repository the server serves; run the command \

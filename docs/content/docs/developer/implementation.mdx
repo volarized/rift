@@ -516,7 +516,9 @@ base index per repository with the changes of each worktree laid over it.
 A server from a release before v0.0.123 serves one worktree alone and holds that worktree's
 lease. The repository process refuses such a worktree with `409` and the
 `x-rift-workspace-refusal: held` header. `rift index sync` and the proxy print the remedy, `rift
-server status` in that worktree names that server, and `rift server stop` there stops it. A root
+server status` in that worktree names that server. `rift server stop` there stops that server
+alone and reports its pid; the repository process keeps serving, and a second `rift server stop`
+stops it. A root
 outside the repository is refused with the value `outside`.
 
 Each database's thread retains the workspace lease until it exits, including after a shutdown

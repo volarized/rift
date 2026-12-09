@@ -336,6 +336,9 @@ pub(super) enum ServerOutcome {
     Starting { pid: Option<u32> },
     /// The serving server was stopped.
     Stopped,
+    /// The worktree's own server, started before the repository shared one server, was
+    /// stopped. The repository's server was not asked to stop.
+    StoppedOwn { pid: u32 },
     /// A status found no server serving the workspace in `folder`.
     NotRunning {
         #[serde(skip)]
@@ -430,6 +433,12 @@ impl Report for ServerOutcome {
                     .text(STARTING_TEXT),
             ],
             Self::Stopped => vec![StatusLine::new(Glyph::Stop).text("rift server stopped")],
+            Self::StoppedOwn { pid } => vec![
+                StatusLine::new(Glyph::Stop)
+                    .text("stopped this worktree's own rift server (pid ")
+                    .value(pid.to_string())
+                    .text("); the repository's server is not stopped"),
+            ],
             Self::NotRunning { folder } => vec![
                 not_running_line(folder),
                 StatusLine::new(Glyph::Hint)
@@ -1468,11 +1477,10 @@ async fn stop(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftErro
     let Some(legacy) = legacy_serving(root) else {
         return stop_serving(root, attempt_count).await;
     };
+    // Only that server stops: the repository's server serves the other worktrees, and a
+    // second stop reaches it as usual.
     stop_legacy(root, &legacy, attempt_count).await?;
-    match stop_serving(root, attempt_count).await? {
-        ServerOutcome::NothingToStop { .. } => Ok(ServerOutcome::Stopped),
-        outcome => Ok(outcome),
-    }
+    Ok(ServerOutcome::StoppedOwn { pid: legacy.pid })
 }
 
 /// The server that serves the worktree at `root` alone, from its own `<root>/.rift`

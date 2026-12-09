@@ -1155,8 +1155,29 @@ fn a_worktree_held_by_a_server_of_its_own_is_named_and_stopped() -> TestResult {
         .join()
         .map_err(|_| "the answering thread panicked")?;
     assert!(
+        stdout_of(&stopped).contains(&format!(
+            "stopped this worktree's own rift server (pid {})",
+            own.pid
+        )),
+        "the stop names the server it stopped: {:?}",
+        stdout_of(&stopped)
+    );
+    let serving = serving_document(main).ok_or("the repository's server still serves")?;
+    assert_eq!(
+        serving.pid, shared_pid,
+        "the stop left the repository's server"
+    );
+    assert!(
         rift_mcp::claim(&linked).is_ok(),
         "the worktree's own server released its lease"
+    );
+    let synced = rift(&linked, &["index", "sync"])?;
+    require_success(&synced, "sync once the worktree's own server stopped")?;
+    let stopped_again = rift(&linked, &["server", "stop"])?;
+    require_success(&stopped_again, "second stop in the worktree")?;
+    assert!(
+        serving_document(main).is_none(),
+        "the second stop reaches the repository's server"
     );
     failure_window.passed();
     Ok(())
