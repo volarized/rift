@@ -51,11 +51,11 @@ pub(crate) const STATUS_PATH: &str = api_path!("/status");
 /// Path an authorized `POST` hands an index sync to the server through.
 pub(crate) const INDEX_SYNC_PATH: &str = api_path!("/index/sync");
 /// Path an authorized `GET` reads one index sync's status through, by its id.
-const INDEX_SYNC_STATUS_PATH: &str = api_path!("/index/sync/{id}");
+pub(crate) const INDEX_SYNC_STATUS_PATH: &str = api_path!("/index/sync/{id}");
 /// Path an authorized `POST` hands an index compaction to the server through.
 pub(crate) const INDEX_COMPACT_PATH: &str = api_path!("/index/compact");
 /// Path an authorized `GET` reads one index compaction's status through, by its id.
-const INDEX_COMPACT_STATUS_PATH: &str = api_path!("/index/compact/{id}");
+pub(crate) const INDEX_COMPACT_STATUS_PATH: &str = api_path!("/index/compact/{id}");
 /// Room for task, memory, and index progress fields at their largest decimal u64 values.
 const STATUS_RESPONSE_BYTES_MAX: usize = 512;
 /// Header selecting one workspace behind a repository server.
@@ -867,13 +867,7 @@ fn authenticated_router(
                         index.step = sync.reached.last().copied();
                     }
                     status.index = Some(index);
-                    (
-                        [(
-                            header::CONTENT_TYPE,
-                            HeaderValue::from_static("application/json"),
-                        )],
-                        serde_json::to_string(&status).unwrap_or_default(),
-                    )
+                    status_document(&status)
                 }
             }),
         )
@@ -1035,35 +1029,40 @@ pub(crate) fn server_status(idle: &IdleTracker) -> rift_protocol::lock::ServerSt
     }
 }
 
-/// The status answer: [`server_status`] as `application/json`.
-pub(crate) fn status_response(idle: &IdleTracker) -> Response {
-    let body = serde_json::to_string(&server_status(idle)).unwrap_or_default();
+/// One status as the `application/json` answer of the status route.
+pub(crate) fn status_document(status: &rift_protocol::lock::ServerStatus) -> Response {
     (
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         )],
-        body,
+        serde_json::to_string(status).unwrap_or_default(),
     )
         .into_response()
 }
 
-/// Reads the status of the server `lock` records, with the token it records; absent when
-/// the server does not answer within [`STOP_REQUEST_TIMEOUT`] or answers anything else.
-pub async fn request_status(lock: &ServerLock) -> Option<rift_protocol::lock::ServerStatus> {
+/// Reads the status of the server `lock` records, with the token it records and the index
+/// status of the workspace at `root`; absent when the server does not answer within
+/// [`STOP_REQUEST_TIMEOUT`] or answers anything else.
+pub async fn request_status(
+    lock: &ServerLock,
+    root: &Path,
+) -> Option<rift_protocol::lock::ServerStatus> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(STOP_REQUEST_TIMEOUT)
         .build()
         .ok()?;
-    let mut response = client
-        .get(format!("http://127.0.0.1:{}{STATUS_PATH}", lock.port))
-        .bearer_auth(&lock.token)
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
+    let mut response = crate::served_jobs::for_workspace(
+        client.get(format!("http://127.0.0.1:{}{STATUS_PATH}", lock.port)),
+        root,
+    )
+    .bearer_auth(&lock.token)
+    .send()
+    .await
+    .ok()?
+    .error_for_status()
+    .ok()?;
     if response
         .content_length()
         .is_some_and(|length| length > STATUS_RESPONSE_BYTES_MAX as u64)
@@ -1376,8 +1375,8 @@ mod tests {
 
     use super::{
         HttpServer, IdleTracker, RequestGate, STATUS_PATH, TokenCheck, authorize_request,
-        bearer_authorized, bind_first_free, classify_serve_outcome, mint_token, status_response,
-        stop_outcome_label, unauthorized, watch_idle,
+        bearer_authorized, bind_first_free, classify_serve_outcome, mint_token, server_status,
+        status_document, stop_outcome_label, unauthorized, watch_idle,
     };
 
     #[test]
@@ -2179,7 +2178,9 @@ mod tests {
         let mut router = axum::Router::new()
             .route(
                 STATUS_PATH,
-                axum::routing::get(move || std::future::ready(status_response(&status_idle))),
+                axum::routing::get(move || {
+                    std::future::ready(status_document(&server_status(&status_idle)))
+                }),
             )
             .route(
                 "/work",
@@ -2278,7 +2279,10 @@ mod tests {
                 root: None,
                 namespace: None,
             };
-            assert_eq!(super::request_status(&lock).await, None);
+            assert_eq!(
+                super::request_status(&lock, std::path::Path::new(".")).await,
+                None
+            );
             serving.abort();
             assert!(serving.await.expect_err("serve aborted").is_cancelled());
         }

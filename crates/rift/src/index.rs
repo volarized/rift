@@ -643,7 +643,7 @@ async fn sync_index(
             },
             max_revisions,
         };
-        return served_sync(&lock, request, background, output).await;
+        return served_sync((&lock, root), request, background, output).await;
     }
     if background {
         let launch = root.to_path_buf();
@@ -732,7 +732,7 @@ async fn compact_index(root: &Path, output: &Output) -> Result<CompactOutcome, R
     let measured = root.to_path_buf();
     let bytes_before = super::update::run_blocking(move || index_size(&measured)).await?;
     let repository = match rift_mcp::read_serving(root) {
-        Some(lock) => served_compact(&lock, &progress).await,
+        Some(lock) => served_compact((&lock, root), &progress).await,
         None => index_management::compact(root, &|step| progress.compact_step(step)).await,
     };
     progress.finish();
@@ -746,9 +746,12 @@ async fn compact_index(root: &Path, output: &Output) -> Result<CompactOutcome, R
     })
 }
 
-/// Hands the compaction to the server `lock` records and follows it until it ends,
-/// showing each step the server passes.
-async fn served_compact(lock: &ServerLock, progress: &StepProgress) -> Result<bool, RiftError> {
+/// Hands the compaction of the workspace at `root` to the server `lock` records and
+/// follows it until it ends, showing each step the server passes.
+async fn served_compact(
+    (lock, root): (&ServerLock, &Path),
+    progress: &StepProgress,
+) -> Result<bool, RiftError> {
     let failed = |detail: String| {
         errors::cli::index_compact_failed()
             .detail(format!(
@@ -758,7 +761,7 @@ async fn served_compact(lock: &ServerLock, progress: &StepProgress) -> Result<bo
             .error()
     };
     let mut tables = (0, 0);
-    let mut status = rift_mcp::request_index_compact(lock)
+    let mut status = rift_mcp::request_index_compact(lock, root)
         .await
         .map_err(|failure| failed(failure.to_string()))?;
     loop {
@@ -776,7 +779,7 @@ async fn served_compact(lock: &ServerLock, progress: &StepProgress) -> Result<bo
             break;
         }
         tokio::time::sleep(SERVED_POLL_INTERVAL).await;
-        status = rift_mcp::read_index_compact(lock, status.id)
+        status = rift_mcp::read_index_compact(lock, root, status.id)
             .await
             .map_err(|failure| {
                 failed(format!(
@@ -975,15 +978,15 @@ async fn info_report(projects: bool) -> Result<InfoReport, RiftError> {
     let roots: Vec<_> = report.paths.iter().map(|path| path.path.clone()).collect();
     let locks = super::update::run_blocking(move || {
         Ok(roots
-            .iter()
-            .map(|root| rift_mcp::read_serving(root))
+            .into_iter()
+            .map(|root| (rift_mcp::read_serving(&root), root))
             .collect::<Vec<_>>())
     })
     .await?;
     let mut reads = tokio::task::JoinSet::new();
-    for (row, lock) in locks.into_iter().enumerate() {
+    for (row, (lock, root)) in locks.into_iter().enumerate() {
         if let Some(lock) = lock {
-            reads.spawn(async move { (row, rift_mcp::request_status(&lock).await) });
+            reads.spawn(async move { (row, rift_mcp::request_status(&lock, &root).await) });
         }
     }
     while let Some(joined) = reads.join_next().await {
@@ -1010,10 +1013,11 @@ fn project_root(folder: &Path) -> std::path::PathBuf {
 /// How often a sync handed to the serving server reads how far it got.
 const SERVED_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Hands the sync to the server `lock` records and follows it until it ends, printing its
-/// steps as a local sync prints them; with `background`, returns once the server took it.
+/// Hands the sync of the workspace at `root` to the server `lock` records and follows it
+/// until it ends, printing its steps as a local sync prints them; with `background`,
+/// returns once the server took it.
 async fn served_sync(
-    lock: &ServerLock,
+    (lock, root): (&ServerLock, &Path),
     request: IndexSyncRequest,
     background: bool,
     output: &Output,
@@ -1026,7 +1030,7 @@ async fn served_sync(
             .detail(failure.to_string())
             .error()
     };
-    let mut status = rift_mcp::request_index_sync(lock, request)
+    let mut status = rift_mcp::request_index_sync(lock, root, request)
         .await
         .map_err(refused)?;
     if background {
@@ -1044,7 +1048,7 @@ async fn served_sync(
             break status;
         }
         tokio::time::sleep(SERVED_POLL_INTERVAL).await;
-        status = match rift_mcp::read_index_sync(lock, status.id).await {
+        status = match rift_mcp::read_index_sync(lock, root, status.id).await {
             Ok(status) => status,
             Err(failure) => {
                 ticker.abort();

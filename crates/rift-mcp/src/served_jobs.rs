@@ -3,12 +3,15 @@
 //! makes to those routes.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use rift_protocol::lock::ServerLock;
+
+use crate::http::WORKSPACE_ROOT_HEADER;
 
 /// Bound on one job request: connect, send, and read the answer.
 const JOB_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -176,35 +179,57 @@ async fn status_of<Status: serde::de::DeserializeOwned>(
     Ok((answered, status))
 }
 
-/// `POST`s `body` to the job route `path` of the server `lock` records.
+/// Names the workspace at `root` on a request to the server that serves it: a server of
+/// a repository reads the header to select the worktree, and any other server ignores it.
+/// A root that cannot be resolved or spelled as a header value names no workspace.
+pub(crate) fn for_workspace(
+    request: reqwest::RequestBuilder,
+    root: &Path,
+) -> reqwest::RequestBuilder {
+    let value = std::fs::canonicalize(root)
+        .ok()
+        .and_then(|root| HeaderValue::from_str(&root.to_string_lossy()).ok());
+    match value {
+        Some(value) => request.header(WORKSPACE_ROOT_HEADER, value),
+        None => request,
+    }
+}
+
+/// `POST`s `body` to the job route `path` of the server `lock` records, for the workspace
+/// at `root`.
 pub(crate) async fn start_job<Status: serde::de::DeserializeOwned>(
-    lock: &ServerLock,
+    (lock, root): (&ServerLock, &Path),
     path: &str,
     body: Vec<u8>,
 ) -> Result<(reqwest::StatusCode, Status), JobRequestFailure> {
-    let response = client()?
-        .post(format!("http://127.0.0.1:{}{path}", lock.port))
-        .bearer_auth(&lock.token)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .await
-        .map_err(JobRequestFailure::Failed)?;
+    let response = for_workspace(
+        client()?.post(format!("http://127.0.0.1:{}{path}", lock.port)),
+        root,
+    )
+    .bearer_auth(&lock.token)
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(body)
+    .send()
+    .await
+    .map_err(JobRequestFailure::Failed)?;
     status_of(response).await
 }
 
-/// Reads job `id` below the job route `path` of the server `lock` records.
+/// Reads job `id` below the job route `path` of the server `lock` records, for the
+/// workspace at `root`.
 pub(crate) async fn read_job<Status: serde::de::DeserializeOwned>(
-    lock: &ServerLock,
+    (lock, root): (&ServerLock, &Path),
     path: &str,
     id: u64,
 ) -> Result<Status, JobRequestFailure> {
-    let response = client()?
-        .get(format!("http://127.0.0.1:{}{path}/{id}", lock.port))
-        .bearer_auth(&lock.token)
-        .send()
-        .await
-        .map_err(JobRequestFailure::Failed)?;
+    let response = for_workspace(
+        client()?.get(format!("http://127.0.0.1:{}{path}/{id}", lock.port)),
+        root,
+    )
+    .bearer_auth(&lock.token)
+    .send()
+    .await
+    .map_err(JobRequestFailure::Failed)?;
     match status_of(response).await? {
         (reqwest::StatusCode::CONFLICT, _) => {
             Err(JobRequestFailure::Refused(reqwest::StatusCode::CONFLICT))

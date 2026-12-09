@@ -114,7 +114,7 @@ impl CliCommand {
             },
             Self::Server { command } => match command {
                 server::ServerCommand::Start { .. } => return server::starting_line(),
-                server::ServerCommand::Stop { .. } => (
+                server::ServerCommand::Stop => (
                     Glyph::Stop,
                     "Stopping the rift server for this workspace...",
                 ),
@@ -123,9 +123,7 @@ impl CliCommand {
                     "Restarting the rift server for this workspace...",
                 ),
                 server::ServerCommand::List => (Glyph::Info, "Reading running rift servers"),
-                server::ServerCommand::Status { .. } => {
-                    (Glyph::Info, "Reading the rift server status")
-                }
+                server::ServerCommand::Status => (Glyph::Info, "Reading the rift server status"),
                 server::ServerCommand::Logs { .. } => (Glyph::Info, "Reading the rift server logs"),
             },
             Self::Update => return progress::checking_release(),
@@ -218,14 +216,13 @@ impl Cli {
         }
     }
 
-    /// Whether this command serves repository workspaces through one process.
-    const fn serves_repository(&self) -> bool {
+    /// Whether this command serves in this process.
+    const fn serves_foreground(&self) -> bool {
         matches!(
             &self.command,
             Some(CliCommand::Server {
                 command: server::ServerCommand::Start {
                     foreground: true,
-                    repository: true,
                     ..
                 }
             })
@@ -235,21 +232,15 @@ impl Cli {
 
 /// The folder whose `[logs]` table sets this process's capture, sampling, and retention.
 ///
-/// Under repository serving one process holds one runtime, so its process-wide `[logs]`
-/// values come from the main worktree that `select_server_configuration` takes `[server]`
-/// from. Every other command, and a repository start whose selection fails (which the
-/// start then refuses), reads `start`.
+/// One process serves every worktree of a Git repository and holds one runtime, so its
+/// process-wide `[logs]` values come from the root that supplies its `[server]` table, the
+/// main worktree. Every other command, and a server outside Git, reads `start`.
 fn logs_root(cli: &Cli, start: &Path) -> PathBuf {
-    if !cli.serves_repository() {
+    if !cli.serves_foreground() {
         return start.to_path_buf();
     }
-    match rift_mcp::repository::select_server_configuration(start, None) {
-        Ok(rift_mcp::repository::ServerConfigurationSelection::Repository {
-            authority_root,
-            ..
-        }) => authority_root,
-        _ => start.to_path_buf(),
-    }
+    rift_mcp::repository::repository_serving(start)
+        .map_or_else(|| start.to_path_buf(), |serving| serving.authority_root)
 }
 
 #[cfg(test)]
@@ -929,19 +920,17 @@ mod tests {
         )
         .expect("linked configuration");
 
-        let repository =
-            Cli::try_parse_from(["rift", "server", "start", "--foreground", "--repository"])
-                .expect("repository start parses");
-        let root = super::logs_root(&repository, &linked);
+        let serving = Cli::try_parse_from(["rift", "server", "start", "--foreground"])
+            .expect("foreground start parses");
+        let root = super::logs_root(&serving, &linked);
         assert_eq!(
             root,
             std::fs::canonicalize(main.path()).expect("canonical main root")
         );
         assert_eq!(rift_mcp::logs_configuration(&root).retention_records, 200);
 
-        let workspace = Cli::try_parse_from(["rift", "server", "start", "--foreground"])
-            .expect("workspace start parses");
-        let root = super::logs_root(&workspace, &linked);
+        let status = Cli::try_parse_from(["rift", "server", "status"]).expect("status parses");
+        let root = super::logs_root(&status, &linked);
         assert_eq!(root, linked);
         assert_eq!(rift_mcp::logs_configuration(&root).retention_records, 300);
     }
@@ -1185,7 +1174,6 @@ mod tests {
                 command:
                     super::server::ServerCommand::Start {
                         foreground: parsed_flag,
-                        repository: false,
                         auth,
                     },
             }) = parsed.command
@@ -1199,28 +1187,12 @@ mod tests {
                 "an unflagged start checks its token"
             );
         }
-        assert!(Cli::try_parse_from(["rift", "server", "start", "--repository"]).is_err());
-        let repository_start =
-            Cli::try_parse_from(["rift", "server", "start", "--foreground", "--repository"])
-                .expect("hidden repository foreground start must parse");
-        assert!(matches!(
-            repository_start.command,
-            Some(CliCommand::Server {
-                command: super::server::ServerCommand::Start {
-                    foreground: true,
-                    repository: true,
-                    ..
-                }
-            })
-        ));
-        assert!(Cli::try_parse_from(["rift", "server", "stop", "--repository"]).is_ok());
-        assert!(Cli::try_parse_from(["rift", "server", "status", "--repository"]).is_ok());
         assert!(matches!(
             Cli::try_parse_from(["rift", "server", "stop"])
                 .expect("stop must parse")
                 .command,
             Some(CliCommand::Server {
-                command: super::server::ServerCommand::Stop { repository: false }
+                command: super::server::ServerCommand::Stop
             })
         ));
         assert!(matches!(
@@ -1236,7 +1208,7 @@ mod tests {
                 .expect("status must parse")
                 .command,
             Some(CliCommand::Server {
-                command: super::server::ServerCommand::Status { repository: false }
+                command: super::server::ServerCommand::Status
             })
         ));
         assert!(
@@ -1271,7 +1243,6 @@ mod tests {
             command:
                 super::server::ServerCommand::Start {
                     foreground: true,
-                    repository: false,
                     auth: super::server::AuthMode::Skip,
                 },
         }) = parsed.command

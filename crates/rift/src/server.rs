@@ -125,9 +125,6 @@ pub(super) enum ServerCommand {
         /// Serve in this process instead of spawning a detached one.
         #[arg(long)]
         foreground: bool,
-        /// Serve repository workspaces through one process. Requires `--foreground`.
-        #[arg(long, hide = true, requires = "foreground")]
-        repository: bool,
         /// How served requests authenticate; `skip` needs --foreground.
         #[arg(
             long,
@@ -139,21 +136,13 @@ pub(super) enum ServerCommand {
         auth: AuthMode,
     },
     /// Stop this workspace's server.
-    Stop {
-        /// Stop repository server selected by this workspace.
-        #[arg(long, hide = true)]
-        repository: bool,
-    },
+    Stop,
     /// Stop this workspace's server, then start a fresh detached one.
     Restart,
     /// List running rift servers registered under the home folder.
     List,
     /// Report whether this workspace's server is serving.
-    Status {
-        /// Report repository server selected by this workspace.
-        #[arg(long, hide = true)]
-        repository: bool,
-    },
+    Status,
     /// Print this workspace's server diagnostics in the order the store writes them.
     Logs {
         /// Keep printing records as the server writes them.
@@ -507,11 +496,7 @@ pub(super) async fn run(
 ) -> Result<Option<ServerOutcome>, RiftError> {
     let root = Path::new(".");
     match command {
-        ServerCommand::Start {
-            foreground,
-            repository,
-            auth,
-        } => match start_mode(foreground) {
+        ServerCommand::Start { foreground, auth } => match start_mode(foreground) {
             StartMode::Detached => {
                 let _spinner = output.spinner(&starting_line());
                 start_detached(root, STOP_POLL_ATTEMPT_COUNT)
@@ -519,37 +504,24 @@ pub(super) async fn run(
                     .map(Some)
             }
             StartMode::Foreground => serve_foreground(
-                root,
+                &foreground_root(root)?,
                 drain,
                 retention_records,
                 token_check(auth),
-                repository,
                 export,
                 output,
             )
             .await
             .map(|()| None),
         },
-        ServerCommand::Stop { repository } => {
-            if repository {
-                stop_repository(root, STOP_POLL_ATTEMPT_COUNT)
-                    .await
-                    .map(Some)
-            } else {
-                stop(root, STOP_POLL_ATTEMPT_COUNT).await.map(Some)
-            }
-        }
+        ServerCommand::Stop => stop(root, STOP_POLL_ATTEMPT_COUNT).await.map(Some),
         ServerCommand::Restart => restart(root, output).await.map(Some),
         ServerCommand::List => {
             let listing = list::list(std::env::home_dir().as_deref()).await;
             output.report("server list", &listing);
             Ok(None)
         }
-        ServerCommand::Status { repository } => Ok(Some(if repository {
-            repository_status(root)
-        } else {
-            status(root)
-        })),
+        ServerCommand::Status => Ok(Some(status(root))),
         ServerCommand::Logs {
             follow,
             tail,
@@ -565,6 +537,25 @@ pub(super) async fn run(
                 .map(|()| None)
         }
     }
+}
+
+/// The root a foreground server runs in: the root that supplies the settings of a Git
+/// repository's server, which this process enters, or `root` outside Git.
+///
+/// One process serves every worktree of a repository, so it must outlive the worktree it
+/// started in: it leaves that folder for the main worktree before it serves.
+fn foreground_root(root: &Path) -> Result<std::path::PathBuf, RiftError> {
+    let Some(serving) = rift_mcp::repository::repository_serving(root) else {
+        return Ok(root.to_path_buf());
+    };
+    std::env::set_current_dir(&serving.authority_root).map_err(|source| {
+        errors::mcp::election_storage_failed()
+            .operation("enter repository authority root")
+            .path(&serving.authority_root)
+            .source(source)
+            .error()
+    })?;
+    Ok(serving.authority_root)
 }
 
 /// Reports the workspace's lock state without changing it.
@@ -586,127 +577,6 @@ fn status(root: &Path) -> ServerOutcome {
             folder: folder_name(root),
         },
     }
-}
-
-fn repository_state_directory(root: &Path) -> Option<std::path::PathBuf> {
-    let common_directory = rift_mcp::repository::discover_common_directory(root)?;
-    let executable = std::env::current_exe().ok()?;
-    let identity = rift_mcp::product_identity_of(crate::BUILD_CHECKOUT, &executable).ok()?;
-    rift_mcp::repository::repository_election_directory(&common_directory, &identity).ok()
-}
-
-fn repository_status(root: &Path) -> ServerOutcome {
-    let Some(state_directory) = repository_state_directory(root) else {
-        return ServerOutcome::NotRunning {
-            folder: folder_name(root),
-        };
-    };
-    match rift_mcp::probe_state_directory(&state_directory) {
-        ServerPresence::Serving(lock) => ServerOutcome::Serving {
-            port: lock.port,
-            pid: lock.pid,
-            version: lock.identity.version,
-        },
-        ServerPresence::Starting => ServerOutcome::Starting { pid: None },
-        ServerPresence::Stale(reason) => ServerOutcome::Stale {
-            reason: StaleCause::from(&reason),
-        },
-        ServerPresence::Absent => ServerOutcome::NotRunning {
-            folder: folder_name(root),
-        },
-    }
-}
-
-async fn stop_repository(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftError> {
-    let Some(state_directory) = repository_state_directory(root) else {
-        return Ok(ServerOutcome::NothingToStop {
-            folder: folder_name(root),
-        });
-    };
-    let lock = match rift_mcp::probe_state_directory(&state_directory) {
-        ServerPresence::Serving(lock) => *lock,
-        ServerPresence::Starting => return Ok(ServerOutcome::Starting { pid: None }),
-        ServerPresence::Stale(StaleReason::PortUnreachable { pid }) => {
-            let recorded = recorded_document(&state_directory);
-            let mut process = ProcessExit::open(pid);
-            if let Err(unreleased) =
-                await_repository_election_released(&state_directory, &process, pid, attempt_count)
-                    .await
-            {
-                let Some(recorded) = recorded.filter(|recorded| recorded.pid == pid) else {
-                    return Err(unreleased);
-                };
-                end_process(
-                    &state_directory,
-                    &recorded,
-                    current_executable().as_deref(),
-                    &mut process,
-                    unreleased,
-                )
-                .await?;
-            }
-            return Ok(ServerOutcome::Stopped);
-        }
-        ServerPresence::Stale(_) | ServerPresence::Absent => {
-            return Ok(ServerOutcome::NothingToStop {
-                folder: folder_name(root),
-            });
-        }
-    };
-    let mut process = ProcessExit::open(lock.pid);
-    let stopped = match request_stop(&lock).await {
-        Ok(()) => await_repository_stopped(&lock, &mut process, attempt_count).await,
-        Err(StopUnanswered::NotOurServer(refusal)) => return Err(refusal),
-        Err(StopUnanswered::Unanswered(failure)) => Err(failure),
-    };
-    if let Err(unfinished) = stopped {
-        end_process(
-            &state_directory,
-            &lock,
-            current_executable().as_deref(),
-            &mut process,
-            unfinished,
-        )
-        .await?;
-    }
-    Ok(ServerOutcome::Stopped)
-}
-
-async fn await_repository_election_released(
-    state_directory: &Path,
-    process: &ProcessExit,
-    pid: u32,
-    attempt_count: u32,
-) -> Result<(), RiftError> {
-    let deadline = tokio::time::Instant::now() + poll_window(attempt_count);
-    for _ in 0..attempt_count {
-        if !rift_mcp::probe_state_directory(state_directory).election_held() {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(PRESENCE_POLL_INTERVAL).await;
-    }
-    election_unreleased(process, pid)
-}
-
-async fn await_repository_stopped(
-    holder: &ServerLock,
-    process: &mut ProcessExit,
-    attempt_count: u32,
-) -> Result<(), RiftError> {
-    let deadline = tokio::time::Instant::now() + poll_window(attempt_count);
-    for _ in 0..attempt_count {
-        if process.exited() {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(PRESENCE_POLL_INTERVAL).await;
-    }
-    stop_timeout(process, holder)
 }
 
 /// The probe's stale classification as one operator-facing phrase.
@@ -888,7 +758,7 @@ where
     Spawned: ChildWatch + StartedServer<Failure = u32>,
     Observation: std::future::Future<Output = ServerPresence>,
 {
-    let state = root.join(rift_core::constants::RIFT_STATE_DIRECTORY);
+    let state = rift_mcp::repository::serving_state_directory(root);
     let started = tokio::time::Instant::now();
     let deadline = started + poll_window(attempt_count);
     let mut probe_count = 0;
@@ -1188,7 +1058,6 @@ async fn serve_foreground(
     drain: Option<LogDrain>,
     retention_records: u64,
     check: TokenCheck,
-    repository: bool,
     export: rift_tracing::OtlpExport,
     output: &Output,
 ) -> Result<(), RiftError> {
@@ -1196,9 +1065,19 @@ async fn serve_foreground(
     // records it through the same lane every other diagnostic takes.
     install_panic_hook();
     let shutdown = CancellationToken::new();
-    let selection = foreground_selection(root, repository)?;
-    let (storage, guard) = if repository {
-        (None, None)
+    let selection = rift_mcp::repository::repository_serving(root);
+    let repository = selection.is_some();
+    let (log_drain, serving) = if let Some(selection) = selection {
+        let log_drain = start_log_drain(drain, None, retention_records);
+        let serving = rift_mcp::serve_repository_elected(
+            selection,
+            shutdown.clone(),
+            rift_index::WorkspaceIndexLimits::default(),
+            check,
+            crate::BUILD_CHECKOUT,
+        )
+        .await;
+        (log_drain, serving)
     } else {
         let guard = std::sync::Arc::new(
             rift_mcp::claim(root).map_err(|error| foreground_refused(root, error))?,
@@ -1206,42 +1085,8 @@ async fn serve_foreground(
         let storage = WorkspaceStorage::open_elected(root, std::sync::Arc::clone(&guard))
             .await
             .map_err(|error| foreground_refused(root, error))?;
-        (Some(storage), Some(guard))
-    };
-    let log_drain = start_log_drain(drain, storage.as_ref(), retention_records);
-    let serving = if let Some(rift_mcp::repository::ServerConfigurationSelection::Repository {
-        authority_root,
-        common_directory,
-        server,
-        ..
-    }) = selection
-    {
-        rift_mcp::serve_repository_elected(
-            &authority_root,
-            &common_directory,
-            server,
-            shutdown.clone(),
-            rift_index::WorkspaceIndexLimits::default(),
-            check,
-            crate::BUILD_CHECKOUT,
-        )
-        .await
-    } else {
-        let storage = storage.ok_or_else(|| {
-            errors::mcp::election_storage_failed()
-                .operation("select repository server")
-                .path(root)
-                .source(io::Error::other("workspace storage is unavailable"))
-                .error()
-        })?;
-        let guard = guard.ok_or_else(|| {
-            errors::mcp::election_storage_failed()
-                .operation("select repository server")
-                .path(root)
-                .source(io::Error::other("workspace election is unavailable"))
-                .error()
-        })?;
-        serve_elected_with_storage(
+        let log_drain = start_log_drain(drain, Some(&storage), retention_records);
+        let serving = serve_elected_with_storage(
             root,
             guard,
             shutdown.clone(),
@@ -1249,7 +1094,8 @@ async fn serve_foreground(
             check,
             crate::BUILD_CHECKOUT,
         )
-        .await
+        .await;
+        (log_drain, serving)
     };
     let server = match serving {
         Ok(server) => server,
@@ -1300,12 +1146,7 @@ async fn serve_foreground(
 /// Registers the server serving `root` in the machine's listing, through the lock document
 /// it published.
 fn register_serving(root: &Path, repository: bool) -> Option<list::Registered> {
-    let lock = if repository {
-        repository_state_directory(root).map(|directory| directory.join(SERVER_LOCK_FILE_NAME))
-    } else {
-        Some(rift_mcp::document_path(root))
-    };
-    lock.and_then(|lock| list::register(root, &lock, repository))
+    list::register(root, &rift_mcp::document_path(root), repository)
 }
 
 /// Starts the log drain of a foreground server: writing into the metrics database of the
@@ -1344,34 +1185,6 @@ fn retire_before_exit(guard: std::sync::Arc<rift_mcp::ElectionGuard>) {
         );
     }
     drop(guard);
-}
-
-fn foreground_selection(
-    root: &Path,
-    repository: bool,
-) -> Result<Option<rift_mcp::repository::ServerConfigurationSelection>, RiftError> {
-    if !repository {
-        return Ok(None);
-    }
-    let selected =
-        rift_mcp::repository::select_server_configuration(root, None).map_err(|source| {
-            errors::mcp::election_storage_failed()
-                .operation("select repository server")
-                .path(root)
-                .source(source)
-                .error()
-        })?;
-    if !matches!(
-        selected,
-        rift_mcp::repository::ServerConfigurationSelection::Repository { .. }
-    ) {
-        return errors::mcp::election_storage_failed()
-            .operation("select repository server")
-            .path(root)
-            .source(io::Error::other("repository settings are unavailable"))
-            .fail();
-    }
-    Ok(Some(selected))
 }
 
 /// Time the stop keeps after serving for the later stages a server in this mode runs.
@@ -1645,7 +1458,7 @@ fn foreground_refused(root: &Path, error: RiftError) -> RiftError {
 /// bounds the wait; the commands pass [`STOP_POLL_ATTEMPT_COUNT`], which
 /// derives from [`STOP_WAIT_MAX`] over the poll interval.
 async fn stop(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftError> {
-    let state_directory = root.join(rift_core::constants::RIFT_STATE_DIRECTORY);
+    let state_directory = rift_mcp::repository::serving_state_directory(root);
     let lock = match probe(root) {
         ServerPresence::Serving(lock) => *lock,
         ServerPresence::Starting => return Ok(ServerOutcome::Starting { pid: None }),
@@ -2016,9 +1829,7 @@ where
 /// A document that cannot be removed stays classified as stale by every
 /// probe, so failure is reported, not raised.
 fn discard_stale_document(root: &Path) {
-    let document_path = root
-        .join(rift_core::constants::RIFT_STATE_DIRECTORY)
-        .join(rift_protocol::lock::SERVER_LOCK_FILE_NAME);
+    let document_path = rift_mcp::document_path(root);
     match std::fs::remove_file(&document_path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}

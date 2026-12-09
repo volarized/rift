@@ -2017,7 +2017,6 @@ mod status_terminal_tests {
             CliCommand::Server {
                 command: ServerCommand::Start {
                     foreground: false,
-                    repository: false,
                     auth: AuthMode::Token,
                 },
             },

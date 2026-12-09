@@ -46,7 +46,6 @@ use rift_server::{
     CONFIGURATION_FILE_BYTES_MAX, DependencyContextState, LspProcessKey, ReadService,
     ReadServiceBuild, load_configuration,
 };
-use rmcp::ErrorData;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::futures::Notified;
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, mpsc, watch};
@@ -54,7 +53,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::failure::{McpErrorExt as _, McpErrorFailExt as _, WireFailure};
+use crate::failure::{McpErrorExt as _, McpErrorFailExt as _};
 use crate::metrics::SCOPE;
 use crate::server::{BlockingExecutor, EngineHold};
 
@@ -1007,18 +1006,6 @@ impl ConfigurationState {
         Self {
             accepted: load_configuration(root).map_err(Arc::new),
             fingerprint,
-        }
-    }
-
-    /// The acceptance's outcome as one request sees it: the configuration to
-    /// serve under, or the typed refusal naming what to fix.
-    pub(crate) fn accepted(
-        &self,
-        phase: wire::ErrorPhase,
-    ) -> Result<WorkspaceConfiguration, ErrorData> {
-        match &self.accepted {
-            Ok(configuration) => Ok(configuration.clone()),
-            Err(error) => error.mcp().tool_error(phase).fail(),
         }
     }
 

@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::StatusCode;
 use axum::middleware;
-use axum::response::{IntoResponse as _, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use rift_error::{RiftError, errors};
 use rift_index::WorkspaceIndexLimits;
@@ -26,20 +26,24 @@ use tower_service::Service as _;
 use crate::RiftMcp;
 use crate::election::{ElectionGuard, claim};
 use crate::http::{
-    HttpServer, IdleTracker, MCP_PATH, RequestGate, STATUS_PATH, STOP_PATH, TokenCheck,
+    HttpServer, INDEX_COMPACT_PATH, INDEX_COMPACT_STATUS_PATH, INDEX_SYNC_PATH,
+    INDEX_SYNC_STATUS_PATH, IdleTracker, MCP_PATH, RequestGate, STATUS_PATH, STOP_PATH, TokenCheck,
     WORKSPACE_ROOT_HEADER, authorize_request, bind_loopback_listener, guard_loopback_boundary,
     mint_token, watch_idle,
 };
 use crate::identity::BuildCheckout;
-use crate::repository::{ServerConfigurationSelection, select_server_configuration};
+use crate::repository::{RepositoryServing, discover_common_directory};
 use crate::server::{BlockingExecutor, EngineHold};
 use crate::storage::WorkspaceStorage;
 use crate::validation::IndexSupervisor;
 
+/// Maximum body bytes read from one index job request.
+const JOB_REQUEST_BYTES_MAX: usize = 65_536;
+
 /// Maximum workspace root bytes accepted from one request.
 const WORKSPACE_ROOT_BYTES_MAX: usize = 4_096;
 
-/// Interval between idle workspace eviction passes.
+/// Interval between passes that release idle workspaces and removed worktrees.
 const IDLE_EVICTION_TICK: Duration = Duration::from_secs(1);
 
 /// Wall-clock bound one workspace stop spends on its engines, supervisor, and database.
@@ -77,14 +81,17 @@ type RepositoryAdmission = rift_tracing::Held<tokio::sync::OwnedSemaphorePermit>
 ///
 /// Each admitted workspace retains its own server and mutable stores.
 pub(crate) async fn serve_repository_http(
-    authority_root: &Path,
-    common_directory: &Path,
-    server_configuration: ServerConfiguration,
+    serving: RepositoryServing,
     shutdown: CancellationToken,
     limits: WorkspaceIndexLimits,
     check: TokenCheck,
     checkout: BuildCheckout,
 ) -> Result<HttpServer, RiftError> {
+    let RepositoryServing {
+        authority_root,
+        common_directory,
+        server: server_configuration,
+    } = serving;
     let authority_root = tokio::fs::canonicalize(authority_root)
         .await
         .map_err(|error| {
@@ -171,6 +178,10 @@ pub(crate) async fn serve_repository_http(
 /// One workspace's service and exclusive workspace-election lease.
 struct RepositoryWorkspace {
     service: StreamableHttpService<RiftMcp, NeverSessionManager>,
+    /// The workspace's server, read for its index status.
+    server: RiftMcp,
+    syncs: crate::index_sync::ServedSyncs,
+    compactions: crate::index_compact::ServedCompactions,
     supervisor: IndexSupervisor,
     engines: Arc<EngineHold>,
     database: Arc<rift_index::WorkspaceDatabase>,
@@ -222,20 +233,16 @@ impl std::fmt::Debug for RepositoryWorkspaceRegistry {
 }
 
 impl RepositoryWorkspaceRegistry {
+    /// Forwards one MCP request to the service of the workspace it names.
     async fn route(&self, mut request: Request) -> Response {
-        let workspace_root = match self.requested_workspace_root(&request) {
-            Ok(root) => root,
+        let (cell, _activity) = match self.requested_workspace(&mut request).await {
+            Ok(admitted) => admitted,
             Err((status, message)) => return (status, message).into_response(),
         };
-        request.headers_mut().remove(WORKSPACE_ROOT_HEADER);
-        let workspace_root = match self.normalize_workspace_root(workspace_root).await {
-            Ok(root) => root,
-            Err(error) => return error.into_response(),
+        let Some(workspace) = cell.get() else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "workspace is starting").into_response();
         };
-        let (mut service, _activity) = match self.service_for(&workspace_root).await {
-            Ok(service) => service,
-            Err((status, message)) => return (status, message).into_response(),
-        };
+        let mut service = workspace.service.clone();
         if std::future::poll_fn(|context| {
             tower_service::Service::<Request>::poll_ready(&mut service, context)
         })
@@ -252,6 +259,56 @@ impl RepositoryWorkspaceRegistry {
             Ok(response) => response.map(Body::new),
             Err(never) => match never {},
         }
+    }
+
+    /// The workspace `request` names in its workspace root header, admitted and built on
+    /// its first request. A request without the header names the authority root.
+    async fn requested_workspace(
+        &self,
+        request: &mut Request,
+    ) -> Result<
+        (
+            Arc<OnceCell<RepositoryWorkspace>>,
+            RepositoryRequestActivity,
+        ),
+        (StatusCode, &'static str),
+    > {
+        let workspace_root = self.requested_workspace_root(request)?;
+        request.headers_mut().remove(WORKSPACE_ROOT_HEADER);
+        let workspace_root = self.normalize_workspace_root(workspace_root).await?;
+        self.workspace_for(&workspace_root).await
+    }
+
+    /// The job slots `slots` selects of the workspace `request` names, with the request
+    /// and the activity that keeps the workspace retained until the route answers.
+    async fn job<Slots: Clone>(
+        &self,
+        mut request: Request,
+        slots: impl FnOnce(&RepositoryWorkspace) -> &Slots,
+    ) -> Result<(Slots, Request, RepositoryRequestActivity), (StatusCode, &'static str)> {
+        let (cell, activity) = self.requested_workspace(&mut request).await?;
+        let workspace = cell
+            .get()
+            .ok_or((StatusCode::SERVICE_UNAVAILABLE, "workspace is starting"))?;
+        Ok((slots(workspace).clone(), request, activity))
+    }
+
+    /// The process status, with the index status of the workspace `request` names when the
+    /// process retains it. A status request admits no workspace.
+    async fn status(&self, root: Option<PathBuf>, idle: &IdleTracker) -> Response {
+        let mut status = crate::http::server_status(idle);
+        if let Some(root) = root {
+            let cell = self.workspaces.lock().await.get(&root).cloned();
+            if let Some(workspace) = cell.as_deref().and_then(OnceCell::get) {
+                let mut index = workspace.server.index_status().await;
+                if let Some(sync) = workspace.syncs.running() {
+                    index.indexing = true;
+                    index.step = sync.reached.last().copied();
+                }
+                status.index = Some(index);
+            }
+        }
+        crate::http::status_document(&status)
     }
 
     fn requested_workspace_root(
@@ -300,12 +357,14 @@ impl RepositoryWorkspaceRegistry {
             })?
     }
 
-    async fn service_for(
+    /// The retained workspace at `root`, admitted and built on its first request, with the
+    /// activity that keeps it from idle release until the request ends.
+    async fn workspace_for(
         &self,
         root: &Path,
     ) -> Result<
         (
-            StreamableHttpService<RiftMcp, NeverSessionManager>,
+            Arc<OnceCell<RepositoryWorkspace>>,
             RepositoryRequestActivity,
         ),
         (StatusCode, &'static str),
@@ -315,7 +374,8 @@ impl RepositoryWorkspaceRegistry {
         if let Some(cell) = existing_cell
             && cell.get().is_some()
         {
-            return self.active_service(&root, &cell).await;
+            let activity = self.active_workspace(&root, &cell).await?;
+            return Ok((cell, activity));
         }
         if self.stop.is_cancelled() {
             return Err(Self::stopping());
@@ -325,7 +385,7 @@ impl RepositoryWorkspaceRegistry {
         let workspace;
         let elapsed = rift_tracing::measure_elapsed!("repository.workspace", {
             _admission = self.admit().await?;
-            self.validate_workspace_settings(root.clone()).await?;
+            self.validate_membership(root.clone()).await?;
             cell = self.workspace_cell(&root).await?;
             workspace = cell
                 .get_or_try_init(|| self.build_workspace(root.clone()))
@@ -342,7 +402,8 @@ impl RepositoryWorkspaceRegistry {
                     elapsed_ms,
                     "repository workspace ready for its first request"
                 );
-                self.active_service(&root, &cell).await
+                let activity = self.active_workspace(&root, &cell).await?;
+                Ok((cell, activity))
             }
             Err(error) => {
                 rift_tracing::warn!(
@@ -406,32 +467,27 @@ impl RepositoryWorkspaceRegistry {
         )
     }
 
-    async fn validate_workspace_settings(
-        &self,
-        root: PathBuf,
-    ) -> Result<(), (StatusCode, &'static str)> {
-        let process_server = self.server_configuration.clone();
-        let selection = self
+    /// Refuses a workspace outside the repository this process serves.
+    async fn validate_membership(&self, root: PathBuf) -> Result<(), (StatusCode, &'static str)> {
+        let common_directory = self
             .blocking
-            .run_with_cancellation("workspace.settings", self.stop.clone(), move |_| {
-                Ok(select_server_configuration(&root, Some(&process_server)))
+            .run_with_cancellation("workspace.repository", self.stop.clone(), move |_| {
+                Ok(discover_common_directory(&root))
             })
             .await
             .map_err(|_| {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "workspace settings unavailable",
+                    "workspace repository is unavailable",
                 )
-            })?
-            .map_err(|_| (StatusCode::CONFLICT, "workspace settings are invalid"))?;
-        match selection {
-            ServerConfigurationSelection::Repository {
-                common_directory, ..
-            } if common_directory == self.common_directory => Ok(()),
-            _ => Err((
+            })?;
+        if common_directory.as_deref() == Some(self.common_directory.as_path()) {
+            Ok(())
+        } else {
+            Err((
                 StatusCode::CONFLICT,
-                "workspace does not share repository settings",
-            )),
+                "workspace is outside the served repository",
+            ))
         }
     }
 
@@ -507,13 +563,26 @@ impl RepositoryWorkspaceRegistry {
             close_refused_storage(&database, &logs, Instant::now() + timeout).await;
             return Err((StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"));
         };
-        let settings_changed = server.server_configuration().await != self.server_configuration;
+        if server.server_configuration().await != self.server_configuration {
+            rift_tracing::warn!(
+                component = "mcp",
+                operation = "server.selection",
+                root = %root.display(),
+                authority = %self.authority_root.display(),
+                "the workspace's server settings differ from the serving process; the \
+                 process keeps the settings it started with"
+            );
+        }
         let supervisor = server.index_supervisor();
         let engines = server.engine_hold();
         let service_stop = self.stop.child_token();
         let activity = server.request_activity();
+        let syncs = crate::index_sync::ServedSyncs::new(server.clone(), Arc::clone(&activity));
+        let compactions =
+            crate::index_compact::ServedCompactions::new(server.clone(), Arc::clone(&activity));
+        let handler = server.clone();
         let service = StreamableHttpService::new(
-            move || Ok(server.clone()),
+            move || Ok(handler.clone()),
             Arc::new(NeverSessionManager::default()),
             StreamableHttpServerConfig::default()
                 .with_legacy_session_mode(false)
@@ -524,8 +593,11 @@ impl RepositoryWorkspaceRegistry {
         // its first request.
         let log_consumer =
             RunningLogDrain::for_workspace(&root.display().to_string(), Arc::clone(&logs));
-        let workspace = RepositoryWorkspace {
+        Ok(RepositoryWorkspace {
             service,
+            server,
+            syncs,
+            compactions,
             supervisor,
             engines,
             database,
@@ -534,29 +606,15 @@ impl RepositoryWorkspaceRegistry {
             stop: service_stop,
             activity,
             lease: AsyncMutex::new(Some(lease)),
-        };
-        if settings_changed {
-            // Keep the store lease until the workspace's workers stop, even if shutdown fails.
-            if let Err(error) =
-                stop_repository_workspace(&workspace, Instant::now() + WORKSPACE_STOP_BOUND).await
-            {
-                rift_tracing::warn!(component = "mcp", %error, "changed workspace settings shutdown failed");
-            }
-        }
-        Ok(workspace)
+        })
     }
 
-    async fn active_service(
+    /// Marks one request active on the built workspace `cell` holds for `root`.
+    async fn active_workspace(
         &self,
         root: &Path,
         cell: &Arc<OnceCell<RepositoryWorkspace>>,
-    ) -> Result<
-        (
-            StreamableHttpService<RiftMcp, NeverSessionManager>,
-            RepositoryRequestActivity,
-        ),
-        (StatusCode, &'static str),
-    > {
+    ) -> Result<RepositoryRequestActivity, (StatusCode, &'static str)> {
         let workspaces = self.workspaces.lock().await;
         if !workspaces
             .get(root)
@@ -571,10 +629,9 @@ impl RepositoryWorkspaceRegistry {
             return Err(Self::stopping());
         }
         workspace.activity.start();
-        let activity = RepositoryRequestActivity {
+        Ok(RepositoryRequestActivity {
             activity: Arc::clone(&workspace.activity),
-        };
-        Ok((workspace.service.clone(), activity))
+        })
     }
 
     /// Stops every retained workspace before the repository server leaves.
@@ -638,40 +695,39 @@ impl RepositoryWorkspaceRegistry {
         outcome
     }
 
-    async fn evict_idle(&self) {
+    /// Releases each retained workspace that is idle past the idle timeout or whose root
+    /// folder is gone: a removed worktree stops being served, whatever its activity.
+    async fn evict_released(&self) {
         // A failed initializer can leave waiters that retry through the same cell.
         // Remove empty cells only after every caller has released its reference.
         self.workspaces
             .lock()
             .await
             .retain(|_, cell| cell.get().is_some() || Arc::strong_count(cell) > 1);
-        let expired = self
+        let built = self
             .workspaces
             .lock()
             .await
             .iter()
-            .filter(|(_, cell)| {
-                cell.get().is_some_and(|workspace| {
-                    workspace
-                        .activity
-                        .idle_deadline(self.idle_timeout)
-                        .is_some_and(|deadline| deadline <= Instant::now())
-                })
-            })
+            .filter(|(_, cell)| cell.get().is_some())
             .map(|(root, cell)| (root.clone(), Arc::clone(cell)))
             .collect::<Vec<_>>();
-        for (root, cell) in expired {
+        let roots = built.iter().map(|(root, _)| root.clone()).collect();
+        let removed = removed_roots(roots).await;
+        for (root, cell) in built {
+            let removed = removed.contains(&root);
             let workspaces = self.workspaces.lock().await;
             let Some(workspace) = cell.get() else {
                 continue;
             };
-            let expired = workspace
+            let idle = workspace
                 .activity
                 .idle_deadline(self.idle_timeout)
                 .is_some_and(|deadline| deadline <= Instant::now());
-            if !expired {
+            if !idle && !removed {
                 continue;
             }
+            let cause = if removed { "removed" } else { "idle" };
             workspace.stop.cancel();
             drop(workspaces);
             let started = Instant::now();
@@ -679,15 +735,17 @@ impl RepositoryWorkspaceRegistry {
             rift_tracing::info!(
                 component = "mcp",
                 root = %root.display(),
-                "idle workspace shutdown started"
+                cause,
+                "workspace shutdown started"
             );
             if let Err(error) = stop_repository_workspace(workspace, deadline).await {
                 rift_tracing::warn!(
                     component = "mcp",
                     %error,
                     root = %root.display(),
+                    cause,
                     elapsed_ms = started.elapsed().as_millis(),
-                    "idle workspace shutdown failed"
+                    "workspace shutdown failed"
                 );
                 continue;
             }
@@ -695,12 +753,21 @@ impl RepositoryWorkspaceRegistry {
             rift_tracing::info!(
                 component = "mcp",
                 root = %root.display(),
+                cause,
                 elapsed_ms = started.elapsed().as_millis(),
-                "idle workspace released"
+                "workspace released"
             );
             drop(tokio::task::spawn_blocking(move || drop(cell)));
         }
     }
+}
+
+/// The roots of `roots` that are no longer folders, read on a blocking thread. A read
+/// that panicked names none.
+async fn removed_roots(roots: Vec<PathBuf>) -> std::collections::BTreeSet<PathBuf> {
+    tokio::task::spawn_blocking(move || roots.into_iter().filter(|root| !root.is_dir()).collect())
+        .await
+        .unwrap_or_default()
 }
 
 /// Stops one workspace's engines, index supervisor, databases, and log consumer by
@@ -797,7 +864,7 @@ async fn watch_repository_idle(
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
-            _ = tick.tick() => registry.evict_idle().await,
+            _ = tick.tick() => registry.evict_released().await,
         }
     }
 }
@@ -814,17 +881,18 @@ fn authenticated_repository_router(
         check,
         idle: Arc::clone(idle),
     };
-    let status_idle = Arc::clone(idle);
     Router::new()
         .route(MCP_PATH, any(repository_mcp_request))
         .route(STOP_PATH, post(repository_stop_server))
-        .route(
-            STATUS_PATH,
-            get(move || std::future::ready(crate::http::status_response(&status_idle))),
-        )
+        .route(STATUS_PATH, get(repository_status))
+        .route(INDEX_SYNC_PATH, post(repository_start_sync))
+        .route(INDEX_SYNC_STATUS_PATH, get(repository_sync_status))
+        .route(INDEX_COMPACT_PATH, post(repository_start_compact))
+        .route(INDEX_COMPACT_STATUS_PATH, get(repository_compact_status))
         .with_state(RepositoryRouterState {
             registry,
             stop: stop.clone(),
+            idle: Arc::clone(idle),
         })
         .layer(middleware::from_fn_with_state(gate, authorize_request))
         .layer(middleware::from_fn(guard_loopback_boundary))
@@ -837,10 +905,72 @@ async fn repository_mcp_request(
     state.registry.route(request).await
 }
 
+async fn repository_status(
+    State(state): State<RepositoryRouterState>,
+    request: Request,
+) -> Response {
+    let root = state.registry.requested_workspace_root(&request).ok();
+    drop(request);
+    state.registry.status(root, &state.idle).await
+}
+
+async fn repository_start_sync(
+    State(state): State<RepositoryRouterState>,
+    request: Request,
+) -> Response {
+    let (syncs, request, _activity) = match state.registry.job(request, |held| &held.syncs).await {
+        Ok(job) => job,
+        Err(refusal) => return refusal.into_response(),
+    };
+    match axum::body::to_bytes(request.into_body(), JOB_REQUEST_BYTES_MAX).await {
+        Ok(body) => crate::index_sync::start_sync(State(syncs), body).await,
+        Err(_) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    }
+}
+
+async fn repository_sync_status(
+    State(state): State<RepositoryRouterState>,
+    AxumPath(id): AxumPath<u64>,
+    request: Request,
+) -> Response {
+    match state.registry.job(request, |held| &held.syncs).await {
+        Ok((syncs, _, _activity)) => {
+            crate::index_sync::sync_status(State(syncs), AxumPath(id)).await
+        }
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+async fn repository_start_compact(
+    State(state): State<RepositoryRouterState>,
+    request: Request,
+) -> Response {
+    match state.registry.job(request, |held| &held.compactions).await {
+        Ok((compactions, _, _activity)) => {
+            crate::index_compact::start_compact(State(compactions)).await
+        }
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+async fn repository_compact_status(
+    State(state): State<RepositoryRouterState>,
+    AxumPath(id): AxumPath<u64>,
+    request: Request,
+) -> Response {
+    match state.registry.job(request, |held| &held.compactions).await {
+        Ok((compactions, _, _activity)) => {
+            crate::index_compact::compact_status(State(compactions), AxumPath(id)).await
+        }
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
 #[derive(Clone)]
 struct RepositoryRouterState {
     registry: Arc<RepositoryWorkspaceRegistry>,
     stop: CancellationToken,
+    idle: Arc<IdleTracker>,
 }
 
 async fn repository_stop_server(State(state): State<RepositoryRouterState>) -> StatusCode {
@@ -853,6 +983,7 @@ mod tests {
     use super::serve_repository_http;
     use crate::http::{HttpServer, TokenCheck, WORKSPACE_ROOT_HEADER};
     use crate::identity::BuildCheckout;
+    use crate::repository::RepositoryServing;
     use reqwest::header::{HeaderName, HeaderValue};
     use rift_index::WorkspaceIndexLimits;
     use rift_protocol::lock::ServerLock;
@@ -1023,9 +1154,11 @@ mod tests {
         let repository = rift_history::Repository::open(&root)?;
         let shutdown = CancellationToken::new();
         let server = serve_repository_http(
-            &root,
-            repository.common_directory(),
-            crate::validation::ConfigurationState::accept(&root).server_configuration(),
+            RepositoryServing {
+                authority_root: root.clone(),
+                common_directory: repository.common_directory().to_path_buf(),
+                server: crate::validation::ConfigurationState::accept(&root).server_configuration(),
+            },
             shutdown.clone(),
             WorkspaceIndexLimits::default(),
             TokenCheck::Required,
@@ -1072,7 +1205,7 @@ mod tests {
                 })
                 .await?;
             let _service = retry_registry
-                .active_service(&retry_root, &retry_cell)
+                .active_workspace(&retry_root, &retry_cell)
                 .await?;
             Ok::<_, (axum::http::StatusCode, &'static str)>(())
         });
@@ -1158,9 +1291,11 @@ mod tests {
         let common_directory = repository.common_directory().to_path_buf();
         let shutdown = CancellationToken::new();
         let server = serve_repository_http(
-            authority,
-            &common_directory,
-            server_configuration,
+            RepositoryServing {
+                authority_root: authority.to_path_buf(),
+                common_directory,
+                server: server_configuration,
+            },
             shutdown.clone(),
             WorkspaceIndexLimits::default(),
             TokenCheck::Required,
@@ -1227,6 +1362,177 @@ mod tests {
         stopped?;
         let lease = crate::election::claim(&roots[3])?;
         drop(lease);
+        Ok(())
+    }
+
+    /// A committed main worktree and one linked worktree of it holding another symbol,
+    /// both canonical, with the folder that holds the linked one.
+    fn main_and_linked_worktree() -> Result<
+        (
+            tempfile::TempDir,
+            tempfile::TempDir,
+            std::path::PathBuf,
+            std::path::PathBuf,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let directory = tempfile::tempdir()?;
+        let main = committed_workspace(directory.path())?;
+        std::fs::write(
+            main.join("Cargo.toml"),
+            "[package]\nname='workspace_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        rift_history::fixture::commit_all(&main, "add package manifest");
+        let linked_parent = tempfile::tempdir()?;
+        let linked = std::fs::canonicalize(linked_parent.path())?.join("linked");
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().ok_or("temporary path is UTF-8")?,
+                "HEAD",
+            ],
+        );
+        std::fs::write(linked.join("lib.rs"), "pub fn cedar() {}\n")?;
+        Ok((directory, linked_parent, main, linked))
+    }
+
+    async fn repository_server(main: &Path) -> Result<HttpServer, Box<dyn std::error::Error>> {
+        let serving =
+            crate::repository::repository_serving(main).ok_or("the fixture is a Git repository")?;
+        Ok(serve_repository_http(
+            serving,
+            CancellationToken::new(),
+            WorkspaceIndexLimits::default(),
+            TokenCheck::Required,
+            BuildCheckout::Unversioned,
+        )
+        .await?)
+    }
+
+    fn recorded_lock(server: &HttpServer) -> ServerLock {
+        ServerLock {
+            port: server.port(),
+            token: server.token().to_owned(),
+            pid: std::process::id(),
+            identity: server.product_identity().clone(),
+            server: server.server_configuration().clone(),
+            root: None,
+            namespace: None,
+        }
+    }
+
+    /// One process serves the main worktree and a linked worktree, each with its own
+    /// `local` scope and tree revision, and a sync handed to it for one worktree ends
+    /// without a refusal while the other is served.
+    #[tokio::test]
+    async fn a_sync_in_one_worktree_is_served_while_another_worktree_is_served()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_protocol::lock::{IndexJobState, IndexSyncMode, IndexSyncRequest};
+
+        let _log = diagnostic_log()?;
+        let (_main_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let lock = recorded_lock(&server);
+
+        let amber = repository_symbol(&server, &main, "amber").await?;
+        let cedar = repository_symbol(&server, &linked, "cedar").await?;
+        assert_ne!(
+            amber["revision"], cedar["revision"],
+            "each worktree keeps its own tree revision"
+        );
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        assert_eq!(
+            retained_workspaces(registry).await.0,
+            {
+                let mut roots = vec![main.clone(), linked.clone()];
+                roots.sort();
+                roots
+            },
+            "one process retains both worktrees"
+        );
+
+        for root in [&linked, &main] {
+            let request = IndexSyncRequest {
+                mode: IndexSyncMode::Initial,
+                max_revisions: 1,
+            };
+            let mut status = crate::request_index_sync(&lock, root, request)
+                .await
+                .map_err(|failure| failure.to_string())?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            while status.state == IndexJobState::Running {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!("the sync of {} did not end", root.display()).into());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                status = crate::read_index_sync(&lock, root, status.id)
+                    .await
+                    .map_err(|failure| failure.to_string())?;
+            }
+            assert_eq!(
+                (status.state, &status.failure),
+                (IndexJobState::Succeeded, &None),
+                "the sync of {} is served: {status:?}",
+                root.display()
+            );
+        }
+        let status = crate::request_status(&lock, &linked)
+            .await
+            .ok_or("the server answers its status")?;
+        assert!(
+            status.index.is_some(),
+            "the status names the index of the worktree it was asked for"
+        );
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// A worktree whose folder is removed stops being served on the next release pass,
+    /// active or not, and the process keeps serving the main worktree.
+    #[tokio::test]
+    async fn a_removed_worktree_is_released_and_the_others_stay_served()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_main_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        let _ = repository_symbol(&server, &linked, "cedar").await?;
+        let registry = Arc::clone(
+            server
+                .repository_workspaces
+                .as_ref()
+                .ok_or("repository server must retain its workspace registry")?,
+        );
+
+        rift_history::fixture::git(
+            &main,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                linked.to_str().ok_or("temporary path is UTF-8")?,
+            ],
+        );
+        registry.evict_released().await;
+
+        assert_eq!(
+            retained_workspaces(&registry).await.0,
+            vec![main.clone()],
+            "the removed worktree left the registry"
+        );
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
         Ok(())
     }
 
@@ -1492,7 +1798,7 @@ mod tests {
         tokio::time::pause();
         tokio::time::advance(idle_deadline.saturating_duration_since(tokio::time::Instant::now()))
             .await;
-        registry.evict_idle().await;
+        registry.evict_released().await;
 
         assert!(
             registry.workspaces.lock().await.contains_key(&root),
@@ -1506,8 +1812,8 @@ mod tests {
         let mut released = false;
         for record in drain.queued_records() {
             match record.message() {
-                "idle workspace shutdown failed" => failures.push(record),
-                "idle workspace released" => released = true,
+                "workspace shutdown failed" => failures.push(record),
+                "workspace released" => released = true,
                 _ => {}
             }
         }
@@ -1640,7 +1946,7 @@ mod tests {
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
 
         let refusal = registry
-            .service_for(&root)
+            .workspace_for(&root)
             .await
             .map(drop)
             .expect_err("a held election refuses the build");

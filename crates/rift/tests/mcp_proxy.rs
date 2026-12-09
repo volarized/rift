@@ -228,7 +228,7 @@ async fn repository_foreground(
     let mut command = Command::new(harness::rift_binary());
     let mut child = RepositoryForeground(
         harness::with_child_log_variables(&mut command)
-            .args(["server", "start", "--foreground", "--repository"])
+            .args(["server", "start", "--foreground"])
             .current_dir(root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -239,7 +239,7 @@ async fn repository_foreground(
     // did, and into the window's copy, until the stream closes; nothing joins it.
     drop(harness::relayed_child_stderr(
         &mut child.0,
-        "rift server start --foreground --repository",
+        "rift server start --foreground",
     )?);
     let serving = wait_for(
         GONE_POLL_ATTEMPT_COUNT,
@@ -260,11 +260,7 @@ async fn repository_foreground(
 
 async fn stop_repository_foreground(root: &Path, child: &mut RepositoryForeground) -> TestResult {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let stopped = tokio::time::timeout_at(
-        deadline,
-        run_rift(root, &["server", "stop", "--repository"]),
-    )
-    .await??;
+    let stopped = tokio::time::timeout_at(deadline, run_rift(root, &["server", "stop"])).await??;
     require_success(&stopped, "repository foreground stop")?;
     loop {
         if let Some(status) = child.0.try_wait()? {
@@ -562,10 +558,7 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
         &harness::assigned_port_key()?,
     )?;
     let (_linked_parent, roots) = repository_linked_workspaces(main.path(), &names)?;
-    let common = rift_mcp::repository::discover_common_directory(main.path())
-        .ok_or("fixture repository has a common Git directory")?;
-    let state_directory =
-        rift_mcp::repository::repository_election_directory(&common, &rift_binary_identity()?)?;
+    let state_directory = rift_mcp::repository::serving_state_directory(main.path());
     // Each workspace keeps its own store, so the window reads all four. The expected
     // failure of #530 returns without `passed`, so its window prints too: the proxy's
     // `start window closed without a server that answers` record, relayed above it, names
@@ -604,7 +597,7 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
         "{pinned}"
     );
     require_success(
-        &run_rift(&roots[3], &["server", "status", "--repository"]).await?,
+        &run_rift(&roots[3], &["server", "status"]).await?,
         "status after authority settings change",
     )?;
     stop_repository_clients(&roots[3], &mut child, clients).await?;

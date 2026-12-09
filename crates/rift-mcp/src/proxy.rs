@@ -43,10 +43,7 @@ use semver::Version;
 
 #[cfg(test)]
 use crate::election::probe;
-use crate::election::{
-    ElectionObservation, ServerPresence, StaleReason, observe, presence_field,
-    probe_state_directory,
-};
+use crate::election::{ElectionObservation, ServerPresence, StaleReason, observe, presence_field};
 use crate::failure::{McpErrorExt as _, WireFailure as _};
 use crate::http::{MCP_PATH, StopRequestFailure, WORKSPACE_ROOT_HEADER, request_stop};
 use crate::identity::BuildCheckout;
@@ -55,9 +52,7 @@ use crate::metrics::{
     RESOURCES_READ, SKILLS_GET, SKILLS_LIST, TOOLS_LIST,
 };
 use crate::output::OutputPolicy;
-use crate::repository::{
-    ServerConfigurationSelection, repository_election_directory, select_server_configuration,
-};
+use crate::repository::serving_state_directory;
 use crate::spawn::{
     PRESENCE_POLL_INTERVAL, START_POLL_ATTEMPT_COUNT, START_WAIT_MAX, SpawnPollOutcome,
     StartSpawns, StartupCapture,
@@ -857,12 +852,11 @@ fn reuse_current(current_generation: u64, observed: Option<u64>) -> bool {
 /// the refusal is one the caller resends; any other exhaustion refuses with
 /// the operator's next step.
 ///
-/// A workspace whose settings select a repository server asks that server
-/// first, and again on each poll round while its answer is
-/// [`RepositoryAsk::Transient`]: the repository server claims the
-/// workspace's election and publishes no document there, so the workspace's
-/// own election probes as [`ServerPresence::Starting`] until the window
-/// closes. A [`RepositoryAsk::Terminal`] answer ends the asking.
+/// A workspace inside a Git repository reads the election of its repository's
+/// server, which serves every worktree: the connect names the workspace root, and
+/// the server builds that worktree's service inside the initialize request. A
+/// connect that outlasts [`UPSTREAM_CONNECT_TIMEOUT`] while the server builds is
+/// tried again on the next poll round.
 ///
 /// A recorded server of another identity is weighed by [`ServerStanding`].
 /// One this process replaces is asked to stop first, and the spawn waits
@@ -877,60 +871,16 @@ fn reuse_current(current_generation: u64, observed: Option<u64>) -> bool {
 /// Dropping this future abandons the connect; a spawned server keeps
 /// serving and the next attempt adopts it. A server already asked to stop
 /// stops.
-async fn connect_upstream(
-    root: &Path,
-    identity: &ProductIdentity,
-) -> Result<RunningService<RoleClient, ()>, RiftError> {
-    connect_upstream_with(root, identity, || connect_repository_server(root, identity)).await
-}
-
 async fn connect_upstream_for_owner(
     root: &Path,
     owner: &SymbolNamespace,
     identity: &ProductIdentity,
 ) -> Result<RunningService<RoleClient, ()>, RiftError> {
-    if matches!(owner, SymbolNamespace::Local) {
-        return connect_upstream(root, identity).await;
+    if !matches!(owner, SymbolNamespace::Local) {
+        crate::storage::workspace_state_directory(root, owner)?;
     }
-    crate::storage::workspace_state_directory(root, owner)?;
-    connect_upstream_for_owner_with(root, owner, identity, || async {
-        RepositoryAsk::Terminal(RepositoryMiss::NotRepository)
-    })
-    .await
-}
-
-/// [`connect_upstream`] over any ask of the repository server, so a test
-/// can order what each ask answers.
-async fn connect_upstream_with<Asking: Future<Output = RepositoryAsk>>(
-    root: &Path,
-    identity: &ProductIdentity,
-    ask_repository: impl FnMut() -> Asking,
-) -> Result<RunningService<RoleClient, ()>, RiftError> {
-    connect_upstream_for_owner_with(root, &SymbolNamespace::Local, identity, ask_repository).await
-}
-
-async fn connect_upstream_for_owner_with<Asking: Future<Output = RepositoryAsk>>(
-    root: &Path,
-    owner: &SymbolNamespace,
-    identity: &ProductIdentity,
-    mut ask_repository: impl FnMut() -> Asking,
-) -> Result<RunningService<RoleClient, ()>, RiftError> {
     let started = tokio::time::Instant::now();
-    let mut reported = None;
     let mut closing = StartWindowClose::default();
-    let asked = ask_repository().await;
-    asked.report_change(&mut reported);
-    let mut repository_transient = match asked {
-        RepositoryAsk::Connected(running) => return Ok(running),
-        RepositoryAsk::Transient(miss) => {
-            closing.repository_miss = Some(miss);
-            true
-        }
-        RepositoryAsk::Terminal(miss) => {
-            closing.repository_miss = Some(miss);
-            false
-        }
-    };
     let mut replacement = Replacement::default();
     let presence = observed_for_owner(root, owner).await?.presence;
     if let Some(running) =
@@ -994,21 +944,6 @@ async fn connect_upstream_for_owner_with<Asking: Future<Output = RepositoryAsk>>
             break;
         }
         tokio::time::sleep(PRESENCE_POLL_INTERVAL).await;
-        if repository_transient {
-            let asked = ask_repository().await;
-            asked.report_change(&mut reported);
-            match asked {
-                RepositoryAsk::Connected(running) => {
-                    closing.record_answered(started.elapsed());
-                    return Ok(running);
-                }
-                RepositoryAsk::Transient(miss) => closing.repository_miss = Some(miss),
-                RepositoryAsk::Terminal(miss) => {
-                    repository_transient = false;
-                    closing.repository_miss = Some(miss);
-                }
-            }
-        }
     }
     closing.building = building;
     if let Some(refusal) = still_serving {
@@ -1041,7 +976,11 @@ async fn replacement_claim_blocked(
     let root = root.to_path_buf();
     let owner = owner.clone();
     tokio::task::spawn_blocking(move || {
-        let state = crate::storage::workspace_state_directory(&root, &owner)?;
+        let state = if matches!(owner, SymbolNamespace::Local) {
+            serving_state_directory(&root)
+        } else {
+            crate::storage::workspace_state_directory(&root, &owner)?
+        };
         Ok(crate::election::election_claim_blocked(&state))
     })
     .await
@@ -1083,8 +1022,6 @@ struct StartWindowClose {
     rounds: u32,
     /// The workspace election's presence at the last round.
     presence: String,
-    /// The last ask of the repository server, when it missed.
-    repository_miss: Option<RepositoryMiss>,
     /// Whether the last round found the election held with no document.
     building: bool,
 }
@@ -1099,7 +1036,6 @@ impl StartWindowClose {
             rounds = self.rounds,
             elapsed_ms = elapsed.as_millis(),
             presence = %self.presence,
-            repository_miss = self.repository_miss.as_ref().map(|miss| format!("{miss:?}")),
             building = self.building,
             wrote,
             refusal = %refusal,
@@ -1323,184 +1259,6 @@ async fn adopt_presence(
             );
             Ok(None)
         }
-    }
-}
-
-/// What one ask of the repository server answered.
-#[derive(Debug)]
-enum RepositoryAsk {
-    /// The repository server answered for this workspace.
-    Connected(RunningService<RoleClient, ()>),
-    /// A later ask within the start window can connect: the repository
-    /// server is not serving yet, or did not answer the connect while it
-    /// builds the workspace inside the initialize request.
-    Transient(RepositoryMiss),
-    /// No later ask within the start window connects: the workspace selects
-    /// its own server, or the repository server is one this process does not
-    /// adopt.
-    Terminal(RepositoryMiss),
-}
-
-impl RepositoryAsk {
-    /// Logs this ask's miss when its arm differs from the arm `reported`
-    /// holds, so a start window of repeated misses logs each change of arm
-    /// once, not once per poll round.
-    fn report_change(&self, reported: &mut Option<std::mem::Discriminant<RepositoryMiss>>) {
-        let (Self::Transient(miss) | Self::Terminal(miss)) = self else {
-            return;
-        };
-        let arm = std::mem::discriminant(miss);
-        if *reported != Some(arm) {
-            *reported = Some(arm);
-            miss.report();
-        }
-    }
-}
-
-/// Why one ask of the repository server did not connect.
-#[derive(Debug)]
-enum RepositoryMiss {
-    /// The workspace's settings select its own server.
-    NotRepository,
-    /// The workspace configuration was refused, or reading it did not finish.
-    SelectionRefused { detail: String },
-    /// The repository election directory could not be named.
-    ElectionDirectory { detail: String },
-    /// The repository election names no serving server.
-    NotServing { presence: String },
-    /// The serving server records other settings or another identity.
-    NotAdopted {
-        pid: u32,
-        settings_match: bool,
-        identity_adopted: bool,
-    },
-    /// The serving server did not answer the connect.
-    Unanswered {
-        pid: u32,
-        port: u16,
-        elapsed_ms: u128,
-        detail: String,
-    },
-}
-
-impl RepositoryMiss {
-    /// Logs this miss. A workspace that selects its own server is the
-    /// ordinary case and logs nothing.
-    fn report(&self) {
-        match self {
-            Self::NotRepository => {}
-            Self::SelectionRefused { detail } => rift_tracing::info!(
-                component = "mcp",
-                %detail,
-                "server configuration selection refused; polling the workspace election"
-            ),
-            Self::ElectionDirectory { detail } => rift_tracing::info!(
-                component = "mcp",
-                %detail,
-                "repository election directory unavailable; polling the workspace election"
-            ),
-            Self::NotServing { presence } => rift_tracing::info!(
-                component = "mcp",
-                %presence,
-                "repository server not serving; polling the workspace election"
-            ),
-            Self::NotAdopted {
-                pid,
-                settings_match,
-                identity_adopted,
-            } => rift_tracing::info!(
-                component = "mcp",
-                pid,
-                settings_match,
-                identity_adopted,
-                "repository server not adopted; polling the workspace election"
-            ),
-            Self::Unanswered {
-                pid,
-                port,
-                elapsed_ms,
-                detail,
-            } => rift_tracing::info!(
-                component = "mcp",
-                pid,
-                port,
-                elapsed_ms,
-                %detail,
-                "repository server did not answer; polling the workspace election"
-            ),
-        }
-    }
-}
-
-/// Asks the repository server the workspace's settings select, once.
-///
-/// # Cancel safety
-///
-/// Dropping this future abandons the ask; it changes nothing.
-async fn connect_repository_server(
-    workspace_root: &Path,
-    identity: &ProductIdentity,
-) -> RepositoryAsk {
-    let root = workspace_root.to_path_buf();
-    let selection =
-        match tokio::task::spawn_blocking(move || select_server_configuration(&root, None)).await {
-            Ok(Ok(selection)) => selection,
-            Ok(Err(refusal)) => {
-                return RepositoryAsk::Terminal(RepositoryMiss::SelectionRefused {
-                    detail: refusal.message.to_string(),
-                });
-            }
-            Err(error) => {
-                return RepositoryAsk::Terminal(RepositoryMiss::SelectionRefused {
-                    detail: error.to_string(),
-                });
-            }
-        };
-    let ServerConfigurationSelection::Repository {
-        common_directory,
-        server,
-        ..
-    } = selection
-    else {
-        return RepositoryAsk::Terminal(RepositoryMiss::NotRepository);
-    };
-    let state_directory = match repository_election_directory(&common_directory, identity) {
-        Ok(state_directory) => state_directory,
-        Err(refusal) => {
-            return RepositoryAsk::Terminal(RepositoryMiss::ElectionDirectory {
-                detail: refusal.message.to_string(),
-            });
-        }
-    };
-    let presence = tokio::task::spawn_blocking(move || probe_state_directory(&state_directory))
-        .await
-        .unwrap_or(ServerPresence::Stale(StaleReason::ElectionUnobservable));
-    let ServerPresence::Serving(lock) = presence else {
-        return RepositoryAsk::Transient(RepositoryMiss::NotServing {
-            presence: format!("{presence:?}"),
-        });
-    };
-    let settings_match = lock.server == server;
-    let identity_adopted = matches!(
-        ServerStanding::of(identity, &lock.identity),
-        ServerStanding::Adopt
-    );
-    if !settings_match || !identity_adopted {
-        return RepositoryAsk::Terminal(RepositoryMiss::NotAdopted {
-            pid: lock.pid,
-            settings_match,
-            identity_adopted,
-        });
-    }
-    let started = tokio::time::Instant::now();
-    match connect_recorded_for_root(&lock, UPSTREAM_CONNECT_TIMEOUT, workspace_root).await {
-        Ok(running) => RepositoryAsk::Connected(running),
-        Err(failure) => RepositoryAsk::Transient(RepositoryMiss::Unanswered {
-            pid: lock.pid,
-            port: lock.port,
-            elapsed_ms: started.elapsed().as_millis(),
-            detail: failure.to_string(),
-        }),
     }
 }
 
@@ -2058,11 +1816,10 @@ mod tests {
     use tokio::io::AsyncBufReadExt as _;
 
     use super::{
-        Replacement, RepositoryAsk, RepositoryMiss, RiftProxy, ServerStanding, Upstream,
-        UpstreamSlot, adopt_serving, connect_recorded, connect_upstream, connect_upstream_with,
-        fallback_info, forwarded_error, identity_refusal, mirrored_info, quit_reason_result,
-        reuse_current, serve_connection, server_start_failed, start_window_refusal,
-        transport_failed,
+        Replacement, RiftProxy, ServerStanding, Upstream, UpstreamSlot, adopt_serving,
+        connect_recorded, connect_upstream_for_owner, fallback_info, forwarded_error,
+        identity_refusal, mirrored_info, quit_reason_result, reuse_current, serve_connection,
+        server_start_failed, start_window_refusal, transport_failed,
     };
     use crate::election::{ServerPresence, StaleReason, claim};
     use crate::failure::McpErrorExt as _;
@@ -2103,6 +1860,19 @@ mod tests {
 
     fn test_identity() -> ProductIdentity {
         identity(BUILD_A, SCHEMA_DIGEST_A)
+    }
+
+    /// Connects to the server that serves the `local` scope of `root`.
+    async fn connect_upstream(
+        root: &std::path::Path,
+        identity: &ProductIdentity,
+    ) -> Result<RunningService<RoleClient, ()>, rift_error::RiftError> {
+        connect_upstream_for_owner(
+            root,
+            &rift_protocol::identity::SymbolNamespace::Local,
+            identity,
+        )
+        .await
     }
 
     fn transport_send_failure() -> ServiceError {
@@ -2947,86 +2717,6 @@ mod tests {
             .expect_err("a holder that never publishes must exhaust the start window")
             .mcp()
             .tool_error(wire::ErrorPhase::Read);
-        assert_operator_refusal(&refusal);
-        assert!(
-            refusal
-                .message
-                .contains("no rift server answered for this workspace within 30s"),
-            "{}",
-            refusal.message
-        );
-        Ok(())
-    }
-
-    /// A repository server holds the workspace's election and publishes no
-    /// document there, which the held election below stands in for. Its first
-    /// ask misses through a transient arm, and the start window asks again on
-    /// the next poll round, which connects. The window's close logs once,
-    /// naming the rounds it ran and the outcome.
-    #[tokio::test(start_paused = true)]
-    async fn a_transient_repository_miss_is_asked_again_inside_the_start_window() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let _guard = claim(directory.path())?;
-        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        let (running, _kept_alive) = direct_upstream();
-        let mut answers = vec![
-            RepositoryAsk::Connected(running),
-            RepositoryAsk::Transient(RepositoryMiss::Unanswered {
-                pid: 4_242,
-                port: 0,
-                elapsed_ms: 5_000,
-                detail: "connect timed out after 5s".to_owned(),
-            }),
-        ];
-        let mut asked = 0_u32;
-        let connected = connect_upstream_with(directory.path(), &test_identity(), || {
-            asked += 1;
-            std::future::ready(
-                answers
-                    .pop()
-                    .unwrap_or(RepositoryAsk::Terminal(RepositoryMiss::NotRepository)),
-            )
-        })
-        .await;
-        assert!(connected.is_ok(), "{connected:?}");
-        assert_eq!(asked, 2, "the second ask connects");
-        drop(recorder);
-        let records = drain.queued_records();
-        let closed = records
-            .iter()
-            .filter(|record| record.message() == "start window closed with a server that answers")
-            .collect::<Vec<_>>();
-        assert_eq!(closed.len(), 1, "the window's close logs once: {records:?}");
-        assert_eq!(closed[0].level(), "info");
-        let fields: serde_json::Value = serde_json::from_str(closed[0].fields())?;
-        assert_eq!(fields["rounds"], "1");
-        assert_eq!(fields["outcome"], "ok");
-        assert_eq!(fields["presence"], "Starting");
-        assert!(fields["elapsed_ms"].is_string(), "{fields}");
-        Ok(())
-    }
-
-    /// A terminal repository miss ends the asking, and the workspace's own
-    /// election decides the start window: a holder that publishes no document
-    /// exhausts it.
-    #[tokio::test(start_paused = true)]
-    async fn a_terminal_repository_miss_is_asked_once() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let _guard = claim(directory.path())?;
-        let mut asked = 0_u32;
-        let refusal = connect_upstream_with(directory.path(), &test_identity(), || {
-            asked += 1;
-            std::future::ready(RepositoryAsk::Terminal(RepositoryMiss::NotAdopted {
-                pid: 4_242,
-                settings_match: false,
-                identity_adopted: true,
-            }))
-        })
-        .await
-        .expect_err("a holder that never publishes must exhaust the start window")
-        .mcp()
-        .tool_error(wire::ErrorPhase::Read);
-        assert_eq!(asked, 1, "a terminal miss is asked once");
         assert_operator_refusal(&refusal);
         assert!(
             refusal
@@ -5282,25 +4972,19 @@ mod tests {
     }
 
     /// A start window that closes on a held election with no document logs one record
-    /// naming the rounds it ran, the last presence of the workspace election, the last
-    /// repository miss, the time it took, and the refusal it returns. Repeated probes
+    /// naming the rounds it ran, the last presence of the workspace election, the time it
+    /// took, and the refusal it returns. Repeated probes
     /// with the same failed read log that read once.
     #[tokio::test(start_paused = true)]
     async fn an_exhausted_start_window_records_what_it_last_saw() -> TestResult {
         let directory = tempfile::tempdir()?;
         let _guard = claim(directory.path())?;
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        let refusal = connect_upstream_with(directory.path(), &test_identity(), || {
-            std::future::ready(RepositoryAsk::Terminal(RepositoryMiss::NotAdopted {
-                pid: 4_242,
-                settings_match: false,
-                identity_adopted: true,
-            }))
-        })
-        .await
-        .expect_err("a holder that never publishes must exhaust the start window")
-        .mcp()
-        .tool_error(wire::ErrorPhase::Read);
+        let refusal = connect_upstream(directory.path(), &test_identity())
+            .await
+            .expect_err("a holder that never publishes must exhaust the start window")
+            .mcp()
+            .tool_error(wire::ErrorPhase::Read);
         drop(recorder);
         let records = drain.queued_records();
         let messages = |message: &str| {
@@ -5328,145 +5012,7 @@ mod tests {
         assert_eq!(fields["presence"], "Starting");
         assert_eq!(fields["building"], "true");
         assert_eq!(fields["wrote"], "false");
-        assert!(
-            fields["repository_miss"]
-                .as_str()
-                .is_some_and(|miss| miss.starts_with("NotAdopted {")),
-            "{fields}"
-        );
         assert_eq!(fields["refusal"], refusal.message.as_ref());
-        Ok(())
-    }
-
-    /// A start window whose repository asks miss transiently, then terminally, asks
-    /// once per poll round until the terminal miss and never again, and its close names
-    /// that last miss.
-    #[tokio::test(start_paused = true)]
-    async fn a_repository_miss_turning_terminal_inside_the_start_window_ends_the_asking()
-    -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let _guard = claim(directory.path())?;
-        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        let not_serving = || RepositoryMiss::NotServing {
-            presence: "Absent".to_owned(),
-        };
-        let mut answers = vec![
-            RepositoryAsk::Terminal(RepositoryMiss::NotAdopted {
-                pid: 4_242,
-                settings_match: false,
-                identity_adopted: true,
-            }),
-            RepositoryAsk::Transient(not_serving()),
-            RepositoryAsk::Transient(not_serving()),
-        ];
-        let mut asked = 0_u32;
-        let refusal = connect_upstream_with(directory.path(), &test_identity(), || {
-            asked += 1;
-            std::future::ready(
-                answers
-                    .pop()
-                    .unwrap_or(RepositoryAsk::Transient(not_serving())),
-            )
-        })
-        .await
-        .expect_err("a holder that never publishes must exhaust the start window")
-        .mcp()
-        .tool_error(wire::ErrorPhase::Read);
-        drop(recorder);
-
-        assert_eq!(asked, 3, "the terminal third ask ends the asking");
-        assert_operator_refusal(&refusal);
-        let records = drain.queued_records();
-        let closed = records
-            .iter()
-            .find(|record| record.message() == "start window closed without a server that answers")
-            .ok_or("the window's close is recorded")?;
-        let fields: serde_json::Value = serde_json::from_str(closed.fields())?;
-        let miss = fields["repository_miss"]
-            .as_str()
-            .ok_or("repository_miss")?;
-        assert!(miss.starts_with("NotAdopted {"), "{fields}");
-        Ok(())
-    }
-
-    /// Each repository miss logs one `info` record naming why the ask missed, except the
-    /// workspace that selects its own server, which is the ordinary case.
-    #[test]
-    fn each_repository_miss_but_a_workspace_server_logs_why_the_ask_missed() -> TestResult {
-        let misses = [
-            RepositoryMiss::NotRepository,
-            RepositoryMiss::SelectionRefused {
-                detail: "rift.toml failed validation".to_owned(),
-            },
-            RepositoryMiss::ElectionDirectory {
-                detail: "the identity did not serialize".to_owned(),
-            },
-            RepositoryMiss::NotServing {
-                presence: "Absent".to_owned(),
-            },
-            RepositoryMiss::NotAdopted {
-                pid: 4_242,
-                settings_match: false,
-                identity_adopted: true,
-            },
-            RepositoryMiss::Unanswered {
-                pid: 4_242,
-                port: 47_000,
-                elapsed_ms: 5_000,
-                detail: "connect timed out after 5s".to_owned(),
-            },
-        ];
-        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        for miss in &misses {
-            miss.report();
-        }
-        drop(recorder);
-
-        let records = drain.queued_records();
-        let messages: Vec<&str> = records
-            .iter()
-            .map(rift_tracing::LogRecord::message)
-            .collect();
-        assert_eq!(
-            messages,
-            [
-                "server configuration selection refused; polling the workspace election",
-                "repository election directory unavailable; polling the workspace election",
-                "repository server not serving; polling the workspace election",
-                "repository server not adopted; polling the workspace election",
-                "repository server did not answer; polling the workspace election",
-            ]
-        );
-        assert!(records.iter().all(|record| record.level() == "info"));
-        assert!(records[0].fields().contains("rift.toml failed validation"));
-        assert!(
-            records[1]
-                .fields()
-                .contains("the identity did not serialize")
-        );
-        Ok(())
-    }
-
-    /// A workspace whose configuration is refused misses the repository ask terminally,
-    /// carrying the refusal's message.
-    #[tokio::test]
-    async fn a_refused_workspace_configuration_misses_the_repository_ask_terminally() -> TestResult
-    {
-        let directory = tempfile::tempdir()?;
-        std::fs::write(directory.path().join("rift.toml"), "unknown = true\n")?;
-        let refused = crate::repository::select_server_configuration(directory.path(), None)
-            .expect_err("an unknown key refuses the configuration");
-
-        let asked = super::connect_repository_server(directory.path(), &test_identity()).await;
-
-        assert!(
-            matches!(
-                &asked,
-                RepositoryAsk::Terminal(RepositoryMiss::SelectionRefused { detail })
-                    if *detail == refused.message
-            ),
-            "{asked:?}"
-        );
         Ok(())
     }
 
@@ -5476,93 +5022,6 @@ mod tests {
         loop {
             drop(listener.accept().await?);
         }
-    }
-
-    /// A committed repository whose election, for this test's identity, records the
-    /// serving server `lock` on a port that answers a connect and serves nothing.
-    struct RecordedRepositoryServer {
-        root: std::path::PathBuf,
-        port: u16,
-        _guard: crate::election::ElectionGuard,
-        _closing: tokio::task::JoinHandle<std::io::Result<()>>,
-        _directory: tempfile::TempDir,
-    }
-
-    async fn recorded_repository_server(
-        server: rift_protocol::configuration::ServerConfiguration,
-    ) -> TestResult<RecordedRepositoryServer> {
-        let directory = tempfile::tempdir()?;
-        let root = std::fs::canonicalize(directory.path())?;
-        rift_history::fixture::init(&root);
-        std::fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
-        rift_history::fixture::commit_all(&root, "add source");
-        let common =
-            crate::repository::discover_common_directory(&root).ok_or("a git directory")?;
-        let identity = test_identity();
-        let state = crate::repository::repository_election_directory(&common, &identity)?;
-        let guard = crate::election::claim_state_directory(&state)?;
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let port = listener.local_addr()?.port();
-        guard.publish(&ServerLock {
-            server,
-            ..recorded_lock(port)
-        })?;
-        Ok(RecordedRepositoryServer {
-            root,
-            port,
-            _guard: guard,
-            _closing: tokio::spawn(close_each_connection(listener)),
-            _directory: directory,
-        })
-    }
-
-    /// A repository server that records other settings than the workspace accepts is not
-    /// adopted, and the ask misses terminally without connecting.
-    #[tokio::test]
-    async fn a_repository_server_recording_other_settings_misses_the_ask_terminally() -> TestResult
-    {
-        let settings = rift_protocol::configuration::ServerConfiguration {
-            num_workers: 2,
-            ..rift_protocol::configuration::ServerConfiguration::default()
-        };
-        let recorded = recorded_repository_server(settings).await?;
-
-        let asked = super::connect_repository_server(&recorded.root, &test_identity()).await;
-
-        assert!(
-            matches!(
-                asked,
-                RepositoryAsk::Terminal(RepositoryMiss::NotAdopted {
-                    pid: 4_242,
-                    settings_match: false,
-                    identity_adopted: true,
-                })
-            ),
-            "{asked:?}"
-        );
-        Ok(())
-    }
-
-    /// A repository server this process adopts that does not answer the connect misses
-    /// the ask transiently, naming its port.
-    #[tokio::test]
-    async fn an_adopted_repository_server_that_does_not_answer_misses_the_ask_transiently()
-    -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let accepted = crate::validation::ConfigurationState::accept(directory.path());
-        let recorded = recorded_repository_server(accepted.server_configuration()).await?;
-
-        let asked = super::connect_repository_server(&recorded.root, &test_identity()).await;
-
-        assert!(
-            matches!(
-                asked,
-                RepositoryAsk::Transient(RepositoryMiss::Unanswered { pid: 4_242, port, .. })
-                    if port == recorded.port
-            ),
-            "{asked:?}"
-        );
-        Ok(())
     }
 
     /// A recorded server whose port answers a connect but serves no MCP is treated as
