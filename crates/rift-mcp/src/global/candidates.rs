@@ -31,6 +31,9 @@ pub(crate) struct SearchCandidatePool {
     /// The revision a project pool was captured at; absent for package candidates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) revision: Option<rift_protocol::revision::Revision>,
+    /// Covering publication evidence, retained even when the candidate orders are empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) publication: Option<rift_protocol::context::PublicationEvidence>,
     pub(crate) inputs: SearchCandidateInputs,
 }
 
@@ -74,6 +77,7 @@ pub(crate) fn package_candidate_pool(
         root,
         view,
         revision: None,
+        publication: captured.publication,
         inputs: rift_server::SearchCandidateInputs {
             precise: vec![rift_server::SearchCandidateInput {
                 kind: RankingInputKind::Lexical,
@@ -105,6 +109,7 @@ pub(crate) fn merge_candidate_pools(
             .violation("result bound must be positive")
             .fail();
     }
+    accept_publications(pools)?;
     let mut payloads = BTreeMap::new();
     let mut precise = Vec::new();
     let mut broad = Vec::new();
@@ -172,6 +177,23 @@ pub(crate) fn merge_candidate_pools(
     })
 }
 
+fn accept_publications(pools: &[SearchCandidatePool]) -> Result<(), RiftError> {
+    let mut held = BTreeMap::new();
+    for pool in pools.iter().filter(|pool| pool.backend == "global") {
+        let evidence = pool.publication.as_ref().ok_or_else(|| {
+            super::publication_failure(
+                rift_protocol::context::SelectionUnavailable::InsufficientCoverage,
+            )
+        })?;
+        if let Some(previous) = held.insert(&pool.root, evidence) {
+            previous
+                .accept(evidence)
+                .map_err(super::publication_failure)?;
+        }
+    }
+    Ok(())
+}
+
 fn captured_identity(
     pool: &SearchCandidatePool,
     hit: &SearchHit,
@@ -179,7 +201,13 @@ fn captured_identity(
     let object = match &hit.hit {
         SearchHitTarget::Symbol { symbol } => {
             if let Some(id) = &symbol.fqdn {
-                serde_json::json!(["symbol", id])
+                serde_json::json!([
+                    "symbol",
+                    id,
+                    symbol.registry,
+                    symbol.origin.package,
+                    symbol.origin.runtime
+                ])
             } else {
                 if hit.range.is_none() || (hit.path.is_none() && hit.unit.is_none()) {
                     return errors::mcp::project_hit_identity_missing()
@@ -237,6 +265,7 @@ mod tests {
                 expires_at: "2026-10-11T01:00:00Z".to_owned(),
             },
             revision: None,
+            publication: None,
             inputs: SearchCandidateInputs {
                 precise: vec![SearchCandidateInput {
                     kind: RankingInputKind::Identifier,
@@ -304,5 +333,69 @@ mod tests {
             rift_error::errors::mcp::forward_failed::SLUG
         );
         assert!(std::error::Error::source(&failure).is_some());
+    }
+
+    #[test]
+    fn candidate_identity_keeps_two_versions_and_registry_mirrors_in_one_publication() {
+        let params: SearchParams =
+            serde_json::from_value(serde_json::json!({"query":"beacon"})).expect("query");
+        let id = "rift://symbol/cargo/beacon/~/rust/beacon#beacon";
+        let candidate = |registry: &str, version: &str| {
+            let mut selected = pool("global", 0, Some(id));
+            selected.publication = Some(
+                rift_protocol::context::PublicationEvidence::new("analyzer-v1", "corpus-v1")
+                    .expect("publication"),
+            );
+            if let rift_protocol::read::SearchHitTarget::Symbol { symbol } =
+                &mut selected.inputs.precise[0].order[0].hit.hit
+            {
+                symbol.registry =
+                    Some(rift_protocol::identity::Registry::parse(registry).expect("registry"));
+                symbol.origin = serde_json::from_value(serde_json::json!({"location":"dependency","source_kind":"authored","package":{"manager":"cargo","registry":registry,"name":"beacon","version":version}})).expect("selected release");
+            }
+            selected
+        };
+        let first = candidate("crates.io", "1.0.0");
+        let second = candidate("crates.io", "2.0.0");
+        let mirror = candidate("mirror.example", "1.0.0");
+        let result = merge_candidate_pools(
+            &params,
+            &[first.clone(), first, second, mirror],
+            RankingWeights::fixed(0.5, 0.5, 0.0),
+            10,
+        )
+        .expect("distinct selections");
+        assert_eq!(result.results.len(), 3);
+    }
+
+    #[test]
+    fn empty_candidate_orders_still_require_publication_agreement() {
+        let params: SearchParams =
+            serde_json::from_value(serde_json::json!({"query":"beacon"})).expect("query");
+        let mut first = pool("global", 0, None);
+        first.inputs.precise.clear();
+        first.publication = Some(
+            rift_protocol::context::PublicationEvidence::new("analyzer-v1", "corpus-v1")
+                .expect("publication"),
+        );
+        let mut second = first.clone();
+        second.publication = Some(
+            rift_protocol::context::PublicationEvidence::new("analyzer-v1", "corpus-v2")
+                .expect("changed publication"),
+        );
+        assert!(
+            merge_candidate_pools(
+                &params,
+                &[first.clone(), second],
+                RankingWeights::fixed(0.5, 0.5, 0.0),
+                10
+            )
+            .is_err()
+        );
+        first.publication = None;
+        assert!(
+            merge_candidate_pools(&params, &[first], RankingWeights::fixed(0.5, 0.5, 0.0), 10)
+                .is_err()
+        );
     }
 }

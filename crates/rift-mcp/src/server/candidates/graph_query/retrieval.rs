@@ -643,3 +643,39 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod publication_tests {
+    use super::super::{AcquiredAdjacency, AcquiredRetrieval, accept_acquired_publications};
+    use rift_protocol::context::{PublicationAgreement, PublicationEvidence, SelectionUnavailable};
+
+    #[test]
+    fn inventory_change_between_empty_retrieval_and_adjacency_refuses_exact_evaluation() {
+        let publication = |corpus| {
+            PublicationAgreement::Read(Some(
+                PublicationEvidence::new("analyzer-v1", corpus).expect("covering revision"),
+            ))
+        };
+        let retrieved = AcquiredRetrieval {
+            result: Box::new(serde_json::from_value(serde_json::json!({"results":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}})).expect("complete empty retrieval")),
+            flows: None,
+            publication: publication("corpus-v1"),
+        };
+        let mut acquired = AcquiredAdjacency::default();
+        acquired.publication = publication("corpus-v2");
+        assert_eq!(
+            accept_acquired_publications(&acquired, None, std::slice::from_ref(&retrieved)),
+            Err(SelectionUnavailable::Stale)
+        );
+        acquired.publication = publication("corpus-v1");
+        assert_eq!(
+            accept_acquired_publications(&acquired, None, std::slice::from_ref(&retrieved)),
+            Ok(())
+        );
+        acquired.publication = PublicationAgreement::Read(None);
+        assert_eq!(
+            accept_acquired_publications(&acquired, None, &[retrieved]),
+            Err(SelectionUnavailable::InsufficientCoverage)
+        );
+    }
+}

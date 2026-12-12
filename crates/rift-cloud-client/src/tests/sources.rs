@@ -248,7 +248,7 @@ async fn a_syntax_element_over_the_source_bound_refuses_and_one_at_it_passes() {
 
 #[tokio::test]
 async fn a_page_over_the_advertised_declaration_bound_refuses() {
-    let (_, client) =
+    let (_server, client) =
         operation_client(OperationFixture::Sources(Value::Null, StatusCode::OK)).await;
     let advertised = client
         .capabilities()
@@ -317,4 +317,71 @@ async fn sources_select_the_bytes_of_one_registry_at_a_shared_release_coordinate
         .await
         .expect_err("other registry");
     assert_registered_field(&error, "rift.client.response_invalid", "body");
+}
+
+#[tokio::test]
+async fn source_publications_cover_bytes_and_refusals_and_reject_inventory_changes() {
+    use rift_protocol::context::{PublicationAgreement, PublicationEvidence, SelectionUnavailable};
+    let mut agreement = PublicationAgreement::default();
+    for (mut value, corpus, expected) in [
+        (source_response_json(), "corpus-v1", Ok(())),
+        (
+            json!({"outcome":"unavailable","reason":"exact_release"}),
+            "corpus-v1",
+            Ok(()),
+        ),
+        (
+            source_response_json(),
+            "corpus-v2",
+            Err(SelectionUnavailable::Stale),
+        ),
+    ] {
+        value["analyzer_revision"] = json!("analyzer-v1");
+        value["corpus_revision"] = json!(corpus);
+        let (server, client) =
+            operation_client(OperationFixture::Sources(value, StatusCode::OK)).await;
+        let answer = client
+            .read_source_with_evidence(&source_request())
+            .await
+            .expect("source operation");
+        assert_eq!(
+            answer.evidence,
+            Some(PublicationEvidence::new("analyzer-v1", corpus).expect("publication"))
+        );
+        assert_eq!(agreement.observe(answer.evidence.as_ref()), expected);
+        assert_eq!(
+            server.state.last_path.lock().await.as_deref(),
+            Some("/rift/rest/v1/sources")
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_source_publication_evidence_refuses_bytes_and_unavailable_results() {
+    for value in [
+        source_response_json(),
+        json!({"outcome":"unavailable","reason":"exact_release"}),
+    ] {
+        for (analyzer, corpus) in [
+            (Some(json!("a")), None),
+            (None, Some(json!("c"))),
+            (Some(json!("")), Some(json!("c"))),
+            (Some(json!(1)), Some(json!("c"))),
+        ] {
+            let mut answer = value.clone();
+            if let Some(analyzer) = analyzer {
+                answer["analyzer_revision"] = analyzer;
+            }
+            if let Some(corpus) = corpus {
+                answer["corpus_revision"] = corpus;
+            }
+            let (_server, client) =
+                operation_client(OperationFixture::Sources(answer, StatusCode::OK)).await;
+            let error = client
+                .read_source_with_evidence(&source_request())
+                .await
+                .expect_err("evidence refusal");
+            assert_registered_field(&error, "rift.client.response_invalid", "corpus_revision");
+        }
+    }
 }

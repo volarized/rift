@@ -13,7 +13,7 @@ use rift_protocol::identity::{Registry, SymbolAddressNamespace, SymbolFqdn, Symb
 use rift_protocol::read::{
     EdgeKind, PackageIdentity, ReadWarning, RuntimeIdentity, Symbol, TraversalDirection,
 };
-use rift_protocol::revision::{Revision, RevisionPoint};
+use rift_protocol::revision::RevisionPoint;
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{CapturedView, SymbolUnavailableReason};
 use rift_search::sparql::{
@@ -23,7 +23,7 @@ use rift_search::sparql::{
 };
 
 use super::super::super::{RequestDeadline, ResolvedWorkspace, RiftMcp};
-use super::exact::{exact_request, selected_release};
+use super::exact::exact_request;
 use super::installed::{InstalledAnalyses, InstalledTarget};
 
 mod flows;
@@ -57,6 +57,7 @@ pub(super) struct AcquiredAdjacency {
     installed_witnesses: Vec<Arc<InstalledTarget>>,
     revisions: RemoteRevisions,
     view: Option<CapturedView>,
+    pub(super) publication: rift_protocol::context::PublicationAgreement,
     warnings: Vec<ReadWarning>,
     incomplete: bool,
     partial: bool,
@@ -1370,15 +1371,19 @@ impl<'request> AdjacencyWalk<'request> {
                 EdgeSearchResult::Page(page) => page,
                 EdgeSearchResult::Unavailable(reason) => return Ok(Some(reason)),
             };
+            let evidence = rift_protocol::context::PublicationEvidence::new(
+                &page.analyzer_revision,
+                &page.corpus_revision,
+            )
+            .map_err(crate::global::publication_failure)?;
+            if let Err(reason) = self.acquired.publication.observe(Some(&evidence)) {
+                return Ok(Some(super::unavailable(reason.reason())));
+            }
             if self
                 .acquired
                 .view
                 .as_ref()
                 .is_some_and(|view| view != &page.view)
-                || self.acquired.pages.first().is_some_and(|(first, _)| {
-                    first.analyzer_revision != page.analyzer_revision
-                        || first.corpus_revision != page.corpus_revision
-                })
             {
                 return Ok(Some(super::unavailable(
                     SymbolUnavailableReason::ViewContext,
@@ -1540,8 +1545,7 @@ struct ExactDomain {
 }
 
 fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDomain, RiftError> {
-    let mut entries =
-        BTreeMap::<SymbolAddressNamespace, Option<(Revision, Option<PackageIdentity>)>>::new();
+    let mut entries = BTreeMap::<SymbolAddressNamespace, Option<PackageIdentity>>::new();
     let mut complete = !context.is_degraded();
     for entry in context.entries() {
         if entry.availability != rift_protocol::dependencies::PackageAvailability::Canonical {
@@ -1579,23 +1583,11 @@ fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDom
             };
             (package.namespace()?, Some(package))
         };
-        let revision = Revision::release(&owner, version)?;
-        match entries.entry(owner.address_namespace()) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(Some((revision, package)));
-            }
-            std::collections::btree_map::Entry::Occupied(mut slot) => {
-                if slot.get().as_ref().is_some_and(|(previous, selected)| {
-                    previous != &revision || selected != &package
-                }) {
-                    slot.insert(None);
-                }
-            }
-        }
+        entries.entry(owner.address_namespace()).or_insert(package);
     }
     let mut domain = ExactDomain::default();
-    for (address, selection) in entries {
-        let Some((revision, package)) = selection else {
+    for (address, package) in entries {
+        let Some(revision) = context.select_release(&address, None).ok().flatten() else {
             complete = false;
             domain.revisions.insert(address, None);
             continue;

@@ -439,8 +439,14 @@ impl GlobalState {
         &self,
         configuration: &GlobalConfiguration,
         params: &rift_protocol::symbol_read::ExactSymbolParams,
-    ) -> Result<rift_protocol::symbol_read::ExactSymbolResult, RiftError> {
-        self.client(configuration).await?.symbol(params).await
+    ) -> Result<
+        rift_protocol::context::PublicationRead<rift_protocol::symbol_read::ExactSymbolResult>,
+        RiftError,
+    > {
+        self.client(configuration)
+            .await?
+            .symbol_with_evidence(params)
+            .await
     }
 
     pub(crate) async fn client(
@@ -465,41 +471,6 @@ impl GlobalState {
         });
         Ok(client)
     }
-}
-
-/// The release a package read selects when its request names no `revision`: the one exact
-/// version the workspace's dependency context pins for that package, from a lockfile or the
-/// `[dependencies]` package list, the release its own build reads.
-///
-/// Absent for a runtime owner, a package the context pins no version of, and one pinned at
-/// several versions; the global API then answers the newest release it collected.
-pub(crate) fn workspace_release(
-    context: &DependencyContext,
-    owner: &rift_protocol::identity::SymbolAddressNamespace,
-    registry: Option<&rift_protocol::identity::Registry>,
-) -> Option<rift_protocol::revision::Revision> {
-    let rift_protocol::identity::SymbolNamespace::Package { manager, name, .. } = owner else {
-        return None;
-    };
-    let mut releases = context.entries().iter().filter_map(|entry| {
-        if &entry.manager != manager || &entry.name != name {
-            return None;
-        }
-        let candidate =
-            rift_protocol::identity::Registry::parse(entry.registry.as_deref()?).ok()?;
-        if registry.is_some_and(|registry| registry != &candidate) {
-            return None;
-        }
-        let defining = owner.with_registry(Some(&candidate)).ok()?;
-        let release =
-            rift_protocol::revision::Revision::release(&defining, entry.version.as_deref()?)
-                .ok()?;
-        Some((release, candidate))
-    });
-    let selected = releases.next()?;
-    releases
-        .all(|other| other == selected)
-        .then_some(selected.0)
 }
 
 /// Asks the global API which declaration holds each callee's position, one request per
@@ -539,11 +510,15 @@ pub(crate) async fn callee_declarations_bounded(
     use rift_protocol::source_read::DeclarationPositionResult;
     let mut named = HashMap::new();
     let mut verified = HashMap::new();
+    let mut publication = rift_protocol::context::PublicationAgreement::default();
     for request in declaration_requests(callees) {
         if !claim_declaration_request(requests) {
             break;
         }
-        let answer = client.find_declarations(&request).await?;
+        let answer = client.find_declarations_with_evidence(&request).await?;
+        publication
+            .observe(answer.evidence.as_ref())
+            .map_err(publication_failure)?;
         let encoding = match request.position_encoding {
             rift_protocol::source_read::PositionEncoding::Utf8 => {
                 PackageDeclarationRequestPositionEncoding::Utf8
@@ -552,7 +527,7 @@ pub(crate) async fn callee_declarations_bounded(
                 PackageDeclarationRequestPositionEncoding::Utf16
             }
         };
-        for result in answer.results {
+        for result in answer.value.results {
             let DeclarationPositionResult::Found {
                 position,
                 fqdn: id,
@@ -564,8 +539,16 @@ pub(crate) async fn callee_declarations_bounded(
             else {
                 continue;
             };
-            if !captured_callee_source(client, callees, &position, &id, &mut verified, requests)
-                .await?
+            if !captured_callee_source(
+                client,
+                callees,
+                &position,
+                &id,
+                &mut verified,
+                requests,
+                &mut publication,
+            )
+            .await?
             {
                 continue;
             }
@@ -592,7 +575,7 @@ pub(crate) async fn callee_declarations_bounded(
             );
         }
     }
-    Ok(CalleeDeclarations { named })
+    Ok(CalleeDeclarations { named, publication })
 }
 
 /// Whether the declaration the global API named for a runtime callee carries the same bytes
@@ -604,6 +587,7 @@ async fn captured_callee_source(
     id: &SymbolFqdn,
     verified: &mut HashMap<String, bool>,
     requests: &mut u64,
+    publication: &mut rift_protocol::context::PublicationAgreement,
 ) -> Result<bool, RiftError> {
     for callee in callees {
         let Some(held) = callee.captured_source() else {
@@ -655,8 +639,11 @@ async fn captured_callee_source(
         if !claim_declaration_request(requests) {
             return Ok(false);
         }
-        let answer = client.read_source(&request).await?;
-        let matched = match answer {
+        let answer = client.read_source_with_evidence(&request).await?;
+        publication
+            .observe(answer.evidence.as_ref())
+            .map_err(publication_failure)?;
+        let matched = match answer.value {
             rift_protocol::source_bytes::ReadSourceResult::Read(read) => {
                 captured_source_matches(&read, &request.uri, held)
             }
@@ -860,6 +847,7 @@ pub(crate) async fn package_search(
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CapturedGlobalSearchCandidates {
     pub(crate) view: Option<rift_protocol::symbol_read::CapturedView>,
+    pub(crate) publication: Option<rift_protocol::context::PublicationEvidence>,
     pub(crate) candidates: GlobalSearchCandidates,
 }
 
@@ -881,6 +869,11 @@ pub(crate) async fn captured_package_search(
         )
         .await?;
     let view = precise_page.view.clone();
+    let publication = rift_protocol::context::PublicationEvidence::new(
+        &precise_page.analyzer_revision,
+        &precise_page.corpus_revision,
+    )
+    .map_err(publication_failure)?;
     let mut warnings = page_warnings(precise_page.warnings);
     let precise = precise_page
         .items
@@ -892,6 +885,19 @@ pub(crate) async fn captured_package_search(
         let mut request = search_request(params, query, packages, QueryPhase::Broad);
         request.view = Some(view.id.as_str().to_owned());
         let broad_page = client.search_packages_pages(&request, page_limit).await?;
+        let broad_publication = rift_protocol::context::PublicationEvidence::new(
+            &broad_page.analyzer_revision,
+            &broad_page.corpus_revision,
+        )
+        .map_err(publication_failure)?;
+        publication
+            .accept(&broad_publication)
+            .map_err(publication_failure)?;
+        if broad_page.view != view {
+            return Err(publication_failure(
+                rift_protocol::context::SelectionUnavailable::Stale,
+            ));
+        }
         extend_page_warnings(&mut warnings, broad_page.warnings);
         broad_page
             .items
@@ -903,12 +909,25 @@ pub(crate) async fn captured_package_search(
     };
     Ok(CapturedGlobalSearchCandidates {
         view: Some(view),
+        publication: Some(publication),
         candidates: GlobalSearchCandidates {
             precise,
             broad,
             warnings,
         },
     })
+}
+
+pub(crate) fn publication_failure(
+    reason: rift_protocol::context::SelectionUnavailable,
+) -> RiftError {
+    errors::server::read_unavailable()
+        .operation("publication agreement")
+        .detail(format!(
+            "selected publication unavailable: {:?}",
+            reason.reason()
+        ))
+        .error()
 }
 
 /// Package search candidates grouped by ranking phase.
@@ -1060,6 +1079,7 @@ pub(crate) struct CalleeDeclarations {
     /// The declaration answered at each position asked, with its kind, by the position's
     /// encoding and key.
     named: HashMap<(PackageDeclarationRequestPositionEncoding, CalleePosition), NamedCallee>,
+    pub(crate) publication: rift_protocol::context::PublicationAgreement,
 }
 
 #[derive(Debug)]
@@ -2733,7 +2753,10 @@ mod tests {
             name: "demo".to_owned(),
         };
         let release = |context: &DependencyContext, owner: &SymbolNamespace| {
-            super::workspace_release(context, &owner.address_namespace(), None)
+            context
+                .select_release(&owner.address_namespace(), None)
+                .ok()
+                .flatten()
                 .map(|revision| revision.to_string())
         };
         assert_eq!(
@@ -2762,7 +2785,9 @@ mod tests {
         assert_eq!(release(&two_origins, &owner), None);
         let selected = super::Registry::parse("mirror.example").expect("registry");
         assert_eq!(
-            super::workspace_release(&two_origins, &owner.address_namespace(), Some(&selected))
+            two_origins
+                .select_release(&owner.address_namespace(), Some(&selected))
+                .expect("explicit registry")
                 .map(|release| release.to_string())
                 .as_deref(),
             Some("rift://revision/cargo/demo@1.0.0")
@@ -3475,6 +3500,7 @@ mod captured_runtime_tests {
 pub(crate) async fn source_syntax_page(
     client: &GlobalClient,
     selected: &rift_protocol::symbol_read::ExactSymbolResult,
+    publication: &mut rift_protocol::context::PublicationAgreement,
 ) -> Result<rift_protocol::read::SymbolSyntaxPage, RiftError> {
     use rift_protocol::source_bytes::{
         ReadSourceParams, ReadSourceResult, SourceContent, SourceInclude, selected_source_address,
@@ -3531,7 +3557,11 @@ pub(crate) async fn source_syntax_page(
         });
         let mut request = ReadSourceParams::bytes(file.with_range(range.clone())?);
         request.include.insert(SourceInclude::Syntax);
-        let ReadSourceResult::Read(read) = client.read_source(&request).await? else {
+        let answer = client.read_source_with_evidence(&request).await?;
+        publication
+            .observe(answer.evidence.as_ref())
+            .map_err(publication_failure)?;
+        let ReadSourceResult::Read(read) = answer.value else {
             return Err(source_syntax_unavailable());
         };
         let [SourceContent::Text { text, .. }] = read.contents.as_slice() else {

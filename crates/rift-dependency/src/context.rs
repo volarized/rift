@@ -7,6 +7,9 @@
 //! read. The standard library pass adds its entries after, through
 //! [`DependencyContext::add_standard_libraries`].
 
+mod observations;
+mod selection;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -185,6 +188,7 @@ impl EnvironmentObservation {
 /// dropped: the pin is the stronger answer.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DependencyContext {
+    observations: Option<rift_protocol::context::ResolverInputs>,
     entries_max: Option<usize>,
     entries: Vec<PackageContextEntry>,
     package_namespaces: BTreeSet<SymbolAddressNamespace>,
@@ -246,6 +250,37 @@ impl DependencyContext {
     /// The visible workspace paths the context was read from, in path order.
     pub fn inputs(&self) -> impl Iterator<Item = &ProjectPath> {
         self.inputs.iter()
+    }
+
+    /// Content and absence observations captured during static dependency discovery.
+    #[must_use]
+    pub const fn resolver_inputs(&self) -> Option<&rift_protocol::context::ResolverInputs> {
+        self.observations.as_ref()
+    }
+
+    /// Whether resolver changes require resolving an occurrence again, including failed lookups.
+    /// Without complete per-occurrence observations, any captured context input change invalidates it.
+    #[must_use]
+    pub fn invalidates_occurrence(
+        &self,
+        next: &Self,
+        occurrence: Option<&rift_protocol::context::ResolverInputs>,
+    ) -> bool {
+        let bindings_changed = self.entries_max != next.entries_max
+            || self.environments != next.environments
+            || self.inputs != next.inputs
+            || self.entries != next.entries
+            || self.package_namespaces != next.package_namespaces
+            || self.install_folders != next.install_folders
+            || self.libraries != next.libraries
+            || self.degradations != next.degradations;
+        if bindings_changed {
+            return true;
+        }
+        match (self.resolver_inputs(), next.resolver_inputs()) {
+            (Some(before), Some(after)) => before.invalidates(after, occurrence),
+            _ => true,
+        }
     }
 
     /// Whether a change to `path` makes this context stale.
@@ -367,6 +402,7 @@ impl DependencyContext {
         entries.append(&mut added);
         entries.sort();
         Self {
+            observations: self.observations.clone(),
             entries,
             entries_max: self.entries_max,
             package_namespaces: self.package_namespaces.clone(),
@@ -484,6 +520,7 @@ pub fn resolve_context(
     configured: &[ConfiguredPackage],
 ) -> DependencyContext {
     let collection = inputs.collection();
+    let mut observed = observations::ObservedInputs::new(root, inputs);
     let mut merge = ContextMerge {
         entries_max: Some(usize::try_from(collection.packages).unwrap_or(usize::MAX)),
         ..ContextMerge::default()
@@ -502,11 +539,15 @@ pub fn resolve_context(
             root,
             manifests: &claimed.manifests,
         };
-        let mut answer = resolver.context(&request, inputs);
+        let mut answer = resolver.context(&request, &mut observed);
         answer.degradations.extend(claimed.dropped);
         merge.answer(resolver.name(), answer);
     }
-    merge.build()
+    let (paths, observations) = observed.finish();
+    merge.inputs.extend(paths);
+    let mut context = merge.build();
+    context.observations = observations;
+    context
 }
 
 /// The order install folders keep: defining origin, then location.
@@ -662,6 +703,7 @@ impl ContextMerge {
             })
             .collect();
         let mut context = DependencyContext {
+            observations: None,
             entries,
             entries_max: self.entries_max,
             package_namespaces: self.package_namespaces,

@@ -1241,7 +1241,7 @@ async fn a_package_contributions_list_keeps_read_entries_beside_an_unavailable_s
     );
     assert_eq!(
         missing,
-        &json!({"symbol_not_found": {"fqdn": ids[1], "message": format!("Symbol {} not found.", ids[1]), "alternatives": []}, "revision": "rift://revision/cargo/demo@1.0.0"})
+        &json!({"symbol_not_found": {"fqdn": ids[1], "message": format!("Symbol {} not found.", ids[1]), "alternatives": []}, "revision": "rift://revision/cargo/demo@1.0.0", "origin": {"kind":"registry", "endpoint":"crates.io"}})
     );
     assert_eq!(last["symbol"]["fqdn"], json!(ids[2]));
     assert_eq!(
@@ -2784,7 +2784,7 @@ async fn an_unadvertised_feature_answers_project_hits_with_feature_unavailable()
             "patterns",
             "documentation_search",
             "symbol_documentation",
-            "symbols",
+            "sources",
         ],
         ..FixtureOptions::default()
     })
@@ -2835,7 +2835,8 @@ async fn an_unadvertised_feature_answers_project_hits_with_feature_unavailable()
                      package answers this read"
                 )
             })],
-            "{request}: {answer:#}"
+            "{request}: {answer:#}; requests: {:#?}",
+            fixture.requests().await
         );
         assert!(
             warnings
@@ -3247,6 +3248,35 @@ async fn test_served_package_reads_apply_workspace_request_opt_out() -> TestResu
             .iter()
             .all(|request| request.uri.starts_with("/rift/rest/v1/"))
     );
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exact_global_query_refuses_conflicting_release_pins_before_http() -> TestResult {
+    let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
+        fixture.endpoint,
+    );
+    let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
+    let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+    for revision in [
+        "rift://revision/cargo/demo@2.0.0",
+        "rift://revision/cargo/other@1.0.0",
+    ] {
+        let answer = call_retrying_acceptance(&client, tool_request("search", &json!({
+            "language":"sparql",
+            "query": format!("SELECT ?kind {{ ?element a :SyntaxElement; :of <{id}>; :kind ?kind }}"),
+            "revision":revision,
+        }))).await?;
+        assert_eq!(answer["outcome"], "unavailable", "{answer:#}");
+        assert_eq!(answer["reason"], "view_context", "{answer:#}");
+    }
+    assert!(!fixture.requests().await.iter().any(|request| {
+        request.uri.ends_with("/v1/symbols") || request.uri.ends_with("/v1/sources")
+    }));
     client.cancel().await?;
     server_task.await?;
     Ok(())

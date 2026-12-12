@@ -234,6 +234,19 @@ impl FixtureState {
                 }
             }
         }
+        if (value.get("symbols").is_some()
+            || value.get("results").is_some()
+            || value.get("contents").is_some()
+            || value.get("outcome").is_some())
+            && let Some(fields) = value.as_object_mut()
+        {
+            fields
+                .entry("analyzer_revision")
+                .or_insert(json!("analyzer-v1"));
+            fields
+                .entry("corpus_revision")
+                .or_insert(json!("corpus-v1"));
+        }
         json_response(&value)
     }
 }

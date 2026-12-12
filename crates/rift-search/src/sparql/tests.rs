@@ -1381,3 +1381,38 @@ fn history_projection_preserves_commit_and_release_events() {
         vec![vec![COMMIT]]
     );
 }
+
+#[test]
+fn syntax_selection_keeps_optional_parent_indexes_with_the_selected_owner() {
+    let id = "rift://symbol/cargo/demo/~/rust/demo#beacon";
+    let base = format!("?element a :SyntaxElement; :of <{id}>; :index ?index; :source ?source .");
+    for optional in ["", "OPTIONAL { ?element :parent/:index ?parent }"] {
+        let query = GraphQuery::parse(
+            &format!("SELECT * {{ {base} {optional} }}"),
+            &GraphLimits::default(),
+        )
+        .expect("syntax query");
+        let selection = query.syntax_element_selection().expect("selected syntax");
+        assert_eq!(selection.symbols, SymbolSelection::Identified(id));
+        assert!(selection.source);
+    }
+    for optional in [
+        "OPTIONAL { ?other :parent/:index ?parent }",
+        "OPTIONAL { ?element :calls/:index ?parent }",
+        "OPTIONAL { ?element :parent/:name ?parent }",
+        "OPTIONAL { ?element :parent/:index ?parent FILTER(?parent = 0) }",
+        "OPTIONAL { ?element :name ?parent }",
+    ] {
+        match GraphQuery::parse(
+            &format!("SELECT * {{ {base} {optional} }}"),
+            &GraphLimits::default(),
+        ) {
+            Ok(query) => assert!(query.syntax_element_selection().is_none(), "{optional}"),
+            Err(error) => assert_eq!(
+                error.slug().as_str(),
+                "rift.search.query_feature_refused",
+                "{optional}"
+            ),
+        }
+    }
+}

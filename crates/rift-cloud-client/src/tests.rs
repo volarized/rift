@@ -423,6 +423,9 @@ fn operation_response(
     if path.ends_with("/sources") {
         if request_names(request_body, "positions") {
             return match mode {
+                OperationFixture::Declarations => {
+                    json_response(&declaration::declaration_response_json(), None)
+                }
                 OperationFixture::SourceDeclarations(value, status) => {
                     let mut response = json_response(value, None);
                     *response.status_mut() = *status;

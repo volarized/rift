@@ -23,6 +23,22 @@ impl GlobalClient {
         &self,
         request: &FindDeclarationsParams,
     ) -> Result<FindDeclarationsResult, RiftError> {
+        self.find_declarations_with_evidence(request)
+            .await
+            .map(|read| read.value)
+    }
+
+    /// Names declarations with the publication evidence returned beside every outcome.
+    ///
+    /// # Errors
+    /// Returns the request, response and transport failures of [`Self::find_declarations`].
+    ///
+    /// # Cancel safety
+    /// Cancellation drops the request without changing the selected publication.
+    pub async fn find_declarations_with_evidence(
+        &self,
+        request: &FindDeclarationsParams,
+    ) -> Result<rift_protocol::context::PublicationRead<FindDeclarationsResult>, RiftError> {
         rift_tracing::traced!(
             component = "global",
             operation = "find_declarations",
@@ -99,7 +115,10 @@ impl GlobalClient {
                         )))
                         .await;
                 }
-                Ok(parsed.value)
+                Ok(rift_protocol::context::PublicationRead {
+                    value: parsed.value,
+                    evidence: parsed.evidence,
+                })
             }
         )
         .await
@@ -130,6 +149,25 @@ impl GlobalClient {
         &self,
         request: &rift_protocol::source_bytes::ReadSourceParams,
     ) -> Result<rift_protocol::source_bytes::ReadSourceResult, RiftError> {
+        self.read_source_with_evidence(request)
+            .await
+            .map(|read| read.value)
+    }
+
+    /// Reads selected bytes with the publication evidence returned beside every outcome.
+    ///
+    /// # Errors
+    /// Returns the request, response and transport failures of [`Self::read_source`].
+    ///
+    /// # Cancel safety
+    /// Cancellation drops the request without changing the selected publication.
+    pub async fn read_source_with_evidence(
+        &self,
+        request: &rift_protocol::source_bytes::ReadSourceParams,
+    ) -> Result<
+        rift_protocol::context::PublicationRead<rift_protocol::source_bytes::ReadSourceResult>,
+        RiftError,
+    > {
         if !self.inner.enabled {
             return Err(failure::configuration_invalid(
                 "enabled",
@@ -164,7 +202,10 @@ impl GlobalClient {
                 )))
                 .await;
         }
-        Ok(parsed.value)
+        Ok(rift_protocol::context::PublicationRead {
+            value: parsed.value,
+            evidence: parsed.evidence,
+        })
     }
 }
 

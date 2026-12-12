@@ -40,6 +40,7 @@ pub(in super::super) struct AcquiredFlows {
     discovery: FlowDiscovery<Subject, FlowCallSite>,
     partial: bool,
     request_limit: bool,
+    pub(in super::super) publication: rift_protocol::context::PublicationAgreement,
 }
 
 impl<'request> FlowAcquisition<'request> {
@@ -134,6 +135,7 @@ impl<'request> FlowAcquisition<'request> {
             discovery,
             partial,
             request_limit,
+            publication: self.walk.acquired.publication.clone(),
         })
     }
 
@@ -357,6 +359,7 @@ fn stored_acquisition(
         discovery,
         partial: !complete,
         request_limit: false,
+        publication: rift_protocol::context::PublicationAgreement::default(),
     }
 }
 
