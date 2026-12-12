@@ -4,7 +4,7 @@ use crate::read::{
     Edge, EdgeKind, PackageIdentity, RuntimeIdentity, SourceUnitId, SourceUnitSpan, Symbol,
     SymbolFqdn, TraversalDirection,
 };
-use crate::symbol_read::{CapturedView, CapturedViewId, SymbolFacet, SymbolFqdns};
+use crate::symbol_read::{CapturedView, CapturedViewId, SymbolContribution, SymbolFqdns};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -329,9 +329,9 @@ pub struct QueryOccurrence {
     pub enclosing: Option<SymbolFqdn>,
     /// The exact source unit and UTF-8 byte range of the occurrence.
     pub source: SourceUnitSpan,
-    /// The exact target facet established by the resolver.
+    /// The exact target contribution established by the resolver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_facet: Option<SourceUnitSpan>,
+    pub target_source: Option<SourceUnitSpan>,
     /// The package or runtime release selected for the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_revision: Option<crate::revision::Revision>,
@@ -362,20 +362,20 @@ impl QueryOccurrence {
     pub fn has_valid_target_evidence(&self) -> bool {
         crate::edge_projection::valid_target_evidence(
             &self.target,
-            self.target_facet.as_ref(),
+            self.target_source.as_ref(),
             self.target_revision.as_ref(),
         )
     }
 }
 
-/// A symbol together with the facets selected for this read.
+/// A symbol together with the contributions selected for this read.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySymbol {
     /// The logical symbol's current selected facts.
     pub symbol: Symbol,
-    /// The selected facets, each addressed by source unit, byte span, and revision.
-    pub declarations: Vec<SymbolFacet>,
+    /// The selected contributions, each addressed by source unit, byte span, and revision.
+    pub declarations: Vec<SymbolContribution>,
 }
 
 /// Selected source bytes, when their projection was requested.

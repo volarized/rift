@@ -562,3 +562,23 @@ pub(crate) async fn captured_seed(
     );
     Ok(identity.to_owned())
 }
+
+/// Reads syntax metadata and exact source text through the supported query surface.
+pub(crate) async fn syntax_rows(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    id: &str,
+    revision: Option<&str>,
+) -> TestResult<Vec<Value>> {
+    let mut params = rift_protocol::query::QueryParams {
+        query: format!(
+            "SELECT ?index ?kind ?language ?source ?unit ?start ?end ?parent {{ ?element a :SyntaxElement; :of <{id}>; :index ?index; :kind ?kind; :language ?language; :source ?source; :range [ :unit ?unit; :start ?start; :end ?end ] OPTIONAL {{ ?element :parent/:index ?parent }} }} ORDER BY ?unit ?start ?index"
+        ),
+        max_results: rift_protocol::query::QUERY_MAX_RESULTS,
+        ..Default::default()
+    };
+    params.revision = revision
+        .map(rift_protocol::revision::Revision::parse)
+        .transpose()?;
+    let answer = query_after_population(client, &params).await?;
+    Ok(query::rows(&answer)?.to_vec())
+}

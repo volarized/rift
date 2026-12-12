@@ -755,7 +755,7 @@ impl<'source> Index<'source> {
         Some(occurrence)
     }
 
-    /// Selects the alias facet for a direct TypeScript reference to an established
+    /// Selects the alias contribution for a direct TypeScript reference to an established
     /// alias and namespace pair in the same lexical scope.
     fn javascript_merged_alias_type(
         &self,
@@ -951,7 +951,7 @@ impl<'source> Index<'source> {
         }
     }
 
-    /// A property written inside the alias facet of one local namespace and type alias.
+    /// A property written inside the alias contribution of one local namespace and type alias.
     fn javascript_merged_alias_property_parent(
         &self,
         file: &File<'source>,
@@ -1682,7 +1682,7 @@ fn commonjs_argument_call(file: &File<'_>, range: ByteRange) -> bool {
 }
 
 impl<'source> File<'source> {
-    /// Reads both facets of one name from exactly one lexical scope.
+    /// Reads both contributions of one name from exactly one lexical scope.
     fn typescript_local_namespace_pair(
         &self,
         name: &str,

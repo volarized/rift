@@ -27,7 +27,7 @@ fn producer() -> FactProducer {
 
 fn occurrence(publication: &PackagePublication, start: u64, end: u64) -> PackageOccurrence {
     PackageOccurrence {
-        target_facet: None,
+        target_source: None,
         target_revision: None,
         symbol: serde_json::from_value(json!(ECHO)).expect("symbol"),
         unit: publication.units[0].unit.clone(),

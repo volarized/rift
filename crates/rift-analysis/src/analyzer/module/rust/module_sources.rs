@@ -1,4 +1,4 @@
-//! Physical source facets for out-of-line modules with an authored declaration.
+//! Physical source contributions for out-of-line modules with an authored declaration.
 
 use std::collections::BTreeMap;
 

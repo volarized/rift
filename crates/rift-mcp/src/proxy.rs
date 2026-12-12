@@ -2973,7 +2973,7 @@ mod tests {
         };
         assert_ne!(result.is_error, Some(true));
         let invalid = client
-            .call_tool(super::CallToolRequestParams::new("facets").with_arguments(
+            .call_tool(super::CallToolRequestParams::new("symbols").with_arguments(
                 serde_json::from_value(json!({"path": "../outside.rs", "position": 0}))?,
             ))
             .await?;
@@ -3269,7 +3269,7 @@ mod tests {
                 .is_some_and(|cursor| cursor == SECOND_PAGE_CURSOR);
             if second {
                 return std::future::ready(Ok(ListToolsResult::with_all_items(vec![
-                    upstream_tool("facets"),
+                    upstream_tool("symbols"),
                 ])));
             }
             let mut first = ListToolsResult::with_all_items(vec![upstream_tool("search")]);
@@ -3488,7 +3488,7 @@ mod tests {
         let proxied = proxied_client(OutputPolicy::Text).await?;
         let tools = proxied.client.list_all_tools().await?;
         let names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
-        assert_eq!(names, ["search", "facets"], "every page must be listed");
+        assert_eq!(names, ["search", "symbols"], "every page must be listed");
         assert!(
             tools.iter().all(|tool| tool.output_schema.is_none()),
             "text output must list no output schema on any page: {tools:?}"
@@ -4246,15 +4246,14 @@ mod tests {
             "rift://symbol/cargo/demo/~/rust/demo#beacon",
             "rift://symbol/stdlib/cpython/~/python/builtins#len",
         ] {
-            let request = CallToolRequestParams::new("facets").with_arguments(
+            let request = CallToolRequestParams::new("symbols").with_arguments(
                 serde_json::from_value(json!({"fqdn": id, "page": 1, "max_results": 10}))?,
             );
             assert!(std::ptr::eq(
                 proxy.call_backend(&request)?,
                 &raw const proxy
             ));
-            assert!(proxy.routed_read(&request).await?.is_none());
-            let upstream = super::candidates::dispatch_facets_request(&request, "global")?;
+            let upstream = super::candidates::dispatch_symbols_request(&request, "global")?;
             assert_eq!(upstream.arguments, request.arguments);
         }
         Ok(())
@@ -4267,12 +4266,12 @@ mod tests {
         let registered = tempfile::tempdir()?;
         let proxy = project_profile_proxy(primary.path(), registered.path())?;
         let id = "rift://symbol/local@sample:docs/~/rust/app#beacon";
-        let request = CallToolRequestParams::new("facets").with_arguments(serde_json::from_value(
+        let request = CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(
             json!({"fqdn": id, "page": 2, "max_results": 10}),
         )?);
 
         let backend = proxy.call_backend(&request)?;
-        let upstream = super::candidates::dispatch_facets_request(&request, "sample:docs")?;
+        let upstream = super::candidates::dispatch_symbols_request(&request, "sample:docs")?;
 
         assert_eq!(
             backend.root.as_ref(),
@@ -4285,23 +4284,26 @@ mod tests {
         );
         assert_eq!(arguments.get("page"), Some(&json!(2)));
         assert_eq!(arguments.get("max_results"), Some(&json!(10)));
-        let primary_request = CallToolRequestParams::new("facets").with_arguments(
+        let primary_request = CallToolRequestParams::new("symbols").with_arguments(
             serde_json::from_value(json!({"fqdn": "rift://symbol/local/~/rust/app#beacon"}))?,
         );
         assert!(std::ptr::eq(
             proxy.call_backend(&primary_request)?,
             &raw const proxy
         ));
-        let position = CallToolRequestParams::new("facets").with_arguments(serde_json::from_value(
-            json!({"path": "lib.rs", "position": 0}),
-        )?);
-        assert!(proxy.routed_read(&position).await?.is_none());
-        assert!(proxy.routed_read(&primary_request).await?.is_none());
-        let malformed = CallToolRequestParams::new("facets").with_arguments(
+        let position = CallToolRequestParams::new("symbols").with_arguments(
+            serde_json::from_value(json!({"path": "lib.rs", "position": 0}))?,
+        );
+        assert!(super::candidates::dispatch_symbols_request(&position, "sample:docs").is_err());
+        assert_eq!(
+            super::candidates::dispatch_symbols_request(&primary_request, "sample:docs")?.name,
+            "symbols"
+        );
+        let malformed = CallToolRequestParams::new("symbols").with_arguments(
             serde_json::from_value(json!({"fqdn": id, "position": "zero"}))?,
         );
-        let error = super::candidates::dispatch_facets_request(&malformed, "sample:docs")
-            .expect_err("arguments outside the facets form refuse");
+        let error = super::candidates::dispatch_symbols_request(&malformed, "sample:docs")
+            .expect_err("arguments outside the contributions form refuse");
         assert_eq!(error.slug(), errors::mcp::parameter_invalid::SLUG);
         Ok(())
     }
@@ -5233,7 +5235,7 @@ mod tests {
 
         let response = answered
             .client
-            .call_tool_once(CallToolRequestParams::new("facets"))
+            .call_tool_once(CallToolRequestParams::new("symbols"))
             .await?;
 
         assert!(
@@ -5257,7 +5259,7 @@ mod tests {
         let client = &answered.client;
 
         let called = client
-            .call_tool_once(CallToolRequestParams::new("facets"))
+            .call_tool_once(CallToolRequestParams::new("symbols"))
             .await;
         let read = client
             .read_resource_once(ReadResourceRequestParams::new(TWO_CONTENT_URI))

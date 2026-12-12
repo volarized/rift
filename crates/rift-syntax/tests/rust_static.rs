@@ -83,7 +83,7 @@ fn test_rust_generic_impl_keeps_its_named_type() {
 }
 
 #[test]
-fn test_rust_impl_is_a_facet_of_its_named_type() {
+fn test_rust_impl_is_a_contribution_of_its_named_type() {
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let source = "struct Task; impl Task { fn run(&self) {} }";
     let document = RustSyntaxProvider::default()

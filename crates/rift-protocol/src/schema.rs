@@ -178,7 +178,7 @@ pub fn declared_named_keys(schema: &Value, table: &str, names: &[&str]) -> Vec<D
     )
 }
 
-/// Every key below the `pending` starting facets, each paired with its path.
+/// Every key below the `pending` starting contributions, each paired with its path.
 fn walked_keys<'schema>(
     schema: &'schema Value,
     mut pending: Vec<(&'schema Value, Vec<String>)>,
@@ -897,13 +897,13 @@ fn otherwise(condition: Value, alternative: Value) -> Value {
     Value::Object(clause)
 }
 
-/// One clause carrying several keyword facets at once, shallow-merging
+/// One clause carrying several keyword contributions at once, shallow-merging
 /// single-keyword clauses such as [`properties`] with [`requires`].
 fn merged(clauses: Vec<Value>) -> Value {
     let mut map = Map::new();
     for clause in clauses {
-        if let Value::Object(facets) = clause {
-            map.extend(facets);
+        if let Value::Object(contributions) = clause {
+            map.extend(contributions);
         }
     }
     Value::Object(map)
@@ -1964,11 +1964,11 @@ pub fn declare_symbol_lookup_result_empty_defaults(schema: &mut Schema) {
     declare_empty_array_defaults(schema, &[property!(SymbolLookupResult, warnings)]);
 }
 
-/// A [`SymbolFacets`](crate::read::SymbolFacets) states `default: []` on `warnings`. `facets`
-/// and `source` are the tool's own answer and stay required.
-pub fn declare_facets_result_empty_defaults(schema: &mut Schema) {
-    use crate::read::SymbolFacets;
-    declare_empty_array_defaults(schema, &[property!(SymbolFacets, warnings)]);
+/// A [`SymbolSyntaxPage`](crate::read::SymbolSyntaxPage) states `default: []` on `warnings`.
+/// Syntax rows remain required.
+pub fn declare_contributions_result_empty_defaults(schema: &mut Schema) {
+    use crate::read::SymbolSyntaxPage;
+    declare_empty_array_defaults(schema, &[property!(SymbolSyntaxPage, warnings)]);
 }
 
 /// A [`SearchHit`] states `default: []` on `matched_by`.
@@ -2057,19 +2057,6 @@ pub fn declare_workspace_map_empty_defaults(schema: &mut Schema) {
 pub fn declare_map_module_empty_defaults(schema: &mut Schema) {
     use crate::map::MapModule;
     declare_empty_array_defaults(schema, &[property!(MapModule, children)]);
-}
-
-/// Carries the examples of one symbol's facets as the examples of a facets answer holding that
-/// one entry.
-pub fn wrap_symbol_facets_examples(schema: &mut Schema) {
-    let single = schemars::schema_for!(crate::read::SymbolFacets);
-    if let Some(examples) = single.get("examples").and_then(serde_json::Value::as_array) {
-        let wrapped = examples
-            .iter()
-            .map(|example| serde_json::json!({"symbols": [example]}))
-            .collect::<Vec<_>>();
-        schema.insert("examples".to_owned(), serde_json::Value::Array(wrapped));
-    }
 }
 
 #[cfg(test)]
@@ -3029,8 +3016,8 @@ mod tests {
                 vec![("warnings", array.clone())],
             ),
             (
-                "SymbolFacets",
-                serde_json::to_value(schema_for!(crate::read::SymbolFacets)).expect("schema"),
+                "SymbolSyntaxPage",
+                serde_json::to_value(schema_for!(crate::read::SymbolSyntaxPage)).expect("schema"),
                 vec![("warnings", array)],
             ),
         ]);
@@ -3109,8 +3096,8 @@ mod tests {
                 &["revision"],
             ),
             (
-                "FacetsParams",
-                serde_json::to_value(schema_for!(crate::read::FacetsParams)).expect("schema"),
+                "SymbolSyntaxParams",
+                serde_json::to_value(schema_for!(crate::read::SymbolSyntaxParams)).expect("schema"),
                 &["revision"],
             ),
             (

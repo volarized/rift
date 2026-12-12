@@ -16,22 +16,6 @@ Parameters:
 - `registry` - Selects the defining registry of a package symbol.
 - `revision` - Selects a commit, release, or served tree.
 
-## facets
-
-Reads every declaration of `fqdn`, or of each symbol of a list, with its location,
-source, and syntax structure. The answer holds one entry per symbol, in request order.
-The result includes each declaration's syntax tree.
-`page` selects declarations at the revision the answer names.
-Use `revision` to read a commit or release, or to pin the served working tree.
-
-Parameters:
-
-- `fqdn` (required) - The symbol whose declarations the server reads, or a list of distinct symbols.
-- `registry` - Defining registry of a package symbol.
-- `max_results` - Results per page, at most 100.
-- `page` - The 1-based page to read.
-- `revision` - The revision to read.
-
 ## feedback
 
 Sends a feedback report over HTTPS to the Rift intake, which collects and aggregates
@@ -62,7 +46,7 @@ Parameters:
 
 ## search
 
-The search tool allows you to query the codebase and find relevant symbols, facets, edges
+The search tool allows you to query the codebase and find relevant symbols, source addresses, edges
 and flows between them. Search supports queries in SPARQL language, and follows the
 [SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) specification.
 In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
@@ -89,7 +73,7 @@ reports the selected `revision`. The answer holds one entry per FQDN, in request
 `page` selects declarations at that revision. Documentation and declaration source are
 selected by default. `include` adds sections and `exclude` removes them. A complete miss
 returns no content. An unavailable selection returns its typed cause. Use `search` to
-discover FQDNs and `facets` to read syntax structure.
+discover FQDNs and search to read syntax structure.
 
 Parameters:
 

@@ -358,7 +358,7 @@ transport through the same LSP session contract. Its version ships with the Rift
 ### History
 
 The history source resolver reads the workspace's git objects in place, with no checkout or `git`
-subprocess. That access serves revision-addressed reads. `symbols`, `facets`, and `SERVICE :search`
+subprocess. That access serves revision-addressed reads. `symbols` and `SERVICE :search`
 can select a git revision. The server indexes that commit's tree with the same syntax providers
 and leaves the working tree untouched.
 
@@ -490,7 +490,7 @@ declarations and syntax elements from the files the workspace's source policy in
 The server starts with an empty publication, then publishes discovered paths, the first bounded
 batch of prepared files, and the complete index. Reads answer from prepared source. The server
 logs [`local_index_preparing`](/docs/mcp#reads) while the selected local scope
-is incomplete. A `facets` request refuses while source preparation is incomplete. Static edges are
+is incomplete. A syntax query returns unavailable while source preparation is incomplete. Static edges are
 resolved by the publication that completes preparation: an earlier publication holds none and
 reports its static call coverage as unavailable.
 
@@ -729,8 +729,8 @@ body matches use, which is how a symbol hit names the declaration holding a matc
 
 [`symbols`](/docs/mcp#tool-symbols) reads one logical symbol by its canonical `fqdn`.
 The answer separates the symbol from its declaration bindings and includes their source and
-documentation by default, when available. [`facets`](/docs/mcp#tool-facets) reads the syntax
-elements of each declaration. The symbol answer names the `revision` it was read at, and
+documentation by default, when available. [`search`](/docs/mcp#tool-search) reads the syntax
+elements of each source. The symbol answer names the `revision` it was read at, and
 `page` selects declarations at that revision.
 
 A Symbol carries `fqdn` when the index established one identity for the declaration. A symbol

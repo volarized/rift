@@ -335,7 +335,7 @@ fn module_syntax_element(
     }
 }
 
-/// Symbols carrying the [`SymbolKind::Entrypoint`] facet, in identity order, capped at
+/// Symbols carrying the [`SymbolKind::Entrypoint`] contribution, in identity order, capped at
 /// [`MAP_ENTRY_POINTS_MAX`]. The identity string files a symbol under its language then its
 /// declaring path, so sorting it orders entries by path within each language.
 fn entry_points(graph: &NormalizedGraph) -> Vec<SymbolFqdn> {

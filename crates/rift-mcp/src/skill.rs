@@ -24,7 +24,7 @@ pub const TOOLS_REFERENCE_FILE: &str = "tools.md";
 /// the skill, so it leads with the trigger case.
 pub const SKILL_DESCRIPTION: &str = "Use when preparing a workspace for Rift or reading code \
     through Rift: check the map and configuration, search declarations and source text, read \
-    exact symbol FQDNs, and inspect facets.";
+    exact symbol FQDNs, and inspect contributions.";
 /// The plugin manifest's `description`: the canonical product sentence.
 const PLUGIN_DESCRIPTION: &str = "Rift is a codebase intelligence layer for agents and humans.";
 /// POSIX installer command, verbatim from the docs landing page.
@@ -125,8 +125,10 @@ const DECISION_TABLE: &[DecisionRow] = &[
     },
     DecisionRow {
         situation: "The source and syntax structure of a symbol's declarations are needed.",
-        tools: &["facets"],
-        note: Some("with `fqdn`. Send `page` with the same FQDN and revision to continue"),
+        tools: &["symbols", "search"],
+        note: Some(
+            "read declarations with `symbols`; query `:SyntaxElement` with `search`; read source addresses with `resources/read`",
+        ),
     },
     DecisionRow {
         situation: "The call path between two known symbols, step by step, is needed.",
@@ -247,7 +249,7 @@ fn skill_markdown(form: SkillForm) -> String {
          :max_results 2; :steps ?step . ?step :index ?index; :value ?symbol}} ORDER BY ?flow ?index`\n\
          - Regex: `SELECT ?p {SERVICE :search {?h :pattern \"TODO|FIXME\"; :target \"file\"; :path ?p}}`\n\
          - Count: `SELECT (COUNT(?u) AS ?n) {<symbol-fqdn> :usages ?u}`\n\n\
-         Pass `page` and `max_results` to read another page at the same `revision`. Read exact symbols and facets \
+         Pass `page` and `max_results` to read another page at the same `revision`. Read exact symbols and contributions \
          with the selected `revision`. Missing required facts return a typed unavailable outcome.\n\n",
     );
     rendered.push_str("## When a call refuses\n\n");

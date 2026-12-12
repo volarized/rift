@@ -15,13 +15,13 @@ type EdgeIdentity = (
 
 pub(crate) fn valid_target_evidence(
     target: &SymbolFqdn,
-    facet: Option<&SourceUnitSpan>,
+    contribution: Option<&SourceUnitSpan>,
     release: Option<&Revision>,
 ) -> bool {
-    facet.is_none_or(|facet| {
-        facet.range.start <= facet.range.end
-            && facet.range.end <= 9_007_199_254_740_991
-            && crate::identity::parse_source_unit_identity(facet.unit.as_str()).is_ok()
+    contribution.is_none_or(|contribution| {
+        contribution.range.start <= contribution.range.end
+            && contribution.range.end <= 9_007_199_254_740_991
+            && crate::identity::parse_source_unit_identity(contribution.unit.as_str()).is_ok()
     }) && release.is_none_or(|release| {
         release.release_version().is_some() && release.answers_for_symbol(target)
     })
@@ -33,7 +33,7 @@ impl Edge {
     pub fn has_valid_target_evidence(&self) -> bool {
         valid_target_evidence(
             &self.to,
-            self.target_facet.as_ref(),
+            self.target_source.as_ref(),
             self.target_revision.as_ref(),
         )
     }
@@ -54,7 +54,7 @@ impl Edge {
 
     /// Merges producer rows by endpoints, exact kind, occurrence and target release.
     /// The first row supplies evidence in first-seen order. A later row can supply an
-    /// absent target facet. `providers` is the sorted set from every row.
+    /// absent target contribution. `providers` is the sorted set from every row.
     /// Work is O(n log n) for the caller's bounded input of n rows.
     #[must_use]
     pub fn merged(edges: impl IntoIterator<Item = Self>) -> Vec<Self> {
@@ -73,8 +73,8 @@ impl Edge {
             if let Some(position) = positions.get(&key) {
                 let existing = &mut merged[*position];
                 existing.providers.extend(edge.providers);
-                if existing.target_facet.is_none() {
-                    existing.target_facet = edge.target_facet;
+                if existing.target_source.is_none() {
+                    existing.target_source = edge.target_source;
                 }
             } else {
                 positions.insert(key, merged.len());

@@ -2766,9 +2766,9 @@ var Early = function() {};
 }
 
 #[test]
-fn test_this_assignments_declare_members_and_join_existing_facets() {
+fn test_this_assignments_declare_members_and_join_existing_contributions() {
     // `this.name = value` in a constructor or method declares member `name` of the class;
-    // a same-named field is another facet of that member. Members of an object literal
+    // a same-named field is another contribution of that member. Members of an object literal
     // assigned that way are members of the member. A same-named local stays a local.
     let source = "function leaf() { return 1 }
 export class Item {

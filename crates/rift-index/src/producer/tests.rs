@@ -150,7 +150,7 @@ fn a_range_resolves_to_its_place_inside_the_enclosing_declaration() {
     assert!(
         matches!(
             &located.address,
-            SyntaxAddress::Facet { symbol, index, .. } if symbol.as_str() == SHOUT && *index > 0
+            SyntaxAddress::Contribution { symbol, index, .. } if symbol.as_str() == SHOUT && *index > 0
         ),
         "{located:?}"
     );
@@ -162,7 +162,7 @@ fn a_range_resolves_to_its_place_inside_the_enclosing_declaration() {
         )
         .expect("resolved declaration");
     assert!(
-        matches!(&echo.address, SyntaxAddress::Facet { symbol, index: 0, .. } if symbol.as_str() == ECHO),
+        matches!(&echo.address, SyntaxAddress::Contribution { symbol, index: 0, .. } if symbol.as_str() == ECHO),
         "{echo:?}"
     );
     let between = syntax_elements
@@ -173,7 +173,7 @@ fn a_range_resolves_to_its_place_inside_the_enclosing_declaration() {
         )
         .expect("resolved module");
     assert!(
-        matches!(&between.address, SyntaxAddress::Facet { symbol, index: 0, .. } if symbol.as_str() == MODULE),
+        matches!(&between.address, SyntaxAddress::Contribution { symbol, index: 0, .. } if symbol.as_str() == MODULE),
         "{between:?}"
     );
     let text_unit = publication

@@ -15,9 +15,9 @@ use super::AcquiredAdjacency;
 
 #[derive(Default)]
 pub(super) struct TargetAmbiguity {
-    facets: BTreeMap<(SymbolFqdn, Option<Revision>), Option<SourceUnitSpan>>,
+    contributions: BTreeMap<(SymbolFqdn, Option<Revision>), Option<SourceUnitSpan>>,
     versions: BTreeMap<SymbolAddressNamespace, Option<String>>,
-    multiple_facets: BTreeSet<(SymbolFqdn, Option<Revision>)>,
+    multiple_contributions: BTreeSet<(SymbolFqdn, Option<Revision>)>,
 }
 
 impl TargetAmbiguity {
@@ -57,7 +57,7 @@ impl TargetAmbiguity {
         for edge in &acquired.edge_facts {
             ambiguity.observe(
                 &edge.to,
-                edge.target_facet.as_ref(),
+                edge.target_source.as_ref(),
                 edge.target_revision.as_ref(),
             );
         }
@@ -74,7 +74,7 @@ impl TargetAmbiguity {
                         .or_else(|| origin.runtime.as_ref().map(RuntimeIdentity::release));
                     if let Some(Ok(revision)) = release {
                         ambiguity
-                            .multiple_facets
+                            .multiple_contributions
                             .insert((id.clone(), Some(revision)));
                     }
                 }
@@ -83,7 +83,7 @@ impl TargetAmbiguity {
                 let edge = &record.edge;
                 ambiguity.observe(
                     &edge.to,
-                    edge.target_facet.as_ref(),
+                    edge.target_source.as_ref(),
                     edge.target_revision.as_ref(),
                 );
             }
@@ -93,11 +93,11 @@ impl TargetAmbiguity {
             .values()
             .chain(&acquired.installed_witnesses)
         {
-            if target.multiple_facets
+            if target.multiple_contributions
                 && let Some(id) = &target.symbol.fqdn
             {
                 ambiguity
-                    .multiple_facets
+                    .multiple_contributions
                     .insert((id.clone(), Some(target.revision.clone())));
             }
         }
@@ -107,11 +107,15 @@ impl TargetAmbiguity {
     fn observe(
         &mut self,
         id: &SymbolFqdn,
-        facet: Option<&SourceUnitSpan>,
+        contribution: Option<&SourceUnitSpan>,
         revision: Option<&Revision>,
     ) {
-        if let Some(facet) = facet {
-            observe(&mut self.facets, (id.clone(), revision.cloned()), facet);
+        if let Some(contribution) = contribution {
+            observe(
+                &mut self.contributions,
+                (id.clone(), revision.cloned()),
+                contribution,
+            );
         }
         if let Some(version) = revision.and_then(Revision::release_version) {
             observe(&mut self.versions, id.namespace(), &version.to_owned());
@@ -131,12 +135,12 @@ impl TargetAmbiguity {
         }
         let namespace = edge.to.namespace();
         let key = (edge.to.clone(), edge.target_revision.clone());
-        let facet = if let Some(facet) = &edge.target_facet
-            && (self.multiple_facets.contains(&key)
-                || self.facets.get(&key).is_some_and(Option::is_none)
-                || namespace.is_local() && input.has_multiple_facets(&edge.to)?)
+        let contribution = if let Some(contribution) = &edge.target_source
+            && (self.multiple_contributions.contains(&key)
+                || self.contributions.get(&key).is_some_and(Option::is_none)
+                || namespace.is_local() && input.has_multiple_contributions(&edge.to)?)
         {
-            Some(facet)
+            Some(contribution)
         } else {
             None
         };
@@ -144,8 +148,8 @@ impl TargetAmbiguity {
             .target_revision
             .as_ref()
             .filter(|_| self.versions.get(&namespace).is_some_and(Option::is_none));
-        if facet.is_some() || revision.is_some() {
-            dataset.insert_reified_edge(edge, relation, selection, (facet, revision))?;
+        if contribution.is_some() || revision.is_some() {
+            dataset.insert_reified_edge(edge, relation, selection, (contribution, revision))?;
         }
         Ok(())
     }

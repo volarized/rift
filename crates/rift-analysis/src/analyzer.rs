@@ -550,7 +550,7 @@ fn assemble_package_graph(
         .collect::<Vec<_>>();
     placed.extend(analyzed.iter().filter_map(|held| {
         let facts = held.rust_module_source.as_deref()?;
-        let facet = facts.symbols().first()?;
+        let contribution = facts.symbols().first()?;
         let module = held.placement.module()?.clone();
         Some(PlacedFacts {
             facts,
@@ -560,7 +560,10 @@ fn assemble_package_graph(
                 held.placement.unit().clone(),
                 held.placement.identity_path(),
             )
-            .with_identity_anchors(BTreeMap::from([(facet.qualified_name.clone(), module)])),
+            .with_identity_anchors(BTreeMap::from([(
+                contribution.qualified_name.clone(),
+                module,
+            )])),
         })
     }));
     let shared = analyzed
@@ -1223,12 +1226,12 @@ impl BindingDemand {
 
     fn module_sources(documents: &[AnalyzedFile]) -> Self {
         let mut demand = Self::default();
-        for facet in documents
+        for contribution in documents
             .iter()
             .filter_map(|file| file.rust_module_source.as_ref()?.symbols().first())
         {
             demand.count += 1;
-            demand.largest = demand.largest.max(facet.item_range.end);
+            demand.largest = demand.largest.max(contribution.item_range.end);
         }
         demand
     }
@@ -2534,24 +2537,26 @@ impl Records {
             }
             self.occurrence_languages
                 .insert(language.identity_segment());
-            let facet = occurrence.target_binding.as_ref();
-            let held = occurrences.entry(key).or_insert(facet);
+            let contribution = occurrence.target_binding.as_ref();
+            let held = occurrences.entry(key).or_insert(contribution);
             if held.is_none() {
-                *held = facet;
+                *held = contribution;
             }
         }
         self.occurrences = occurrences
             .into_iter()
-            .map(|((unit, start, end, symbol), facet)| PackageOccurrence {
-                target_facet: facet.map(Into::into),
-                target_revision: revision
-                    .answers_for_symbol(symbol)
-                    .then(|| revision.clone()),
-                symbol: symbol.clone(),
-                unit: SourceUnitId(unit),
-                range: TextRange { start, end },
-                producer: None,
-            })
+            .map(
+                |((unit, start, end, symbol), contribution)| PackageOccurrence {
+                    target_source: contribution.map(Into::into),
+                    target_revision: revision
+                        .answers_for_symbol(symbol)
+                        .then(|| revision.clone()),
+                    symbol: symbol.clone(),
+                    unit: SourceUnitId(unit),
+                    range: TextRange { start, end },
+                    producer: None,
+                },
+            )
             .collect();
     }
 
@@ -3034,7 +3039,7 @@ impl Records {
             }
             let kind = edge_kind(edge.kind());
             self.edges.push(rift_protocol::index::StoredEdge {
-                target_facet: edge.target_facet().map(Into::into),
+                target_source: edge.target_source().map(Into::into),
                 target_revision: None,
                 producer: None,
                 from: SymbolFqdn::parse(from.as_str()).map_err(|_| {
@@ -5711,7 +5716,7 @@ class _Hidden(_Alone):
                 "rift://symbol/cargo/beacon/~/rust/beacon/a",
                 "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha"
             ],
-            "an untouched declaration and source facet keep their digests"
+            "an untouched declaration and source contribution keep their digests"
         );
     }
 

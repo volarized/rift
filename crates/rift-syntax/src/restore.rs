@@ -620,7 +620,7 @@ const ASSIGNED_MEMBER_KIND: &str = "assignment_expression";
 /// A container names a qualified name. A nested declaration's container is the latest
 /// earlier declaration spelling that name that encloses the child. It need not be the
 /// latest earlier one: a member assigned through `this` inside a method of the same name is
-/// another facet of that member, and it sits inside the method without enclosing the
+/// another contribution of that member, and it sits inside the method without enclosing the
 /// method's later declarations. A member declared by an assignment (`Owner.name = value`,
 /// `Owner.prototype.name = value`) names its owner by binding, not by nesting: when no
 /// earlier declaration of its container encloses it, its container is the one declaration

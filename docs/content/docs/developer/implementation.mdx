@@ -573,7 +573,7 @@ context known, and keeps a read under way when the context is pending.
 
 Every read that answers from the context waits for that second publication at most 1 second,
 and at most half of what is left of its request budget: a `search` outside the `local` scope or
-with an outgoing walk, `symbols`, `edges`, `facets` and `flows`, a graph query, and the
+with an outgoing walk, `symbols`, `edges` and `flows`, a graph query, and the
 workspace map. A search that captures again waits again. A read whose wait ends first answers
 from the project files with a `dependency_context_pending` warning; package and runtime facts
 are missing from that answer, and a client that needs them reads again. A read that does not
@@ -588,7 +588,7 @@ pin at the workspace root such as `rust-toolchain.toml` or `.python-version`.
 
 `search` and `symbols` use the declarations already prepared. The server logs
 [`local_index_preparing`](/docs/mcp#reads) until the selected local scope is
-complete, including for an exact read that already found a declaration. A `facets` read refuses
+complete, including for an exact read that already found a declaration. A syntax query returns unavailable
 while source preparation is incomplete.
 
 Static calls, references, and containment resolve across files. A publication of a part of the
@@ -597,9 +597,9 @@ for every source unit. The publication that completes preparation runs the pass 
 source. A publication after an edit runs it again.
 
 The index keeps each file's symbols but not its complete syntax element table: a parse shares its syntax elements with
-the path-independent syntax facts, and the index releases them when it takes the facts. A `facets`
-read parses the captured bytes again under the same provider and syntax bounds, once per file per
-answer, and groups the syntax structure by declaration.
+the path-independent syntax facts, and the index releases them when it takes the facts. A syntax read
+parses the captured bytes again under the same provider and syntax bounds. Each syntax page
+reuses one parse per file and groups the syntax structure by declaration.
 
 The [`rift://map`](/docs/mcp#resource-map) resource reads the published map.
 It carries the index revision and the effective language settings and counts from that publication.
@@ -1127,7 +1127,7 @@ boundaries the MCP semantic conventions advise, from 10 ms to 300 s. A series na
 `resources/read`, `skills/list`, or `skills/get`, and on the server also `initialize` and `ping`. A request the server answers
 also names `mcp.protocol.version`, the version rmcp knows or `_OTHER`, and `network.transport`
 `tcp`. A tool call also names `gen_ai.tool.name`, when the tool is `symbols`,
-`facets`, or `search`. A tool answered with `isError` records `error.type` `tool_error`. A
+`symbols`, or `search`. A tool answered with `isError` records `error.type` `tool_error`. A
 JSON-RPC error records its code as both `error.type` and `rpc.response.status_code`, such as
 `-32602`, or `error.type` `_OTHER` for a code outside the JSON-RPC, MCP, and Rift codes.
 `rift server` serves MCP statelessly through `NeverSessionManager` and records no session
@@ -1762,7 +1762,7 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
 A producer's output enters a publication through `rift_index::accept_producer_facts`. Producers
 address source by unit and byte range, the way their own tools do, and the importer resolves
 each range with `PublicationSyntax::syntax_element_at`. That call parses the unit's retained source with
-the shipped provider and answers the syntax element address [`facets`](/docs/mcp#tool-facets) uses: a
+the shipped provider and answers the syntax element address [`search`](/docs/mcp#tool-search) uses: a
 declaration of a symbol, counted in publication order, and a syntax element index inside it, or a syntax element
 index of the unit.
 

@@ -7,20 +7,20 @@ use rift_core::ProjectPath as CoreProjectPath;
 use rift_error::{RiftError, errors};
 use rift_index::{IndexedFile, SymbolMatch, WorkspaceIndex, WorkspaceSymbolView};
 use rift_protocol::read::{
-    Extensions, FACETS_SOURCE_BYTES_MAX, SourceUnitSpan, SymbolFqdn, SyntaxElement,
+    Extensions, SOURCE_READ_BYTES_MAX, SourceUnitSpan, SymbolFqdn, SyntaxElement,
 };
 use rift_syntax::{ByteRange, SyntaxDocument, SyntaxHolder, SyntaxPlace};
 
 /// The symbol each declaration of one file binds, in the file's symbol order.
 pub(crate) type DeclarationAddresses = [Option<SymbolFqdn>];
 
-/// One page of an answer's facets and its complete result count.
+/// One page of an answer's contributions and its complete result count.
 #[derive(Debug)]
-pub(crate) struct FacetsPage {
-    /// The symbol whose declarations hold the facets.
+pub(crate) struct ContributionsPage {
+    /// The symbol whose declarations hold the contributions.
     pub(crate) symbol: SymbolFqdn,
     /// Declarations of this page, in binding order.
-    pub(crate) declarations: Vec<rift_protocol::facets_read::FacetDeclaration>,
+    pub(crate) declarations: Vec<rift_protocol::contributions_read::ContributionDeclaration>,
     /// Total declarations of this symbol.
     pub(crate) total: usize,
 }
@@ -28,15 +28,15 @@ pub(crate) struct FacetsPage {
 /// Bounds one page of a read: its declaration count and its source bytes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PageBounds {
-    /// Most facets in one page.
-    pub(crate) facets_max: usize,
-    /// Most source bytes the facets of one page carry together.
+    /// Most contributions in one page.
+    pub(crate) contributions_max: usize,
+    /// Most source bytes the contributions of one page carry together.
     pub(crate) source_bytes_max: u64,
 }
 
-/// The index a `facets` read resolves facets against: the current publication or a captured
+/// The index a `contributions` read resolves contributions against: the current publication or a captured
 /// view of one.
-pub(crate) trait FacetIndex {
+pub(crate) trait ContributionIndex {
     /// The held file at `path` parsed again with its syntax element table.
     fn reparsed(&self, path: &CoreProjectPath) -> Result<Option<SyntaxDocument>, RiftError>;
     /// The established symbol of the declaration at `position` of `path`'s symbols.
@@ -53,7 +53,7 @@ pub(crate) trait FacetIndex {
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError>;
 }
 
-impl FacetIndex for WorkspaceIndex {
+impl ContributionIndex for WorkspaceIndex {
     fn reparsed(&self, path: &CoreProjectPath) -> Result<Option<SyntaxDocument>, RiftError> {
         self.syntax(path)
     }
@@ -71,11 +71,11 @@ impl FacetIndex for WorkspaceIndex {
         key: &rift_protocol::identity::SymbolFqdn,
         offset: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
-        self.facets_by_identity_page(key, offset, self.limits().results_max())
+        self.contributions_by_identity_page(key, offset, self.limits().results_max())
     }
 }
 
-impl FacetIndex for WorkspaceSymbolView {
+impl ContributionIndex for WorkspaceSymbolView {
     fn reparsed(&self, path: &CoreProjectPath) -> Result<Option<SyntaxDocument>, RiftError> {
         self.syntax(path)
     }
@@ -93,7 +93,7 @@ impl FacetIndex for WorkspaceSymbolView {
         key: &rift_protocol::identity::SymbolFqdn,
         offset: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
-        self.facets_by_identity_page(key, offset, self.results_max())
+        self.contributions_by_identity_page(key, offset, self.results_max())
     }
 }
 
@@ -115,10 +115,13 @@ impl PlacedDocument {
 
     /// Parses the held file at `path` again and places its syntax elements against `index`, refused
     /// when the index holds no parse of the file.
-    pub(crate) fn of(index: &impl FacetIndex, path: &CoreProjectPath) -> Result<Self, RiftError> {
+    pub(crate) fn of(
+        index: &impl ContributionIndex,
+        path: &CoreProjectPath,
+    ) -> Result<Self, RiftError> {
         let document = index.reparsed(path)?.ok_or_else(|| {
             errors::server::read_unavailable()
-                .operation("facets")
+                .operation("contributions")
                 .detail(format!("the index holds no parse of {}", path.as_str()))
                 .error()
         })?;
@@ -139,7 +142,7 @@ impl PlacedDocument {
         &self,
         file: &IndexedFile,
         position: usize,
-    ) -> Option<rift_protocol::facets_read::FacetDeclaration> {
+    ) -> Option<rift_protocol::contributions_read::ContributionDeclaration> {
         let span = SourceUnitSpan {
             unit: super::file_id(file.path()),
             range: super::text_range(self.document.symbols().get(position)?.item_range),
@@ -156,7 +159,7 @@ impl PlacedDocument {
             })
             .collect();
         let root = syntax.first()?;
-        Some(rift_protocol::facets_read::FacetDeclaration {
+        Some(rift_protocol::contributions_read::ContributionDeclaration {
             span,
             kind: root.kind.clone(),
             source: rift_protocol::read::SourceExcerpt {
@@ -202,9 +205,9 @@ pub(crate) fn direct_singleton_page(
     index: &WorkspaceIndex,
     id: &SymbolFqdn,
     bounds: PageBounds,
-) -> Result<Option<FacetsPage>, RiftError> {
+) -> Result<Option<ContributionsPage>, RiftError> {
     let Some((file, position)) =
-        relative_singleton_binding(index, id).or_else(|| index.exact_rust_facet_binding(id))
+        relative_singleton_binding(index, id).or_else(|| index.exact_rust_contribution_binding(id))
     else {
         return Ok(None);
     };
@@ -225,17 +228,17 @@ pub(crate) fn direct_singleton_page(
         places: addresses,
     };
     let source_bytes = placed.source_bytes(position);
-    if source_bytes > bounds.source_bytes_max || source_bytes > FACETS_SOURCE_BYTES_MAX {
+    if source_bytes > bounds.source_bytes_max || source_bytes > SOURCE_READ_BYTES_MAX {
         return Ok(None);
     }
     let declarations = placed.declaration(file, position).into_iter().collect();
     rift_tracing::debug!(
         component = "index",
-        operation = "read.facets.current_direct",
+        operation = "read.contributions.current_direct",
         language = file.syntax().language().name.as_str(),
-        "read current facets from the admitted file"
+        "read current contributions from the admitted file"
     );
-    Ok(Some(FacetsPage {
+    Ok(Some(ContributionsPage {
         symbol: id.clone(),
         declarations,
         total: 1,
@@ -245,14 +248,16 @@ pub(crate) fn direct_singleton_page(
 /// One page of declarations. Each parsed file is reused within this page.
 /// A declaration's syntax tree stays with its source when the page reaches its bound.
 pub(crate) fn symbol_page(
-    index: &impl FacetIndex,
+    index: &impl ContributionIndex,
     id: &SymbolFqdn,
     offset: usize,
     bounds: PageBounds,
-) -> Result<Option<FacetsPage>, RiftError> {
+) -> Result<Option<ContributionsPage>, RiftError> {
     let (mut bindings, total) = index.bindings(id, offset)?;
-    for _ in 0..bounds.facets_max {
-        if bindings.len() >= bounds.facets_max || offset.saturating_add(bindings.len()) >= total {
+    for _ in 0..bounds.contributions_max {
+        if bindings.len() >= bounds.contributions_max
+            || offset.saturating_add(bindings.len()) >= total
+        {
             break;
         }
         let (next, _) = index.bindings(id, offset.saturating_add(bindings.len()))?;
@@ -267,7 +272,7 @@ pub(crate) fn symbol_page(
     let mut documents: BTreeMap<&CoreProjectPath, PlacedDocument> = BTreeMap::new();
     let mut declarations = Vec::new();
     let mut source_bytes = 0_u64;
-    for matched in bindings.iter().take(bounds.facets_max) {
+    for matched in bindings.iter().take(bounds.contributions_max) {
         let path = matched.file.path();
         let placed = match documents.entry(path) {
             Entry::Occupied(parsed) => parsed.into_mut(),
@@ -284,12 +289,12 @@ pub(crate) fn symbol_page(
         };
         let bytes = placed.source_bytes(position);
         if source_bytes.saturating_add(bytes) > bounds.source_bytes_max {
-            return errors::server::read_unavailable().operation("facets")
+            return errors::server::read_unavailable().operation("contributions")
                 .detail("the page's syntax source exceeds the accepted source byte bound; reduce max_results").fail();
         }
-        if bytes > FACETS_SOURCE_BYTES_MAX {
+        if bytes > SOURCE_READ_BYTES_MAX {
             return errors::server::read_unavailable()
-                .operation("facets")
+                .operation("contributions")
                 .detail("the declaration's syntax source exceeds the accepted source byte bound")
                 .fail();
         }
@@ -298,7 +303,7 @@ pub(crate) fn symbol_page(
             declarations.push(declaration);
         }
     }
-    Ok(Some(FacetsPage {
+    Ok(Some(ContributionsPage {
         symbol: id.clone(),
         declarations,
         total,
@@ -310,10 +315,10 @@ fn wire(
     file: &IndexedFile,
     kind: &'static str,
     range: ByteRange,
-    (facet, index, parent): (&SourceUnitSpan, usize, Option<usize>),
+    (contribution, index, parent): (&SourceUnitSpan, usize, Option<usize>),
 ) -> SyntaxElement {
     SyntaxElement {
-        facet: Some(facet.clone()),
+        contribution: Some(contribution.clone()),
         index: wire_count(index),
         unit: super::file_id(file.path()),
         language: file.syntax().language().clone(),

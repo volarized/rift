@@ -1957,7 +1957,7 @@ fn js_binding_for_use<'source>(
     (!ambiguous && available && !written).then_some(binding)
 }
 
-/// A qualified type reads the namespace facet of a class or enum merged in its scope.
+/// A qualified type reads the namespace contribution of a class or enum merged in its scope.
 fn typescript_namespace_binding<'source>(
     file: &File<'source>,
     left: &'source StaticBinding,

@@ -162,7 +162,7 @@ mod tests {
     fn hop(from: &SymbolFqdn, to: &SymbolFqdn) -> GraphHop {
         GraphHop {
             edge: Edge {
-                target_facet: None,
+                target_source: None,
                 target_revision: None,
                 producer: None,
                 from: SymbolFqdn::parse(from.as_str()).expect("canonical symbol FQDN"),

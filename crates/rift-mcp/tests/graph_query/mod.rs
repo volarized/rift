@@ -338,7 +338,8 @@ async fn rust_analyzer_supplies_a_call_on_an_inferred_receiver() -> TestResult {
 }
 
 #[tokio::test]
-async fn overloaded_call_annotations_keep_each_occurrence_and_the_bound_facet() -> TestResult {
+async fn overloaded_call_annotations_keep_each_occurrence_and_the_bound_contribution() -> TestResult
+{
     const OVERLOADS: &str = "from typing import overload\n\n\
         @overload\ndef choose(value: int) -> int: ...\n\n\
         @overload\ndef choose(value: str) -> str: ...\n\n\
@@ -353,11 +354,11 @@ async fn overloaded_call_annotations_keep_each_occurrence_and_the_bound_facet() 
     let target = identity(&client, "choose").await?;
     let annotation = format!(
         "<{caller}> :calls <{target}> {{|\
-         :occurrence [ :start ?use ]; :targetFacet [ :unit ?unit; :start ?facet ] |}} ."
+         :occurrence [ :start ?use ]; :targetContribution [ :unit ?unit; :start ?contribution ] |}} ."
     );
     let answer = statement(
         &client,
-        format!("SELECT DISTINCT ?use ?unit ?facet {{ {annotation} }} ORDER BY ?use"),
+        format!("SELECT DISTINCT ?use ?unit ?contribution {{ {annotation} }} ORDER BY ?use"),
     )
     .await?;
     let rows = query::rows(&answer)?;
@@ -373,7 +374,7 @@ async fn overloaded_call_annotations_keep_each_occurrence_and_the_bound_facet() 
         );
         assert_eq!(query::iri(row, "unit")?, "rift://source/project/graph.py");
         assert_eq!(
-            query::literal(row, "facet")?.parse::<usize>()?,
+            query::literal(row, "contribution")?.parse::<usize>()?,
             implementation
         );
     }

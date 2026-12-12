@@ -1232,22 +1232,23 @@ pub(super) fn admit_declared(
             if let Some(root) = path.first_mut() {
                 dependency.name().clone_into(root);
             }
-            let Some((target, facet, _)) =
+            let Some((target, contribution, _)) =
                 dependency.target(&path, &identity.language(), &mut work, work_max)
             else {
                 continue;
             };
             let defining = dependency.defining(target.clone(), &mut work, work_max);
-            let facet = if defining == target {
-                Some(facet)
+            let contribution = if defining == target {
+                Some(contribution)
             } else {
                 dependency
                     .declaration(&defining, &mut work, work_max)
-                    .map(|(facet, _)| facet)
+                    .map(|(contribution, _)| contribution)
             };
-            occurrence.target_binding = facet.and_then(|facet| {
-                let unit = SourceUnitId::parse(facet.unit.as_str()).ok()?;
-                let range = SourceRange::new(facet.range.start, facet.range.end).ok()?;
+            occurrence.target_binding = contribution.and_then(|contribution| {
+                let unit = SourceUnitId::parse(contribution.unit.as_str()).ok()?;
+                let range =
+                    SourceRange::new(contribution.range.start, contribution.range.end).ok()?;
                 Some(DeclarationBinding::new(unit, range))
             });
             let revision = &dependency.publication().revision;

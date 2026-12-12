@@ -90,7 +90,10 @@ impl SymbolDeclarations {
         let total = bindings.len();
         let start = offset.min(total);
         let end = start.saturating_add(limit).min(total);
-        let order = self.facet_order.get(identity).filter(|_| source_order);
+        let order = self
+            .contribution_order
+            .get(identity)
+            .filter(|_| source_order);
         let page = (start..end)
             .map(move |position| &bindings[order.map_or(position, |order| order[position])]);
         (page, total)
@@ -355,7 +358,7 @@ impl WorkspaceSymbolView {
         identity: &SymbolFqdn,
         offset: usize,
         limit: usize,
-    ) -> Result<(Vec<rift_protocol::symbol_read::SymbolFacet>, usize), RiftError> {
+    ) -> Result<(Vec<rift_protocol::symbol_read::SymbolContribution>, usize), RiftError> {
         self.validate_result_limit(limit)?;
         let (bindings, total) = self.declarations.page(identity, offset, limit, true);
         let page = bindings
@@ -383,11 +386,11 @@ impl WorkspaceSymbolView {
         self.symbol_matches_page(identity, offset, limit, false)
     }
 
-    /// Selects one page of facets in source unit and byte range order.
+    /// Selects one page of contributions in source unit and byte range order.
     ///
     /// # Errors
     /// Returns the existing result-limit refusal.
-    pub fn facets_by_identity_page(
+    pub fn contributions_by_identity_page(
         &self,
         identity: &SymbolFqdn,
         offset: usize,

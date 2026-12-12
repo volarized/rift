@@ -84,7 +84,7 @@ pub struct StaticUsage<'a> {
     /// Role the resolver established at the source token.
     pub role: rift_core::ReferenceRole,
     /// Target declaration address when it was established by the resolver.
-    pub target_facet: Option<&'a rift_core::DeclarationBinding>,
+    pub target_source: Option<&'a rift_core::DeclarationBinding>,
     /// Selected release when an admitted publication named the target.
     pub target_revision: Option<&'a rift_protocol::revision::Revision>,
 }
@@ -248,7 +248,7 @@ impl StaticResolution {
         let (external, tracker) = self.external.iter().fold(
             (external_inline, tracker),
             |(bytes, tracker), occurrence| {
-                let (facet, tracker) = get_size2::GetSize::get_heap_size_with_tracker(
+                let (contribution, tracker) = get_size2::GetSize::get_heap_size_with_tracker(
                     &occurrence.target_binding,
                     tracker,
                 );
@@ -259,7 +259,7 @@ impl StaticResolution {
                 (
                     bytes
                         .saturating_add(occurrence.target.as_str().len())
-                        .saturating_add(facet)
+                        .saturating_add(contribution)
                         .saturating_add(revision),
                     tracker,
                 )
@@ -766,7 +766,7 @@ impl WorkspaceSemantics {
                 range: occurrence.callee_range,
                 digest: occurrence.source_digest,
                 role: occurrence.role,
-                target_facet: occurrence.target_binding.as_ref(),
+                target_source: occurrence.target_binding.as_ref(),
                 target_revision: None,
             });
         let external = &self.static_resolution.external;
@@ -785,7 +785,7 @@ impl WorkspaceSemantics {
                     range: occurrence.callee_range,
                     digest: occurrence.source_digest,
                     role: occurrence.role,
-                    target_facet: occurrence.target_binding.as_ref(),
+                    target_source: occurrence.target_binding.as_ref(),
                     target_revision: occurrence.target_revision.as_ref(),
                 }
             });

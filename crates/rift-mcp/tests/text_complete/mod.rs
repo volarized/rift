@@ -1,7 +1,7 @@
 //! Checks of the compact text of a tool result against its structured content.
 //!
 //! The text is a curated layout that leaves the normal state implicit, so [`layout`] checks
-//! what the layout promises for each tool: `search`, `symbols`, and `facets`. The layout
+//! what the layout promises for each tool: `search`, `symbols`, `edges`, and `flows`. The layout
 //! rules live in `crates/rift-mcp/src/output/render.rs` and `render/*.rs`.
 
 mod layout;
@@ -15,8 +15,6 @@ use layout::Tool;
 const SEARCH_TOOL: &str = "search";
 /// Name of the tool whose answer the layout check handles second.
 const SYMBOLS_TOOL: &str = "symbols";
-/// Name of the tool whose answer the layout check handles third.
-const FACETS_TOOL: &str = "facets";
 /// Name of the tool whose answer the layout check handles fourth.
 const EDGES_TOOL: &str = "edges";
 /// Name of the tool whose answer the layout check handles fifth.
@@ -61,84 +59,9 @@ fn text_states(tool: &str, result: &CallToolResult) -> Result<(), String> {
         SYMBOLS_TOOL => symbols_text_states(text, structured),
         EDGES_TOOL => edges_text_states(text, structured),
         FLOWS_TOOL => flows_text_states(text, structured),
-        FACETS_TOOL => facets_text_states(text, structured),
         other => Err(format!("no text check for the tool `{other}`")),
     };
     verdict.map_err(|failure| format!("{failure}\n--- text ---\n{text}"))
-}
-
-/// Checks a `facets` answer: one entry states what a facets read promises, and several
-/// entries each open their own block naming their symbol, in request order.
-fn facets_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
-    let entries = structured["symbols"].as_array().ok_or("$.symbols")?;
-    if let [entry] = entries.as_slice() {
-        return syntax_elements_summary_text_states(text, entry);
-    }
-    let mut lines = text.lines();
-    for entry in entries {
-        let symbol = entry["fqdn"].as_str().ok_or("$.symbols[].fqdn")?;
-        if !lines.any(|line| line.ends_with(symbol)) {
-            return Err(format!("missing the block of {symbol}"));
-        }
-    }
-    Ok(())
-}
-
-/// Checks that a compact syntax elements read carries its exact excerpt and named structure.
-fn syntax_elements_summary_text_states(
-    text: &str,
-    structured: &serde_json::Value,
-) -> Result<(), String> {
-    token(text, &structured["fqdn"], "fqdn")?;
-    let declarations = structured["declarations"]
-        .as_array()
-        .ok_or("declarations")?;
-    for declaration in declarations {
-        let symbol = structured["fqdn"].as_str().ok_or("symbol FQDN")?;
-        if !text
-            .lines()
-            .any(|line| line == format!("facet of {symbol}"))
-        {
-            return Err(format!("missing facet of {symbol}"));
-        }
-        let range = format!(
-            "{}..{}",
-            declaration["span"]["range"]["start"], declaration["span"]["range"]["end"]
-        );
-        if !text.contains(&range) {
-            return Err(format!("missing facet byte range {range}"));
-        }
-        if !text.contains("code:\n") {
-            return Err("missing facet sections".to_owned());
-        }
-        source_lines(text, &declaration["source"]["text"], "\t")?;
-        if let Some(edges) = declaration["edges"].as_array() {
-            if !edges.is_empty() && !text.lines().any(|line| line == "edges:") {
-                return Err("missing facet edges section".to_owned());
-            }
-            for edge in edges {
-                let heading = format!(
-                    "\t{}:",
-                    edge["direction"].as_str().ok_or("facet edge direction")?
-                );
-                if !text.lines().any(|line| line == heading) {
-                    return Err(format!("missing facet edge direction {heading:?}"));
-                }
-                token(text, &edge["kind"], "facet edge kind")?;
-                token(text, &edge["symbol"], "facet edge symbol")?;
-            }
-        }
-    }
-    if let Some(excerpt) = structured.get("excerpt") {
-        source_lines(text, &excerpt["text"], "\t")?;
-    }
-    if let Some(revision) = structured["revision"].as_str()
-        && revision.starts_with("rift://revision/tree/")
-        && text.contains(revision)
-    {
-        return Err("working tree revision in compact text".to_owned());
-    }
-    Ok(())
 }
 
 /// Checks a `flows` answer: each flow opens its numbered block counting its hops, lists its first
@@ -248,8 +171,8 @@ fn canonical_text_states(text: &str, structured: &serde_json::Value) -> Result<(
         let declarations = structured["declarations"]
             .as_array()
             .ok_or("$.declarations")?;
-        if text.lines().filter(|line| *line == "facet:").count() != declarations.len() {
-            return Err("wrong number of facets".to_owned());
+        if text.lines().filter(|line| *line == "contribution:").count() != declarations.len() {
+            return Err("wrong number of contributions".to_owned());
         }
         for declaration in declarations {
             let place = declaration
@@ -694,15 +617,15 @@ mod tests {
         let no_structured =
             CallToolResult::success(vec![ContentBlock::text("0 syntax elements\n")]);
         let no_content = CallToolResult::success(Vec::new());
-        assert!(text_states(FACETS_TOOL, &no_structured).is_err());
-        assert!(text_states(FACETS_TOOL, &no_content).is_err());
+        assert!(text_states(SYMBOLS_TOOL, &no_structured).is_err());
+        assert!(text_states(SYMBOLS_TOOL, &no_content).is_err());
     }
 
     #[test]
     fn a_non_text_block_is_refused() {
         let mut result = CallToolResult::success(vec![ContentBlock::image("AAAA", "image/png")]);
         result.structured_content = Some(json!({ "kinds": [], "source": [] }));
-        assert!(text_states(FACETS_TOOL, &result).is_err());
+        assert!(text_states(SYMBOLS_TOOL, &result).is_err());
     }
 
     #[test]
@@ -717,23 +640,23 @@ mod tests {
         assert_eq!(text_states(SEARCH_TOOL, &search), Ok(()));
         assert!(text_states("other", &search).is_err());
         assert!(text_states(SYMBOLS_TOOL, &search).is_err());
-        assert!(text_states(FACETS_TOOL, &search).is_err());
+        assert!(text_states(EDGES_TOOL, &search).is_err());
         let syntax_elements = result_of(
             "rift://symbol/local/~/rust/app#beacon\nNo declaration source available.\n",
             json!({"symbols": [{
-                "fqdn": "rift://symbol/local/~/rust/app#beacon",
+                "symbol": {"fqdn": "rift://symbol/local/~/rust/app#beacon"},
                 "declarations": [],
                 "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1"
             }]}),
         );
-        assert_eq!(text_states(FACETS_TOOL, &syntax_elements), Ok(()));
+        assert_eq!(text_states(SYMBOLS_TOOL, &syntax_elements), Ok(()));
         let answer = result_of(
             ASK_TRUE,
             json!({
                 "answer": { "result": "boolean", "value": true }
             }),
         );
-        assert!(text_states(FACETS_TOOL, &answer).is_err());
+        assert!(text_states(SYMBOLS_TOOL, &answer).is_err());
         assert_eq!(text_states(SEARCH_TOOL, &answer), Ok(()));
     }
 

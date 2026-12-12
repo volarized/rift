@@ -393,9 +393,12 @@ fn assert_reexport_binding(
         panic!("one written alias edge: {edges:?}")
     };
     assert_eq!(&edge.to, target);
-    let facet = edge.target_facet.as_ref().expect("authored target facet");
-    assert_eq!(facet.unit, target_declaration.unit);
-    assert_eq!(facet.range, target_declaration.range);
+    let contribution = edge
+        .target_source
+        .as_ref()
+        .expect("authored target contribution");
+    assert_eq!(contribution.unit, target_declaration.unit);
+    assert_eq!(contribution.range, target_declaration.range);
 }
 
 #[test]

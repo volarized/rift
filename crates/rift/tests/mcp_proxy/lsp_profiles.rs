@@ -146,7 +146,7 @@ async fn symbol_read(
     assert_eq!(declarations.len(), 1, "{answer}");
     let syntax_elements = proxied_call(
         client,
-        "facets",
+        "symbols",
         &json!({"fqdn":id, "revision":answer["revision"]}),
     )
     .await?;
@@ -235,7 +235,7 @@ async fn caller_read(
     let rows = query::rows(&answer)?;
     assert_eq!(rows.len(), 1, "{answer}");
     let caller = query::iri(&rows[0], "symbol")?;
-    let syntax_elements = proxied_call(client, "facets", &json!({"fqdn":caller})).await?;
+    let syntax_elements = proxied_call(client, "symbols", &json!({"fqdn":caller})).await?;
     assert_eq!(
         syntax_elements["declarations"][0]["source"]["text"],
         "pub fn caller() -> u32 {\n    beacon()\n}",

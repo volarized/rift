@@ -2047,7 +2047,7 @@ async fn declaration_requests(fixture: &global_api::GlobalFixture) -> Vec<Value>
         .await
         .into_iter()
         .filter(|request| {
-            request.uri.ends_with("/facets")
+            request.uri.ends_with("/sources")
                 && request
                     .body
                     .as_ref()
@@ -2170,14 +2170,14 @@ async fn search_traversal_outgoing_names_a_standard_library_callee_by_its_global
         .requests()
         .await
         .into_iter()
-        .filter(|request| request.uri.ends_with("/facets"))
+        .filter(|request| request.uri.ends_with("/sources"))
         .filter_map(|request| request.body)
         .filter(|body| body["fqdn"] == json!(runtime_id))
         .collect();
     assert_eq!(
         stub_requests.len(),
         1,
-        "one stub facets read: {stub_requests:?}"
+        "one stub contributions read: {stub_requests:?}"
     );
     assert!(stub_requests[0]["revision"].is_string());
 

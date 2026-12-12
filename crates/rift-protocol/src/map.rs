@@ -74,7 +74,7 @@ pub struct WorkspaceMap {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 20))]
     pub hubs: Vec<MapHub>,
-    /// Symbols carrying the `entrypoint` facet, in identity order. Absent when empty.
+    /// Symbols carrying the `entrypoint` contribution, in identity order. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 50))]
     pub entry_points: Vec<SymbolFqdn>,

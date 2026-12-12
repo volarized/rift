@@ -3400,11 +3400,11 @@ struct SymbolDeclarations {
     /// whose package is known. Their language stays complete for the other packages.
     incomplete_packages: BTreeMap<String, BTreeSet<String>>,
     canonical: BTreeMap<SymbolFqdn, Vec<(ProjectPath, usize)>>,
-    facet_order: BTreeMap<SymbolFqdn, Vec<usize>>,
+    contribution_order: BTreeMap<SymbolFqdn, Vec<usize>>,
     provider: BTreeMap<String, Vec<(ProjectPath, usize)>>,
     objects: BTreeMap<SymbolFqdn, usize>,
     assembled: BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>>,
-    facts: BTreeMap<(ProjectPath, usize), rift_protocol::symbol_read::SymbolFacet>,
+    facts: BTreeMap<(ProjectPath, usize), rift_protocol::symbol_read::SymbolContribution>,
     addresses: BTreeMap<(ProjectPath, usize), SymbolFqdn>,
 }
 
@@ -5562,7 +5562,7 @@ impl WorkspaceIndex {
         self.semantics.static_usages(target)
     }
 
-    /// Resolved physical usages, including each exact target facet the resolver selected.
+    /// Resolved physical usages, including each exact target contribution the resolver selected.
     pub fn static_usage_evidence(
         &self,
         target: &rift_protocol::identity::SymbolFqdn,
@@ -5763,7 +5763,10 @@ impl WorkspaceIndex {
     pub fn exact_relative_singleton(
         &self,
         key: &SymbolFqdn,
-    ) -> Option<(ReadableSymbol, rift_protocol::symbol_read::SymbolFacet)> {
+    ) -> Option<(
+        ReadableSymbol,
+        rift_protocol::symbol_read::SymbolContribution,
+    )> {
         if self.symbol_declarations.get().is_some() {
             return None;
         }
@@ -5838,10 +5841,13 @@ impl WorkspaceIndex {
         Some((readable, declaration))
     }
 
-    /// Locates the sole admitted Rust declaration for a current facets page.
+    /// Locates the sole admitted Rust declaration for a current contributions page.
     /// The graph states establish cardinality without assembling the workspace object directory.
     #[must_use]
-    pub fn exact_rust_facet_binding(&self, key: &SymbolFqdn) -> Option<(&IndexedFile, usize)> {
+    pub fn exact_rust_contribution_binding(
+        &self,
+        key: &SymbolFqdn,
+    ) -> Option<(&IndexedFile, usize)> {
         if self.symbol_declarations.get().is_some() {
             return None;
         }
@@ -6013,11 +6019,11 @@ impl WorkspaceIndex {
         self.symbol_matches_page(identity, offset, limit, false)
     }
 
-    /// Returns one page of a symbol's facets in source unit and byte range order.
+    /// Returns one page of a symbol's contributions in source unit and byte range order.
     ///
     /// # Errors
     /// Returns the existing result-limit refusal or failed symbol assembly.
-    pub fn facets_by_identity_page(
+    pub fn contributions_by_identity_page(
         &self,
         identity: &SymbolFqdn,
         offset: usize,
@@ -6087,7 +6093,7 @@ impl WorkspaceIndex {
         provider: &str,
         assembled: &ReadableSymbol,
         starts: &[usize],
-    ) -> Result<rift_protocol::symbol_read::SymbolFacet, RiftError> {
+    ) -> Result<rift_protocol::symbol_read::SymbolContribution, RiftError> {
         let missing = || {
             errors::index::workspace_provider()
                 .path(std::path::Path::new(matched.file.path().as_str()))
@@ -6100,7 +6106,7 @@ impl WorkspaceIndex {
         let supplied = contribution.facts().ok_or_else(&missing)?;
         let binding = contribution.source().ok_or_else(&missing)?;
         let combined = assembled.facts();
-        Ok(rift_protocol::symbol_read::SymbolFacet {
+        Ok(rift_protocol::symbol_read::SymbolContribution {
             origin: AssembledSymbol::wire_origin(contribution.origin()),
             path: Some(rift_protocol::read::ProjectPath(
                 matched.file.path().as_str().to_owned(),
@@ -6138,7 +6144,7 @@ impl WorkspaceIndex {
         identity: &SymbolFqdn,
         offset: usize,
         limit: usize,
-    ) -> Result<(Vec<rift_protocol::symbol_read::SymbolFacet>, usize), RiftError> {
+    ) -> Result<(Vec<rift_protocol::symbol_read::SymbolContribution>, usize), RiftError> {
         self.validate_result_limit(limit)?;
         let declarations = self
             .symbol_declarations
@@ -6326,10 +6332,12 @@ impl WorkspaceIndex {
                     declarations
                         .facts
                         .get(&bindings[position])
-                        .and_then(rift_protocol::symbol_read::SymbolFacet::span)
+                        .and_then(rift_protocol::symbol_read::SymbolContribution::span)
                 });
                 if order.iter().copied().ne(0..bindings.len()) {
-                    declarations.facet_order.insert(identity.clone(), order);
+                    declarations
+                        .contribution_order
+                        .insert(identity.clone(), order);
                 }
             }
             for binding in bindings {
@@ -9970,7 +9978,7 @@ mod tests {
     }
 
     fn assert_original_binding_facts(
-        binding: &rift_protocol::symbol_read::SymbolFacet,
+        binding: &rift_protocol::symbol_read::SymbolContribution,
         expected: SymbolMatch<'_>,
         object: &ReadableSymbol,
     ) {
@@ -10007,7 +10015,7 @@ mod tests {
     }
 
     #[test]
-    fn admitted_rust_facet_binding_matches_the_full_declaration_directory() {
+    fn admitted_rust_contribution_binding_matches_the_full_declaration_directory() {
         let fixture = tempfile::tempdir().expect("workspace");
         let root = fixture.path();
         fs::write(
@@ -10028,9 +10036,9 @@ mod tests {
         )
         .expect("duplicate identity");
         let (file, selected) = index
-            .exact_rust_facet_binding(&caller)
+            .exact_rust_contribution_binding(&caller)
             .expect("admitted binding");
-        assert!(index.exact_rust_facet_binding(&duplicate).is_none());
+        assert!(index.exact_rust_contribution_binding(&duplicate).is_none());
         assert!(!index.edges().outgoing(&caller).is_empty());
         let held = index
             .file_declarations_established(file.path())
@@ -10086,11 +10094,11 @@ mod tests {
         let all = index
             .symbols_by_identity(identity, 10)
             .expect("all bindings");
-        let (ordered, facet_count) = index
-            .facets_by_identity_page(identity, 0, 10)
+        let (ordered, contribution_count) = index
+            .contributions_by_identity_page(identity, 0, 10)
             .expect("physical order");
         assert_eq!(all.len(), 3);
-        assert_eq!(facet_count, 3);
+        assert_eq!(contribution_count, 3);
         assert_eq!(object.facts().signatures_slice().len(), 3);
         assert_eq!(object.facts().documentation_blocks().len(), 3);
         for (offset, expected) in all.iter().enumerate() {
@@ -19759,30 +19767,32 @@ mod tests {
         }
     }
 
-    /// One facet as a test compares it: its file, name, and byte range.
-    type ComparedFacet = (ProjectPath, String, u64, u64);
+    /// One contribution as a test compares it: its file, name, and byte range.
+    type ComparedContribution = (ProjectPath, String, u64, u64);
 
-    /// The facets of every identity `index` samples.
-    fn sampled_facets(index: &WorkspaceIndex) -> Vec<(SymbolFqdn, Vec<ComparedFacet>)> {
+    /// The contributions of every identity `index` samples.
+    fn sampled_contributions(
+        index: &WorkspaceIndex,
+    ) -> Vec<(SymbolFqdn, Vec<ComparedContribution>)> {
         index
             .canonical_examples
             .iter()
             .map(|identity| {
-                let (facets, _) = index
-                    .facets_by_identity_page(identity, 0, 16)
-                    .expect("facets of a sampled identity");
-                let facets = facets
+                let (contributions, _) = index
+                    .contributions_by_identity_page(identity, 0, 16)
+                    .expect("contributions of a sampled identity");
+                let contributions = contributions
                     .iter()
-                    .map(|facet| {
+                    .map(|contribution| {
                         (
-                            facet.file.path().clone(),
-                            facet.symbol.name.clone(),
-                            facet.symbol.range.start,
-                            facet.symbol.range.end,
+                            contribution.file.path().clone(),
+                            contribution.symbol.name.clone(),
+                            contribution.symbol.range.start,
+                            contribution.symbol.range.end,
                         )
                     })
                     .collect();
-                (identity.clone(), facets)
+                (identity.clone(), contributions)
             })
             .collect()
     }
@@ -19790,7 +19800,7 @@ mod tests {
     /// What one publication answers with, revisions and identity keys excluded: held
     /// bytes, declarations, edges, lexical rows, warnings, the published documentation
     /// with the blocks declarations attach and their references, sampled identities with
-    /// their facets, and the files left out.
+    /// their contributions, and the files left out.
     fn assert_publishes_as_cold(published: &WorkspaceIndex, root: &Path, case: &str) {
         let cold = indexed(root, &TextFileInclusion::default());
         assert_eq!(
@@ -19803,9 +19813,9 @@ mod tests {
             "sampled identities: {case}"
         );
         assert_eq!(
-            sampled_facets(published),
-            sampled_facets(&cold),
-            "facets: {case}"
+            sampled_contributions(published),
+            sampled_contributions(&cold),
+            "contributions: {case}"
         );
         assert_eq!(
             published.left_out.keys().collect::<Vec<_>>(),

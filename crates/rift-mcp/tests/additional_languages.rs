@@ -235,7 +235,7 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
     let symbol = "rift://symbol/local/~/javascript/beacon#open";
     let default = call_retrying_acceptance(
         &client,
-        tool_request("facets", &json!({"fqdn":symbol,"max_results":4})),
+        tool_request("symbols", &json!({"fqdn":symbol,"max_results":4})),
     )
     .await?;
     let default = default["symbols"][0].clone();
@@ -243,60 +243,50 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
     let next = call_retrying_acceptance(
         &client,
         tool_request(
-            "facets",
+            "symbols",
             &json!({"fqdn":symbol, "page":2,"max_results":4,"revision":revision}),
         ),
     )
     .await?;
     let next = next["symbols"][0].clone();
-    let spans = |value: &Value| -> TestResult<Vec<(String, u64)>> {
-        value["declarations"]
-            .as_array()
-            .ok_or("declarations")?
-            .iter()
-            .map(|facet| {
-                assert!(facet.get("declaration").is_none());
-                assert_eq!(facet["syntax"][0]["facet"], facet["span"]);
-                let unit = facet["span"]["unit"].as_str().ok_or("facet unit")?;
-                let start = facet["span"]["range"]["start"]
-                    .as_u64()
-                    .ok_or("facet start")?;
-                Ok((unit.to_owned(), start))
-            })
-            .collect()
-    };
+    let syntax = workspace_client::syntax_rows(&client, symbol, revision.as_str()).await?;
     assert_eq!(
         next["pagination"],
         json!({"page":2,"pages":2,"max_results":4,"total":6})
     );
-    let (first, second) = (spans(&default)?, spans(&next)?);
+    let (first, second) = (
+        syntax_declaration_spans(&default, &syntax)?,
+        syntax_declaration_spans(&next, &syntax)?,
+    );
     assert_eq!((first.len(), second.len()), (4, 2));
-    let facets = first.into_iter().chain(second).collect::<Vec<_>>();
+    let contributions = first.into_iter().chain(second).collect::<Vec<_>>();
     assert!(
-        facets.windows(2).all(|pair| pair[0] < pair[1]),
-        "{facets:?}"
+        contributions.windows(2).all(|pair| pair[0] < pair[1]),
+        "{contributions:?}"
     );
     assert_eq!(
-        facets.first().map(|(unit, start)| (unit.as_str(), *start)),
+        contributions
+            .first()
+            .map(|(unit, start)| (unit.as_str(), *start)),
         Some((
             "rift://source/project/index.d.ts",
             "export declare ".len() as u64
         ))
     );
     assert_eq!(
-        facets.last().map(|(unit, _)| unit.as_str()),
+        contributions.last().map(|(unit, _)| unit.as_str()),
         Some("rift://source/project/index.js")
     );
     let refused = client
         .call_tool(tool_request(
-            "facets",
+            "symbols",
             &json!({"fqdn":symbol, "page":2,"max_results":4,"revision":revision, "syntax":true}),
         ))
         .await?;
     assert_eq!(refused.is_error, Some(true), "{refused:?}");
     let refused = client
         .call_tool(tool_request(
-            "facets",
+            "symbols",
             &json!({"path":"index.js", "position":17, "page":2,"max_results":4,"revision":revision}),
         ))
         .await?;
@@ -304,4 +294,39 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
     client.cancel().await?;
     task.await?;
     Ok(())
+}
+
+fn syntax_declaration_spans(value: &Value, syntax: &[Value]) -> TestResult<Vec<(String, u64)>> {
+    value["declarations"]
+        .as_array()
+        .ok_or("declarations")?
+        .iter()
+        .map(|contribution| {
+            assert!(contribution.get("declaration").is_none());
+            let root = syntax
+                .iter()
+                .find(|row| {
+                    row["index"]["value"] == "0"
+                        && row["unit"]["value"] == contribution["source"]["span"]["unit"]
+                        && row["start"]["value"]
+                            .as_str()
+                            .and_then(|value| value.parse::<u64>().ok())
+                            == contribution["range"]["start"].as_u64()
+                })
+                .expect("each declaration retains its syntax root");
+            assert_eq!(
+                root["end"]["value"]
+                    .as_str()
+                    .and_then(|value| value.parse::<u64>().ok()),
+                contribution["range"]["end"].as_u64()
+            );
+            let unit = contribution["source"]["span"]["unit"]
+                .as_str()
+                .ok_or("contribution unit")?;
+            let start = contribution["range"]["start"]
+                .as_u64()
+                .ok_or("contribution start")?;
+            Ok((unit.to_owned(), start))
+        })
+        .collect()
 }

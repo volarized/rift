@@ -83,7 +83,7 @@ use surface_corpus::SurfaceFixture;
 use tokio::sync::Notify;
 
 /// The tools the workspace server advertises, in served order.
-const SERVED_TOOL_NAMES: [&str; 6] = ["edges", "facets", "feedback", "flows", "search", "symbols"];
+const SERVED_TOOL_NAMES: [&str; 5] = ["edges", "feedback", "flows", "search", "symbols"];
 
 #[test]
 fn proxied_engine_bound_covers_two_retry_sequences_and_election() {
@@ -335,7 +335,7 @@ async fn repository_workspace_reads(
         "{search}"
     );
     let symbol_fqdn = workspace_client::captured_seed(client, name, "lib.rs").await?;
-    let syntax_elements = proxied_call(client, "facets", &json!({"fqdn":symbol_fqdn}))
+    let syntax_elements = proxied_call(client, "symbols", &json!({"fqdn":symbol_fqdn}))
         .await
         .map_err(|error| format!("kinds: {error:?}"))?;
     assert!(
@@ -1908,7 +1908,7 @@ async fn live_proxied_read_resolves_incoming_references() -> TestResult {
     let exact = proxied_call(&client, "symbols", &json!({"fqdn":caller})).await?;
     let syntax_elements = proxied_call(
         &client,
-        "facets",
+        "symbols",
         &json!({"fqdn":caller,"revision":exact["revision"]}),
     )
     .await?;
@@ -1993,7 +1993,7 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
     assert_eq!(exact["symbol"]["fqdn"], symbol);
     let syntax_elements = proxied_call(
         &client,
-        "facets",
+        "symbols",
         &json!({"fqdn":symbol,"revision":exact["revision"]}),
     )
     .await?;

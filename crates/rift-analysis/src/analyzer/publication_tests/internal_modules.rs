@@ -2128,7 +2128,7 @@ fn repeated_typescript_bindings_keep_their_admitted_callback_scopes() {
             .declarations
             .iter()
             .find(|row| Some(&row.symbol) == object.fqdn.as_ref())
-            .expect("written binding facet");
+            .expect("written binding contribution");
         assert_eq!(
             binding.range.start,
             u64::try_from(start).expect("source offset")
@@ -2198,13 +2198,13 @@ suite(() => {
             .iter()
             .find(|(_, id)| spelled(id.as_str()).last() == Some(&expected))
             .expect("separate private binding");
-        let facets = publication
+        let contributions = publication
             .declarations
             .iter()
             .filter(|row| &row.symbol == *id)
             .collect::<Vec<_>>();
-        assert_eq!(facets.len(), 1);
-        let binding = facets[0];
+        assert_eq!(contributions.len(), 1);
+        let binding = contributions[0];
         let start = source.find(&written).expect("written binding");
         assert_eq!(
             binding.range.start,
@@ -2230,15 +2230,15 @@ suite(() => {
     let mut expected_formal_path = spelled(shadow_owner.expect("shadowing callback").as_str());
     expected_formal_path.push("marker".to_owned());
     assert_eq!(spelled(formal.1.as_str()), expected_formal_path);
-    let facets = publication
+    let contributions = publication
         .declarations
         .iter()
         .filter(|row| &row.symbol == formal.1)
         .collect::<Vec<_>>();
-    assert_eq!(facets.len(), 1);
-    assert_eq!(facets[0].source, "marker");
+    assert_eq!(contributions.len(), 1);
+    assert_eq!(contributions[0].source, "marker");
     assert_eq!(
-        facets[0].range.start,
+        contributions[0].range.start,
         u64::try_from(source.find("marker:").expect("written parameter")).expect("source offset")
     );
 }

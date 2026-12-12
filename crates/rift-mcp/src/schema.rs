@@ -73,7 +73,7 @@ const GLOBAL_EXAMPLE_SEARCH: &str = concat!(
     ":symbol ?symbol; :index ?index . ?symbol :fqdn ?id; :registry ?registry; :name ?name } } ORDER BY ?index LIMIT 5"
 );
 
-/// Replaces the examples of `search`, `symbols`, `edges`, `flows`, and `facets` with ones that read a package
+/// Replaces the examples of `search`, `symbols`, `edges`, `flows` with ones that read a package
 /// release, for a server whose `[search] default_scope` is `global`, and drops every other
 /// example that names a project: in nested input definitions and in output schemas too.
 ///
@@ -95,7 +95,7 @@ pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
                 { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
                 { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "include": ["history"] },
             ]),
-            "edges" | "facets" => json!([
+            "edges" => json!([
                 { "fqdn": GLOBAL_EXAMPLE_SYMBOL },
                 { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
             ]),
@@ -289,7 +289,7 @@ mod tests {
                 .expect("every tool lists examples");
             if !matches!(
                 served.name.as_ref(),
-                "search" | "symbols" | "edges" | "flows" | "facets"
+                "search" | "symbols" | "edges" | "flows"
             ) {
                 let kept = declared.input_schema["examples"]
                     .as_array()

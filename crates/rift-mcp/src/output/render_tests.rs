@@ -7,8 +7,8 @@ use rift_protocol::read::{
     CommitAuthor, DiagnosticContext, Documentation, DocumentationFormat, EdgeKind, ExactKind,
     Extensions, HistoryChange, HistoryCommit, HistoryEdge, Language, PackageIdentity, Pagination,
     ProjectPath, ReadWarning, RevisionId, Signature, SourceKind, SourceLocationKind, SourceUnitId,
-    Symbol, SymbolFacets, SymbolFqdn, SymbolHistory, SymbolKind, SymbolLookupHit,
-    SymbolLookupResult, SymbolOrigin, SymbolVersionKind, TextRange,
+    Symbol, SymbolFqdn, SymbolHistory, SymbolKind, SymbolLookupHit, SymbolLookupResult,
+    SymbolOrigin, SymbolSyntaxPage, SymbolVersionKind, TextRange,
 };
 use rift_protocol::revision::Revision;
 use rift_protocol::search::{
@@ -335,7 +335,7 @@ fn symbol_result(hits: Vec<SymbolLookupHit>, page: Pagination) -> SymbolLookupRe
     }
 }
 
-/// A `facets` answer whose facets carry `source`, one text per syntax element in order.
+/// One operating failure rendered by the tool boundary.
 fn error_data(code: ErrorCode, message: &str) -> ErrorData {
     ErrorData {
         code,
@@ -1655,7 +1655,7 @@ fn no_line_of_a_sample_of_each_tool_starts_with_a_space() {
     let mut texts = vec![
         rendered(&example::<SearchResult>(0)),
         rendered(&example::<SymbolLookupResult>(0)),
-        rendered(&example::<SymbolFacets>(0)),
+        rendered(&source_symbols(&example::<SymbolSyntaxPage>(0))),
         rendered(&error_data(ErrorCode::InternalError, "first")),
         rendered(&search_result(
             vec![readme_hit(), main_hit(), reload_hit()],
@@ -2805,13 +2805,14 @@ fn a_search_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
 }
 
 #[test]
-fn a_facets_read_keeps_syntax_details_in_json() {
-    let mut answer = example::<SymbolFacets>(0);
+fn a_contributions_read_keeps_syntax_details_in_json() {
+    let mut answer = example::<SymbolSyntaxPage>(0);
     answer.declarations[0].syntax[0].kind = ExactKind("a | b".to_owned());
-    let text = rendered(&answer);
+    let text = rendered(&source_symbols(&answer));
     assert!(!text.contains("a | b"), "{text}");
     assert_eq!(
-        serde_json::to_value(&answer).expect("facets JSON")["declarations"][0]["syntax"][0]["kind"],
+        serde_json::to_value(&answer).expect("contributions JSON")["declarations"][0]["syntax"][0]
+            ["kind"],
         "a | b"
     );
 }
@@ -3108,35 +3109,66 @@ fn control_characters_in_symbol_lookup_facts_are_escaped() {
     assert!(output.contains("\n\t\t\ta\\tb\n"), "{output}");
 }
 
-// Facets answers.
+fn source_symbols(page: &SymbolSyntaxPage) -> rift_protocol::mcp_symbol::SymbolsResult {
+    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolContribution, SymbolResult, SymbolsResult};
+    let mut symbol = symbol(Some(page.fqdn.as_str()), "load_config");
+    symbol.documentation.clear();
+    SymbolsResult {
+        symbols: vec![SymbolResult::Found(Box::new(FoundSymbol {
+            symbol: Box::new(symbol.clone()),
+            revision: page.revision.clone(),
+            pagination: page.pagination.clone(),
+            declarations: page
+                .declarations
+                .iter()
+                .map(|declaration| SymbolContribution {
+                    binding: rift_protocol::symbol_read::SymbolContribution {
+                        origin: symbol.origin.clone(),
+                        path: declaration.span.unit.project_path().map(ProjectPath),
+                        unit: None,
+                        range: declaration.span.range.clone(),
+                        line: 1,
+                        signature_indices: Vec::new(),
+                        type_indices: Vec::new(),
+                        documentation_indices: Vec::new(),
+                    },
+                    source: Some(declaration.source.clone()),
+                    edges: Vec::new(),
+                })
+                .collect(),
+            history: None,
+            documentation: None,
+            warnings: page.warnings.clone(),
+        }))],
+    }
+}
+
+// Symbol source answers.
 
 #[test]
-fn facets_render_declaration_location_and_source_without_an_empty_edges_heading() {
-    let answer = example::<SymbolFacets>(0);
-    let text = rendered(&answer);
+fn contributions_render_declaration_location_and_source_without_an_empty_edges_heading() {
+    let answer = example::<SymbolSyntaxPage>(0);
+    let text = rendered(&source_symbols(&answer));
     let declaration = &answer.declarations[0];
-    assert!(text.contains("facet of "), "{text}");
-    assert!(
-        text.contains("declared in src/config.rs | bytes "),
-        "{text}"
-    );
+    assert!(text.contains("contribution:"), "{text}");
+    assert!(text.contains("src/config.rs:1 | bytes "), "{text}");
     for line in declaration.source.text.lines() {
         assert!(text.contains(line), "{text}");
     }
-    assert!(text.contains("code:\n"), "{text}");
+    assert!(text.contains("source:\n"), "{text}");
     assert!(!text.contains("edges:"), "{text}");
     assert!(!text.contains("index "), "{text}");
 }
 
 /// A `symbols` answer of one symbol with one declaration listing `edges`.
 fn symbol_with_edges(
-    edges: Vec<rift_protocol::mcp_symbol::FacetEdges>,
+    edges: Vec<rift_protocol::mcp_symbol::ContributionEdges>,
 ) -> rift_protocol::mcp_symbol::SymbolsResult {
-    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolFacet, SymbolResult, SymbolsResult};
+    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolContribution, SymbolResult, SymbolsResult};
     SymbolsResult {
         symbols: vec![SymbolResult::Found(Box::new(FoundSymbol {
-            declarations: vec![SymbolFacet {
-                binding: rift_protocol::symbol_read::SymbolFacet {
+            declarations: vec![SymbolContribution {
+                binding: rift_protocol::symbol_read::SymbolContribution {
                     origin: symbol(Some(A_ID), "A").origin,
                     path: Some(project_path("src/config.rs")),
                     unit: None,
@@ -3162,14 +3194,14 @@ fn symbol_with_edges(
 #[test]
 fn every_answer_lays_out_edges_alike_with_the_details_it_has() {
     use rift_protocol::mcp_edges::{EdgesResult, SymbolEdge, SymbolEdges};
-    use rift_protocol::mcp_symbol::{FacetEdge, FacetEdges};
+    use rift_protocol::mcp_symbol::{ContributionEdge, ContributionEdges};
     use rift_protocol::read::TraversalDirection;
     let module = "rift://symbol/local/~/rust/app/config";
     let parse = "rift://symbol/local/~/rust/app/config#parse_config";
     let read = "rift://symbol/stdlib/rust/~/rust/std/fs#read_to_string";
     let fqdn = |symbol: &str| SymbolFqdn::parse(symbol).expect("canonical symbol FQDN");
 
-    // Without details: the facets and edges answers list each direction uncounted and unplaced.
+    // Without details: the contributions and edges answers list each direction uncounted and unplaced.
     let edge = |direction, kind: &str, symbol: &str| SymbolEdge {
         direction,
         kind: ExactKind(kind.to_owned()),
@@ -3183,17 +3215,26 @@ fn every_answer_lays_out_edges_alike_with_the_details_it_has() {
     let bare = format!(
         "\nedges:\n\tin:\n\t\tcontains | {module}\n\tout:\n\t\tcalls | {parse}\n\t\tcalls | {read}\n"
     );
-    let mut facets = rift_protocol::mcp_facets::SymbolFacets::from(example::<SymbolFacets>(0));
-    facets.declarations.truncate(1);
-    facets.declarations[0].edges.clone_from(&edges);
-    let facets_text = rendered(&facets);
-    assert_no_trailing_space(&facets_text);
-    assert!(facets_text.contains(&bare), "{facets_text}");
-    assert!(!facets_text.contains("note:"), "{facets_text}");
+    let mut contributions = EdgesResult {
+        symbols: vec![SymbolEdges::Found {
+            fqdn: example::<SymbolSyntaxPage>(0).fqdn,
+            revision: tree_revision(),
+            origin: None,
+            edges: edges.clone(),
+            warnings: Vec::new(),
+        }],
+    };
+    let contributions_text = rendered(&contributions);
+    assert_no_trailing_space(&contributions_text);
+    assert!(contributions_text.contains(&bare), "{contributions_text}");
+    assert!(
+        !contributions_text.contains("note:"),
+        "{contributions_text}"
+    );
     let edges_text = rendered(&EdgesResult {
         symbols: vec![SymbolEdges::Found {
             origin: None,
-            fqdn: facets.fqdn.clone(),
+            fqdn: example::<SymbolSyntaxPage>(0).fqdn,
             revision: tree_revision(),
             edges,
             warnings: Vec::new(),
@@ -3202,7 +3243,7 @@ fn every_answer_lays_out_edges_alike_with_the_details_it_has() {
     assert!(edges_text.contains(&bare), "{edges_text}");
 
     // With details: a symbols declaration counts each direction and places each symbol it can.
-    let placed = |kind: &str, symbol: &str, place: Option<(&str, u64)>| FacetEdge {
+    let placed = |kind: &str, symbol: &str, place: Option<(&str, u64)>| ContributionEdge {
         kind: ExactKind(kind.to_owned()),
         fqdn: fqdn(symbol),
         path: place.map(|(path, _)| project_path(path)),
@@ -3210,13 +3251,13 @@ fn every_answer_lays_out_edges_alike_with_the_details_it_has() {
         line: place.map(|(_, line)| line),
     };
     let symbols = symbol_with_edges(vec![
-        FacetEdges {
+        ContributionEdges {
             direction: TraversalDirection::In,
             total: 1,
             shown: 1,
             edges: vec![placed("contains", module, Some(("src/lib.rs", 1)))],
         },
-        FacetEdges {
+        ContributionEdges {
             direction: TraversalDirection::Out,
             total: 6,
             shown: 2,
@@ -3239,8 +3280,10 @@ fn every_answer_lays_out_edges_alike_with_the_details_it_has() {
         "{symbols_text}"
     );
 
-    facets.declarations[0].edges.clear();
-    let empty = rendered(&facets);
+    if let SymbolEdges::Found { edges, .. } = &mut contributions.symbols[0] {
+        edges.clear();
+    }
+    let empty = rendered(&contributions);
     assert!(
         !empty.contains("edges:") && !empty.contains("in:"),
         "{empty}"
@@ -3248,12 +3291,12 @@ fn every_answer_lays_out_edges_alike_with_the_details_it_has() {
 }
 
 #[test]
-fn facets_render_empty_declarations_and_continuation() {
-    let mut answer = example::<SymbolFacets>(0);
+fn contributions_render_empty_declarations_and_continuation() {
+    let mut answer = example::<SymbolSyntaxPage>(0);
     answer.declarations.clear();
     answer.pagination = Pagination::new(2, 10, 20);
-    let text = rendered(&answer);
-    assert!(text.contains("No declaration source available."));
+    let text = rendered(&source_symbols(&answer));
+    assert!(!text.contains("source:"));
     assert!(text.contains("page 2/2, total 20 results"));
 }
 
@@ -3443,7 +3486,7 @@ fn diagnostics_follow_the_message_and_the_limit_one_compiler_style_line_each() {
 
 #[test]
 fn identities_are_written_whole_and_hashes_are_cut() {
-    let symbol_fqdn = "rift://symbol/local/~/rust/rift_server/read#ReadService/facets";
+    let symbol_fqdn = "rift://symbol/local/~/rust/rift_server/read#ReadService/read_source";
     let unit = "rift://source/project/packages/@scope/name/package.json";
     let mut hit = search_hit(symbol_target(Some(symbol_fqdn), "ReadService"));
     hit.unit = Some(source_unit(unit));
@@ -3461,15 +3504,15 @@ fn identities_are_written_whole_and_hashes_are_cut() {
         symbols.lines().any(|line| line == entry(symbol_fqdn)),
         "{symbols}"
     );
-    let mut answer = example::<SymbolFacets>(0);
+    let mut answer = example::<SymbolSyntaxPage>(0);
     answer.fqdn = SymbolFqdn::parse(symbol_fqdn).expect("canonical symbol FQDN");
-    let facets = rendered(&answer);
+    let contributions = rendered(&source_symbols(&answer));
     assert!(
-        facets
+        contributions
             .lines()
             .next()
             .is_some_and(|title| title.ends_with(symbol_fqdn)),
-        "{facets}"
+        "{contributions}"
     );
     let mut commit = commit_hit();
     commit.revision = RevisionId("main^2".to_owned());
@@ -3503,7 +3546,8 @@ fn an_answer_over_the_byte_limit_yields_no_text() {
 fn the_compact_text_of_every_authored_example_is_shorter_in_bytes_than_its_json_text() {
     assert_text_shorter_than_json::<SearchResult>();
     assert_text_shorter_than_json::<SymbolLookupResult>();
-    assert_text_shorter_than_json::<SymbolFacets>();
+    let answer = source_symbols(&example::<SymbolSyntaxPage>(0));
+    assert!(rendered(&answer).len() < serde_json::to_string(&answer).expect("source answer").len());
 }
 
 // StatsAlloc is used only by this ignored measurement; run it alone in a release build.
@@ -3563,10 +3607,12 @@ fn measure_allocations<T>(answer_name: &'static str)
 where
     T: Render + Serialize + DeserializeOwned + JsonSchema + Clone,
 {
+    measure_answers(answer_name, examples_of::<T>());
+}
+
+fn measure_answers<T: Render + Serialize + Clone>(answer_name: &'static str, answers: Vec<T>) {
     use rmcp::handler::server::tool::IntoCallToolResult as _;
     use rmcp::model::CallToolResponse;
-
-    let answers = examples_of::<T>();
     let mut samples = Vec::with_capacity(answers.len() * 4);
     for (index, answer) in answers.into_iter().enumerate() {
         let example = u64::try_from(index).expect("example index fits u64");
@@ -3670,7 +3716,10 @@ fn output_allocation_cost() {
 
     measure_allocations::<SearchResult>("search");
     measure_allocations::<SymbolLookupResult>("symbols");
-    measure_allocations::<SymbolFacets>("facets");
+    measure_answers(
+        "symbols_sources",
+        vec![source_symbols(&example::<SymbolSyntaxPage>(0))],
+    );
 }
 
 #[test]
@@ -3692,7 +3741,7 @@ fn canonical_symbol_render_keeps_source_less_object_without_physical_bindings() 
 
 #[test]
 fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation() {
-    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolFacet, SymbolResult};
+    use rift_protocol::mcp_symbol::{FoundSymbol, SymbolContribution, SymbolResult};
     use rift_protocol::read::{SourceExcerpt, SourceUnitSpan};
     let id = "rift://symbol/local/~/rust/app/a#A";
     let mut logical = symbol(Some(id), "A");
@@ -3703,8 +3752,8 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
     let source = "// original\nstruct A;";
     let span = range(0, source.len() as u64);
     let answer = SymbolResult::Found(Box::new(FoundSymbol {
-        declarations: vec![SymbolFacet {
-            binding: rift_protocol::symbol_read::SymbolFacet {
+        declarations: vec![SymbolContribution {
+            binding: rift_protocol::symbol_read::SymbolContribution {
                 origin: logical.origin.clone(),
                 path: Some(project_path("a.rs")),
                 unit: None,
@@ -3733,7 +3782,7 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
     assert_eq!(
         rendered(&answer),
         format!(
-            "{id}\npage 2/2, total 2 results\nfacet:\n\ta.rs:1 | bytes 0..{}\n\tsource:\n\t\t// original\n\t\tstruct A;\n\tdoc:\n\t\tA declaration.\n",
+            "{id}\npage 2/2, total 2 results\ncontribution:\n\ta.rs:1 | bytes 0..{}\n\tsource:\n\t\t// original\n\t\tstruct A;\n\tdoc:\n\t\tA declaration.\n",
             source.len()
         )
     );
@@ -3768,16 +3817,17 @@ fn assert_text_carries_each_json_edge(
 }
 
 #[test]
-fn symbols_render_each_facet_edge_direction_with_shown_and_total() {
+fn symbols_render_each_contribution_edge_direction_with_shown_and_total() {
     use rift_protocol::mcp_symbol::{
-        FacetEdge, FacetEdges, FoundSymbol, SymbolFacet, SymbolResult, SymbolsResult,
+        ContributionEdge, ContributionEdges, FoundSymbol, SymbolContribution, SymbolResult,
+        SymbolsResult,
     };
     use rift_protocol::read::TraversalDirection;
     let id = "rift://symbol/local/~/rust/example_project/config#load_config";
     let main = "rift://symbol/local/~/rust/example_project#main";
     let init = "rift://symbol/local/~/rust/example_project#init";
     let parse = "rift://symbol/local/~/rust/example_project/config#parse_config";
-    let edge = |fqdn: &str, path: &str, line| FacetEdge {
+    let edge = |fqdn: &str, path: &str, line| ContributionEdge {
         kind: ExactKind("calls".to_owned()),
         fqdn: SymbolFqdn::parse(fqdn).expect("canonical symbol FQDN"),
         path: Some(project_path(path)),
@@ -3789,8 +3839,8 @@ fn symbols_render_each_facet_edge_direction_with_shown_and_total() {
         format: DocumentationFormat::Plain,
         text: "Loads the workspace configuration from `rift.toml`.".to_owned(),
     });
-    let facet = |edges| SymbolFacet {
-        binding: rift_protocol::symbol_read::SymbolFacet {
+    let contribution = |edges| SymbolContribution {
+        binding: rift_protocol::symbol_read::SymbolContribution {
             origin: logical.origin.clone(),
             path: Some(project_path("src/config.rs")),
             unit: None,
@@ -3805,7 +3855,7 @@ fn symbols_render_each_facet_edge_direction_with_shown_and_total() {
     };
     let found = |edges| {
         SymbolResult::Found(Box::new(FoundSymbol {
-            declarations: vec![facet(edges)],
+            declarations: vec![contribution(edges)],
             symbol: Box::new(logical.clone()),
             revision: tree_revision(),
             pagination: Pagination::new(1, 10, 1),
@@ -3816,13 +3866,13 @@ fn symbols_render_each_facet_edge_direction_with_shown_and_total() {
     };
     let answer = SymbolsResult {
         symbols: vec![found(vec![
-            FacetEdges {
+            ContributionEdges {
                 direction: TraversalDirection::In,
                 total: 5,
                 shown: 2,
                 edges: vec![edge(main, "src/main.rs", 18), edge(init, "src/lib.rs", 32)],
             },
-            FacetEdges {
+            ContributionEdges {
                 direction: TraversalDirection::Out,
                 total: 1,
                 shown: 1,
@@ -3834,7 +3884,7 @@ fn symbols_render_each_facet_edge_direction_with_shown_and_total() {
     assert_eq!(
         text,
         format!(
-            "{id}\nfacet:\n\tsrc/config.rs:11 | bytes 218..361\n\tdoc:\n\t\tLoads the workspace configuration from `rift.toml`.\n\
+            "{id}\ncontribution:\n\tsrc/config.rs:11 | bytes 218..361\n\tdoc:\n\t\tLoads the workspace configuration from `rift.toml`.\n\
              \tin: 2/5\n\t\tcalls | {main} | src/main.rs:18\n\t\tcalls | {init} | src/lib.rs:32\n\
              \tout: 1/1\n\t\tcalls | {parse} | src/config.rs:24\n\
              \nnote: to show more edges, use search or edges tool.\n"
@@ -3844,7 +3894,7 @@ fn symbols_render_each_facet_edge_direction_with_shown_and_total() {
     assert_text_carries_each_json_edge(&text, &answer);
 
     let complete = SymbolsResult {
-        symbols: vec![found(vec![FacetEdges {
+        symbols: vec![found(vec![ContributionEdges {
             direction: TraversalDirection::Out,
             total: 1,
             shown: 1,

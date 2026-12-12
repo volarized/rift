@@ -75,7 +75,7 @@ pub enum DeclarationPositionResult {
         revision: Revision,
         /// The exact source span of the declaration established at this position.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_facet: Option<Box<SourceUnitSpan>>,
+        target_source: Option<Box<SourceUnitSpan>>,
         /// The origin selected for the logical declaration's package release.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<ReleaseOrigin>,
@@ -178,7 +178,7 @@ impl FindDeclarationsResult {
                             kind,
                             revision,
                             origin,
-                            target_facet,
+                            target_source,
                             ..
                         } => {
                             let package_origin = if id.namespace().is_package() {
@@ -191,7 +191,7 @@ impl FindDeclarationsResult {
                             revision.answers_for_symbol(id)
                                 && crate::edge_projection::valid_target_evidence(
                                     id,
-                                    target_facet.as_deref(),
+                                    target_source.as_deref(),
                                     None,
                                 )
                                 && package_origin

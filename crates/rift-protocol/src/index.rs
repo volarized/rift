@@ -164,9 +164,9 @@ pub struct PackageOccurrence {
     /// The occurrence's byte range inside its unit. It resolves to a syntax element of the
     /// unit.
     pub range: TextRange,
-    /// The exact target facet established by the resolver.
+    /// The exact target contribution established by the resolver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_facet: Option<crate::read::SourceUnitSpan>,
+    pub target_source: Option<crate::read::SourceUnitSpan>,
     /// The package or runtime release selected for the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_revision: Option<crate::revision::Revision>,

@@ -46,6 +46,13 @@ def write_client(destination: Path) -> None:
     # emits a struct constructor for it. Rust owns the fields and admission;
     # the published contract retains its complete condition unchanged.
     request.pop("anyOf", None)
+    address = document["components"]["schemas"]["SourceAddress"]
+    if address.get("type") != "string" or "oneOf" not in address:
+        fail("source address must retain its shared string schema")
+    # oas3-gen 0.28 emits an enum<Value> for namespace-specific string conditions,
+    # then applies string-length validation to that enum. The protocol codec owns
+    # admission; retain every condition in the published contract.
+    address.pop("oneOf")
     with tempfile.TemporaryDirectory() as directory:
         source_contract = Path(directory) / "global-api.openapi.json"
         source_contract.write_text(json.dumps(document), encoding="utf-8")

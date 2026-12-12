@@ -102,7 +102,7 @@ requests as soon as the file is accepted.
 
 Initial source preparation runs in the background. A local read can return prepared files. The
 server logs [`local_index_preparing`](/docs/mcp#reads) independently of lexical readiness. A
-`facets` read refuses while source preparation is incomplete.
+syntax query refuses while source preparation is incomplete.
 
 Three additional keys bound background validation and repository serving:
 
@@ -909,7 +909,7 @@ one connection and replaces a saved one with the same name.
 
 To read a linked Git worktree through the same connection, register its checkout directory under
 its own name. For example, `rift mcp --project review=../web-review` serves the linked checkout under
-`local@review`. A `facets` read takes a symbol whose identity names `local@review`.
+`local@review`. A syntax query takes a symbol whose identity names `local@review`.
 `revision` selects a commit in its repository when the read needs committed source.
 
 <VersionBadge version="v0.0.72" />
@@ -1122,7 +1122,7 @@ cpu_share = 0.25
 ```
 
 `enabled = false` turns the history provider off: the server refuses a revision-addressed read -
-a git `revision` on [`symbols`](/docs/mcp#tool-symbols) or `facets`, or a git revision selected by `SERVICE :search` - a
+a git `revision` on [`symbols`](/docs/mcp#tool-symbols) or a syntax query, or a git revision selected by `SERVICE :search` - a
 [change comparison](/docs/mcp#search-change), and a [commit search](/docs/mcp#search-commits)
 with `capability_unavailable`. A workspace without version control cannot serve those reads
 whatever this table says.
@@ -1322,7 +1322,7 @@ default_scope = "global"
 - the server refuses `global` and `all` beside `:rev`, `:change`, and a
   [commit search](/docs/mcp#search-commits), so under either value such a
   service selects `:scope "local"` itself
-- under `global`, `tools/list` serves `search`, `symbols`, `facets`, `edges`, and `flows`
+- under `global`, `tools/list` serves `search`, `symbols`, `edges`, and `flows`
   examples that read a crates.io release in place of the project examples
 
 <VersionBadge version="v0.0.46" />

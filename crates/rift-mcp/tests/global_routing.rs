@@ -71,13 +71,13 @@ async fn call_tool(
     let structured = result
         .structured_content
         .ok_or_else(|| format!("{name} must return structured content"))?;
-    if matches!(name, "symbols" | "facets") {
+    if matches!(name, "symbols") {
         return single_symbol(&structured);
     }
     Ok(structured)
 }
 
-/// The one entry a `symbols` or `facets` answer for one requested symbol holds.
+/// The one entry a `symbols` answer for one requested symbol holds.
 fn single_symbol(answer: &Value) -> TestResult<Value> {
     let Some([entry]) = answer["symbols"].as_array().map(Vec::as_slice) else {
         return Err(format!("one requested id answers one entry: {answer:#}").into());
@@ -219,8 +219,8 @@ async fn request_deadline_bounds_global_resolution() -> TestResult {
 const READ_DELAY: Duration = Duration::from_secs(10);
 
 /// A package read the request deadline cuts short discards the remote lane: symbol and full-text `search` each answer the project hits alone, with the timeout warning, well before
-/// the held page would have arrived, `facets` of a package symbol, which has no project
-/// answer, refuses as temporarily unavailable, and `facets` of a list answers each failed
+/// the held page would have arrived, `symbols` of a package symbol, which has no project
+/// answer, refuses as temporarily unavailable, and `symbols` of a list answers each failed
 /// symbol as unavailable.
 #[tokio::test]
 async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
@@ -273,7 +273,7 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
     let symbol = global_api::collected_identity(SymbolFixture::Valid, "beacon");
     let refused = failed_call(
         client
-            .call_tool(tool_request("facets", &json!({"fqdn": symbol})))
+            .call_tool(tool_request("symbols", &json!({"fqdn": symbol})))
             .await,
     )?;
     let elapsed = started.elapsed();
@@ -292,7 +292,7 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
     let started = tokio::time::Instant::now();
     let listed = workspace_client::call_retrying_acceptance(
         &client,
-        tool_request("facets", &json!({"fqdn": [symbol, other]})),
+        tool_request("symbols", &json!({"fqdn": [symbol, other]})),
     )
     .await?;
     assert!(
@@ -448,7 +448,7 @@ async fn outgoing_walk_past_a_held_global_answer(hold: Hold) -> TestResult {
         json!({"code": "global_api_unavailable", "failure_class": "timeout"}),
         "{answer:#}"
     );
-    let held_route = if runtime { "/facets" } else { "/context" };
+    let held_route = if runtime { "/sources" } else { "/context" };
     let requests = fixture.requests().await;
     assert!(
         requests
@@ -804,7 +804,7 @@ async fn successful_search_uses_remote_phases_without_local_request_fields() -> 
     Ok(())
 }
 
-/// A package `symbols` or `facets` read naming no revision reads the release the
+/// A package `symbols` read naming no revision reads the release the
 /// workspace's dependencies pin, and its answer reports that release.
 #[tokio::test]
 async fn a_package_symbol_read_names_the_release_the_workspace_pins() -> TestResult {
@@ -830,19 +830,41 @@ async fn a_package_symbol_read_names_the_release_the_workspace_pins() -> TestRes
     );
     assert!(read["documentation"].is_object(), "{read:#}");
     assert!(read.get("edges").is_none(), "{read:#}");
-    let syntax_elements = call_tool(&client, "facets", json!({"fqdn": id})).await?;
-    assert_eq!(syntax_elements["revision"], release, "{syntax_elements:#}");
-    for endpoint in ["/v1/symbols", "/v1/facets"] {
+    let syntax_elements = workspace_client::syntax_rows(&client, &id, Some(release)).await?;
+    assert!(!syntax_elements.is_empty());
+    for endpoint in ["/v1/symbols", "/v1/sources"] {
         let asked = fixture
             .requests()
             .await
             .into_iter()
             .filter(|request| request.uri.ends_with(endpoint))
             .filter_map(|request| request.body)
-            .map(|body| body["revision"].clone())
+            .map(|body| {
+                if endpoint == "/v1/sources" {
+                    json!(
+                        body["uri"]
+                            .as_str()
+                            .and_then(|uri| rift_protocol::identity::SourceAddress::parse(uri).ok())
+                            .and_then(|uri| uri.selector("revision").map(str::to_owned))
+                    )
+                } else {
+                    body["revision"].clone()
+                }
+            })
             .collect::<Vec<_>>();
-        let expected = if endpoint == "/v1/symbols" { 1 } else { 2 };
-        assert_eq!(asked, vec![json!(release); expected], "{endpoint}");
+        let expected = 2;
+        assert_eq!(
+            asked,
+            vec![
+                json!(if endpoint == "/v1/sources" {
+                    "1.0.0"
+                } else {
+                    release
+                });
+                expected
+            ],
+            "{endpoint}"
+        );
     }
     drop(directory);
     client.cancel().await?;
@@ -1089,7 +1111,7 @@ async fn a_refused_release_keeps_other_symbols_and_edges_in_list_order() -> Test
         .filter_map(|request| request.body)
         .map(|body| body["fqdn"].clone())
         .collect::<Vec<_>>();
-    // The `symbols` read places the symbol its facet's edge lists, `helper`, in one more read.
+    // The `symbols` read places the symbol its contribution's edge lists, `helper`, in one more read.
     assert_eq!(
         exact,
         [
@@ -1137,7 +1159,7 @@ async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
     assert!(
         !requests
             .iter()
-            .any(|request| request.uri.ends_with("/v1/facets"))
+            .any(|request| request.uri.ends_with("/v1/sources"))
     );
     assert!(
         !requests
@@ -1197,7 +1219,8 @@ async fn a_package_history_query_reads_release_edges() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_package_facets_list_keeps_read_entries_beside_an_unavailable_symbol() -> TestResult {
+async fn a_package_contributions_list_keeps_read_entries_beside_an_unavailable_symbol() -> TestResult
+{
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
@@ -1207,17 +1230,20 @@ async fn a_package_facets_list_keeps_read_entries_beside_an_unavailable_symbol()
     let ids = ["helper_beacon", "absent", "beacon"]
         .map(|name| global_api::collected_identity(SymbolFixture::Valid, name));
     let answer =
-        call_retrying_acceptance(&client, tool_request("facets", &json!({"fqdn": ids}))).await?;
+        call_retrying_acceptance(&client, tool_request("symbols", &json!({"fqdn": ids}))).await?;
     let Some([first, missing, last]) = answer["symbols"].as_array().map(Vec::as_slice) else {
         return Err(format!("one entry per symbol: {answer:#}").into());
     };
-    assert_eq!(first["fqdn"], json!(ids[0]));
+    assert_eq!(first["symbol"]["fqdn"], json!(ids[0]));
     assert_eq!(
         first["declarations"][0]["source"]["text"],
         "pub fn helper_beacon() {}"
     );
-    assert_eq!(missing, &json!({"fqdn": ids[1], "reason": "read_failed"}));
-    assert_eq!(last["fqdn"], json!(ids[2]));
+    assert_eq!(
+        missing,
+        &json!({"symbol_not_found": {"fqdn": ids[1], "message": format!("Symbol {} not found.", ids[1]), "alternatives": []}, "revision": "rift://revision/cargo/demo@1.0.0"})
+    );
+    assert_eq!(last["symbol"]["fqdn"], json!(ids[2]));
     assert_eq!(
         last["declarations"][0]["source"]["text"],
         "pub fn beacon() {}"
@@ -1226,7 +1252,7 @@ async fn a_package_facets_list_keeps_read_entries_beside_an_unavailable_symbol()
         .requests()
         .await
         .into_iter()
-        .filter(|request| request.uri.ends_with("/v1/facets"))
+        .filter(|request| request.uri.ends_with("/v1/symbols"))
         .filter_map(|request| request.body)
         .collect::<Vec<_>>();
     let [request] = requests.as_slice() else {
@@ -1239,7 +1265,7 @@ async fn a_package_facets_list_keeps_read_entries_beside_an_unavailable_symbol()
     Ok(())
 }
 
-/// Package and project facets use the same shape. Their syntax elements share declaration
+/// Package and project contributions use the same shape. Their syntax elements share declaration
 /// ordinals, indexes, kinds, and source, and differ in the unit and offsets that locate them.
 #[tokio::test]
 async fn package_symbol_syntax_elements_come_from_the_global_api_in_the_project_shape() -> TestResult
@@ -1253,7 +1279,7 @@ async fn package_symbol_syntax_elements_come_from_the_global_api_in_the_project_
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (directory, client, server_task) = workspace.served;
     let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    let package = call_tool(&client, "facets", json!({"fqdn": id})).await?;
+    let package = call_tool(&client, "symbols", json!({"fqdn": id})).await?;
     let found = search_symbols(
         &client,
         json!({"query": "beacon", "scope": "local", "target": "symbol"}),
@@ -1267,10 +1293,14 @@ async fn package_symbol_syntax_elements_come_from_the_global_api_in_the_project_
         .and_then(|hit| hit["hit"]["symbol"]["fqdn"].as_str())
         .ok_or("the project declares beacon")?;
     let local_request = json!({"fqdn": local_id});
-    let local = call_tool(&client, "facets", local_request).await?;
+    let _local = call_tool(&client, "symbols", local_request).await?;
 
-    assert_matching_facet_syntax(&package, &local)?;
-    assert_eq!(package["fqdn"], json!(id), "{package:#}");
+    let package_syntax =
+        workspace_client::syntax_rows(&client, &id, Some("rift://revision/cargo/demo@1.0.0"))
+            .await?;
+    let local_syntax = workspace_client::syntax_rows(&client, local_id, None).await?;
+    assert_matching_source_syntax(&package_syntax, &local_syntax);
+    assert_eq!(package["symbol"]["fqdn"], json!(id), "{package:#}");
     assert_eq!(
         package["declarations"][0]["source"]["text"], "pub fn beacon() {}",
         "{package:#}"
@@ -1278,7 +1308,7 @@ async fn package_symbol_syntax_elements_come_from_the_global_api_in_the_project_
 
     let at_release = call_tool(
         &client,
-        "facets",
+        "symbols",
         json!({"fqdn": id, "revision": package["revision"]}),
     )
     .await?;
@@ -1287,27 +1317,20 @@ async fn package_symbol_syntax_elements_come_from_the_global_api_in_the_project_
         "{at_release:#}"
     );
     assert_eq!(
-        at_release["declarations"][0]["syntax"], package["declarations"][0]["syntax"],
+        workspace_client::syntax_rows(&client, &id, Some("rift://revision/cargo/demo@1.0.0"))
+            .await?,
+        package_syntax,
         "{at_release:#}"
     );
 
     let absent = global_api::collected_identity(SymbolFixture::Valid, "absent");
-    let refused = failed_call(
-        client
-            .call_tool(tool_request("facets", &json!({"fqdn": absent})))
-            .await,
-    )?;
-    assert_eq!(
-        refused.code,
-        ErrorCode::ResourceNotFound,
-        "{}",
-        refused.text
-    );
-    assert!(refused.message.contains(&absent), "{}", refused.text);
+    let missing = call_tool(&client, "symbols", json!({"fqdn":absent})).await?;
+    assert_eq!(missing["symbol_not_found"]["fqdn"], absent);
+    assert_eq!(missing["revision"], "rift://revision/cargo/demo@1.0.0");
     let at_revision = failed_call(
         client
             .call_tool(tool_request(
-                "facets",
+                "symbols",
                 &json!({"fqdn": id, "revision": "rift://revision/git/main"}),
             ))
             .await,
@@ -1325,45 +1348,16 @@ async fn package_symbol_syntax_elements_come_from_the_global_api_in_the_project_
 }
 
 /// Package and project declarations retain the same syntax structure and source.
-fn assert_matching_facet_syntax(package: &Value, local: &Value) -> TestResult {
-    let package_syntax_elements = package["declarations"][0]["syntax"]
-        .as_array()
-        .ok_or("package facets")?;
-    let local_syntax_elements = local["declarations"][0]["syntax"]
-        .as_array()
-        .ok_or("project facets")?;
-    assert_eq!(
-        package_syntax_elements.len(),
-        local_syntax_elements.len(),
-        "{package:#}\n{local:#}"
-    );
-    for (package_syntax_element, local_syntax_element) in
-        package_syntax_elements.iter().zip(local_syntax_elements)
-    {
-        for field in [
-            "declaration",
-            "index",
-            "parent",
-            "kind",
-            "language",
-            "source",
-            "facets",
-        ] {
-            assert_eq!(
-                package_syntax_element[field], local_syntax_element[field],
-                "{field}: {package:#}"
-            );
+fn assert_matching_source_syntax(package: &[Value], local: &[Value]) {
+    assert_eq!(package.len(), local.len(), "{package:#?}\n{local:#?}");
+    assert!(!package.is_empty());
+    for (remote, project) in package.iter().zip(local) {
+        for field in ["index", "parent", "kind", "language", "source"] {
+            assert_eq!(remote[field], project[field], "{field}: {package:#?}");
         }
-        assert_eq!(
-            package_syntax_element["unit"], COLLECTED_UNIT,
-            "{package:#}"
-        );
-        assert_eq!(
-            local_syntax_element["unit"], "rift://source/project/src/lib.rs",
-            "{local:#}"
-        );
+        assert_eq!(remote["unit"]["value"], COLLECTED_UNIT);
+        assert_eq!(project["unit"]["value"], "rift://source/project/src/lib.rs");
     }
-    Ok(())
 }
 
 /// Ordinary prose keeps the broad full-text order before the requested result limit.
@@ -2790,7 +2784,7 @@ async fn an_unadvertised_feature_answers_project_hits_with_feature_unavailable()
             "patterns",
             "documentation_search",
             "symbol_documentation",
-            "facets",
+            "symbols",
         ],
         ..FixtureOptions::default()
     })

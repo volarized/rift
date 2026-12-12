@@ -488,7 +488,7 @@ async fn capture_paged_examples(
         Some("page 2/2, total 2 results"),
         "{next}"
     );
-    assert!(lines.any(|line| line == "facet:"), "{next}");
+    assert!(lines.any(|line| line == "contribution:"), "{next}");
     for (name, example) in [
         ("multi-declaration-full", all),
         ("multi-declaration-first", first),
@@ -613,7 +613,6 @@ async fn capture_local_symbol_examples(
             json!({"fqdn": symbol, "exclude": ["source"]}),
             false,
         ),
-        ("symbol-facets", "facets", json!({"fqdn": symbol}), false),
         (
             "malformed-symbol",
             "symbols",
@@ -624,6 +623,25 @@ async fn capture_local_symbol_examples(
         let example = capture_tool(client, tool, arguments, expected_error).await?;
         queries.insert(name.to_owned(), example);
     }
+    let local = &queries["local-symbol"]["json"]["symbols"][0];
+    let span = serde_json::from_value(local["declarations"][0]["source"]["span"].clone())?;
+    let revision = serde_json::from_value(local["revision"].clone())?;
+    let uri =
+        rift_protocol::source_bytes::selected_source_address(&span, &revision, None)?.to_string();
+    let response = client
+        .read_resource(ReadResourceRequestParams::new(uri.clone()))
+        .await?;
+    let [rmcp::model::ResourceContents::TextResourceContents { text, .. }] =
+        response.contents.as_slice()
+    else {
+        return Err("source resource text".into());
+    };
+    queries.insert(
+        "source-bytes".to_owned(),
+        json!({"arguments":{"uri":uri},"text":text,"json":response}),
+    );
+    let syntax = capture_query(client, json!({"query": format!("SELECT ?index ?kind ?source {{ ?element a :SyntaxElement; :of <{symbol}>; :index ?index; :kind ?kind; :source ?source }} ORDER BY ?index")})).await?;
+    queries.insert("source-syntax".to_owned(), syntax);
     check_local_symbol_examples(&symbol, queries)?;
     capture_flows_example(client, &symbol, queries).await
 }
@@ -659,7 +677,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     let local_json = &local["json"]["symbols"][0];
     assert_eq!(local_text.lines().next(), Some(symbol), "{local}");
     assert!(
-        local_text.contains("facet:\n")
+        local_text.contains("contribution:\n")
             && local_text.contains("source:")
             && local_text.contains("doc:")
             && !local_text.lines().any(|line| line == "edges:"),
@@ -669,7 +687,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     let source = &local_json["declarations"][0]["source"];
     assert!(source.is_object(), "{local}");
     assert_eq!(
-        source, &queries["symbol-facets"]["json"]["symbols"][0]["declarations"][0]["source"],
+        source["text"], queries["source-bytes"]["json"]["contents"][0]["text"],
         "{local}"
     );
     assert_eq!(
@@ -713,27 +731,33 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         projected_json["symbol"]["documentation"], local_json["symbol"]["documentation"],
         "{projected}"
     );
-    let facets = &queries["symbol-facets"];
-    let facet = facets["text"].as_str().ok_or("facet text")?;
-    let heading = format!("facet of {symbol}");
-    assert_eq!(facet.lines().next(), Some(heading.as_str()), "{facets}");
+    let source_example = &queries["source-bytes"];
+    let text = source_example["text"].as_str().ok_or("source text")?;
+    assert_eq!(text, source["text"].as_str().ok_or("symbol source text")?);
     assert_eq!(
-        facet.lines().nth(1),
-        Some("declared in src/config.rs | bytes 218..361"),
-        "{facets}"
+        source_example["json"]["contents"].as_array().map(Vec::len),
+        Some(1)
     );
-    assert!(facet.lines().any(|line| line == "code:"), "{facets}");
+    assert_eq!(
+        source_example["json"]["contents"][0]["uri"],
+        "rift://source?namespace=local&path=src/config.rs#218-361"
+    );
+    assert!(!text.contains("code:"));
     assert!(
-        facet.contains(
-            "\nedges:\n\tin:\n\t\tcontains | rift://symbol/local/~/rust/example_project/config\n\tout:\n\t\tcalls | rift://symbol/local/~/rust/example_project/config#parse_config\n"
-        ),
-        "{facets}"
+        listing.contains("contains | rift://symbol/local/~/rust/example_project/config"),
+        "{edges_example}"
     );
-    assert!(!facet.contains("visibility_modifier"), "{facets}");
     assert!(
-        facets["json"]["symbols"][0]["declarations"][0]["syntax"].is_array(),
-        "{facets}"
+        listing.contains("calls | rift://symbol/local/~/rust/example_project/config#parse_config"),
+        "{edges_example}"
     );
+    assert!(!text.contains("visibility_modifier"), "{source_example}");
+    let syntax = queries["source-syntax"]["json"]["answer"]["bindings"]
+        .as_array()
+        .ok_or("source syntax rows")?;
+    assert!(!syntax.is_empty());
+    assert_eq!(syntax[0]["index"]["value"], "0");
+    assert_eq!(syntax[0]["source"]["value"], source["text"]);
     let invalid = &queries["malformed-symbol"];
     let invalid_text = invalid["text"].as_str().ok_or("invalid request text")?;
     assert_eq!(

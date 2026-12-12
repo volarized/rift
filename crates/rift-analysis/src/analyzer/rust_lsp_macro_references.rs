@@ -526,7 +526,7 @@ fn edge(
         _ => "reference",
     };
     StoredEdge {
-        target_facet: Some(SourceUnitSpan {
+        target_source: Some(SourceUnitSpan {
             unit: target.unit.clone(),
             range: target.range.clone(),
         }),

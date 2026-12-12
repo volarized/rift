@@ -20,7 +20,9 @@ use text::TextError;
 
 pub(crate) use failure::{ToolFailure, completed_failure};
 pub use policy::OutputPolicy;
-pub(crate) use render::{INDEXING_MESSAGE, QueryDisplay, QueryOutput};
+#[cfg(test)]
+pub(crate) use render::INDEXING_MESSAGE;
+pub(crate) use render::{QueryDisplay, QueryOutput};
 pub(crate) use warnings::{log_warnings, record_warnings};
 
 /// A typed tool answer that serves as compact text and as structured content.

@@ -1641,7 +1641,7 @@ mod tests {
             "missing_exact": [], "missing_requirements": [],
             "bounds": {
             "supported_package_managers": managers,
-                    "supported_features": ["context", "search", "symbols", "edges", "facets"],
+                    "supported_features": ["context", "search", "symbols", "edges", "sources"],
                     "analyzer_revision": "analyzer-v1",
                     "corpus_revision": "corpus-v1",
                     "required_search_fields": ["name","qualified_name","documentation","signature"],
@@ -1724,7 +1724,7 @@ mod tests {
                 let expires = endpoint_expiry.clone();
                 async move {
                     let request: Value = serde_json::from_slice(&bytes).expect("valid raw edge request");
-                    let facet = request["edges"]["kinds"][0].as_str().unwrap_or_default();
+                    let contribution = request["edges"]["kinds"][0].as_str().unwrap_or_default();
                     let seed = request["edges"]["fqdn"].as_str().unwrap_or_default();
                     let (next, number) = match seed {
                         ROOT => (A, 1_u64),
@@ -1739,7 +1739,7 @@ mod tests {
                     let mut result = json!({
                         "groups": [{"seed":seed,"complete":complete,"edges":[{
                             "id": format!("{number:08x}"),
-                            "edge":{"from":seed,"to":next,"kind":facet,"kinds":[facet],"providers": ["static"], "derivation":"resolution"}
+                            "edge":{"from":seed,"to":next,"kind":contribution,"kinds":[contribution],"providers": ["static"], "derivation":"resolution"}
                         }]}],
                         "symbols":[seed_symbol,next_symbol],
                         "sources":sources,
@@ -2169,8 +2169,8 @@ mod tests {
         let statement = format!(
             "SELECT ?source ?unit ?start ?end ?revision ?provider {{ <{ROOT}> :calls ?target . \
              ?edge a :Edge; :from <{ROOT}>; :to ?target; :provider ?provider . \
-             ?syntax_element :of ?target; :index 0; :source ?source; :facet ?facet . \
-             ?facet :of ?target; :unit ?unit; :start ?start; :end ?end; :revision ?revision }}"
+             ?syntax_element :of ?target; :index 0; :source ?source; :contribution ?contribution . \
+             ?contribution :of ?target; :unit ?unit; :start ?start; :end ?end; :revision ?revision }}"
         );
         let response = server
             .graph_query(QueryParams {
@@ -2224,28 +2224,18 @@ mod tests {
         Ok(())
     }
 
-    fn remote_facet_page(request: &Value, release: &str, unit: &str) -> Value {
-        let page_number = request["page"].as_u64().expect("page");
-        let max_results = request["max_results"].as_u64().expect("max_results");
-        let pagination = rift_protocol::read::Pagination::new(page_number, max_results, 2);
-        let declarations = (0..2)
-            .skip(pagination.offset())
-            .take(usize::try_from(max_results).expect("fixture count"))
-            .map(|position| {
-                let start = position * 13;
-                let source = "fn root() {}";
-                let span = json!({"unit":unit,"range":{"start":start,"end":start+12}});
-                json!({
-                    "span":span,"kind":"function_item",
-                    "source":{"span":span,"text":source},
-                    "syntax":[
-                        {"facet":span,"index":0,"unit":unit,"language":"rust","kind":"function_item","range":{"start":start,"end":start+12},"source":source},
-                        {"facet":span,"index":1,"unit":unit,"language":"rust","kind":"identifier","range":{"start":start+3,"end":start+7},"source":"root","parent":0}
-                    ]
-                })
-            })
-            .collect::<Vec<_>>();
-        json!({"symbols":[{"fqdn":ROOT,"revision":release,"origin":{"kind":"registry","endpoint":"crates.io"},"declarations":declarations,"pagination":pagination}]})
+    fn remote_source_page(request: &Value) -> Value {
+        let uri = rift_protocol::identity::SourceAddress::parse(
+            request["uri"].as_str().expect("source URI"),
+        )
+        .expect("selected source");
+        let unit = uri.without_range();
+        json!({"contents":[{"uri":uri,"mimeType":"text/plain","text":"fn root() {}\nfn root() {}"}],"syntax":[
+            {"index":0,"unit":unit,"language":"rust","kind":"function_item","range":{"start":0,"end":12}},
+            {"index":1,"parent":0,"unit":unit,"language":"rust","kind":"identifier","range":{"start":3,"end":7}},
+            {"index":2,"unit":unit,"language":"rust","kind":"function_item","range":{"start":13,"end":25}},
+            {"index":3,"parent":2,"unit":unit,"language":"rust","kind":"identifier","range":{"start":16,"end":20}}
+        ]})
     }
 
     #[tokio::test]
@@ -2269,21 +2259,22 @@ mod tests {
                 "package":{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}
             });
             json_response(&json!({"symbols": [{
-                "outcome":"found", "revision":RELEASE, "pagination":{"page":1,"pages":1,"max_results":1,"total":1},
+                "outcome":"found", "revision":RELEASE, "pagination":{"page":1,"pages":1,"max_results":100,"total":2},
                 "symbol":{"fqdn":ROOT,"registry":"crates.io","name":"root","language":"rust","kind":"function","origin":origin},
                 "declarations":[{"origin":origin,"unit":UNIT,"range":{"start":0,"end":12},"line":1,
+                    "signature_indices":[],"type_indices":[],"documentation_indices":[]},
+                    {"origin":origin,"unit":UNIT,"range":{"start":13,"end":25},"line":2,
                     "signature_indices":[],"type_indices":[],"documentation_indices":[]}]
             }]}))
         }))
-        .route("/rift/v1/facets", axum::routing::post(move |bytes: axum::body::Bytes| {
+        .route("/rift/v1/sources", axum::routing::post(move |bytes: axum::body::Bytes| {
             let observed = Arc::clone(&observed);
             async move {
                 let request: Value = serde_json::from_slice(&bytes).expect("exact syntax element request");
-                assert_eq!(request["fqdn"], ROOT);
-                assert_eq!(request["revision"], RELEASE);
-            assert_eq!(request["registry"], "crates.io");
+                assert_eq!(request["uri"], "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-25");
+                assert_eq!(request["include"], json!(["syntax"]));
                 observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                json_response(&remote_facet_page(&request, RELEASE, UNIT))
+                json_response(&remote_source_page(&request))
             }
         }));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -2304,8 +2295,8 @@ mod tests {
             .graph_query(QueryParams {
                 query: format!(
                     "SELECT ?i ?text ?start ?revision {{
-                        ?element :of <{ROOT}> ; :facet ?facet ; :index ?i ; :source ?text .
-                        ?facet :revision ?revision ; :start ?start ; :unit <{UNIT}> .
+                        ?element :of <{ROOT}> ; :contribution ?contribution ; :index ?i ; :source ?text .
+                        ?contribution :revision ?revision ; :start ?start ; :unit <{UNIT}> .
                     }} ORDER BY ?i ?start"
                 ),
                 language: QueryLanguage::Sparql,

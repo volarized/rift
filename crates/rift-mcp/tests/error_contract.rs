@@ -50,7 +50,7 @@ async fn served_tool_failures_are_completed_error_results() -> TestResult {
             }))?)?)?,
         ),
         ("symbols", json!({ "name": "beacon", "max_results": 0 })),
-        ("facets", json!({ "path": "missing.rs", "position": 0 })),
+        ("symbols", json!({ "path": "missing.rs", "position": 0 })),
         (
             "symbols",
             json!({ "name": "beacon", "include": {"history": true} }),
@@ -66,7 +66,7 @@ async fn served_tool_failures_are_completed_error_results() -> TestResult {
             }))?)?)?,
         ),
         (
-            "facets",
+            "symbols",
             json!({ "path": "lib.rs", "position": 0, "revision": "rift://revision/git/HEAD~1" }),
         ),
     ];

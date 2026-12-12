@@ -1074,7 +1074,7 @@ fn a_member_assigned_inside_its_own_method_keeps_the_method_as_container() {
         ]
     );
     let restored = SyntaxFacts::from_parts(text, SyntaxLimits::default(), parts(document.facts()))
-        .expect("the method, not the facet assigned inside it, holds the later declaration");
+        .expect("the method, not the contribution assigned inside it, holds the later declaration");
     assert_eq!(&restored, document.facts());
 }
 

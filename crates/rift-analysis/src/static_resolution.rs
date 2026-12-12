@@ -124,7 +124,7 @@ pub(crate) struct StaticResolution {
     pub(crate) typescript_imported_export_start: Option<usize>,
     /// First type use of a declaration merged with a namespace, after established edges.
     pub(crate) typescript_namespace_type_start: Option<usize>,
-    /// Unresolved plain type names that can have two checked declaration facets.
+    /// Unresolved plain type names that can have two checked declaration contributions.
     pub(crate) typescript_namespace_type_sites: BTreeMap<rift_core::SourceUnitId, Vec<ByteRange>>,
     /// First containment edge of a physically scoped literal declaration.
     pub(crate) literal_start: Option<usize>,
@@ -1151,10 +1151,10 @@ impl Conditions {
     }
 }
 
-/// The facet that stands for a member declared several times (D38): one declaration
+/// The contribution that stands for a member declared several times (D38): one declaration
 /// beside members assigned to its class (`on: Handler` and `this.on = ...`), or members
 /// assigned only. Any other repetition, such as overloads, stays ambiguous.
-fn member_facet<'source>(
+fn member_contribution<'source>(
     mut candidates: impl Iterator<Item = &'source SyntaxSymbol> + Clone,
 ) -> Option<&'source SyntaxSymbol> {
     let assigned =
@@ -2292,7 +2292,7 @@ impl<'source> File<'source> {
             }
             selected
         } else if language != "python" && candidates.len() != 1 {
-            member_facet(candidates)?
+            member_contribution(candidates)?
         } else {
             candidates.next()?
         };

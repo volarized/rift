@@ -1327,7 +1327,7 @@ impl<'source> Namespaces<'source> {
         })
     }
 
-    /// The declaration that contains `symbol`. The header of an implementation is a facet of
+    /// The declaration that contains `symbol`. The header of an implementation is a contribution of
     /// the type it names, so a module holding it contains it only when it declares the type.
     fn container(
         &self,

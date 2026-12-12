@@ -301,7 +301,7 @@ impl Records {
             self.declarations.push(declaration);
             if self.edges.len() < limits.edges_max() {
                 self.edges.push(StoredEdge {
-                    target_facet: None,
+                    target_source: None,
                     target_revision: None,
                     producer: None,
                     from: callback,

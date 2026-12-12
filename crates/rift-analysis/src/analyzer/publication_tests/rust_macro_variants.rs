@@ -190,26 +190,26 @@ fn assert_enum_owners(
         assert_eq!(object.kind.0, RustSymbolKind::ENUM);
         let identity = object.fqdn.as_ref().expect("enum identity");
         assert_eq!(identity.as_str(), format!("{ROOT}#{owner}"));
-        let facets = publication
+        let contributions = publication
             .declarations
             .iter()
             .filter(|row| &row.symbol == identity)
             .collect::<Vec<_>>();
         assert_eq!(
-            facets.len(),
+            contributions.len(),
             if implementations { 2 } else { 1 },
             "enum declaration and written implementation: {owner}"
         );
         assert_eq!(
-            facets
+            contributions
                 .iter()
                 .any(|row| row.syntax_element_kind.as_deref() == Some(K::IMPL_ITEM)),
             implementations
         );
-        let declaration = facets
+        let declaration = contributions
             .iter()
             .find(|row| row.syntax_element_kind.as_deref() != Some(K::IMPL_ITEM))
-            .expect("enum declaration facet");
+            .expect("enum declaration contribution");
         if macro_form {
             let start = source
                 .find(&format!("enum {owner}"))
@@ -482,23 +482,23 @@ fn repeated_macro_arguments_accept_empty_star_repetition() {
                 .all(|object| !object.kinds.contains(&SymbolKind::Variant))
         );
         for owner in ["Output", "Input"] {
-            let facets = publication
+            let contributions = publication
                 .declarations
                 .iter()
                 .filter(|row| row.symbol.as_str() == format!("{ROOT}#{owner}"))
                 .collect::<Vec<_>>();
-            assert_eq!(facets.len(), 1);
+            assert_eq!(contributions.len(), 1);
             let start = source
                 .find(&format!("enum {owner}"))
                 .expect("template owner") as u64
                 + 5;
             assert_eq!(
-                (facets[0].range.start, facets[0].range.end),
+                (contributions[0].range.start, contributions[0].range.end),
                 (start, start + owner.len() as u64)
             );
-            assert_eq!(facets[0].source, owner);
+            assert_eq!(contributions[0].source, owner);
             assert_eq!(
-                facets[0].syntax_element_kind.as_deref(),
+                contributions[0].syntax_element_kind.as_deref(),
                 Some(K::IDENTIFIER)
             );
         }

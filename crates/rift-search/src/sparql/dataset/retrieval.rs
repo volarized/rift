@@ -31,7 +31,7 @@ impl GraphDatasetBuilder {
         {
             let mut fields = serde_json::to_value(edge).map_err(|_| projection_failure())?;
             let object = fields.as_object_mut().ok_or_else(projection_failure)?;
-            for field in ["providers", "target_facet", "target_revision"] {
+            for field in ["providers", "target_source", "target_revision"] {
                 object.remove(field);
             }
             triples.push(class);

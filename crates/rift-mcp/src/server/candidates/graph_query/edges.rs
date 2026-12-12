@@ -18,8 +18,8 @@ use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{CapturedView, SymbolUnavailableReason};
 use rift_search::sparql::{
     AdjacencySelection, AdjacencyStep, EdgeReification, GraphDatasetBuilder, GraphFact,
-    GraphLimits, OccurrenceSelection, ReachedFacets, RevisionIri, SymbolAddress, SymbolRelation,
-    SyntaxLocation,
+    GraphLimits, OccurrenceSelection, ReachedContributions, RevisionIri, SymbolAddress,
+    SymbolRelation, SyntaxLocation,
 };
 
 use super::super::super::{RequestDeadline, ResolvedWorkspace, RiftMcp};
@@ -163,7 +163,7 @@ impl AcquiredAdjacency {
                 return Err(super::deadline_failure(deadline.budget()));
             }
             if let Some(precision) = &precision
-                && (edge.target_facet().is_some() || edge.target_revision().is_some())
+                && (edge.target_source().is_some() || edge.target_revision().is_some())
             {
                 precision.project(
                     &edge.to_protocol().into(),
@@ -305,7 +305,7 @@ impl AcquiredAdjacency {
         if !edges.reification.is_empty() {
             let precision = TargetAmbiguity::from_acquisition(context, self);
             for edge in &self.edge_facts {
-                if edge.target_facet.is_none() && edge.target_revision.is_none() {
+                if edge.target_source.is_none() && edge.target_revision.is_none() {
                     continue;
                 }
                 let public = edge.clone().into();
@@ -382,7 +382,7 @@ impl AcquiredAdjacency {
     fn project_captured_declarations(
         &self,
         dataset: &mut GraphDatasetBuilder,
-        syntax_elements: ReachedFacets,
+        syntax_elements: ReachedContributions,
     ) -> Result<BTreeSet<&SymbolFqdn>, RiftError> {
         if syntax_elements.syntax_metadata && !self.pages.is_empty() {
             return Err(coverage_failure());
@@ -431,7 +431,7 @@ impl AcquiredAdjacency {
                     .and_then(|source| source.text.as_deref())
                     .ok_or_else(coverage_failure)?;
                 let excerpt = source_slice(text, &declaration.range)?;
-                dataset.insert_facet_excerpt(
+                dataset.insert_contribution_excerpt(
                     id,
                     revision,
                     SyntaxLocation {
@@ -1137,7 +1137,7 @@ impl<'request> AdjacencyWalk<'request> {
                             TraversalDirection::In => (&record.static_target, seed),
                         };
                         QueryOccurrence {
-                            target_facet: None,
+                            target_source: None,
                             target_revision: None,
                             target: target.clone(),
                             enclosing: Some(caller.clone()),
@@ -1417,12 +1417,12 @@ fn call_occurrences(edges: &[rift_protocol::index::StoredEdge]) -> Vec<QueryOccu
             target: edge.to.clone(),
             enclosing: Some(edge.from.clone()),
             source: source.clone(),
-            target_facet: edge.target_facet.clone(),
+            target_source: edge.target_source.clone(),
             target_revision: edge.target_revision.clone(),
             kind: EdgeKind::Calls,
         });
-        if held.target_facet.is_none() {
-            held.target_facet.clone_from(&edge.target_facet);
+        if held.target_source.is_none() {
+            held.target_source.clone_from(&edge.target_source);
         }
     }
     occurrences.into_values().collect()
@@ -1431,7 +1431,7 @@ fn call_occurrences(edges: &[rift_protocol::index::StoredEdge]) -> Vec<QueryOccu
 fn captured_occurrence(edge: &rift_index::Edge) -> QueryOccurrence {
     let binding = edge.occurrence();
     QueryOccurrence {
-        target_facet: edge.target_facet().map(Into::into),
+        target_source: edge.target_source().map(Into::into),
         target_revision: edge.target_revision().cloned(),
         target: SymbolFqdn::parse(edge.to().as_str()).expect("canonical symbol FQDN"),
         enclosing: Some(SymbolFqdn::parse(edge.from().as_str()).expect("canonical symbol FQDN")),

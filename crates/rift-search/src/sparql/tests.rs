@@ -110,7 +110,7 @@ fn insert_syntax_elements(
         TextRange { start: 16, end: 23 },
     );
     let file = SyntaxAddress::Unit { unit, index: 0 };
-    let facet_address = |index| SyntaxAddress::Facet {
+    let contribution_address = |index| SyntaxAddress::Contribution {
         symbol: main,
         span: SyntaxLocation {
             unit,
@@ -119,8 +119,8 @@ fn insert_syntax_elements(
         revision,
         index,
     };
-    let declaration = facet_address(0);
-    let call = facet_address(3);
+    let declaration = contribution_address(0);
+    let call = contribution_address(3);
     let syntax_element = |address, kind, parent, range, source| SyntaxFact {
         address,
         kind,
@@ -210,7 +210,7 @@ fn edge_use(from: &str, provider: &str, occurrence_start: u64) -> Edge {
 #[test]
 fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
     let text = "SELECT ?start ?end ?revision ?provider {\
-        ?caller :calls ?target {| :targetFacet [ :start ?start ; :end ?end ] ;\
+        ?caller :calls ?target {| :targetContribution [ :start ?start ; :end ?end ] ;\
             :targetRevision ?revision ; :provider ?provider |} .\
     }";
     let limits = GraphLimits::default();
@@ -218,7 +218,7 @@ fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
     let selection = query.edge_reification();
     assert!(query.semantic_inventory().is_some());
     for property in [
-        super::VocabularyProperty::TargetFacet,
+        super::VocabularyProperty::TargetContribution,
         super::VocabularyProperty::TargetRevision,
         super::VocabularyProperty::Provider,
     ] {
@@ -230,7 +230,7 @@ fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
     let mut graph = GraphDataset::builder(limits);
     for (provider, start) in [("static", 10), ("lsp", 64), ("static", 10)] {
         let edge = edge_use(MAIN, provider, 0);
-        let facet = SourceUnitSpan {
+        let contribution = SourceUnitSpan {
             unit: SourceUnitId("rift://source/cargo/demo/~/src/lib.rs".to_owned()),
             range: TextRange {
                 start,
@@ -242,7 +242,7 @@ fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
                 &edge,
                 SymbolRelation::Calls,
                 selection,
-                (Some(&facet), Some(&revision)),
+                (Some(&contribution), Some(&revision)),
             )
             .expect("the fact fits");
     }
@@ -278,7 +278,7 @@ fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
 #[test]
 fn one_anchored_reifier_selects_the_same_adjacency_as_its_call() {
     let source = format!(
-        "SELECT ?target ?start {{ <{MAIN}> :calls ?target {{| :targetFacet [ :start ?start ] |}} . }}"
+        "SELECT ?target ?start {{ <{MAIN}> :calls ?target {{| :targetContribution [ :start ?start ] |}} . }}"
     );
     let query = GraphQuery::parse(&source, &GraphLimits::default()).expect("annotation query");
     let selection = query.adjacency_selection().expect("anchored call");
@@ -376,7 +376,7 @@ fn reified_edge_preserves_the_plain_triple_bound() {
 }
 
 #[test]
-fn a_facet_at_the_same_bytes_in_two_revisions_has_two_graph_addresses() {
+fn a_contribution_at_the_same_bytes_in_two_revisions_has_two_graph_addresses() {
     let mut graph = GraphDataset::builder(GraphLimits::default());
     let symbol = symbol(MAIN);
     let unit = SourceUnitId(UNIT.to_owned());
@@ -386,16 +386,16 @@ fn a_facet_at_the_same_bytes_in_two_revisions_has_two_graph_addresses() {
     };
     for selected in [revision(TREE), revision(COMMIT)] {
         graph
-            .insert_facet_excerpt(&symbol, &selected, span, None)
-            .expect("facet fits the dataset");
+            .insert_contribution_excerpt(&symbol, &selected, span, None)
+            .expect("contribution fits the dataset");
     }
     let dataset = graph.build();
     assert_eq!(
         rows(
             &dataset,
             "SELECT ?revision WHERE {
-                ?item :index 0 ; :facet ?facet .
-                ?facet :of <rift://symbol/local/~/rust/app/main> ; :revision ?revision
+                ?item :index 0 ; :contribution ?contribution .
+                ?contribution :of <rift://symbol/local/~/rust/app/main> ; :revision ?revision
             }"
         ),
         vec![vec![COMMIT.to_owned()], vec![TREE.to_owned()]]
@@ -421,9 +421,9 @@ fn test_graph_dataset_answers_symbol_syntax_element_and_edge_vocabulary() {
         vec![vec![LOAD.to_owned()]]
     );
     let declared = "SELECT ?symbol ?unit ?start ?end ?revision ?index ?kind ?parent ?source {
-        ?n a :SyntaxElement ; :of ?symbol ; :facet ?facet ; :index ?index ; :kind ?kind ;
+        ?n a :SyntaxElement ; :of ?symbol ; :contribution ?contribution ; :index ?index ; :kind ?kind ;
            :source ?source ; :parent/:kind ?parent .
-        ?facet a :Occurrence ; :of ?symbol ; :kind \"definition\" ;
+        ?contribution a :Occurrence ; :of ?symbol ; :kind \"definition\" ;
                :unit ?unit ; :start ?start ; :end ?end ; :revision ?revision
     }";
     assert_eq!(

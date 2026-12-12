@@ -85,7 +85,7 @@ impl GetSize for SymbolDeclarations {
         bytes = bytes.saturating_add(part);
         let (part, tracker) = map(&self.canonical, tracker);
         bytes = bytes.saturating_add(part);
-        let (part, tracker) = map(&self.facet_order, tracker);
+        let (part, tracker) = map(&self.contribution_order, tracker);
         bytes = bytes.saturating_add(part);
         let (part, tracker) = map(&self.provider, tracker);
         bytes = bytes.saturating_add(part);

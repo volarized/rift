@@ -55,7 +55,7 @@ pub struct NormalizedEdge {
     target: NormalizedTarget,
     derivation: Option<rift_protocol::read::EdgeDerivation>,
     occurrence: Option<DeclarationBinding>,
-    target_facet: Option<Box<DeclarationBinding>>,
+    target_source: Option<Box<DeclarationBinding>>,
 }
 
 impl NormalizedEdge {
@@ -72,8 +72,8 @@ impl NormalizedEdge {
     }
     /// Returns the exact target binding when supplied.
     #[must_use]
-    pub fn target_facet(&self) -> Option<&DeclarationBinding> {
-        self.target_facet.as_deref()
+    pub fn target_source(&self) -> Option<&DeclarationBinding> {
+        self.target_source.as_deref()
     }
 
     /// Returns captured index revision.
@@ -1048,7 +1048,7 @@ fn normalize_edges<'a, 'r>(
             target: normalize_target(edge.target()),
             derivation: edge.derivation(),
             occurrence: edge.occurrence().cloned(),
-            target_facet: edge.target_facet().cloned().map(Box::new),
+            target_source: edge.target_source().cloned().map(Box::new),
         }));
     }
     (references, edges)
@@ -1239,9 +1239,9 @@ impl get_size2::GetSize for NormalizedEdge {
             get_size2::GetSize::get_heap_size_with_tracker(&self.occurrence, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
-        let (target_facet, tracker) =
-            get_size2::GetSize::get_heap_size_with_tracker(&self.target_facet, tracker);
-        (bytes.saturating_add(target_facet), tracker)
+        let (target_source, tracker) =
+            get_size2::GetSize::get_heap_size_with_tracker(&self.target_source, tracker);
+        (bytes.saturating_add(target_source), tracker)
     }
 }
 

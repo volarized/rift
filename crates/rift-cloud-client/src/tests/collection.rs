@@ -218,15 +218,20 @@ async fn test_collection_config_and_environment_deliver_source_past_default_boun
     assert_eq!(config.max_response, 4 << 20);
     assert_eq!(config.max_source, 2 << 20);
     let client = GlobalClient::new(config).expect("environment client");
-    let facets = client
-        .symbol_facets(&super::facets::facets_request())
+    let mut request = super::sources::source_request();
+    request.uri = request.uri.without_range();
+    let sources = client
+        .read_source(&request)
         .await
         .expect("configured syntax element source");
+    let rift_protocol::source_bytes::ReadSourceResult::Read(read) = sources else {
+        panic!("source bytes")
+    };
     assert_eq!(
-        facets
-            .declarations
-            .first()
-            .map(|declaration| declaration.source.text.len()),
+        read.contents.first().and_then(|content| match content {
+            rift_protocol::source_bytes::SourceContent::Text { text, .. } => Some(text.len()),
+            rift_protocol::source_bytes::SourceContent::Blob { .. } => None,
+        }),
         Some(source_bytes)
     );
     let mut patterns = pattern::pattern_request();

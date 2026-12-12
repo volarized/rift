@@ -51,7 +51,7 @@ const ENDPOINTS: [Endpoint; 7] = [
     Endpoint::Symbols,
     Endpoint::Edges,
     Endpoint::Flows,
-    Endpoint::Facets,
+    Endpoint::Sources,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -62,7 +62,7 @@ pub(crate) enum Endpoint {
     Symbols,
     Edges,
     Flows,
-    Facets,
+    Sources,
 }
 
 impl Endpoint {
@@ -74,7 +74,7 @@ impl Endpoint {
             Self::Symbols => "/v1/symbols",
             Self::Edges => "/v1/edges",
             Self::Flows => "/v1/flows",
-            Self::Facets => "/v1/facets",
+            Self::Sources => "/v1/sources",
         }
     }
 
@@ -86,7 +86,7 @@ impl Endpoint {
             | Self::Symbols
             | Self::Edges
             | Self::Flows
-            | Self::Facets => Method::POST,
+            | Self::Sources => Method::POST,
         }
     }
 
@@ -98,7 +98,7 @@ impl Endpoint {
             Self::Symbols => "symbols",
             Self::Edges => "edges",
             Self::Flows => "flows",
-            Self::Facets => "facets",
+            Self::Sources => "sources",
         }
     }
 
@@ -106,9 +106,6 @@ impl Endpoint {
         let mut statuses = ERROR_STATUSES.into_iter().collect::<BTreeSet<_>>();
         statuses.insert(StatusCode::OK);
         statuses.insert(StatusCode::GATEWAY_TIMEOUT);
-        if self == Self::Facets {
-            statuses.insert(StatusCode::NOT_FOUND);
-        }
         if self == Self::Stats {
             statuses.remove(&StatusCode::PAYLOAD_TOO_LARGE);
             statuses.remove(&StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -217,7 +214,7 @@ pub fn validate(path: &Path) -> Result<(), ContractError> {
     validate_security(&spec).map_err(&invalid)?;
     validate_operations(&spec).map_err(&invalid)?;
     validate_symbol_contract(&document).map_err(&invalid)?;
-    validate_facets_contract(&document).map_err(&invalid)?;
+    validate_sources_contract(&document).map_err(&invalid)?;
     validate_search_contract(&document).map_err(&invalid)?;
     validate_edges_contract(&document).map_err(&invalid)?;
     validate_bounds(&spec).map_err(&invalid)?;
@@ -484,45 +481,40 @@ fn validate_symbol_contract(document: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Pins `/v1/facets` to the shared syntax element models and the source bound a symbol read pages by.
-fn validate_facets_contract(document: &Value) -> Result<(), String> {
-    let operation = &document["paths"]["/v1/facets"]["post"];
+/// Pins source reads to the shared address, byte and position models.
+fn validate_sources_contract(document: &Value) -> Result<(), String> {
+    let operation = &document["paths"]["/v1/sources"]["post"];
     if operation.get("parameters").is_some() {
-        return Err("POST /v1/facets must not declare query selectors".to_owned());
+        return Err("POST /v1/sources must not declare query selectors".to_owned());
     }
-    let request = &operation["requestBody"]["content"]["application/json"]["schema"];
-    if request
-        != &json!({"oneOf": [
-            {"$ref": "#/components/schemas/FacetsParams"},
-            {"$ref": "#/components/schemas/FindDeclarationsParams"}
-        ]})
-    {
-        return Err(
-            "POST /v1/facets request must use FacetsParams or FindDeclarationsParams".to_owned(),
-        );
-    }
-    let response = &operation["responses"]["200"]["content"]["application/json"]["schema"];
-    if response
-        != &json!({"oneOf": [
-            {"$ref": "#/components/schemas/FacetsResult"},
-            {"$ref": "#/components/schemas/FindDeclarationsResult"}
-        ]})
-    {
-        return Err(
-            "POST /v1/facets 200 response must use FacetsResult or FindDeclarationsResult"
-                .to_owned(),
-        );
+    for (field, actual, expected) in [
+        (
+            "request",
+            &operation["requestBody"]["content"]["application/json"]["schema"],
+            json!({"oneOf":[
+                {"$ref":"#/components/schemas/ReadSourceParams"},
+                {"$ref":"#/components/schemas/FindDeclarationsParams"}
+            ]}),
+        ),
+        (
+            "response",
+            &operation["responses"]["200"]["content"]["application/json"]["schema"],
+            json!({"oneOf":[
+                {"$ref":"#/components/schemas/ReadSourceResult"},
+                {"$ref":"#/components/schemas/FindDeclarationsResult"}
+            ]}),
+        ),
+    ] {
+        if actual != &expected {
+            return Err(format!(
+                "POST /v1/sources {field} must use the shared source models"
+            ));
+        }
     }
     expect_bound(
         "x-rift-page-source-bytes-max",
         operation["x-rift-page-source-bytes-max"].as_u64(),
-        rift_protocol::read::FACETS_SOURCE_BYTES_MAX,
-    )?;
-    expect_bound(
-        "FacetsParams/max_results/maximum",
-        document["components"]["schemas"]["FacetsParams"]["properties"]["max_results"]["maximum"]
-            .as_u64(),
-        rift_protocol::read::FACETS_MAX_RESULTS,
+        rift_protocol::read::SOURCE_READ_BYTES_MAX,
     )
 }
 
@@ -886,8 +878,8 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<rift_protocol::read::SearchTraversal>();
     let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolsParams>();
     let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolsResult>();
-    let _ = generator.subschema_for::<rift_protocol::read::FacetsParams>();
-    let _ = generator.subschema_for::<rift_protocol::read::FacetsResult>();
+    let _ = generator.subschema_for::<rift_protocol::source_bytes::ReadSourceParams>();
+    let _ = generator.subschema_for::<rift_protocol::source_bytes::ReadSourceResult>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsParams>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsResult>();
 

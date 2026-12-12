@@ -38,7 +38,7 @@ fn declaration_name(id: &str) -> String {
 }
 
 #[test]
-fn typescript_plain_annotations_use_the_checked_type_facet_of_a_namespace_merge() {
+fn typescript_plain_annotations_use_the_checked_type_contribution_of_a_namespace_merge() {
     const MANIFEST: &str =
         r#"{"name":"beacon","version":"1.0.0","type":"module","types":"./index.d.ts"}"#;
     const INTERFACE: &str = "export interface Mode { readonly state: string; }\n";
@@ -10387,14 +10387,14 @@ fn non_entry_typescript_class_keeps_overloads_of_each_method_owner() {
                     panic!("one checked method owner for {name} static={is_static}: {rows:?}");
                 };
                 let id = object.fqdn.as_ref().expect("member identity");
-                let facets: Vec<_> = found
+                let contributions: Vec<_> = found
                     .declarations
                     .iter()
                     .filter(|row| &row.symbol == id)
                     .collect();
-                assert_eq!(facets.len(), count, "{name} static={is_static}");
+                assert_eq!(contributions.len(), count, "{name} static={is_static}");
                 assert!(
-                    facets.iter().all(|row| row.unit == unit.unit
+                    contributions.iter().all(|row| row.unit == unit.unit
                         && row.source.starts_with("static ") == is_static)
                 );
                 id

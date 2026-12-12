@@ -122,15 +122,15 @@ impl SymbolsParams {
 }
 
 /// Most edges a declaration lists in one direction.
-pub const FACET_EDGES_SHOWN_MAX: u64 = 5;
+pub const CONTRIBUTION_EDGES_SHOWN_MAX: u64 = 5;
 
 /// One returned declaration with its selected exact source and its edges.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct SymbolFacet {
+pub struct SymbolContribution {
     /// The declaration location and its associations to symbol facts.
     #[serde(flatten)]
-    pub binding: symbol_read::SymbolFacet,
+    pub binding: symbol_read::SymbolContribution,
     /// Exact bytes of the declaration when selected and available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceExcerpt>,
@@ -140,32 +140,32 @@ pub struct SymbolFacet {
     /// edge.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 2))]
-    pub edges: Vec<FacetEdges>,
+    pub edges: Vec<ContributionEdges>,
 }
 
 /// The edges of a declaration in one direction: the first ones and the total.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct FacetEdges {
+pub struct ContributionEdges {
     /// Whether the edges arrive at (`in`) or leave (`out`) the symbol.
     pub direction: TraversalDirection,
     /// The number of known edges in this direction.
     #[schemars(range(min = 1_u64))]
     pub total: u64,
     /// The number of edges listed, at most 5.
-    #[schemars(range(min = 1_u64, max = FACET_EDGES_SHOWN_MAX))]
+    #[schemars(range(min = 1_u64, max = CONTRIBUTION_EDGES_SHOWN_MAX))]
     pub shown: u64,
     /// The listed edges, in deterministic order.
-    #[schemars(length(min = 1, max = FACET_EDGES_SHOWN_MAX))]
-    pub edges: Vec<FacetEdge>,
+    #[schemars(length(min = 1, max = CONTRIBUTION_EDGES_SHOWN_MAX))]
+    pub edges: Vec<ContributionEdge>,
 }
 
-impl FacetEdges {
+impl ContributionEdges {
     fn is_valid(&self) -> bool {
         u64::try_from(self.edges.len()).is_ok_and(|listed| listed == self.shown)
             && self.shown > 0
-            && self.shown <= self.total.min(FACET_EDGES_SHOWN_MAX)
-            && self.edges.iter().all(FacetEdge::is_valid)
+            && self.shown <= self.total.min(CONTRIBUTION_EDGES_SHOWN_MAX)
+            && self.edges.iter().all(ContributionEdge::is_valid)
     }
 }
 
@@ -173,7 +173,7 @@ impl FacetEdges {
 /// declared.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct FacetEdge {
+pub struct ContributionEdge {
     /// The edge kind from its provider.
     pub kind: ExactKind,
     /// The symbol FQDN at the other end of the edge.
@@ -191,7 +191,7 @@ pub struct FacetEdge {
     pub line: Option<u64>,
 }
 
-impl FacetEdge {
+impl ContributionEdge {
     fn is_valid(&self) -> bool {
         self.kind.is_valid()
             && !(self.path.is_some() && self.unit.is_some())
@@ -200,10 +200,10 @@ impl FacetEdge {
     }
 }
 
-impl SymbolFacet {
+impl SymbolContribution {
     fn is_valid_for(&self, symbol: &Symbol) -> bool {
         self.binding.is_valid_for(symbol)
-            && self.edges.iter().all(FacetEdges::is_valid)
+            && self.edges.iter().all(ContributionEdges::is_valid)
             && match self.edges.as_slice() {
                 [] | [_] => true,
                 [first, second] => {
@@ -236,7 +236,7 @@ pub struct FoundSymbol {
     pub revision: Revision,
     /// Declaration bindings with their selected source, in deterministic order.
     #[schemars(length(max = PAGE_LIMIT_MAX))]
-    pub declarations: Vec<SymbolFacet>,
+    pub declarations: Vec<SymbolContribution>,
     /// The requested page and complete declaration count.
     pub pagination: Pagination,
     /// The selected commit or release timeline, when available.
@@ -363,7 +363,7 @@ impl SymbolResult {
                     revision,
                     declarations: declarations
                         .into_iter()
-                        .map(|binding| SymbolFacet {
+                        .map(|binding| SymbolContribution {
                             binding,
                             source: None,
                             edges: Vec::new(),
@@ -531,11 +531,11 @@ mod tests {
     }
 
     #[test]
-    fn facet_edges_round_trip_with_direction_totals_and_locations()
+    fn contribution_edges_round_trip_with_direction_totals_and_locations()
     -> Result<(), Box<dyn std::error::Error>> {
         const MAIN: &str = "rift://symbol/local/~/rust/app#main";
         const NEXT: &str = "rift://symbol/local/~/rust/app/lexer#next";
-        let facet = |edges: serde_json::Value| {
+        let contribution = |edges: serde_json::Value| {
             json!({
                 "symbol":{"fqdn":ID,"language":"rust","name":"parse","kind":"function"},
                 "revision":REVISION,
@@ -557,7 +557,7 @@ mod tests {
         let schema = serde_json::to_value(schemars::schema_for!(SymbolResult))?;
         let validator = jsonschema::validator_for(&schema)?;
         let requested = SymbolFqdn::parse(ID)?;
-        let value = facet(json!([edge_in, edge_out]));
+        let value = contribution(json!([edge_in, edge_out]));
         assert!(validator.is_valid(&value), "{value}");
         let answer: SymbolResult = serde_json::from_value(value.clone())?;
         assert!(answer.is_valid_for(&requested), "{answer:?}");
@@ -608,7 +608,7 @@ mod tests {
                 true,
             ),
         ] {
-            let value = facet(refused);
+            let value = contribution(refused);
             if by_schema {
                 assert!(!validator.is_valid(&value), "{value}");
             }

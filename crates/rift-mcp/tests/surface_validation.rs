@@ -5,7 +5,7 @@ use crate::fake_engine;
 use crate::global_api;
 use crate::python_runtime_environment;
 use crate::workspace_client;
-// The text checks of `facets`, `search`, and `symbols` results, and their own tests; this
+// The text checks of `symbols`, `search`, and `symbols` results, and their own tests; this
 // suite alone declares it.
 #[path = "text_complete/mod.rs"]
 mod text_complete;
@@ -69,7 +69,7 @@ fn assert_validates(validator: &Validator, instance: &Value, context: &str) {
 /// Verifies source-unit resolvers and client-visible result fields.
 fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
     let context = format!("{name} result");
-    let structured = if matches!(name, "symbols" | "edges" | "facets") {
+    let structured = if matches!(name, "symbols" | "edges") {
         &structured["symbols"][0]
     } else {
         structured
@@ -95,7 +95,7 @@ fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
         for hit in structured["declarations"].as_array().into_iter().flatten() {
             assert!(
                 hit.get("syntax_element").is_none(),
-                "a declaration carries no syntax_element address; `facets` reads it: \
+                "a declaration carries no syntax_element address; `symbols` reads it: \
                  {request:#} {hit:#}"
             );
             if !expects_history {
@@ -143,7 +143,7 @@ fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
 /// Exact retrieval reaches the released owner its canonical identity names.
 fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
     use rift_protocol::{identity::SymbolNamespace, symbol_read::SymbolFqdns};
-    if matches!(name, "symbols" | "edges" | "facets") {
+    if matches!(name, "symbols" | "edges") {
         let names = serde_json::from_value::<SymbolFqdns>(request["fqdn"].clone()).ok()?;
         return Some(names.iter().any(|name| {
             matches!(
@@ -164,7 +164,9 @@ fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
 
 #[test]
 fn exact_reads_require_the_fqdn_field() {
-    use rift_protocol::{mcp_edges::EdgesParams, mcp_symbol::SymbolsParams, read::FacetsParams};
+    use rift_protocol::{
+        mcp_edges::EdgesParams, mcp_symbol::SymbolsParams, read::SymbolSyntaxParams,
+    };
 
     let address = "rift://symbol/local/~/rust/app#beacon";
     for field in ["fqdn", "id", "symbol"] {
@@ -179,7 +181,7 @@ fn exact_reads_require_the_fqdn_field() {
             accepted
         );
         assert_eq!(
-            serde_json::from_value::<FacetsParams>(request).is_ok(),
+            serde_json::from_value::<SymbolSyntaxParams>(request).is_ok(),
             accepted
         );
     }
@@ -227,7 +229,7 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
     );
     assert_eq!(
         request_reaches_dependencies(
-            "facets",
+            "symbols",
             &json!({"fqdn":"rift://symbol/local/~/rust/demo#beacon"})
         ),
         Some(false)
@@ -425,7 +427,7 @@ async fn absent_request(
 }
 
 /// A workspace whose `[search] default_scope` is `global` lists `search`, `symbols`, and
-/// `facets` examples that read a package release, each one valid against its input schema; a
+/// `symbols` examples that read a package release, each one valid against its input schema; a
 /// workspace reading `local` lists the declared project examples.
 #[tokio::test]
 async fn tools_list_examples_follow_the_default_scope() -> TestResult {
@@ -452,7 +454,7 @@ async fn tools_list_examples_follow_the_default_scope() -> TestResult {
         let client = ().serve(client_transport).await?;
         workspace_client::await_workspace_ready(&client).await?;
         let tools = client.list_all_tools().await?;
-        for name in ["search", "symbols", "facets"] {
+        for name in ["search", "symbols"] {
             let tool = tools
                 .iter()
                 .find(|tool| tool.name == name)
@@ -889,7 +891,7 @@ async fn every_tool_result_validates_against_served_output_schema() -> TestResul
                 .ok_or("structured corpus result")?;
             assert_validates(output, &structured, &format!("{name} result"));
             assert_wire_hygiene(name, &request, &structured);
-            let structured = if matches!(name, "symbols" | "edges" | "facets") {
+            let structured = if matches!(name, "symbols" | "edges") {
                 structured["symbols"][0].clone()
             } else {
                 structured
@@ -1434,7 +1436,7 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
         .to_owned();
     assert!(tree.starts_with("rift://revision/tree/"), "{current:#}");
     let pinned = json!({ "fqdn": id, "revision": tree });
-    let syntax_elements = structured_answer(&client, "facets", &pinned).await?;
+    let syntax_elements = structured_answer(&client, "symbols", &pinned).await?;
     let syntax_elements = &syntax_elements["symbols"][0];
     assert_eq!(
         syntax_elements["revision"],
@@ -1457,7 +1459,7 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
         json!({ "fqdn": id, "revision": "rift://revision/tree/0000000000000000.1".to_owned() });
     let refused = workspace_client::failed_call(
         client
-            .call_tool(tools_call_request("facets", &moved)?)
+            .call_tool(tools_call_request("symbols", &moved)?)
             .await,
     )?;
     assert_eq!(
@@ -1739,10 +1741,10 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
             rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
         ),
         (
-            "facets",
-            json!({"fqdn": id}),
+            "search",
+            json!({"query": format!("SELECT ?element {{ ?element a :SyntaxElement; :of <{id}>; :index 0 }} ORDER BY ?element")}),
             1,
-            rift_protocol::read::FACETS_MAX_RESULTS,
+            rift_protocol::query::QUERY_MAX_RESULTS,
         ),
     ] {
         let (input, output) = validators.get(name).ok_or("paged tool validator")?;
@@ -1752,7 +1754,7 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
             assert_validates(input, &request, "paged request");
             let answer = structured_answer(&client, name, &request).await?;
             assert_validates(output, &answer, "paged answer");
-            let answer = if matches!(name, "symbols" | "facets") {
+            let answer = if matches!(name, "symbols") {
                 answer["symbols"][0].clone()
             } else {
                 answer

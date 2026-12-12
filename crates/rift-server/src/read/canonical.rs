@@ -103,11 +103,11 @@ impl InventoryCoverage {
 }
 
 impl LocalSymbolViewInput {
-    /// Whether this publication retains more than one declaration facet for the symbol.
+    /// Whether this publication retains more than one declaration contribution for the symbol.
     ///
     /// # Errors
     /// Returns the captured failure to build the declaration directory.
-    pub fn has_multiple_facets(&self, id: &SymbolFqdn) -> Result<bool, RiftError> {
+    pub fn has_multiple_contributions(&self, id: &SymbolFqdn) -> Result<bool, RiftError> {
         let (_, total) = self.material.index.symbols_by_identity_page(id, 0, 1)?;
         Ok(total > 1)
     }
@@ -407,7 +407,7 @@ impl LocalSymbolViewInput {
         cancellation: &rift_search::sparql::QueryCancellation,
         deadline: std::time::Instant,
     ) -> Result<InventoryCoverage, RiftError> {
-        use rift_protocol::read::FacetsParams;
+        use rift_protocol::read::SymbolSyntaxParams;
         use rift_search::sparql::{RevisionIri, SymbolAddress};
 
         let coverage = self.project_symbols(selection.symbols, dataset, cancellation, deadline)?;
@@ -420,10 +420,10 @@ impl LocalSymbolViewInput {
             ) {
                 continue;
             }
-            let mut request = FacetsParams::of(id.clone());
+            let mut request = SymbolSyntaxParams::of(id.clone());
             loop {
                 check_graph_projection(cancellation, deadline)?;
-                let page = reads.facets(&request)?;
+                let page = reads.symbol_syntax(&request)?;
                 let revision = RevisionIri::parse(&page.revision.to_string())?;
                 for syntax_element in page
                     .declarations

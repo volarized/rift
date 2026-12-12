@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use rift_error::RiftError;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
-use rift_protocol::read::{FacetsParams, ReadWarning, Symbol, SyntaxElement};
+use rift_protocol::read::{ReadWarning, Symbol, SyntaxElement};
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult, SymbolUnavailableReason};
@@ -69,8 +69,8 @@ impl RiftMcp {
         query: &GraphQuery,
         limits: GraphLimits,
     ) -> Result<Result<Option<ExactFacts>, SearchUnavailable>, RiftError> {
-        let facets = query.syntax_element_selection();
-        let selection = facets
+        let contributions = query.syntax_element_selection();
+        let selection = contributions
             .map(|selected| selected.symbols)
             .or_else(|| query.history_selection())
             .or_else(|| query.symbol_selection());
@@ -103,6 +103,9 @@ impl RiftMcp {
         let id = SymbolFqdn::parse(id)?;
         let mut request = exact_request(&id, &revision, registry.clone());
         request.include.history = query.history_selection().is_some();
+        if contributions.is_some() {
+            request.max_results = rift_protocol::read::SYNTAX_MAX_RESULTS;
+        }
         let answer = self.global.exact_symbol(&configuration, &request).await?;
         if answer.revision().is_some_and(|answer| answer != &revision) {
             return Ok(Err(unavailable(SymbolUnavailableReason::ViewContext)));
@@ -112,9 +115,10 @@ impl RiftMcp {
             symbol: None,
             history: None,
             kinds: Vec::new(),
-            source: facets.is_some_and(|selected| selected.source),
+            source: contributions.is_some_and(|selected| selected.source),
             warnings: Vec::new(),
         };
+        let syntax_selection = contributions.is_some().then(|| answer.clone());
         match answer {
             ExactSymbolResult::Found {
                 symbol,
@@ -143,13 +147,12 @@ impl RiftMcp {
                 }));
             }
         }
-        if facets.is_some()
+        if contributions.is_some()
             && let Some(reason) = self
-                .acquire_remote_facets(
+                .acquire_remote_contributions(
                     &configuration,
-                    &id,
-                    &revision,
-                    registry,
+                    request,
+                    syntax_selection.ok_or_else(coverage_failure)?,
                     limits,
                     &mut result,
                 )
@@ -159,22 +162,22 @@ impl RiftMcp {
         }
         Ok(Ok(Some(result)))
     }
-    async fn acquire_remote_facets(
+    async fn acquire_remote_contributions(
         &self,
         configuration: &rift_protocol::configuration::GlobalConfiguration,
-        id: &SymbolFqdn,
-        revision: &Revision,
-        registry: Option<rift_protocol::identity::Registry>,
+        mut request: ExactSymbolParams,
+        mut selected: ExactSymbolResult,
         limits: GraphLimits,
         result: &mut ExactFacts,
     ) -> Result<Option<SearchUnavailable>, RiftError> {
-        let mut request = FacetsParams::of(id.clone());
-        request.revision = Some(revision.clone());
-        request.registry = registry;
+        let id = request.fqdn.clone();
+        let revision = request.revision.clone().ok_or_else(coverage_failure)?;
+        request.max_results = rift_protocol::read::SYNTAX_MAX_RESULTS;
+        let client = self.global.client(configuration).await?;
         let mut remaining_bytes = limits.literal_bytes_max();
         for _ in 0..SYNTAX_ELEMENT_PAGES_MAX {
-            let mut page = self.global.symbol_kinds(configuration, &request).await?;
-            if &page.revision != revision || &page.fqdn != id {
+            let mut page = crate::global::source_syntax_page(&client, &selected).await?;
+            if page.revision != revision || page.fqdn != id {
                 return Ok(Some(unavailable(SymbolUnavailableReason::ViewContext)));
             }
             if page.warnings.iter().any(|warning| {
@@ -189,7 +192,7 @@ impl RiftMcp {
                     warnings: page.warnings,
                 }));
             }
-            // A producer bound on the facet page leaves the kinds it returned standing.
+            // A producer bound on the contribution page leaves the kinds it returned standing.
             if page
                 .warnings
                 .iter()
@@ -197,10 +200,10 @@ impl RiftMcp {
             {
                 page.warnings
                     .retain(|warning| !matches!(warning, ReadWarning::ResultsTruncated { .. }));
-                record_facet_cut("results_max");
+                record_contribution_cut("results_max");
             }
             let Ok(encoded) = crate::proxy::encode_bounded(&page, remaining_bytes) else {
-                record_facet_cut("literal_bytes_max");
+                record_contribution_cut("literal_bytes_max");
                 return Ok(None);
             };
             remaining_bytes -= encoded.len();
@@ -217,22 +220,22 @@ impl RiftMcp {
             if request.page >= page.pagination.pages {
                 return Ok(None);
             }
-            request.revision = Some(page.revision);
             request.page += 1;
+            selected = client.symbol(&request).await?;
         }
-        record_facet_cut("syntax_element_pages_max");
+        record_contribution_cut("syntax_element_pages_max");
         Ok(None)
     }
 }
 
-/// Writes the one record naming the bound that ended a package facet acquisition: the
+/// Writes the one record naming the bound that ended a package contribution acquisition: the
 /// syntax kinds read before it stand, and the answer carries nothing for the cut.
-fn record_facet_cut(bound: &'static str) {
+fn record_contribution_cut(bound: &'static str) {
     rift_tracing::warn!(
         component = "search",
         operation = "search.graph.acquire",
         bound = bound,
-        "a package facet acquisition reached a bound; the answer holds the kinds it read"
+        "a package contribution acquisition reached a bound; the answer holds the kinds it read"
     );
 }
 

@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::{CapturedViewId, ExactSymbolParams, ExactSymbolResult, SymbolFacet};
+use super::{CapturedViewId, ExactSymbolParams, ExactSymbolResult, SymbolContribution};
 use crate::read::{Symbol, SymbolFqdn, SymbolInclude};
 
 const ID: &str = "rift://symbol/local/~/rust/app/parser/parse";
@@ -56,7 +56,7 @@ fn exact_requests_validate_identity_and_reject_unknown_members() {
     let source = serde_json::from_value::<ExactSymbolParams>(
         json!({"fqdn": ID, "include": {"source": true}}),
     )
-    .expect_err("a declaration's source is read by `facets`, never through `include`");
+    .expect_err("a declaration's source is read by source address, never through `include`");
     assert!(
         source.to_string().contains("unknown field `source`"),
         "{source}"
@@ -152,9 +152,9 @@ fn declaration_projection_references_one_object() {
         .expect("valid fixture")
         .push(json!({"format": "markdown", "text": "Parses text."}));
     let symbol: Symbol = serde_json::from_value(value).expect("valid fixture");
-    let first: SymbolFacet =
+    let first: SymbolContribution =
         serde_json::from_value(declaration("src/parse.rs", 0, 0)).expect("valid fixture");
-    let second: SymbolFacet =
+    let second: SymbolContribution =
         serde_json::from_value(declaration("src/parse.pyi", 1, 1)).expect("valid fixture");
     assert!(first.is_valid_for(&symbol));
     assert!(second.is_valid_for(&symbol));
@@ -192,7 +192,7 @@ fn declaration_projection_references_one_object() {
     ] {
         let mut value = declaration("src/parse.rs", 0, 0);
         value[field] = invalid;
-        let binding: SymbolFacet = serde_json::from_value(value).expect("valid fixture");
+        let binding: SymbolContribution = serde_json::from_value(value).expect("valid fixture");
         assert!(!binding.is_valid_for(&symbol), "{field}");
     }
     let mut neither = declaration("src/parse.rs", 0, 0);
@@ -200,11 +200,11 @@ fn declaration_projection_references_one_object() {
         .as_object_mut()
         .expect("valid fixture")
         .remove("path");
-    let binding: SymbolFacet = serde_json::from_value(neither).expect("valid fixture");
+    let binding: SymbolContribution = serde_json::from_value(neither).expect("valid fixture");
     assert!(!binding.is_valid_for(&symbol));
     let mut both = declaration("src/parse.rs", 0, 0);
     both["unit"] = json!("rift://source/project/src/parse.rs");
-    let binding: SymbolFacet = serde_json::from_value(both).expect("valid fixture");
+    let binding: SymbolContribution = serde_json::from_value(both).expect("valid fixture");
     assert!(!binding.is_valid_for(&symbol));
 }
 

@@ -59,15 +59,15 @@ impl RevisionIri {
 /// names it, and the dataset writes it as a blank node labeled by that address.
 #[derive(Clone, Copy, Debug)]
 pub enum SyntaxAddress<'a> {
-    /// A syntax element inside a symbol facet.
-    Facet {
-        /// The symbol the facet belongs to.
+    /// A syntax element inside a symbol contribution.
+    Contribution {
+        /// The symbol the contribution belongs to.
         symbol: &'a SymbolFqdn,
-        /// The facet's item extent.
+        /// The contribution's item extent.
         span: SyntaxLocation<'a>,
-        /// The revision at which the facet was read.
+        /// The revision at which the contribution was read.
         revision: &'a RevisionIri,
-        /// The syntax element's preorder position inside the facet, its own syntax element at 0.
+        /// The syntax element's preorder position inside the contribution, its own syntax element at 0.
         index: u64,
     },
     /// A syntax element outside every declaration, such as a file's outermost syntax element.
@@ -381,14 +381,14 @@ impl GraphDatasetBuilder {
         syntax_element: &rift_protocol::read::SyntaxElement,
         include_source: bool,
     ) -> Result<(), RiftError> {
-        let Some(facet) = &syntax_element.facet else {
+        let Some(contribution) = &syntax_element.contribution else {
             return Ok(());
         };
-        let address = |index| SyntaxAddress::Facet {
+        let address = |index| SyntaxAddress::Contribution {
             symbol,
             span: SyntaxLocation {
-                unit: &facet.unit,
-                range: &facet.range,
+                unit: &contribution.unit,
+                range: &contribution.range,
             },
             revision,
             index,
@@ -406,11 +406,11 @@ impl GraphDatasetBuilder {
         }))
     }
 
-    /// Adds the item extent and optional excerpt of a captured facet.
+    /// Adds the item extent and optional excerpt of a captured contribution.
     ///
     /// # Errors
     /// Returns an identity or graph admission refusal.
-    pub fn insert_facet_excerpt(
+    pub fn insert_contribution_excerpt(
         &mut self,
         id: &SymbolFqdn,
         revision: &RevisionIri,
@@ -418,7 +418,7 @@ impl GraphDatasetBuilder {
         source: Option<&str>,
     ) -> Result<(), RiftError> {
         let mut out = TripleWriter::default();
-        let syntax_element = out.syntax_element(SyntaxAddress::Facet {
+        let syntax_element = out.syntax_element(SyntaxAddress::Contribution {
             symbol: id,
             span: location,
             revision,
@@ -684,20 +684,20 @@ impl TripleWriter {
         Ok(self.typed(iri, VocabularyClass::Symbol))
     }
 
-    /// Writes the syntax element at `address` with its parent facet or source unit and index.
+    /// Writes the syntax element at `address` with its parent contribution or source unit and index.
     fn syntax_element(&mut self, address: SyntaxAddress<'_>) -> Result<BlankNode, RiftError> {
         let (element, index) = match address {
-            SyntaxAddress::Facet {
+            SyntaxAddress::Contribution {
                 symbol,
                 span,
                 revision,
                 index,
             } => {
                 let symbol = self.symbol(symbol)?;
-                let facet = self.facet(&symbol, span, revision)?;
-                let element = content_blank_node(&[facet.as_str(), &index.to_string()]);
+                let contribution = self.contribution(&symbol, span, revision)?;
+                let element = content_blank_node(&[contribution.as_str(), &index.to_string()]);
                 self.link(&element, Property::Of, symbol);
-                self.link(&element, Property::Facet, facet);
+                self.link(&element, Property::Contribution, contribution);
                 (element, index)
             }
             SyntaxAddress::Unit { unit, index } => {
@@ -711,7 +711,7 @@ impl TripleWriter {
         Ok(self.typed(element, VocabularyClass::SyntaxElement))
     }
 
-    fn facet(
+    fn contribution(
         &mut self,
         symbol: &NamedNode,
         span: SyntaxLocation<'_>,
@@ -725,14 +725,18 @@ impl TripleWriter {
             &span.range.end.to_string(),
             revision.as_str(),
         ]);
-        let facet = self.typed(label, VocabularyClass::Occurrence);
-        self.link(&facet, Property::Of, symbol.clone());
-        self.literal(&facet, Property::Kind, "definition");
-        self.link(&facet, Property::Unit, unit);
-        self.link(&facet, Property::Start, Literal::from(span.range.start));
-        self.link(&facet, Property::End, Literal::from(span.range.end));
-        self.link(&facet, Property::Revision, revision);
-        Ok(facet)
+        let contribution = self.typed(label, VocabularyClass::Occurrence);
+        self.link(&contribution, Property::Of, symbol.clone());
+        self.literal(&contribution, Property::Kind, "definition");
+        self.link(&contribution, Property::Unit, unit);
+        self.link(
+            &contribution,
+            Property::Start,
+            Literal::from(span.range.start),
+        );
+        self.link(&contribution, Property::End, Literal::from(span.range.end));
+        self.link(&contribution, Property::Revision, revision);
+        Ok(contribution)
     }
 
     fn location(

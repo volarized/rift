@@ -21,9 +21,9 @@ use rift_protocol::dependencies::{
 };
 use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
-    Digest, ExactKind, FacetsParams, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath,
-    ReadWarning, RevisionId, SOURCE_WARNINGS_MAX, SearchScope, SourceLocationKind, SourceUnitId,
-    Symbol, SymbolFacets, SymbolFqdn, SymbolLookupHit, SymbolLookupParams, SymbolLookupResult,
+    Digest, ExactKind, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
+    SOURCE_WARNINGS_MAX, SearchScope, SourceLocationKind, SourceUnitId, Symbol, SymbolFqdn,
+    SymbolLookupHit, SymbolLookupParams, SymbolLookupResult, SymbolSyntaxPage, SymbolSyntaxParams,
     TextRange, TreeRevision,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
@@ -32,7 +32,8 @@ use rift_syntax::{ByteRange, SyntaxProvider, registry};
 use crate::history::{StoredHistory, SymbolTimelines};
 
 mod canonical;
-mod facets;
+mod contributions;
+mod source_bytes;
 mod symbol;
 pub use canonical::{
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, RetainedViewLimits,
@@ -1446,7 +1447,10 @@ impl ReadService {
     /// # Errors
     /// Returns [`RiftError`] for an invalid symbol or revision, a `page` or `max_results` outside
     /// its bounds, an absent symbol, or a request naming more than one symbol.
-    pub fn facets(&self, params: &FacetsParams) -> Result<SymbolFacets, RiftError> {
+    pub fn symbol_syntax(
+        &self,
+        params: &SymbolSyntaxParams,
+    ) -> Result<SymbolSyntaxPage, RiftError> {
         if params.registry.is_some() {
             return errors::server::read_invalid()
                 .field("registry")
@@ -1462,19 +1466,19 @@ impl ReadService {
         };
         accept_page(params.page)?;
         let limit =
-            accepted_max_results(params.max_results, rift_protocol::read::FACETS_MAX_RESULTS)?;
+            accepted_max_results(params.max_results, rift_protocol::read::SYNTAX_MAX_RESULTS)?;
         let pagination = Pagination::new(params.page, params.max_results, 0);
-        let bounds = facets::PageBounds {
-            facets_max: limit,
-            source_bytes_max: rift_protocol::read::FACETS_SOURCE_BYTES_MAX,
+        let bounds = contributions::PageBounds {
+            contributions_max: limit,
+            source_bytes_max: rift_protocol::read::SOURCE_READ_BYTES_MAX,
         };
         let direct = if pagination.offset() == 0 && params.revision.is_none() {
-            facets::direct_singleton_page(&self.index, id, bounds)?
+            contributions::direct_singleton_page(&self.index, id, bounds)?
         } else {
             None
         };
         let Some(page) = direct.map_or_else(
-            || facets::symbol_page(self.index(), id, pagination.offset(), bounds),
+            || contributions::symbol_page(self.index(), id, pagination.offset(), bounds),
             |page| Ok(Some(page)),
         )?
         else {
@@ -1482,7 +1486,7 @@ impl ReadService {
                 .fqdn(id.as_str())
                 .fail();
         };
-        Ok(facets_result(
+        Ok(contributions_result(
             page,
             self.served_revision()?,
             self.revisions.warnings(),
@@ -1836,14 +1840,14 @@ pub(crate) fn results_truncation_warning(results_max: usize) -> ReadWarning {
 
 /// The wire answer of one page, the revision it was read at, and the warnings the read
 /// carries.
-fn facets_result(
-    page: facets::FacetsPage,
+fn contributions_result(
+    page: contributions::ContributionsPage,
     revision: Revision,
     warnings: Vec<ReadWarning>,
     requested_page: u64,
     max_results: u64,
-) -> SymbolFacets {
-    SymbolFacets {
+) -> SymbolSyntaxPage {
+    SymbolSyntaxPage {
         fqdn: page.symbol,
         declarations: page.declarations,
         pagination: Pagination::new(requested_page, max_results, page.total as u64),
@@ -2303,9 +2307,9 @@ pub(crate) mod tests {
     use rift_index::{LastCapture, capture_changes_with_languages};
     use rift_protocol::configuration::{LanguageConfiguration, WorkspaceConfiguration};
     use rift_protocol::read::{
-        FacetsParams, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
-        SOURCE_WARNINGS_MAX, SearchScope, SymbolFqdn, SymbolLookupParams, SyntaxElement,
-        SyntaxKind,
+        Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
+        SOURCE_WARNINGS_MAX, SearchScope, SymbolFqdn, SymbolLookupParams, SymbolSyntaxParams,
+        SyntaxElement, SyntaxKind,
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -2704,7 +2708,7 @@ pub(crate) mod tests {
         let id = SymbolFqdn::parse(hit["symbol"]["fqdn"].as_str().ok_or("hit identity")?)
             .expect("canonical symbol FQDN");
         service
-            .facets(&FacetsParams::of(id))?
+            .symbol_syntax(&SymbolSyntaxParams::of(id))?
             .declarations
             .into_iter()
             .flat_map(|declaration| declaration.syntax)
@@ -2819,7 +2823,7 @@ pub(crate) mod tests {
     /// visibility, and a comment plus an expression statement.
 
     #[test]
-    fn facets_keep_stale_index_warning_without_unrelated_source_warnings() -> TestResult {
+    fn contributions_keep_stale_index_warning_without_unrelated_source_warnings() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(
             directory.path().join("Cargo.toml"),
@@ -2827,7 +2831,7 @@ pub(crate) mod tests {
         )?;
         fs::write(directory.path().join("kept.rs"), "pub fn kept() {}\n")?;
         fs::write(directory.path().join("invalid.rs"), [0xff])?;
-        let mut service = facets_service(directory.path(), &SourceVisibility::default())?;
+        let mut service = contributions_service(directory.path(), &SourceVisibility::default())?;
         service.revisions = super::CapturedRevisions {
             tree_revision: "bbbbbbbbbbbbbbbb.2".to_owned(),
             index_tree_revision: "bbbbbbbbbbbbbbbb.1".to_owned(),
@@ -2835,7 +2839,7 @@ pub(crate) mod tests {
 
         let matched = service.index().symbols("kept", 10)?[0];
         let id = super::symbol_fqdn(service.index(), matched)?.ok_or("kept identity")?;
-        let result = service.facets(&FacetsParams::of(id))?;
+        let result = service.symbol_syntax(&SymbolSyntaxParams::of(id))?;
         assert_eq!(result.warnings, service.revisions.warnings());
         assert!(matches!(
             result.warnings.as_slice(),
@@ -2956,7 +2960,7 @@ pub(crate) mod tests {
         assert!(
             symbol["kinds"]
                 .as_array()
-                .is_some_and(|facets| facets.contains(&json!("public")))
+                .is_some_and(|contributions| contributions.contains(&json!("public")))
         );
         assert!(
             symbol["fqdn"]
@@ -3013,7 +3017,7 @@ pub(crate) mod tests {
     }
 
     /// Pins the serialized symbol and syntax element shape: the document's generic
-    /// kind, facet, visibility, and container fields must serve the exact
+    /// kind, contribution, visibility, and container fields must serve the exact
     /// bytes the per-kind helpers served before them.
     #[test]
     fn symbol_and_syntax_element_wire_shape_is_unchanged() -> TestResult {
@@ -3032,10 +3036,16 @@ pub(crate) mod tests {
         );
 
         let item = item_syntax_element(&service, &value["hits"][0])?;
-        assert_eq!(item.index, 0, "the facet's item syntax element comes first");
-        let facet = item.facet.as_ref().ok_or("the item belongs to a facet")?;
-        assert_eq!(facet.unit, item.unit);
-        assert_eq!(facet.range, item.range);
+        assert_eq!(
+            item.index, 0,
+            "the contribution's item syntax element comes first"
+        );
+        let contribution = item
+            .contribution
+            .as_ref()
+            .ok_or("the item belongs to a contribution")?;
+        assert_eq!(contribution.unit, item.unit);
+        assert_eq!(contribution.range, item.range);
 
         let top_level: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
         let top_value = serde_json::to_value(service.lookup_symbol(&top_level)?)?;
@@ -3052,11 +3062,11 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// `projection` left `FacetsParams`'s served fields; a request naming it is refused as an
+    /// `projection` left `SymbolSyntaxParams`'s served fields; a request naming it is refused as an
     /// unknown field, not accepted and silently ignored.
     #[test]
-    fn facets_rejects_projection_as_an_unknown_field() {
-        let result: Result<FacetsParams, _> = serde_json::from_value(json!({
+    fn contributions_rejects_projection_as_an_unknown_field() {
+        let result: Result<SymbolSyntaxParams, _> = serde_json::from_value(json!({
             "path": "src/lib.rs",
             "position": 0,
             "projection": "rift://projection/my-feature-one"
@@ -3293,7 +3303,7 @@ pub(crate) mod tests {
 
     /// One read service over `directory` under `visibility`, the shape every
     /// `kinds` classification test builds.
-    fn facets_service(
+    fn contributions_service(
         directory: &std::path::Path,
         visibility: &SourceVisibility,
     ) -> Result<ReadService, super::RiftError> {
@@ -3315,7 +3325,7 @@ pub(crate) mod tests {
         fs::create_dir(directory.path().join("src"))?;
         fs::write(directory.path().join("src/lib.rs"), "pub struct Beacon;\n")?;
         fs::write(directory.path().join("src/invalid.rs"), [0xff])?;
-        let service = facets_service(directory.path(), &SourceVisibility::default())?;
+        let service = contributions_service(directory.path(), &SourceVisibility::default())?;
 
         let params: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
         let result = service.lookup_symbol(&params)?;
@@ -3347,7 +3357,7 @@ pub(crate) mod tests {
         for index in 0..=SOURCE_WARNINGS_MAX {
             fs::write(directory.path().join(format!("invalid-{index}.rs")), [0xff])?;
         }
-        let service = facets_service(directory.path(), &SourceVisibility::default())?;
+        let service = contributions_service(directory.path(), &SourceVisibility::default())?;
         let params: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
         let result = service.lookup_symbol(&params)?;
         assert_eq!(result.hits.len(), 1);
@@ -3378,7 +3388,7 @@ pub(crate) mod tests {
 
         let past_the_bound = format!("invalid-{SOURCE_WARNINGS_MAX}.rs");
         fs::remove_file(directory.path().join(past_the_bound))?;
-        let service = facets_service(directory.path(), &SourceVisibility::default())?;
+        let service = contributions_service(directory.path(), &SourceVisibility::default())?;
         let result = service.lookup_symbol(&params)?;
         assert_eq!(result.warnings.len(), SOURCE_WARNINGS_MAX);
         assert!(
@@ -4098,7 +4108,7 @@ pub(crate) mod tests {
         Ok((directory, service))
     }
 
-    /// An edit that moves a facet's bytes preserves its syntax preorder positions.
+    /// An edit that moves a contribution's bytes preserves its syntax preorder positions.
     #[test]
     fn an_edit_in_one_declaration_leaves_another_declarations_indexes() -> TestResult {
         let (_before_directory, before) = service_over(NESTED_SOURCE)?;
@@ -4111,11 +4121,11 @@ pub(crate) mod tests {
                 syntax_element.parent,
             )
         };
-        let dim_before = before.facets(&FacetsParams::of(
+        let dim_before = before.symbol_syntax(&SymbolSyntaxParams::of(
             SymbolFqdn::parse(&(local_identity("rust", &["beacon", "dim"])))
                 .expect("canonical symbol FQDN"),
         ))?;
-        let dim_after = after.facets(&FacetsParams::of(dim_before.fqdn.clone()))?;
+        let dim_after = after.symbol_syntax(&SymbolSyntaxParams::of(dim_before.fqdn.clone()))?;
         assert_eq!(dim_before.fqdn, dim_after.fqdn);
         assert_ne!(dim_before.revision, dim_after.revision);
         assert_eq!(
@@ -4133,19 +4143,19 @@ pub(crate) mod tests {
         );
         assert_ne!(
             dim_before.declarations[0].span, dim_after.declarations[0].span,
-            "the edit moved the facet's bytes"
+            "the edit moved the contribution's bytes"
         );
         for (page, source) in [(&dim_before, NESTED_SOURCE), (&dim_after, edited.as_str())] {
-            let facet = &page.declarations[0];
-            let span = &facet.span;
+            let contribution = &page.declarations[0];
+            let span = &contribution.span;
             assert_eq!(span.unit.as_str(), "rift://source/project/src/lib.rs");
             let range = usize::try_from(span.range.start)?..usize::try_from(span.range.end)?;
             assert_eq!(&source[range], "pub fn dim() {}");
             assert!(
-                facet
+                contribution
                     .syntax
                     .iter()
-                    .all(|element| element.facet.as_ref() == Some(span))
+                    .all(|element| element.contribution.as_ref() == Some(span))
             );
         }
         Ok(())
@@ -4161,9 +4171,12 @@ pub(crate) mod tests {
         let hit = &value["hits"][0];
         let item = item_syntax_element(&service, hit)?;
         assert_eq!(item.index, 0);
-        let facet = item.facet.as_ref().ok_or("the item belongs to a facet")?;
-        assert_eq!(facet.unit, item.unit);
-        assert_eq!(facet.range, item.range);
+        let contribution = item
+            .contribution
+            .as_ref()
+            .ok_or("the item belongs to a contribution")?;
+        assert_eq!(contribution.unit, item.unit);
+        assert_eq!(contribution.range, item.range);
         assert_eq!(item.source, "pub struct Beacon;");
         assert_eq!(
             declared_text(directory.path(), hit)?,
@@ -4993,7 +5006,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             first_value["hits"][0]["symbol"]["fqdn"], second_value["hits"][0]["symbol"]["fqdn"],
-            "the type declaration and its implementation are facets of one symbol"
+            "the type declaration and its implementation are contributions of one symbol"
         );
         let third: SymbolLookupParams =
             serde_json::from_value(json!({"name": "Beacon", "max_results": 1, "page": 3}))?;

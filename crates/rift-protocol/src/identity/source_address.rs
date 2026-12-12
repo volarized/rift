@@ -241,6 +241,14 @@ impl SourceAddress {
         self.range.as_ref()
     }
 
+    /// Selects the same file and state without a range.
+    #[must_use]
+    pub fn without_range(&self) -> Self {
+        let mut address = self.clone();
+        address.range = None;
+        address
+    }
+
     /// Selects another half-open byte range in the same source state.
     ///
     /// # Errors
@@ -828,6 +836,7 @@ mod schema_tests {
             "rift://source?namespace=local&cached=true&path=src/lib.rs#1-5"
         );
         assert_eq!(source.range(), None);
+        assert_eq!(slice.without_range(), source);
         assert!(source.with_range(TextRange { start: 5, end: 1 }).is_err());
         let key =
             SourceAddress::parse("rift://source?namespace=stdlib&runtime=cpython&key=builtins.len")

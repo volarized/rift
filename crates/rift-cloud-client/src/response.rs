@@ -50,34 +50,12 @@ pub(crate) fn exact_symbols(
     )
 }
 
-/// The facet entries a `/v1/facets` answer carries. A problem answering 404 for one symbol
-/// states that the global API holds no declaration of that symbol.
-pub(crate) fn facets(
-    response: RawResponse,
-    symbols: &rift_protocol::symbol_read::SymbolFqdns,
-) -> Result<Parsed<rift_protocol::read::FacetsResult>, RiftError> {
-    if response.status == reqwest::StatusCode::NOT_FOUND
-        && crate::is_media(&response.meta, "application/problem+json")
-        && let [symbol] = symbols.as_slice()
-    {
-        return Err(rift_error::errors::server::read_symbol_not_found()
-            .fqdn(symbol.as_str())
-            .error());
-    }
-    exact_response(
-        response,
-        contract::Endpoint::Facets.operation_id(),
-        &[200],
-        |_, _| true,
-    )
-}
-
 pub(crate) fn source_declarations(
     response: RawResponse,
 ) -> Result<Parsed<rift_protocol::source_read::FindDeclarationsResult>, RiftError> {
     exact_response(
         response,
-        contract::Endpoint::Facets.operation_id(),
+        contract::Endpoint::Sources.operation_id(),
         &[200],
         |_, _| true,
     )
@@ -142,6 +120,17 @@ pub(crate) fn patterns(response: RawResponse) -> Result<Parsed<PackagePatternPag
     exact_response(
         response,
         contract::Endpoint::Search.operation_id(),
+        &[200],
+        |_, _| true,
+    )
+}
+
+pub(crate) fn source_bytes(
+    response: RawResponse,
+) -> Result<Parsed<rift_protocol::source_bytes::ReadSourceResult>, RiftError> {
+    exact_response(
+        response,
+        contract::Endpoint::Sources.operation_id(),
         &[200],
         |_, _| true,
     )

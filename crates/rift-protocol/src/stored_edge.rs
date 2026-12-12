@@ -27,9 +27,9 @@ pub struct StoredEdge {
     /// whether the provider supplied a source syntax element.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<SourceUnitSpan>,
-    /// The exact target facet established by the resolver.
+    /// The exact target contribution established by the resolver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_facet: Option<SourceUnitSpan>,
+    pub target_source: Option<SourceUnitSpan>,
     /// The package or runtime release selected for the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_revision: Option<crate::revision::Revision>,
@@ -68,7 +68,7 @@ impl From<StoredEdge> for crate::read::Edge {
             kinds: edge.kinds,
             to: edge.to,
             occurrence: edge.occurrence,
-            target_facet: edge.target_facet,
+            target_source: edge.target_source,
             target_revision: edge.target_revision,
             providers: std::collections::BTreeSet::from([edge.provider]),
             derivation: edge.derivation,
@@ -81,7 +81,7 @@ impl From<StoredEdge> for crate::read::Edge {
 
 impl StoredEdge {
     /// The one order a publication keeps its edges in: `from`, `to`, `kind`, occurrence unit
-    /// and range (an edge with no occurrence first), target revision and target facet,
+    /// and range (an edge with no occurrence first), target revision and target contribution,
     /// `provider` (static analysis, then an
     /// embedded engine, then a language server), `derivation`, `kinds`, `confidence` (absent
     /// first), then `producer` (absent first). Two edges equal under it differ in their
@@ -97,7 +97,7 @@ impl StoredEdge {
             .cmp(&(&other.from, &other.to, &other.kind))
             .then_with(|| span(self).cmp(&span(other)))
             .then_with(|| self.target_revision.cmp(&other.target_revision))
-            .then_with(|| self.target_facet.cmp(&other.target_facet))
+            .then_with(|| self.target_source.cmp(&other.target_source))
             .then_with(|| provider_rank(self.provider).cmp(&provider_rank(other.provider)))
             .then_with(|| self.derivation.cmp(&other.derivation))
             .then_with(|| self.kinds.cmp(&other.kinds))
@@ -190,12 +190,12 @@ mod tests {
         );
         let mut richer = first.clone();
         richer.provider = EdgeProvider::Lsp;
-        richer.target_facet = Some(
+        richer.target_source = Some(
             serde_json::from_value(json!({
                 "unit": "rift://source/cargo/beacon/~/src/lib.rs",
                 "range": { "start": 60, "end": 84 }
             }))
-            .expect("target facet"),
+            .expect("target contribution"),
         );
         let mut second = first.clone();
         second.target_revision = Some(
@@ -210,14 +210,14 @@ mod tests {
             },
         );
         assert_eq!(projected.len(), 2);
-        assert_eq!(projected[0].target_facet, richer.target_facet);
+        assert_eq!(projected[0].target_source, richer.target_source);
         assert_eq!(projected[0].target_revision, richer.target_revision);
         assert_eq!(
             projected[0].providers,
             std::collections::BTreeSet::from([EdgeProvider::Lsp, EdgeProvider::Static])
         );
         assert_eq!(projected[1].target_revision, second.target_revision);
-        assert!(projected[1].target_facet.is_none());
+        assert!(projected[1].target_source.is_none());
         let id = |edge| {
             crate::edge_read::EdgeRecordId::derive(
                 crate::edge_read::EdgeRecordIdentity::edge(edge),

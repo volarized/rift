@@ -4599,7 +4599,7 @@ fn rust_qualified_calls_read_the_written_module_and_type_tokens() {
         let make = calls(&result, "src/lib.rs")
             .find(|call| source_of(call, source) == "crate::definitions::Wrapper::<u8>::make()")
             .expect("turbofish call");
-        let binding = make.target_binding.as_ref().expect("selected method facet");
+        let binding = make.target_binding.as_ref().expect("selected method contribution");
         let range = binding.range();
         assert_eq!(
             &source[usize::try_from(range.start()).expect("start")
@@ -6990,7 +6990,7 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
             qualified_name: "run".to_owned(),
             identity: forward,
             target_identity,
-            target_facet: None,
+            target_source: None,
             module_target: None,
             range: first.item_range,
             visibility: None,

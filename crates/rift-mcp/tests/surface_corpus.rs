@@ -74,13 +74,13 @@ pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
                 "paths": { "force_include": ["hidden.rs"] }
             }),
         ),
-        ("facets", json!({ "symbol_name": "beacon_one" })),
+        ("symbols", json!({ "symbol_name": "beacon_one" })),
         (
-            "facets",
+            "symbols",
             json!({ "symbol_name": "literal_at_source", "symbol_path": "packages/@scope/name/shape.rs" }),
         ),
         (
-            "facets",
+            "symbols",
             json!({ "symbol_name": "escaped_source", "symbol_path": "notes for café.rs" }),
         ),
     ];
@@ -151,7 +151,7 @@ pub(crate) async fn prepared_corpus(
             }
             object.insert("fqdn".to_owned(), json!(id));
         }
-        if *tool == "facets"
+        if *tool == "symbols"
             && let Some(name) = request["symbol_name"].as_str()
         {
             let path = request["symbol_path"].as_str().unwrap_or("lib.rs");
@@ -428,7 +428,7 @@ fn revision_read_corpus() -> Vec<(&'static str, Value)> {
             json!({ "query": "beacon", "revision": "rift://revision/git/main" }),
         ),
         (
-            "facets",
+            "symbols",
             json!({ "symbol_name": "beacon_one", "revision": "rift://revision/git/main" }),
         ),
         (

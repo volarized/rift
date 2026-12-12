@@ -365,7 +365,7 @@ error_namespace! {
     }
 
     contribution_duplicate_fact {
-        message = "contribution field {field} violates rule: portable facets contain duplicates",
+        message = "contribution field {field} violates rule: portable contributions contain duplicates",
         action = "correct the reported field and resend the request",
         fields = {
             field: required(string),

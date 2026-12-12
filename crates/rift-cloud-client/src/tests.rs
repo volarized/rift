@@ -49,10 +49,10 @@ mod collection;
 mod declaration;
 mod documentation;
 mod exact_runtime;
-mod facets;
 mod pages;
 mod pattern;
 mod resolution;
+mod sources;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -102,8 +102,8 @@ enum OperationFixture {
     Valid,
     ExactSymbol(serde_json::Value),
     SourceDeclarations(serde_json::Value, StatusCode),
-    /// The `/v1/facets` answer: this body with this status, or a problem for a 404.
-    Facets(serde_json::Value, StatusCode),
+    /// The `/v1/sources` answer: this body with this status, or a problem for a 404.
+    Sources(serde_json::Value, StatusCode),
     Documentation {
         search: serde_json::Value,
         symbols: serde_json::Value,
@@ -414,47 +414,34 @@ fn operation_response(
     if path.ends_with("/symbols") {
         if let OperationFixture::ExactSymbol(value) = mode {
             return json_response(
-                &facets_list(declaration_page(value.clone(), request_body)),
+                &symbol_list(declaration_page(value.clone(), request_body)),
                 None,
             );
         }
         return operation_symbol_response(mode, request_body);
     }
-    if path.ends_with("/facets") && request_names(request_body, "positions") {
-        if let OperationFixture::SourceDeclarations(value, status) = mode {
-            let mut response = json_response(value, None);
-            *response.status_mut() = *status;
-            return response;
+    if path.ends_with("/sources") {
+        if request_names(request_body, "positions") {
+            return match mode {
+                OperationFixture::SourceDeclarations(value, status) => {
+                    let mut response = json_response(value, None);
+                    *response.status_mut() = *status;
+                    response
+                }
+                _ => status_response(StatusCode::NOT_FOUND),
+            };
         }
-        return json_response(&declaration::declaration_response_json(), None);
-    }
-    if path.ends_with("/facets") {
         return match mode {
-            OperationFixture::Facets(_, StatusCode::NOT_FOUND) => {
-                problem_response(StatusCode::NOT_FOUND)
-            }
-            OperationFixture::Facets(value, status) => {
-                let mut response = json_response(
-                    &facets_list(declaration_page(value.clone(), request_body)),
-                    None,
-                );
+            OperationFixture::Sources(value, status) => {
+                let mut response = json_response(value, None);
                 *response.status_mut() = *status;
                 response
             }
             OperationFixture::CollectionBounds { source_bytes, .. } => json_response(
-                &facets_list(declaration_page(
-                    facets::single_syntax_element_response_json(*source_bytes),
-                    request_body,
-                )),
+                &sources::single_syntax_element_response_json(*source_bytes),
                 None,
             ),
-            _ => json_response(
-                &facets_list(declaration_page(
-                    facets::facets_response_json(),
-                    request_body,
-                )),
-                None,
-            ),
+            _ => json_response(&sources::source_response_json(), None),
         };
     }
     status_response(StatusCode::NOT_FOUND)
@@ -488,13 +475,13 @@ fn operation_pattern_response(
 /// The `page_limit_max` the pattern fixture advertises, below the client's own bound.
 const PATTERN_PAGE_LIMIT_ADVERTISED: i64 = 200;
 
-/// A `/v1/facets` or `/v1/symbols` answer holding the entry of the one requested symbol.
-fn facets_list(symbol: serde_json::Value) -> serde_json::Value {
+/// A `/v1/sources` or `/v1/symbols` answer holding the entry of the one requested symbol.
+fn symbol_list(symbol: serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "symbols": serde_json::Value::Array(vec![symbol]) })
 }
 
 /// Whether a request body names `field`: a pattern request on `/v1/search`, a positions
-/// request on `/v1/facets`.
+/// request on `/v1/sources`.
 fn request_names(request_body: &[u8], field: &str) -> bool {
     serde_json::from_slice::<serde_json::Value>(request_body)
         .is_ok_and(|request| request.get(field).is_some())
@@ -590,7 +577,7 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
             source_bytes_max, ..
         } => {
             value["supported_features"] =
-                serde_json::json!(["context", "search", "symbols", "patterns", "facets"]);
+                serde_json::json!(["context", "search", "symbols", "patterns", "sources"]);
             value["bounds"]["request_body_bytes_max"] =
                 serde_json::json!(rift_protocol::configuration::GLOBAL_REQUEST_BYTES_MAX);
             value["bounds"]["response_body_bytes_max"] =
@@ -606,9 +593,9 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
         OperationFixture::PageLimitMax(advertised) => {
             value["bounds"]["page_limit_max"] = serde_json::json!(advertised);
         }
-        OperationFixture::Facets(_, _) => {
+        OperationFixture::Sources(_, _) => {
             value["supported_features"] =
-                serde_json::json!(["context", "search", "symbols", "facets"]);
+                serde_json::json!(["context", "search", "symbols", "sources"]);
         }
         OperationFixture::Declarations | OperationFixture::SourceDeclarations(_, _) => {
             value["supported_features"] =
@@ -626,7 +613,7 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
                 "symbols",
                 "patterns",
                 "declarations",
-                "facets"
+                "sources"
             ]);
         }
         _ => {}
@@ -828,7 +815,7 @@ fn operation_symbol_response(mode: &OperationFixture, request_body: &[u8]) -> Re
         | OperationFixture::DocumentationBounds { symbols, .. } => symbols.clone(),
         _ => symbol_result_json("demo", "first"),
     };
-    json_response(&facets_list(declaration_page(value, request_body)), None)
+    json_response(&symbol_list(declaration_page(value, request_body)), None)
 }
 
 fn query_page(query: Option<&str>) -> Option<&str> {
@@ -1807,7 +1794,7 @@ async fn operation_failure(
             )
             .await
             .err(),
-        Endpoint::Facets => client.facets(&facets::facets_request()).await.err(),
+        Endpoint::Sources => client.read_source(&sources::source_request()).await.err(),
     }
 }
 
@@ -1926,7 +1913,7 @@ async fn test_fixture_every_operation_answers_problem_statuses() {
         Endpoint::Context,
         Endpoint::Search,
         Endpoint::Symbols,
-        Endpoint::Facets,
+        Endpoint::Sources,
     ];
     let statuses = DOCUMENTED_PROBLEM_STATUSES
         .map(|status| (status, true))
@@ -2545,7 +2532,7 @@ async fn source_declaration_batch_preserves_runtime_and_stub_owners_in_request_o
     let requests = server.state.request_log.lock().await;
     let sent = requests
         .iter()
-        .find(|sent| sent.path.ends_with("/facets") && request_names(&sent.body, "positions"))
+        .find(|sent| sent.path.ends_with("/sources") && request_names(&sent.body, "positions"))
         .expect("position request");
     assert_eq!(sent.query, None);
     assert_eq!(
@@ -3133,7 +3120,7 @@ async fn test_fixture_enforces_active_server_bounds() {
     let mut search_page = search_page_json("demo", None, "analyzer-v2", "first");
     numbered_page(&mut search_page, Some("page=1&max_results=2"), 1);
     let search_page = search_page.to_string();
-    let symbol_page = facets_list(symbol_result_json("demo", "first")).to_string();
+    let symbol_page = symbol_list(symbol_result_json("demo", "first")).to_string();
     for (endpoint, page) in [
         (crate::contract::Endpoint::Search, search_page),
         (crate::contract::Endpoint::Symbols, symbol_page),

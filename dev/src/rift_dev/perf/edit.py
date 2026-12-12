@@ -215,7 +215,7 @@ async def read_edit(
     while True:
         try:
             result = only_symbol(
-                await client.call("facets", {"fqdn": symbol, "max_results": 10})
+                await client.call("symbols", {"fqdn": symbol, "max_results": 10})
             )
             break
         except ToolFailure as failure:
@@ -224,7 +224,7 @@ async def read_edit(
             if failure.retry != "same_request":
                 raise
             await asyncio.sleep(0.01)
-    declarations = array_value(result["declarations"], "facets declarations")
+    declarations = array_value(result["declarations"], "symbol declarations")
     sources = [
         object_value(object_value(row, "declaration")["source"], "source")
         for row in declarations
