@@ -33,6 +33,12 @@ use same_file::Handle;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RootIdentity(Arc<Handle>);
 
+impl RootIdentity {
+    pub(crate) fn from_file(file: fs::File) -> std::io::Result<Self> {
+        Handle::from_file(file).map(|handle| Self(Arc::new(handle)))
+    }
+}
+
 /// Whether file metadata on the workspace filesystem records a status change time that
 /// every write moves.
 ///

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use rift_core::{FileStat, GitBlobId};
 use rift_error::{RiftError, errors};
 
+use crate::capture::RootIdentity;
 use crate::{WorkspaceContentCache, WorkspaceIndexLimits, WorkspaceSourcePolicy};
 
 /// Bounded immutable object bytes, shared independently of syntax and contributions.
@@ -23,6 +24,7 @@ impl WorkspaceContentCache {
     /// The caller resolves access and entry modes before this lookup. Entry and retained-byte
     /// limits use the selected workspace's file-count and aggregate-byte bounds. A smaller
     /// selection trims the cache before reuse; outstanding readers retain their own bytes.
+    /// Retained byte charges count buffer capacity, including reused Git tree allocations.
     ///
     /// # Errors
     /// Refuses unavailable objects and files above the selected per-file byte bound.
@@ -46,9 +48,9 @@ impl WorkspaceContentCache {
         if let Some(shared) = held.entries.get(&file.blob()) {
             return Ok(Arc::clone(shared));
         }
-        held.trim(limits, bytes.len(), 1);
-        if bytes.len() <= limits.workspace_bytes_max() && limits.files_max() > 0 {
-            held.bytes += bytes.len();
+        held.trim(limits, bytes.capacity(), 1);
+        if bytes.capacity() <= limits.workspace_bytes_max() && limits.files_max() > 0 {
+            held.bytes += bytes.capacity();
             held.entries.insert(file.blob(), Arc::clone(&bytes));
         }
         Ok(bytes)
@@ -63,7 +65,7 @@ impl ObjectBytes {
             let Some((_, removed)) = self.entries.pop_first() else {
                 break;
             };
-            self.bytes -= removed.len();
+            self.bytes -= removed.capacity();
         }
     }
 }
@@ -72,11 +74,20 @@ impl WorkspaceSourcePolicy {
     /// Reads original saved bytes from a visible regular file without following symlinks.
     ///
     /// File access is independent of language support and syntax admission. Directory handles
-    /// keep traversal below the accepted root; the file's stat must remain stable during read.
+    /// keep traversal below the accepted root. Canonical names, root and file identities,
+    /// and file stat are validated against the opened handles before and after byte reads.
     ///
     /// # Errors
     /// Refuses hidden paths, symlinks, unavailable files, concurrent writes and oversized files.
     pub fn source_bytes(&self, path: &str) -> Result<Vec<u8>, RiftError> {
+        self.source_bytes_with(path, |_| {})
+    }
+
+    fn source_bytes_with(
+        &self,
+        path: &str,
+        mut observe: impl FnMut(SourceReadStep),
+    ) -> Result<Vec<u8>, RiftError> {
         let limits = self.source_limits();
         if !rift_protocol::identity::source_unit_path_is_valid(path) {
             return Err(unavailable(path));
@@ -94,16 +105,19 @@ impl WorkspaceSourcePolicy {
         if canonical != absolute {
             return Err(unavailable(path));
         }
-        let file = open_below(self.source_root(), path)?;
-        let before = file.metadata().map_err(|error| storage(path, error))?;
-        if !before.is_file() {
+        let metadata =
+            std::fs::symlink_metadata(&absolute).map_err(|error| storage(path, error))?;
+        if !metadata.is_file() {
             return Err(unavailable(path));
         }
-        let bytes = crate::workspace::read_file_bytes(&file, &absolute, limits)?;
-        let after = file.metadata().map_err(|error| storage(path, error))?;
-        if FileStat::of(&before) != FileStat::of(&after) {
-            return Err(unavailable(path));
-        }
+        let stat = FileStat::of(&metadata);
+        observe(SourceReadStep::Validated);
+        let opened = open_below(self, path)?;
+        observe(SourceReadStep::Opened);
+        opened.validate(self, path, &absolute, stat)?;
+        let bytes = crate::workspace::read_file_bytes(&opened.file, &absolute, limits)?;
+        observe(SourceReadStep::Read);
+        opened.validate(self, path, &absolute, stat)?;
         if bytes.len() > limits.file_bytes_max() {
             return Err(unavailable(path));
         }
@@ -111,16 +125,140 @@ impl WorkspaceSourcePolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceReadStep {
+    Validated,
+    Opened,
+    Read,
+}
+
+struct OpenedSource {
+    root: RootIdentity,
+    file: File,
+    #[cfg(windows)]
+    _parents: Vec<File>,
+}
+
+impl OpenedSource {
+    fn validate(
+        &self,
+        policy: &WorkspaceSourcePolicy,
+        path: &str,
+        absolute: &Path,
+        stat: FileStat,
+    ) -> Result<(), RiftError> {
+        validate_root(policy, &self.root, path)?;
+        validate_name(absolute, path)?;
+        let held = same_file::Handle::from_file(
+            self.file
+                .try_clone()
+                .map_err(|error| storage(path, error))?,
+        )
+        .map_err(|error| storage(path, error))?;
+        let named_file = open_below(policy, path)?;
+        let named = same_file::Handle::from_file(
+            named_file
+                .file
+                .try_clone()
+                .map_err(|error| storage(path, error))?,
+        )
+        .map_err(|error| storage(path, error))?;
+        let metadata = self.file.metadata().map_err(|error| storage(path, error))?;
+        let named_metadata = named_file
+            .file
+            .metadata()
+            .map_err(|error| storage(path, error))?;
+        if held != named
+            || !metadata.is_file()
+            || !named_metadata.is_file()
+            || FileStat::of(&metadata) != stat
+            || FileStat::of(&named_metadata) != stat
+            || !policy.visible(absolute)
+        {
+            return Err(unavailable(path));
+        }
+        validate_name(absolute, path)?;
+        validate_root(policy, &self.root, path)
+    }
+}
+
+fn validate_name(absolute: &Path, path: &str) -> Result<(), RiftError> {
+    if std::fs::canonicalize(absolute).map_err(|error| storage(path, error))? != absolute {
+        return Err(unavailable(path));
+    }
+    Ok(())
+}
+
+fn validate_root(
+    policy: &WorkspaceSourcePolicy,
+    opened: &RootIdentity,
+    path: &str,
+) -> Result<(), RiftError> {
+    let root = policy.source_root();
+    validate_name(root, path)?;
+    if opened != policy.source_root_identity() {
+        return Err(unavailable(path));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn root_identity(root: &Path) -> Result<RootIdentity, RiftError> {
+    validate_name(root, "source root")?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let file = {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        File::options()
+            .read(true)
+            .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC).bits())
+            .open(root)
+            .map_err(|error| storage("source root", error))?
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        // Observe identity without preventing the workspace from moving between reads.
+        let file = File::options()
+            .read(true)
+            .share_mode(7)
+            .custom_flags(0x0020_0000 | 0x0200_0000)
+            .open(root)
+            .map_err(|error| storage("source root", error))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| storage("source root", error))?;
+        if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
+            return Err(unavailable("source root"));
+        }
+        file
+    };
+    RootIdentity::from_file(file).map_err(|error| storage("source root", error))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn root_identity(_root: &Path) -> Result<RootIdentity, RiftError> {
+    Err(unavailable("source root"))
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open_below(root: &Path, path: &str) -> Result<File, RiftError> {
+fn open_below(policy: &WorkspaceSourcePolicy, path: &str) -> Result<OpenedSource, RiftError> {
     use nix::fcntl::{OFlag, openat};
     use nix::sys::stat::Mode;
     use std::os::unix::fs::OpenOptionsExt as _;
+    let root = policy.source_root();
     let mut directory = File::options()
         .read(true)
         .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC).bits())
         .open(root)
         .map_err(|error| storage(path, error))?;
+    let opened_root = RootIdentity::from_file(
+        directory
+            .try_clone()
+            .map_err(|error| storage(path, error))?,
+    )
+    .map_err(|error| storage(path, error))?;
+    validate_root(policy, &opened_root, path)?;
     let mut components = path.split('/').peekable();
     while let Some(component) = components.next() {
         let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
@@ -134,7 +272,10 @@ fn open_below(root: &Path, path: &str) -> Result<File, RiftError> {
                 .map_err(|error| storage(path, error))?,
         );
         if components.peek().is_none() {
-            return Ok(file);
+            return Ok(OpenedSource {
+                root: opened_root,
+                file,
+            });
         }
         directory = file;
     }
@@ -142,14 +283,16 @@ fn open_below(root: &Path, path: &str) -> Result<File, RiftError> {
 }
 
 #[cfg(windows)]
-fn open_below(root: &Path, path: &str) -> Result<File, RiftError> {
+fn open_below(policy: &WorkspaceSourcePolicy, path: &str) -> Result<OpenedSource, RiftError> {
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
     // Denying delete sharing pins every opened parent against replacement during traversal.
     const SHARE_READ_WRITE: u32 = 3;
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const REPARSE_POINT: u32 = 0x400;
+    let root = policy.source_root();
     let mut parents = Vec::new();
+    let mut opened_root = None;
     let mut absolute = root.to_path_buf();
     for component in std::iter::once("").chain(path.split('/')) {
         absolute.push(component);
@@ -163,13 +306,24 @@ fn open_below(root: &Path, path: &str) -> Result<File, RiftError> {
         if metadata.file_attributes() & REPARSE_POINT != 0 {
             return Err(unavailable(path));
         }
+        if opened_root.is_none() {
+            let identity =
+                RootIdentity::from_file(file.try_clone().map_err(|error| storage(path, error))?)
+                    .map_err(|error| storage(path, error))?;
+            validate_root(policy, &identity, path)?;
+            opened_root = Some(identity);
+        }
         parents.push(file);
     }
-    parents.pop().ok_or_else(|| unavailable(path))
+    Ok(OpenedSource {
+        file: parents.pop().ok_or_else(|| unavailable(path))?,
+        root: opened_root.ok_or_else(|| unavailable(path))?,
+        _parents: parents,
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn open_below(_root: &Path, path: &str) -> Result<File, RiftError> {
+fn open_below(_policy: &WorkspaceSourcePolicy, path: &str) -> Result<OpenedSource, RiftError> {
     Err(unavailable(path))
 }
 
@@ -225,7 +379,8 @@ mod tests {
         assert_eq!(&**first, b"first");
         let held = lock(&cache.object_bytes);
         assert_eq!(held.entries.len(), 1);
-        assert_eq!(held.bytes, 6);
+        assert_eq!(second.len(), 6);
+        assert_eq!(held.bytes, second.capacity());
         drop(held);
         let lowered = WorkspaceIndexLimits::new(1, 4, 4, 8, 8)?;
         assert!(
@@ -402,6 +557,240 @@ mod policy_tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use rift_core::{SourceVisibility, TextFileInclusion};
+    use rift_history::fixture::{commit_all, init};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn saved_access_validates_canonical_names_at_opened_handles() -> TestResult {
+        for step in [
+            SourceReadStep::Validated,
+            SourceReadStep::Opened,
+            SourceReadStep::Read,
+        ] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().join("root");
+            std::fs::create_dir(&root)?;
+            std::fs::write(root.join("file"), "visible")?;
+            let policy = WorkspaceSourcePolicy::for_source(
+                &root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::new(vec!["file".into()], vec!["FILE".into()], true),
+                &TextFileInclusion::default(),
+                "file",
+            )?;
+            let mut read = false;
+            let mut changed = false;
+            let mut blocked = false;
+            let result = policy.source_bytes_with("file", |observed| {
+                read |= observed == SourceReadStep::Read;
+                if observed == step {
+                    if let Err(error) = std::fs::rename(root.join("file"), root.join("FILE")) {
+                        assert!(
+                            cfg!(windows) && step != SourceReadStep::Validated,
+                            "rename fixture: {error}"
+                        );
+                        changed = true;
+                        blocked = true;
+                        return;
+                    }
+                    std::fs::write(root.join("FILE"), "excluded").expect("replace contents");
+                    changed = true;
+                }
+            });
+            assert!(changed);
+            if blocked {
+                assert_eq!(result?, b"visible", "opened handles prevent the rename");
+            } else {
+                assert!(result.is_err(), "renamed file at {step:?}: {result:?}");
+                assert_eq!(
+                    read,
+                    step == SourceReadStep::Read,
+                    "refused before byte reads"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_access_refuses_a_replaced_accepted_root() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("root");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("file"), "accepted bytes")?;
+        let policy = WorkspaceSourcePolicy::for_source(
+            &root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            "file",
+        )?;
+        std::fs::rename(&root, directory.path().join("previous"))?;
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("file"), "replacement bytes")?;
+        assert!(policy.source_bytes("file").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_access_validates_opened_root_name_and_identity_during_reads() -> TestResult {
+        for replace in [false, true] {
+            for step in [
+                SourceReadStep::Validated,
+                SourceReadStep::Opened,
+                SourceReadStep::Read,
+            ] {
+                let directory = tempfile::tempdir()?;
+                let root = directory.path().join("root");
+                std::fs::create_dir(&root)?;
+                std::fs::write(root.join("file"), "visible")?;
+                let policy = WorkspaceSourcePolicy::for_source(
+                    &root,
+                    WorkspaceIndexLimits::default(),
+                    &SourceVisibility::default(),
+                    &TextFileInclusion::default(),
+                    "file",
+                )?;
+                let mut blocked = false;
+                let mut changed = false;
+                let result = policy.source_bytes_with("file", |observed| {
+                    if observed != step {
+                        return;
+                    }
+                    let moved = directory
+                        .path()
+                        .join(if replace { "previous" } else { "ROOT" });
+                    if let Err(error) = std::fs::rename(&root, &moved) {
+                        assert!(
+                            cfg!(windows) && step != SourceReadStep::Validated,
+                            "rename fixture: {error}"
+                        );
+                        blocked = true;
+                    } else if replace {
+                        std::fs::create_dir(&root).expect("replace root");
+                        std::fs::write(root.join("file"), "other").expect("replacement bytes");
+                    }
+                    changed = true;
+                });
+                assert!(changed);
+                if blocked {
+                    assert_eq!(result?, b"visible", "opened parents prevent the rename");
+                } else {
+                    assert!(
+                        result.is_err(),
+                        "renamed root at {step:?}, replacement {replace}: {result:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn saved_access_refuses_fifo_replacements_without_reading_bytes() -> TestResult {
+        use nix::sys::stat::Mode;
+        for (replace_root, step) in [
+            (true, SourceReadStep::Validated),
+            (false, SourceReadStep::Opened),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().join("root");
+            std::fs::create_dir(&root)?;
+            std::fs::write(root.join("file"), "visible")?;
+            let policy = WorkspaceSourcePolicy::for_source(
+                &root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+                "file",
+            )?;
+            let mut changed = false;
+            let mut read = false;
+            let result = policy.source_bytes_with("file", |observed| {
+                read |= observed == SourceReadStep::Read;
+                if observed == step {
+                    let target = if replace_root {
+                        root.clone()
+                    } else {
+                        root.join("file")
+                    };
+                    std::fs::rename(&target, directory.path().join("previous"))
+                        .expect("rename fixture");
+                    nix::unistd::mkfifo(&target, Mode::S_IRUSR | Mode::S_IWUSR)
+                        .expect("FIFO fixture");
+                    changed = true;
+                }
+            });
+            assert!(changed);
+            assert!(result.is_err());
+            assert!(
+                !read,
+                "nonregular replacements are refused before byte reads"
+            );
+        }
+        Ok(())
+    }
+
+    fn committed_file(root: &Path, path: &str) -> rift_history::GitSourceFile {
+        let repository = rift_history::Repository::open(root).expect("repository");
+        let revision = repository.resolve("HEAD").expect("commit");
+        repository
+            .source_file(rift_history::GitSourceState::Commit(revision), None, path)
+            .expect("committed file")
+    }
+
+    #[test]
+    fn committed_wide_tree_charges_retained_capacity_and_reduced_bounds() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        for index in 0..512 {
+            std::fs::write(
+                root.join(format!("wide-{index:04}-{}", "x".repeat(80))),
+                "wide",
+            )?;
+        }
+        std::fs::write(root.join("first"), "first")?;
+        std::fs::write(root.join("second"), "second")?;
+        commit_all(root, "wide tree");
+        let cache = WorkspaceContentCache::default();
+        let broad = WorkspaceIndexLimits::new(8, 16, 2 * 1024 * 1024, 8, 8)?;
+        let first = cache.git_source_bytes(&committed_file(root, "first"), broad)?;
+        assert_eq!(&**first, b"first");
+        assert!(
+            first.capacity() > 4096,
+            "tree allocation reused: {}",
+            first.capacity()
+        );
+        assert_eq!(lock(&cache.object_bytes).bytes, first.capacity());
+        let again = cache.git_source_bytes(&committed_file(root, "first"), broad)?;
+        assert!(Arc::ptr_eq(&first, &again));
+        let one = WorkspaceIndexLimits::new(8, 16, first.capacity(), 8, 8)?;
+        let second = cache.git_source_bytes(&committed_file(root, "second"), one)?;
+        assert_eq!(&**second, b"second");
+        {
+            let held = lock(&cache.object_bytes);
+            assert_eq!(held.entries.len(), 1);
+            assert_eq!(held.bytes, second.capacity());
+            assert!(held.bytes <= one.workspace_bytes_max());
+        }
+        let lowered = WorkspaceIndexLimits::new(8, 16, second.capacity() - 1, 8, 8)?;
+        let uncached = cache.git_source_bytes(&committed_file(root, "second"), lowered)?;
+        assert_eq!(&**uncached, b"second");
+        assert!(lock(&cache.object_bytes).entries.is_empty());
+        assert_eq!(lock(&cache.object_bytes).bytes, 0);
+        assert_eq!(&**first, b"first");
+        assert_eq!(&**second, b"second");
         Ok(())
     }
 }

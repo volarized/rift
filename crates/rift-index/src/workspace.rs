@@ -692,6 +692,8 @@ impl std::error::Error for ReadableSymbolMissing {}
 #[derive(Debug)]
 pub struct WorkspaceSourcePolicy {
     selected_source: Option<PathBuf>,
+    /// Keeps the accepted directory identity alive while its path policy is used.
+    source_root_identity: RootIdentity,
     root: PathBuf,
     watched_root: PathBuf,
     limits: WorkspaceIndexLimits,
@@ -710,6 +712,10 @@ impl WorkspaceSourcePolicy {
     #[must_use]
     pub fn source_root(&self) -> &Path {
         &self.root
+    }
+
+    pub(crate) fn source_root_identity(&self) -> &RootIdentity {
+        &self.source_root_identity
     }
 
     /// The bounds accepted with this source policy.
@@ -819,6 +825,7 @@ impl WorkspaceSourcePolicy {
     ) -> Result<Self, RiftError> {
         let watched_root = root.to_path_buf();
         let root = canonical_root(root)?;
+        let source_root_identity = crate::source_bytes::root_identity(&root)?;
         let matcher = Arc::new(PathMatcher::build_with_force_include(
             &root,
             visibility.include(),
@@ -835,6 +842,7 @@ impl WorkspaceSourcePolicy {
         let status_change_time = StatusChangeTime::of(&root);
         Ok(Self {
             selected_source: None,
+            source_root_identity,
             root,
             watched_root,
             limits,
