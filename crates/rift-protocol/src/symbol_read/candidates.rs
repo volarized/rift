@@ -132,49 +132,63 @@ impl SymbolCandidatesParams {
         self.source_matches(source, false)
     }
 
+    /// Whether a selected source agrees with a retained source.
+    #[must_use]
+    pub fn accepts_selected_source(selected: &SourceAddress, source: &SourceAddress) -> bool {
+        Self::selected_source_matches(selected, source, false)
+    }
+
     fn source_matches(&self, source: &SourceAddress, resolved_reference: bool) -> bool {
         self.source.as_ref().is_none_or(|selected| {
-            selected.namespace() == source.namespace()
-                && selected.target() == source.target()
-                && [
-                    "project",
-                    "worktree",
-                    "submodule",
-                    "profile",
-                    "revision",
-                    "cached",
-                    "registry",
-                    "package",
-                    "artifact",
-                    "runtime",
-                    "host",
-                    "repository",
-                ]
-                .iter()
-                .all(|key| {
-                    selected.selector(key).is_none_or(|value| {
-                        source.selector(key) == Some(value)
-                            || (resolved_reference
-                                && *key == "revision"
-                                && selected.namespace() == crate::identity::SourceNamespace::Local
-                                && crate::revision::Revision::parse(&format!(
-                                    "rift://revision/git/{value}"
-                                ))
-                                .is_ok_and(|revision| {
-                                    matches!(
-                                        revision.point(),
-                                        crate::revision::RevisionPoint::Reference(_)
-                                    )
-                                })
-                                && source.selector(key).is_some_and(|commit| {
-                                    crate::revision::Revision::commit(commit).is_ok()
-                                }))
-                    })
-                })
-                && selected
-                    .range()
-                    .is_none_or(|range| source.range() == Some(range))
+            Self::selected_source_matches(selected, source, resolved_reference)
         })
+    }
+
+    fn selected_source_matches(
+        selected: &SourceAddress,
+        source: &SourceAddress,
+        resolved_reference: bool,
+    ) -> bool {
+        selected.namespace() == source.namespace()
+            && selected.target() == source.target()
+            && [
+                "project",
+                "worktree",
+                "submodule",
+                "profile",
+                "revision",
+                "cached",
+                "registry",
+                "package",
+                "artifact",
+                "runtime",
+                "host",
+                "repository",
+            ]
+            .iter()
+            .all(|key| {
+                selected.selector(key).is_none_or(|value| {
+                    source.selector(key) == Some(value)
+                        || (resolved_reference
+                            && *key == "revision"
+                            && selected.namespace() == crate::identity::SourceNamespace::Local
+                            && crate::revision::Revision::parse(&format!(
+                                "rift://revision/git/{value}"
+                            ))
+                            .is_ok_and(|revision| {
+                                matches!(
+                                    revision.point(),
+                                    crate::revision::RevisionPoint::Reference(_)
+                                )
+                            })
+                            && source.selector(key).is_some_and(|commit| {
+                                crate::revision::Revision::commit(commit).is_ok()
+                            }))
+                })
+            })
+            && selected
+                .range()
+                .is_none_or(|range| source.range() == Some(range))
     }
 }
 

@@ -127,7 +127,7 @@ impl CandidateContribution {
     /// Matches retained source metadata using the same selectors as candidate reads.
     #[must_use]
     pub fn matches_source(&self, source: &SourceAddress) -> bool {
-        source_matches(source, &self.source.uri)
+        SymbolCandidatesParams::accepts_selected_source(source, &self.source.uri)
     }
     /// Public symbol address established by the language provider.
     #[must_use]
