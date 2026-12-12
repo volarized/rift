@@ -13,6 +13,23 @@ use rift_index::{WorkspaceIndex, WorkspaceSymbolView};
 use super::ReadService;
 
 impl ReadService {
+    /// Builds and attaches canonical calls from this snapshot's admitted static resolver.
+    /// The caller supplies the local source context established for this selected workspace.
+    /// Candidate edge adapters prepare once, then use [`Self::published_occurrences`] with
+    /// the complete binding, source, provider and explicit kind selection. They retain both
+    /// original records and compatible groups, including competing claims and empty candidates.
+    /// Missing coverage is an unavailable result. A logical-address adjacency cannot replace it.
+    ///
+    /// # Errors
+    /// Refuses unavailable candidate metadata, conflicting context or publication bounds.
+    pub fn with_static_call_publication(
+        self,
+        context: rift_protocol::context::LocalContext,
+    ) -> Result<Self, SymbolUnavailableReason> {
+        let publication = self.index.static_call_publication(&context)?;
+        self.with_occurrence_publication(context, publication)
+    }
+
     /// Attaches one occurrence publication to this immutable read snapshot.
     ///
     /// # Errors

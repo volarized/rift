@@ -62,8 +62,8 @@ pub use selection::{
 };
 #[cfg(feature = "collector")]
 pub use semantic::{
-    BuiltSemantics, PlacedDocument, PreparedProjectSemantics, PreparedSemantics, StaticUsage,
-    WorkspaceSemantics,
+    BuiltSemantics, PlacedDocument, PreparedProjectSemantics, PreparedSemantics, StaticCall,
+    StaticUsage, WorkspaceSemantics,
 };
 #[cfg(feature = "collector")]
 pub use source::{FileDigest, IndexedFile};

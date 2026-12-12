@@ -5657,6 +5657,21 @@ impl WorkspaceIndex {
         self.semantics.static_usage_evidence(target)
     }
 
+    /// Original call evidence from the captured static pass, before graph projection.
+    pub fn static_calls(&self) -> impl Iterator<Item = rift_analysis::StaticCall<'_>> {
+        self.semantics.static_calls()
+    }
+
+    pub(crate) fn static_call_evidence_complete(&self, path: &ProjectPath) -> bool {
+        let Ok(unit) = rift_syntax::DocumentPlacement::project_path(path) else {
+            return false;
+        };
+        self.warnings.is_empty()
+            && self
+                .semantics
+                .static_call_evidence_complete(unit.unit(), None)
+    }
+
     /// Assembles readable symbol through its normalized record.
     ///
     /// # Errors

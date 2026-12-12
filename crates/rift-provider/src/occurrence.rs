@@ -19,7 +19,7 @@ use crate::{
 pub const OCCURRENCE_PUBLICATION_BYTES_MAX: usize = 64 * 1024 * 1024;
 /// Most competing exact target coordinates retained for one portable occurrence.
 pub const OCCURRENCE_TARGETS_MAX: usize = 256;
-const FORMAT: &[u8] = b"rift-occurrences\x01";
+const FORMAT: &[u8] = b"rift-occurrences\x02";
 type OriginalRows = BTreeMap<Vec<u8>, (StoredOccurrence, bool)>;
 type CandidateRows = BTreeMap<OccurrenceCandidate, OriginalRows>;
 
@@ -114,6 +114,7 @@ pub struct OccurrencePublication {
     coverage: BTreeMap<EdgeProvider, bool>,
     context: LocalContext,
     evidence: PublicationEvidence,
+    kinds: BTreeSet<EdgeKind>,
 }
 
 impl OccurrencePublication {
@@ -127,6 +128,29 @@ impl OccurrencePublication {
         context: LocalContext,
         evidence: PublicationEvidence,
         limits: PublicationLimits,
+    ) -> Result<Self, SymbolUnavailableReason> {
+        Self::new_for_kinds(
+            records,
+            coverage,
+            context,
+            evidence,
+            limits,
+            BTreeSet::new(),
+        )
+    }
+
+    /// Admits a publication restricted to explicitly requested portable kinds.
+    /// An empty kind set retains the unrestricted provider contract.
+    ///
+    /// # Errors
+    /// Returns the same admission failures as [`Self::new`].
+    pub fn new_for_kinds(
+        records: Vec<StoredOccurrence>,
+        coverage: BTreeMap<EdgeProvider, bool>,
+        context: LocalContext,
+        evidence: PublicationEvidence,
+        limits: PublicationLimits,
+        kinds: BTreeSet<EdgeKind>,
     ) -> Result<Self, SymbolUnavailableReason> {
         if records.len() > limits.contributions_per_provider_max() {
             return Err(SymbolUnavailableReason::ResultBound);
@@ -142,6 +166,7 @@ impl OccurrencePublication {
             coverage,
             context,
             evidence,
+            kinds,
         };
         publication.encode()?;
         Ok(publication)
@@ -181,6 +206,7 @@ impl OccurrencePublication {
                 self.context.inputs(),
                 &self.evidence,
                 &self.coverage,
+                &self.kinds,
                 &self.records,
             ),
             OCCURRENCE_PUBLICATION_BYTES_MAX - FORMAT.len(),
@@ -206,11 +232,11 @@ impl OccurrencePublication {
         let payload = bytes
             .strip_prefix(FORMAT)
             .ok_or(SymbolUnavailableReason::CorruptPublication)?;
-        let (source, inputs, evidence, coverage, records) = serde_json::from_slice(payload)
+        let (source, inputs, evidence, coverage, kinds, records) = serde_json::from_slice(payload)
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
         let context = LocalContext::capture(source, inputs)
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
-        Self::new(records, coverage, context, evidence, limits)
+        Self::new_for_kinds(records, coverage, context, evidence, limits, kinds)
     }
 
     /// Selects exact candidate members before grouping, bounds and candidate paging.
@@ -230,6 +256,11 @@ impl OccurrencePublication {
             return Err(SymbolUnavailableReason::ResultBound);
         }
         self.accept_publication(context, evidence)?;
+        if !self.kinds.is_empty()
+            && (request.kinds.is_empty() || !request.kinds.is_subset(&self.kinds))
+        {
+            return Err(SymbolUnavailableReason::InsufficientCoverage);
+        }
         self.accept_coverage(&request.providers)?;
         let catalog = catalog
             .clone()

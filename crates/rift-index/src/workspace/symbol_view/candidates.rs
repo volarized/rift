@@ -28,7 +28,16 @@ impl WorkspaceIndex {
             && self
                 .symbol_coverage()
                 .semantic_language_complete(&address.language());
-        catalog(self.normalized_graph(), address, complete, &self.files)
+        catalog(
+            self.normalized_graph(),
+            Some(address),
+            complete,
+            &self.files,
+        )
+    }
+
+    pub(crate) fn occurrence_candidates(&self) -> Result<SymbolCandidateCatalog, RiftError> {
+        catalog(self.normalized_graph(), None, false, &self.files)
     }
 }
 
@@ -43,7 +52,7 @@ impl WorkspaceSymbolView {
     ) -> Result<SymbolCandidateCatalog, RiftError> {
         catalog(
             self.normalized_graph(),
-            address,
+            Some(address),
             self.identity_complete
                 && self
                     .declarations
@@ -55,7 +64,7 @@ impl WorkspaceSymbolView {
 
 fn catalog(
     graph: &NormalizedGraph,
-    address: &SymbolAddress,
+    address: Option<&SymbolAddress>,
     mut complete: bool,
     files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
 ) -> Result<SymbolCandidateCatalog, RiftError> {
@@ -64,7 +73,7 @@ fn catalog(
         let Some((_, Some(owner))) = graph.record_state(position) else {
             continue;
         };
-        if owner.language().name != address.language().name {
+        if address.is_some_and(|address| owner.language().name != address.language().name) {
             continue;
         }
         let public = rift_analysis::PackageAnalyzer::symbol_address(
@@ -72,7 +81,7 @@ fn catalog(
             &owner.language(),
             &owner.path(),
         )?;
-        if &public != address {
+        if address.is_some_and(|address| &public != address) {
             continue;
         }
         let members = graph
