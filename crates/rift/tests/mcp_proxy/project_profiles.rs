@@ -184,7 +184,19 @@ async fn assert_list_reads_across_projects(
         "SELECT DISTINCT ?symbol ?order {{ VALUES (?symbol ?order) {{ (<{profile_id}> 0) (<{primary_id}> 1) }} ?element a :SyntaxElement; :of ?symbol; :index 0 }} ORDER BY ?order"
     );
     let answer = proxied_call(client, "search", &json!({"query":query})).await?;
-    let rows = crate::workspace_client::query::rows(&answer)?;
+    assert_eq!(answer["outcome"], "unavailable", "{answer}");
+    assert_eq!(answer["reason"], "insufficient_coverage", "{answer}");
+    // Each syntax read selects one project's publication; a VALUES list does not
+    // select a combined graph of registered projects.
+    let mut rows = Vec::new();
+    for id in [profile_id, primary_id] {
+        rows.extend(
+            crate::workspace_client::syntax_rows(client, id, None)
+                .await?
+                .into_iter()
+                .filter(|row| row["index"]["value"] == "0"),
+        );
+    }
     let ids = rows
         .iter()
         .map(|row| crate::workspace_client::query::iri(row, "symbol"))

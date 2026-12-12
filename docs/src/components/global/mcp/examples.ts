@@ -120,5 +120,4 @@ export const GLOBAL_EXAMPLES: Record<string, ToolExample[]> = {
       arguments: { fqdn: "rift://symbol/stdlib/node/~/javascript/fs#readFile" },
     },
   ],
-
 };

@@ -64,8 +64,8 @@ export function SymbolEdges() {
         Static analysis, an embedded language engine such as ty, and a language server reached
         through LSP supply edges. In the example project, main calls load_config and load_config
         calls parse_config: each call is an edge, and the path of both edges is a flow. The
-        load_config symbol is represented by one contribution, its declaration in src/config.rs. Each card
-        links to its documentation.
+        load_config symbol is represented by one contribution, its declaration in src/config.rs.
+        Each card links to its documentation.
       </p>
 
       <section aria-label="Edge sources" className="@min-[40rem]:px-6">

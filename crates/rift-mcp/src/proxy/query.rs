@@ -183,20 +183,13 @@ impl RiftProxy {
         limits: GraphLimits,
         deadline: tokio::time::Instant,
     ) -> Result<Response, RiftError> {
-        if let Some(adjacency) = query.adjacency_selection() {
-            let owner = SymbolFqdn::parse(adjacency.seed.as_str())?
-                .namespace()
-                .clone();
-            if let Some(backend) = identity::backend_key(&owner) {
-                let local = identity::dispatch_id(&adjacency.seed, &backend)?;
-                let mut dispatched = request.clone();
-                let arguments = dispatched.arguments.get_or_insert_default();
-                arguments.insert(
-                    "query".to_owned(),
-                    query.dispatched_adjacency(&local)?.into(),
-                );
-                return self.forward_query_to(&backend, dispatched).await;
-            }
+        if let Some((backend, statement)) = dispatched_project_query(&query)? {
+            let mut dispatched = request.clone();
+            dispatched
+                .arguments
+                .get_or_insert_default()
+                .insert("query".to_owned(), statement.into());
+            return self.forward_query_to(&backend, dispatched).await;
         }
         let mut combined = false;
         for service in query.retrieval_requests() {
@@ -528,6 +521,30 @@ impl RiftProxy {
         identity::qualify_search(&mut result, name)?;
         Ok(result)
     }
+}
+
+fn dispatched_project_query(query: &GraphQuery) -> Result<Option<(String, String)>, RiftError> {
+    use rift_search::sparql::SymbolSelection;
+
+    let syntax = query
+        .syntax_element_selection()
+        .map(|selection| selection.symbols);
+    let seed = match syntax {
+        Some(SymbolSelection::Identified(id)) => SymbolFqdn::parse(id)?,
+        _ => match query.adjacency_selection() {
+            Some(selected) => selected.seed,
+            None => return Ok(None),
+        },
+    };
+    let Some(backend) = identity::backend_key(&seed.namespace()) else {
+        return Ok(None);
+    };
+    let local = identity::dispatch_id(&seed, &backend)?;
+    let statement = match syntax {
+        Some(SymbolSelection::Identified(_)) => query.dispatched_syntax(&local)?,
+        _ => query.dispatched_adjacency(&local)?,
+    };
+    Ok(Some((backend, statement)))
 }
 
 /// Parses one statement and selects the workspace's `[search] default_scope` for every
