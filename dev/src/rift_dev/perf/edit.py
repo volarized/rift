@@ -176,6 +176,26 @@ async def wait_publication(
         await asyncio.sleep(0.005)
 
 
+def lexical_revision(root: Path) -> str:
+    """Capture the ready workspace revision before the measured write."""
+    database_path = index_database(root).as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(database_path, uri=True, timeout=0.1)) as database:
+        database.execute("BEGIN")
+        if git_directories(root) is not None:
+            generation = checkout_generation(database, root)
+            rows = database.execute(
+                "SELECT g.revision FROM repo_generations g "
+                "JOIN repo_lexical_ready ready ON ready.generation=g.id WHERE g.id=?",
+                (generation,),
+            ).fetchall()
+        else:
+            rows = database.execute(
+                "SELECT tree_revision FROM lexical_index_state"
+            ).fetchall()
+    require(len(rows) == 1, "expected one ready workspace revision")
+    return "rift://revision/tree/" + string_value(rows[0][0], "lexical revision")
+
+
 def lexical_state(root: Path, marker: str, path: str) -> tuple[str, str] | None:
     """Observe the real FTS row and revision through a read-only connection."""
     database_path = index_database(root).as_uri() + "?mode=ro"
@@ -183,14 +203,27 @@ def lexical_state(root: Path, marker: str, path: str) -> tuple[str, str] | None:
         database.execute("BEGIN")
         if git_directories(root) is not None:
             generation = checkout_generation(database, root)
+            # Contentless FTS folds names; the declaration identity keeps the exact spelling.
+            language = "python" if path.endswith(".py") else "typescript"
+            identity = (
+                f"rift://declaration/{language}/"
+                + quote(path, safe="/!$&'()*+,;=:@")
+                + "/"
+                + quote(marker, safe="!$&'()*+,;=:@")
+            )
             rows = database.execute(
                 f"{REPOSITORY_LIVE} SELECT d.identity,g.revision FROM live "
                 "JOIN repo_lexical_documents d ON d.projection=live.lexical "
                 "JOIN repo_lexical_fts ON repo_lexical_fts.rowid=d.id "
                 "JOIN repo_generations g ON g.id=?1 "
                 "JOIN repo_lexical_ready ready ON ready.generation=g.id "
-                "WHERE repo_lexical_fts MATCH ?2 AND live.path=?3",
-                {"1": generation, "2": 'name : "' + marker + '"', "3": path},
+                "WHERE repo_lexical_fts MATCH ?2 AND live.path=?3 AND d.identity=?4",
+                {
+                    "1": generation,
+                    "2": 'name : "' + marker + '"',
+                    "3": path,
+                    "4": identity,
+                },
             ).fetchall()
             return (rows[0][0], rows[0][1]) if len(rows) == 1 else None
         rows = database.execute(
@@ -335,6 +368,7 @@ async def read_edit(
     *,
     path: str,
     content: bytes,
+    previous_revision: str,
 ) -> dict[str, Any]:
     attempts: deque[str] = deque(maxlen=64)
     attempt_count = 0
@@ -346,12 +380,31 @@ async def read_edit(
             require(
                 not result.get("warnings"), "edited source requires complete coverage"
             )
+            if "symbol_not_found" in result:
+                missing = object_value(result["symbol_not_found"], "missing symbol")
+                require(
+                    set(result) == {"symbol_not_found", "revision"}
+                    and set(missing) == {"fqdn", "message", "alternatives"}
+                    and missing.get("fqdn") == symbol
+                    and missing.get("message") == f"Symbol {symbol} not found."
+                    and isinstance(missing.get("alternatives"), list)
+                    and previous_revision is not None
+                    and result.get("revision") == previous_revision,
+                    f"edited symbol absence is not from the pre-write revision: {result}",
+                )
+                attempts.append(json.dumps(result, sort_keys=True))
+                attempt_count += 1
+                await asyncio.sleep(0.01)
+                continue
             require(
                 object_value(result.get("symbol"), "edited symbol").get("fqdn")
                 == symbol,
                 "edited source changed symbol",
             )
             revision = string_value(result.get("revision"), "edited revision")
+            require(
+                revision != previous_revision, "edited source did not advance revision"
+            )
             declarations = array_value(result["declarations"], "symbol declarations")
             require(len(declarations) == 1, "edited source requires one declaration")
             pagination = object_value(result.get("pagination"), "source pagination")
@@ -452,6 +505,7 @@ class EditRun:
         marker, body, symbol = declaration(options.corpus, step)
         offset = self.server.log_path.stat().st_size
         process = psutil.Process(self.server.process.pid)
+        previous_revision = lexical_revision(self.root)
         before_host = host()
         cpu_before = process.cpu_times()
         rss_before = process.memory_info().rss
@@ -460,6 +514,7 @@ class EditRun:
         self.path.write_bytes(original + body)
         self.report["pending_edit"] = {
             "step": step,
+            "previous_revision": previous_revision,
             "write": written.isoformat(),
             "offset": offset,
         }
@@ -472,6 +527,10 @@ class EditRun:
             lexical = tasks.create_task(
                 wait_lexical(self.server, marker, PATHS[options.corpus])
             )
+            if options.corpus == "bun":
+                # This corpus cannot prove TypeScript absence before publication.
+                # Bind the exact projection first; the wait counts toward read latency.
+                await lexical
             result = await read_edit(
                 client,
                 symbol,
@@ -479,6 +538,7 @@ class EditRun:
                 step,
                 path=PATHS[options.corpus],
                 content=original + body,
+                previous_revision=previous_revision,
             )
             read = time.perf_counter_ns()
         ended = time.perf_counter_ns()
@@ -495,6 +555,7 @@ class EditRun:
         lexical_time, lexical_row = lexical.result()
         edit = {
             "step": step,
+            "previous_revision": previous_revision,
             "marker": marker,
             "symbol": symbol,
             "write": written.isoformat(),
