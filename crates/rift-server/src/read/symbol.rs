@@ -13,6 +13,43 @@ use rift_index::{WorkspaceIndex, WorkspaceSymbolView};
 use super::ReadService;
 
 impl ReadService {
+    /// Attaches one occurrence publication to this immutable read snapshot.
+    ///
+    /// # Errors
+    /// Refuses a publication from another context, analyzer or index generation.
+    pub fn with_occurrence_publication(
+        mut self,
+        context: rift_protocol::context::LocalContext,
+        publication: rift_provider::OccurrencePublication,
+    ) -> Result<Self, SymbolUnavailableReason> {
+        let evidence = self.index.occurrence_evidence()?;
+        publication.accept_publication(&context, &evidence)?;
+        self.occurrence_publication = Some(std::sync::Arc::new(super::OccurrencePublication {
+            context,
+            records: publication,
+        }));
+        Ok(self)
+    }
+
+    /// Reads the occurrence publication attached to this snapshot.
+    ///
+    /// # Errors
+    /// Returns index and revision failures; missing publication or coverage remains typed.
+    pub fn published_occurrences(
+        &self,
+        request: &rift_provider::OccurrenceSelection,
+        ready: bool,
+    ) -> Result<Result<rift_provider::OccurrenceRead, SymbolUnavailableReason>, RiftError> {
+        let Some(publication) = &self.occurrence_publication else {
+            return Ok(Err(if ready {
+                SymbolUnavailableReason::InsufficientCoverage
+            } else {
+                SymbolUnavailableReason::IndexPreparing
+            }));
+        };
+        self.occurrence_read(&publication.records, &publication.context, request, ready)
+    }
+
     /// Reads independent symbol candidates from the selected immutable publication.
     ///
     /// Full bindings and sources select contributions before grouping, bounds and paging.
