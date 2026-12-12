@@ -1640,6 +1640,7 @@ impl RequestCapture {
 #[derive(Clone, Debug)]
 pub struct RiftMcp {
     root: PathBuf,
+    source_root: PathBuf,
     identity: ProductIdentity,
     limits: WorkspaceIndexLimits,
     published: Arc<RwLock<IndexState>>,
@@ -2024,6 +2025,7 @@ impl RiftMcp {
             rift_server::LocalSymbolViews::new(crate::http::token_entropy("captured view key")?),
         ));
         validation.feed_local_views(Arc::clone(&local_views), &published);
+        let source_root = published.reads.workspace_index().root().to_path_buf();
         let published = Arc::new(RwLock::new(IndexState {
             current: published,
             failure: None,
@@ -2047,6 +2049,7 @@ impl RiftMcp {
         validation.feed_engines(Arc::clone(&engines));
         let server = Self {
             root: root.clone(),
+            source_root,
             identity,
             limits,
             published,

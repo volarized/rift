@@ -41,6 +41,7 @@ async fn local_resources_read_original_slices_and_refuse_unavailable_bytes() -> 
         b"\xef\xbb\xbf\xc3\xa9\r\n\xff",
     )?;
     let harness = unsupervised_server(directory.path()).await?;
+    assert_eq!(harness.server.source_root, directory.path().canonicalize()?);
     let (a, b) = tokio::io::duplex(64 * 1024);
     let (client, server) = tokio::join!(().serve(a), harness.server.clone().serve(b));
     let client = client?;
@@ -165,6 +166,44 @@ async fn selected_git_resources_pin_commits_and_never_read_saved_replacements() 
         return Err("committed text".into());
     };
     assert_eq!(text, "committed\r\n");
+    client.cancel().await?;
+    server.cancel().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn source_resources_keep_the_accepted_root_through_an_alias() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let first = directory.path().join("first");
+    let second = directory.path().join("second");
+    let alias = directory.path().join("alias");
+    std::fs::create_dir(&first)?;
+    std::fs::create_dir(&second)?;
+    std::fs::write(first.join("file"), "first")?;
+    std::fs::write(second.join("file"), "second")?;
+    std::os::unix::fs::symlink(&first, &alias)?;
+    let harness = unsupervised_server(&alias).await?;
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (client, server) = tokio::join!(().serve(a), harness.server.clone().serve(b));
+    let client = client?;
+    let server = server?;
+    let uri = "rift://source?namespace=local&path=file";
+    let answer = client
+        .read_resource(ReadResourceRequestParams::new(uri))
+        .await?;
+    let [ResourceContents::TextResourceContents { text, .. }] = answer.contents.as_slice() else {
+        return Err("source text".into());
+    };
+    assert_eq!(text, "first");
+    std::fs::remove_file(&alias)?;
+    std::os::unix::fs::symlink(&second, &alias)?;
+    assert!(
+        client
+            .read_resource(ReadResourceRequestParams::new(uri))
+            .await
+            .is_err()
+    );
     client.cancel().await?;
     server.cancel().await?;
     Ok(())

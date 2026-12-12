@@ -17,6 +17,7 @@ impl RiftMcp {
         let request = ReadSourceParams::bytes(address.clone());
         let result = if address.namespace() == SourceNamespace::Local {
             let root = self.root.clone();
+            let source_root = self.source_root.clone();
             let base_limits = self.limits;
             let cache = self.blocking.content_cache();
             let reads = std::sync::Arc::clone(&read_published(&self.published).await.current.reads);
@@ -45,7 +46,7 @@ impl RiftMcp {
                         &configuration.text_inclusion(),
                         &relative,
                     )?;
-                    if policy.source_root() != root {
+                    if policy.source_root() != source_root {
                         return rift_error::errors::server::read_source_unavailable()
                             .path(request.uri.to_string())
                             .fail();

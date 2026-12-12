@@ -141,6 +141,8 @@ fn unmerged_index_and_intent_to_add_never_read_saved_bytes() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     init(root);
+    git(root, &["config", "user.name", "Rift Fixture"]);
+    git(root, &["config", "user.email", "fixture@rift.invalid"]);
     fs::write(root.join("file"), "base")?;
     commit_all(root, "base");
     git(root, &["checkout", "-b", "other"]);
@@ -154,9 +156,33 @@ fn unmerged_index_and_intent_to_add_never_read_saved_bytes() -> TestResult {
         .args(["-c", "commit.gpgsign=false", "merge", "other"])
         .status()?;
     assert!(!status.success(), "fixture creates an unresolved conflict");
+    let unmerged = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["ls-files", "--unmerged", "--", "file"])
+        .output()?;
+    assert!(unmerged.status.success());
+    let unmerged = String::from_utf8(unmerged.stdout)?;
+    let stages: Vec<_> = unmerged
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(2))
+        .collect();
+    assert_eq!(stages, ["1", "2", "3"]);
     fs::write(root.join("intent"), "saved only")?;
     git(root, &["add", "--intent-to-add", "intent"]);
+    let intent = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["ls-files", "--debug", "--", "intent"])
+        .output()?;
+    assert!(intent.status.success());
+    assert!(String::from_utf8(intent.stdout)?.contains("flags: 20004000"));
     let reads = reader(root);
+    assert_eq!(reads.read(&address(&[], "intent"))?.bytes(), b"saved only");
+    assert_eq!(
+        reads
+            .read(&address(&[("revision", "main")], "file"))?
+            .bytes(),
+        b"main"
+    );
     for path in ["file", "intent"] {
         assert!(reads.read(&address(&[("cached", "true")], path)).is_err());
         assert!(!reads.read(&address(&[], path))?.bytes().is_empty());
