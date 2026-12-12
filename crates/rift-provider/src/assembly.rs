@@ -1,3 +1,6 @@
+mod candidates;
+pub use candidates::{CandidateContribution, SymbolCandidateCatalog, SymbolCandidateIdentity};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{

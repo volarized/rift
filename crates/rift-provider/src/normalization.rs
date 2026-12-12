@@ -695,7 +695,9 @@ fn initial_anchors(
         .map(|(index, contribution)| {
             let mut anchors = BTreeSet::new();
             if let Some(identity) = contribution.identity_anchor() {
-                if let Some(previous) = identities.insert(identity, index) {
+                if let Some(previous) =
+                    identities.insert((identity, contribution.candidate_binding()), index)
+                {
                     groups.union(previous, index);
                 }
                 anchors.insert(identity.clone());
@@ -736,17 +738,22 @@ fn reference_index(contributions: &[&Contribution]) -> BTreeMap<ContributionRefe
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct BindingKey {
+struct BindingKey<'a> {
     unit: String,
     start: u64,
     end: u64,
+    candidate_binding: Option<&'a rift_protocol::symbol_read::SymbolBinding>,
 }
 
-fn binding_key(binding: &rift_core::DeclarationBinding) -> BindingKey {
+fn binding_key<'a>(
+    binding: &rift_core::DeclarationBinding,
+    candidate_binding: Option<&'a rift_protocol::symbol_read::SymbolBinding>,
+) -> BindingKey<'a> {
     BindingKey {
         unit: binding.unit().to_string(),
         start: binding.range().start(),
         end: binding.range().end(),
+        candidate_binding,
     }
 }
 
@@ -760,7 +767,7 @@ fn association_edges(
     for (index, contribution) in contributions.iter().enumerate() {
         if let Some(binding) = contribution.source() {
             by_binding
-                .entry(binding_key(binding))
+                .entry(binding_key(binding, contribution.candidate_binding()))
                 .or_default()
                 .push(index);
         }
@@ -777,7 +784,9 @@ fn association_edges(
         for evidence in contribution.equivalence() {
             match evidence {
                 EquivalenceEvidence::Declaration(binding) => {
-                    if let Some(targets) = by_binding.get(&binding_key(binding)) {
+                    if let Some(targets) =
+                        by_binding.get(&binding_key(binding, contribution.candidate_binding()))
+                    {
                         for &target in targets {
                             if index != target {
                                 edges.insert(ordered_edge(index, target));
@@ -786,8 +795,14 @@ fn association_edges(
                     }
                 }
                 EquivalenceEvidence::Explicit(target) => match references.get(target) {
-                    Some(&target_index) => {
+                    Some(&target_index)
+                        if contribution.candidate_binding()
+                            == contributions[target_index].candidate_binding() =>
+                    {
                         edges.insert(ordered_edge(index, target_index));
+                    }
+                    Some(&target_index) => {
+                        retain_conflict(index, target_index, contributions, candidates);
                     }
                     None => candidates.push(AssociationCandidate::new(
                         contribution.key().reference().clone(),
@@ -2468,5 +2483,99 @@ mod tests {
             outside.contributions()[0].reference().provider().as_str(),
             "docs"
         );
+    }
+    #[test]
+    fn full_candidate_bindings_keep_shared_declarations_and_addresses_independent() {
+        let owner = SymbolFqdn::parse("rift://symbol/local/~/rust/demo#open").expect("owner");
+        let source = binding("src/lib.rs", 0);
+        let rows = ["one", "two"].map(|graph| {
+            Contribution::builder(
+                ContributionKey::new(
+                    provider("syntax"),
+                    provider_revision(1),
+                    ProviderSymbolId::new(graph).expect("member"),
+                ),
+                SourceApplicability::Independent,
+                facts("open"),
+                ContributionOrigin::new(
+                    Some(SourceLocation::Project { package: None }),
+                    SourceKind::Authored,
+                )
+                .expect("origin"),
+            )
+            .identity_anchor(owner.clone())
+            .source(source.clone())
+            .candidate_binding(
+                rift_protocol::symbol_read::SymbolBinding::new(std::collections::BTreeMap::from([
+                    ("module".to_owned(), "reader".to_owned()),
+                    ("graph".to_owned(), graph.to_owned()),
+                ]))
+                .expect("binding"),
+            )
+            .build()
+            .expect("admitted contribution")
+        });
+        let graph = normalize(
+            &publications(vec![publication("syntax", 1, Vec::from(rows))]),
+            1,
+            None,
+        );
+        assert_eq!(graph.record_count(), 2);
+        assert_ne!(
+            graph.record_position_for(&reference("syntax", "one")),
+            graph.record_position_for(&reference("syntax", "two"))
+        );
+        assert_eq!(
+            graph.identity_for(&reference("syntax", "one")),
+            Some(&owner)
+        );
+        assert_eq!(
+            graph.identity_for(&reference("syntax", "two")),
+            Some(&owner)
+        );
+    }
+
+    #[test]
+    fn changed_candidate_bindings_rebuild_membership_like_a_cold_publication() {
+        let set = |revision, second: &str| {
+            let rows = [("one", "one"), ("two", second)].map(|(member, graph)| {
+                Contribution::builder(
+                    ContributionKey::new(
+                        provider("syntax"),
+                        provider_revision(revision),
+                        ProviderSymbolId::new(member).expect("member"),
+                    ),
+                    SourceApplicability::Exact {
+                        source_revision: source_revision(1),
+                        tree_revision: tree_revision(revision),
+                    },
+                    facts("open"),
+                    ContributionOrigin::new(
+                        Some(SourceLocation::Project { package: None }),
+                        SourceKind::Authored,
+                    )
+                    .expect("origin"),
+                )
+                .identity_anchor(
+                    SymbolFqdn::parse("rift://symbol/local/~/rust/demo#open").expect("owner"),
+                )
+                .source(binding("src/lib.rs", 0))
+                .candidate_binding(
+                    rift_protocol::symbol_read::SymbolBinding::new(
+                        std::collections::BTreeMap::from([("graph".into(), graph.into())]),
+                    )
+                    .expect("binding"),
+                )
+                .build()
+                .expect("admitted contribution")
+            });
+            publications(vec![publication("syntax", revision, Vec::from(rows))])
+        };
+        let first = normalize(&set(1, "two"), 1, None);
+        assert_eq!(first.record_count(), 2);
+        let joined = check_admitted(&set(2, "one"), 2, &first, false);
+        assert_eq!(joined.record_count(), 1);
+        let split = check_admitted(&set(3, "two"), 3, &joined, false);
+        assert_eq!(split.record_count(), 2);
     }
 }

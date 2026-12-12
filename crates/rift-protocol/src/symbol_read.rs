@@ -1,5 +1,12 @@
 //! Exact logical symbol reads and their declaration projections.
 
+mod candidates;
+pub use candidates::{
+    CandidateSymbol, SYMBOL_BINDING_BYTES_MAX, SYMBOL_BINDING_FACTS_MAX, SYMBOL_SOURCES_MAX,
+    SymbolBinding, SymbolCandidate, SymbolCandidatesParams, SymbolCandidatesResult, SymbolSource,
+    SymbolSourceInclude,
+};
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -541,6 +548,10 @@ pub enum SymbolUnavailableReason {
     ViewExpired,
     /// The captured view belongs to another workspace or scope mapping.
     ViewContext,
+    /// The selected candidate set or projected response exceeds its advertised bound.
+    ResultBound,
+    /// Source and complete binding selectors do not establish one applicable selection.
+    Selection,
 }
 
 /// Exactly one logical object, definite absence, or explicit selection unavailability.
