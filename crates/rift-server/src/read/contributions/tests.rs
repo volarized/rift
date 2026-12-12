@@ -7,7 +7,7 @@ use rift_error::errors;
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
 use rift_protocol::dependencies::{DependenciesConfiguration, DependencyResolution};
-use rift_protocol::read::{FacetsParams, SymbolFacets, SymbolFqdn};
+use rift_protocol::read::{SymbolFqdn, SymbolSyntaxPage, SymbolSyntaxParams};
 
 use super::{PageBounds, symbol_page};
 
@@ -71,12 +71,12 @@ fn identity(service: &ReadService, name: &str) -> TestResult<SymbolFqdn> {
     Ok(symbol_fqdn(service.index(), matched)?.ok_or("established identity")?)
 }
 
-fn symbol_kinds(service: &ReadService, id: &SymbolFqdn) -> Result<SymbolFacets, RiftError> {
-    service.facets(&FacetsParams::of(id.clone()))
+fn symbol_kinds(service: &ReadService, id: &SymbolFqdn) -> Result<SymbolSyntaxPage, RiftError> {
+    service.symbol_syntax(&SymbolSyntaxParams::of(id.clone()))
 }
 
 #[test]
-fn each_facet_carries_declaration_source_and_syntax_structure() -> TestResult {
+fn each_contribution_carries_declaration_source_and_syntax_structure() -> TestResult {
     let (_directory, service) = rust_service()?;
     let id = identity(&service, "dim")?;
     let answer = symbol_kinds(&service, &id)?;
@@ -105,7 +105,7 @@ fn each_facet_carries_declaration_source_and_syntax_structure() -> TestResult {
             .any(|element| element.kind.0 == "binary_expression" && element.source == "level / 2")
     );
     for (index, element) in declaration.syntax.iter().enumerate() {
-        assert_eq!(element.facet.as_ref(), Some(&declaration.span));
+        assert_eq!(element.contribution.as_ref(), Some(&declaration.span));
         assert_eq!(element.index, index as u64);
         assert_eq!(
             element.source,
@@ -117,7 +117,7 @@ fn each_facet_carries_declaration_source_and_syntax_structure() -> TestResult {
 }
 
 #[test]
-fn current_rust_facets_reuse_the_admitted_file_and_keep_pinned_parity() -> TestResult {
+fn current_rust_contributions_reuse_the_admitted_file_and_keep_pinned_parity() -> TestResult {
     let (directory, _) = rust_service()?;
     let path = directory.path().join("src/lib.rs");
     let source = format!("{RUST_SOURCE}\npub fn call_light() -> u8 {{ lamp::light() }}\n");
@@ -125,31 +125,51 @@ fn current_rust_facets_reuse_the_admitted_file_and_keep_pinned_parity() -> TestR
     let before = service(directory.path())?;
     let id = identity(&before, "call_light")?;
     let key = id.clone();
-    let request = FacetsParams::of(id);
+    let request = SymbolSyntaxParams::of(id);
     assert!(!before.index().edges().outgoing(&key).is_empty());
-    assert!(before.index().exact_rust_facet_binding(&key).is_some());
-    let first = before.facets(&request)?;
-    assert!(before.index().exact_rust_facet_binding(&key).is_some());
-    let pinned = FacetsParams {
+    assert!(
+        before
+            .index()
+            .exact_rust_contribution_binding(&key)
+            .is_some()
+    );
+    let first = before.symbol_syntax(&request)?;
+    assert!(
+        before
+            .index()
+            .exact_rust_contribution_binding(&key)
+            .is_some()
+    );
+    let pinned = SymbolSyntaxParams {
         revision: Some(first.revision.clone()),
         ..request.clone()
     };
-    assert_eq!(first, before.facets(&pinned)?);
-    assert!(before.index().exact_rust_facet_binding(&key).is_none());
+    assert_eq!(first, before.symbol_syntax(&pinned)?);
+    assert!(
+        before
+            .index()
+            .exact_rust_contribution_binding(&key)
+            .is_none()
+    );
 
     fs::write(&path, source.replace("lamp::light()", "lamp::light() + 1"))?;
     let cold = service(directory.path())?;
     let changes =
         rift_index::PathChanges::between(&before.workspace_digests(), &cold.workspace_digests());
     let current = before.rebuilt(&changes)?;
-    let next = current.facets(&request)?;
-    assert!(current.index().exact_rust_facet_binding(&key).is_some());
+    let next = current.symbol_syntax(&request)?;
+    assert!(
+        current
+            .index()
+            .exact_rust_contribution_binding(&key)
+            .is_some()
+    );
     assert_ne!(first, next);
-    let pinned = FacetsParams {
+    let pinned = SymbolSyntaxParams {
         revision: Some(cold.served_revision()?),
         ..request
     };
-    assert_eq!(unrevised(&next), unrevised(&cold.facets(&pinned)?));
+    assert_eq!(unrevised(&next), unrevised(&cold.symbol_syntax(&pinned)?));
     Ok(())
 }
 
@@ -184,16 +204,16 @@ fn declaration_page_keeps_syntax_and_refuses_a_source_byte_breach() -> TestResul
         &id,
         0,
         PageBounds {
-            facets_max: 1,
+            contributions_max: 1,
             source_bytes_max: 1,
         },
     )
     .expect_err("source byte bound");
     assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
-    let rest = service.facets(&FacetsParams {
+    let rest = service.symbol_syntax(&SymbolSyntaxParams {
         page: 2,
         max_results: 1,
-        ..FacetsParams::of(id)
+        ..SymbolSyntaxParams::of(id)
     })?;
     assert!(rest.declarations.is_empty());
     assert_eq!(
@@ -207,7 +227,7 @@ fn declaration_page_keeps_syntax_and_refuses_a_source_byte_breach() -> TestResul
 fn missing_symbol_refuses() -> TestResult {
     let (_directory, service) = rust_service()?;
     let error = service
-        .facets(&FacetsParams::of(
+        .symbol_syntax(&SymbolSyntaxParams::of(
             SymbolFqdn::parse("rift://symbol/local/~/rust/lamp/absent")
                 .expect("canonical symbol FQDN"),
         ))
@@ -232,17 +252,22 @@ fn declaration_pages_keep_every_syntax_tree() -> TestResult {
     let limits = WorkspaceIndexLimits::default().with_read_bounds(32, 4)?;
     let service = service_with_limits(directory.path(), limits)?;
     let id = identity(&service, "tick")?;
-    assert!(service.index().exact_rust_facet_binding(&id).is_none());
-    let first = service.facets(&FacetsParams {
+    assert!(
+        service
+            .index()
+            .exact_rust_contribution_binding(&id)
+            .is_none()
+    );
+    let first = service.symbol_syntax(&SymbolSyntaxParams {
         max_results: 4,
-        ..FacetsParams::of(id.clone())
+        ..SymbolSyntaxParams::of(id.clone())
     })?;
     assert_eq!(first.declarations.len(), 4);
-    let second = service.facets(&FacetsParams {
+    let second = service.symbol_syntax(&SymbolSyntaxParams {
         page: 2,
         max_results: 4,
         revision: Some(first.revision.clone()),
-        ..FacetsParams::of(id)
+        ..SymbolSyntaxParams::of(id)
     })?;
     assert_eq!(second.declarations.len(), 2);
     assert_eq!(
@@ -265,7 +290,7 @@ fn declaration_pages_keep_every_syntax_tree() -> TestResult {
             declaration
                 .syntax
                 .iter()
-                .all(|element| element.facet.as_ref() == Some(&declaration.span))
+                .all(|element| element.contribution.as_ref() == Some(&declaration.span))
         );
     }
     Ok(())
@@ -285,7 +310,7 @@ fn declaration_source_past_the_accepted_byte_bound_refuses() -> TestResult {
     let service = service(directory.path())?;
     let id = identity(&service, "lantern")?;
     let error = service
-        .facets(&FacetsParams::of(id))
+        .symbol_syntax(&SymbolSyntaxParams::of(id))
         .expect_err("nested syntax source exceeds the accepted byte bound");
     assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
     assert!(error.to_string().contains("source byte bound"));

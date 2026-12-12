@@ -77,7 +77,7 @@ impl EdgeReification {
     pub(super) fn include(&mut self, name: &str) -> bool {
         use VocabularyProperty as Property;
         let property = match name {
-            "targetFacet" => Property::TargetFacet,
+            "targetContribution" => Property::TargetContribution,
             "targetRevision" => Property::TargetRevision,
             "validFrom" => Property::ValidFrom,
             "validTo" => Property::ValidTo,
@@ -93,7 +93,7 @@ impl EdgeReification {
 
     pub(super) const fn with_reified_context(self, has_reifier: bool) -> Self {
         use VocabularyProperty as Property;
-        let unambiguous = Self::bit(Property::TargetFacet)
+        let unambiguous = Self::bit(Property::TargetContribution)
             | Self::bit(Property::TargetRevision)
             | Self::bit(Property::ValidFrom)
             | Self::bit(Property::ValidTo);
@@ -107,14 +107,14 @@ impl EdgeReification {
     pub(super) fn establishes_reified_context(name: &str) -> bool {
         matches!(
             name,
-            "targetFacet" | "targetRevision" | "validFrom" | "validTo"
+            "targetContribution" | "targetRevision" | "validFrom" | "validTo"
         )
     }
 
     const fn bit(property: VocabularyProperty) -> u16 {
         use VocabularyProperty as Property;
         match property {
-            Property::TargetFacet => 1 << 0,
+            Property::TargetContribution => 1 << 0,
             Property::TargetRevision => 1 << 1,
             Property::ValidFrom => 1 << 2,
             Property::ValidTo => 1 << 3,

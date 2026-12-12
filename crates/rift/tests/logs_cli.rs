@@ -644,7 +644,7 @@ async fn repository_beacon(
     };
     let syntax_elements = proxied_call(
         client,
-        "facets",
+        "symbols",
         &serde_json::json!({"fqdn":identity,"revision":revision}),
     )
     .await?;

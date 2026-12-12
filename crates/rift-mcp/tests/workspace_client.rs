@@ -562,3 +562,55 @@ pub(crate) async fn captured_seed(
     );
     Ok(identity.to_owned())
 }
+
+/// Reads syntax metadata and exact source text through the supported query surface.
+pub(crate) async fn syntax_rows(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    id: &str,
+    revision: Option<&str>,
+) -> TestResult<Vec<Value>> {
+    let mut params = rift_protocol::query::QueryParams {
+        query: format!(
+            "SELECT (<{id}> AS ?symbol) ?index ?kind ?language ?source ?unit ?start ?end ?parent {{ ?element a :SyntaxElement; :of <{id}>; :index ?index; :kind ?kind; :language ?language; :source ?source; :range [ :unit ?unit; :start ?start; :end ?end ] OPTIONAL {{ ?element :parent ?parent_element . ?parent_element :index ?parent }} }} ORDER BY ?unit ?start ?index"
+        ),
+        max_results: rift_protocol::query::QUERY_MAX_RESULTS,
+        ..Default::default()
+    };
+    params.revision = revision
+        .map(rift_protocol::revision::Revision::parse)
+        .transpose()?;
+    let mut rows = Vec::new();
+    let bound = rift_search::sparql::GraphLimits::default().solutions_max();
+    let mut pages = None;
+    for _ in 0..bound {
+        let answer = query_after_population(client, &params).await?;
+        let page = answer["pagination"]["page"].as_u64().ok_or("syntax page")?;
+        let total_pages = answer["pagination"]["pages"]
+            .as_u64()
+            .ok_or("syntax pages")?;
+        assert_eq!(page, params.page, "syntax page preserves selection");
+        if let Some(expected) = pages {
+            assert_eq!(total_pages, expected, "syntax page count is stable");
+        }
+        pages = Some(total_pages);
+        rows.extend_from_slice(query::rows(&answer)?);
+        assert!(
+            rows.len() <= bound,
+            "syntax rows retain the query solution bound"
+        );
+        if page >= total_pages {
+            return Ok(rows);
+        }
+        params.page += 1;
+        let revision = answer["revision"].as_str().ok_or("syntax revision")?;
+        if let Some(selected) = &params.revision {
+            assert_eq!(
+                selected.to_string(),
+                revision,
+                "syntax pages preserve state"
+            );
+        }
+        params.revision = Some(rift_protocol::revision::Revision::parse(revision)?);
+    }
+    Err("syntax pages exceed the query solution bound".into())
+}

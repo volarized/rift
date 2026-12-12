@@ -1,9 +1,5 @@
 use super::{OperationFixture, StatusCode, assert_registered_field, operation_client};
-use rift_protocol::{
-    read::{FacetsParams, SymbolFqdn},
-    revision::Revision,
-    symbol_read::ExactSymbolParams,
-};
+use rift_protocol::symbol_read::ExactSymbolParams;
 use serde_json::{Value, json};
 
 const ID: &str = "rift://symbol/stdlib/cpython/~/python/json/dumps";
@@ -46,13 +42,13 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
     let mut reversed = expected.clone();
     reversed["declarations"]
         .as_array_mut()
-        .expect("fixture facets")
+        .expect("fixture contributions")
         .reverse();
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(reversed)).await;
     let error = client
         .symbol(&request)
         .await
-        .expect_err("reversed facet order");
+        .expect_err("reversed contribution order");
     assert_registered_field(&error, "rift.client.response_invalid", "body");
 
     for (field, value) in [
@@ -95,51 +91,61 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
     assert_registered_field(&error, "rift.client.response_invalid", "body");
 }
 
+const STUB_SOURCE: &str = "rift://source?namespace=stdlib&runtime=cpython&revision=3.13.0&path=typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/json/__init__.pyi";
+
 fn syntax_element_response(unit: &str) -> Value {
-    let span = json!({"unit": unit, "range": {"start": 0, "end": 5}});
-    json!({"fqdn":ID,"revision":RELEASE,"declarations":[{
-        "span":span,"kind":"identifier",
-        "source":{"span":span,"text":"dumps"},
-        "syntax":[{"facet":span,"index":0,"unit":unit,"kind":"identifier","language":"python",
-        "range":{"start":0,"end":5},"source":"dumps"}]
-    }]})
+    json!({"contents":[{"uri":STUB_SOURCE,"mimeType":"text/plain","text":"dumps"}],
+        "syntax":[{"index":0,"unit":unit,"kind":"identifier","language":"python","range":{"start":0,"end":5}}]})
 }
 
 #[tokio::test]
-async fn runtime_syntax_element_continuation_accepts_the_pinned_typeshed_stub() {
-    let request = FacetsParams {
-        revision: Some(Revision::parse(RELEASE).expect("exact runtime revision")),
-        page: 1,
-        ..FacetsParams::of(SymbolFqdn::parse(ID).expect("canonical symbol FQDN"))
+async fn runtime_syntax_read_accepts_only_the_selected_pinned_typeshed_stub() {
+    use rift_protocol::source_bytes::{
+        ReadSourceParams, ReadSourceResult, SourceContent, SourceInclude,
     };
-    let (_server, client) = operation_client(OperationFixture::Facets(
-        syntax_element_response(STUB),
+    let mut request = ReadSourceParams::bytes(
+        rift_protocol::identity::SourceAddress::parse(STUB_SOURCE).expect("runtime source"),
+    );
+    request.include.insert(SourceInclude::Syntax);
+    let (_server, client) = operation_client(OperationFixture::Sources(
+        syntax_element_response(STUB_SOURCE),
         StatusCode::OK,
     ))
     .await;
     let answer = client
-        .symbol_facets(&request)
+        .read_source(&request)
         .await
-        .expect("Typeshed syntax element page");
-    assert_eq!(answer.declarations[0].syntax[0].unit.as_str(), STUB);
-    assert_eq!(answer.declarations[0].syntax[0].source, "dumps");
-
+        .expect("Typeshed syntax source");
+    let ReadSourceResult::Read(read) = answer else {
+        panic!("source bytes")
+    };
+    assert_eq!(
+        read.syntax.expect("syntax")[0].unit.to_string(),
+        STUB_SOURCE
+    );
+    let [SourceContent::Text { text, .. }] = read.contents.as_slice() else {
+        panic!("text bytes")
+    };
+    assert_eq!(text, "dumps");
     for (field, value) in [
-        ("/declarations/0/syntax/0/unit", json!(OTHER_RESOLVER)),
-        ("/declarations/0/syntax/0/unit", json!(UNPINNED)),
-        ("/declarations/0/syntax/0/unit", json!(OTHER_PATH)),
-        ("/declarations/0/syntax/0/language", json!("rust")),
+        ("/syntax/0/unit", json!(OTHER_RESOLVER)),
+        ("/syntax/0/unit", json!(UNPINNED)),
+        ("/syntax/0/unit", json!(OTHER_PATH)),
+        ("/syntax/0/language", json!("rust")),
         (
-            "/declarations/0/syntax/0/unit",
-            json!("rift://source/stdlib/pypy/~/json/__init__.py"),
+            "/syntax/0/unit",
+            json!(STUB_SOURCE.replace("cpython", "pypy")),
         ),
-        ("/revision", json!("rift://revision/stdlib/cpython@3.12.0")),
+        (
+            "/contents/0/uri",
+            json!(STUB_SOURCE.replace("3.13.0", "3.12.0")),
+        ),
     ] {
-        let mut invalid = syntax_element_response(STUB);
+        let mut invalid = syntax_element_response(STUB_SOURCE);
         *invalid.pointer_mut(field).expect("fixture field") = value;
         let (_server, client) =
-            operation_client(OperationFixture::Facets(invalid, StatusCode::OK)).await;
-        let error = client.facets(&request).await.expect_err(field);
+            operation_client(OperationFixture::Sources(invalid, StatusCode::OK)).await;
+        let error = client.read_source(&request).await.expect_err(field);
         assert_registered_field(&error, "rift.client.response_invalid", "body");
     }
 }

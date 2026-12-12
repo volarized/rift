@@ -157,6 +157,73 @@ impl SymbolPath {
         Ok(parsed)
     }
 
+    /// Parses the module and member paths of a public symbol address.
+    /// Empty modules and empty member names remain distinct from an absent fragment.
+    pub(super) fn parse_logical(path: &str) -> Result<Self, RiftError> {
+        // SymbolAddress bounds the complete URI before splitting this path.
+        let (module, members) = path
+            .split_once('#')
+            .map_or((path, None), |(module, members)| (module, Some(members)));
+        let module = if module.is_empty() {
+            Vec::new()
+        } else {
+            module
+                .split('/')
+                .map(decode_component)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let members = members
+            .map(|members| {
+                members
+                    .split('/')
+                    .map(decode_component)
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let path_value = Self::declaration(module, members);
+        if path_value.logical_wire()? != path {
+            return Err(SymbolFqdnViolation::Noncanonical.into());
+        }
+        Ok(path_value)
+    }
+
+    /// Renders a logical path without interpreting a source file as a module name.
+    pub(super) fn logical_wire(&self) -> Result<String, RiftError> {
+        if self.file
+            || self.module().iter().any(|part| !valid_component(part))
+            || self
+                .declarations()
+                .iter()
+                .any(|part| part.chars().any(char::is_control))
+        {
+            return Err(SymbolFqdnViolation::QualifiedPath.into());
+        }
+        let input_bytes = self
+            .components
+            .iter()
+            .try_fold(0usize, |bytes, part| {
+                bytes.checked_add(part.len())?.checked_add(1)
+            })
+            .filter(|bytes| *bytes <= SYMBOL_FQDN_BYTES_MAX + 1)
+            .ok_or(SymbolFqdnViolation::Length)?;
+        let mut wire = String::with_capacity(input_bytes);
+        for (index, component) in self.module().iter().enumerate() {
+            if index != 0 {
+                wire.push('/');
+            }
+            wire.push_str(&encode_symbol_component(component));
+        }
+        for (index, member) in self.declarations().iter().enumerate() {
+            wire.push(if index == 0 { '#' } else { '/' });
+            wire.push_str(&encode_symbol_component(member));
+        }
+        if wire.len() > SYMBOL_FQDN_BYTES_MAX {
+            return Err(SymbolFqdnViolation::Length.into());
+        }
+        Ok(wire)
+    }
+
     pub(super) fn wire(&self) -> Result<String, RiftError> {
         let (first, module_tail) = self
             .module()

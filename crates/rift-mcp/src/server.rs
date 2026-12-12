@@ -1,5 +1,6 @@
 pub(crate) mod candidates;
 pub(crate) mod maintenance;
+mod source;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -21,10 +22,9 @@ use rift_protocol::configuration::{
 use rift_protocol::error as wire;
 use rift_protocol::lock::ProductIdentity;
 use rift_protocol::map::LspState;
-use rift_protocol::mcp_facets::SymbolFacets;
 use rift_protocol::read::{
-    FacetsParams, ReadWarning, SearchParams, SearchResult, SearchScope, SymbolLookupResult,
-    TraversalDirection, TreeRevision,
+    ReadWarning, SearchParams, SearchResult, SearchScope, SymbolLookupResult, TraversalDirection,
+    TreeRevision,
 };
 use rift_protocol::revision::Revision;
 use rift_ranking::{
@@ -554,39 +554,6 @@ impl ResolvedWorkspace {
     }
 }
 
-fn facets_preparing_failure(resolved: &ResolvedWorkspace) -> ToolFailure {
-    crate::output::log_warnings(&facets_preparing_warnings(resolved));
-    errors::server::read_unavailable()
-        .operation("facets read")
-        .detail("the selected source is still being prepared")
-        .mcp()
-        .with_message(crate::output::INDEXING_MESSAGE)
-        .tool_failure(wire::ErrorPhase::Read)
-}
-
-/// Whether `symbol` belongs to a package or a runtime release, whose facets the global API
-/// serves: the project index holds no facts of such a symbol.
-fn is_release_symbol(symbol: &rift_protocol::read::SymbolFqdn) -> bool {
-    !symbol.namespace().is_local()
-}
-
-fn facets_preparing_warnings(resolved: &ResolvedWorkspace) -> Vec<ReadWarning> {
-    let mut warnings = Vec::new();
-    if let Some(stale) = resolved.stale.clone() {
-        warnings.push(stale);
-    }
-    warnings.extend(resolved.context_pending.clone());
-    if let Some(warning) = resolved
-        .published
-        .preparation
-        .as_ref()
-        .and_then(crate::validation::LocalIndexPreparation::warning)
-    {
-        warnings.push(warning);
-    }
-    warnings
-}
-
 /// A read result's warnings, so the one gate every current-tree read passes can add the
 /// `stale_index` warning without knowing the result's shape.
 pub(crate) trait ReadAnswer {
@@ -601,12 +568,6 @@ impl ReadAnswer for SymbolLookupResult {
 }
 
 impl ReadAnswer for SearchResult {
-    fn warnings_mut(&mut self) -> &mut Vec<ReadWarning> {
-        &mut self.warnings
-    }
-}
-
-impl ReadAnswer for SymbolFacets {
     fn warnings_mut(&mut self) -> &mut Vec<ReadWarning> {
         &mut self.warnings
     }
@@ -2318,7 +2279,7 @@ impl RiftMcp {
     /// `page` selects declarations at that revision. Documentation and declaration source are
     /// selected by default. `include` adds sections and `exclude` removes them. A complete miss
     /// returns no content. An unavailable selection returns its typed cause. Use `search` to
-    /// discover FQDNs and `facets` to read syntax structure.
+    /// discover FQDNs and search to read syntax structure.
     #[tool]
     async fn symbols(
         &self,
@@ -2359,7 +2320,7 @@ impl RiftMcp {
         Box::pin(self.read_flows(params.into())).await
     }
 
-    /// The search tool allows you to query the codebase and find relevant symbols, facets, edges
+    /// The search tool allows you to query the codebase and find relevant symbols, source addresses, edges
     /// and flows between them. Search supports queries in SPARQL language, and follows the
     /// [SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) specification.
     /// In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
@@ -3477,126 +3438,6 @@ impl RiftMcp {
     /// `limit` changes only how that one pool is paged, never how deep it is read.
     fn fetch_limit(&self) -> u32 {
         u32::try_from(self.limits.results_max()).unwrap_or(u32::MAX)
-    }
-
-    /// Reads every declaration of `fqdn`, or of each symbol of a list, with its location,
-    /// source, and syntax structure. The answer holds one entry per symbol, in request order.
-    /// The result includes each declaration's syntax tree.
-    /// `page` selects declarations at the revision the answer names.
-    /// Use `revision` to read a commit or release, or to pin the served working tree.
-    #[tool]
-    async fn facets(
-        &self,
-        Parameters(params): Parameters<rift_protocol::read::FacetsToolParams>,
-    ) -> Result<Json<rift_protocol::mcp_facets::FacetsResult>, ToolFailure> {
-        use rift_protocol::mcp_facets::{FacetsEntry, FacetsResult};
-        use rift_protocol::symbol_read::{SymbolFqdns, SymbolUnavailableReason};
-
-        let params = FacetsParams::from(params);
-        let several = params.fqdn.as_slice().len() > 1;
-        self.under_one_deadline(Box::pin(async {
-            let mut symbols: Vec<Option<FacetsEntry>> = vec![None; params.fqdn.as_slice().len()];
-            let lists = self
-                .release_lists(
-                    "facets",
-                    &params.fqdn,
-                    params.registry.as_ref(),
-                    params.revision.as_ref(),
-                )
-                .await?;
-            for group in lists.iter().flat_map(|lists| &lists.groups) {
-                let Some(lists) = &lists else { break };
-                let read = Box::pin(candidates::release_group_facets(lists, group, &params));
-                match read.await {
-                    Ok(facets) => {
-                        for ((position, _), facets) in group.ids.iter().zip(facets) {
-                            symbols[*position] = Some(facets);
-                        }
-                    }
-                    // In a list of several, a failed global read is the answer of each of its
-                    // symbols; the others stand.
-                    Err(_) if several => {
-                        for (position, id) in &group.ids {
-                            symbols[*position] = Some(FacetsEntry::unavailable(
-                                id.clone(),
-                                SymbolUnavailableReason::ReadFailed,
-                            ));
-                        }
-                    }
-                    Err(failure) => return Err(failure),
-                }
-            }
-            if let Some(warning) = lists
-                .as_ref()
-                .and_then(|lists| lists.context_pending.as_ref())
-            {
-                for entry in &mut symbols {
-                    if let Some(FacetsEntry::Read(facets)) = entry {
-                        facets.warnings.push(warning.clone());
-                    }
-                }
-            }
-            for (slot, id) in symbols.iter_mut().zip(&params.fqdn) {
-                if slot.is_none() {
-                    let mut single = params.clone();
-                    single.fqdn = SymbolFqdns::one(id.clone());
-                    let read = Box::pin(self.read_symbol_facets(single)).await;
-                    *slot = Some(match read {
-                        Ok(Json(facets)) => FacetsEntry::Read(facets),
-                        Err(ToolFailure::Registered(failure, _))
-                            if several
-                                && failure.registered().slug()
-                                    == errors::server::read_symbol_not_found::SLUG =>
-                        {
-                            FacetsEntry::unavailable(
-                                id.clone(),
-                                SymbolUnavailableReason::ReadFailed,
-                            )
-                        }
-                        Err(failure) => return Err(failure),
-                    });
-                }
-            }
-            Ok(Json(FacetsResult {
-                symbols: symbols.into_iter().flatten().collect(),
-            }))
-        }))
-        .await
-    }
-
-    /// Reads the facets of the one symbol `params` names.
-    async fn read_symbol_facets(
-        &self,
-        params: FacetsParams,
-    ) -> Result<Json<SymbolFacets>, ToolFailure> {
-        let [symbol] = params.fqdn.as_slice() else {
-            return Err(errors::server::read_invalid()
-                .field("fqdn")
-                .violation("one read names one symbol")
-                .error()
-                .mcp()
-                .tool_failure(wire::ErrorPhase::Read));
-        };
-        if is_release_symbol(symbol) {
-            return self.global_facets(&params).await;
-        }
-        let git = params.revision.as_ref().and_then(Revision::git_revision);
-        if git.is_some() {
-            return self
-                .read_at(git, move |reads| candidates::project_facets(reads, &params))
-                .await;
-        }
-        let deadline = self.request_deadline().await;
-        let resolved = self
-            .published_or_preparing(wire::ErrorPhase::Read, deadline)
-            .await?;
-        if resolved.published.preparation.is_some() {
-            return Err(facets_preparing_failure(&resolved));
-        }
-        self.current_tree_read(&resolved, false, move |reads| {
-            candidates::project_facets(reads, &params)
-        })
-        .await
     }
 
     /// Runs one read against the tree the request names - the current
@@ -4856,7 +4697,10 @@ impl ServerHandler for RiftMcp {
     ) -> impl std::future::Future<Output = Result<ListResourceTemplatesResult, ErrorData>> {
         let templates;
         let elapsed = rift_tracing::measure_elapsed!("resources/templates/list", {
-            templates = Vec::new();
+            templates = vec![rmcp::model::ResourceTemplate::new(
+                "rift://source?namespace={namespace}&path={path}",
+                "source",
+            )];
         })
         .ok()
         .map(|((), measurement)| measurement.elapsed());
@@ -4885,6 +4729,10 @@ impl ServerHandler for RiftMcp {
                 .instrument(async {
                     if let Some(answer) = crate::skills::read(&request.uri) {
                         Ok(answer.into())
+                    } else if source::is_source(&request.uri) {
+                        self.read_source_resource(&request.uri)
+                            .await
+                            .map(Into::into)
                     } else if request.uri == resource::MAP_URI {
                         self.read_map(&request.uri).await.map(Into::into)
                     } else {
@@ -4983,8 +4831,7 @@ impl ServerHandler for RiftMcp {
 
 /// The `initialize` instructions of a server reading its workspace.
 const WORKSPACE_INSTRUCTIONS: &str = "Read the current workspace: `symbols` and `search` find \
-     declarations, `facets` reads every declaration of a symbol with its source and syntax \
-     structure, `edges` reads the direct edges of one symbol, and `flows` reads the call paths \
+     declarations and their source addresses; `resources/read` reads source bytes, `edges` reads the direct edges of one symbol, and `flows` reads the call paths \
      from one symbol to another. \
      The rift://map resource reports effective language settings \
      and project layout. `rift server logs` reads the server's recorded diagnostics, \
@@ -4994,7 +4841,7 @@ const WORKSPACE_INSTRUCTIONS: &str = "Read the current workspace: `symbols` and 
 /// reads the global index of package and runtime releases, not a workspace.
 const GLOBAL_INSTRUCTIONS: &str = "Read the global index of package and runtime releases: \
      search finds their declarations, naming releases with `:packages` in `SERVICE :search`; \
-     symbols reads one symbol at a release `revision`; facets reads its declarations with source and syntax structure.";
+     symbols reads one symbol at a release `revision`; resources/read reads a selected source address.";
 
 /// The engine pool held across requests, replaced when accepted LSP configuration changes.
 ///
@@ -5159,7 +5006,7 @@ mod tests {
     #[test]
     fn workspace_instructions_name_every_read_tool() {
         let tools = RiftMcp::tool_router().list_all();
-        for name in ["symbols", "search", "facets", "edges", "flows"] {
+        for name in ["symbols", "search", "edges", "flows"] {
             assert!(
                 tools.iter().any(|tool| tool.name == name),
                 "the served surface must carry {name}"
@@ -5712,31 +5559,25 @@ done
         }
     }
 
-    async fn call_facets(
+    async fn call_syntax(
         client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     ) -> TestResult<CallToolResult> {
-        let request = CallToolRequestParams::new("facets").with_arguments(arguments(
-            &json!({"fqdn": "rift://symbol/local/~/rust/beacon"}),
+        let request = CallToolRequestParams::new("search").with_arguments(arguments(
+            &json!({"query": "SELECT ?element { ?element a :SyntaxElement }"}),
         )?);
         Ok(client.call_tool(request).await?)
     }
 
-    fn assert_preparing_facets_refusal(answer: &CallToolResult) -> TestResult {
-        assert_eq!(answer.is_error, Some(true));
-        assert!(answer.structured_content.is_none());
+    fn assert_preparing_syntax_refusal(answer: &CallToolResult) -> TestResult {
+        assert_ne!(answer.is_error, Some(true));
+        let structured = answer.structured_content.as_ref().ok_or("syntax result")?;
+        assert_eq!(structured["outcome"], "unavailable");
+        assert_eq!(structured["reason"], "index_preparing");
         let [content] = answer.content.as_slice() else {
-            return Err("facets read refusal has one content block".into());
+            return Err("syntax read refusal has one content block".into());
         };
-        let text = &content.as_text().ok_or("facets read refusal is text")?.text;
+        let text = &content.as_text().ok_or("syntax read refusal is text")?.text;
         assert!(text.contains(crate::output::INDEXING_MESSAGE), "{text}");
-        assert_eq!(
-            answer
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.0.get("rift/error"))
-                .and_then(|failure| failure["identity"].as_str()),
-            Some("rift.server.read_unavailable")
-        );
         assert!(!text.contains("local_index_preparing"), "{text}");
         Ok(())
     }
@@ -5764,8 +5605,8 @@ done
         assert_peer_preparing(&answer)?;
         let value = preparation_resource(client, "rift://map").await?;
         assert!(value.get("warnings").is_none());
-        let before_discovery = call_facets(client).await?;
-        assert_preparing_facets_refusal(&before_discovery)?;
+        let before_discovery = call_syntax(client).await?;
+        assert_preparing_syntax_refusal(&before_discovery)?;
         Ok(())
     }
 
@@ -5836,8 +5677,8 @@ done
         assert_eq!(map["modules"][0]["files"], 1);
         assert_eq!(map["modules"][0]["symbols"], 0);
 
-        let facets = call_facets(&client).await?;
-        assert_preparing_facets_refusal(&facets)?;
+        let contributions = call_syntax(&client).await?;
+        assert_preparing_syntax_refusal(&contributions)?;
 
         let answer = client.call_tool(request.clone()).await?;
         assert_peer_preparing(&answer)?;
@@ -5959,7 +5800,7 @@ done
 
     /// A request-time capture refused while the initial preparation is the publication is
     /// each read tool's own indexing state, never the capture's failure: `symbols` answers
-    /// the symbol as preparing, `facets` refuses with the indexing message, and `flows`
+    /// the symbol as preparing, a syntax query refuses with the indexing message, and `flows`
     /// refuses with the missing coverage of an unready walk.
     #[tokio::test]
     async fn a_refused_capture_during_preparation_answers_each_read_tool_indexing_state()
@@ -6005,8 +5846,8 @@ done
             .join("\n");
         assert!(text.contains(crate::output::INDEXING_MESSAGE), "{text}");
 
-        let facets = call_facets(&client).await?;
-        assert_preparing_facets_refusal(&facets)?;
+        let contributions = call_syntax(&client).await?;
+        assert_preparing_syntax_refusal(&contributions)?;
 
         let flows = client
             .call_tool(
@@ -6026,7 +5867,7 @@ done
     }
 
     /// A real request-time capture failure during preparation still fails `symbols`,
-    /// `facets`, and `flows` with that failure.
+    /// syntax queries, and `flows` with that failure.
     #[tokio::test]
     async fn a_real_failure_during_preparation_still_fails_each_read_tool() -> TestResult {
         let (_directory, assembled) = starting_fixture().await?;
@@ -6052,7 +5893,7 @@ done
         let beacon = "rift://symbol/local/~/rust/beacon";
         for (tool, parameters) in [
             ("symbols", json!({"fqdn": beacon})),
-            ("facets", json!({"fqdn": beacon})),
+            ("symbols", json!({"fqdn": beacon})),
             ("flows", json!({"from": beacon, "to": beacon})),
         ] {
             let answer = client
@@ -6094,7 +5935,7 @@ done
         }
         assert_eq!(
             sources,
-            ["facets", "rift://map", "search_retrieval"]
+            ["rift://map", "search", "search_retrieval"]
                 .map(str::to_owned)
                 .into()
         );
@@ -6249,7 +6090,7 @@ done
             ("rift://symbol/local/~/rust/app/beacon", false),
         ] {
             let symbol = rift_protocol::read::SymbolFqdn::parse(id).expect("canonical symbol FQDN");
-            assert_eq!(super::is_release_symbol(&symbol), released, "{id}");
+            assert_eq!(!symbol.namespace().is_local(), released, "{id}");
         }
         assert!(rift_protocol::read::SymbolFqdn::parse("rift://symbol/").is_err());
     }
@@ -7883,7 +7724,7 @@ done
                 .iter()
                 .map(|tool| tool.name.as_ref())
                 .collect::<Vec<_>>(),
-            ["edges", "facets", "feedback", "flows", "search", "symbols"]
+            ["edges", "feedback", "flows", "search", "symbols"]
         );
         assert!(tools.iter().all(|tool| tool.output_schema.is_some()));
 
@@ -7929,32 +7770,35 @@ done
             json!([{"symbol": {"type":"iri", "value":id}}])
         );
 
-        let facets = client
-            .call_tool(
-                CallToolRequestParams::new("facets")
-                    .with_arguments(arguments(&json!({"fqdn": id}))?),
-            )
+        let source_uri = "rift://source?namespace=local&path=lib.rs#0-18";
+        let source = client
+            .read_resource(rmcp::model::ReadResourceRequestParams::new(source_uri))
             .await?;
-        let structured = facets
+        let [rmcp::model::ResourceContents::TextResourceContents { uri, text, .. }] =
+            source.contents.as_slice()
+        else {
+            return Err("source bytes".into());
+        };
+        assert_eq!(uri, source_uri);
+        assert_eq!(text, "pub fn beacon() {}");
+        let syntax = client.call_tool(CallToolRequestParams::new("search").with_arguments(arguments(&json!({
+            "query": format!("SELECT ?index ?kind ?source {{ ?element a :SyntaxElement; :of <{id}>; :index ?index; :kind ?kind; :source ?source }} ORDER BY ?index")
+        }))?)).await?;
+        let structured = syntax
             .structured_content
-            .ok_or("facets must return structured content")?;
-        let structured = &structured["symbols"][0];
-        let item = &structured["declarations"][0];
-        assert_eq!(item["kind"], json!("function_item"), "{structured}");
-        assert!(item.get("declaration").is_none(), "{structured}");
-        assert_eq!(item["span"], item["source"]["span"], "{structured}");
-        assert_eq!(item["source"]["text"], "pub fn beacon() {}");
-        assert_eq!(structured["fqdn"], json!(id), "{structured}");
-        assert!(structured.get("facets").is_none());
-
-        assert_eq!(item["syntax"][0]["index"], 0, "{structured}");
-        assert_eq!(item["syntax"][0]["facet"], item["span"], "{structured}");
-        assert_eq!(item["syntax"][0]["source"], item["source"]["text"]);
+            .ok_or("syntax query returns structured content")?;
+        let rows = structured["answer"]["bindings"]
+            .as_array()
+            .ok_or("syntax bindings")?;
+        assert_eq!(rows[0]["index"]["value"], "0", "{structured}");
+        assert_eq!(rows[0]["kind"]["value"], "function_item", "{structured}");
+        assert_eq!(rows[0]["source"]["value"], text.as_str(), "{structured}");
+        assert!(rows[0].get("declaration").is_none());
         for field in ["path", "position", "scope", "syntax"] {
-            let request = json!({"fqdn": id, field: true});
             let response = client
                 .call_tool(
-                    CallToolRequestParams::new("facets").with_arguments(arguments(&request)?),
+                    CallToolRequestParams::new("symbols")
+                        .with_arguments(arguments(&json!({"fqdn": id, field: true}))?),
                 )
                 .await?;
             assert_eq!(response.is_error, Some(true), "{field}: {response:?}");
@@ -8531,12 +8375,12 @@ done
         assert!(!server.engine_tree_matches(&published).await?);
         let resolved = super::ResolvedWorkspace::current(Arc::clone(&published), Duration::ZERO);
         let seed = captured_traversal_seed(&published.reads, "beacon")?;
-        for facets in [json!(["calls"]), json!(["implements"])] {
+        for contributions in [json!(["calls"]), json!(["implements"])] {
             let mut request = json!({"traversal": {
                 "seed": seed,
                 "direction": "in", "depth": 1
             }});
-            request["traversal"]["kinds"] = facets;
+            request["traversal"]["kinds"] = contributions;
             let indexed = serde_json::from_value(request)?;
             assert!(
                 server
@@ -10723,17 +10567,22 @@ done
     /// The same condition on a syntax element listing: the listing answers from the publication and
     /// carries the same warning.
     #[tokio::test]
-    async fn a_facets_read_whose_tree_keeps_moving_answers_stale() -> TestResult {
+    async fn a_contributions_read_whose_tree_keeps_moving_answers_stale() -> TestResult {
         let (directory, server, id) = canonical_fixture().await?;
         capture_a_tree_that_keeps_moving(&server, directory.path());
         let params = serde_json::from_value(json!({"fqdn": id}))?;
 
-        let answer = tokio::time::timeout(RECONCILED_READ_MAX, server.read_symbol_facets(params))
+        let answer = tokio::time::timeout(RECONCILED_READ_MAX, server.read_symbols(params))
             .await
-            .map_err(|_| "a facets listing whose tree keeps moving must answer within the bound")??
+            .map_err(
+                |_| "a contributions listing whose tree keeps moving must answer within the bound",
+            )??
             .0;
 
-        let (_index, _captured, detail) = stale_index_of(&answer.warnings)?;
+        let rift_protocol::mcp_symbol::SymbolResult::Found(found) = &answer.symbols[0] else {
+            return Err("stale symbol answer".into());
+        };
+        let (_index, _captured, detail) = stale_index_of(&found.warnings)?;
         assert!(moving_tree_detail(detail), "{detail}");
         Ok(())
     }
@@ -13150,24 +12999,28 @@ done
                 .map(|path| path.0.as_str()),
             Some("src/blob.rs")
         );
-        let facets = server
-            .read_symbol_facets(rift_protocol::read::FacetsParams::of(id.clone()))
-            .await?
-            .0;
-        assert_eq!(&facets.fqdn, &id, "{facets:?}");
+        let source = found.declarations[0].source.as_ref().ok_or("BLOB source")?;
+        let uri = rift_protocol::source_bytes::selected_source_address(
+            &source.span,
+            &found.revision,
+            None,
+        )?;
+        let resource = server.read_source_resource(&uri.to_string()).await?;
+        let [
+            rmcp::model::ResourceContents::TextResourceContents {
+                uri: returned,
+                text,
+                ..
+            },
+        ] = resource.contents.as_slice()
+        else {
+            return Err("BLOB source bytes".into());
+        };
+        assert_eq!(returned, &uri.to_string());
         assert!(
-            facets
-                .declarations
-                .first()
-                .is_some_and(|declaration| declaration
-                    .facet
-                    .span
-                    .unit
-                    .as_str()
-                    .ends_with("src/blob.rs")
-                    && declaration.facet.source.text.contains("BLOB")),
-            "{facets:?}"
+            matches!(uri.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "src/blob.rs")
         );
+        assert!(text.contains("BLOB"), "{text}");
         assert!(search_symbols(&server, "HUGE").await?.results.is_empty());
         Ok(())
     }

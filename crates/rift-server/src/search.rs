@@ -1410,7 +1410,7 @@ fn history_hit(matched: &HistoryMatch, candidate: &FusedCandidate) -> Result<Sea
     })
 }
 
-/// Keeps the best-ranked facet and combines fields that matched the same symbol.
+/// Keeps the best-ranked contribution and combines fields that matched the same symbol.
 fn append_ranked_hit(
     results: &mut Vec<SearchHit>,
     symbols: &mut BTreeMap<SymbolFqdn, usize>,
@@ -3475,8 +3475,8 @@ impl Tower {
                 assert!(
                     !hit["kinds"]
                         .as_array()
-                        .is_some_and(|facets| facets.contains(&json!("public"))),
-                    "{name} must not carry public facet"
+                        .is_some_and(|contributions| contributions.contains(&json!("public"))),
+                    "{name} must not carry public contribution"
                 );
             }
         }

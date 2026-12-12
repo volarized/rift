@@ -18,8 +18,8 @@ The index skips symlinks. A linked file answers under its own path when the sour
 Each provider converts its toolchain's positions to byte offsets, so ranges from different
 providers use one scale.
 
-[`facets`](/docs/mcp#tool-facets) reads every declaration of one symbol with its location,
-exact source, and syntax structure. Each syntax element carries its grammar kind, byte range,
+[`symbols`](/docs/mcp#tool-symbols) reads a symbol and its source declarations.
+[`search`](/docs/mcp#tool-search) projects their syntax structure. Each syntax element carries its grammar kind, byte range,
 and source text. Nested declarations carry their own syntax structure.
 
 ## Source discovery
@@ -46,10 +46,10 @@ For example, `rift://symbol/npm/@types/node/~/typescript/node:buffer#Buffer` nam
 spelling, with one extra `~` in each slash-separated element that consists only of tildes.
 
 A Rust method's fragment names the type, then the method: `Slot/written`. Every `impl`
-block of a type is a facet of the type's symbol, and a method of the same name in two
-blocks, as in `impl Slot<u8>` and `impl Slot<u16>`, is two facets of one method symbol.
+block of a type is a contribution of the type's symbol, and a method of the same name in two
+blocks, as in `impl Slot<u8>` and `impl Slot<u16>`, is two contributions of one method symbol.
 Generic arguments never enter the FQDN. A call edge names the method symbol, and its
-`target_facet` names the declaration the call resolves to.
+`target_source` names the declaration the call resolves to.
 
 A package namespace starts with the authority that names the package. Yarn, pnpm, and Bun
 use `npm` names. uv and Poetry use `pypi` names. The authority stays the same when the
@@ -59,11 +59,11 @@ The key is never a digest. A `Digest` reaches the
 wire only as a short witness where byte identity matters: the first eight hex characters of a
 SHA-256. The server computes and compares the full digest internally, so it never travels whole.
 
-A symbol facet names a source unit and byte range through its `SourceUnitSpan`, at the read's
-`revision`. A `SyntaxElement` inside a facet carries that span as `facet`. Its `index` counts
-in preorder from the facet's item at 0. Outside every facet, `index` counts from the source
-unit's file element at 0. A nested declaration's syntax belongs to its own facet, so edits to
-that subtree preserve the parent facet's syntax indexes.
+A symbol contribution names a source unit and byte range through its `SourceUnitSpan`, at the read's
+`revision`. A `SyntaxElement` inside a contribution carries that span as `contribution`. Its `index` counts
+in preorder from the contribution's item at 0. Outside every contribution, `index` counts from the source
+unit's file element at 0. A nested declaration's syntax belongs to its own contribution, so edits to
+that subtree preserve the parent contribution's syntax indexes.
 
 `SourceLocationKind` names where a
 declaration's source belongs: project, dependency, standard library, or external source.
@@ -114,6 +114,28 @@ a [`symbols`](/docs/mcp#tool-symbols) declaration binding, addressed by `unit` i
 of the `path` a project declaration carries. The logical symbol FQDN remains separate from
 that physical source address.
 
+## Address codecs
+
+`rift-protocol::identity::SourceAddress` selects bytes by namespace, origin selectors, state,
+and a path or fileless key. `SymbolAddress` names a logical symbol by language, module path,
+and optional member path:
+
+| Type | Example |
+| --- | --- |
+| `SourceAddress` | `rift://source?namespace=local&path=src/lib.rs#0-12` |
+| `SymbolAddress` | `rift://symbol/rust/demo#Sender/send` |
+
+Both codecs split fields before decoding values once and refuse noncanonical spelling.
+Source parsing checks selectors, paths and half-open range syntax. File length, symlinks and
+access require the selected file state. An empty module and an empty export remain distinct
+from an absent member fragment.
+
+`PackageAnalyzer::symbol_address` keeps Python name normalization and ECMAScript file-module
+naming in the producer. `SourceUnitSpan::saved_worktree_address` projects a project unit and
+range after the caller selects the saved worktree. Captures and routing retain namespace-scoped
+`SymbolFqdn` and `SourceUnitId` lookup identities. Distinct owners can share one public symbol
+address; the address does not select an owner or candidate.
+
 ## Edge provider
 
 Stored edges retain one row per analysis: `static` for static analysis captured into the
@@ -122,7 +144,7 @@ through LSP. Read answers merge rows with the same `from`, `kind`, `to`, `occurr
 `target_revision`. Their `derivation` records resolution, syntax, or heuristic analysis. Optional
 `producer` names an external producer.
 
-When the resolver knows the exact target facet, `target_facet` carries its source unit and
+When the resolver knows the exact target contribution, `target_source` carries its source unit and
 byte range. When it selects a package or runtime release, `target_revision` carries that
 release. Both fields are optional and belong to the physical use.
 

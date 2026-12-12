@@ -634,7 +634,7 @@ impl EngineInventoryAnswer {
             .file(&self.path)
             .ok_or_else(graph_call_coverage)?;
         let held = CallGraphSource {
-            seed_facet: None,
+            seed_contribution: None,
             provider: self.provider,
             trees: [&self.workspace_root, reads.index().root()],
             source: file.source(),
@@ -1144,7 +1144,7 @@ fn resolve_definitions(
             )?;
             match file {
                 super::CalleeFile::Project(path) => {
-                    if let Some((target, facet)) = super::project_definition_target(
+                    if let Some((target, contribution)) = super::project_definition_target(
                         reads,
                         &path,
                         (location.range, encoding),
@@ -1159,7 +1159,7 @@ fn resolve_definitions(
                             provider,
                         );
                         for edge in &mut answer.edges[before..] {
-                            edge.target_facet = Some(facet.clone());
+                            edge.target_source = Some(contribution.clone());
                         }
                     } else {
                         answer.complete = false;

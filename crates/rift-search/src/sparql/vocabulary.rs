@@ -44,8 +44,8 @@ pub enum VocabularyProperty {
     To,
     /// The physical occurrence that supplies an edge.
     Occurrence,
-    /// The physical facet an edge targets.
-    TargetFacet,
+    /// The physical contribution an edge targets.
+    TargetContribution,
     /// The revision an edge targets.
     TargetRevision,
     /// The first revision at which the edge holds.
@@ -58,7 +58,7 @@ pub enum VocabularyProperty {
     Confidence,
     /// The name of a symbol, as written in source.
     Name,
-    /// The selected revision of a symbol or facet.
+    /// The selected revision of a symbol or contribution.
     Revision,
     /// The declaration, syntax, occurrence, or edge kind.
     Kind,
@@ -66,15 +66,15 @@ pub enum VocabularyProperty {
     Language,
     /// The symbol that holds a syntax element or occurrence.
     Of,
-    /// The facet holding a syntax element.
-    Facet,
-    /// The preorder position of a syntax element in its facet or source unit.
+    /// The contribution holding a syntax element.
+    Contribution,
+    /// The preorder position of a syntax element in its contribution or source unit.
     Index,
     /// The syntax element enclosing a syntax element.
     Parent,
     /// The place a syntax element is written.
     Range,
-    /// The source unit that holds a range, facet, or syntax element outside a facet.
+    /// The source unit that holds a range, contribution, or syntax element outside a contribution.
     Unit,
     /// The first byte of a range.
     Start,
@@ -186,16 +186,16 @@ impl VocabularyClass {
         match self {
             Self::Edge => "One directed edge between symbols, with its provider and derivation.",
             Self::Symbol => {
-                "A logical, timeless unit of code: `rift://symbol/<namespace>/~/<language>/<module>[#<fragment>]`. Several declarations of one path are several facets of one symbol."
+                "A logical, timeless unit of code: `rift://symbol/<namespace>/~/<language>/<module>[#<fragment>]`. Several declarations of one path are several contributions of one symbol."
             }
             Self::Namespace => {
                 "A source namespace, such as `rift://namespace/local` or `rift://namespace/npm/@types/node`."
             }
             Self::SyntaxElement => {
-                "A syntax element inside a facet carries `of`, `facet` and `index`. Outside every facet it carries `unit` and `index`. Its `range` locates it at the read's revision."
+                "A syntax element inside a contribution carries `of`, `contribution` and `index`. Outside every contribution it carries `unit` and `index`. Its `range` locates it at the read's revision."
             }
             Self::Occurrence => {
-                "One physical definition or use of a symbol. A definition occurrence identifies a facet by its unit, byte range and revision."
+                "One physical definition or use of a symbol. A definition occurrence identifies a contribution by its unit, byte range and revision."
             }
             Self::Revision => {
                 "A point on the history axis: `rift://revision/git/<commit sha>`, a package or runtime release such as `rift://revision/cargo/demo@1.0.0`, or a served working tree `rift://revision/tree/<origin>.<serial>`."
@@ -240,10 +240,10 @@ impl VocabularyProperty {
                 Resource(Range),
                 "The physical source range that supplies the edge.",
             ),
-            Self::TargetFacet => (
+            Self::TargetContribution => (
                 &[Reifier],
                 Resource(Range),
-                "The physical facet selected at the target.",
+                "The physical contribution selected at the target.",
             ),
             Self::TargetRevision => (
                 &[Reifier],
@@ -278,7 +278,7 @@ impl VocabularyProperty {
             Self::Revision => (
                 &[SYMBOL, OCCURRENCE],
                 Resource(REVISION),
-                "The revision at which the server read the symbol or facet.",
+                "The revision at which the server read the symbol or contribution.",
             ),
             Self::Kind => (
                 &[SYMBOL, SYNTAX_ELEMENT, OCCURRENCE, EDGE],
@@ -295,7 +295,7 @@ impl VocabularyProperty {
                 Resource(SYMBOL),
                 "The symbol that holds the syntax element or occurrence.",
             ),
-            Self::Facet => (
+            Self::Contribution => (
                 &[SYNTAX_ELEMENT],
                 Resource(OCCURRENCE),
                 "The definition occurrence that holds the syntax element.",
@@ -303,7 +303,7 @@ impl VocabularyProperty {
             Self::Index => (
                 &[SYNTAX_ELEMENT],
                 Integer,
-                "The preorder position of the syntax element in its facet or outside all facets in the unit. The facet's root syntax element is at 0.",
+                "The preorder position of the syntax element in its contribution or outside all contributions in the unit. The contribution's root syntax element is at 0.",
             ),
             Self::Parent => (
                 &[SYNTAX_ELEMENT],
@@ -318,7 +318,7 @@ impl VocabularyProperty {
             Self::Unit => (
                 &[Range, SYNTAX_ELEMENT, OCCURRENCE],
                 Resource(SOURCE_UNIT),
-                "The source unit that holds the range, facet, or syntax element outside a facet.",
+                "The source unit that holds the range, contribution, or syntax element outside a contribution.",
             ),
             Self::Start => (
                 &[Range, OCCURRENCE],

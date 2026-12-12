@@ -62,18 +62,18 @@ enum FileModuleReference {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TargetEvidence {
-    facet: Option<DeclarationBinding>,
+    contribution: Option<DeclarationBinding>,
     revision: Option<Arc<rift_protocol::revision::Revision>>,
 }
 
 impl TargetEvidence {
     fn new(
-        facet: Option<&DeclarationBinding>,
+        contribution: Option<&DeclarationBinding>,
         revision: Option<&rift_protocol::revision::Revision>,
     ) -> Option<Arc<Self>> {
-        (facet.is_some() || revision.is_some()).then(|| {
+        (contribution.is_some() || revision.is_some()).then(|| {
             Arc::new(Self {
-                facet: facet.cloned(),
+                contribution: contribution.cloned(),
                 revision: revision.cloned().map(Arc::new),
             })
         })
@@ -168,7 +168,7 @@ impl Edge {
             kind: rift_protocol::read::ExactKind(self.kind.as_ref().to_owned()),
             kinds: vec![self.kind],
             occurrence: Some((&self.occurrence).into()),
-            target_facet: self.target_facet().map(Into::into),
+            target_source: self.target_source().map(Into::into),
             target_revision: self.target_revision().cloned(),
             provider: rift_protocol::read::EdgeProvider::Static,
             derivation: self.derivation,
@@ -200,12 +200,12 @@ impl Edge {
         &self.occurrence
     }
 
-    /// The physical facet established by resolution.
+    /// The physical contribution established by resolution.
     #[must_use]
-    pub fn target_facet(&self) -> Option<&DeclarationBinding> {
+    pub fn target_source(&self) -> Option<&DeclarationBinding> {
         self.target
             .as_ref()
-            .and_then(|target| target.facet.as_ref())
+            .and_then(|target| target.contribution.as_ref())
     }
 
     /// The package or runtime release selected for the target.
@@ -617,8 +617,10 @@ impl get_size2::GetSize for Edge {
         if let Some(target) = &self.target {
             let (field, next) =
                 rift_protocol::retained_arc_material(target, tracker, |target, tracker| {
-                    let (facet, tracker) =
-                        get_size2::GetSize::get_heap_size_with_tracker(&target.facet, tracker);
+                    let (contribution, tracker) = get_size2::GetSize::get_heap_size_with_tracker(
+                        &target.contribution,
+                        tracker,
+                    );
                     let (revision, tracker) = if let Some(revision) = &target.revision {
                         rift_protocol::retained_arc_material(
                             revision,
@@ -628,7 +630,7 @@ impl get_size2::GetSize for Edge {
                     } else {
                         (0, tracker)
                     };
-                    (facet.saturating_add(revision), tracker)
+                    (contribution.saturating_add(revision), tracker)
                 });
             bytes = bytes.saturating_add(field);
             tracker = next;
@@ -1150,7 +1152,7 @@ impl EdgeStore {
                         to: to.clone(),
                         kind: crate::analyzer::edge_kind(edge.kind()),
                         occurrence: occurrence.clone(),
-                        target: TargetEvidence::new(edge.target_facet(), None),
+                        target: TargetEvidence::new(edge.target_source(), None),
                         static_callee: None,
                         derivation,
                         from_graph: true,

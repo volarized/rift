@@ -2,12 +2,11 @@
 //!
 //! Each answer type implements [`Render`]. [`text_of`] renders an answer under a byte limit.
 //! Search writes a plain-text table with its row range and page. An exact symbol read opens
-//! with its canonical identity, then declaration facets and the selected sections.
+//! with its canonical identity, then declaration contributions and the selected sections.
 //! Text copied from a declaration keeps its own whitespace after the layout indent.
 //! Other tool and resource layouts live in the modules below.
 
 mod error;
-mod facets;
 mod facts;
 mod flow;
 mod layout;
@@ -19,7 +18,6 @@ mod unavailable;
 mod walk;
 
 use rift_protocol::error::ErrorData;
-use rift_protocol::mcp_facets::SymbolFacets;
 use rift_protocol::read::SymbolLookupResult;
 use rift_protocol::search::SearchResult;
 
@@ -28,6 +26,7 @@ use super::warnings::{record_documentation, record_warnings};
 use layout::Page;
 
 pub(crate) use query::{QueryDisplay, QueryOutput};
+#[cfg(test)]
 pub(crate) use unavailable::INDEXING_MESSAGE;
 
 /// An answer that writes itself as text.
@@ -154,53 +153,6 @@ impl Render for SymbolLookupResult {
     }
 }
 
-impl Render for SymbolFacets {
-    fn log_warnings(&mut self) {
-        record_warnings(&mut self.warnings);
-    }
-
-    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        facets::answer(out, self)
-    }
-}
-
-impl Render for rift_protocol::mcp_facets::FacetsResult {
-    fn log_warnings(&mut self) {
-        for symbol in &mut self.symbols {
-            if let rift_protocol::mcp_facets::FacetsEntry::Read(symbol) = symbol {
-                symbol.log_warnings();
-            }
-        }
-    }
-
-    /// Writes the facets of each requested symbol in request order, a blank line between two
-    /// symbols. An unavailable symbol states its reason, then its FQDN.
-    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        use rift_protocol::mcp_facets::FacetsEntry;
-
-        for (index, symbol) in self.symbols.iter().enumerate() {
-            if index > 0 {
-                out.blank_line()?;
-            }
-            match symbol {
-                FacetsEntry::Read(symbol) => symbol.render(out)?,
-                FacetsEntry::Unavailable(unavailable) => {
-                    out.raw_line(0, &unavailable::line(unavailable.reason))?;
-                    out.raw_line(0, unavailable.fqdn.as_str())?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-impl Render for rift_protocol::read::SymbolFacets {
-    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        SymbolFacets::from(self.clone()).render(out)
-    }
-}
-
 impl Render for ErrorData {
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         error::answer(out, self)
@@ -247,7 +199,7 @@ impl Render for rift_protocol::mcp_symbol::SymbolsResult {
     }
 
     /// Writes each requested symbol in request order, a blank line between two symbols, and
-    /// one closing note when some facet lists fewer edges than it holds.
+    /// one closing note when some contribution lists fewer edges than it holds.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         for (index, symbol) in self.symbols.iter().enumerate() {
             if index > 0 {

@@ -87,7 +87,7 @@ pub(super) struct View<'a> {
     pub(super) from: &'a SymbolFqdn,
     to: &'a SymbolFqdn,
     binding: &'a DeclarationBinding,
-    target_facet: Option<&'a DeclarationBinding>,
+    target_source: Option<&'a DeclarationBinding>,
     target_revision: Option<&'a Revision>,
     attributes: Attributes,
 }
@@ -98,7 +98,7 @@ impl<'a> View<'a> {
             from: &edge.from,
             to: &edge.to,
             binding: &edge.occurrence,
-            target_facet: edge.target_facet(),
+            target_source: edge.target_source(),
             target_revision: edge.target_revision(),
             attributes: Attributes::new(
                 edge.kind,
@@ -130,7 +130,7 @@ impl<'a> View<'a> {
                 .or_else(|| definitions.resolve(spans, modules, &occurrence.binding))?,
             to,
             binding: &occurrence.binding,
-            target_facet: occurrence.target_binding.as_ref(),
+            target_source: occurrence.target_binding.as_ref(),
             target_revision: None,
             attributes: Attributes::new(
                 occurrence
@@ -161,7 +161,7 @@ impl<'a> View<'a> {
                 .or_else(|| definitions.resolve(spans, modules, &occurrence.binding))?,
             to: &occurrence.target,
             binding: &occurrence.binding,
-            target_facet: occurrence.target_binding.as_ref(),
+            target_source: occurrence.target_binding.as_ref(),
             target_revision: occurrence.target_revision.as_ref(),
             attributes: Attributes::new(
                 occurrence
@@ -184,7 +184,7 @@ impl<'a> View<'a> {
             self.from,
             self.to,
             self.binding.clone(),
-            TargetEvidence::new(self.target_facet, self.target_revision),
+            TargetEvidence::new(self.target_source, self.target_revision),
         )
     }
 }
@@ -208,8 +208,8 @@ impl Candidate {
             && self
                 .target
                 .as_ref()
-                .and_then(|target| target.facet.as_ref())
-                == view.target_facet
+                .and_then(|target| target.contribution.as_ref())
+                == view.target_source
             && self
                 .target
                 .as_ref()
@@ -293,7 +293,7 @@ impl Cursor<'_> {
                 from: row.from.clone(),
                 to: row.to.clone(),
                 range: row.binding.range(),
-                target: TargetEvidence::new(row.target_facet, row.target_revision),
+                target: TargetEvidence::new(row.target_source, row.target_revision),
                 attributes: row.attributes,
             });
         self.read += 1;
@@ -330,11 +330,11 @@ impl Changes {
             if evidence
                 .target
                 .as_ref()
-                .is_none_or(|target| target.facet.is_none())
+                .is_none_or(|target| target.contribution.is_none())
                 && row
                     .target
                     .as_ref()
-                    .is_some_and(|target| target.facet.is_some())
+                    .is_some_and(|target| target.contribution.is_some())
             {
                 *evidence = row;
             }

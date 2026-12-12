@@ -1098,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn distinct_facets_allow_different_declaration_fields_but_one_facet_does_not() {
+    fn distinct_contributions_allow_different_declaration_fields_but_one_contribution_does_not() {
         let identity = "rift://symbol/local/~/rust/app#Beacon";
         let primary = contribution("syntax", 1, "declaration", "Beacon", Some(identity), None);
         let selected = primary.facts().expect("primary facts");
@@ -1135,7 +1135,7 @@ mod tests {
         }
     }
 
-    fn facet(
+    fn declaration(
         symbol: &str,
         (kind, file): (&str, &str),
         identity: &str,
@@ -1202,52 +1202,52 @@ mod tests {
             provider("syntax"),
             ProviderRevision::new(1).expect("revision"),
             vec![
-                facet("module", ("module", "facade"), module, None, None),
-                facet(
+                declaration("module", ("module", "facade"), module, None, None),
+                declaration(
                     "a-block",
                     ("impl_item", "facade"),
                     task,
                     Some("module"),
                     Some("private"),
                 ),
-                facet(
+                declaration(
                     "b-block",
                     ("impl_item", "task"),
                     task,
                     None,
                     Some("private"),
                 ),
-                facet("task", ("struct", "task"), task, None, None),
-                facet(
+                declaration("task", ("struct", "task"), task, None, None),
+                declaration(
                     "a-size",
                     ("function", "facade"),
                     size,
                     Some("a-block"),
                     Some("private"),
                 ),
-                facet(
+                declaration(
                     "size",
                     ("field_declaration", "task"),
                     size,
                     Some("task"),
                     None,
                 ),
-                facet(
+                declaration(
                     "a-go",
                     ("function", "facade"),
                     go,
                     Some("a-block"),
                     Some("pub"),
                 ),
-                facet("b-go", ("function", "task"), go, Some("b-block"), None),
-                facet(
+                declaration("b-go", ("function", "task"), go, Some("b-block"), None),
+                declaration(
                     "a-other",
                     ("impl_item", "facade"),
                     other,
                     Some("module"),
                     Some("private"),
                 ),
-                facet("other", ("function", "task"), other, None, Some("pub")),
+                declaration("other", ("function", "task"), other, None, Some("pub")),
             ],
             PublicationLimits::default(),
         )

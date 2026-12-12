@@ -3,7 +3,6 @@
 mod cache;
 pub mod contract;
 pub mod edges;
-mod facets;
 mod failure;
 mod flows;
 mod pattern;
@@ -129,14 +128,14 @@ pub(crate) enum Feature {
     SymbolDocumentation,
     /// `/v1/search` answers a request naming `pattern`.
     Patterns,
-    /// `/v1/facets` answers a request naming `positions`.
+    /// `/v1/sources` answers a request naming `positions`.
     Declarations,
     /// `/v1/edges` answers edge reads.
     Edges,
     /// `/v1/flows` answers flows between a pair of symbols.
     Flows,
-    /// `/v1/facets` answers the facets of package and runtime symbols.
-    Facets,
+    /// `/v1/sources` reads selected bytes and syntax.
+    Sources,
 }
 
 impl Feature {
@@ -149,7 +148,7 @@ impl Feature {
             Self::Declarations => "declarations",
             Self::Edges => "edges",
             Self::Flows => "flows",
-            Self::Facets => "facets",
+            Self::Sources => "sources",
         }
     }
 }

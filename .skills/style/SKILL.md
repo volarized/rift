@@ -33,13 +33,13 @@ examples in code blocks with a 500 ms eased reveal. Use lowercase monospace `req
 `response` tabs.
 
 For `symbols`, start with the symbol ID and put pagination on the next line when applicable.
-Show the selected source and documentation under each facet. Spell a release line as
+Show the selected source and documentation under each contribution. Spell a release line as
 `release: 3.12.3`.
 
 ```text
 rift://symbol/local/~/rust/example_project/config/load_config
 page 1/2, total 2 results
-facets 1/2:
+declaration 1/2:
     source:
         ...
     doc:
@@ -70,20 +70,8 @@ Here are some closest matches:
 - rift://symbol/local/~/rust/example_project/config/load_config
 ```
 
-For `facets`, text shows the facet number and symbol ID, file or source unit and byte range,
-exact code, and edges. Clients needing the syntax tree can read the structured answer.
-
-```text
-facet 1 of rift://symbol/local/~/rust/example_project/config/load_config
-declared in src/config.rs | bytes 218..361
-code:
-    pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
-        let text = std::fs::read_to_string(path)?;
-        parse_config(path, &text)
-    }
-edges:
-    calls: rift://symbol/local/~/rust/example_project/config/parse_config
-```
+For source bytes, `resources/read` returns the exact text or base64 blob with its resolved source
+address. Syntax metadata comes from `search` queries over `:SyntaxElement`, `:range`, and `:of`.
 
 Start execution errors with `error - <category>` and put the useful message on the next line
 without indentation. Leave retry directives and registered diagnostic identities out of the text.

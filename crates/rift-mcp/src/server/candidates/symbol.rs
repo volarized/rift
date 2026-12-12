@@ -13,8 +13,6 @@ use rift_protocol::symbol_read::{
 
 mod projections;
 
-pub(in crate::server) use projections::project_facets;
-
 impl RiftMcp {
     /// Reads each requested symbol and its requested sections from one selected revision, in
     /// request order, under one request deadline. The package and runtime symbols that read
@@ -353,42 +351,6 @@ impl RiftMcp {
         })
         .await
     }
-
-    /// Reads the facets of a package or runtime symbol from the global API, which holds the
-    /// facts of that symbol's release.
-    pub(in crate::server) async fn global_facets(
-        &self,
-        params: &rift_protocol::read::FacetsParams,
-    ) -> Result<Json<rift_protocol::mcp_facets::SymbolFacets>, super::ToolFailure> {
-        let lists = self
-            .release_lists(
-                "facets",
-                &params.fqdn,
-                params.registry.as_ref(),
-                params.revision.as_ref(),
-            )
-            .await?;
-        let (Some(lists), [_]) = (lists, params.fqdn.as_slice()) else {
-            return Err(read_failure(
-                errors::server::read_invalid()
-                    .field("fqdn")
-                    .violation("one read names one package or runtime symbol")
-                    .error(),
-            ));
-        };
-        let mut facets = Box::pin(release_group_facets(&lists, &lists.groups[0], params)).await?;
-        let Some(rift_protocol::mcp_facets::FacetsEntry::Read(mut facets)) = facets.pop() else {
-            return Err(read_failure(
-                errors::client::response_invalid()
-                    .operation("facets")
-                    .field("symbols")
-                    .violation("the answer names no facets for the requested symbol")
-                    .error(),
-            ));
-        };
-        facets.warnings.extend(lists.context_pending.clone());
-        Ok(Json(facets))
-    }
 }
 
 /// The global client of one list read and its package and runtime symbols grouped by
@@ -543,34 +505,6 @@ async fn release_group_edges(
         }
     }
     Ok(entries.into_iter().flatten().collect())
-}
-
-/// The facets of each symbol of `group`, in group order, with one `/v1/facets` request for
-/// the group and one edge read per direction and release for the edges of every symbol.
-pub(in crate::server) async fn release_group_facets(
-    lists: &ReleaseLists,
-    group: &ReleaseGroup,
-    params: &rift_protocol::read::FacetsParams,
-) -> Result<Vec<rift_protocol::mcp_facets::FacetsEntry>, super::ToolFailure> {
-    use rift_protocol::mcp_facets::{FacetsEntry, FacetsResult};
-
-    let mut request = params.clone();
-    request.fqdn = group.symbol_fqdns()?;
-    request.registry.clone_from(&group.registry);
-    request.revision.clone_from(&group.revision);
-    let answer = within_deadline(
-        lists.deadline,
-        "facets",
-        Box::pin(lists.client.facets(&request)),
-    )
-    .await?;
-    let mut facets = FacetsResult::from(answer).symbols;
-    let read = facets.iter_mut().filter_map(|entry| match entry {
-        FacetsEntry::Read(symbol) => Some(symbol),
-        FacetsEntry::Unavailable(_) => None,
-    });
-    projections::attach_release_facet_edges(&lists.client, lists.deadline, read).await;
-    Ok(facets)
 }
 
 fn select_package_release(
@@ -820,31 +754,35 @@ mod tests {
             "{edges:#?}"
         );
 
-        let facets = server
-            .read_symbol_facets(rift_protocol::read::FacetsParams::of(
-                request()?.fqdn.as_slice()[0].clone(),
-            ))
-            .await?
-            .0;
-        let edges = &facets.declarations[0].edges;
+        let SymbolResult::Found(found) = read_one(&server, request()?).await? else {
+            return Err("known symbol".into());
+        };
+        let edges = &found.declarations[0].edges;
         assert!(
-            edges.iter().any(|edge| edge.kind.0 == "calls"
-                && edge.direction == rift_protocol::read::TraversalDirection::Out
-                && edge.symbol.as_str().ends_with("#helper")),
+            edges.iter().any(|direction| direction.direction
+                == rift_protocol::read::TraversalDirection::Out
+                && direction
+                    .edges
+                    .iter()
+                    .any(|edge| edge.kind.0 == "calls" && edge.fqdn.as_str().ends_with("#helper"))),
             "{edges:#?}"
         );
         assert!(
             !edges
                 .iter()
-                .any(|edge| edge.symbol.as_str().ends_with("#caller")),
+                .filter(
+                    |direction| direction.direction == rift_protocol::read::TraversalDirection::Out
+                )
+                .flat_map(|direction| &direction.edges)
+                .any(|edge| edge.fqdn.as_str().ends_with("#caller")),
             "{edges:#?}"
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn each_facet_lists_five_edges_per_direction_with_totals() -> TestResult {
-        use rift_protocol::mcp_symbol::FACET_EDGES_SHOWN_MAX;
+    async fn each_contribution_lists_five_edges_per_direction_with_totals() -> TestResult {
+        use rift_protocol::mcp_symbol::CONTRIBUTION_EDGES_SHOWN_MAX;
         use rift_protocol::read::TraversalDirection;
         use std::fmt::Write as _;
 
@@ -880,11 +818,11 @@ mod tests {
         let SymbolResult::Found(hub) = answer else {
             return Err("hub is found".into());
         };
-        let [facet] = hub.declarations.as_slice() else {
+        let [contribution] = hub.declarations.as_slice() else {
             return Err("hub has one declaration".into());
         };
-        let [arriving, leaving] = facet.edges.as_slice() else {
-            return Err(format!("both directions: {:#?}", facet.edges).into());
+        let [arriving, leaving] = contribution.edges.as_slice() else {
+            return Err(format!("both directions: {:#?}", contribution.edges).into());
         };
         let params: EdgesParams = serde_json::from_value(json!({"fqdn": read("hub")?.fqdn}))?;
         let Json(mut tool) = server.read_edges(params).await?;
@@ -903,8 +841,8 @@ mod tests {
             assert_eq!(edges.direction, direction);
             assert_eq!(
                 (edges.total, edges.shown, edges.edges.len()),
-                (known.len() as u64, FACET_EDGES_SHOWN_MAX, 5),
-                "{facet:#?}"
+                (known.len() as u64, CONTRIBUTION_EDGES_SHOWN_MAX, 5),
+                "{contribution:#?}"
             );
             for edge in &edges.edges {
                 assert!(
@@ -927,31 +865,29 @@ mod tests {
         assert!(
             arriving.edges.iter().any(|edge| edge.kind.0 == "calls")
                 && leaving.edges.iter().any(|edge| edge.kind.0 == "calls"),
-            "{facet:#?}"
+            "{contribution:#?}"
         );
 
         let SymbolResult::Found(lonely) = read_one(&server, read("lonely")?).await? else {
             return Err("lonely is found".into());
         };
-        // Its module contains it; it calls nothing, so its facet omits the `out` direction.
-        let [facet] = lonely.declarations.as_slice() else {
+        // Its module contains it; it calls nothing, so its contribution omits the `out` direction.
+        let [contribution] = lonely.declarations.as_slice() else {
             return Err("lonely has one declaration".into());
         };
-        let [contained] = facet.edges.as_slice() else {
-            return Err(format!("only incoming edges: {facet:#?}").into());
+        let [contained] = contribution.edges.as_slice() else {
+            return Err(format!("only incoming edges: {contribution:#?}").into());
         };
         assert_eq!(
             (contained.direction, contained.total, contained.shown),
             (TraversalDirection::In, 1, 1),
-            "{facet:#?}"
+            "{contribution:#?}"
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn facets_answer_one_entry_per_symbol_in_request_order() -> TestResult {
-        use rift_protocol::mcp_facets::FacetsEntry;
-
+    async fn contributions_answer_one_entry_per_symbol_in_request_order() -> TestResult {
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(directory.path(), "")?;
         std::fs::write(
@@ -961,28 +897,38 @@ mod tests {
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let id = |name: &str| format!("rift://symbol/local/~/typescript/@file/index.ts#{name}");
-        let one: rift_protocol::read::FacetsParams =
-            serde_json::from_value(json!({"fqdn": id("load")}))?;
-        let listed: rift_protocol::read::FacetsParams =
-            serde_json::from_value(json!({"fqdn": [id("load")]}))?;
+        let one: SymbolsParams = serde_json::from_value(json!({"fqdn": id("load")}))?;
+        let listed: SymbolsParams = serde_json::from_value(json!({"fqdn": [id("load")]}))?;
         assert_eq!(one, listed);
-        let params: rift_protocol::read::FacetsToolParams =
+        let params: SymbolsParams =
             serde_json::from_value(json!({"fqdn": [id("load"), id("absent"), id("parse")]}))?;
         let Json(answer) = server
-            .facets(crate::parameters::Parameters(params))
+            .read_symbols(params)
             .await
             .map_err(|failure| format!("{failure:?}"))?;
         let symbols = answer
             .symbols
             .iter()
-            .map(|entry| entry.fqdn().as_str().to_owned())
+            .map(|entry| match entry {
+                SymbolResult::Found(found) => found
+                    .symbol
+                    .fqdn
+                    .as_ref()
+                    .expect("found identity")
+                    .as_str()
+                    .to_owned(),
+                SymbolResult::Missing {
+                    symbol_not_found, ..
+                } => symbol_not_found.fqdn.as_str().to_owned(),
+                SymbolResult::Unavailable { fqdn, .. } => fqdn.as_str().to_owned(),
+            })
             .collect::<Vec<_>>();
         assert_eq!(symbols, [id("load"), id("absent"), id("parse")]);
         assert!(matches!(
             answer.symbols.as_slice(),
-            [FacetsEntry::Read(first), FacetsEntry::Unavailable(missing), FacetsEntry::Read(last)]
+            [SymbolResult::Found(first), SymbolResult::Missing { symbol_not_found: missing, .. }, SymbolResult::Found(last)]
                 if first.declarations.len() == 1 && last.declarations.len() == 1
-                    && missing.reason == SymbolUnavailableReason::ReadFailed
+                    && missing.fqdn.as_str() == id("absent")
         ));
         Ok(())
     }

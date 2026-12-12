@@ -2047,7 +2047,7 @@ async fn declaration_requests(fixture: &global_api::GlobalFixture) -> Vec<Value>
         .await
         .into_iter()
         .filter(|request| {
-            request.uri.ends_with("/facets")
+            request.uri.ends_with("/sources")
                 && request
                     .body
                     .as_ref()
@@ -2162,24 +2162,41 @@ async fn search_traversal_outgoing_names_a_standard_library_callee_by_its_global
     assert_eq!(positions.len(), 1, "{requests:?}");
     assert_eq!(
         positions[0]["unit"],
-        json!(global_api::named_unit(&global_api::NAMED_POSITIONS[0]))
+        json!(global_api::named_source(&global_api::NAMED_POSITIONS[0]))
     );
 
-    let runtime_id = global_api::named_identity(&global_api::NAMED_POSITIONS[0]);
+    let runtime_source = global_api::named_source(&global_api::NAMED_POSITIONS[0]);
     let stub_requests: Vec<Value> = fixture
         .requests()
         .await
         .into_iter()
-        .filter(|request| request.uri.ends_with("/facets"))
+        .filter(|request| request.uri.ends_with("/sources"))
         .filter_map(|request| request.body)
-        .filter(|body| body["fqdn"] == json!(runtime_id))
+        .filter(|body| {
+            body["uri"]
+                .as_str()
+                .and_then(|uri| rift_protocol::identity::SourceAddress::parse(uri).ok())
+                .is_some_and(|uri| uri.without_range() == runtime_source)
+        })
         .collect();
     assert_eq!(
         stub_requests.len(),
         1,
-        "one stub facets read: {stub_requests:?}"
+        "one stub contributions read: {stub_requests:?}"
     );
-    assert!(stub_requests[0]["revision"].is_string());
+    let selected = rift_protocol::identity::SourceAddress::parse(
+        stub_requests[0]["uri"].as_str().ok_or("source URI")?,
+    )?;
+    assert_eq!(
+        selected.selector("revision"),
+        Some(global_api::PYTHON_STANDARD_LIBRARY.2)
+    );
+    assert_eq!(
+        selected.namespace(),
+        rift_protocol::identity::SourceNamespace::Stdlib
+    );
+    assert_eq!(selected.selector("runtime"), Some("cpython"));
+    assert!(selected.range().is_some());
 
     client.cancel().await?;
     Ok(())
@@ -2297,8 +2314,14 @@ async fn search_traversal_outgoing_names_a_dependency_callee_and_counts_one_answ
     assert_eq!(
         asked,
         [
-            (global_api::named_unit(&global_api::NAMED_POSITIONS[1]), 0),
-            (global_api::named_unit(&global_api::NAMED_POSITIONS[1]), 4),
+            (
+                global_api::named_source(&global_api::NAMED_POSITIONS[1]).to_string(),
+                0
+            ),
+            (
+                global_api::named_source(&global_api::NAMED_POSITIONS[1]).to_string(),
+                4
+            ),
         ],
         "each callee's position at its installed path, in one request: {requests:?}"
     );
@@ -2602,9 +2625,7 @@ async fn search_traversal_outgoing_asks_a_utf16_engines_dependency_callee_in_utf
     assert_eq!(
         requests[0]["positions"],
         json!([{
-            "unit": global_api::named_unit(&global_api::NAMED_POSITIONS[1]),
-            "revision": global_api::named_release(&global_api::NAMED_POSITIONS[1]),
-            "origin": {"kind": "registry", "endpoint": "pypi.org"},
+            "unit": global_api::named_source(&global_api::NAMED_POSITIONS[1]),
             "line": 0,
             "character": 4
         }])

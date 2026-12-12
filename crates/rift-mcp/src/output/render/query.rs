@@ -88,7 +88,7 @@ fn blank_prefix(answer: &QueryAnswer) -> usize {
 }
 
 // Keep the QueryReadResult schema and examples on the wire. Display data is used by text.
-#[derive(JsonSchema, Serialize)]
+#[derive(Clone, JsonSchema, Serialize)]
 #[serde(transparent)]
 #[schemars(with = "QueryReadResult")]
 pub(crate) struct QueryOutput {

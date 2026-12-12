@@ -2297,7 +2297,7 @@ fn assignment_name_conflicts<'source>(
         .filter(|symbol| symbol.syntax_element_kind != Some("assignment_expression"))
         .map(|symbol| symbol.qualified_name.as_str())
         .collect::<BTreeSet<_>>();
-    // A member assigned to a class or a constructor function is another facet of a
+    // A member assigned to a class or a constructor function is another contribution of a
     // same-named member (D38), never a conflict.
     let assignments = syntax
         .symbols()

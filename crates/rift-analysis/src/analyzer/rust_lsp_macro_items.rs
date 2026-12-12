@@ -119,10 +119,10 @@ pub struct RustLspTraitMethodFile<'source> {
     pub declarations: &'source [SourceRange],
 }
 
-/// Counts authored declaration facets added under the existing limits.
+/// Counts authored declaration contributions added under the existing limits.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RustLspMacroAdmission {
-    /// Newly published written name facets.
+    /// Newly published written name contributions.
     pub admitted: usize,
     /// Otherwise verified names that did not fit the publication limits.
     pub dropped_at_limit: usize,
@@ -1925,16 +1925,16 @@ pub mod api {
             .expect("library unit");
         let invocation = source.find("define_type!(Produced)").expect("invocation") as u64;
         for suffix in ["/api#Produced", "/api#Produced/generated"] {
-            let facets = combined
+            let contributions = combined
                 .declarations
                 .iter()
                 .filter(|row| row.symbol.as_str().ends_with(suffix))
                 .collect::<Vec<_>>();
-            assert_eq!(facets.len(), 1, "one facet for {suffix}");
+            assert_eq!(contributions.len(), 1, "one contribution for {suffix}");
             let object = combined
                 .objects
                 .iter()
-                .find(|object| object.fqdn.as_ref() == Some(&facets[0].symbol))
+                .find(|object| object.fqdn.as_ref() == Some(&contributions[0].symbol))
                 .expect("generated object");
             assert!(
                 !object
@@ -2037,7 +2037,7 @@ pub mod api {
             apply(&mut accepted, digest, observation, limits).admitted,
             1
         );
-        assert_authored_facet(&accepted, &base, names[0]);
+        assert_authored_contribution(&accepted, &base, names[0]);
         assert_eq!(
             apply(&mut accepted, digest, observation, limits).admitted,
             0
@@ -2138,7 +2138,7 @@ pub mod api {
             .expect("bounded admission");
             assert_eq!(report.admitted, accepted);
             if accepted == 1 {
-                assert_authored_facet(&publication, &base, names[0]);
+                assert_authored_contribution(&publication, &base, names[0]);
             } else {
                 assert_eq!(publication, base);
             }
@@ -3137,7 +3137,7 @@ mod shadow {
             claimed(&mut graph, &good, TRAIT_METHOD_EXPANSION, limits).admitted,
             2
         );
-        assert_typed_trait_facets(&graph, &base, &good[..2]);
+        assert_typed_trait_contributions(&graph, &base, &good[..2]);
         let mut shifted = base.clone();
         let trait_row = shifted
             .declarations
@@ -3180,7 +3180,7 @@ mod shadow {
         );
     }
 
-    fn assert_typed_trait_facets(
+    fn assert_typed_trait_contributions(
         graph: &PackagePublication,
         baseline: &PackagePublication,
         labels: &[SourceRange],
@@ -3268,7 +3268,7 @@ mod shadow {
         let mut graph = base.clone();
         let report = publish(&mut graph, observation, &labels, digest, limits);
         assert_eq!(report.admitted, 3);
-        assert_exact_constant_facets(&graph, &base, &labels);
+        assert_exact_constant_contributions(&graph, &base, &labels);
         let limited = limits
             .with_declarations(u32::try_from(base.declarations.len() + 1).expect("capacity"))
             .expect("one remaining declaration");
@@ -3306,7 +3306,7 @@ mod shadow {
         );
     }
 
-    fn assert_exact_constant_facets(
+    fn assert_exact_constant_contributions(
         graph: &PackagePublication,
         base: &PackagePublication,
         labels: &[(SourceRange, bool)],
@@ -3325,7 +3325,7 @@ mod shadow {
                         && row.range.start == range.start()
                         && row.range.end == range.end()
                 })
-                .expect("unique complete authored facet");
+                .expect("unique complete authored contribution");
             assert_eq!(row.source, name);
             assert!(row.public);
             assert!(row.signature_indices.is_empty());
@@ -4399,7 +4399,7 @@ mod shadow {
         .clone()
     }
 
-    fn assert_authored_facet(
+    fn assert_authored_contribution(
         accepted: &PackagePublication,
         base: &PackagePublication,
         name: SourceRange,
@@ -4408,7 +4408,7 @@ mod shadow {
             .declarations
             .iter()
             .find(|row| row.symbol.as_str().ends_with("/api#Produced"))
-            .expect("authored name facet");
+            .expect("authored name contribution");
         assert_eq!(created.source, "Produced");
         assert_eq!(created.range.start, name.start());
         assert_eq!(created.range.end, name.end());

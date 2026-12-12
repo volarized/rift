@@ -42,7 +42,7 @@ from rift_dev.rift_test_client import (
 from rift_dev.trace import TEST_CASE_KEY, Collector, resource_attribute
 
 AGENT_SECONDS = 300.0
-READ_TOOLS = {"search", "symbols", "facets"}
+READ_TOOLS = {"search", "symbols"}
 RESOURCE_URIS = {"rift://map"}
 
 
@@ -191,8 +191,8 @@ async def check_resources(client: Client) -> None:
     string_value(orientation.get("revision"), "map.revision")
 
 
-async def declaration_facet(client: Client, name: str) -> str:
-    """Prove symbols and facets answer the searched declaration at one revision."""
+async def declaration_contribution(client: Client, name: str) -> str:
+    """Prove symbol and syntax reads answer the searched declaration at one revision."""
     hit = await symbol_hit(client, name)
     identity = symbol_fqdn(hit)
     answer = only_symbol(await client.call("symbols", {"fqdn": identity}))
@@ -216,43 +216,46 @@ async def declaration_facet(client: Client, name: str) -> str:
         type(start) is int and type(end) is int and 0 <= start < end,
         f"declaration range is invalid: {span}",
     )
-    facet_span = {"unit": iri(hit, "unit"), "range": span}
+    contribution_span = {"unit": iri(hit, "unit"), "range": span}
     source = object_value(declaration.get("source"), "declaration source")
     require(
-        source.get("span") == facet_span
+        source.get("span") == contribution_span
         and source.get("text") == literal(hit, "source"),
         f"symbol source disagrees with the selected declaration: {answer}",
     )
     revision = string_value(answer.get("revision"), "symbol.revision")
-    listing = only_symbol(
-        await client.call("facets", {"fqdn": identity, "revision": revision})
+    listing = await client.call(
+        "search",
+        {
+            "query": f"SELECT (<{identity}> AS ?symbol) ?index ?unit ?start ?end ?source {{ "
+            f"?element a :SyntaxElement; :of <{identity}>; :index ?index; :source ?source; "
+            ":range [ :unit ?unit; :start ?start; :end ?end ] } ORDER BY ?index",
+            "revision": revision,
+        },
     )
     require(
         listing.get("revision") == revision,
-        f"facets answered another revision: {listing}",
+        f"syntax answered another revision: {listing}",
     )
-    require(
-        listing.get("fqdn") == identity,
-        f"facets changed the declaration's symbol FQDN: {listing}",
-    )
-    facets = array_value(listing.get("declarations"), "facets.declarations")
-    require(len(facets) == 1, f"expected one facet: {listing}")
-    facet = object_value(facets[0], "facet")
-    require(
-        facet.get("span") == facet_span, f"facets changed declaration span: {listing}"
-    )
-    elements = array_value(facet.get("syntax"), "facet syntax")
-    require(bool(elements), f"facet listed no syntax: {listing}")
+    elements = bindings(listing)
+    require(bool(elements), f"source listed no syntax: {listing}")
     element = object_value(elements[0], "item element")
     require(
-        element.get("range") == span
-        and element.get("facet") == facet_span
-        and element.get("index") == 0,
-        f"expected item element at index 0 of the selected facet: {listing}",
+        iri(element, "symbol") == identity, f"syntax changed the symbol FQDN: {listing}"
     )
     require(
-        element.get("source") == literal(hit, "source"),
-        f"facet syntax changed source: {listing}",
+        iri(element, "unit") == contribution_span["unit"],
+        f"syntax changed declaration unit: {listing}",
+    )
+    require(
+        int(literal(element, "start")) == start
+        and int(literal(element, "end")) == end
+        and int(literal(element, "index")) == 0,
+        f"expected item element at index 0 of the selected source: {listing}",
+    )
+    require(
+        literal(element, "source") == literal(hit, "source"),
+        f"syntax changed source: {listing}",
     )
     return identity
 
@@ -297,7 +300,7 @@ async def check_agent(binary: Path, version: str | None = None) -> None:
                     await check_resources(client)
                     await check_external_change(client, root)
                     await check_mixed_references(client)
-                    await declaration_facet(client, "beacon_one")
+                    await declaration_contribution(client, "beacon_one")
                     client.require_complete(READ_TOOLS)
                 server.stop()
                 logs = await asyncio.to_thread(server.read_records)

@@ -117,7 +117,7 @@ async fn proxy_keeps_dependency_call_paths_and_original_source_bytes() -> TestRe
         "{unadmitted}"
     );
     assert!(!fixture.requests().await.iter().any(|request| {
-        request.uri.ends_with("/facets")
+        request.uri.ends_with("/sources")
             && request
                 .body
                 .as_ref()

@@ -156,7 +156,7 @@ async fn assert_list_reads_across_projects(
     primary_id: &str,
     profile_id: &str,
 ) -> TestResult {
-    for tool in ["symbols", "edges", "facets"] {
+    for tool in ["symbols", "edges"] {
         let result = crate::harness::proxied_result(
             client,
             tool,
@@ -180,6 +180,17 @@ async fn assert_list_reads_across_projects(
             .collect::<Vec<_>>();
         assert_eq!(ids, [profile_id, primary_id], "{tool}: {answer}");
     }
+    let query = format!(
+        "SELECT DISTINCT ?symbol ?order {{ VALUES (?symbol ?order) {{ (<{profile_id}> 0) (<{primary_id}> 1) }} ?element a :SyntaxElement; :of ?symbol; :index 0 }} ORDER BY ?order"
+    );
+    let answer = proxied_call(client, "search", &json!({"query":query})).await?;
+    let rows = crate::workspace_client::query::rows(&answer)?;
+    let ids = rows
+        .iter()
+        .map(|row| crate::workspace_client::query::iri(row, "symbol"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(ids, [profile_id, primary_id], "{answer}");
+
     Ok(())
 }
 
@@ -210,18 +221,19 @@ async fn assert_exact_profile_reads(
     );
     assert_eq!(declarations.len(), 1);
 
-    let syntax_elements = proxied_call(client, "facets", &json!({"fqdn":profile_id})).await?;
-    let item = &syntax_elements["declarations"][0]["syntax"][0];
+    let syntax = crate::workspace_client::syntax_rows(client, profile_id, None).await?;
+    let item = syntax
+        .iter()
+        .find(|row| row["index"]["value"] == "0")
+        .ok_or("profile syntax root")?;
     assert_eq!(
-        syntax_elements["fqdn"].as_str(),
-        Some(profile_id),
-        "{syntax_elements}"
+        crate::workspace_client::query::iri(item, "symbol")?,
+        profile_id
     );
-    assert_eq!(item["index"].as_u64(), Some(0), "{syntax_elements}");
+    assert_eq!(crate::workspace_client::query::literal(item, "index")?, "0");
     assert_eq!(
-        item["source"].as_str(),
-        Some(PROFILE_SOURCE),
-        "{syntax_elements}"
+        crate::workspace_client::query::literal(item, "source")?,
+        PROFILE_SOURCE
     );
 
     Ok(())

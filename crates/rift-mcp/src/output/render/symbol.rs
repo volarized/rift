@@ -4,7 +4,7 @@ use rift_protocol::documentation::{
     DocumentationContext, DocumentationHit, DocumentationReferenceHit,
 };
 use rift_protocol::mcp_edges::SymbolEdge;
-use rift_protocol::mcp_symbol::{FacetEdges, FoundSymbol, SymbolFacet, SymbolResult};
+use rift_protocol::mcp_symbol::{ContributionEdges, FoundSymbol, SymbolContribution, SymbolResult};
 use rift_protocol::read::{
     CoChangeTruncation, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory, SymbolLookupHit,
     TraversalDirection,
@@ -297,7 +297,7 @@ fn found_symbol(
     }
     let total = found.pagination.total;
     for declaration in &found.declarations {
-        out.raw_line(0, "facet:")?;
+        out.raw_line(0, "contribution:")?;
         declaration_section(&mut Lines::new(out, 0, 1), found, declaration)?;
     }
 
@@ -326,7 +326,7 @@ fn found_symbol(
 fn declaration_section(
     lines: &mut Lines<'_>,
     found: &FoundSymbol,
-    declaration: &SymbolFacet,
+    declaration: &SymbolContribution,
 ) -> Result<(), TextError> {
     let binding = &declaration.binding;
     let mut facts = Facts::default();
@@ -363,7 +363,7 @@ fn declaration_section(
 /// The closing line of a symbols answer that lists fewer edges than some direction holds.
 pub(super) const EDGES_NOTE: &str = "note: to show more edges, use search or edges tool.";
 
-/// Whether some facet of `result` lists fewer edges than its direction holds.
+/// Whether some contribution of `result` lists fewer edges than its direction holds.
 pub(super) fn omits_edges(result: &SymbolResult) -> bool {
     match result {
         SymbolResult::Found(found) => found
@@ -393,7 +393,7 @@ struct EdgeLine<'a> {
 
 impl<'a> EdgeDirection<'a> {
     /// A direction of a `symbols` declaration: counted, each symbol placed where known.
-    pub(super) fn counted(edges: &'a FacetEdges) -> Self {
+    pub(super) fn counted(edges: &'a ContributionEdges) -> Self {
         Self {
             direction: edges.direction,
             count: Some((edges.shown, edges.total)),

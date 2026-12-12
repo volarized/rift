@@ -215,7 +215,7 @@ fn test_rust_reexport_and_implementation_of_one_type_are_two_symbols() {
                 .map(ordinal)
                 .chain(["task.rs/Task".to_owned()])
                 .collect(),
-            "{facade}: every implementation is a facet of the type"
+            "{facade}: every implementation is a contribution of the type"
         );
         assert_eq!(
             sources("/fixture/facade#Task"),
@@ -246,7 +246,7 @@ fn test_rust_reexport_and_implementation_of_one_type_are_two_symbols() {
 }
 
 /// The semantic index ranks a symbol's definition before its implementations (#1025).
-/// The public facet page follows source order over the same physical declarations.
+/// The public contribution page follows source order over the same physical declarations.
 #[test]
 fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
     for module in ["facade", "zfacade"] {
@@ -298,19 +298,24 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
                 .expect("declarations");
             let spans = read
                 .iter()
-                .map(|facet| facet.span().expect("facet span"))
+                .map(|contribution| contribution.span().expect("contribution span"))
                 .collect::<Vec<_>>();
             assert_eq!(spans.len(), count);
             assert!(spans.windows(2).all(|pair| pair[0] < pair[1]), "{spans:?}");
-            let (facets, _) = index.facets_by_identity_page(&id, 0, 10).expect("facets");
-            for (facet, span) in facets.into_iter().zip(&spans) {
+            let (contributions, _) = index
+                .contributions_by_identity_page(&id, 0, 10)
+                .expect("contributions");
+            for (contribution, span) in contributions.into_iter().zip(&spans) {
                 assert_eq!(
                     span.unit,
-                    rift_protocol::read::SourceUnitId::project(facet.file.path().as_str())
+                    rift_protocol::read::SourceUnitId::project(contribution.file.path().as_str())
                 );
                 assert_eq!(
                     (span.range.start, span.range.end),
-                    (facet.symbol.item_range.start, facet.symbol.item_range.end)
+                    (
+                        contribution.symbol.item_range.start,
+                        contribution.symbol.item_range.end
+                    )
                 );
             }
             for declaration in &held {
@@ -2857,7 +2862,7 @@ fn test_rust_associated_types_come_from_their_own_implementation() {
 #[test]
 fn test_rust_implementation_headers_are_contained_where_their_owner_is() {
     // A header of a foreign type is a symbol of its own module; one of a package type is a
-    // facet of that type, wherever the block stands.
+    // contribution of that type, wherever the block stands.
     let (_directory, index) = fixture_index(
         PLAIN_MANIFEST,
         &[

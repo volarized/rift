@@ -273,7 +273,7 @@ records the size of each database under `.rift` and its sidecar files before and
 The corpus checks serve the same source and dependency configuration used by a workspace.
 Repository checks measure source and lexical indexing.
 
-The Next.js churn case writes a probe declaration every two seconds while `search` and `facets`,
+The Next.js churn case writes a probe declaration every two seconds while `search` and `symbols`,
 by the probe's symbol, read it. It runs at least 50 calls across those reads and requires at least two writes
 during pending reads. Every call must return the same symbol FQDN, a complete written source
 revision, and its matching byte range. When a read serves an older revision, the check looks for
@@ -365,7 +365,7 @@ host facts closes the notes. A pass prints none of this.
 
 Artifact checks run the native release binary from a temporary workspace. Agent checks use the
 Python MCP SDK and JSON Schema validator over stdio, exercise `search`, `symbols`, and
-`facets`, and read the workspace, map, and log resources:
+`symbols`, and read the workspace, map, and log resources:
 
 ```sh
 just artifact-test

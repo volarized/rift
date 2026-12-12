@@ -37,7 +37,7 @@ struct ParsedUnit<'publication> {
 
 /// Resolves byte ranges inside a publication's source units to syntax element addresses.
 ///
-/// A facet is identified by its unit and byte range within this publication's revision.
+/// A contribution is identified by its unit and byte range within this publication's revision.
 /// Each unit is parsed once, under `limits`, the first time a range names it.
 pub struct PublicationSyntax<'publication> {
     publication: &'publication PackagePublication,
@@ -298,7 +298,7 @@ fn resolve_edge(
         (
             None,
             Some(LocatedSyntax {
-                address: SyntaxAddress::Facet { symbol, .. },
+                address: SyntaxAddress::Contribution { symbol, .. },
                 ..
             }),
         ) => SymbolFqdn::parse(symbol.as_str()).expect("canonical symbol FQDN"),
@@ -306,7 +306,7 @@ fn resolve_edge(
         (None, None) => return Err(invalid("edges.from", "missing")),
     };
     Ok(StoredEdge {
-        target_facet: None,
+        target_source: None,
         target_revision: None,
         from,
         kind,
@@ -334,7 +334,7 @@ fn resolve_occurrence(
     let span = SourceUnitSpan { unit, range };
     syntax_elements.syntax_element_at(&span.unit, byte_range(&span), SyntaxMatch::Enclosing)?;
     Ok(PackageOccurrence {
-        target_facet: None,
+        target_source: None,
         target_revision: None,
         symbol,
         unit: span.unit,

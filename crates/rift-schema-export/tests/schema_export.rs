@@ -220,7 +220,7 @@ fn global_contract_write_restores_shared_models_and_keeps_route_examples() -> Te
     let path = public.join("global-api.openapi.json");
     let mut document = rift_cloud_client::contract::document();
     let routes = document["paths"].clone();
-    document["components"]["schemas"]["FacetsParams"] = serde_json::json!({});
+    document["components"]["schemas"]["ReadSourceParams"] = serde_json::json!({});
     fs::write(&path, serde_json::to_vec(&document)?)?;
     let request = export::parse_arguments([
         "--global-contract".to_owned(),
@@ -230,8 +230,8 @@ fn global_contract_write_restores_shared_models_and_keeps_route_examples() -> Te
     let generated: Value = serde_json::from_slice(&fs::read(&path)?)?;
     assert_eq!(generated["paths"], routes);
     assert_eq!(
-        generated["components"]["schemas"]["FacetsParams"]["required"],
-        serde_json::json!(["fqdn"])
+        generated["components"]["schemas"]["ReadSourceParams"]["required"],
+        serde_json::json!(["uri"])
     );
     Ok(())
 }

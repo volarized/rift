@@ -35,7 +35,7 @@ heap_fields!(ContributionKey; reference);
 heap_fields!(DeclarationBinding; unit);
 heap_fields!(ContributionOrigin; location);
 heap_fields!(SemanticReference; source, targets);
-heap_fields!(ContributionEdge; target, occurrence, target_facet);
+heap_fields!(ContributionEdge; target, occurrence, target_source);
 heap_fields!(SymbolRecord; identity, contributions);
 
 impl GetSize for ContributionLocation {

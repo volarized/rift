@@ -1,6 +1,6 @@
 use super::*;
 use rift_protocol::{
-    read::SourceUnitId as CanonicalSourceUnitId,
+    identity::SourceAddress as CanonicalSourceUnitId,
     source_read::{
         DeclarationPositionResult, FindDeclarationsParams, FindDeclarationsResult,
         PositionEncoding, SourcePosition,
@@ -8,19 +8,12 @@ use rift_protocol::{
 };
 use serde_json::{Value, json};
 
-const DECLARATION: &str = "rift://symbol/cargo/demo/~/rust/demo#demo";
-const UNIT: &str = "rift://source/cargo/demo/~/src/first.rs";
-const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
+const DECLARATION: &str = "rift://symbol/rust/demo#demo";
+const UNIT: &str = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/first.rs";
 
 fn position(line: u64) -> SourcePosition {
     SourcePosition {
         unit: CanonicalSourceUnitId::parse(UNIT).expect("canonical source"),
-        revision: Some(rift_protocol::revision::Revision::parse(RELEASE).expect("release")),
-        origin: Some(
-            rift_protocol::identity::Registry::parse("crates.io")
-                .expect("origin")
-                .into(),
-        ),
         line,
         character: 4,
     }
@@ -40,7 +33,7 @@ fn position_json(line: u64) -> Value {
 /// One declaration and one definite absence, in request order.
 pub(super) fn declaration_response_json() -> Value {
     json!({"results":[
-        {"outcome":"found","position":position_json(3),"fqdn":DECLARATION,"kind":"function","revision":RELEASE,"origin":{"kind":"registry","endpoint":"crates.io"}},
+        {"outcome":"found","position":position_json(3),"fqdn":DECLARATION,"kind":"function","target_source":format!("{UNIT}#0-12")},
         {"outcome":"missing","position":position_json(0)}
     ]})
 }
@@ -57,14 +50,14 @@ async fn test_fixture_declarations_answer_each_position_once() {
         .await
         .unwrap_or_else(|error| panic!("declarations: {error:?}"));
     assert!(matches!(&answer.results[..], [
-        DeclarationPositionResult::Found { position, fqdn: id, kind, revision, .. },
+        DeclarationPositionResult::Found { position, fqdn: id, kind, target_source, .. },
         DeclarationPositionResult::Missing { position: missing }
     ] if position.line == 3 && id.as_str() == DECLARATION && kind.0 == "function"
-        && revision.to_string() == RELEASE
+        && target_source.to_string() == format!("{UNIT}#0-12")
         && missing.line == 0));
     assert_eq!(
         server.state.last_path.lock().await.as_deref(),
-        Some("/rift/rest/v1/facets")
+        Some("/rift/rest/v1/sources")
     );
     let body = server
         .state
@@ -195,11 +188,9 @@ async fn test_declaration_requests_stay_within_the_advertised_package_bound() {
         .bounds
         .packages_max = 1;
     let mut request = declaration_request();
-    request.positions[1].origin = Some(
-        rift_protocol::identity::Registry::parse("mirror.example")
-            .expect("distinct registry origin")
-            .into(),
-    );
+    request.positions[1].unit =
+        CanonicalSourceUnitId::parse(&UNIT.replace("crates.io", "mirror.example"))
+            .expect("distinct registry origin");
     assert_registered_field(
         &client
             .find_declarations(&request)
@@ -215,7 +206,7 @@ async fn test_declaration_requests_stay_within_the_advertised_package_bound() {
             .lock()
             .await
             .iter()
-            .any(|request| request.path.ends_with("/facets"))
+            .any(|request| request.path.ends_with("/sources"))
     );
 }
 
@@ -255,7 +246,7 @@ async fn test_declaration_responses_carry_a_well_formed_kind_exactly_beside_a_de
     let mut absent_kind = declaration_response_json();
     absent_kind["results"][1]["kind"] = json!("function");
     let mut malformed_id = declaration_response_json();
-    malformed_id["results"][0]["fqdn"] = json!("rift://symbol/rust/src/first.rs/demo");
+    malformed_id["results"][0]["fqdn"] = json!("rift://symbol/9rust/demo#read");
     for value in [invalid_kind, missing_kind, absent_kind, malformed_id] {
         let (_server, client) =
             operation_client(OperationFixture::SourceDeclarations(value, StatusCode::OK)).await;

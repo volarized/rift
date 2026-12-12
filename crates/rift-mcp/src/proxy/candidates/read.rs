@@ -2,10 +2,8 @@ use super::{CANDIDATE_BYTES_MAX, RiftProxy, invalid};
 use rift_error::{RiftError, errors};
 use rift_protocol::identity::{SymbolAddressNamespace, SymbolFqdn};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult, SymbolEdges};
-use rift_protocol::mcp_facets::{FacetsEntry, FacetsResult};
 use rift_protocol::mcp_flows::{FlowsResult, FlowsToolParams};
 use rift_protocol::mcp_symbol::{SymbolResult, SymbolsParams, SymbolsResult};
-use rift_protocol::read::FacetsToolParams;
 use rift_protocol::symbol_read::{SymbolFqdns, SymbolUnavailableReason};
 use rmcp::handler::server::tool::IntoCallToolResult;
 use rmcp::model::{
@@ -25,7 +23,6 @@ impl RiftProxy {
             "edges" => self.edge_read(request).await,
             "flows" => self.flow_read(request).await,
             "search" => self.query_forward(request).await.map(Some),
-            "facets" => self.project_facets(request).await,
             _ => Ok(None),
         }
     }
@@ -216,28 +213,6 @@ impl RiftProxy {
         Ok(Some(response))
     }
 
-    /// Reads the facets of each requested symbol from the project its owner names, one
-    /// forwarded read per project, and answers the entries in request order. A request naming
-    /// only primary project symbols goes to the primary server unchanged.
-    async fn project_facets(
-        &self,
-        request: &CallToolRequestParams,
-    ) -> Result<Option<Result<CallToolResponse, rmcp::ErrorData>>, RiftError> {
-        let Ok(params) = facets_params(request) else {
-            return Ok(None);
-        };
-        let mut primary = true;
-        for id in &params.fqdn {
-            let owner = id.namespace();
-            refuse_local_registry(&owner, params.registry.is_some())?;
-            primary &= super::super::identity::backend_key(&owner).is_none();
-        }
-        if primary {
-            return Ok(None);
-        }
-        self.list_read(request, &params).await.map(Some)
-    }
-
     fn project_backend(
         &self,
         request: &CallToolRequestParams,
@@ -267,8 +242,34 @@ impl RiftProxy {
     }
 }
 
-fn facets_params(request: &CallToolRequestParams) -> serde_json::Result<FacetsToolParams> {
-    serde_json::from_value(request.arguments.clone().unwrap_or_default().into())
+/// Dispatches a symbol request through the same owner mapping used by list reads.
+#[cfg(test)]
+pub(in crate::proxy) fn dispatch_symbols_request(
+    request: &CallToolRequestParams,
+    backend: &str,
+) -> Result<CallToolRequestParams, RiftError> {
+    let mut params: SymbolsParams = serde_json::from_value(
+        request.arguments.clone().unwrap_or_default().into(),
+    )
+    .map_err(|source| {
+        errors::mcp::parameter_invalid()
+            .tool("symbols")
+            .field("arguments")
+            .accepted(source.to_string())
+            .error()
+    })?;
+    params.fqdn = SymbolFqdns::new(
+        params
+            .fqdn
+            .iter()
+            .map(|id| {
+                refuse_local_registry(&id.namespace(), params.registry.is_some())?;
+                super::super::identity::dispatch_id(id, backend)
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    )
+    .map_err(|violation| invalid("fqdn", &violation.to_string()))?;
+    request_with_arguments(request, &params)
 }
 
 fn refuse_local_registry(
@@ -282,29 +283,6 @@ fn refuse_local_registry(
         ));
     }
     Ok(())
-}
-
-/// `request` with its selector dispatched to `backend`'s own `local` owner.
-#[cfg(test)]
-pub(in crate::proxy) fn dispatch_facets_request(
-    request: &CallToolRequestParams,
-    backend: &str,
-) -> Result<CallToolRequestParams, RiftError> {
-    let mut params = facets_params(request).map_err(|source| {
-        errors::mcp::parameter_invalid()
-            .tool("facets")
-            .field("arguments")
-            .accepted(source.to_string())
-            .error()
-    })?;
-    let mut dispatched = Vec::with_capacity(params.fqdn.as_slice().len());
-    for id in &params.fqdn {
-        refuse_local_registry(&id.namespace(), params.registry.is_some())?;
-        dispatched.push(super::super::identity::dispatch_id(id, backend)?);
-    }
-    params.fqdn = SymbolFqdns::new(dispatched)
-        .map_err(|violation| invalid("fqdn", &violation.to_string()))?;
-    request_with_arguments(request, &params)
 }
 
 fn bounded_response(
@@ -445,58 +423,5 @@ impl ListRead for EdgesParams {
 
     fn unavailable(id: SymbolFqdn) -> SymbolEdges {
         SymbolEdges::unavailable(id, SymbolUnavailableReason::ReadFailed)
-    }
-}
-
-impl ListRead for FacetsToolParams {
-    type Answer = FacetsResult;
-    type Entry = FacetsEntry;
-    const FIELD: &'static str = "symbol";
-
-    fn ids(&self) -> &SymbolFqdns {
-        &self.fqdn
-    }
-
-    fn has_registry(&self) -> bool {
-        self.registry.is_some()
-    }
-
-    fn with_ids(&self, ids: SymbolFqdns) -> Self {
-        let mut request = self.clone();
-        request.fqdn = ids;
-        request
-    }
-
-    fn answers(&self, answer: &FacetsResult) -> bool {
-        answer.symbols.len() == self.fqdn.as_slice().len()
-            && answer.symbols.iter().zip(&self.fqdn).all(|(entry, id)| {
-                entry.fqdn() == id
-                    && match entry {
-                        FacetsEntry::Read(facets) => SymbolFqdn::parse(id.as_str())
-                            .is_ok_and(|identity| facets.revision.answers_for_symbol(&identity)),
-                        FacetsEntry::Unavailable(_) => true,
-                    }
-            })
-    }
-
-    fn entries(answer: FacetsResult) -> Vec<FacetsEntry> {
-        answer.symbols
-    }
-
-    fn answer(symbols: Vec<FacetsEntry>) -> FacetsResult {
-        FacetsResult { symbols }
-    }
-
-    fn qualify(entry: &mut FacetsEntry, backend: &str) -> Result<(), RiftError> {
-        match entry {
-            FacetsEntry::Read(facets) => super::super::identity::qualify_facets(facets, backend),
-            FacetsEntry::Unavailable(unavailable) => {
-                super::super::identity::qualify_id(&mut unavailable.fqdn, backend)
-            }
-        }
-    }
-
-    fn unavailable(id: SymbolFqdn) -> FacetsEntry {
-        FacetsEntry::unavailable(id, SymbolUnavailableReason::ReadFailed)
     }
 }

@@ -379,7 +379,7 @@ pub struct SymbolLookupParams {
     #[schemars(length(max = 64))]
     pub packages: Vec<RequestedPackage>,
     /// Optional hit fields to attach. Omitted attaches neither `history` nor
-    /// `documentation`. A declaration's source is read by `facets` with `fqdn`.
+    /// `documentation`. A declaration's source address selects its bytes through `resources/read`.
     #[serde(default, skip_serializing_if = "SymbolInclude::is_empty")]
     pub include: SymbolInclude,
     /// Most hits to return in one page, at most 10,000; the server refuses a larger
@@ -676,19 +676,19 @@ fn is_language_word(word: &str) -> bool {
         })
 }
 
-/// One syntax element with its source text. Inside a symbol's facet, `index` counts from 0 in
-/// the facet's item subtree. Outside every facet, `index` counts from 0 in the source unit.
-/// Both counts follow pre-order and skip the subtrees of nested facets. The address selects a
+/// One syntax element with its source text. Inside a symbol's contribution, `index` counts from 0 in
+/// the contribution's item subtree. Outside every contribution, `index` counts from 0 in the source unit.
+/// Both counts follow pre-order and skip the subtrees of nested contributions. The address selects a
 /// syntax element at the answer's `revision`.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = schema::declare_syntax_element_empty_defaults)]
 pub struct SyntaxElement {
-    /// Unit and byte range of the enclosing facet. Absent for syntax outside every facet.
+    /// Unit and byte range of the enclosing contribution. Absent for syntax outside every contribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub facet: Option<SourceUnitSpan>,
-    /// Pre-order position inside the facet, or inside the unit when `facet` is absent.
-    /// The facet's item syntax element and the unit's file syntax element are 0.
+    pub contribution: Option<SourceUnitSpan>,
+    /// Pre-order position inside the contribution, or inside the unit when `contribution` is absent.
+    /// The contribution's item syntax element and the unit's file syntax element are 0.
     #[schemars(range(min = 0_u64, max = 9_007_199_254_740_991_u64))]
     pub index: u64,
     /// The source unit the syntax element is written in: a project file, as
@@ -711,8 +711,8 @@ pub struct SyntaxElement {
     pub source: String,
     /// The syntax element's named parts, including its function body and documentation. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub regions: Vec<FacetRegion>,
-    /// `index` of the syntax element this one is nested inside, in the same facet or unit. Absent
+    pub regions: Vec<SyntaxRegion>,
+    /// `index` of the syntax element this one is nested inside, in the same contribution or unit. Absent
     /// for syntax element 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0_u64, max = 9_007_199_254_740_991_u64))]
@@ -790,13 +790,14 @@ impl Language {
 /// One named part of a syntax element, and the bytes it spans.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct FacetRegion {
+pub struct SyntaxRegion {
     /// Which part of the syntax element this is.
     pub role: RegionRole,
     /// Offsets into the file, on the same scale as `SyntaxElement.range`.
     pub range: TextRange,
 }
 
+// Internal syntax acquisition follows the selected symbol owner and publication.
 /// Reads every declaration of one symbol with its location, source, and syntax structure.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -812,58 +813,7 @@ pub struct FacetRegion {
         ]
     }
 ]))]
-pub struct FacetsToolParams {
-    /// The symbol whose declarations the server reads, or a list of distinct symbols. The
-    /// answer holds one entry per symbol, in request order. A package or runtime symbol is
-    /// read through the global API.
-    pub fqdn: crate::symbol_read::SymbolFqdns,
-    /// Defining registry of a package symbol. A release revision can also select it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registry: Option<crate::identity::KnownRegistry>,
-    /// Results per page, at most 100.
-    #[serde(default = "default_max_results")]
-    #[schemars(range(min = 1_u64, max = FACETS_MAX_RESULTS))]
-    pub max_results: u64,
-    /// The 1-based page to read.
-    #[serde(default = "default_page")]
-    #[schemars(range(min = 1_u64))]
-    pub page: u64,
-    /// The revision to read. Omitted reads the served working tree, or the selected package
-    /// or runtime release. The server refuses a tree revision once the index serves another tree.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<crate::revision::Revision>,
-}
-
-impl From<FacetsToolParams> for FacetsParams {
-    fn from(params: FacetsToolParams) -> Self {
-        Self {
-            fqdn: params.fqdn,
-            registry: params.registry.map(crate::identity::Registry::from),
-            max_results: params.max_results,
-            page: params.page,
-            revision: params.revision,
-        }
-    }
-}
-
-// The global API request of a facets read: `registry` also names a configured registry
-// endpoint, which the MCP `facets` tool (`FacetsToolParams`) does not accept.
-/// Reads every declaration of one symbol with its location, source, and syntax structure.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[schemars(extend("rift:since" = "v0.0.4"))]
-#[schemars(extend("examples" = [
-    {
-        "fqdn": "rift://symbol/local/~/rust/app/config#load_config"
-    },
-    {
-        "fqdn": [
-            "rift://symbol/local/~/rust/app/config#load_config",
-            "rift://symbol/local/~/rust/app/config#parse_config"
-        ]
-    }
-]))]
-pub struct FacetsParams {
+pub struct SymbolSyntaxParams {
     /// The symbol whose declarations the server reads, or a list of distinct symbols. The
     /// answer holds one entry per symbol, in request order. A package or runtime symbol is
     /// read through the global API.
@@ -873,7 +823,7 @@ pub struct FacetsParams {
     pub registry: Option<crate::identity::Registry>,
     /// Results per page, at most 100.
     #[serde(default = "default_max_results")]
-    #[schemars(range(min = 1_u64, max = FACETS_MAX_RESULTS))]
+    #[schemars(range(min = 1_u64, max = SYNTAX_MAX_RESULTS))]
     pub max_results: u64,
     /// The 1-based page to read.
     #[serde(default = "default_page")]
@@ -885,7 +835,7 @@ pub struct FacetsParams {
     pub revision: Option<crate::revision::Revision>,
 }
 
-impl FacetsParams {
+impl SymbolSyntaxParams {
     /// Reads every declaration of `fqdn`.
     #[must_use]
     pub fn of(fqdn: SymbolFqdn) -> Self {
@@ -899,13 +849,13 @@ impl FacetsParams {
     }
 }
 
-/// Most source bytes in one facets page.
-pub const FACETS_SOURCE_BYTES_MAX: u64 = 1_048_576;
+/// Most source bytes in one contributions page.
+pub const SOURCE_READ_BYTES_MAX: u64 = 1_048_576;
 
-/// Most declarations returned by one facets read.
-pub const FACETS_DECLARATIONS_MAX: usize = 100;
-/// Most declarations returned in one facets page.
-pub const FACETS_MAX_RESULTS: u64 = FACETS_DECLARATIONS_MAX as u64;
+/// Most declarations returned by one contributions read.
+pub const SYNTAX_DECLARATIONS_MAX: usize = 100;
+/// Most declarations returned in one contributions page.
+pub const SYNTAX_MAX_RESULTS: u64 = SYNTAX_DECLARATIONS_MAX as u64;
 fn default_max_results() -> u64 {
     MAX_RESULTS_DEFAULT
 }
@@ -913,10 +863,10 @@ fn default_page() -> u64 {
     PAGE_DEFAULT
 }
 
-/// Facets of one symbol, each with its location, source, and syntax structure.
+/// Contributions of one symbol, each with its location, source, and syntax structure.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = schema::declare_facets_result_empty_defaults)]
+#[schemars(transform = schema::declare_contributions_result_empty_defaults)]
 #[schemars(extend("examples" = [
     {
         "fqdn": "rift://symbol/local/~/rust/app/config#Config",
@@ -936,7 +886,7 @@ fn default_page() -> u64 {
                 },
                 "syntax": [
                     {
-                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
+                        "contribution": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "kinds": [
                             "declaration",
                             "definition"
@@ -952,7 +902,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
+                        "contribution": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 1,
                         "kind": "visibility_modifier",
                         "language": "rust",
@@ -965,7 +915,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
+                        "contribution": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 2,
                         "kind": "type_identifier",
                         "language": "rust",
@@ -978,7 +928,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
+                        "contribution": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 3,
                         "kind": "field_declaration_list",
                         "language": "rust",
@@ -991,7 +941,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
+                        "contribution": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "kinds": [
                             "declaration",
                             "definition"
@@ -1008,7 +958,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
+                        "contribution": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 5,
                         "kind": "visibility_modifier",
                         "language": "rust",
@@ -1021,7 +971,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
+                        "contribution": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 6,
                         "kind": "field_identifier",
                         "language": "rust",
@@ -1034,7 +984,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
+                        "contribution": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 7,
                         "kind": "scoped_type_identifier",
                         "language": "rust",
@@ -1047,7 +997,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
+                        "contribution": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 8,
                         "kind": "scoped_identifier",
                         "language": "rust",
@@ -1060,7 +1010,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
+                        "contribution": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 9,
                         "kind": "identifier",
                         "language": "rust",
@@ -1073,7 +1023,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
+                        "contribution": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 10,
                         "kind": "identifier",
                         "language": "rust",
@@ -1086,7 +1036,7 @@ fn default_page() -> u64 {
                         "unit": "rift://source/project/src/config.rs"
                     },
                     {
-                        "facet": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
+                        "contribution": {"unit": "rift://source/project/src/config.rs", "range": {"start": 105, "end": 160}},
                         "index": 11,
                         "kind": "type_identifier",
                         "language": "rust",
@@ -1110,12 +1060,12 @@ fn default_page() -> u64 {
         }
     }
 ]))]
-pub struct SymbolFacets {
-    /// The symbol whose facets this answer carries.
+pub struct SymbolSyntaxPage {
+    /// The symbol whose contributions this answer carries.
     pub fqdn: SymbolFqdn,
-    /// Facets in unit and byte range order. Each facet lists its syntax elements in preorder.
-    pub declarations: Vec<crate::facets_read::FacetDeclaration>,
-    /// The requested page and complete facet count.
+    /// Contributions in unit and byte range order. Each contribution lists its syntax elements in preorder.
+    pub declarations: Vec<crate::contributions_read::ContributionDeclaration>,
+    /// The requested page and complete contribution count.
     pub pagination: Pagination,
     /// The revision this answer was read at.
     pub revision: crate::revision::Revision,
@@ -1125,47 +1075,6 @@ pub struct SymbolFacets {
     /// Conditions affecting this answer. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReadWarning>,
-}
-
-/// A symbol whose declarations could not be read; the other entries of the answer stand.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct UnavailableFacets {
-    /// The requested symbol FQDN.
-    pub fqdn: SymbolFqdn,
-    /// The cause of unavailability.
-    pub reason: crate::symbol_read::SymbolUnavailableReason,
-}
-
-/// The declarations of one requested symbol, or the cause of unavailability.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(untagged, deny_unknown_fields)]
-pub enum FacetsEntry {
-    /// The declarations were read.
-    Read(SymbolFacets),
-    /// The read of this symbol failed.
-    Unavailable(UnavailableFacets),
-}
-
-impl FacetsEntry {
-    /// The requested symbol FQDN.
-    #[must_use]
-    pub const fn fqdn(&self) -> &SymbolFqdn {
-        match self {
-            Self::Read(facets) => &facets.fqdn,
-            Self::Unavailable(unavailable) => &unavailable.fqdn,
-        }
-    }
-}
-
-/// The declarations or cause of unavailability of each symbol, in request order.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = schema::wrap_symbol_facets_examples)]
-pub struct FacetsResult {
-    /// One entry per requested symbol, in request order.
-    #[schemars(length(min = 1, max = crate::symbol_read::SYMBOL_FQDNS_MAX))]
-    pub symbols: Vec<FacetsEntry>,
 }
 
 /// One package as its package manager identifies it.
@@ -1987,9 +1896,9 @@ pub struct Edge {
     /// whether the provider supplied a source syntax element.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<SourceUnitSpan>,
-    /// The exact target facet established by the resolver.
+    /// The exact target contribution established by the resolver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_facet: Option<SourceUnitSpan>,
+    pub target_source: Option<SourceUnitSpan>,
     /// The package or runtime release selected for the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_revision: Option<crate::revision::Revision>,
@@ -2503,11 +2412,11 @@ pub struct SourceSpan {
     pub range: TextRange,
 }
 
-/// Identity of one physical source unit: its defining package or runtime owner and original
-/// root-relative path, or its source resolver and canonical unit key. Project sources use
+/// Internal lookup identity of one physical source unit: its defining package or runtime owner
+/// and original root-relative path, or its source resolver and canonical unit key. Project sources use
 /// `rift://source/project/src/lib.rs`. The codec validates ownership, UTF-8, relative paths
 /// and canonical percent-encoding before lookup. Content digests remain separate from source
-/// addresses.
+/// addresses. [`SourceAddress`] selects bytes at an explicit source state.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct SourceUnitId(pub String);
@@ -2604,6 +2513,25 @@ pub struct SourceUnitSpan {
     pub unit: SourceUnitId,
     /// Half-open UTF-8 byte range in that unit.
     pub range: TextRange,
+}
+
+impl SourceUnitSpan {
+    /// Addresses these bytes in the served project's saved worktree.
+    /// The source-unit key remains an internal lookup identity; this address selects bytes.
+    ///
+    /// # Errors
+    /// Refuses a non-project unit, a noncanonical unit or an invalid byte range.
+    pub fn saved_worktree_address(&self) -> Result<SourceAddress, rift_error::RiftError> {
+        SourceUnitId::parse(self.unit.as_str())?;
+        let path = self.unit.project_path().ok_or_else(|| {
+            rift_error::errors::core::source_unit_id_invalid_address()
+                .identity("source_unit")
+                .error()
+        })?;
+        SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path))
+            .range(self.range.clone())
+            .build()
+    }
 }
 
 /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
@@ -2969,7 +2897,9 @@ pub struct CoChangeTruncation {
     pub symbols_past_bound: u64,
 }
 
-pub use crate::identity::SymbolFqdn;
+pub use crate::identity::{
+    SourceAddress, SourceNamespace, SourceTarget, SymbolAddress, SymbolFqdn,
+};
 
 /// Where a symbol belongs and how its declaration came to exist. Source location and
 /// generation are separate: generated code can belong to the project or to a dependency.
@@ -3600,7 +3530,7 @@ mod tests {
     }
 
     /// `include: {"source": true}` names no `SymbolInclude` member: a declaration's source
-    /// is read by `facets`. A request naming it is refused at deserialization, and the refusal
+    /// is read by source address. A request naming it is refused at deserialization, and the refusal
     /// names the accepted members.
     #[test]
     fn symbol_lookup_include_refuses_source_and_names_the_accepted_values() {

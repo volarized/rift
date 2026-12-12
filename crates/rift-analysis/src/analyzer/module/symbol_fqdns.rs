@@ -109,6 +109,13 @@ fn typescript_local_files_and_tsx_use_relative_modules() {
         assert_eq!(id.namespace(), SymbolNamespace::Local);
         assert_eq!(id.path(), SymbolPath::file(path, vec!["beacon".to_owned()]));
         assert_eq!(found.anchors[path]["beacon"].as_str(), address);
+        let public = crate::PackageAnalyzer::symbol_address(
+            &SymbolNamespace::Local,
+            &id.language(),
+            &id.path(),
+        )
+        .expect("public symbol address");
+        assert_eq!(public.as_str(), "rift://symbol/typescript/src/main#beacon");
     }
 }
 
@@ -323,4 +330,35 @@ fn python_project_files_outside_distribution_keep_local_identity() {
             .to_owned(),
         "rift://symbol/local/~/python/docs_src/tutorial#Item"
     );
+}
+
+#[test]
+fn public_addresses_follow_captured_python_and_rust_module_placement() {
+    for (path, source, metadata, name, expected) in [
+        (
+            "demo.py",
+            "def ﬀ():\n    return 1\n",
+            vec![],
+            "ﬀ",
+            "rift://symbol/python/demo#ff",
+        ),
+        (
+            "src/lib.rs",
+            "pub fn beacon() {}",
+            vec![("Cargo.toml", "[package]\nname='demo'\nversion='1.0.0'\n")],
+            "beacon",
+            "rift://symbol/rust/demo#beacon",
+        ),
+    ] {
+        let found = prepared(&[(path, source)], &metadata);
+        let lookup = identity(&found, path, name);
+        let address = crate::PackageAnalyzer::symbol_address(
+            &lookup.namespace().with_registry(None).expect("local owner"),
+            &lookup.language(),
+            &lookup.path(),
+        )
+        .expect("public symbol address");
+        assert_eq!(address.as_str(), expected);
+        assert_eq!(lookup.namespace(), SymbolNamespace::Local);
+    }
 }

@@ -9,15 +9,14 @@ use rift_protocol::edge_read::{
 };
 use rift_protocol::identity::{Registry, ReleaseOrigin, SymbolNamespace};
 use rift_protocol::mcp_edges::{SYMBOL_EDGES_MAX, SymbolEdge, SymbolEdges};
-use rift_protocol::mcp_facets::SymbolFacets;
 use rift_protocol::mcp_symbol::{
-    FACET_EDGES_SHOWN_MAX, FacetEdge, FacetEdges, FoundSymbol, SymbolFacet, SymbolResult,
-    SymbolSection, SymbolSections,
+    CONTRIBUTION_EDGES_SHOWN_MAX, ContributionEdge, ContributionEdges, FoundSymbol,
+    SymbolContribution, SymbolResult, SymbolSection, SymbolSections,
 };
 use rift_protocol::read::{
-    ExactKind, FACETS_DECLARATIONS_MAX, FACETS_SOURCE_BYTES_MAX, FacetsParams, PackageIdentity,
-    ProjectPath, RuntimeIdentity, SourceExcerpt, SourceUnitId, SourceUnitSpan, SymbolFqdn,
-    SymbolHistory, SymbolInclude, TextRange, TraversalDirection,
+    ExactKind, PackageIdentity, ProjectPath, RuntimeIdentity, SOURCE_READ_BYTES_MAX, SourceExcerpt,
+    SourceUnitId, SourceUnitSpan, SymbolFqdn, SymbolHistory, SymbolInclude, TextRange,
+    TraversalDirection,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
 use rift_protocol::symbol_read::{
@@ -29,7 +28,7 @@ use rift_server::ReadService;
 use super::{super::ToolFailure, within_deadline};
 use crate::server::RequestDeadline;
 
-/// Most declaration pages read when the accepted facets page is smaller than the symbol page.
+/// Most declaration pages read when the accepted contributions page is smaller than the symbol page.
 const SOURCE_PAGES_MAX: usize = 64;
 
 pub(super) fn project_symbol(
@@ -45,7 +44,7 @@ pub(super) fn project_symbol(
         if sections.contains(&SymbolSection::Source) {
             project_sources(reads, &mut found.declarations);
         }
-        project_facet_edges(reads, params, &mut found.declarations);
+        project_contribution_edges(reads, params, &mut found.declarations);
         if sections.contains(&SymbolSection::History) {
             found.history = match reads.exact_symbol_history(&params.fqdn) {
                 Ok(history) => history,
@@ -101,8 +100,8 @@ pub(super) fn project_symbol_edges(
     })
 }
 
-fn project_sources(reads: &ReadService, declarations: &mut [SymbolFacet]) {
-    let mut remaining = FACETS_SOURCE_BYTES_MAX;
+fn project_sources(reads: &ReadService, declarations: &mut [SymbolContribution]) {
+    let mut remaining = SOURCE_READ_BYTES_MAX;
     let mut omitted = false;
     for declaration in declarations {
         let binding = &declaration.binding;
@@ -191,7 +190,7 @@ impl Default for EdgeBudget {
     fn default() -> Self {
         Self {
             records: SYMBOL_EDGES_MAX,
-            bytes: FACETS_SOURCE_BYTES_MAX,
+            bytes: SOURCE_READ_BYTES_MAX,
         }
     }
 }
@@ -246,71 +245,12 @@ fn edge_endpoints(edges: BTreeSet<EdgeEndpoint<'_>>) -> Vec<SymbolEdge> {
         .collect()
 }
 
-pub(in crate::server) fn project_facets(
-    reads: &ReadService,
-    params: &FacetsParams,
-) -> Result<SymbolFacets, RiftError> {
-    let mut answer = SymbolFacets::from(reads.facets(params)?);
-    if answer.declarations.is_empty() {
-        return Ok(answer);
-    }
-    let key = answer.fqdn.clone();
-    let store = reads.edges();
-    if !store.is_complete() {
-        section_warning("edges", "the captured index omits some edges");
-    }
-    let records =
-        adjacent_records(store.incoming(&key), store.outgoing(&key)).map(|(direction, record)| {
-            let occurrence = record.occurrence();
-            let range = occurrence.range();
-            (
-                local_endpoint(direction, record),
-                occurrence.unit(),
-                TextRange {
-                    start: range.start(),
-                    end: range.end(),
-                },
-            )
-        });
-    attach_facet_edges(&mut answer, records, |unit| {
-        unit.as_str().parse::<rift_core::SourceUnitId>().ok()
-    });
-    Ok(answer)
-}
-
-fn attach_facet_edges<'a, Unit: Ord + 'a>(
-    facets: &mut SymbolFacets,
-    records: impl Iterator<Item = (EdgeEndpoint<'a>, &'a Unit, TextRange)>,
-    source_unit: impl Fn(&SourceUnitId) -> Option<Unit>,
-) {
-    let scopes = FacetScopes::new(
-        facets
-            .declarations
-            .iter()
-            .map(|declaration| &declaration.facet.span)
-            .map(|span| Some((source_unit(&span.unit)?, span.range.clone()))),
-    );
-    let mut selected = vec![BTreeSet::new(); facets.declarations.len()];
-    let mut budget = EdgeBudget::default();
-    'records: for (edge, unit, occurrence) in records {
-        for position in scopes.holding(unit, &occurrence) {
-            if !budget.admit(&mut selected[position], edge) {
-                section_warning("edges", "the selected facet edge bound omits some edges");
-                break 'records;
-            }
-        }
-    }
-    for (facet, edges) in facets.declarations.iter_mut().zip(selected) {
-        facet.edges = edge_endpoints(edges);
-    }
-}
-
 /// The byte ranges of a symbol's declarations, by source unit.
-struct FacetScopes<Unit> {
+struct ContributionScopes<Unit> {
     scopes: BTreeMap<Unit, Vec<(usize, TextRange)>>,
 }
 
-impl<Unit: Ord> FacetScopes<Unit> {
+impl<Unit: Ord> ContributionScopes<Unit> {
     /// The scopes of declarations in answer order; `None` places a declaration nowhere.
     fn new(spans: impl Iterator<Item = Option<(Unit, TextRange)>>) -> Self {
         let mut scopes: BTreeMap<Unit, Vec<_>> = BTreeMap::new();
@@ -343,16 +283,16 @@ type Place = (Option<ProjectPath>, Option<SourceUnitId>, u64);
 /// The edges the declarations of one symbol list: every incoming edge of the symbol, since a
 /// reference names the symbol and not one declaration, and for each declaration the outgoing
 /// edges that occur in it.
-struct SymbolFacetEdges<'a> {
+struct SymbolContributionEdges<'a> {
     incoming: BTreeSet<EdgeEndpoint<'a>>,
     outgoing: Vec<BTreeSet<EdgeEndpoint<'a>>>,
 }
 
-impl<'a> SymbolFacetEdges<'a> {
+impl<'a> SymbolContributionEdges<'a> {
     /// Selects the edges of `count` declarations in `scopes`; each direction spends its own
     /// edge budget.
     fn select<Unit: Ord + 'a>(
-        scopes: &FacetScopes<Unit>,
+        scopes: &ContributionScopes<Unit>,
         count: usize,
         incoming: impl Iterator<Item = EdgeEndpoint<'a>>,
         outgoing: impl Iterator<Item = (EdgeEndpoint<'a>, &'a Unit, TextRange)>,
@@ -361,7 +301,10 @@ impl<'a> SymbolFacetEdges<'a> {
         let mut budget = EdgeBudget::default();
         for edge in incoming {
             if !budget.admit(&mut arriving, edge) {
-                section_warning("edges", "the selected facet edge bound omits some edges");
+                section_warning(
+                    "edges",
+                    "the selected contribution edge bound omits some edges",
+                );
                 break;
             }
         }
@@ -370,7 +313,10 @@ impl<'a> SymbolFacetEdges<'a> {
         'records: for (edge, unit, occurrence) in outgoing {
             for position in scopes.holding(unit, &occurrence) {
                 if !budget.admit(&mut leaving[position], edge) {
-                    section_warning("edges", "the selected facet edge bound omits some edges");
+                    section_warning(
+                        "edges",
+                        "the selected contribution edge bound omits some edges",
+                    );
                     break 'records;
                 }
             }
@@ -391,7 +337,7 @@ impl<'a> SymbolFacetEdges<'a> {
     /// Lists the edges of each declaration, every listed symbol placed by `locate`.
     fn attach(
         &self,
-        declarations: &mut [SymbolFacet],
+        declarations: &mut [SymbolContribution],
         locate: &mut impl FnMut(&SymbolFqdn) -> Option<Place>,
     ) {
         let arriving = direction_edges(TraversalDirection::In, &self.incoming, locate);
@@ -405,22 +351,22 @@ impl<'a> SymbolFacetEdges<'a> {
     }
 }
 
-/// [`FACET_EDGES_SHOWN_MAX`] as a count of listed edges.
+/// [`CONTRIBUTION_EDGES_SHOWN_MAX`] as a count of listed edges.
 fn shown_max() -> usize {
-    usize::try_from(FACET_EDGES_SHOWN_MAX).unwrap_or(usize::MAX)
+    usize::try_from(CONTRIBUTION_EDGES_SHOWN_MAX).unwrap_or(usize::MAX)
 }
 
-/// The first [`FACET_EDGES_SHOWN_MAX`] of `edges`, all in `direction`, with their total, every
+/// The first [`CONTRIBUTION_EDGES_SHOWN_MAX`] of `edges`, all in `direction`, with their total, every
 /// listed symbol placed by `locate`. `None` when there are none.
 fn direction_edges(
     direction: TraversalDirection,
     edges: &BTreeSet<EdgeEndpoint<'_>>,
     locate: &mut impl FnMut(&SymbolFqdn) -> Option<Place>,
-) -> Option<FacetEdges> {
+) -> Option<ContributionEdges> {
     if edges.is_empty() {
         return None;
     }
-    let listed: Vec<FacetEdge> = edges
+    let listed: Vec<ContributionEdge> = edges
         .iter()
         .take(shown_max())
         .map(|&(_, kind, symbol)| {
@@ -429,7 +375,7 @@ fn direction_edges(
                 Some((path, unit, line)) => (path, unit, Some(line)),
                 None => (None, None, None),
             };
-            FacetEdge {
+            ContributionEdge {
                 kind: ExactKind(kind.to_owned()),
                 fqdn,
                 path,
@@ -438,10 +384,10 @@ fn direction_edges(
             }
         })
         .collect();
-    Some(FacetEdges {
+    Some(ContributionEdges {
         direction,
         total: u64::try_from(edges.len()).unwrap_or(u64::MAX),
-        shown: u64::try_from(listed.len()).unwrap_or(FACET_EDGES_SHOWN_MAX),
+        shown: u64::try_from(listed.len()).unwrap_or(CONTRIBUTION_EDGES_SHOWN_MAX),
         edges: listed,
     })
 }
@@ -449,10 +395,10 @@ fn direction_edges(
 /// Attaches to each declaration of the project symbol `params` reads its first incoming and
 /// outgoing edges with their totals, from the edges the `edges` tool reads. Each listed
 /// symbol of the same project is placed at its first declaration.
-fn project_facet_edges(
+fn project_contribution_edges(
     reads: &ReadService,
     params: &ExactSymbolParams,
-    declarations: &mut [SymbolFacet],
+    declarations: &mut [SymbolContribution],
 ) {
     if declarations.is_empty() {
         return;
@@ -462,7 +408,7 @@ fn project_facet_edges(
     if !store.is_complete() {
         section_warning("edges", "the captured index omits some edges");
     }
-    let scopes = FacetScopes::new(declarations.iter().map(|declaration| {
+    let scopes = ContributionScopes::new(declarations.iter().map(|declaration| {
         let span = declaration.binding.span()?;
         Some((
             span.unit.0.parse::<rift_core::SourceUnitId>().ok()?,
@@ -485,7 +431,7 @@ fn project_facet_edges(
             },
         )
     });
-    let selected = SymbolFacetEdges::select(&scopes, declarations.len(), incoming, outgoing);
+    let selected = SymbolContributionEdges::select(&scopes, declarations.len(), incoming, outgoing);
     let owner = id.namespace();
     let mut places: BTreeMap<SymbolFqdn, Option<Place>> = BTreeMap::new();
     let mut locate = |fqdn: &SymbolFqdn| {
@@ -516,7 +462,7 @@ fn project_facet_edges(
 }
 
 /// The place of one declaration.
-fn first_place(declaration: rift_protocol::symbol_read::SymbolFacet) -> Place {
+fn first_place(declaration: rift_protocol::symbol_read::SymbolContribution) -> Place {
     (declaration.path, declaration.unit, declaration.line)
 }
 
@@ -583,7 +529,7 @@ async fn attach_release_sources(
     revision: &Revision,
     registry: Option<&Registry>,
     offset: usize,
-    declarations: &mut [SymbolFacet],
+    declarations: &mut [SymbolContribution],
 ) {
     let result = release_sources(
         client,
@@ -611,62 +557,39 @@ async fn attach_release_sources(
 async fn release_sources(
     client: &GlobalClient,
     deadline: RequestDeadline,
-    id: &SymbolFqdn,
+    _id: &SymbolFqdn,
     revision: &Revision,
     registry: Option<&Registry>,
-    offset: usize,
-    declarations: &mut [SymbolFacet],
+    _offset: usize,
+    declarations: &mut [SymbolContribution],
 ) -> Result<(), ToolFailure> {
-    let capabilities = within_deadline(deadline, "symbols", client.capabilities()).await?;
-    let per_page = usize::try_from(capabilities.bounds.page_limit_max)
-        .unwrap_or(FACETS_DECLARATIONS_MAX)
-        .clamp(1, FACETS_DECLARATIONS_MAX);
-    let first = offset / per_page + 1;
-    let last = offset.saturating_add(declarations.len().saturating_sub(1)) / per_page + 1;
-    let positions: BTreeMap<_, _> = declarations
-        .iter()
-        .enumerate()
-        .filter_map(|(position, declaration)| Some((declaration.binding.span()?, position)))
-        .collect();
-    let mut remaining = FACETS_SOURCE_BYTES_MAX;
-    let mut request = FacetsParams {
-        registry: registry.cloned(),
-        fqdn: rift_protocol::symbol_read::SymbolFqdns::one(id.clone()),
-        revision: Some(revision.clone()),
-        page: first as u64,
-        max_results: per_page as u64,
+    use rift_protocol::source_bytes::{
+        ReadSourceParams, ReadSourceResult, SourceContent, selected_source_address,
     };
-    for page in (first..=last).take(SOURCE_PAGES_MAX) {
+    let mut remaining = SOURCE_READ_BYTES_MAX;
+    for declaration in declarations.iter_mut().take(SOURCE_PAGES_MAX) {
+        let Some(span) = declaration.binding.span() else {
+            continue;
+        };
+        let uri = selected_source_address(
+            &span,
+            revision,
+            registry.cloned().map(ReleaseOrigin::from).as_ref(),
+        )
+        .map_err(crate::server::candidates::read_failure)?;
+        let request = ReadSourceParams::bytes(uri);
+        let answer = within_deadline(deadline, "sources", client.read_source(&request)).await?;
+        let ReadSourceResult::Read(read) = answer else {
+            continue;
+        };
+        if let [SourceContent::Text { text, .. }] = read.contents.as_slice() {
+            declaration.source = excerpt(span.unit, &span.range, text, &mut remaining);
+        }
         if remaining == 0 {
             break;
         }
-        request.page = page as u64;
-        let answer = within_deadline(deadline, "symbols", client.symbol_facets(&request)).await?;
-        crate::output::log_warnings(&answer.warnings);
-        for facet in answer.declarations {
-            let Some(&position) = positions.get(&facet.span) else {
-                continue;
-            };
-            let declaration = &mut declarations[position];
-            declaration.source =
-                release_excerpt(&declaration.binding, facet.source, &mut remaining);
-        }
     }
     Ok(())
-}
-
-fn release_excerpt(
-    binding: &rift_protocol::symbol_read::SymbolFacet,
-    source: SourceExcerpt,
-    remaining: &mut u64,
-) -> Option<SourceExcerpt> {
-    if binding.unit.as_ref()? != &source.span.unit || binding.range.end > source.span.range.end {
-        return None;
-    }
-    let start = usize::try_from(binding.range.start.checked_sub(source.span.range.start)?).ok()?;
-    let end = usize::try_from(binding.range.end.checked_sub(source.span.range.start)?).ok()?;
-    let text = source.text.get(start..end)?;
-    excerpt(source.span.unit, &binding.range, text, remaining)
 }
 
 async fn release_history(
@@ -840,7 +763,7 @@ pub(super) async fn attach_release_symbol_edges<'a>(
             .iter()
             .zip(&inventories)
             .map(|(symbol, inventory)| {
-                let scopes = FacetScopes::new(
+                let scopes = ContributionScopes::new(
                     symbol
                         .declarations
                         .iter()
@@ -859,13 +782,18 @@ pub(super) async fn attach_release_symbol_edges<'a>(
                         occurrence.range.clone(),
                     ))
                 });
-                SymbolFacetEdges::select(&scopes, symbol.declarations.len(), incoming, outgoing)
+                SymbolContributionEdges::select(
+                    &scopes,
+                    symbol.declarations.len(),
+                    incoming,
+                    outgoing,
+                )
             })
             .collect();
         let owner = revision.point();
         let listed: BTreeSet<SymbolFqdn> = selections
             .iter()
-            .flat_map(SymbolFacetEdges::shown_symbols)
+            .flat_map(SymbolContributionEdges::shown_symbols)
             .filter_map(|symbol| SymbolFqdn::parse(symbol).ok())
             .filter(|fqdn| matches!(owner, RevisionPoint::Release(namespace, _) if fqdn.namespace() == *namespace))
             .collect();
@@ -925,47 +853,8 @@ fn released_endpoint(direction: TraversalDirection, record: &EdgeRecord) -> Edge
     (direction, edge.kind.0.as_str(), symbol.as_str())
 }
 
-/// Attaches to each declaration of `facets` the release edges with an occurrence in it: one
+/// Attaches to each declaration of the selected symbols the release edges with an occurrence in it: one
 /// edge read per direction for the symbols of each release.
-pub(super) async fn attach_release_facet_edges<'a>(
-    client: &GlobalClient,
-    deadline: RequestDeadline,
-    facets: impl Iterator<Item = &'a mut SymbolFacets>,
-) {
-    let mut releases: Vec<(Revision, Option<ReleaseOrigin>, Vec<&mut SymbolFacets>)> = Vec::new();
-    for symbol in facets {
-        if symbol.declarations.is_empty() {
-            continue;
-        }
-        match releases
-            .iter_mut()
-            .find(|(revision, origin, _)| *revision == symbol.revision && *origin == symbol.origin)
-        {
-            Some((_, _, members)) => members.push(symbol),
-            None => releases.push((symbol.revision.clone(), symbol.origin.clone(), vec![symbol])),
-        }
-    }
-    for (revision, origin, members) in releases {
-        let Ok(ids) = SymbolFqdns::new(members.iter().map(|symbol| symbol.fqdn.clone()).collect())
-        else {
-            section_warning("edges", "the answer names one symbol twice");
-            continue;
-        };
-        let registry = origin.as_ref().and_then(ReleaseOrigin::registry);
-        let Some(inventories) =
-            release_edge_inventories(client, deadline, &ids, &revision, registry).await
-        else {
-            continue;
-        };
-        for (symbol, inventory) in members.into_iter().zip(&inventories) {
-            let records = released_edges(inventory).filter_map(|(edge, occurrence)| {
-                occurrence.map(|occurrence| (edge, &occurrence.unit, occurrence.range.clone()))
-            });
-            attach_facet_edges(symbol, records, |unit| Some(unit.clone()));
-        }
-    }
-}
-
 async fn release_edges(
     client: &GlobalClient,
     deadline: RequestDeadline,
@@ -1012,7 +901,7 @@ async fn release_edges(
     let limits = EdgeReadLimits {
         requests_max: 1,
         records_max: SYMBOL_EDGES_MAX.saturating_mul(count),
-        bytes_max: FACETS_SOURCE_BYTES_MAX,
+        bytes_max: SOURCE_READ_BYTES_MAX,
     };
     match within_deadline(deadline, "edges", client.edge_pages(&request, limits)).await {
         Ok(EdgeSearchResult::Page(page)) => {
@@ -1088,9 +977,12 @@ mod tests {
             edges.len(),
             store.incoming(&key).len() + store.outgoing(&key).len()
         );
-        let params: FacetsParams = serde_json::from_value(json!({"fqdn": target.as_str()}))?;
-        let facets = project_facets(&reads, &params)?;
-        assert!(!facets.declarations.is_empty());
+        let params: ExactSymbolParams = serde_json::from_value(json!({"fqdn": target.as_str()}))?;
+        let answer = project_symbol(&reads, &params, &SymbolSections::new(), true, false)?;
+        let SymbolResult::Found(found) = answer else {
+            return Err("known symbol".into());
+        };
+        assert!(!found.declarations.is_empty());
         drop(recorder);
 
         let warned = drain
@@ -1110,8 +1002,9 @@ mod tests {
         let mut locate = |_: &SymbolFqdn| -> Option<Place> { None };
         let empty = BTreeSet::new();
         assert!(direction_edges(TraversalDirection::In, &empty, &mut locate).is_none());
-        let scopes = FacetScopes::<String>::new(std::iter::once(None));
-        let selected = SymbolFacetEdges::select(&scopes, 1, std::iter::empty(), std::iter::empty());
+        let scopes = ContributionScopes::<String>::new(std::iter::once(None));
+        let selected =
+            SymbolContributionEdges::select(&scopes, 1, std::iter::empty(), std::iter::empty());
         assert!(selected.incoming.is_empty());
         assert_eq!(selected.outgoing, vec![BTreeSet::new()]);
         let edges = BTreeSet::from([(TraversalDirection::Out, "calls", NEIGHBOR)]);
@@ -1129,11 +1022,11 @@ mod tests {
             .map(|index| format!("{NEIGHBOR}{index}"))
             .collect();
         let unit = "unit".to_owned();
-        let scopes = FacetScopes::new(std::iter::once(Some((
+        let scopes = ContributionScopes::new(std::iter::once(Some((
             unit.clone(),
             TextRange { start: 0, end: 10 },
         ))));
-        let selected = SymbolFacetEdges::select(
+        let selected = SymbolContributionEdges::select(
             &scopes,
             1,
             callers
@@ -1158,7 +1051,7 @@ mod tests {
         let outgoing = [NEIGHBOR];
         let mut budget = EdgeBudget {
             records: 2,
-            bytes: FACETS_SOURCE_BYTES_MAX,
+            bytes: SOURCE_READ_BYTES_MAX,
         };
         let mut reached = BTreeSet::new();
         let mut records = adjacent_records(&incoming, &outgoing);
@@ -1176,18 +1069,12 @@ mod tests {
     }
 
     #[test]
-    fn occurrences_outside_a_facet_do_not_spend_its_budget() -> Result<(), serde_json::Error> {
+    fn occurrences_outside_a_contribution_do_not_spend_its_budget() {
         let unit = SourceUnitId::project("lib.rs");
-        let mut facets: SymbolFacets = serde_json::from_value(json!({
-            "fqdn": SYMBOL,
-            "declarations": [{
-                "span":{"unit":unit,"range":{"start":0,"end":2}}, "kind":"function_item",
-                "source":{"span":{"unit":unit,"range":{"start":0,"end":2}},"text":"fn"},
-                "syntax":[]
-            }],
-            "pagination":{"page":1,"pages":1,"max_results":10,"total":1},
-            "revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1"
-        }))?;
+        let scopes = ContributionScopes::new(std::iter::once(Some((
+            unit.clone(),
+            TextRange { start: 0, end: 2 },
+        ))));
         let outside = (
             (TraversalDirection::In, "calls", SYMBOL),
             &unit,
@@ -1200,16 +1087,16 @@ mod tests {
         );
         let limit = usize::try_from(SYMBOL_MAX_RESULTS).expect("bounded");
         let records = std::iter::repeat_n(outside, limit + 1).chain([inside]);
-        attach_facet_edges(&mut facets, records, |unit| Some(unit.clone()));
-        let [edge] = facets.declarations[0].edges.as_slice() else {
-            panic!(
-                "one occurrence belongs to the facet: {:?}",
-                facets.declarations[0].edges
-            );
+        let selected = SymbolContributionEdges::select(&scopes, 1, std::iter::empty(), records);
+        let [edges] = selected.outgoing.as_slice() else {
+            panic!("one source")
         };
-        assert_eq!(edge.direction, TraversalDirection::Out);
-        assert_eq!(edge.symbol.as_str(), NEIGHBOR);
-        Ok(())
+        let selected_edges = edges.iter().copied().collect::<Vec<_>>();
+        let [(direction, _kind, symbol)] = selected_edges.as_slice() else {
+            panic!("one occurrence belongs to the contribution")
+        };
+        assert_eq!(*direction, TraversalDirection::Out);
+        assert_eq!(*symbol, NEIGHBOR);
     }
 
     #[test]

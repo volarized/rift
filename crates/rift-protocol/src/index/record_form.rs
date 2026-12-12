@@ -246,9 +246,9 @@ pub struct PackageEdgeRecord<S> {
     /// top level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<RecordRange>,
-    /// The exact target facet established by the resolver.
+    /// The exact target contribution established by the resolver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_facet: Option<SourceUnitSpan>,
+    pub target_source: Option<SourceUnitSpan>,
     /// The package or runtime release selected for the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_revision: Option<RecordTargetRevision>,
@@ -277,9 +277,9 @@ pub struct PackageOccurrenceRecord {
     pub symbol: UnitRecordSymbol,
     /// The occurrence's byte range inside the unit.
     pub range: RecordRange,
-    /// The exact target facet established by the resolver.
+    /// The exact target contribution established by the resolver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_facet: Option<SourceUnitSpan>,
+    pub target_source: Option<SourceUnitSpan>,
     /// The package or runtime release selected for the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_revision: Option<RecordTargetRevision>,

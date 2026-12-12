@@ -1,7 +1,7 @@
 //! `OpenAPI` document for the global package API.
 
 use http::StatusCode;
-use rift_protocol::read::{FACETS_SOURCE_BYTES_MAX, MAX_RESULTS_DEFAULT, PAGE_DEFAULT};
+use rift_protocol::read::{MAX_RESULTS_DEFAULT, PAGE_DEFAULT, SOURCE_READ_BYTES_MAX};
 use serde_json::{Map, Value, json};
 
 use super::{ENDPOINTS, Endpoint, shared_schemas};
@@ -26,7 +26,7 @@ pub fn document() -> Value {
         "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
         "info": {
             "title": "Rift Global Package API",
-            "description": "REST contract for the package context, declaration search, and symbol, edge, flow, and facet reads, with namespace statistics. Callers send `Rift-Api-Version: 2` to select versionless identities and revision-based exact reads.",
+            "description": "REST contract for the package context, declaration search, and symbol, edge, flow, and source reads, with namespace statistics. Callers send `Rift-Api-Version: 2` to select versionless identities and revision-based exact reads.",
             "version": "0.0.73",
         },
         "security": security(),
@@ -117,7 +117,7 @@ fn operation(endpoint: Endpoint) -> Value {
         Endpoint::Symbols => symbols(),
         Endpoint::Edges => edges(),
         Endpoint::Flows => flows(),
-        Endpoint::Facets => facets(),
+        Endpoint::Sources => sources(),
     };
     operation["operationId"] = json!(endpoint.operation_id());
     operation["security"] = security();
@@ -134,8 +134,8 @@ fn operation(endpoint: Endpoint) -> Value {
         })
         .collect();
     operation["responses"] = Value::Object(responses);
-    if endpoint == Endpoint::Facets {
-        operation["x-rift-page-source-bytes-max"] = json!(FACETS_SOURCE_BYTES_MAX);
+    if endpoint == Endpoint::Sources {
+        operation["x-rift-page-source-bytes-max"] = json!(SOURCE_READ_BYTES_MAX);
     } else {
         operation["x-rift-request-body-bytes-max"] = json!(crate::REQUEST_BODY_BYTES_MAX);
         operation["x-rift-response-body-bytes-max"] = json!(crate::RESPONSE_BODY_BYTES_MAX);
@@ -223,7 +223,7 @@ fn stats() -> Value {
                                     "namespaces": [
                                         {
                                             "namespace": "cargo",
-                                            "features": ["context", "search", "symbols", "facets", "edges"],
+                                            "features": ["context", "search", "symbols", "sources", "edges"],
                                             "packages": 1200,
                                             "symbols": 2_450_000,
                                             "edges": 9_800_000,
@@ -717,152 +717,44 @@ fn symbols() -> Value {
     })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the operation specifies complete wire examples"
-)]
-fn facets() -> Value {
+fn sources() -> Value {
+    let unit = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs";
+    let uri = format!("{unit}#0-12");
+    let position = json!({"unit":unit,"line":0,"character":7});
     json!({
-        "summary": "Read package or runtime declarations by symbol or source position.",
-        "description": "For each requested symbol, the server lists its declarations with their location, exact source, and syntax structure, or gives the cause of unavailability. Entries follow request order. The caller selects declarations with `page` and `max_results`, and pins later pages with `revision`. A request naming `positions` instead finds the declarations holding source positions at the releases the positions name. It answers each position once, retaining request order. A position in a type stub may name a declaration with a proved runtime or package owner. Complete facts of a position's release with no declaration there return missing; unavailable coverage returns unavailable. The server MUST NOT answer from another version, and MUST NOT move a position past its line or the text, or one inside a character, to a neighboring one.",
+        "summary": "Read selected source bytes and syntax, or find declarations at source positions.",
+        "description": "The server reads the exact source address in `uri`. With `include: [\"syntax\"]`, metadata identifies the established declaration holding each element. Offsets refer to the full file. Each position names a whole collected file in `unit`; origin and state are part of that address. Found results carry a logical symbol and exact target source. Missing requires complete coverage; competing innermost declarations yield unavailable.",
         "requestBody": {
-            "description": "One package or runtime symbol or a list of symbols, or source positions to answer, each at the release it names.",
             "required": true,
-            "content": {
-                "application/json": {
-                    "schema": {
-                        "oneOf": [
-                            { "$ref": "#/components/schemas/FacetsParams" },
-                            { "$ref": "#/components/schemas/FindDeclarationsParams" },
-                        ],
-                    },
-                    "examples": {
-                        "symbol": {
-                            "value": {
-                                "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
-                                "registry": "crates.io",
-                                "revision": "rift://revision/cargo/itoa@1.0.18",
-                            },
-                        },
-                        "symbols": {
-                            "value": {
-                                "fqdn": [
-                                    "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
-                                    "rift://symbol/cargo/itoa/~/rust/itoa#absent",
-                                ],
-                                "registry": "crates.io",
-                                "revision": "rift://revision/cargo/itoa@1.0.18",
-                            },
-                        },
-                        "positions": {
-                            "summary": "Valid request",
-                            "value": {
-                                "position_encoding": "utf-16",
-                                "positions": [
-                                    {
-                                        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-                                        "revision": "rift://revision/cargo/itoa@1.0.18",
-                                        "origin": {"kind":"registry","endpoint":"crates.io"},
-                                        "line": 71,
-                                        "character": 11,
-                                    },
-                                    {
-                                        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-                                        "revision": "rift://revision/cargo/itoa@1.0.18",
-                                        "origin": {"kind":"registry","endpoint":"crates.io"},
-                                        "line": 0,
-                                        "character": 0,
-                                    },
-                                ],
-                            },
-                        },
-                    },
-                },
-            },
+            "content": {"application/json": {
+                "schema": {"oneOf": [
+                    {"$ref": "#/components/schemas/ReadSourceParams"},
+                    {"$ref": "#/components/schemas/FindDeclarationsParams"}
+                ]},
+                "examples": {
+                    "source": {"value": {"uri": uri, "include": ["syntax"]}},
+                    "positions_utf8": {"value": {"position_encoding":"utf-8","positions":[position]}},
+                    "positions_utf16": {"value": {"position_encoding":"utf-16","positions":[position]}}
+                }
+            }}
         },
-        "responses": {
-            "200": {
-                "description": "Ordered entries for the requested symbols or submitted positions.",
-                "content": {
-                    "application/json": {
-                        "schema": {
-                            "oneOf": [
-                                { "$ref": "#/components/schemas/FacetsResult" },
-                                { "$ref": "#/components/schemas/FindDeclarationsResult" },
-                            ],
-                        },
-                        "examples": {
-                            "symbol": facets_200_symbol(),
-                            "symbols": {
-                                "value": {"symbols": [
-                                    facets_200_symbol_value(),
-                                    {
-                                        "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#absent",
-                                        "reason": "read_failed",
-                                    },
-                                ]},
-                            },
-                            "positions": {
-                                "summary": "Valid response",
-                                "value": {
-                                    "results": [
-                                        {
-                                            "position": {
-                                                "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-                                                "revision": "rift://revision/cargo/itoa@1.0.18",
-                                                "origin": {"kind":"registry","endpoint":"crates.io"},
-                                                "line": 71,
-                                                "character": 11,
-                                            },
-                                            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
-                                            "kind": "struct",
-                                            "revision": "rift://revision/cargo/itoa@1.0.18",
-                                            "target_facet": {
-                                                "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-                                                "range": { "start": 2357, "end": 2427 }
-                                            },
-                                            "origin": {"kind":"registry","endpoint":"crates.io"},
-                                            "outcome": "found",
-                                        },
-                                        {
-                                            "position": {
-                                                "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-                                                "revision": "rift://revision/cargo/itoa@1.0.18",
-                                                "origin": {"kind":"registry","endpoint":"crates.io"},
-                                                "line": 0,
-                                                "character": 0,
-                                            },
-                                            "outcome": "missing",
-                                        },
-                                    ],
-                                },
-                            },
-                        },
-                    },
-                },
-            },
-            "503": {
-                "description": "Typed selection unavailability or service failure.",
-                "content": {
-                    "application/problem+json": {
-                        "schema": { "$ref": "#/components/schemas/ProblemDetails" },
-                    },
-                },
-                "headers": {
-                    "Retry-After": {
-                        "schema": { "$ref": "#/components/schemas/RetryAfter" },
-                    },
-                },
-            },
-            "404": {
-                "description": "A request names one symbol whose release declares no such symbol.",
-                "content": {
-                    "application/problem+json": {
-                        "schema": { "$ref": "#/components/schemas/ProblemDetails" },
-                    },
-                },
-            },
-        },
+        "responses": {"200": {
+            "description": "Selected source contents and requested syntax, or ordered declaration outcomes.",
+            "content": {"application/json": {
+                "schema": {"oneOf": [
+                    {"$ref": "#/components/schemas/ReadSourceResult"},
+                    {"$ref": "#/components/schemas/FindDeclarationsResult"}
+                ]},
+                "examples": {
+                    "source": {"value": {
+                        "contents": [{"uri":uri,"mimeType":"text/plain","text":"pub fn f(){}"}],
+                        "syntax": [{"unit":unit,"contribution":uri,"range":{"start":0,"end":12},"language":"rust","kind":"function_item","kinds":["declaration","definition"],"index":0}]
+                    }},
+                    "positions": {"value": {"results":[{"outcome":"found","position":position,"fqdn":"rift://symbol/rust/demo#f","kind":"function","target_source":uri}]}},
+                    "unavailable": {"value": {"outcome":"unavailable","reason":"insufficient_coverage"}}
+                }
+            }}
+        }}
     })
 }
 
@@ -877,7 +769,7 @@ fn bounds_value() -> Value {
             "symbol_documentation",
             "patterns",
             "declarations",
-            "facets",
+            "sources",
             "edges",
         ],
         "analyzer_revision": "8f3371e3",
@@ -1831,269 +1723,6 @@ fn symbols_200_exact() -> Value {
     })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the operation specifies complete wire examples"
-)]
-fn facets_200_symbol_value_declarations_1_syntax() -> Value {
-    json!([
-        {
-            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-            "index": 0,
-            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-            "language": "rust",
-            "kind": "struct_item",
-            "kinds": ["declaration", "definition"],
-            "range": {
-                "start": 2357,
-                "end": 2427,
-            },
-            "source": "pub struct Buffer {\n    bytes: [MaybeUninit<u8>; i128::MAX_STR_LEN],\n}",
-            "regions": [],
-        },
-        {
-            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-            "index": 1,
-            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-            "language": "rust",
-            "kind": "visibility_modifier",
-            "kinds": [],
-            "range": {
-                "start": 2357,
-                "end": 2360,
-            },
-            "source": "pub",
-            "regions": [],
-            "parent": 0,
-        },
-        {
-            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-            "index": 2,
-            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-            "language": "rust",
-            "kind": "type_identifier",
-            "kinds": [],
-            "range": {
-                "start": 2368,
-                "end": 2374,
-            },
-            "source": "Buffer",
-            "regions": [],
-            "parent": 0,
-        },
-        {
-            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-            "index": 3,
-            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-            "language": "rust",
-            "kind": "field_declaration_list",
-            "kinds": [],
-            "range": {
-                "start": 2375,
-                "end": 2427,
-            },
-            "source": "{\n    bytes: [MaybeUninit<u8>; i128::MAX_STR_LEN],\n}",
-            "regions": [],
-            "parent": 0,
-        },
-        {
-            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-            "index": 4,
-            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-            "language": "rust",
-            "kind": "field_declaration",
-            "kinds": ["declaration", "definition"],
-            "range": {
-                "start": 2381,
-                "end": 2424,
-            },
-            "source": "bytes: [MaybeUninit<u8>; i128::MAX_STR_LEN]",
-            "regions": [],
-            "parent": 3,
-        },
-        {
-            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-            "index": 5,
-            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-            "language": "rust",
-            "kind": "field_identifier",
-            "kinds": [],
-            "range": {
-                "start": 2381,
-                "end": 2386,
-            },
-            "source": "bytes",
-            "regions": [],
-            "parent": 4,
-        },
-        {
-            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-            "index": 6,
-            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-            "language": "rust",
-            "kind": "array_type",
-            "kinds": [],
-            "range": {
-                "start": 2388,
-                "end": 2424,
-            },
-            "source": "[MaybeUninit<u8>; i128::MAX_STR_LEN]",
-            "regions": [],
-            "parent": 4,
-        },
-        {
-            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-            "index": 7,
-            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-            "language": "rust",
-            "kind": "generic_type",
-            "kinds": [],
-            "range": {
-                "start": 2389,
-                "end": 2404,
-            },
-            "source": "MaybeUninit<u8>",
-            "regions": [],
-            "parent": 6,
-        },
-        {
-            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-            "index": 8,
-            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-            "language": "rust",
-            "kind": "type_identifier",
-            "kinds": [],
-            "range": {
-                "start": 2389,
-                "end": 2400,
-            },
-            "source": "MaybeUninit",
-            "regions": [],
-            "parent": 7,
-        },
-        {
-            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-            "index": 9,
-            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-            "language": "rust",
-            "kind": "type_arguments",
-            "kinds": [],
-            "range": {
-                "start": 2400,
-                "end": 2404,
-            },
-            "source": "<u8>",
-            "regions": [],
-            "parent": 7,
-        },
-        {
-            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-            "index": 10,
-            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-            "language": "rust",
-            "kind": "primitive_type",
-            "kinds": [],
-            "range": {
-                "start": 2401,
-                "end": 2403,
-            },
-            "source": "u8",
-            "regions": [],
-            "parent": 9,
-        },
-        {
-            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-            "index": 11,
-            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-            "language": "rust",
-            "kind": "scoped_identifier",
-            "kinds": [],
-            "range": {
-                "start": 2406,
-                "end": 2423,
-            },
-            "source": "i128::MAX_STR_LEN",
-            "regions": [],
-            "parent": 6,
-        },
-        {
-            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-            "index": 12,
-            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-            "language": "rust",
-            "kind": "identifier",
-            "kinds": [],
-            "range": {
-                "start": 2406,
-                "end": 2410,
-            },
-            "source": "i128",
-            "regions": [],
-            "parent": 11,
-        },
-        {
-            "facet": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-            "index": 13,
-            "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-            "language": "rust",
-            "kind": "identifier",
-            "kinds": [],
-            "range": {
-                "start": 2412,
-                "end": 2423,
-            },
-            "source": "MAX_STR_LEN",
-            "regions": [],
-            "parent": 11,
-        },
-    ])
-}
-
-fn facets_200_symbol_value_declarations_1() -> Value {
-    json!({
-        "span": {"unit": "rift://source/cargo/itoa/~/src/lib.rs", "range": {"start": 2357, "end": 2427}},
-        "kind": "struct_item",
-        "source": {
-            "span": {
-                "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-                "range": {
-                    "start": 2357,
-                    "end": 2427,
-                },
-            },
-            "text": "pub struct Buffer {\n    bytes: [MaybeUninit<u8>; i128::MAX_STR_LEN],\n}",
-        },
-        "syntax": facets_200_symbol_value_declarations_1_syntax(),
-        "regions": [],
-    })
-}
-
-fn facets_200_symbol_value_declarations() -> Value {
-    json!([facets_200_symbol_value_declarations_1()])
-}
-
-fn facets_200_symbol_value() -> Value {
-    json!({
-        "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
-        "revision": "rift://revision/cargo/itoa@1.0.18",
-        "origin": {"kind":"registry","endpoint":"crates.io"},
-        "warnings": [],
-        "declarations": facets_200_symbol_value_declarations(),
-        "pagination": {
-            "page": 1,
-            "pages": 1,
-            "max_results": 10,
-            "total": 1,
-        },
-    })
-}
-
-fn facets_200_symbol() -> Value {
-    json!({
-        "value": { "symbols": [facets_200_symbol_value()] },
-    })
-}
-
 fn patterns_200_valid_value_items_1_declaration() -> Value {
     json!({
         "symbol": {
@@ -2196,4 +1825,63 @@ fn patterns_200_valid() -> Value {
         "summary": "Valid response",
         "value": patterns_200_valid_value(),
     })
+}
+
+#[cfg(test)]
+mod source_example_tests {
+    #[test]
+    fn every_source_example_uses_generated_request_or_response_types() {
+        let operation = super::sources();
+        let requests = operation["requestBody"]["content"]["application/json"]["examples"]
+            .as_object()
+            .expect("request examples");
+        let mut count = 0;
+        for (name, example) in requests {
+            let value = example["value"].clone();
+            if name == "source" {
+                let request = crate::generated::ReadSourceParams {
+                    uri: value["uri"].as_str().expect("source URI").to_owned(),
+                    include: Some(
+                        serde_json::from_value(value["include"].clone()).expect("source include"),
+                    ),
+                };
+                validator::Validate::validate(&request).expect("valid generated source request");
+                assert_eq!(
+                    serde_json::to_value(request).expect("serialized request"),
+                    value
+                );
+            } else {
+                let request = crate::generated::FindDeclarationsParams {
+                    position_encoding: serde_json::from_value(value["position_encoding"].clone())
+                        .expect("encoding"),
+                    positions: serde_json::from_value(value["positions"].clone())
+                        .expect("whole-file positions"),
+                };
+                validator::Validate::validate(&request).expect("valid generated position request");
+                assert_eq!(
+                    serde_json::to_value(request).expect("serialized request"),
+                    value
+                );
+            }
+            count += 1;
+        }
+        let responses = operation["responses"]["200"]["content"]["application/json"]["examples"]
+            .as_object()
+            .expect("response examples");
+        for (name, example) in responses {
+            let value = example["value"].clone();
+            if name == "positions" {
+                serde_json::from_value::<crate::generated::FindDeclarationsResult>(value)
+                    .expect("generated position result");
+            } else {
+                serde_json::from_value::<crate::generated::ReadSourceResult>(value)
+                    .expect("generated source result");
+            }
+            count += 1;
+        }
+        assert_eq!(
+            count, 6,
+            "both position encodings, bytes, syntax and typed refusal remain covered"
+        );
+    }
 }

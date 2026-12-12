@@ -75,7 +75,7 @@ pub use limits::{
 pub use presentation::{QueryField, QueryPresentation};
 pub use query::GraphQuery;
 pub use requirements::{
-    AdjacencySelection, AdjacencyStep, ReachedFacets, SymbolSelection, SyntaxSelection,
+    AdjacencySelection, AdjacencyStep, ReachedContributions, SymbolSelection, SyntaxSelection,
 };
 pub use retrieval::RetrievalSelection;
 pub use vocabulary::{

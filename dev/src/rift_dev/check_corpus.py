@@ -32,7 +32,6 @@ from rift_dev.corpus_assertions import (
     database_bytes,
     declaration_pool,
     exact_degradation,
-    facet_syntax,
     language_counts,
     last_line_pattern,
     lexical_breach,
@@ -48,6 +47,7 @@ from rift_dev.corpus_assertions import (
     startup_published,
     stop_sizes,
     symbol_pool,
+    syntax_elements,
     token_past_chunk,
     unit_path,
     warnings,
@@ -114,7 +114,7 @@ SDK_DISABLED = "OTEL_SDK_DISABLED"
 # plus room for that answer to arrive.
 READINESS_SECONDS = 30.0
 # Pages one sampled symbol read may follow before its declaration must have appeared.
-FACET_PAGES_MAX = 50
+CONTRIBUTION_PAGES_MAX = 50
 READ_SECONDS = READINESS_SECONDS + 10.0
 # A tool's first read over a large workspace under sustained edits waits for the first
 # index to land, so it gets the whole read budget. Every read after it answers from a
@@ -390,7 +390,7 @@ CHURN_REQUESTS: dict[str, JsonObject] = {
         f"{{ ?element :of <{CHURN_PROBE_ID}>; :index 0; :source ?source; "
         ":range [ :unit ?unit; :start ?start; :end ?end ] }"
     },
-    "facets": {"fqdn": CHURN_PROBE_ID},
+    "symbols": {"fqdn": CHURN_PROBE_ID},
 }
 CHURN_TOOLS: dict[str, str] = {}
 # The convergence loop resends every churn tool until the newest source lands, so it
@@ -1249,33 +1249,50 @@ class Corpus:
         path: Path,
     ) -> None:
         """Require the symbol read of `identity` to list the sampled declaration's item."""
-        arguments: JsonObject = {"fqdn": identity}
-        for _ in range(FACET_PAGES_MAX):
-            answer = only_symbol(await client.call("facets", arguments))
+        arguments: JsonObject = {
+            "query": f"SELECT ?index ?unit ?start ?end ?source {{ ?element a :SyntaxElement; "
+            f":of <{identity}>; :index ?index; :source ?source; "
+            ":range [ :unit ?unit; :start ?start; :end ?end ] } ORDER BY ?unit ?start ?index"
+        }
+        found = False
+        selected_revision = None
+        selected_pages = None
+        for _ in range(CONTRIBUTION_PAGES_MAX):
+            answer = await client.call("search", arguments)
             require(
-                answer.get("fqdn") == identity,
-                f"a symbol read named another symbol: {identity}",
+                not answer.get("warnings"), "sampled syntax requires complete coverage"
             )
-            elements = facet_syntax(answer)
+            elements = syntax_elements(answer)
             self.require_syntax_sources(elements, unit, content, path)
-            if any(
+            found |= any(
                 element.get("index") == 0
                 and unit_path(element) == unit
                 and object_value(element.get("range"), "element range").get("end")
                 == end
                 for element in elements
-            ):
-                return
-            pagination = object_value(answer.get("pagination"), "facets pagination")
-            page = number(pagination.get("page"), "facets page")
-            pages = number(pagination.get("pages"), "facets pages")
+            )
+            pagination = object_value(answer.get("pagination"), "syntax pagination")
+            page = number(pagination.get("page"), "syntax page")
+            pages = number(pagination.get("pages"), "syntax pages")
+            require(page == arguments.get("page", 1), "syntax page changed selection")
+            revision = answer.get("revision")
+            require(isinstance(revision, str), "syntax page requires selected revision")
+            require(
+                selected_revision in (None, revision), "syntax pages changed revision"
+            )
+            require(selected_pages in (None, pages), "syntax pages changed page count")
+            selected_revision, selected_pages = revision, pages
             if page >= pages:
-                break
+                require(
+                    found,
+                    f"elements omitted sampled declaration: {identity} ending at {path}:{end}",
+                )
+                return
             arguments["page"] = page + 1
             arguments["revision"] = answer["revision"]
         require(
             False,
-            f"elements omitted sampled declaration: {identity} ending at {path}:{end}",
+            f"sampled syntax exceeds page bound: {identity} ending at {path}:{end}",
         )
 
     async def lexical_persistence(self, link: Path | None = None) -> None:
@@ -1506,7 +1523,7 @@ class Corpus:
 
         task: asyncio.Task[None] | None = None
         try:
-            identity, _revision = await read("facets", CHURN_PROBE_ID)
+            identity, _revision = await read("symbols", CHURN_PROBE_ID)
             task = asyncio.create_task(writer())
             reads = 0
             tools = tuple(CHURN_REQUESTS)
@@ -1531,7 +1548,7 @@ class Corpus:
                 # Give the final rebuild time inside the convergence budget before
                 # spending a public read's shorter bound on validating the source.
                 await await_filesystem_publication(server, last_write_at)
-                for name in ("facets", "search"):
+                for name in ("symbols", "search"):
                     while True:
                         _identity, revision = await read(name, identity)
                         if revision == len(sources) - 1:

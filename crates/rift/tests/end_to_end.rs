@@ -318,7 +318,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
     Ok(())
 }
 
-/// Newly collected declarations use the same paging contract for symbols and facets.
+/// Newly collected declarations use the same paging contract for symbols and syntax queries.
 async fn declaration_pages(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
@@ -336,20 +336,44 @@ async fn declaration_pages(
             .ok_or("symbol kinds")?
             .contains(&json!("member"))
     );
-    let request = json!({"fqdn":id,"revision":revision,"page":1,"max_results":1});
-    let facets = proxied_call(client, "facets", &request).await?;
-    assert_eq!(facets["pagination"], symbol["pagination"]);
-    assert_eq!(facets["revision"], revision);
-    assert_eq!(facets["declarations"][0]["kind"], "field_declaration");
-    for (tool, selector) in [("symbols", "fqdn"), ("facets", "fqdn")] {
-        let request = json!({selector:id,"revision":revision,"page":2,"max_results":1});
+    let query = format!(
+        "SELECT ?kind {{ ?element a :SyntaxElement; :of <{id}>; :index 0; :kind ?kind }} ORDER BY ?kind"
+    );
+    let request = json!({"query":query,"revision":revision,"page":1,"max_results":1});
+    let syntax = proxied_call(client, "search", &request).await?;
+    assert_eq!(syntax["pagination"], symbol["pagination"]);
+    assert_eq!(syntax["revision"], revision);
+    let rows = crate::workspace_client::query::rows(&syntax)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        crate::workspace_client::query::literal(&rows[0], "kind")?,
+        "field_declaration"
+    );
+    for (tool, request, field) in [
+        (
+            "symbols",
+            json!({"fqdn":id,"revision":revision,"page":2,"max_results":1}),
+            "declarations",
+        ),
+        (
+            "search",
+            json!({"query":query,"revision":revision,"page":2,"max_results":1}),
+            "bindings",
+        ),
+    ] {
         let answer = proxied_call(client, tool, &request).await?;
-        assert_eq!(answer["declarations"], json!([]), "{answer}");
+        let rows = if tool == "search" {
+            &answer["answer"][field]
+        } else {
+            &answer[field]
+        };
+        assert_eq!(rows, &json!([]), "{answer}");
         assert_eq!(
             answer["pagination"],
             json!({"page":2,"pages":1,"max_results":1,"total":1})
         );
         assert_eq!(answer["revision"], revision);
     }
+
     Ok(())
 }

@@ -566,7 +566,7 @@ pub struct ContributionEdge {
     target: ContributionReference,
     derivation: Option<rift_protocol::read::EdgeDerivation>,
     occurrence: Option<DeclarationBinding>,
-    target_facet: Option<Box<DeclarationBinding>>,
+    target_source: Option<Box<DeclarationBinding>>,
 }
 
 impl ContributionEdge {
@@ -578,7 +578,7 @@ impl ContributionEdge {
             target,
             derivation: None,
             occurrence: None,
-            target_facet: None,
+            target_source: None,
         }
     }
 
@@ -601,15 +601,15 @@ impl ContributionEdge {
 
     /// Carries the exact target declaration the provider selected, when present.
     #[must_use]
-    pub fn with_target_facet(mut self, target: Option<DeclarationBinding>) -> Self {
-        self.target_facet = target.map(Box::new);
+    pub fn with_target_source(mut self, target: Option<DeclarationBinding>) -> Self {
+        self.target_source = target.map(Box::new);
         self
     }
 
     /// The target binding established by the edge's provider.
     #[must_use]
-    pub fn target_facet(&self) -> Option<&DeclarationBinding> {
-        self.target_facet.as_deref()
+    pub fn target_source(&self) -> Option<&DeclarationBinding> {
+        self.target_source.as_deref()
     }
 
     /// The supplied derivation. Absent means the provider did not establish it.

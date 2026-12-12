@@ -396,7 +396,7 @@ async fn global_handler(
         answer["bounds"] = capabilities(&options);
         return json_response(&answer);
     }
-    if path.ends_with("/facets") && body.get("positions").is_some() {
+    if path.ends_with("/sources") && body.get("positions").is_some() {
         state.hold_declarations().await;
         return state.response(declarations(&body));
     }
@@ -434,9 +434,9 @@ async fn global_handler(
         }
         return symbols_response(&state, options.symbol, &body);
     }
-    if path.ends_with("/facets") {
+    if path.ends_with("/sources") {
         state.hold_read().await;
-        return facets_response(&state, options.symbol, &body);
+        return sources_response(&state, options.symbol, &body);
     }
     StatusCode::NOT_FOUND.into_response()
 }
@@ -479,7 +479,7 @@ fn capabilities(options: &FixtureOptions) -> Value {
         "symbol_documentation",
         "patterns",
         "declarations",
-        "facets",
+        "sources",
     ]
     .into_iter()
     .chain((options.edges == EdgeFixture::Outgoing).then_some("edges"))
@@ -706,6 +706,21 @@ pub(crate) fn named_identity(named: &NamedPosition) -> String {
     .to_owned()
 }
 
+/// Whole collected file selected for a fixture position.
+pub(crate) fn named_source(named: &NamedPosition) -> rift_protocol::identity::SourceAddress {
+    let span = rift_protocol::read::SourceUnitSpan {
+        unit: rift_protocol::read::SourceUnitId::parse(&named_unit(named)).expect("internal unit"),
+        range: rift_protocol::read::TextRange { start: 0, end: 0 },
+    };
+    let revision =
+        rift_protocol::revision::Revision::parse(&named_release(named)).expect("release");
+    let origin = release_origin(&named_identity(named))
+        .map(|origin| serde_json::from_value(origin).expect("origin"));
+    rift_protocol::source_bytes::selected_source_address(&span, &revision, origin.as_ref())
+        .expect("selected source")
+        .without_range()
+}
+
 /// The declaration answer for `request`: each position [`NAMED_POSITIONS`] lists names its
 /// declaration, by the identity package analysis mints, and its kind; every other position
 /// names neither.
@@ -716,23 +731,31 @@ fn declarations(request: &Value) -> Value {
         .flatten()
         .map(|position| {
             let named = NAMED_POSITIONS.iter().find(|named| {
-                position["unit"] == named_unit(named)
-                    && position["revision"] == named_release(named)
+                position["unit"] == json!(named_source(named))
                     && named.line.is_none_or(|line| position["line"] == line)
             });
             match named {
                 Some(named) => {
                     let id = named_identity(named);
-                    let mut answer = json!({
-                        "outcome": "found",
-                        "position": position,
-                        "fqdn": id,
-                        "kind": named.kind,
-                        "revision": named_release(named)
+                    let identity =
+                        rift_protocol::identity::SymbolFqdn::parse(&id).expect("internal identity");
+                    let logical = rift_protocol::identity::SymbolAddress::new(
+                        &identity.language(),
+                        &identity.path(),
+                    )
+                    .expect("logical address");
+                    let syntax = syntax_fixture(SymbolFixture::Valid, &json!({"fqdn":id}))
+                        .expect("declaration syntax");
+                    let span: rift_protocol::read::SourceUnitSpan =
+                        serde_json::from_value(syntax["declarations"][0]["span"].clone())
+                            .expect("declaration span");
+                    let target = named_source(named)
+                        .with_range(span.range)
+                        .expect("target source");
+                    let answer = json!({
+                        "outcome": "found", "position": position,
+                        "fqdn": logical, "kind": named.kind, "target_source": target
                     });
-                    if let Some(origin) = release_origin(&id) {
-                        answer["origin"] = origin;
-                    }
                     answer
                 }
                 None => json!({"outcome": "missing", "position": position}),
@@ -858,40 +881,141 @@ fn release_revision(id: &str) -> Value {
     )
 }
 
-/// The facet pages in request order. One absent symbol refuses a read of that symbol alone.
-fn facets_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) -> Response {
-    let ids = requested_ids(&body["fqdn"]);
-    let mut entries = Vec::with_capacity(ids.len());
-    let single = ids.len() == 1;
-    for id in ids {
-        let mut request = body.clone();
-        request["fqdn"] = id;
-        let entry = match symbol_kinds(fixture, &request) {
-            Some(facets) => numbered_result(
-                facets,
-                "declarations",
-                body["page"].as_u64().unwrap_or(1),
-                body["max_results"].as_u64().unwrap_or(10),
-            ),
-            None if single => return problem_response(StatusCode::NOT_FOUND),
-            None => json!({"fqdn": request["fqdn"], "reason": "read_failed"}),
-        };
-        entries.push(entry);
+/// Source bytes and syntax selected by the request's exact address.
+fn source_fixture_text(id: &str, fixture: SymbolFixture) -> String {
+    if id == named_identity(&NAMED_POSITIONS[0]) {
+        python_runtime::builtins()
+    } else if id == named_identity(&NAMED_POSITIONS[1]) {
+        GREETING_SOURCE.to_owned()
+    } else if matches!(fixture, SymbolFixture::CasePairs) {
+        CASE_SOURCE.to_owned()
+    } else {
+        COLLECTED_SOURCE.to_owned()
     }
-    state.response(json!({"symbols": entries}))
+}
+
+fn source_fixture_range(
+    uri: &rift_protocol::identity::SourceAddress,
+    length: usize,
+) -> Option<(usize, usize)> {
+    match uri.range() {
+        None => Some((0, length)),
+        Some(range) => Some((
+            usize::try_from(range.start).ok()?,
+            usize::try_from(range.end).ok()?,
+        )),
+    }
+}
+
+fn sources_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) -> Response {
+    use rift_protocol::identity::{SourceAddress, SourceTarget};
+    let Some(uri) = body["uri"]
+        .as_str()
+        .and_then(|value| SourceAddress::parse(value).ok())
+    else {
+        return problem_response(StatusCode::BAD_REQUEST);
+    };
+    let unavailable = || state.response(json!({"outcome":"unavailable","reason":"exact_release"}));
+    let SourceTarget::Path(_) = uri.target() else {
+        return unavailable();
+    };
+    let ids = fixture_declarations(fixture)
+        .iter()
+        .map(|name| collected_identity(fixture, name))
+        .chain(NAMED_POSITIONS.iter().map(named_identity))
+        .collect::<Vec<_>>();
+    let mut syntax = Vec::new();
+    let mut full_source = None;
+    let mut next_index = 0_u64;
+    for id in ids {
+        let Some(page) = syntax_fixture(fixture, &json!({"fqdn":id})) else {
+            continue;
+        };
+        let Ok(revision) =
+            serde_json::from_value::<rift_protocol::revision::Revision>(page["revision"].clone())
+        else {
+            continue;
+        };
+        let origin = page
+            .get("origin")
+            .and_then(|value| serde_json::from_value(value.clone()).ok());
+        for declaration in page["declarations"].as_array().into_iter().flatten() {
+            let Ok(span) = serde_json::from_value::<rift_protocol::read::SourceUnitSpan>(
+                declaration["span"].clone(),
+            ) else {
+                continue;
+            };
+            let Ok(selected) = rift_protocol::source_bytes::selected_source_address(
+                &span,
+                &revision,
+                origin.as_ref(),
+            ) else {
+                continue;
+            };
+            if selected.without_range() != uri.without_range() {
+                continue;
+            }
+            full_source = Some(source_fixture_text(&id, fixture));
+            let elements = declaration["syntax"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let base = next_index;
+            next_index += elements.len() as u64;
+            for mut element in elements {
+                let start = element["range"]["start"].as_u64().unwrap_or(0);
+                let end = element["range"]["end"].as_u64().unwrap_or(0);
+                if uri
+                    .range()
+                    .is_some_and(|range| start < range.start || end > range.end)
+                {
+                    continue;
+                }
+                let Some(object) = element.as_object_mut() else {
+                    continue;
+                };
+                object.remove("source");
+                object.insert("contribution".to_owned(), json!(selected));
+                object.insert("unit".to_owned(), json!(uri.without_range()));
+                let index = object["index"].as_u64().unwrap_or(0) + base;
+                object.insert("index".to_owned(), json!(index));
+                if let Some(parent) = object.get("parent").and_then(Value::as_u64) {
+                    object.insert("parent".to_owned(), json!(parent + base));
+                }
+                syntax.push(element);
+            }
+        }
+    }
+    let Some(source) = full_source else {
+        return unavailable();
+    };
+    let Some((start, end)) = source_fixture_range(&uri, source.len()) else {
+        return unavailable();
+    };
+    let Some(text) = source.get(start..end) else {
+        return unavailable();
+    };
+    let mut answer = json!({"contents":[{"uri":uri,"mimeType":"text/plain","text":text}]});
+    if body["include"]
+        .as_array()
+        .is_some_and(|include| include.contains(&json!("syntax")))
+    {
+        answer["syntax"] = json!(syntax);
+    }
+    state.response(answer)
 }
 
 /// The syntax elements of the collected declaration `request` names, as a symbol read of
 /// [`COLLECTED_SOURCE`] lists them: the item syntax element, then its visibility, name, parameters,
 /// and body, in the fixture's view when the request names one. `None` for any other symbol.
-fn symbol_kinds(fixture: SymbolFixture, request: &Value) -> Option<Value> {
+fn syntax_fixture(fixture: SymbolFixture, request: &Value) -> Option<Value> {
     let id = request["fqdn"].as_str()?;
     if id == named_identity(&NAMED_POSITIONS[0]) {
-        return Some(runtime_facets(request));
+        return Some(runtime_syntax_fixture(request));
     }
     if id == named_identity(&NAMED_POSITIONS[1]) {
         let source = GREETING_SOURCE.split("\n\n").next()?;
-        return Some(facet_answer(
+        return Some(syntax_fixture_page(
             id,
             &release_revision(id),
             &[json!({
@@ -939,17 +1063,21 @@ fn symbol_kinds(fixture: SymbolFixture, request: &Value) -> Option<Value> {
             syntax_element
         })
         .collect::<Vec<_>>();
-    Some(facet_answer(id, &release_revision(id), &syntax_elements))
+    Some(syntax_fixture_page(
+        id,
+        &release_revision(id),
+        &syntax_elements,
+    ))
 }
 
-fn facet_answer(id: &str, revision: &Value, syntax: &[Value]) -> Value {
+fn syntax_fixture_page(id: &str, revision: &Value, syntax: &[Value]) -> Value {
     let root = &syntax[0];
     let span = json!({"unit":root["unit"],"range":root["range"]});
     let syntax = syntax
         .iter()
         .cloned()
         .map(|mut element| {
-            element["facet"] = span.clone();
+            element["contribution"] = span.clone();
             element
         })
         .collect::<Vec<_>>();
@@ -987,11 +1115,11 @@ fn runtime_declaration() -> (usize, usize) {
 
 /// The item syntax element of the runtime `len` declaration, carrying the embedded standard library
 /// stub's own bytes at its range, at the release the request names.
-fn runtime_facets(request: &Value) -> Value {
+fn runtime_syntax_fixture(request: &Value) -> Value {
     let builtins = python_runtime::builtins();
     let (start, end) = runtime_declaration();
     let source = &builtins[start..end];
-    let mut answer = facet_answer(
+    let mut answer = syntax_fixture_page(
         &named_identity(&NAMED_POSITIONS[0]),
         &release_revision(&named_identity(&NAMED_POSITIONS[0])),
         &[json!({

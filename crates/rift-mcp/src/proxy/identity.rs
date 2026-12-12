@@ -161,19 +161,6 @@ pub(super) fn qualify_hit(hit: &mut SearchHit, backend: &str) -> Result<(), Rift
     Ok(())
 }
 
-pub(super) fn qualify_facets(
-    result: &mut rift_protocol::mcp_facets::SymbolFacets,
-    backend: &str,
-) -> Result<(), RiftError> {
-    qualify_id(&mut result.fqdn, backend)?;
-    for declaration in &mut result.declarations {
-        for edge in &mut declaration.edges {
-            qualify_id(&mut edge.symbol, backend)?;
-        }
-    }
-    qualify_warnings(&mut result.warnings, backend)
-}
-
 pub(super) fn qualify_search(
     result: &mut rift_protocol::search_read::SearchReadResult,
     backend: &str,

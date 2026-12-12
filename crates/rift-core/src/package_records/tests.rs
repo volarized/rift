@@ -405,12 +405,12 @@ fn package_records_refuse_rows_their_unit_cannot_restore() {
 #[test]
 fn package_records_keep_unit_bytes_across_release_only_changes() {
     let mut original = publication();
-    let target_facet = rift_protocol::read::SourceUnitSpan {
+    let target_source = rift_protocol::read::SourceUnitSpan {
         unit: original.units[0].unit.clone(),
         range: original.declarations[1].range.clone(),
     };
     let mut own_edge = edge(LEAF, Some((UNIT, 0)));
-    own_edge.target_facet = Some(target_facet.clone());
+    own_edge.target_source = Some(target_source.clone());
     own_edge.target_revision = Some(original.revision.clone());
     original.edges.push(own_edge);
     let foreign = rift_protocol::revision::Revision::parse("rift://revision/stdlib/cpython@3.12.0")
@@ -425,7 +425,7 @@ fn package_records_keep_unit_bytes_across_release_only_changes() {
             symbol: original.declarations[1].symbol.clone(),
             unit: original.units[0].unit.clone(),
             range: rift_protocol::read::TextRange { start: 0, end: 3 },
-            target_facet: Some(target_facet),
+            target_source: Some(target_source),
             target_revision: Some(original.revision.clone()),
             producer: None,
         });

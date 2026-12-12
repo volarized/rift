@@ -185,7 +185,7 @@ impl SyntaxSymbol {
         self.kind == crate::python::OVERLOAD_PARAMETER_KIND_WORD
     }
 
-    /// Whether this parameter belongs to one facet of a Python property.
+    /// Whether this parameter belongs to one contribution of a Python property.
     #[must_use]
     pub fn is_python_property_receiver(&self) -> bool {
         self.kind == crate::python::PROPERTY_RECEIVER_KIND_WORD

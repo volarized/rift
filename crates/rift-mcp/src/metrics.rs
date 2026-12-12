@@ -57,9 +57,8 @@ pub(crate) const SKILLS_LIST: &str = "skills/list";
 pub(crate) const SKILLS_GET: &str = "skills/get";
 
 /// The tools `RiftMcp` serves, the only values `gen_ai.tool.name` takes.
-pub(crate) const SERVED_TOOLS: [&str; 6] = [
+pub(crate) const SERVED_TOOLS: [&str; 5] = [
     "edges",
-    "facets",
     crate::feedback::TOOL_NAME,
     "flows",
     "search",

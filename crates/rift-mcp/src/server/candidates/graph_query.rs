@@ -159,16 +159,14 @@ impl RiftMcp {
             }
         };
         let resolved = self.with_known_dependency_context(resolved, deadline).await;
-        resolved
-            .published
-            .reads
-            .accept_revision(params.revision.as_ref())
-            .map_err(read_failure)?;
-        let revision = resolved
-            .published
-            .reads
-            .served_revision()
-            .map_err(read_failure)?;
+        let Some(revision) = selected_query_revision(&resolved, &query, params.revision.as_ref())
+            .map_err(read_failure)?
+        else {
+            return Ok(Json(
+                QueryReadResult::Unavailable(unavailable(SymbolUnavailableReason::ViewContext))
+                    .into(),
+            ));
+        };
         let default_scope = resolved
             .published
             .configuration
@@ -351,11 +349,13 @@ impl RiftMcp {
         if let Some(exact) = &mut exact {
             warnings.extend(exact.take_warnings());
         }
-        for warning in retrieved.iter().flat_map(|entry| &entry.result.warnings) {
-            if !warnings.contains(warning) {
-                warnings.push(warning.clone());
-            }
-        }
+        extend_warnings(
+            &mut warnings,
+            retrieved
+                .iter()
+                .flat_map(|entry| &entry.result.warnings)
+                .cloned(),
+        );
         Ok(Ok(AcquiredGraph {
             limits,
             reads,
@@ -450,6 +450,55 @@ impl RiftMcp {
                 SymbolUnavailableReason::InsufficientCoverage,
             ))),
             Err(error) => Err(read_failure(error)),
+        }
+    }
+}
+
+/// A collected exact selection uses its dependency publication, while a local query
+/// uses the served index revision. Conflicting release selection remains unavailable.
+fn selected_query_revision(
+    resolved: &super::super::ResolvedWorkspace,
+    query: &GraphQuery,
+    requested: Option<&rift_protocol::revision::Revision>,
+) -> Result<Option<rift_protocol::revision::Revision>, RiftError> {
+    let Some(requested) = requested.filter(|revision| {
+        matches!(
+            revision.point(),
+            rift_protocol::revision::RevisionPoint::Release(_, _)
+        )
+    }) else {
+        resolved.published.reads.accept_revision(requested)?;
+        return resolved.published.reads.served_revision().map(Some);
+    };
+    let selection = query
+        .syntax_element_selection()
+        .map(|selection| selection.symbols)
+        .or_else(|| query.history_selection())
+        .or_else(|| query.symbol_selection());
+    let selected = if let Some(rift_search::sparql::SymbolSelection::Identified(id)) = selection {
+        let id = rift_protocol::identity::SymbolFqdn::parse(id)?;
+        let configuration = resolved.published.configuration.global_configuration();
+        let owner = id.namespace();
+        match &owner {
+            rift_protocol::identity::SymbolNamespace::Package { manager, .. } => {
+                crate::global::workspace_release(
+                    resolved.published.reads.dependency_context(),
+                    &owner,
+                    configuration.registries.for_manager(manager).as_ref(),
+                )
+            }
+            _ => exact::selected_release(resolved.published.reads.dependency_context(), &owner),
+        }
+    } else {
+        None
+    };
+    Ok((selected.as_ref() == Some(requested)).then(|| requested.clone()))
+}
+
+fn extend_warnings(target: &mut Vec<ReadWarning>, warnings: impl IntoIterator<Item = ReadWarning>) {
+    for warning in warnings {
+        if !target.contains(&warning) {
+            target.push(warning);
         }
     }
 }
@@ -766,18 +815,15 @@ impl AcquiredGraph {
             )?;
             if let Some(read) = inventory_read {
                 inventory = read;
-                for warning in input.warnings()? {
-                    if !warnings.contains(&warning) {
-                        warnings.push(warning);
-                    }
-                }
+                extend_warnings(&mut warnings, input.warnings()?);
             }
         }
         let coverage = project_retrievals(query, &mut retrieved, &mut dataset, &mut warnings)?;
         if coverage == ProjectedRetrievals::Unavailable {
             return Ok(insufficient_coverage(warnings).into());
         }
-        let partial = acquired.leaves_facts_out()
+        let partial = exact.as_ref().is_some_and(exact::ExactFacts::is_partial)
+            || acquired.leaves_facts_out()
             || coverage == ProjectedRetrievals::Partial
             || inventory == InventoryCoverage::Partial;
         if partial && !query.admits_partial_rows() && !query.admits_partial_witness() {
@@ -1641,7 +1687,7 @@ mod tests {
             "missing_exact": [], "missing_requirements": [],
             "bounds": {
             "supported_package_managers": managers,
-                    "supported_features": ["context", "search", "symbols", "edges", "facets"],
+                    "supported_features": ["context", "search", "symbols", "edges", "sources"],
                     "analyzer_revision": "analyzer-v1",
                     "corpus_revision": "corpus-v1",
                     "required_search_fields": ["name","qualified_name","documentation","signature"],
@@ -1724,7 +1770,7 @@ mod tests {
                 let expires = endpoint_expiry.clone();
                 async move {
                     let request: Value = serde_json::from_slice(&bytes).expect("valid raw edge request");
-                    let facet = request["edges"]["kinds"][0].as_str().unwrap_or_default();
+                    let contribution = request["edges"]["kinds"][0].as_str().unwrap_or_default();
                     let seed = request["edges"]["fqdn"].as_str().unwrap_or_default();
                     let (next, number) = match seed {
                         ROOT => (A, 1_u64),
@@ -1739,7 +1785,7 @@ mod tests {
                     let mut result = json!({
                         "groups": [{"seed":seed,"complete":complete,"edges":[{
                             "id": format!("{number:08x}"),
-                            "edge":{"from":seed,"to":next,"kind":facet,"kinds":[facet],"providers": ["static"], "derivation":"resolution"}
+                            "edge":{"from":seed,"to":next,"kind":contribution,"kinds":[contribution],"providers": ["static"], "derivation":"resolution"}
                         }]}],
                         "symbols":[seed_symbol,next_symbol],
                         "sources":sources,
@@ -2169,8 +2215,8 @@ mod tests {
         let statement = format!(
             "SELECT ?source ?unit ?start ?end ?revision ?provider {{ <{ROOT}> :calls ?target . \
              ?edge a :Edge; :from <{ROOT}>; :to ?target; :provider ?provider . \
-             ?syntax_element :of ?target; :index 0; :source ?source; :facet ?facet . \
-             ?facet :of ?target; :unit ?unit; :start ?start; :end ?end; :revision ?revision }}"
+             ?syntax_element :of ?target; :index 0; :source ?source; :contribution ?contribution . \
+             ?contribution :of ?target; :unit ?unit; :start ?start; :end ?end; :revision ?revision }}"
         );
         let response = server
             .graph_query(QueryParams {
@@ -2224,28 +2270,110 @@ mod tests {
         Ok(())
     }
 
-    fn remote_facet_page(request: &Value, release: &str, unit: &str) -> Value {
-        let page_number = request["page"].as_u64().expect("page");
-        let max_results = request["max_results"].as_u64().expect("max_results");
-        let pagination = rift_protocol::read::Pagination::new(page_number, max_results, 2);
-        let declarations = (0..2)
-            .skip(pagination.offset())
-            .take(usize::try_from(max_results).expect("fixture count"))
-            .map(|position| {
-                let start = position * 13;
-                let source = "fn root() {}";
-                let span = json!({"unit":unit,"range":{"start":start,"end":start+12}});
-                json!({
-                    "span":span,"kind":"function_item",
-                    "source":{"span":span,"text":source},
-                    "syntax":[
-                        {"facet":span,"index":0,"unit":unit,"language":"rust","kind":"function_item","range":{"start":start,"end":start+12},"source":source},
-                        {"facet":span,"index":1,"unit":unit,"language":"rust","kind":"identifier","range":{"start":start+3,"end":start+7},"source":"root","parent":0}
-                    ]
+    fn remote_source_page(request: &Value) -> Value {
+        let uri = rift_protocol::identity::SourceAddress::parse(
+            request["uri"].as_str().expect("source URI"),
+        )
+        .expect("selected source");
+        let unit = uri.without_range();
+        let first = unit
+            .with_range(rift_protocol::read::TextRange { start: 0, end: 12 })
+            .expect("first declaration");
+        let second = unit
+            .with_range(rift_protocol::read::TextRange { start: 13, end: 25 })
+            .expect("second declaration");
+        json!({"contents":[{"uri":uri,"mimeType":"text/plain","text":"fn root() {}\nfn root() {}"}],"syntax":[
+            {"index":0,"unit":unit,"contribution":first,"language":"rust","kind":"function_item","range":{"start":0,"end":12}},
+            {"index":1,"parent":0,"unit":unit,"contribution":first,"language":"rust","kind":"identifier","range":{"start":3,"end":7}},
+            {"index":2,"unit":unit,"contribution":second,"language":"rust","kind":"function_item","range":{"start":13,"end":25}},
+            {"index":3,"parent":2,"unit":unit,"contribution":second,"language":"rust","kind":"identifier","range":{"start":16,"end":20}}
+        ]})
+    }
+
+    fn remote_syntax_symbols(request: &Value, partial: bool) -> Value {
+        const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
+        const UNIT: &str = "rift://source/cargo/demo/~/src/lib.rs";
+        assert_eq!(request["fqdn"], ROOT);
+        assert_eq!(request["revision"], RELEASE);
+        assert_eq!(request["registry"], "crates.io");
+        let origin = json!({
+            "source_kind":"authored", "location":"dependency",
+            "package":{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}
+        });
+        let mut answer = json!({"symbols": [{
+            "outcome":"found", "revision":RELEASE, "pagination":{"page":1,"pages":1,"max_results":100,"total":2},
+            "symbol":{"fqdn":ROOT,"registry":"crates.io","name":"root","language":"rust","kind":"function","origin":origin},
+            "declarations":[{"origin":origin,"unit":UNIT,"range":{"start":0,"end":12},"line":1,
+                "signature_indices":[],"type_indices":[],"documentation_indices":[]},
+                {"origin":origin,"unit":UNIT,"range":{"start":13,"end":25},"line":2,
+                "signature_indices":[],"type_indices":[],"documentation_indices":[]}]
+        }]});
+        if partial {
+            answer["symbols"][0]["warnings"] =
+                json!([{"code":"results_truncated","results_max":1000}]);
+        }
+        answer
+    }
+
+    async fn assert_partial_syntax(server: &RiftMcp) -> TestResult {
+        for (text, positive) in [
+            (
+                format!(
+                    "SELECT ?kind {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind ?kind FILTER(?kind = 'identifier') }}"
+                ),
+                true,
+            ),
+            (
+                format!("ASK {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind 'absent_kind' }}"),
+                false,
+            ),
+            (
+                format!(
+                    "SELECT ?kind {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind ?kind FILTER(?kind = 'absent_kind') }}"
+                ),
+                false,
+            ),
+            (
+                format!(
+                    "SELECT (COUNT(?element) AS ?count) {{ ?element a :SyntaxElement; :of <{ROOT}>; :index ?index }}"
+                ),
+                false,
+            ),
+            (
+                format!(
+                    "SELECT ?index ?parent {{ ?element a :SyntaxElement; :of <{ROOT}>; :index ?index OPTIONAL {{ ?element :parent ?parent_element . ?parent_element :index ?parent }} }}"
+                ),
+                false,
+            ),
+        ] {
+            let answer = server
+                .graph_query(QueryParams {
+                    query: text.clone(),
+                    ..Default::default()
                 })
-            })
-            .collect::<Vec<_>>();
-        json!({"symbols":[{"fqdn":ROOT,"revision":release,"origin":{"kind":"registry","endpoint":"crates.io"},"declarations":declarations,"pagination":pagination}]})
+                .await
+                .map_err(|failure| format!("{failure:?}"))?
+                .0
+                .result;
+            if positive {
+                let QueryReadResult::Results(answer) = answer else {
+                    panic!("observed rows remain available: {answer:?}")
+                };
+                assert!(
+                    matches!(answer.answer, QueryAnswer::Bindings { ref bindings, .. } if !bindings.is_empty())
+                );
+                assert!(answer.warnings.iter().any(|warning| matches!(
+                    warning,
+                    rift_protocol::read::ReadWarning::ResultsTruncated { .. }
+                )));
+            } else {
+                assert!(
+                    matches!(answer, QueryReadResult::Unavailable(_)),
+                    "partial syntax cannot certify {text}: {answer:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -2254,36 +2382,27 @@ mod tests {
         const UNIT: &str = "rift://source/cargo/demo/~/src/lib.rs";
         let pages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = Arc::clone(&pages);
+        let partial = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let selection = Arc::clone(&partial);
         let app = remote_graph_routes(
             Arc::new(tokio::sync::Mutex::new(Vec::new())),
             "2099-01-01T00:00:00Z".to_owned(),
             true,
         )
-        .route("/rift/v1/symbols", axum::routing::post(|bytes: axum::body::Bytes| async move {
+        .route("/rift/v1/symbols", axum::routing::post(move |bytes: axum::body::Bytes| {
+            let selection = Arc::clone(&selection);
+            async move {
             let request: Value = serde_json::from_slice(&bytes).expect("exact symbol request");
-            assert_eq!(request["fqdn"], ROOT);
-            assert_eq!(request["revision"], RELEASE);
-            assert_eq!(request["registry"], "crates.io");
-            let origin = json!({
-                "source_kind":"authored", "location":"dependency",
-                "package":{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}
-            });
-            json_response(&json!({"symbols": [{
-                "outcome":"found", "revision":RELEASE, "pagination":{"page":1,"pages":1,"max_results":1,"total":1},
-                "symbol":{"fqdn":ROOT,"registry":"crates.io","name":"root","language":"rust","kind":"function","origin":origin},
-                "declarations":[{"origin":origin,"unit":UNIT,"range":{"start":0,"end":12},"line":1,
-                    "signature_indices":[],"type_indices":[],"documentation_indices":[]}]
-            }]}))
-        }))
-        .route("/rift/v1/facets", axum::routing::post(move |bytes: axum::body::Bytes| {
+            json_response(&remote_syntax_symbols(&request, selection.load(std::sync::atomic::Ordering::Relaxed)))
+        }}))
+        .route("/rift/v1/sources", axum::routing::post(move |bytes: axum::body::Bytes| {
             let observed = Arc::clone(&observed);
             async move {
                 let request: Value = serde_json::from_slice(&bytes).expect("exact syntax element request");
-                assert_eq!(request["fqdn"], ROOT);
-                assert_eq!(request["revision"], RELEASE);
-            assert_eq!(request["registry"], "crates.io");
+                assert_eq!(request["uri"], "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-25");
+                assert_eq!(request["include"], json!(["syntax"]));
                 observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                json_response(&remote_facet_page(&request, RELEASE, UNIT))
+                json_response(&remote_source_page(&request))
             }
         }));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -2304,8 +2423,8 @@ mod tests {
             .graph_query(QueryParams {
                 query: format!(
                     "SELECT ?i ?text ?start ?revision {{
-                        ?element :of <{ROOT}> ; :facet ?facet ; :index ?i ; :source ?text .
-                        ?facet :revision ?revision ; :start ?start ; :unit <{UNIT}> .
+                        ?element :of <{ROOT}> ; :contribution ?contribution ; :index ?i ; :source ?text .
+                        ?contribution :revision ?revision ; :start ?start ; :unit <{UNIT}> .
                     }} ORDER BY ?i ?start"
                 ),
                 language: QueryLanguage::Sparql,
@@ -2315,7 +2434,6 @@ mod tests {
             .map_err(|failure| format!("{failure:?}"))?
             .0
             .result;
-        service.abort();
         let QueryReadResult::Results(result) = result else {
             return Err(format!("expected exact syntax element rows, received {result:?}").into());
         };
@@ -2342,6 +2460,9 @@ mod tests {
         assert!(bindings.iter().all(|row| {
             matches!(&row["revision"], rift_protocol::query::RdfTerm::Iri { value } if value == RELEASE)
         }));
+        partial.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_partial_syntax(&server).await?;
+        service.abort();
         Ok(())
     }
 

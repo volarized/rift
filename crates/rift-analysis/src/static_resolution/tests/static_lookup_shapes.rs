@@ -1,4 +1,4 @@
-//! Lookup bounds and member facets shared by every language's static pass.
+//! Lookup bounds and member contributions shared by every language's static pass.
 
 use std::fmt::Write as _;
 

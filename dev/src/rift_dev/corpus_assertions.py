@@ -225,25 +225,23 @@ def unit_path(element: JsonObject) -> str | None:
     return unquote(unit.removeprefix(FILE_PREFIX), errors="strict")
 
 
-def facet_syntax(answer: JsonObject) -> list[JsonObject]:
-    """Read each declaration's syntax and verify its facet address."""
+def syntax_elements(answer: JsonObject) -> list[JsonObject]:
+    """Read syntax query rows and validate each element's source range."""
     elements: list[JsonObject] = []
-    for value in array_value(answer.get("declarations"), "facets declarations"):
-        declaration = object_value(value, "declaration")
-        facet = object_value(declaration.get("span"), "facet span")
-        unit = string_value(facet.get("unit"), "facet unit")
-        span = object_value(facet.get("range"), "facet range")
-        start = number(span.get("start"), "facet start")
-        end = number(span.get("end"), "facet end")
-        require(start <= end, "facet bounds are reversed")
-        expected = {"unit": unit, "range": {"start": start, "end": end}}
-        for value in array_value(declaration.get("syntax"), "syntax"):
-            element = object_value(value, "syntax element")
-            require(
-                element.get("facet") == expected and element.get("unit") == unit,
-                f"syntax element names another facet at {expected}",
-            )
-            elements.append(element)
+    for value in bindings(answer):
+        start, end = int(literal(value, "start")), int(literal(value, "end"))
+        require(0 <= start <= end, "syntax bounds are reversed")
+        unit = iri(value, "unit")
+        index = int(literal(value, "index"))
+        require(index >= 0, "syntax index is negative")
+        elements.append(
+            {
+                "unit": unit,
+                "index": index,
+                "range": {"start": start, "end": end},
+                "source": literal(value, "source"),
+            }
+        )
     return elements
 
 
@@ -698,22 +696,24 @@ def churn_answer(
     probe_path: str = PROBE_PATH,
 ) -> tuple[str, str]:
     """Require one probe declaration with source from a complete authored revision."""
-    answer = only_symbol(answer) if tool == "facets" else answer
+    answer = only_symbol(answer) if tool == "symbols" else answer
     warnings(answer)
-    if tool == "facets":
-        elements = facet_syntax(answer)
-        matches = [element for element in elements if element.get("index") == 0]
+    if tool == "symbols":
+        declarations = array_value(answer.get("declarations"), "symbol declarations")
+        require(len(declarations) == 1, "symbols lost probe declaration")
+        hit = object_value(declarations[0], "probe declaration")
+        require(hit.get("path") == probe_path, f"{tool} returned another probe path")
+        source = object_value(hit.get("source"), "probe source")
         require(
-            answer.get("fqdn") is not None and len(matches) == 1,
-            "elements lost probe declaration",
+            source.get("span")
+            == {"unit": project_source_unit(probe_path), "range": hit.get("range")},
+            "source changed probe range",
         )
-        hit = matches[0]
-        require(
-            hit.get("unit") == f"{FILE_PREFIX}{probe_path}",
-            f"{tool} returned another probe path",
+        excerpt = source.get("text")
+        found = string_value(
+            object_value(answer.get("symbol"), "probe symbol").get("fqdn"),
+            "probe identity",
         )
-        excerpt = hit.get("source")
-        found = string_value(answer.get("fqdn"), "probe identity")
     else:
         rows = bindings(answer)
         require(len(rows) == 1, f"{tool} lost probe declaration")

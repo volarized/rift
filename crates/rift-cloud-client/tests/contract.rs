@@ -248,37 +248,40 @@ fn the_pattern_max_length_is_the_search_pattern_bound() -> TestResult {
     Ok(())
 }
 
-/// The contract states the source bound a facets page stops at and the result count bound the
+/// The contract states the source bound a source read stops at and the result count bound the
 /// client enforces, and a drift in either fails validation.
 #[test]
-fn the_facets_page_bounds_are_the_ones_the_client_enforces() -> TestResult {
+fn the_source_read_bounds_are_the_ones_the_client_enforces() -> TestResult {
     let mut document = contract();
-    document["paths"]["/v1/facets"]["post"]["x-rift-page-source-bytes-max"] = json!(2_097_152);
+    document["paths"]["/v1/sources"]["post"]["x-rift-page-source-bytes-max"] = json!(2_097_152);
     assert_invalid(&document, "x-rift-page-source-bytes-max")?;
 
     let mut document = contract();
-    document["components"]["schemas"]["FacetsParams"]["properties"]["max_results"]["maximum"] =
+    document["components"]["schemas"]["ExactSymbolsParams"]["properties"]["max_results"]["maximum"] =
         json!(99);
-    assert_invalid(&document, "FacetsParams/max_results/maximum")?;
+    assert_invalid(&document, "ExactSymbolsParams/max_results/maximum")?;
 
     let mut document = contract();
-    document["paths"]["/v1/facets"]["post"]["requestBody"]["content"]["application/json"]["schema"] =
+    document["paths"]["/v1/sources"]["post"]["requestBody"]["content"]["application/json"]["schema"] =
         json!({"$ref": "#/components/schemas/ExactSymbolsParams"});
-    assert_invalid(&document, "POST /v1/facets request must use FacetsParams")?;
-
-    let mut document = contract();
-    document["paths"]["/v1/facets"]["post"]["responses"]["200"]["content"]["application/json"]["schema"] =
-        json!({"$ref": "#/components/schemas/ExactSymbolResult"});
     assert_invalid(
         &document,
-        "POST /v1/facets 200 response must use FacetsResult",
+        "POST /v1/sources request must use the shared source models",
     )?;
 
     let mut document = contract();
-    document["paths"]["/v1/facets"]["post"]["parameters"] = json!([]);
+    document["paths"]["/v1/sources"]["post"]["responses"]["200"]["content"]["application/json"]["schema"] =
+        json!({"$ref": "#/components/schemas/ExactSymbolResult"});
     assert_invalid(
         &document,
-        "POST /v1/facets must not declare query selectors",
+        "POST /v1/sources response must use the shared source models",
+    )?;
+
+    let mut document = contract();
+    document["paths"]["/v1/sources"]["post"]["parameters"] = json!([]);
+    assert_invalid(
+        &document,
+        "POST /v1/sources must not declare query selectors",
     )?;
     Ok(())
 }
@@ -479,25 +482,33 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
         "#/components/schemas/PackagePatternPage" => {
             serde_json::from_value::<PackagePatternPage>(value)?;
         }
-        "#/components/schemas/FacetsResult" => {
-            use rift_protocol::read::FacetsEntry;
-
-            let result = serde_json::from_value::<rift_protocol::read::FacetsResult>(value)?;
-            assert!(
-                result
-                    .symbols
-                    .iter()
-                    .filter_map(|entry| match entry {
-                        FacetsEntry::Read(facets) => Some(facets),
-                        FacetsEntry::Unavailable(_) => None,
-                    })
-                    .flat_map(|symbol| &symbol.declarations)
-                    .flat_map(|declaration| &declaration.syntax)
-                    .all(|syntax_element| !syntax_element.unit.is_project())
-            );
+        "#/components/schemas/ReadSourceResult" => {
+            let result =
+                serde_json::from_value::<rift_protocol::source_bytes::ReadSourceResult>(value)?;
+            if let rift_protocol::source_bytes::ReadSourceResult::Read(read) = result {
+                assert_eq!(read.contents.len(), 1);
+                assert!(
+                    read.syntax
+                        .into_iter()
+                        .flatten()
+                        .all(|element| element.unit.namespace()
+                            != rift_protocol::identity::SourceNamespace::Local)
+                );
+            }
         }
         "#/components/schemas/FindDeclarationsResult" => {
-            serde_json::from_value::<rift_protocol::source_read::FindDeclarationsResult>(value)?;
+            let result = serde_json::from_value::<
+                rift_protocol::source_read::FindDeclarationsResult,
+            >(value)?;
+            let request = rift_protocol::source_read::FindDeclarationsParams {
+                position_encoding: rift_protocol::source_read::PositionEncoding::Utf8,
+                positions: result
+                    .results
+                    .iter()
+                    .map(|result| result.position().clone())
+                    .collect(),
+            };
+            assert!(result.is_valid_for(&request));
         }
         "#/components/schemas/ContextRequest"
         | "#/components/schemas/PackageSearchRequest"
@@ -505,7 +516,7 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
         | "#/components/schemas/FlowsParams"
         | "#/components/schemas/PackagePatternRequest"
         | "#/components/schemas/ExactSymbolsParams"
-        | "#/components/schemas/FacetsParams"
+        | "#/components/schemas/ReadSourceParams"
         | "#/components/schemas/FindDeclarationsParams" => return Ok(false),
         other => return Err(format!("contract example names no generated type: {other}").into()),
     }
@@ -763,5 +774,46 @@ fn an_empty_search_answer_matches_one_branch() -> TestResult {
     let validator = jsonschema::validator_for(&standalone_schema(&answer["schema"], components))?;
     assert!(validator.is_valid(&ranked), "{ranked}");
     assert!(validator.is_valid(&pattern), "{pattern}");
+    Ok(())
+}
+
+#[test]
+fn source_contract_uses_source_and_logical_addresses_throughout() -> TestResult {
+    let document = contract();
+    let schemas = document["components"]["schemas"]
+        .as_object()
+        .ok_or("schemas")?;
+    let mut pending = vec![&document["paths"]["/v1/sources"]];
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(object) => {
+                if let Some(reference) = object.get("$ref").and_then(Value::as_str)
+                    && let Some(name) = reference.strip_prefix("#/components/schemas/")
+                    && visited.insert(name)
+                {
+                    pending.push(schemas.get(name).ok_or("referenced schema")?);
+                }
+                pending.extend(object.values());
+            }
+            Value::Array(values) => pending.extend(values),
+            _ => {}
+        }
+    }
+    assert!(visited.contains("SourceAddress"));
+    assert!(visited.contains("SymbolAddress"));
+    for internal in [
+        "SourceUnitId",
+        "SourceUnitSpan",
+        "SymbolFqdn",
+        "Revision",
+        "ReleaseOrigin",
+        "ReadWarning",
+    ] {
+        assert!(
+            !visited.contains(internal),
+            "source boundary contains internal lookup model {internal}"
+        );
+    }
     Ok(())
 }

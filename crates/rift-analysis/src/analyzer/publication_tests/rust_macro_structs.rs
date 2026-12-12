@@ -71,7 +71,7 @@ fn edge_ranges(publication: &PackagePublication, kind: EdgeKind) -> Vec<(u64, u6
         .collect()
 }
 
-/// Asserts the struct identity, its declaration facet and the written return annotation.
+/// Asserts the struct identity, its declaration contribution and the written return annotation.
 fn assert_struct(publication: &PackagePublication, source: &str, macro_form: bool) {
     let object = publication
         .objects
@@ -83,14 +83,14 @@ fn assert_struct(publication: &PackagePublication, source: &str, macro_form: boo
         })
         .expect("struct identity");
     assert_eq!(object.kind.0, RustSymbolKind::STRUCT);
-    let facets = publication
+    let contributions = publication
         .declarations
         .iter()
         .filter(|row| row.symbol.as_str() == produced())
         .collect::<Vec<_>>();
-    assert_eq!(facets.len(), 1, "one struct declaration");
+    assert_eq!(contributions.len(), 1, "one struct declaration");
     if macro_form {
-        let declaration = facets[0];
+        let declaration = contributions[0];
         assert_eq!(
             (declaration.range.start, declaration.range.end),
             range_of(source, "define_type!(Produced)", 13, "Produced".len())

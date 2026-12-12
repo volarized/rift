@@ -924,7 +924,7 @@ async fn test_python_reexports_keep_imports_and_aliases() -> TestResult {
 }
 
 #[tokio::test]
-async fn test_python_rebindings_share_the_existing_symbol_facets() -> TestResult {
+async fn test_python_rebindings_share_the_existing_symbol_contributions() -> TestResult {
     let source = "shared = 0\ndef root():\n    active = False\n    def finish():\n        nonlocal active\n        active = True\n    def publish():\n        global shared\n        shared = 1\n";
     let (_directory, client, task) = served_workspace(&[("main.py", source)], None).await?;
     for expected in [
@@ -942,13 +942,17 @@ async fn test_python_rebindings_share_the_existing_symbol_facets() -> TestResult
             json!({"result":"boolean", "value":true}),
             "{answer}"
         );
-        let params = rift_protocol::read::FacetsParams::of(
+        let params = rift_protocol::read::SymbolSyntaxParams::of(
             rift_protocol::read::SymbolFqdn::parse(expected).expect("canonical symbol FQDN"),
         );
-        let request = workspace_client::tool_request("facets", &serde_json::to_value(params)?);
-        let facets = workspace_client::call_retrying_acceptance(&client, request).await?;
-        let facets = &facets["symbols"][0];
-        assert_eq!(facets["pagination"]["total"], json!(2), "{facets}");
+        let request = workspace_client::tool_request("symbols", &serde_json::to_value(params)?);
+        let contributions = workspace_client::call_retrying_acceptance(&client, request).await?;
+        let contributions = &contributions["symbols"][0];
+        assert_eq!(
+            contributions["pagination"]["total"],
+            json!(2),
+            "{contributions}"
+        );
     }
     let params = QueryParams {
         query: "ASK { <rift://symbol/local/~/python/main#root/finish/active> a :Symbol }"
@@ -1073,14 +1077,21 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
     assert_eq!(answer["answer"], json!({"result":"boolean", "value":true}));
     let symbol = rift_protocol::read::SymbolFqdn::parse("rift://symbol/local/~/python/pkg/empty")
         .expect("canonical symbol FQDN");
-    let params = rift_protocol::read::FacetsParams::of(symbol);
-    let request = workspace_client::tool_request("facets", &serde_json::to_value(params)?);
-    let facets = workspace_client::call_retrying_acceptance(&client, request).await?;
-    let facets = &facets["symbols"][0];
-    assert_eq!(facets["pagination"]["total"], json!(1), "{facets}");
-    assert_eq!(facets["declarations"][0]["source"]["text"], json!(""));
+    let params = rift_protocol::read::SymbolSyntaxParams::of(symbol);
+    let request = workspace_client::tool_request("symbols", &serde_json::to_value(params)?);
+    let contributions = workspace_client::call_retrying_acceptance(&client, request).await?;
+    let contributions = &contributions["symbols"][0];
     assert_eq!(
-        facets["declarations"][0]["span"],
+        contributions["pagination"]["total"],
+        json!(1),
+        "{contributions}"
+    );
+    assert_eq!(
+        contributions["declarations"][0]["source"]["text"],
+        json!("")
+    );
+    assert_eq!(
+        contributions["declarations"][0]["source"]["span"],
         json!({"unit":"rift://source/project/pkg/empty.py","range":{"start":0,"end":0}})
     );
     client.cancel().await?;
@@ -1110,7 +1121,7 @@ async fn test_python_local_initializer_calls_start_at_the_enclosing_callable() -
 }
 
 #[tokio::test]
-async fn test_edge_rust_static_inventory_and_multiple_facets_are_queryable() -> TestResult {
+async fn test_edge_rust_static_inventory_and_multiple_contributions_are_queryable() -> TestResult {
     let mut source = String::from(
         "mod jobs; use crate::jobs::{Task, leaf}; trait Run { fn execute(&self); } \
          pub fn root(task: &Task) { leaf(); Task::new(); task.execute(); }\n",

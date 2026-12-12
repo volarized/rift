@@ -39,7 +39,7 @@
 //! - A `variable_declarator` under a `lexical_declaration` or
 //!   `variable_declaration` declares a `variable`; an arrow function
 //!   assigned to one is that variable, named by the declarator, and carries
-//!   the `Callable` facet. A destructuring declarator declares one
+//!   the `Callable` contribution. A destructuring declarator declares one
 //!   `variable` per name its pattern binds, each spanning its own name.
 //! - A function, a method, and a variable named by an identifier open a
 //!   scope, as a class does: a local or a method of an object literal

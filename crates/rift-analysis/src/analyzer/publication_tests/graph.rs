@@ -712,7 +712,7 @@ fn package_python_context_and_handler_aliases_keep_authored_body_reads() {
         assert_eq!(occurrence.unit, declaration.unit);
         assert_eq!(occurrence.range.start, read_start);
         assert_eq!(occurrence.range.end, read_start + length);
-        let target = edge.target_facet.as_ref().expect("authored alias target");
+        let target = edge.target_source.as_ref().expect("authored alias target");
         assert_eq!(target.unit, declaration.unit);
         assert_eq!(target.range, declaration.range);
     }
@@ -1764,7 +1764,7 @@ pub fn caller() -> u8 { child::leaf() }
 }
 
 #[test]
-fn package_rust_module_source_facet_keeps_written_declaration_and_existing_caps() {
+fn package_rust_module_source_contribution_keeps_written_declaration_and_existing_caps() {
     let root = "pub mod child; pub fn call() { child::run(); }";
     let child = "// é\npub fn run() {}\n";
     let path = ProjectPath::new("src/lib.rs").expect("library root");
@@ -1796,24 +1796,27 @@ fn package_rust_module_source_facet_keeps_written_declaration_and_existing_caps(
     let admitted = analyze(5);
     let baseline = baseline.publication();
     let admitted = admitted.publication();
-    let facet = admitted
+    let contribution = admitted
         .declarations
         .iter()
         .find(|row| {
             row.symbol.as_str().ends_with("/beacon/child")
                 && row.unit.as_str().ends_with("/src/child.rs")
         })
-        .expect("whole-file facet of the accepted module");
-    assert_eq!(facet.syntax_element_kind.as_deref(), Some("source_file"));
-    assert_eq!(facet.range.start, 0);
+        .expect("whole-file contribution of the accepted module");
     assert_eq!(
-        facet.range.end,
+        contribution.syntax_element_kind.as_deref(),
+        Some("source_file")
+    );
+    assert_eq!(contribution.range.start, 0);
+    assert_eq!(
+        contribution.range.end,
         u64::try_from(child.len()).expect("file byte length")
     );
-    assert_eq!(facet.source, child);
-    assert!(facet.source_complete);
+    assert_eq!(contribution.source, child);
+    assert!(contribution.source_complete);
     assert!(admitted.declarations.iter().any(|row| {
-        row.symbol == facet.symbol
+        row.symbol == contribution.symbol
             && row.unit.as_str().ends_with("/src/lib.rs")
             && row.source == "pub mod child;"
     }));

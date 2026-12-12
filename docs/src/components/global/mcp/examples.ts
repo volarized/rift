@@ -120,21 +120,5 @@ export const GLOBAL_EXAMPLES: Record<string, ToolExample[]> = {
       arguments: { fqdn: "rift://symbol/stdlib/node/~/javascript/fs#readFile" },
     },
   ],
-  facets: [
-    {
-      label: "Rust struct",
-      arguments: { fqdn: ITOA_BUFFER, revision: ITOA_REVISION },
-    },
-    {
-      label: "Rust method",
-      arguments: { fqdn: `${ITOA_BUFFER}/new`, revision: ITOA_REVISION },
-    },
-    {
-      label: "Python method",
-      arguments: {
-        fqdn: "rift://symbol/pypi/requests/~/python/requests/sessions#Session/get",
-        registry: "pypi.org",
-      },
-    },
-  ],
+
 };

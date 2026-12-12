@@ -139,7 +139,7 @@ fn references() -> (SymbolFqdn, Vec<QueryOccurrence>) {
     let occurrences = [10, 30]
         .into_iter()
         .map(|start| QueryOccurrence {
-            target_facet: None,
+            target_source: None,
             target_revision: None,
             target: target.clone(),
             enclosing: Some(caller.clone()),
@@ -251,7 +251,7 @@ fn repeated_reference_provider_records_cannot_exceed_the_inventory_bound() {
     let edges = occurrences
         .iter()
         .map(|occurrence| StoredEdge {
-            target_facet: None,
+            target_source: None,
             target_revision: None,
             from: occurrence.enclosing.clone().expect("caller"),
             to: target.clone(),

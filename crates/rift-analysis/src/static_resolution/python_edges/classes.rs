@@ -735,13 +735,13 @@ impl<'source> Index<'source> {
         let Some(file) = self.files.get(target.file.path.as_str()) else {
             return false;
         };
-        let facets = file.named(target.symbol.qualified_name.as_str());
+        let contributions = file.named(target.symbol.qualified_name.as_str());
         let value_of = |symbol: &SyntaxSymbol| {
             symbol
                 .name_range
                 .and_then(|name| file.python_values.get(&name.end))
         };
-        if facets.clone().any(|symbol| {
+        if contributions.clone().any(|symbol| {
             matches!(
                 value_of(symbol),
                 Some(StaticBindingKind::PythonAnnotation { .. })
@@ -749,18 +749,19 @@ impl<'source> Index<'source> {
         }) {
             return false;
         }
-        facets
+        contributions
             .filter(|symbol| symbol.name_range != target.symbol.name_range)
             .any(|symbol| {
                 if !work.charge() {
                     return true;
                 }
-                let facet = Target {
+                let contribution = Target {
                     file: file.document,
                     symbol,
                 };
-                let other =
-                    work.python_lookup(|work| self.python_held_value(Value::Symbol(facet), work));
+                let other = work.python_lookup(|work| {
+                    self.python_held_value(Value::Symbol(contribution), work)
+                });
                 matches!(other, Some(Value::Instance(other)) if key(other) != key(class))
             })
     }
@@ -994,15 +995,15 @@ impl<'source> Index<'source> {
             return Some(python_property_slot(file, target, bindings, work).unwrap_or(target));
         }
         file.by_name.get(name)?;
-        // Getter, setter and deleter facets of one property are one member slot.
+        // Getter, setter and deleter contributions of one property are one member slot.
         let mut property = true;
         for binding in bindings.clone() {
             if !work.charge() {
                 return None;
             }
-            property &= file.target_at(binding.name).is_some_and(|facet| {
-                facet.symbol.kinds.contains(&SymbolKind::Property)
-                    && facet.symbol.qualified_name == target.symbol.qualified_name
+            property &= file.target_at(binding.name).is_some_and(|contribution| {
+                contribution.symbol.kinds.contains(&SymbolKind::Property)
+                    && contribution.symbol.qualified_name == target.symbol.qualified_name
             });
         }
         if property {
@@ -1069,18 +1070,18 @@ fn python_slot_bindings<'index, 'source>(
 
 /// Whether `binding` is the setter or deleter that `getter` decorates.
 fn python_property_accessor(file: &File<'_>, getter: Target<'_>, binding: &StaticBinding) -> bool {
-    let Some(facet) = file.target_at(binding.name) else {
+    let Some(contribution) = file.target_at(binding.name) else {
         return false;
     };
     let Some(decorators) = file.text(ByteRange {
-        start: facet.symbol.range.start,
+        start: contribution.symbol.range.start,
         end: binding.name.start,
     }) else {
         return false;
     };
     let name = getter.symbol.name.as_str();
-    facet.symbol.kinds.contains(&SymbolKind::Property)
-        && facet.symbol.qualified_name == getter.symbol.qualified_name
+    contribution.symbol.kinds.contains(&SymbolKind::Property)
+        && contribution.symbol.qualified_name == getter.symbol.qualified_name
         && [PythonName::Setter.as_str(), PythonName::Deleter.as_str()]
             .iter()
             .any(|accessor| {
@@ -1093,8 +1094,8 @@ fn python_property_accessor(file: &File<'_>, getter: Target<'_>, binding: &Stati
             })
 }
 
-/// The first property facet of `target` when every binding the class body holds for the
-/// name is a facet of that property.
+/// The first property contribution of `target` when every binding the class body holds for the
+/// name is a contribution of that property.
 fn python_property_slot<'source>(
     file: &File<'source>,
     target: Target<'source>,
@@ -1106,13 +1107,13 @@ fn python_property_slot<'source>(
         if !work.charge() {
             return None;
         }
-        let facet = file.target_at(binding.name)?;
-        if !facet.symbol.kinds.contains(&SymbolKind::Property)
-            || facet.symbol.qualified_name != target.symbol.qualified_name
+        let contribution = file.target_at(binding.name)?;
+        if !contribution.symbol.kinds.contains(&SymbolKind::Property)
+            || contribution.symbol.qualified_name != target.symbol.qualified_name
         {
             return None;
         }
-        first.get_or_insert(facet);
+        first.get_or_insert(contribution);
     }
     first
 }

@@ -57,14 +57,14 @@ export function SymbolEdges() {
   return (
     <figure
       className="not-prose @container my-8"
-      aria-labelledby="symbols-facets-and-edges"
+      aria-labelledby="symbols-sources-and-edges"
       aria-describedby="symbol-edges-description"
     >
       <p id="symbol-edges-description" className="sr-only">
         Static analysis, an embedded language engine such as ty, and a language server reached
         through LSP supply edges. In the example project, main calls load_config and load_config
         calls parse_config: each call is an edge, and the path of both edges is a flow. The
-        load_config symbol is represented by one facet, its declaration in src/config.rs. Each card
+        load_config symbol is represented by one contribution, its declaration in src/config.rs. Each card
         links to its documentation.
       </p>
 
@@ -165,9 +165,9 @@ export function SymbolEdges() {
         </div>
         <div className={`grid ${grid}`}>
           <IconCard
-            href="/docs/mcp#tool-facets"
+            href="/docs/mcp#resource-source"
             icon={TreeStructureIcon}
-            title="Facet"
+            title="Source"
             className="flex h-full flex-col @min-[40rem]:col-start-2 [&>div:last-child]:flex [&>div:last-child]:flex-1 [&>div:last-child]:flex-col"
           >
             <p className="mt-3 mb-4 flex-1 leading-relaxed">

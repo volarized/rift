@@ -118,7 +118,7 @@ fn current_singleton_reads_its_revision_without_initializing_the_directory() -> 
 }
 
 #[test]
-fn singleton_facets_match_the_full_declaration_directory() -> TestResult {
+fn singleton_contributions_match_the_full_declaration_directory() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("index.ts");
     let source = r#"
@@ -147,17 +147,17 @@ fn singleton_facets_match_the_full_declaration_directory() -> TestResult {
             })
     );
     assert!(reads.index.exact_relative_singleton(&property).is_none());
-    let mut params = rift_protocol::read::FacetsParams {
+    let mut params = rift_protocol::read::SymbolSyntaxParams {
         fqdn: rift_protocol::symbol_read::SymbolFqdns::one(id),
         registry: None,
         revision: None,
         page: 1,
         max_results: 1,
     };
-    let direct = reads.facets(&params)?;
+    let direct = reads.symbol_syntax(&params)?;
     assert!(reads.index.exact_relative_singleton(&key).is_some());
     params.revision = Some(reads.served_revision()?);
-    assert_eq!(direct, reads.facets(&params)?);
+    assert_eq!(direct, reads.symbol_syntax(&params)?);
     assert!(reads.index.exact_relative_singleton(&key).is_none());
 
     std::fs::write(&path, source.replace("return 1", "return 2"))?;
@@ -166,11 +166,11 @@ fn singleton_facets_match_the_full_declaration_directory() -> TestResult {
         rift_index::PathChanges::between(&reads.workspace_digests(), &cold.workspace_digests());
     let current = reads.rebuilt(&changes)?;
     params.revision = None;
-    let fresh = current.facets(&params)?;
+    let fresh = current.symbol_syntax(&params)?;
     assert_ne!(fresh, direct);
     assert!(current.index.exact_relative_singleton(&key).is_some());
     params.revision = Some(cold.served_revision()?);
-    assert_eq!(unrevised(&fresh), unrevised(&cold.facets(&params)?));
+    assert_eq!(unrevised(&fresh), unrevised(&cold.symbol_syntax(&params)?));
     assert!(cold.index.exact_relative_singleton(&key).is_none());
     Ok(())
 }

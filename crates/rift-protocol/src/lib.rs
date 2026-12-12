@@ -14,19 +14,18 @@ pub use retained_size::{
     retained_vector_material,
 };
 pub mod configuration;
+pub mod contributions_read;
 pub mod dependencies;
 pub mod diagnostic;
 pub mod documentation;
 pub mod edge_read;
 pub mod error;
-pub mod facets_read;
 pub mod feedback;
 pub mod identity;
 pub mod index;
 pub mod lock;
 pub mod map;
 pub mod mcp_edges;
-pub mod mcp_facets;
 pub mod mcp_flows;
 mod mcp_projection;
 pub mod mcp_symbol;
@@ -40,6 +39,7 @@ pub mod schema;
 pub mod search;
 pub mod search_read;
 pub mod source;
+pub mod source_bytes;
 pub mod source_read;
 pub mod symbol_read;
 

@@ -544,7 +544,7 @@ impl UnitBlocks {
             symbol,
             unit,
             range,
-            target_facet,
+            target_source,
             target_revision,
             producer,
         } = occurrence;
@@ -552,7 +552,7 @@ impl UnitBlocks {
         let record = PackageOccurrenceRecord {
             symbol: context.unit_symbol(symbol, self.bases[index].as_ref()),
             range: record_range(range)?,
-            target_facet: target_facet.clone(),
+            target_source: target_source.clone(),
             target_revision: target_revision
                 .as_ref()
                 .map(|revision| context.record_revision(revision)),
@@ -759,7 +759,7 @@ fn edge_record<S>(
         kinds,
         to,
         occurrence,
-        target_facet,
+        target_source,
         target_revision,
         provider,
         derivation,
@@ -776,7 +776,7 @@ fn edge_record<S>(
             .as_ref()
             .map(|span| record_range(&span.range))
             .transpose()?,
-        target_facet: target_facet.clone(),
+        target_source: target_source.clone(),
         target_revision: target_revision
             .as_ref()
             .map(|revision| context.record_revision(revision)),
@@ -800,7 +800,7 @@ fn edge<S>(
         kinds,
         to,
         occurrence,
-        target_facet,
+        target_source,
         target_revision,
         provider,
         derivation,
@@ -823,7 +823,7 @@ fn edge<S>(
         kinds,
         to: symbol(&to)?,
         occurrence,
-        target_facet,
+        target_source,
         target_revision: target_revision.map(|revision| context.target_revision(revision)),
         provider,
         derivation,
@@ -924,7 +924,7 @@ impl Restored {
             let PackageOccurrenceRecord {
                 symbol,
                 range,
-                target_facet,
+                target_source,
                 target_revision,
                 producer,
             } = record;
@@ -932,7 +932,7 @@ impl Restored {
                 symbol: context.unit_symbol_id(&symbol, block.base)?,
                 unit: unit.unit.clone(),
                 range: text_range(range)?,
-                target_facet,
+                target_source,
                 target_revision: target_revision.map(|revision| context.target_revision(revision)),
                 producer,
             });

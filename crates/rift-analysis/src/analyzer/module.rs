@@ -1,5 +1,8 @@
 //! Logical Python placement from accepted import roots, preserving original source paths.
 
+mod address;
+pub(super) use address::symbol_address;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound::{Included, Unbounded},
@@ -212,7 +215,7 @@ pub(crate) fn placed_aliases(
         if bytes.is_none() {
             return Err(invalid());
         }
-        let (target_identity, module_target, target_facet) =
+        let (target_identity, module_target, target_source) =
             if export.identity.namespace() == export.target.namespace() {
                 let target = *positions
                     .get(export.target_path.as_str())
@@ -246,7 +249,7 @@ pub(crate) fn placed_aliases(
                 qualified_name: export.qualified_name.clone(),
                 identity: export.identity.clone(),
                 target_identity,
-                target_facet,
+                target_source,
                 module_target,
                 range,
                 visibility: prepared.alias_visibilities.get(&export.identity).cloned(),

@@ -268,27 +268,7 @@ pub(crate) fn typeshed_stdlib_unit(
     owner: &rift_protocol::identity::SymbolAddressNamespace,
     language: &Language,
 ) -> bool {
-    if !matches!(owner, SymbolNamespace::Runtime { runtime } if runtime == "cpython")
-        || language.name != "python"
-        || language.dialect.is_some()
-        || unit.resolver().as_str() != "external"
-    {
-        return false;
-    }
-    let Some((commit, stub)) = unit.key().as_str().split_once('/') else {
-        return false;
-    };
-    commit.strip_prefix("typeshed-").is_some_and(|pin| {
-        pin.len() == 40
-            && pin
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    }) && stub.strip_prefix("stdlib/").is_some_and(|path| {
-        path.rsplit('/')
-            .next()
-            .and_then(|file| file.strip_suffix(".pyi"))
-            .is_some_and(|name| !name.is_empty())
-    })
+    rift_protocol::source_bytes::is_runtime_stub_source(&unit.to_string(), owner, language)
 }
 
 /// Whether `origin` names `owner` at the answered release `version`.

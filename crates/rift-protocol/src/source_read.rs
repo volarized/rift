@@ -3,9 +3,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{ReleaseOrigin, SymbolNamespace};
-use crate::read::{ExactKind, ReadWarning, SourceUnitId, SourceUnitSpan, SymbolFqdn};
-use crate::revision::Revision;
+use crate::identity::{SourceAddress, SourceTarget, SymbolAddress};
+use crate::read::ExactKind;
+use crate::source_bytes::SourceUnavailable;
 use crate::symbol_read::SymbolUnavailableReason;
 
 /// Most positions submitted to one declaration-position read.
@@ -24,20 +24,12 @@ pub enum PositionEncoding {
     Utf16,
 }
 
-/// One exact position in a source unit, at the release of a package or runtime unit.
+/// One exact position in a whole collected source.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourcePosition {
-    /// Canonical physical source unit, independent of the symbol namespace.
-    pub unit: SourceUnitId,
-    /// The release of the unit's package or runtime owner whose bytes hold the position, as
-    /// `rift://revision/cargo/demo@1.0.0`. Present exactly when the unit has such an
-    /// owner: a custom resolver's unit names no release.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<Revision>,
-    /// Origin whose bytes contain this position. Required for a package release.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<ReleaseOrigin>,
+    /// Whole collected file address, including its selected origin and state.
+    pub unit: SourceAddress,
     /// Zero-based source line.
     #[schemars(range(min = 0_u64, max = SOURCE_POSITION_MAX))]
     pub line: u64,
@@ -46,7 +38,7 @@ pub struct SourcePosition {
     pub character: u64,
 }
 
-/// Finds the declarations holding source positions at the releases the positions name.
+/// Finds the declarations holding positions in their selected source states.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FindDeclarationsParams {
@@ -66,21 +58,15 @@ pub enum DeclarationPositionResult {
     Found {
         /// Submitted position, unchanged.
         position: SourcePosition,
-        /// Canonical logical object, including proved runtime or stub mappings.
-        fqdn: SymbolFqdn,
+        /// Language-qualified logical declaration address.
+        fqdn: SymbolAddress,
         /// Declaration kind in the provider's vocabulary.
         kind: ExactKind,
-        /// The release of the declaration's owner that `fqdn` answers in. It differs from
-        /// the position's release when a proved stub mapping names a runtime declaration.
-        revision: Revision,
-        /// The exact source span of the declaration established at this position.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_facet: Option<Box<SourceUnitSpan>>,
-        /// The origin selected for the logical declaration's package release.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin: Option<ReleaseOrigin>,
+        /// Exact declaration source in its selected publication. Unresolved ownership
+        /// at the position produces an unavailable result.
+        target_source: SourceAddress,
     },
-    /// The complete facts of the position's release hold no declaration at this position.
+    /// The selected publication establishes no declaration at this position.
     Missing {
         /// Submitted position, unchanged.
         position: SourcePosition,
@@ -101,29 +87,23 @@ pub struct FindDeclarationsResult {
     /// Exact outcomes in request order.
     #[schemars(length(max = SOURCE_POSITIONS_MAX))]
     pub results: Vec<DeclarationPositionResult>,
-    /// Typed read warnings, including explicit partial coverage.
+    /// Typed source refusals affecting batch coverage.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<ReadWarning>,
+    pub warnings: Vec<SourceUnavailable>,
 }
 
 impl SourcePosition {
-    /// Checks canonical source spelling, a release exactly for a unit with a package or runtime
-    /// owner, and negotiated coordinate bounds.
+    /// Checks a whole collected file, its selected state and coordinate bounds.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        let released = crate::identity::parse_source_unit_identity(self.unit.as_str()).is_ok_and(
-            |(owner, _)| match (owner, &self.revision, &self.origin) {
-                (Some(owner @ SymbolNamespace::Package { .. }), Some(revision), Some(origin)) => {
-                    revision.answers_for(&owner) && origin.is_valid()
-                }
-                (Some(owner @ SymbolNamespace::Runtime { .. }), Some(revision), None) => {
-                    revision.answers_for(&owner)
-                }
-                (None, None, None) => true,
-                _ => false,
-            },
-        );
-        released && self.line <= SOURCE_POSITION_MAX && self.character <= SOURCE_POSITION_MAX
+        crate::source_bytes::is_collected_source(&self.unit)
+            && self.unit.range().is_none()
+            && matches!(
+                self.unit.target(),
+                SourceTarget::Path(_) | SourceTarget::Url(_)
+            )
+            && self.line <= SOURCE_POSITION_MAX
+            && self.character <= SOURCE_POSITION_MAX
     }
 }
 
@@ -136,13 +116,7 @@ impl FindDeclarationsParams {
             && self.positions.len() <= SOURCE_POSITIONS_MAX
             && self.positions.iter().all(|position| {
                 position.is_valid()
-                    && seen.insert((
-                        position.unit.as_str(),
-                        position.revision.as_ref(),
-                        position.origin.as_ref(),
-                        position.line,
-                        position.character,
-                    ))
+                    && seen.insert((position.unit.to_string(), position.line, position.character))
             })
     }
 }
@@ -160,8 +134,8 @@ impl DeclarationPositionResult {
 }
 
 impl FindDeclarationsResult {
-    /// Checks one ordered outcome per position, each found identity answering for its
-    /// release.
+    /// Checks ordered outcomes, exact target ranges and agreement of source states.
+    /// A warning prevents an absence from being certified.
     #[must_use]
     pub fn is_valid_for(&self, request: &FindDeclarationsParams) -> bool {
         if !request.is_valid() || self.results.len() != request.positions.len() {
@@ -174,33 +148,39 @@ impl FindDeclarationsResult {
                 result.position() == position
                     && match result {
                         DeclarationPositionResult::Found {
-                            fqdn: id,
                             kind,
-                            revision,
-                            origin,
-                            target_facet,
+                            target_source,
                             ..
                         } => {
-                            let package_origin = if id.namespace().is_package() {
-                                origin.as_ref().is_some_and(ReleaseOrigin::is_valid)
-                                    && (position.revision.as_ref() != Some(revision)
-                                        || position.origin == *origin)
-                            } else {
-                                origin.is_none()
-                            };
-                            revision.answers_for_symbol(id)
-                                && crate::edge_projection::valid_target_evidence(
-                                    id,
-                                    target_facet.as_deref(),
-                                    None,
+                            crate::source_bytes::is_collected_source(target_source)
+                                && matches!(
+                                    target_source.target(),
+                                    SourceTarget::Path(_) | SourceTarget::Url(_)
                                 )
-                                && package_origin
-                                && ExactKind::try_from(kind.0.clone()).is_ok()
+                                && target_source
+                                    .range()
+                                    .is_some_and(|range| range.start < range.end)
+                                && selected_states_agree(&position.unit, target_source)
+                                && kind.is_valid()
                         }
-                        _ => true,
+                        DeclarationPositionResult::Missing { .. } => self.warnings.is_empty(),
+                        DeclarationPositionResult::Unavailable { .. } => true,
                     }
             })
     }
+}
+
+/// A source and target in one owner must name the same selected publication. An
+/// established stub binding can target another owner; its exact source remains required.
+fn selected_states_agree(position: &SourceAddress, target: &SourceAddress) -> bool {
+    let owner_keys = ["package", "runtime", "host", "repository"];
+    position.namespace() != target.namespace()
+        || owner_keys
+            .iter()
+            .any(|key| position.selector(key) != target.selector(key))
+        || ["registry", "revision", "artifact", "submodule"]
+            .iter()
+            .all(|key| position.selector(key) == target.selector(key))
 }
 
 #[cfg(test)]

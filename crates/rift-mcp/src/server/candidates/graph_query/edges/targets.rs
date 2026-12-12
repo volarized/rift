@@ -14,7 +14,7 @@ use super::{AdjacencyWalk, claim_request, coverage_failure, exact_request, selec
 #[derive(Clone)]
 pub(super) struct NamedTarget {
     pub(super) id: SymbolFqdn,
-    pub(super) facet: Option<SourceUnitSpan>,
+    pub(super) contribution: Option<SourceUnitSpan>,
     pub(super) revision: Revision,
 }
 
@@ -38,7 +38,7 @@ impl AdjacencyWalk<'_> {
                     &callee,
                     target.id,
                     occurrences,
-                    (target.facet, Some(target.revision)),
+                    (target.contribution, Some(target.revision)),
                 );
             } else {
                 calls.complete = false;
@@ -182,7 +182,7 @@ impl AdjacencyWalk<'_> {
             }
             named.push(Some(NamedTarget {
                 id: declaration.id,
-                facet: declaration.target_facet,
+                contribution: declaration.target_source,
                 revision: declaration.revision,
             }));
         }
@@ -272,7 +272,7 @@ impl AdjacencyWalk<'_> {
                 .ok_or_else(coverage_failure)?;
             named.push(Some(NamedTarget {
                 id: identity.clone(),
-                facet: Some(target.target_facet.clone()),
+                contribution: Some(target.target_source.clone()),
                 revision: target.revision.clone(),
             }));
             match incumbent {

@@ -69,7 +69,7 @@ impl PackagePublication {
             }
             if !valid_target_evidence(
                 &edge.to,
-                edge.target_facet.as_ref(),
+                edge.target_source.as_ref(),
                 edge.target_revision.as_ref(),
             ) {
                 return Err(FactViolation::Target.error("edges.target"));
@@ -94,7 +94,7 @@ impl PackagePublication {
             }
             if !valid_target_evidence(
                 &occurrence.symbol,
-                occurrence.target_facet.as_ref(),
+                occurrence.target_source.as_ref(),
                 occurrence.target_revision.as_ref(),
             ) {
                 return Err(FactViolation::Target.error("occurrences.target"));
@@ -133,7 +133,7 @@ impl PackageOccurrence {
             &self.symbol,
             &self.producer,
             &self.target_revision,
-            &self.target_facet,
+            &self.target_source,
         )
             .cmp(&(
                 &other.unit,
@@ -141,7 +141,7 @@ impl PackageOccurrence {
                 &other.symbol,
                 &other.producer,
                 &other.target_revision,
-                &other.target_facet,
+                &other.target_source,
             ))
     }
 }

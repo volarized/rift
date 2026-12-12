@@ -435,7 +435,7 @@ impl<'source> Index<'source> {
             }
             match target {
                 // A member assigned through `this` names the declaration an ancestor
-                // makes when one resolves (D46); otherwise it is the class's own facet.
+                // makes when one resolves (D46); otherwise it is the class's own contribution.
                 Some(target)
                     if target.symbol.syntax_element_kind
                         == Some(EcmaScriptNodeKind::AssignmentExpression.as_str()) =>
@@ -524,7 +524,7 @@ impl<'source> Index<'source> {
                 continue;
             }
             // A function or an object literal written in place through `this` declares
-            // another facet of the member (D38): the call still targets the member. Writes
+            // another contribution of the member (D38): the call still targets the member. Writes
             // through other receivers keep the refusal.
             if property == member
                 && receiver.trim() == EcmaScriptKeyword::This.as_str()
@@ -910,7 +910,7 @@ impl<'source> File<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let mut found: Option<Target<'source>> = None;
-        // A member assigned through `this` is another facet of a declared member (D38); it
+        // A member assigned through `this` is another contribution of a declared member (D38); it
         // stands for the member only when nothing declares it.
         let mut assigned: Option<Target<'source>> = None;
         for symbol in self.named(name) {

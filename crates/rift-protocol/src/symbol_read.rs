@@ -130,7 +130,7 @@ pub struct ExactSymbolParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<Registry>,
     /// Requested projections. Omitted requests none. A declaration's source is read by
-    /// `facets` with `fqdn`.
+    /// its source address.
     #[serde(default, skip_serializing_if = "SymbolInclude::is_empty")]
     pub include: SymbolInclude,
     /// The revision to read. A git revision reads that commit of a project, a tree
@@ -413,10 +413,10 @@ fn default_page() -> u64 {
     crate::read::PAGE_DEFAULT
 }
 
-/// One facet of a logical symbol, at the answer's revision.
+/// One contribution of a logical symbol, at the answer's revision.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct SymbolFacet {
+pub struct SymbolContribution {
     /// Contextual owner and source kind of this declaration's source.
     pub origin: SymbolOrigin,
     /// Repository-relative path. Exactly one of `path` and `unit` is present.
@@ -438,8 +438,8 @@ pub struct SymbolFacet {
     pub documentation_indices: Vec<u64>,
 }
 
-impl SymbolFacet {
-    /// The facet's unit and byte range, at the answer's revision.
+impl SymbolContribution {
+    /// The contribution's unit and byte range, at the answer's revision.
     #[must_use]
     pub fn span(&self) -> Option<crate::read::SourceUnitSpan> {
         let unit = match (&self.path, &self.unit) {
@@ -562,7 +562,7 @@ pub enum ExactSymbolResult {
         revision: Revision,
         /// Declaration bindings in deterministic source order.
         #[schemars(length(max = PAGE_LIMIT_MAX))]
-        declarations: Vec<SymbolFacet>,
+        declarations: Vec<SymbolContribution>,
         /// The requested page and complete declaration count.
         pagination: crate::read::Pagination,
         /// Requested timeline for the logical symbol.

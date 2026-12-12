@@ -20,18 +20,30 @@ from urllib.parse import quote
 import psutil
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from rift_dev.check_corpus import CONTRIBUTION_PAGES_MAX
+from rift_dev.check_corpus import Corpus as CorpusChecks
 from rift_dev.commands import REPOSITORY, Command, Process
+from rift_dev.corpus_assertions import number, syntax_elements
 from rift_dev.corpus_cache import Pin, git, pins
 from rift_dev.log_records import Line, lines
 from rift_dev.machine import machine
 from rift_dev.perf.stages import parse_stages, render_table, stage_table
+from rift_dev.query import (
+    QUERY_MAX_RESULTS,
+    bindings,
+    iri,
+    literal,
+    project_source_unit,
+)
 from rift_dev.rift_test_client import (
     Client,
+    JsonObject,
     Server,
     ToolFailure,
     array_value,
     object_value,
     only_symbol,
+    require,
     string_value,
 )
 
@@ -207,37 +219,165 @@ def declaration(corpus: Corpus, step: int) -> tuple[str, bytes, str]:
     return marker, body.encode(), prefix + marker
 
 
+async def read_edit_syntax(
+    client: Client,
+    symbol: str,
+    revision: str,
+    path: str,
+    content: bytes,
+    start: int,
+    end: int,
+) -> dict[str, int]:
+    """Acquire the complete edited contribution at the source read's revision."""
+    arguments: JsonObject = {
+        "query": f"SELECT (<{symbol}> AS ?symbol) ?index ?kind ?language ?source ?unit ?start ?end ?parent {{ "
+        f"?element a :SyntaxElement; :of <{symbol}>; :index ?index; :kind ?kind; "
+        ":language ?language; :source ?source; :range [ :unit ?unit; :start ?start; :end ?end ] "
+        "OPTIONAL { ?element :parent ?parent_element . ?parent_element :index ?parent } } "
+        "ORDER BY ?unit ?start ?index",
+        "revision": revision,
+        "max_results": QUERY_MAX_RESULTS,
+    }
+    selection = None
+    parents: dict[int, int | None] = {}
+    for page in range(1, CONTRIBUTION_PAGES_MAX + 1):
+        arguments["page"] = page
+        answer = await client.call("search", arguments)
+        require(not answer.get("warnings"), "edited syntax requires complete coverage")
+        require(answer.get("revision") == revision, "edited syntax changed revision")
+        pagination = object_value(answer.get("pagination"), "syntax pagination")
+        pages = number(pagination.get("pages"), "syntax pages")
+        total = number(pagination.get("total"), "syntax total")
+        require(pagination.get("page") == page, "edited syntax changed page")
+        require(
+            pagination.get("max_results") == QUERY_MAX_RESULTS
+            and 1 <= page <= pages <= CONTRIBUTION_PAGES_MAX
+            and pages == (total + QUERY_MAX_RESULTS - 1) // QUERY_MAX_RESULTS,
+            "edited syntax exceeds page bound or changed selection",
+        )
+        require(selection in (None, (pages, total)), "edited syntax changed selection")
+        selection = (pages, total)
+        elements = syntax_elements(answer)
+        rows = bindings(answer)
+        require(
+            len(rows) == min(QUERY_MAX_RESULTS, total - (page - 1) * QUERY_MAX_RESULTS),
+            "edited syntax omitted page rows",
+        )
+        CorpusChecks.require_syntax_sources(elements, path, content, Path(path))
+        for row, element in zip(rows, elements, strict=True):
+            require(iri(row, "symbol") == symbol, "edited syntax changed symbol")
+            require(
+                element["unit"] == project_source_unit(path),
+                "edited syntax changed document",
+            )
+            span = object_value(element["range"], "syntax range")
+            require(
+                start <= span["start"] <= span["end"] <= end,
+                "edited syntax exceeds declaration scope",
+            )
+            require(bool(literal(row, "kind")), "edited syntax omitted kind")
+            require(
+                literal(row, "language")
+                == ("python" if path.endswith(".py") else "typescript"),
+                "edited syntax changed language",
+            )
+            index = number(element["index"], "syntax index")
+            require(index not in parents, "edited syntax repeated index")
+            parent = int(literal(row, "parent")) if "parent" in row else None
+            parents[index] = parent
+            if index == 0:
+                require(
+                    span == {"start": start, "end": end} and parent is None,
+                    "edited syntax changed declaration root",
+                )
+        if page == pages:
+            require(
+                len(parents) == total > 1 and set(parents) == set(range(total)),
+                "edited syntax omitted declaration elements",
+            )
+            require(
+                all(
+                    parent is not None and parent in parents and parent < index
+                    for index, parent in parents.items()
+                    if index
+                ),
+                "edited syntax omitted parent",
+            )
+            return {"syntax_pages": pages, "syntax_elements": total}
+    raise AssertionError("edited syntax exceeds page bound")
+
+
 async def read_edit(
-    client: Client, symbol: str, marker: str, step: int
+    client: Client,
+    symbol: str,
+    marker: str,
+    step: int,
+    *,
+    path: str,
+    content: bytes,
 ) -> dict[str, Any]:
     attempts: deque[str] = deque(maxlen=64)
     attempt_count = 0
     while True:
         try:
             result = only_symbol(
-                await client.call("facets", {"fqdn": symbol, "max_results": 10})
+                await client.call("symbols", {"fqdn": symbol, "max_results": 10})
             )
-            break
+            require(
+                not result.get("warnings"), "edited source requires complete coverage"
+            )
+            require(
+                object_value(result.get("symbol"), "edited symbol").get("fqdn")
+                == symbol,
+                "edited source changed symbol",
+            )
+            revision = string_value(result.get("revision"), "edited revision")
+            declarations = array_value(result["declarations"], "symbol declarations")
+            require(len(declarations) == 1, "edited source requires one declaration")
+            pagination = object_value(result.get("pagination"), "source pagination")
+            require(
+                pagination.get("page")
+                == pagination.get("pages")
+                == pagination.get("total")
+                == 1,
+                "edited source omitted declaration pages",
+            )
+            declaration = object_value(declarations[0], "declaration")
+            source = object_value(declaration.get("source"), "source")
+            span = object_value(source.get("span"), "source span")
+            require(
+                span.get("unit") == project_source_unit(path)
+                and declaration.get("path") == path
+                and span.get("range") == declaration.get("range"),
+                "edited source changed document or declaration scope",
+            )
+            extent = object_value(span.get("range"), "source range")
+            start = number(extent.get("start"), "source start")
+            end = number(extent.get("end"), "source end")
+            text = string_value(source.get("text"), "source text")
+            require(
+                0 <= start < end <= len(content)
+                and text.encode() == content[start:end]
+                and marker in text
+                and f"return {step}" in text,
+                f"source read missed {marker}: {result}",
+            )
+            syntax = await read_edit_syntax(
+                client, symbol, revision, path, content, start, end
+            )
+            return {
+                "revision": revision,
+                "warnings": result.get("warnings", []),
+                "attempts": list(attempts),
+                "retry_count": attempt_count,
+                **syntax,
+            }
         except ToolFailure as failure:
             attempts.append(failure.text)
             attempt_count += 1
             if failure.retry != "same_request":
                 raise
             await asyncio.sleep(0.01)
-    declarations = array_value(result["declarations"], "facets declarations")
-    sources = [
-        object_value(object_value(row, "declaration")["source"], "source")
-        for row in declarations
-    ]
-    texts = [string_value(source["text"], "source text") for source in sources]
-    if not any(marker in text and f"return {step}" in text for text in texts):
-        raise AssertionError(f"source read missed {marker}: {result}")
-    return {
-        "revision": result["revision"],
-        "warnings": result.get("warnings", []),
-        "attempts": list(attempts),
-        "retry_count": attempt_count,
-    }
 
 
 class EditRun:
@@ -312,7 +452,14 @@ class EditRun:
             lexical = tasks.create_task(
                 wait_lexical(self.server, marker, PATHS[options.corpus])
             )
-            result = await read_edit(client, symbol, marker, step)
+            result = await read_edit(
+                client,
+                symbol,
+                marker,
+                step,
+                path=PATHS[options.corpus],
+                content=original + body,
+            )
             read = time.perf_counter_ns()
         ended = time.perf_counter_ns()
         cpu_after = process.cpu_times()

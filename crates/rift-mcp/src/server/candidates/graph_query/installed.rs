@@ -22,8 +22,8 @@ pub(super) struct InstalledTarget {
     pub(super) symbol: Symbol,
     pub(super) revision: Revision,
     pub(super) unit: SourceUnitId,
-    pub(super) target_facet: SourceUnitSpan,
-    pub(super) multiple_facets: bool,
+    pub(super) target_source: SourceUnitSpan,
+    pub(super) multiple_contributions: bool,
     pub(super) source: Arc<String>,
     sources: Arc<Sources>,
     declarations: Vec<InstalledDeclaration>,
@@ -159,9 +159,9 @@ impl InstalledTarget {
             .find(|symbol| symbol.fqdn.as_ref() == Some(&selected.symbol))
             .ok_or_else(coverage_failure)?
             .clone();
-        let multiple_facets = publication.declarations.iter().any(|facet| {
-            facet.symbol == selected.symbol
-                && (facet.unit != selected.unit || facet.range != selected.range)
+        let multiple_contributions = publication.declarations.iter().any(|contribution| {
+            contribution.symbol == selected.symbol
+                && (contribution.unit != selected.unit || contribution.range != selected.range)
         });
         let declarations = publication
             .declarations
@@ -177,11 +177,11 @@ impl InstalledTarget {
             symbol,
             revision: publication.revision.clone(),
             unit: selected.unit.clone(),
-            target_facet: SourceUnitSpan {
+            target_source: SourceUnitSpan {
                 unit: selected.unit.clone(),
                 range: selected.range.clone(),
             },
-            multiple_facets,
+            multiple_contributions,
             source,
             sources: Arc::clone(&captured.sources),
             declarations,
@@ -242,7 +242,7 @@ impl InstalledTarget {
                     id,
                     &revision,
                     &SyntaxElement {
-                        facet: Some(SourceUnitSpan {
+                        contribution: Some(SourceUnitSpan {
                             unit: self.unit.clone(),
                             range: range.clone(),
                         }),
