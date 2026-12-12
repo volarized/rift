@@ -153,6 +153,23 @@ impl OccurrencePublication {
         &self.records
     }
 
+    /// Validates the captured context and publication evidence before serving this publication.
+    ///
+    /// # Errors
+    /// Refuses a different context or publication, including for empty results.
+    pub fn accept_publication(
+        &self,
+        context: &LocalContext,
+        evidence: &PublicationEvidence,
+    ) -> Result<(), SymbolUnavailableReason> {
+        if &self.context != context {
+            return Err(SymbolUnavailableReason::Selection);
+        }
+        self.evidence
+            .accept(evidence)
+            .map_err(|_| SymbolUnavailableReason::InsufficientCoverage)
+    }
+
     /// Encodes this exact storage format. No earlier format is accepted by the reader.
     ///
     /// # Errors
@@ -212,12 +229,7 @@ impl OccurrencePublication {
         if !page_valid {
             return Err(SymbolUnavailableReason::ResultBound);
         }
-        if &self.context != context {
-            return Err(SymbolUnavailableReason::Selection);
-        }
-        self.evidence
-            .accept(evidence)
-            .map_err(|_| SymbolUnavailableReason::InsufficientCoverage)?;
+        self.accept_publication(context, evidence)?;
         self.accept_coverage(&request.providers)?;
         let catalog = catalog
             .clone()

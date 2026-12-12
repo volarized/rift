@@ -1159,5 +1159,38 @@ fn admitted_occurrences_read_original_records_through_selected_index_candidates(
             .occurrence_read(&restored, &context, &request, true)?
             .is_ok()
     );
+    assert!(matches!(
+        service.published_occurrences(&request, true)?,
+        Err(SymbolUnavailableReason::InsufficientCoverage)
+    ));
+    assert!(matches!(
+        changed.with_occurrence_publication(context.clone(), restored.clone()),
+        Err(SymbolUnavailableReason::InsufficientCoverage)
+    ));
+    let service = service
+        .with_occurrence_publication(context, restored)
+        .map_err(|error| format!("{error:?}"))?;
+    let published = service
+        .published_occurrences(&request, true)?
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(
+        published.candidates[0].records,
+        answer.candidates[0].records
+    );
+    assert_eq!(
+        published.candidates[0].portable,
+        answer.candidates[0].portable
+    );
+    assert!(matches!(
+        service.published_occurrences(&request, false)?,
+        Err(SymbolUnavailableReason::IndexPreparing)
+    ));
+    let replaced_context = service.with_dependency_context(std::sync::Arc::new(
+        rift_dependency::DependencyContext::default(),
+    ));
+    assert!(matches!(
+        replaced_context.published_occurrences(&request, true)?,
+        Err(SymbolUnavailableReason::InsufficientCoverage)
+    ));
     Ok(())
 }
