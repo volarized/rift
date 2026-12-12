@@ -3402,7 +3402,7 @@ struct SymbolDeclarations {
     canonical: BTreeMap<SymbolFqdn, Vec<(ProjectPath, usize)>>,
     contribution_order: BTreeMap<SymbolFqdn, Vec<usize>>,
     provider: BTreeMap<String, Vec<(ProjectPath, usize)>>,
-    objects: BTreeMap<SymbolFqdn, usize>,
+    objects: BTreeMap<SymbolFqdn, Option<usize>>,
     assembled: BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>>,
     facts: BTreeMap<(ProjectPath, usize), rift_protocol::symbol_read::SymbolContribution>,
     addresses: BTreeMap<(ProjectPath, usize), SymbolFqdn>,
@@ -3430,6 +3430,17 @@ impl SymbolDeclarations {
         let segment = language.identity_segment();
         !self.incomplete_languages.contains(&segment)
             && !self.incomplete_packages.contains_key(&segment)
+    }
+
+    fn semantic_language_complete(&self, language: &Language) -> bool {
+        !self
+            .incomplete_languages
+            .iter()
+            .chain(self.incomplete_packages.keys())
+            .any(|segment| match Language::from_identity_segment(segment) {
+                Ok(incomplete) => incomplete.name == language.name,
+                Err(_) => true,
+            })
     }
 
     /// Whether exact absence of `identity` is decidable: its language has no file of
@@ -3471,11 +3482,18 @@ impl SymbolDeclarations {
 
     fn object_positions<'a>(
         identities: impl Iterator<Item = Option<&'a SymbolFqdn>>,
-    ) -> BTreeMap<SymbolFqdn, usize> {
-        identities
-            .enumerate()
-            .filter_map(|(position, identity)| Some((identity?.clone(), position)))
-            .collect()
+    ) -> BTreeMap<SymbolFqdn, Option<usize>> {
+        let mut positions = BTreeMap::new();
+        for (position, identity) in identities.enumerate() {
+            let Some(identity) = identity else {
+                continue;
+            };
+            positions
+                .entry(identity.clone())
+                .and_modify(|held| *held = None)
+                .or_insert(Some(position));
+        }
+        positions
     }
 }
 
@@ -5599,7 +5617,7 @@ impl WorkspaceIndex {
     /// [`HeldRecordObject::Unknown`], and the caller assembles it as before.
     fn held_record_object<'a>(
         &self,
-        objects: &BTreeMap<SymbolFqdn, usize>,
+        objects: &BTreeMap<SymbolFqdn, Option<usize>>,
         assembled: &'a BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>>,
         provider: &str,
     ) -> HeldRecordObject<'a> {
@@ -5617,7 +5635,7 @@ impl WorkspaceIndex {
                 HeldRecordObject::Unknown
             };
         };
-        if objects.get(identity) != Some(&position) {
+        if objects.get(identity).copied().flatten() != Some(position) {
             return HeldRecordObject::Unknown;
         }
         match assembled.get(identity) {
@@ -5633,7 +5651,7 @@ impl WorkspaceIndex {
         &self,
         matched: SymbolMatch<'_>,
         provider: &str,
-        objects: &BTreeMap<SymbolFqdn, usize>,
+        objects: &BTreeMap<SymbolFqdn, Option<usize>>,
         assembled: &'a BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>>,
     ) -> Result<Option<Cow<'a, ReadableSymbol>>, RiftError> {
         Ok(
@@ -5982,6 +6000,12 @@ impl WorkspaceIndex {
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
             .as_ref()
             .map_err(Clone::clone)?;
+        if declarations.objects.get(identity) == Some(&None) {
+            return errors::server::read_unavailable()
+                .operation("symbols")
+                .detail("independent candidates require source and complete binding selection")
+                .fail();
+        }
         declarations
             .assembled
             .get(identity)
@@ -6209,16 +6233,17 @@ impl WorkspaceIndex {
     /// graph's references and edges are read once for all of them.
     fn assembled_objects(
         &self,
-        objects: &BTreeMap<SymbolFqdn, usize>,
+        objects: &BTreeMap<SymbolFqdn, Option<usize>>,
     ) -> BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>> {
         let sources = self.semantics.assembly_sources();
         objects
             .iter()
-            .map(|(identity, position)| {
+            .filter_map(|(identity, position)| {
+                let position = (*position)?;
                 let object = self
                     .semantics
                     .graph()
-                    .record_at(*position)
+                    .record_at(position)
                     .and_then(|record| self.semantics.assembled_record_from(&sources, &record))
                     .and_then(ReadableSymbol::new)
                     .ok_or_else(|| {
@@ -6228,7 +6253,7 @@ impl WorkspaceIndex {
                             })
                             .error()
                     });
-                (identity.clone(), object)
+                Some((identity.clone(), object))
             })
             .collect()
     }
@@ -6258,20 +6283,9 @@ impl WorkspaceIndex {
         }
     }
 
-    fn build_symbol_declarations(&self) -> Result<SymbolDeclarations, RiftError> {
-        let graph = self.semantics.graph();
-        let mut declarations = SymbolDeclarations {
-            objects: SymbolDeclarations::object_positions((0..graph.record_count()).map(
-                |position| {
-                    graph
-                        .record_state(position)
-                        .and_then(|(_, identity)| identity)
-                },
-            )),
-            ..SymbolDeclarations::default()
-        };
+    fn symbol_coverage(&self) -> SymbolDeclarations {
+        let mut declarations = SymbolDeclarations::default();
         self.record_unidentified(&mut declarations);
-        declarations.assembled = self.assembled_objects(&declarations.objects);
         for file in self.files() {
             if !file.syntax().left_out_symbols().is_empty() {
                 let unit = rift_core::SourceUnitId::for_project(file.path()).ok();
@@ -6280,6 +6294,21 @@ impl WorkspaceIndex {
                     unit.as_ref().and_then(|unit| self.semantics.crate_of(unit)),
                 );
             }
+        }
+        declarations
+    }
+
+    fn build_symbol_declarations(&self) -> Result<SymbolDeclarations, RiftError> {
+        let graph = self.semantics.graph();
+        let mut declarations = self.symbol_coverage();
+        declarations.objects =
+            SymbolDeclarations::object_positions((0..graph.record_count()).map(|position| {
+                graph
+                    .record_state(position)
+                    .and_then(|(_, identity)| identity)
+            }));
+        declarations.assembled = self.assembled_objects(&declarations.objects);
+        for file in self.files() {
             let starts = rift_core::line::line_starts(file.source());
             for index in 0..file.syntax().symbols().len() {
                 let Some(matched) = self.declaration_match(file.path(), index) else {
@@ -17417,7 +17446,14 @@ mod tests {
             records.iter().map(rift_core::SymbolRecord::identity),
         );
         assert_eq!(objects.len(), 1);
-        assert_eq!(objects.get(&identity), Some(&1));
+        assert_eq!(objects.get(&identity), Some(&Some(1)));
+        let duplicates =
+            SymbolDeclarations::object_positions([Some(&identity), Some(&identity)].into_iter());
+        assert_eq!(
+            duplicates.get(&identity),
+            Some(&None),
+            "an address cannot select one independent candidate"
+        );
     }
 
     #[test]

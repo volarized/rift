@@ -6,6 +6,7 @@ use super::{
     WorkspaceIndex, WorkspaceIndexLimits, WorkspaceSemantics, errors, symbol_rank,
 };
 
+mod candidates;
 mod retained_size;
 
 #[cfg(test)]
@@ -294,6 +295,12 @@ impl WorkspaceSymbolView {
         &self,
         identity: &SymbolFqdn,
     ) -> Result<Option<ReadableSymbol>, RiftError> {
+        if self.declarations.objects.get(identity) == Some(&None) {
+            return errors::server::read_unavailable()
+                .operation("symbols")
+                .detail("independent candidates require source and complete binding selection")
+                .fail();
+        }
         self.declarations
             .assembled
             .get(identity)
@@ -313,8 +320,8 @@ impl WorkspaceSymbolView {
 
     /// Whether the captured object inventory covers all sources selected for indexing.
     #[must_use]
-    pub const fn objects_complete(&self) -> bool {
-        self.identity_complete
+    pub fn objects_complete(&self) -> bool {
+        self.identity_complete && self.declarations.objects.values().all(Option::is_some)
     }
 
     /// Iterates captured objects with a declaration whose canonical identity is unestablished.

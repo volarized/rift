@@ -478,6 +478,19 @@ fn address_pattern(namespace: SourceNamespace) -> String {
     )
 }
 
+impl get_size2::GetSize for SourceAddress {
+    fn get_heap_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (selectors, tracker) = self.selectors.get_heap_size_with_tracker(tracker);
+        let target = match &self.target {
+            SourceTarget::Path(value) | SourceTarget::Key(value) | SourceTarget::Url(value) => {
+                value
+            }
+        };
+        let (target, tracker) = target.get_heap_size_with_tracker(tracker);
+        (selectors.saturating_add(target), tracker)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,6 +13,53 @@ use rift_index::{WorkspaceIndex, WorkspaceSymbolView};
 use super::ReadService;
 
 impl ReadService {
+    /// Reads independent symbol candidates from the selected immutable publication.
+    ///
+    /// Full bindings and sources select contributions before grouping, bounds and paging.
+    /// Locator metadata remains in the index when a response exceeds its bound.
+    ///
+    /// # Errors
+    /// Returns the captured provider failure when source metadata cannot be assembled.
+    pub fn symbol_candidates(
+        &self,
+        request: &rift_protocol::symbol_read::SymbolCandidatesParams,
+        ready: bool,
+    ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
+        use rift_protocol::symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason};
+        if !ready {
+            return Ok(SymbolCandidatesResult::unavailable(
+                request,
+                SymbolUnavailableReason::IndexPreparing,
+            ));
+        }
+        self.accept_revision(request.revision.as_ref())?;
+        let mut catalog = match self.index.symbol_candidates(&request.fqdn) {
+            Ok(catalog) => catalog,
+            Err(error) if error.slug() == errors::server::read_unavailable::SLUG => {
+                return Ok(SymbolCandidatesResult::unavailable(
+                    request,
+                    SymbolUnavailableReason::InsufficientCoverage,
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        if let rift_protocol::revision::RevisionPoint::Commit(commit) =
+            self.served_revision()?.point()
+        {
+            catalog = match catalog.at_local_revision(commit) {
+                Ok(catalog) => catalog,
+                Err(error) if error.slug() == errors::server::read_unavailable::SLUG => {
+                    return Ok(SymbolCandidatesResult::unavailable(
+                        request,
+                        SymbolUnavailableReason::Selection,
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+        }
+        Ok(catalog.read(request))
+    }
+
     /// Reads one project symbol by its canonical identity at the revision this service
     /// serves.
     ///

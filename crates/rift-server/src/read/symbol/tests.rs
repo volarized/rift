@@ -896,3 +896,143 @@ fn a_rust_miss_in_a_package_whose_inferred_library_root_is_ignored_stays_unavail
     );
     Ok(())
 }
+
+#[test]
+fn candidates_group_typescript_overloads_and_keep_source_metadata() -> TestResult {
+    use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "/** Text. */\nexport function open(value: string): string;\n/** Number. */\nexport function open(value: number): string;\nexport function open(value: unknown): string { return String(value); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let mut request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+        "fqdn":"rift://symbol/typescript/index#open", "include":["signatures","documentation"]
+    }))?;
+    let SymbolCandidatesResult::Candidates {
+        candidates,
+        pagination,
+        ..
+    } = service.symbol_candidates(&request, true)?
+    else {
+        return Err("established overload candidate".into());
+    };
+    assert_eq!(pagination.total, 1);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].sources.len(), 3);
+    assert!(
+        candidates[0]
+            .sources
+            .iter()
+            .all(|source| !source.signatures.is_empty())
+    );
+    assert_eq!(
+        candidates[0]
+            .sources
+            .iter()
+            .map(|source| source.documentation.len())
+            .sum::<usize>(),
+        2
+    );
+    request.source = Some(candidates[0].sources[0].uri.clone());
+    let SymbolCandidatesResult::Candidates {
+        candidates: selected,
+        ..
+    } = service.symbol_candidates(&request, true)?
+    else {
+        return Err("source-selected overload candidate".into());
+    };
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].sources, vec![candidates[0].sources[0].clone()]);
+    Ok(())
+}
+
+#[test]
+fn candidates_keep_extensionless_addresses_independent_and_distinguish_absence() -> TestResult {
+    use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function open() {}\n",
+    )?;
+    std::fs::write(
+        directory.path().join("index.tsx"),
+        "export function open() { return <div/>; }\n",
+    )?;
+    let service = build(directory.path())?;
+    let mut request: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/typescript/index#open"}))?;
+    let SymbolCandidatesResult::Candidates { candidates, .. } =
+        service.symbol_candidates(&request, true)?
+    else {
+        return Err("independent candidates".into());
+    };
+    assert_eq!(candidates.len(), 2);
+    assert_ne!(candidates[0].sources[0].uri, candidates[1].sources[0].uri);
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate.sources[0].language.identity_segment())
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from(["typescript".to_owned(), "typescript:tsx".to_owned()])
+    );
+    request.fqdn =
+        rift_protocol::identity::SymbolAddress::parse("rift://symbol/typescript/index#absent")?;
+    assert!(
+        matches!(service.symbol_candidates(&request,true)?,SymbolCandidatesResult::Candidates {candidates,..} if candidates.is_empty())
+    );
+    assert!(matches!(
+        service.symbol_candidates(&request, false)?,
+        SymbolCandidatesResult::Unavailable {
+            reason: SymbolUnavailableReason::IndexPreparing,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn candidates_merge_interfaces_with_functions_but_keep_aliases_independent() -> TestResult {
+    use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export interface open { value: string }\nexport function open() {}\nexport type other = number;\nexport function other() {}\n",
+    )?;
+    let service = build(directory.path())?;
+    for (name, expected) in [("open", 1), ("other", 2)] {
+        let request: SymbolCandidatesParams = serde_json::from_value(
+            serde_json::json!({"fqdn":format!("rift://symbol/typescript/index#{name}")}),
+        )?;
+        let SymbolCandidatesResult::Candidates { candidates, .. } =
+            service.symbol_candidates(&request, true)?
+        else {
+            return Err("established TypeScript candidates".into());
+        };
+        assert_eq!(candidates.len(), expected, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn candidates_merge_typescript_namespaces_and_keep_independent_values() -> TestResult {
+    use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export class Parser {}\nexport namespace Parser { export const value = 1; }\nexport enum Mode { One }\nexport namespace Mode { export const value = 1; }\nexport type Same = number;\nexport const Same = 1;\n",
+    )?;
+    let service = build(directory.path())?;
+    for (name, expected) in [("Parser", 1), ("Mode", 1), ("Same", 2)] {
+        let request: SymbolCandidatesParams = serde_json::from_value(
+            serde_json::json!({"fqdn":format!("rift://symbol/typescript/index#{name}")}),
+        )?;
+        let SymbolCandidatesResult::Candidates { candidates, .. } =
+            service.symbol_candidates(&request, true)?
+        else {
+            return Err("TypeScript candidates".into());
+        };
+        assert_eq!(candidates.len(), expected, "{name}");
+    }
+    Ok(())
+}

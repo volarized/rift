@@ -652,6 +652,8 @@ struct ContributionMaterial {
     origin: ContributionOrigin,
     source: Option<DeclarationBinding>,
     identity_anchor: Option<SymbolFqdn>,
+    candidate_binding: Option<Arc<rift_protocol::symbol_read::SymbolBinding>>,
+    source_address: Option<Arc<rift_protocol::identity::SourceAddress>>,
     equivalence: Vec<EquivalenceEvidence>,
     references: Vec<SemanticReference>,
     edges: Vec<ContributionEdge>,
@@ -665,6 +667,8 @@ impl PartialEq for ContributionMaterial {
             && self.origin == other.origin
             && self.source == other.source
             && self.identity_anchor == other.identity_anchor
+            && self.candidate_binding == other.candidate_binding
+            && self.source_address == other.source_address
             && self.equivalence == other.equivalence
             && self.references == other.references
             && self.edges == other.edges
@@ -763,6 +767,18 @@ impl Contribution {
         self.material.identity_anchor.as_ref()
     }
 
+    /// Exact provider-established source address, including a fileless origin when known.
+    #[must_use]
+    pub fn source_address(&self) -> Option<&rift_protocol::identity::SourceAddress> {
+        self.material.source_address.as_deref()
+    }
+
+    /// Complete resolver facts distinguishing contributions that can share source bytes.
+    #[must_use]
+    pub fn candidate_binding(&self) -> Option<&rift_protocol::symbol_read::SymbolBinding> {
+        self.material.candidate_binding.as_deref()
+    }
+
     /// Returns association evidence.
     #[must_use]
     pub fn equivalence(&self) -> &[EquivalenceEvidence] {
@@ -811,6 +827,8 @@ impl ContributionBuilder {
                 origin,
                 source: None,
                 identity_anchor: None,
+                candidate_binding: None,
+                source_address: None,
                 equivalence: Vec::new(),
                 references: Vec::new(),
                 edges: Vec::new(),
@@ -831,6 +849,20 @@ impl ContributionBuilder {
     #[must_use]
     pub fn identity_anchor(mut self, identity: SymbolFqdn) -> Self {
         self.material.identity_anchor = Some(identity);
+        self
+    }
+
+    /// Retains an exact source address established by the provider's context.
+    #[must_use]
+    pub fn source_address(mut self, address: rift_protocol::identity::SourceAddress) -> Self {
+        self.material.source_address = Some(Arc::new(address));
+        self
+    }
+
+    /// Sets the complete resolver binding established by this provider.
+    #[must_use]
+    pub fn candidate_binding(mut self, binding: rift_protocol::symbol_read::SymbolBinding) -> Self {
+        self.material.candidate_binding = (!binding.is_empty()).then(|| Arc::new(binding));
         self
     }
 
@@ -1052,6 +1084,7 @@ fn validate_contribution(
         validate_portable_facts(facts)?;
     }
     validate_source_and_origin(contribution)?;
+    validate_source_address(contribution)?;
     validate_evidence(contribution)?;
     if contribution.references.len() > CONTRIBUTION_FACTS_MAX
         || contribution.edges.len() > CONTRIBUTION_FACTS_MAX
@@ -1112,6 +1145,29 @@ fn validate_portable_facts(facts: &PortableSymbolFacts) -> Result<(), RiftError>
             .fail();
     }
     Ok(())
+}
+
+fn validate_source_address(contribution: &ContributionMaterial) -> Result<(), RiftError> {
+    use rift_protocol::identity::SourceTarget;
+    let Some(address) = contribution.source_address.as_deref() else {
+        return Ok(());
+    };
+    let matches = match (contribution.source.as_ref(), address.target()) {
+        (Some(source), SourceTarget::Path(path)) => {
+            source.unit().key().as_str() == path
+                && address.range().is_some_and(|range| {
+                    range.start == source.range().start() && range.end == source.range().end()
+                })
+        }
+        (None, SourceTarget::Key(_)) => true,
+        _ => false,
+    };
+    if matches {
+        return Ok(());
+    }
+    errors::core::contribution_invalid_source_range()
+        .field("source_address")
+        .fail()
 }
 
 fn validate_source_and_origin(contribution: &ContributionMaterial) -> Result<(), RiftError> {
@@ -2014,3 +2070,6 @@ mod fact_indices_tests {
         assert_eq!(calls.get(), 1);
     }
 }
+
+#[cfg(test)]
+mod candidate_tests;

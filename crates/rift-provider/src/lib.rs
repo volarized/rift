@@ -8,7 +8,8 @@ pub use adapter::{
     AdapterError, AdapterPublication, AdapterViolation, ProviderInputMode, PublicationCoverage,
 };
 pub use assembly::{
-    AssembledSymbol, AssemblySources, PresentationDisagreement, PresentationField, SymbolAssembler,
+    AssembledSymbol, AssemblySources, CandidateContribution, PresentationDisagreement,
+    PresentationField, SymbolAssembler, SymbolCandidateCatalog, SymbolCandidateIdentity,
 };
 pub use fact::{DirectFactAdapter, DirectFactError, DirectFactInput, DirectFactViolation};
 

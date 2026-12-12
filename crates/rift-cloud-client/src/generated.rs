@@ -3309,6 +3309,10 @@ pub enum SymbolUnavailableReason {
     ViewExpired,
     /// The captured view belongs to another workspace or scope mapping.
     ViewContext,
+    /// The selected candidate set or projected response exceeds its advertised bound.
+    ResultBound,
+    /// Source and complete binding selectors do not establish one applicable selection.
+    Selection,
 }
 impl core::fmt::Display for SymbolUnavailableReason {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -3320,6 +3324,8 @@ impl core::fmt::Display for SymbolUnavailableReason {
             Self::InsufficientCoverage => write!(f, "insufficient_coverage"),
             Self::ViewExpired => write!(f, "view_expired"),
             Self::ViewContext => write!(f, "view_context"),
+            Self::ResultBound => write!(f, "result_bound"),
+            Self::Selection => write!(f, "selection"),
         }
     }
 }
@@ -3337,6 +3343,8 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
             "insufficient_coverage" => Ok(SymbolUnavailableReason::InsufficientCoverage),
             "view_expired" => Ok(SymbolUnavailableReason::ViewExpired),
             "view_context" => Ok(SymbolUnavailableReason::ViewContext),
+            "result_bound" => Ok(SymbolUnavailableReason::ResultBound),
+            "selection" => Ok(SymbolUnavailableReason::Selection),
             _ => {
                 Err(
                     serde::de::Error::unknown_variant(
@@ -3349,6 +3357,8 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
                             "insufficient_coverage",
                             "view_expired",
                             "view_context",
+                            "result_bound",
+                            "selection",
                         ],
                     ),
                 )
