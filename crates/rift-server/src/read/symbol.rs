@@ -25,6 +25,28 @@ impl ReadService {
         request: &rift_protocol::symbol_read::SymbolCandidatesParams,
         ready: bool,
     ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
+        self.read_symbol_candidates(request, ready, None)
+    }
+
+    /// Reads candidates with the local source context accepted by the owning router.
+    ///
+    /// # Errors
+    /// Returns the same provider and revision failures as [`Self::symbol_candidates`].
+    pub fn symbol_candidates_in_context(
+        &self,
+        request: &rift_protocol::symbol_read::SymbolCandidatesParams,
+        ready: bool,
+        context: &rift_protocol::context::LocalContext,
+    ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
+        self.read_symbol_candidates(request, ready, Some(context))
+    }
+
+    fn read_symbol_candidates(
+        &self,
+        request: &rift_protocol::symbol_read::SymbolCandidatesParams,
+        ready: bool,
+        context: Option<&rift_protocol::context::LocalContext>,
+    ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
         use rift_protocol::symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason};
         if !ready {
             return Ok(SymbolCandidatesResult::unavailable(
@@ -55,6 +77,26 @@ impl ReadService {
                     ));
                 }
                 Err(error) => return Err(error),
+            };
+        }
+        if let Some(context) = context {
+            if request.source.as_ref().is_some_and(|source| {
+                source.namespace() == rift_protocol::identity::SourceNamespace::Local
+                    && context.accept_source(source).is_err()
+            }) {
+                return Ok(SymbolCandidatesResult::unavailable(
+                    request,
+                    SymbolUnavailableReason::Selection,
+                ));
+            }
+            catalog = match catalog.in_local_context(context) {
+                Ok(catalog) => catalog,
+                Err(_) => {
+                    return Ok(SymbolCandidatesResult::unavailable(
+                        request,
+                        SymbolUnavailableReason::Selection,
+                    ));
+                }
             };
         }
         Ok(catalog.read(request))

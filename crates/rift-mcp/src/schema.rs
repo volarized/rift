@@ -73,15 +73,18 @@ const GLOBAL_EXAMPLE_SEARCH: &str = concat!(
     ":symbol ?symbol; :index ?index . ?symbol :fqdn ?id; :registry ?registry; :name ?name } } ORDER BY ?index LIMIT 5"
 );
 
-/// Replaces the examples of `search`, `symbols`, `edges`, `flows` with ones that read a package
+/// Replaces the examples of `search`, `edges`, `flows` with ones that read a package
 /// release, for a server whose `[search] default_scope` is `global`, and drops every other
 /// example that names a project: in nested input definitions and in output schemas too.
 ///
 /// The declared examples name a project's own symbols and files, which a server holding no
-/// project cannot answer. Every replacement reads a release the global index holds, so each
-/// example a caller lists is one the server answers.
+/// project cannot answer. Symbol candidates retain their public-address examples because
+/// their source selection is independent of the search default.
 pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
     for tool in tools.iter_mut() {
+        if tool.name == "symbols" {
+            continue;
+        }
         drop_local_examples(Arc::make_mut(&mut tool.input_schema));
         if let Some(output) = tool.output_schema.as_mut() {
             drop_local_examples(Arc::make_mut(output));
@@ -90,11 +93,6 @@ pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
     for tool in tools {
         let examples = match tool.name.as_ref() {
             "search" => json!([{ "query": GLOBAL_EXAMPLE_SEARCH }]),
-            "symbols" => json!([
-                { "fqdn": GLOBAL_EXAMPLE_SYMBOL },
-                { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
-                { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "include": ["history"] },
-            ]),
             "edges" => json!([
                 { "fqdn": GLOBAL_EXAMPLE_SYMBOL },
                 { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
@@ -144,6 +142,9 @@ fn names_a_project(example: &serde_json::Value) -> bool {
     example_addresses(example, &mut addresses);
     addresses.iter().any(|address| {
         if address.starts_with("rift://symbol/") {
+            if rift_protocol::identity::SymbolAddress::parse(address).is_ok() {
+                return false;
+            }
             address.contains("/@file/")
                 || !SymbolFqdn::parse(address).is_ok_and(|identity| {
                     matches!(
@@ -287,10 +288,17 @@ mod tests {
             let examples = served.input_schema["examples"]
                 .as_array()
                 .expect("every tool lists examples");
-            if !matches!(
-                served.name.as_ref(),
-                "search" | "symbols" | "edges" | "flows"
-            ) {
+            if served.name == "symbols" {
+                assert_eq!(served.input_schema, declared.input_schema);
+                assert_eq!(served.output_schema, declared.output_schema);
+                let schema = serde_json::Value::Object(served.input_schema.as_ref().clone());
+                let validator = jsonschema::validator_for(&schema).expect("candidate input schema");
+                for example in examples {
+                    assert!(validator.is_valid(example), "{example}");
+                }
+                continue;
+            }
+            if !matches!(served.name.as_ref(), "search" | "edges" | "flows") {
                 let kept = declared.input_schema["examples"]
                     .as_array()
                     .expect("every tool lists examples")
@@ -372,10 +380,8 @@ mod tests {
         }
     }
 
-    /// Under `[search] default_scope = "global"` no example of any tool names a local index,
-    /// at any depth of its input or output schema: every symbol address names a package or
-    /// runtime namespace and no `@file` module, every revision names a release, and no example
-    /// names a project path or source unit.
+    /// Global search, edge and flow examples name released sources at every schema depth.
+    /// Symbol candidate examples keep the declared source-selection contract.
     #[test]
     fn global_examples_name_package_or_runtime_namespaces_alone() {
         let declared = tool_listing();
@@ -399,10 +405,18 @@ mod tests {
             declared_lists > 0,
             "the declared schemas carry project examples"
         );
-        let mut served = declared;
+        let mut served = declared.clone();
         serve_global_examples(&mut served);
         let mut symbols = 0_usize;
         for tool in &served {
+            if tool.name == "symbols" {
+                let original = declared
+                    .iter()
+                    .find(|original| original.name == tool.name)
+                    .expect("declared candidate tool");
+                assert_eq!(tool_schemas(tool), tool_schemas(original));
+                continue;
+            }
             let schemas = tool_schemas(tool);
             let mut lists = Vec::new();
             for schema in &schemas {

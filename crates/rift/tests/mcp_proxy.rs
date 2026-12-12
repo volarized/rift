@@ -335,12 +335,24 @@ async fn repository_workspace_reads(
         "{search}"
     );
     let symbol_fqdn = workspace_client::captured_seed(client, name, "lib.rs").await?;
-    let syntax_elements = proxied_call(client, "symbols", &json!({"fqdn":symbol_fqdn}))
+    let request = workspace_client::symbol_source_request(&symbol_fqdn, "lib.rs")?;
+    let candidates = proxied_call(client, "symbols", &request)
         .await
-        .map_err(|error| format!("kinds: {error:?}"))?;
+        .map_err(|error| format!("candidates: {error:?}"))?;
+    assert_eq!(
+        candidates["candidates"]
+            .as_array()
+            .ok_or("candidate array")?
+            .len(),
+        1
+    );
+    let syntax = workspace_client::syntax_rows(client, &symbol_fqdn, None).await?;
     assert!(
-        position_source(&syntax_elements).is_some_and(|source| source.contains(name)),
-        "{syntax_elements}"
+        syntax
+            .iter()
+            .any(|row| workspace_client::query::literal(row, "source")
+                .is_ok_and(|source| source.contains(name))),
+        "{syntax:?}"
     );
     Ok(revision)
 }
@@ -536,12 +548,6 @@ fn repository_linked_workspaces(
 }
 
 /// Source at the requested position, inside a declaration or in the unit excerpt.
-fn position_source(answer: &serde_json::Value) -> Option<&str> {
-    answer["declarations"][0]["source"]["text"]
-        .as_str()
-        .or_else(|| answer["excerpt"]["text"].as_str())
-}
-
 /// All internal root routes share one elected process and retain separate workspace facts.
 #[tokio::test]
 async fn repository_foreground_routes_four_linked_workspaces_and_restarts_changed_settings()
@@ -1905,28 +1911,35 @@ async fn live_proxied_read_resolves_incoming_references() -> TestResult {
                 .filter(|id| id.ends_with("#total"))
         })
         .ok_or_else(|| format!("incoming references must reach total: {result}"))?;
-    let exact = proxied_call(&client, "symbols", &json!({"fqdn":caller})).await?;
-    let syntax_elements = proxied_call(
-        &client,
-        "symbols",
-        &json!({"fqdn":caller,"revision":exact["revision"]}),
-    )
-    .await?;
-    let declaration = &exact["declarations"][0];
-    assert_eq!(declaration["path"], "caller.rs");
-    let start = usize::try_from(
-        declaration["range"]["start"]
-            .as_u64()
-            .ok_or("caller start")?,
+    let request = workspace_client::symbol_source_request(caller, "caller.rs")?;
+    let exact = proxied_call(&client, "symbols", &request).await?;
+    let uri = rift_protocol::identity::SourceAddress::parse(
+        exact["candidates"][0]["sources"][0]["uri"]
+            .as_str()
+            .ok_or("caller source")?,
     )?;
-    let end = usize::try_from(declaration["range"]["end"].as_u64().ok_or("caller end")?)?;
+    assert_eq!(
+        uri.target(),
+        &rift_protocol::identity::SourceTarget::Path("caller.rs".into())
+    );
+    let range = uri.range().ok_or("caller range")?;
+    let start = usize::try_from(range.start)?;
+    let end = usize::try_from(range.end)?;
+    let resource = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(uri.to_string()))
+        .await?;
+    let source_text = resource
+        .contents
+        .first()
+        .and_then(|content| match content {
+            rmcp::model::ResourceContents::TextResourceContents { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .ok_or("caller source bytes")?;
     let original = harness::RUST_PROJECT_CALLER
         .get(start..end)
         .ok_or("original caller range")?;
-    assert_eq!(
-        syntax_elements["declarations"][0]["source"]["text"], original,
-        "{syntax_elements}"
-    );
+    assert_eq!(source_text, original, "{exact}");
     let workspace = within(
         "workspace map",
         client.read_resource(rmcp::model::ReadResourceRequestParams::new("rift://map")),
@@ -1989,15 +2002,24 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
         .get(start..end)
         .ok_or("original syntax element range")?;
     assert_eq!(query::literal(syntax_element, "source")?, source);
-    let exact = proxied_call(&client, "symbols", &json!({"fqdn":symbol})).await?;
-    assert_eq!(exact["symbol"]["fqdn"], symbol);
-    let syntax_elements = proxied_call(
-        &client,
-        "symbols",
-        &json!({"fqdn":symbol,"revision":exact["revision"]}),
-    )
-    .await?;
-    assert_eq!(syntax_elements["declarations"][0]["source"]["text"], source);
+    let candidate_request = workspace_client::symbol_source_request(symbol, "lib.rs")?;
+    let exact = proxied_call(&client, "symbols", &candidate_request).await?;
+    assert_eq!(exact["fqdn"], candidate_request["fqdn"]);
+    let uri = exact["candidates"][0]["sources"][0]["uri"]
+        .as_str()
+        .ok_or("candidate source address")?;
+    let resource = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(uri))
+        .await?;
+    let returned = resource
+        .contents
+        .first()
+        .and_then(|content| match content {
+            rmcp::model::ResourceContents::TextResourceContents { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .ok_or("source bytes")?;
+    assert_eq!(returned, source);
     let pinned = serde_json::to_value(query::result_page(&request, &original, 1)?)?;
     for removed in [false, true] {
         if removed {

@@ -173,19 +173,7 @@ mod tests;
 #[path = "resource_render_tests.rs"]
 mod resource_tests;
 
-impl Render for rift_protocol::mcp_symbol::SymbolResult {
-    fn log_warnings(&mut self) {
-        match self {
-            Self::Found(found) => {
-                record_warnings(&mut found.warnings);
-                record_documentation(&mut found.documentation);
-            }
-            Self::Missing { warnings, .. } | Self::Unavailable { warnings, .. } => {
-                record_warnings(warnings);
-            }
-        }
-    }
-
+impl Render for rift_protocol::symbol_read::SymbolCandidatesResult {
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         symbol::canonical(out, self)
     }
@@ -193,23 +181,14 @@ impl Render for rift_protocol::mcp_symbol::SymbolResult {
 
 impl Render for rift_protocol::mcp_symbol::SymbolsResult {
     fn log_warnings(&mut self) {
-        for symbol in &mut self.symbols {
-            symbol.log_warnings();
-        }
+        record_warnings(&mut self.warnings);
     }
-
-    /// Writes each requested symbol in request order, a blank line between two symbols, and
-    /// one closing note when some contribution lists fewer edges than it holds.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         for (index, symbol) in self.symbols.iter().enumerate() {
             if index > 0 {
                 out.blank_line()?;
             }
             symbol.render(out)?;
-        }
-        if self.symbols.iter().any(symbol::omits_edges) {
-            out.blank_line()?;
-            out.raw_line(0, symbol::EDGES_NOTE)?;
         }
         Ok(())
     }

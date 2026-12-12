@@ -901,6 +901,12 @@ fn symbols_and_edges_registry_is_a_known_enum() {
         .filter(|tool| matches!(tool.name.as_ref(), "symbols" | "edges"))
     {
         let schema = Value::Object(tool.input_schema.as_ref().clone());
+        if tool.name == "symbols" {
+            assert!(schema["properties"].get("registry").is_none());
+            assert!(schema["properties"].get("source").is_some());
+            assert!(schema["properties"].get("binding").is_some());
+            continue;
+        }
         let registry = dereference(&schema["properties"]["registry"], &schema);
         let variants = registry["anyOf"]
             .as_array()

@@ -29,6 +29,39 @@ pub(crate) type ServedWorkspace = (
     tokio::task::JoinHandle<()>,
 );
 
+/// Projects a discovered internal owner onto the public symbol address.
+pub(crate) fn symbol_request(id: &str) -> TestResult<Value> {
+    let id = rift_protocol::identity::SymbolFqdn::parse(id)?;
+    let fqdn = rift_analysis::PackageAnalyzer::symbol_address(
+        &id.namespace().with_registry(None)?,
+        &id.language(),
+        &id.path(),
+    )?;
+    Ok(json!({"fqdn":fqdn}))
+}
+
+/// Selects a captured source in the discovered project or profile.
+pub(crate) fn symbol_source_request(id: &str, path: &str) -> TestResult<Value> {
+    use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolNamespace};
+    let mut request = symbol_request(id)?;
+    let owner = rift_protocol::identity::SymbolFqdn::parse(id)?.namespace();
+    let (project, profile) = match owner {
+        SymbolNamespace::Local => ("local".into(), None),
+        SymbolNamespace::NamedLocal { name } => (name, None),
+        SymbolNamespace::ProfileLocal { name } => ("local".into(), Some(name)),
+        SymbolNamespace::NamedProfileLocal { project, name } => (project, Some(name)),
+        _ => return Err("a local source owner is required".into()),
+    };
+    let mut uri = SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.into()))
+        .selector("project", project)
+        .selector("worktree", "local");
+    if let Some(profile) = profile {
+        uri = uri.selector("profile", profile);
+    }
+    request["source"] = json!(uri.build()?);
+    Ok(request)
+}
+
 /// Builds one workspace of `files`, optionally with LSP configuration, and
 /// serves it to one client.
 pub(crate) async fn served_workspace(

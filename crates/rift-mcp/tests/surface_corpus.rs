@@ -19,23 +19,21 @@ pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
         ("symbols", json!({ "name": "beacon_one" })),
         ("search", json!({ "query": "beacon", "max_results": 1 })),
         ("search", json!({ "query": "beacon", "include": {} })),
-        // The fixture global API's collected package answers these: a package hit
-        // carries `unit` in place of `path`.
+        // Explicit metadata selection is preserved in each candidate source.
         (
             "symbols",
-            json!({ "name": "helper_beacon", "scope": "global" }),
+            json!({ "name": "beacon_one", "include":["signatures"] }),
         ),
-        // The fixture global API answers a package symbol's history with release edges.
+        // Requested signatures and documentation share the candidate source.
         (
             "symbols",
-            json!({ "name": "helper_beacon", "scope": "global", "include": ["history"] }),
+            json!({ "name": "beacon_one", "include":["signatures","documentation"] }),
         ),
         ("search", json!({ "query": "beacon", "scope": "all" })),
-        // The fixture's committed baseline serves the timeline: one
-        // `introduced` version from the walk's first commit.
+        // Documentation remains available independently of source bytes.
         (
             "symbols",
-            json!({ "name": "beacon_one", "include": ["history"] }),
+            json!({ "name": "beacon_one", "include":["documentation"] }),
         ),
         ("search", json!({ "query": "beacon" })),
         (
@@ -160,6 +158,10 @@ pub(crate) async fn prepared_corpus(
             object.remove("symbol_name");
             object.remove("symbol_path");
             object.insert("fqdn".to_owned(), json!(id));
+        }
+        if *tool == "symbols" {
+            let id = request["fqdn"].as_str().ok_or("observed internal symbol")?;
+            request["fqdn"] = crate::workspace_client::symbol_request(id)?["fqdn"].clone();
         }
         if *tool == "flows" {
             for (field, name, path) in [
@@ -492,7 +494,7 @@ version = \"0.1.0\"
 /// The workspace and global API used by the surface corpus.
 pub(crate) struct SurfaceFixture {
     workspace: tempfile::TempDir,
-    _global: GlobalFixture,
+    pub(crate) _global: GlobalFixture,
 }
 
 impl SurfaceFixture {

@@ -236,13 +236,9 @@ fn a_refused_resource_text_is_the_registered_failure_as_a_json_rpc_error() {
 
 #[test]
 fn a_definite_symbol_miss_has_text_and_a_typed_body() {
-    let id = "rift://symbol/local/~/rust/app/a/A";
-    let message = format!("Symbol {id} not found.");
-    let structured = serde_json::json!({
-        "symbol_not_found": {"fqdn": id, "message": message, "alternatives": []},
-        "revision": "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123",
-    });
-    let answer: rift_protocol::mcp_symbol::SymbolResult =
+    let id = "rift://symbol/rust/app/a#A";
+    let structured = serde_json::json!({"fqdn":id,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}});
+    let answer: rift_protocol::symbol_read::SymbolCandidatesResult =
         serde_json::from_value(structured.clone()).expect("a typed miss");
     let Ok(CallToolResponse::Complete(result)) = Json(answer).into_call_tool_result() else {
         panic!("a definite miss completes successfully");
@@ -250,5 +246,5 @@ fn a_definite_symbol_miss_has_text_and_a_typed_body() {
     assert_eq!(result.is_error, Some(false));
     assert_eq!(result.structured_content, Some(structured));
     let content = result.content[0].as_text().expect("a miss has text");
-    assert_eq!(content.text.lines().next(), Some(message.as_str()));
+    assert_eq!(content.text.lines().next(), Some(id));
 }

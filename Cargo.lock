@@ -4249,6 +4249,7 @@ dependencies = [
  "oxrdf",
  "regex",
  "reqwest",
+ "rift-analysis",
  "rift-core",
  "rift-error",
  "rift-history",

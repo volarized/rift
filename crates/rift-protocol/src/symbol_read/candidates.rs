@@ -125,6 +125,59 @@ pub struct SymbolCandidatesParams {
     pub page: u64,
 }
 
+impl SymbolCandidatesParams {
+    /// Whether this source agrees with every explicit source selector and optional range.
+    #[must_use]
+    pub fn accepts_source(&self, source: &SourceAddress) -> bool {
+        self.source_matches(source, false)
+    }
+
+    fn source_matches(&self, source: &SourceAddress, resolved_reference: bool) -> bool {
+        self.source.as_ref().is_none_or(|selected| {
+            selected.namespace() == source.namespace()
+                && selected.target() == source.target()
+                && [
+                    "project",
+                    "worktree",
+                    "submodule",
+                    "profile",
+                    "revision",
+                    "cached",
+                    "registry",
+                    "package",
+                    "artifact",
+                    "runtime",
+                    "host",
+                    "repository",
+                ]
+                .iter()
+                .all(|key| {
+                    selected.selector(key).is_none_or(|value| {
+                        source.selector(key) == Some(value)
+                            || (resolved_reference
+                                && *key == "revision"
+                                && selected.namespace() == crate::identity::SourceNamespace::Local
+                                && crate::revision::Revision::parse(&format!(
+                                    "rift://revision/git/{value}"
+                                ))
+                                .is_ok_and(|revision| {
+                                    matches!(
+                                        revision.point(),
+                                        crate::revision::RevisionPoint::Reference(_)
+                                    )
+                                })
+                                && source.selector(key).is_some_and(|commit| {
+                                    crate::revision::Revision::commit(commit).is_ok()
+                                }))
+                    })
+                })
+                && selected
+                    .range()
+                    .is_none_or(|range| source.range() == Some(range))
+        })
+    }
+}
+
 /// Logical fields of one independent candidate.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -197,6 +250,55 @@ pub enum SymbolCandidatesResult {
 }
 
 impl SymbolCandidatesResult {
+    /// Checks the selected address, complete binding, source metadata and candidate page.
+    #[must_use]
+    pub fn is_valid_for_request(&self, request: &SymbolCandidatesParams) -> bool {
+        match self {
+            Self::Unavailable { fqdn, .. } => fqdn == &request.fqdn,
+            Self::Candidates {
+                fqdn,
+                candidates,
+                pagination,
+            } => {
+                fqdn == &request.fqdn
+                    && request.page > 0
+                    && (1..=SYMBOL_MAX_RESULTS).contains(&request.max_results)
+                    && pagination
+                        == &Pagination::new(request.page, request.max_results, pagination.total)
+                    && u64::try_from(candidates.len()).ok()
+                        == Some(
+                            pagination
+                                .total
+                                .saturating_sub(
+                                    u64::try_from(pagination.offset()).unwrap_or(u64::MAX),
+                                )
+                                .min(request.max_results),
+                        )
+                    && candidates.iter().all(|candidate| {
+                        candidate.symbol.fqdn == request.fqdn
+                            && request.binding.as_ref().is_none_or(|binding| {
+                                candidate
+                                    .binding
+                                    .as_ref()
+                                    .unwrap_or(&SymbolBinding::default())
+                                    == binding
+                            })
+                            && !candidate.sources.is_empty()
+                            && candidate.sources.len() <= SYMBOL_SOURCES_MAX
+                            && candidate.sources.iter().all(|source| {
+                                request.source_matches(&source.uri, true)
+                                    && (request.include.contains(&SymbolSourceInclude::Signatures)
+                                        || source.signatures.is_empty())
+                                    && (request
+                                        .include
+                                        .contains(&SymbolSourceInclude::Documentation)
+                                        || source.documentation.is_empty())
+                            })
+                    })
+            }
+        }
+    }
+
     /// Builds an unavailable answer without presenting a failed selection as absence.
     #[must_use]
     pub fn unavailable(request: &SymbolCandidatesParams, reason: SymbolUnavailableReason) -> Self {

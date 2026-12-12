@@ -2278,12 +2278,11 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Submit))
     }
 
-    /// Reads one logical symbol by its canonical `fqdn`, or each symbol of a list of FQDNs, and
-    /// reports the selected `revision`. The answer holds one entry per FQDN, in request order.
-    /// `page` selects declarations at that revision. Documentation and declaration source are
-    /// selected by default. `include` adds sections and `exclude` removes them. A complete miss
-    /// returns no content. An unavailable selection returns its typed cause. Use `search` to
-    /// discover FQDNs and search to read syntax structure.
+    /// Reads independent candidates at each public `fqdn`, in request order. Full `binding`
+    /// and `source` selection precedes grouping, result bounds and candidate paging.
+    /// `include` requests source signatures or documentation, including fileless sources.
+    /// Empty candidates establish absence; unavailable selections report a typed reason.
+    /// Use source addresses with `resources/read` to read bytes.
     #[tool]
     async fn symbols(
         &self,
@@ -2302,7 +2301,7 @@ impl RiftMcp {
     /// Reads the known edges of one symbol by its canonical `fqdn`, or of each symbol of a list
     /// of FQDNs, and reports the `revision` each was read at. The answer holds one entry per
     /// FQDN in request order. Each edge names its `direction` (`in` or `out`), its `kind`, and the
-    /// symbol at its other end. Use `symbols` to read a symbol's declarations and `search` for
+    /// symbol at its other end. Use `symbols` to select candidates and sources and `search` for
     /// walks over several edges.
     #[tool]
     async fn edges(
@@ -4853,10 +4852,10 @@ const WORKSPACE_INSTRUCTIONS: &str = "Read the current workspace: `symbols` and 
      including while a tool refuses.";
 
 /// The `initialize` instructions of a server whose `[search] default_scope` is `global`: it
-/// reads the global index of package and runtime releases, not a workspace.
+/// selects global search examples while symbols continues to read the served workspace.
 const GLOBAL_INSTRUCTIONS: &str = "Read the global index of package and runtime releases: \
      search finds their declarations, naming releases with `:packages` in `SERVICE :search`; \
-     symbols reads one symbol at a release `revision`; resources/read reads a selected source address.";
+     symbols selects candidates in the served workspace; resources/read reads a selected source address.";
 
 /// The engine pool held across requests, replaced when accepted LSP configuration changes.
 ///
@@ -5849,7 +5848,7 @@ done
         let symbols = client
             .call_tool(
                 CallToolRequestParams::new("symbols")
-                    .with_arguments(arguments(&json!({"fqdn": beacon}))?),
+                    .with_arguments(arguments(&symbol_request(beacon)?)?),
             )
             .await?;
         assert_ne!(symbols.is_error, Some(true), "{symbols:?}");
@@ -5908,8 +5907,8 @@ done
         let client = ().serve(client_transport).await?;
         let beacon = "rift://symbol/local/~/rust/beacon";
         for (tool, parameters) in [
-            ("symbols", json!({"fqdn": beacon})),
-            ("symbols", json!({"fqdn": beacon})),
+            ("symbols", symbol_request(beacon)?),
+            ("symbols", symbol_request(beacon)?),
             ("flows", json!({"from": beacon, "to": beacon})),
         ] {
             let answer = client
@@ -7614,7 +7613,7 @@ done
         client
             .call_tool(
                 CallToolRequestParams::new("symbols")
-                    .with_arguments(arguments(&json!({"fqdn": id}))?),
+                    .with_arguments(arguments(&symbol_request(&id)?)?),
             )
             .await?;
         let refused = client
@@ -7747,7 +7746,7 @@ done
         let symbol = client
             .call_tool(
                 CallToolRequestParams::new("symbols")
-                    .with_arguments(arguments(&json!({"fqdn": id}))?),
+                    .with_arguments(arguments(&symbol_request(&id)?)?),
             )
             .await?;
         let structured = symbol
@@ -7755,20 +7754,33 @@ done
             .ok_or("symbols must return structured content")?;
         let structured = &structured["symbols"][0];
         assert!(structured.get("outcome").is_none());
-        assert_eq!(structured["symbol"]["name"], "beacon");
-        assert_eq!(structured["symbol"]["fqdn"], serde_json::to_value(&id)?);
-        let declarations = structured["declarations"]
+        assert_eq!(structured["candidates"][0]["symbol"]["name"], "beacon");
+        assert_eq!(structured["fqdn"], symbol_request(&id)?["fqdn"]);
+        let candidates = structured["candidates"]
             .as_array()
-            .ok_or("declaration array")?;
-        assert_eq!(declarations.len(), 1);
-        assert_eq!(declarations[0]["path"], "lib.rs");
-        assert_eq!(declarations[0]["source"]["text"], "pub fn beacon() {}");
+            .ok_or("candidate array")?;
+        assert_eq!(candidates.len(), 1);
+        let sources = candidates[0]["sources"]
+            .as_array()
+            .ok_or("candidate sources")?;
+        assert_eq!(sources.len(), 1);
+        let source_uri = rift_protocol::identity::SourceAddress::parse(
+            sources[0]["uri"].as_str().ok_or("source address")?,
+        )?;
         assert_eq!(
-            declarations[0]["range"],
-            json!({"start": 0, "end": "pub fn beacon() {}".len()})
+            source_uri.target(),
+            &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
         );
+        assert_eq!(
+            source_uri.range(),
+            Some(&rift_protocol::read::TextRange {
+                start: 0,
+                end: "pub fn beacon() {}".len() as u64
+            })
+        );
+        assert_eq!(source_uri.selector("project"), Some("local"));
+        assert_eq!(source_uri.selector("worktree"), Some("local"));
         assert!(structured.get("view").is_none());
-        assert!(structured["revision"].as_str().is_some());
 
         let search = client
             .call_tool(
@@ -7786,16 +7798,18 @@ done
             json!([{"symbol": {"type":"iri", "value":id}}])
         );
 
-        let source_uri = "rift://source?namespace=local&path=lib.rs#0-18";
+        let source_uri = source_uri.to_string();
         let source = client
-            .read_resource(rmcp::model::ReadResourceRequestParams::new(source_uri))
+            .read_resource(rmcp::model::ReadResourceRequestParams::new(
+                source_uri.clone(),
+            ))
             .await?;
         let [rmcp::model::ResourceContents::TextResourceContents { uri, text, .. }] =
             source.contents.as_slice()
         else {
             return Err("source bytes".into());
         };
-        assert_eq!(uri, source_uri);
+        assert_eq!(uri, &source_uri);
         assert_eq!(text, "pub fn beacon() {}");
         let syntax = client.call_tool(CallToolRequestParams::new("search").with_arguments(arguments(&json!({
             "query": format!("SELECT ?index ?kind ?source {{ ?element a :SyntaxElement; :of <{id}>; :index ?index; :kind ?kind; :source ?source }} ORDER BY ?index")
@@ -8134,20 +8148,21 @@ done
         let client = ().serve(client_transport).await?;
         let result = client
             .call_tool(
-                CallToolRequestParams::new("symbols")
-                    .with_arguments(arguments(&json!({"fqdn": id, "max_results": 0}))?),
+                CallToolRequestParams::new("symbols").with_arguments(arguments(&{
+                    let mut request = symbol_request(&id)?;
+                    request["max_results"] = json!(0);
+                    request
+                })?),
             )
             .await?;
         client.cancel().await?;
         server_task.await?.map_err(std::io::Error::other)?;
-        let text = assert_error_result(&result, "invalid_request")?;
-        assert_eq!(
-            text,
-            "error - invalid request\n\
-             the request does not match the documented form: field max_results, \
-             violation expected 1..=10000, received 0; \
-             correct the reported field and resend the request\n"
-        );
+        assert_eq!(result.is_error, Some(false));
+        let result = result
+            .structured_content
+            .ok_or("typed result-bound refusal")?;
+        assert_eq!(result["symbols"][0]["outcome"], "unavailable");
+        assert_eq!(result["symbols"][0]["reason"], "result_bound");
         Ok(())
     }
 
@@ -8202,7 +8217,7 @@ done
         for tool in ["symbols", "edges"] {
             let result = failing_call(
                 &json!({
-                    "fqdn": "rift://symbol/npm/example/~/typescript/example#parse",
+                    "fqdn": if tool == "symbols" { "rift://symbol/typescript/example#parse" } else { "rift://symbol/npm/example/~/typescript/example#parse" },
                     "registry": "registry.example/team"
                 }),
                 tool,
@@ -8217,7 +8232,16 @@ done
                     .and_then(|failure| failure["identity"].as_str()),
                 Some("rift.mcp.parameter_invalid")
             );
-            assert!(text.contains("field registry"), "{text}");
+            if tool == "symbols" {
+                assert!(
+                    text.contains(
+                        "accepted binding, fqdn, include, max_results, page, revision, source"
+                    ),
+                    "{text}"
+                );
+            } else {
+                assert!(text.contains("field registry"), "{text}");
+            }
             assert!(text.contains(&format!("tool {tool}")), "{text}");
         }
         Ok(())
@@ -9246,66 +9270,76 @@ done
         }
     }
 
-    /// One complete `symbols` for `beacon` with its history.
+    pub(super) fn symbol_request(id: impl std::fmt::Display) -> TestResult<serde_json::Value> {
+        let id = rift_protocol::identity::SymbolFqdn::parse(&id.to_string())?;
+        let address = rift_analysis::PackageAnalyzer::symbol_address(
+            &id.namespace().with_registry(None)?,
+            &id.language(),
+            &id.path(),
+        )?;
+        Ok(json!({"fqdn":address}))
+    }
+
+    /// Candidate reads and history reads use the accepted publication without waiting on history fill.
     async fn beacon_history(server: &RiftMcp) -> TestResult<rift_protocol::read::SymbolHistory> {
         let published = current_publication(server).await;
         let id = captured_traversal_seed(&published.reads, "beacon")?;
-        let params = serde_json::from_value(json!({
-            "fqdn": id, "include": ["history"]
-        }))?;
+        let request = symbol_request(&id)?;
+        let params = serde_json::from_value(request.clone())?;
         let answer = tokio::time::timeout(
             UNWAITED_READ_MAX,
             server.symbols(Parameters(params), rmcp::model::Extensions::new()),
         )
         .await
         .map_err(|_| "a history read waits on no fill")??
-        .0
-        .symbols
-        .remove(0);
-        let rift_protocol::mcp_symbol::SymbolResult::Found(found) = answer else {
-            return Err(format!("canonical beacon must be found: {answer:?}").into());
+        .0;
+        let [
+            rift_protocol::symbol_read::SymbolCandidatesResult::Candidates {
+                fqdn, candidates, ..
+            },
+        ] = answer.symbols.as_slice()
+        else {
+            return Err("canonical beacon must be found".into());
         };
-        let rift_protocol::mcp_symbol::FoundSymbol {
-            symbol,
-            declarations,
-            history,
-            warnings,
-            ..
-        } = *found;
         assert_eq!(
-            symbol
-                .fqdn
-                .as_ref()
-                .map(rift_protocol::read::SymbolFqdn::as_str),
-            Some(id.as_str())
+            fqdn.as_str(),
+            request["fqdn"].as_str().ok_or("public address")?
         );
-        assert_eq!(declarations.len(), 1);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].sources.len(), 1);
         assert!(
-            !warnings
+            !answer
+                .warnings
                 .iter()
                 .any(|warning| matches!(warning, ReadWarning::LocalIndexPreparing { .. })),
-            "{warnings:#?}"
+            "{:?}",
+            answer.warnings
         );
-        let declaration = declarations
-            .into_iter()
-            .next()
-            .ok_or("beacon declaration")?;
+        let source = &candidates[0].sources[0].uri;
         assert_eq!(
-            declaration
-                .binding
-                .path
-                .as_ref()
-                .map(|path| path.0.as_str()),
-            Some("lib.rs")
+            source.target(),
+            &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
         );
+        let range = source.range().ok_or("beacon range")?;
         assert_eq!(
-            (
-                declaration.binding.range.start,
-                declaration.binding.range.end
-            ),
+            (range.start, range.end),
             (0, "pub fn beacon() {}".len() as u64)
         );
-        Ok(history.ok_or("the symbol carries its history")?)
+        let lookup = serde_json::from_value(json!({"name":"beacon","include":{"history":true}}))?;
+        let answer = tokio::time::timeout(
+            UNWAITED_READ_MAX,
+            server.read_at(None, move |reads| reads.lookup_symbol(&lookup)),
+        )
+        .await
+        .map_err(|_| "a history read waits on no fill")??
+        .0;
+        Ok(answer
+            .hits
+            .into_iter()
+            .next()
+            .ok_or("beacon hit")?
+            .history
+            .ok_or("the symbol carries its history")?)
     }
 
     #[tokio::test]
@@ -10182,19 +10216,12 @@ done
     /// The warnings of the one entry a package `symbols` read answers. Symbol entries keep
     /// their warnings off the wire, for the server log, so the test reads them here.
     async fn package_symbol_read(server: &RiftMcp) -> TestResult<Vec<ReadWarning>> {
-        use super::ReadAnswer as _;
-
         let id = super::global_api::collected_identity(
             super::global_api::SymbolFixture::Valid,
             "beacon",
         );
-        let params: rift_protocol::mcp_symbol::SymbolsParams =
-            serde_json::from_value(json!({"fqdn": id}))?;
-        let mut answer = server
-            .symbols(Parameters(params), rmcp::model::Extensions::new())
-            .await
-            .map_err(rmcp::ErrorData::from)?
-            .0;
+        let params = serde_json::from_value(json!({"fqdn": id}))?;
+        let mut answer = server.read_edges(params).await?.0;
         let [entry] = answer.symbols.as_mut_slice() else {
             return Err("one package symbol answers one entry".into());
         };
@@ -10331,29 +10358,23 @@ done
 
         let id = captured_traversal_seed(&current.reads, "beacon")?;
         let params: rift_protocol::mcp_symbol::SymbolsParams =
-            serde_json::from_value(json!({"fqdn": id}))?;
+            serde_json::from_value(symbol_request(&id)?)?;
         let read = || server.symbols(Parameters(params.clone()), rmcp::model::Extensions::new());
         let first = read().await?.0;
-        let [rift_protocol::mcp_symbol::SymbolResult::Found(found)] = first.symbols.as_slice()
+        let [
+            rift_protocol::symbol_read::SymbolCandidatesResult::Candidates {
+                fqdn, candidates, ..
+            },
+        ] = first.symbols.as_slice()
         else {
             return Err(format!("one canonical beacon must be found: {first:?}").into());
         };
-        let rift_protocol::mcp_symbol::FoundSymbol {
-            symbol,
-            declarations,
-            warnings,
-            ..
-        } = found.as_ref();
-        assert_eq!(
-            symbol
-                .fqdn
-                .as_ref()
-                .map(rift_protocol::read::SymbolFqdn::as_str),
-            Some(id.as_str())
-        );
-        assert_eq!(declarations.len(), 1);
+        assert_eq!(fqdn, &params.fqdn.as_slice()[0]);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].sources.len(), 1);
         assert!(
-            !warnings
+            !first
+                .warnings
                 .iter()
                 .any(|warning| matches!(warning, ReadWarning::StaleIndex { .. }))
         );
@@ -10586,7 +10607,7 @@ done
     async fn a_contributions_read_whose_tree_keeps_moving_answers_stale() -> TestResult {
         let (directory, server, id) = canonical_fixture().await?;
         capture_a_tree_that_keeps_moving(&server, directory.path());
-        let params = serde_json::from_value(json!({"fqdn": id}))?;
+        let params = serde_json::from_value(symbol_request(&id)?)?;
 
         let answer = tokio::time::timeout(RECONCILED_READ_MAX, server.read_symbols(params))
             .await
@@ -10595,10 +10616,10 @@ done
             )??
             .0;
 
-        let rift_protocol::mcp_symbol::SymbolResult::Found(found) = &answer.symbols[0] else {
-            return Err("stale symbol answer".into());
-        };
-        let (_index, _captured, detail) = stale_index_of(&found.warnings)?;
+        assert!(
+            matches!(&answer.symbols[0], rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } if !candidates.is_empty())
+        );
+        let (_index, _captured, detail) = stale_index_of(&answer.warnings)?;
         assert!(moving_tree_detail(detail), "{detail}");
         Ok(())
     }
@@ -12995,32 +13016,26 @@ done
             .as_ref()
             .ok_or("declared BLOB identity required")?;
         let id = rift_protocol::read::SymbolFqdn::parse(id.as_str())?;
-        let request = serde_json::from_value(json!({"fqdn": id}))?;
+        let request = serde_json::from_value(symbol_request(&id)?)?;
         drop(published);
         let super::Json(mut symbols) = server
             .symbols(Parameters(request), rmcp::model::Extensions::default())
             .await
             .map_err(rmcp::ErrorData::from)?;
-        let rift_protocol::mcp_symbol::SymbolResult::Found(found) = symbols.symbols.remove(0)
+        let rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } =
+            symbols.symbols.remove(0)
         else {
             return Err("the parsed BLOB declaration remains retrievable".into());
         };
+        assert_eq!(candidates.len(), 1);
+        let found = &candidates[0];
         assert_eq!(found.symbol.name, "BLOB");
-        assert_eq!(found.declarations.len(), 1);
+        assert_eq!(found.sources.len(), 1);
+        let uri = found.sources[0].uri.clone();
         assert_eq!(
-            found.declarations[0]
-                .binding
-                .path
-                .as_ref()
-                .map(|path| path.0.as_str()),
-            Some("src/blob.rs")
+            uri.target(),
+            &rift_protocol::identity::SourceTarget::Path("src/blob.rs".into())
         );
-        let source = found.declarations[0].source.as_ref().ok_or("BLOB source")?;
-        let uri = rift_protocol::source_bytes::selected_source_address(
-            &source.span,
-            &found.revision,
-            None,
-        )?;
         let resource = server.read_source_resource(&uri.to_string()).await?;
         let [
             rmcp::model::ResourceContents::TextResourceContents {
@@ -13093,20 +13108,34 @@ done
         let response = client
             .call_tool(
                 CallToolRequestParams::new("symbols")
-                    .with_arguments(arguments(&json!({"fqdn": id}))?),
+                    .with_arguments(arguments(&symbol_request(&id)?)?),
             )
             .await?;
         assert_ne!(response.is_error, Some(true));
-        for parameters in [
-            json!({"fqdn": id, "max_results": 0}),
-            json!({"fqdn": id, "max_results": false}),
+        for (parameters, code) in [
+            (
+                {
+                    let mut request = symbol_request(&id)?;
+                    request["revision"] = json!("rift://revision/tree/0000000000000000.1");
+                    request
+                },
+                "resource_not_found",
+            ),
+            (
+                {
+                    let mut request = symbol_request(&id)?;
+                    request["max_results"] = json!(false);
+                    request
+                },
+                "invalid_request",
+            ),
         ] {
             let refused = client
                 .call_tool(
                     CallToolRequestParams::new("symbols").with_arguments(arguments(&parameters)?),
                 )
                 .await?;
-            assert_error_result(&refused, "invalid_request")?;
+            assert_error_result(&refused, code)?;
         }
         client.cancel().await?;
         server_task.await?.map_err(std::io::Error::other)?;
@@ -13133,7 +13162,10 @@ done
             assert!(fields["request_id"].as_str().is_some());
             assert_eq!(fields["gen_ai.tool.name"], "symbols");
         }
-        for identity in ["rift.server.read_invalid", "rift.mcp.parameter_invalid"] {
+        for identity in [
+            "rift.server.read_revision_unserved",
+            "rift.mcp.parameter_invalid",
+        ] {
             assert_eq!(
                 closed
                     .iter()

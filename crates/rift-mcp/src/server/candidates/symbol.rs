@@ -5,102 +5,51 @@ use rift_error::{RiftError, errors};
 use rift_protocol::identity::{Registry, ReleaseOrigin, SymbolFqdn, SymbolNamespace};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult, SymbolEdges};
 use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsParams, FlowsResult};
-use rift_protocol::mcp_symbol::{SymbolResult, SymbolSections, SymbolsParams, SymbolsResult};
+use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
 use rift_protocol::read::SymbolInclude;
-use rift_protocol::symbol_read::{
-    ExactSymbolParams, ExactSymbolResult, ExactSymbolsParams, SymbolUnavailableReason,
-};
+use rift_protocol::symbol_read::{ExactSymbolResult, ExactSymbolsParams, SymbolUnavailableReason};
 
 mod projections;
 
 impl RiftMcp {
-    /// Reads each requested symbol and its requested sections from one selected revision, in
-    /// request order, under one request deadline. The package and runtime symbols that read
-    /// one release go to the global API in one request. In a list of several, a failed global
-    /// read is the unavailable answer of each of its symbols; a refused project read, or the
-    /// failed read of a list of one, refuses the request.
+    /// Reads selected candidates from one accepted local publication.
     pub(in crate::server) async fn read_symbols(
         &self,
+        mut params: SymbolsParams,
+    ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
+        self.under_one_deadline(Box::pin(async {
+            if params.revision.is_none() {
+                params.revision = source_revision(params.source.as_ref()).map_err(read_failure)?;
+            }
+            let git = params
+                .revision
+                .as_ref()
+                .and_then(rift_protocol::revision::Revision::git_revision);
+            let answer = if git.is_some() {
+                self.read_at(git, move |reads| candidate_read(reads, &params, true))
+                    .await?
+            } else {
+                let deadline = self.request_deadline().await;
+                let resolved = self
+                    .published_or_preparing(super::wire::ErrorPhase::Read, deadline)
+                    .await?;
+                let resolved = self.with_known_dependency_context(resolved, deadline).await;
+                self.symbols_in_publication(&resolved, params).await?
+            };
+            Ok(answer)
+        }))
+        .await
+    }
+
+    async fn symbols_in_publication(
+        &self,
+        resolved: &super::super::ResolvedWorkspace,
         params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
-        let sections = params.selection();
-        let registry = params.registry.map(Registry::from);
-        let several = params.fqdn.as_slice().len() > 1;
-        self.under_one_deadline(Box::pin(async {
-            let mut symbols: Vec<Option<SymbolResult>> = vec![None; params.fqdn.as_slice().len()];
-            let lists = self
-                .release_lists(
-                    "symbols",
-                    &params.fqdn,
-                    registry.as_ref(),
-                    params.revision.as_ref(),
-                )
-                .await?;
-            for group in lists.iter().flat_map(|lists| &lists.groups) {
-                let Some(lists) = &lists else { break };
-                let mut request =
-                    ExactSymbolsParams::from(params.exact(&group.ids[0].1, &sections));
-                request.fqdn = group.symbol_fqdns()?;
-                request.registry.clone_from(&group.registry);
-                request.revision.clone_from(&group.revision);
-                // The history section cannot refuse an already established symbol.
-                request.include.history = false;
-                let read = lists.client.symbols_with_evidence(&request);
-                match within_deadline(lists.deadline, "symbols", read).await {
-                    Ok(answer) => {
-                        let read = lists.read(answer.evidence.as_ref());
-                        for ((position, id), exact) in group.ids.iter().zip(answer.value.symbols) {
-                            let mut answer = SymbolResult::from_exact(exact, &sections);
-                            if let SymbolResult::Found(found) = &mut answer {
-                                Box::pin(projections::release_sections(read, &sections, id, found))
-                                    .await;
-                            }
-                            symbols[*position] = Some(answer);
-                        }
-                        let found =
-                            symbols
-                                .iter_mut()
-                                .enumerate()
-                                .filter_map(|(position, answer)| match answer {
-                                    Some(SymbolResult::Found(found))
-                                        if group
-                                            .ids
-                                            .iter()
-                                            .any(|(member, _)| *member == position) =>
-                                    {
-                                        Some(&mut **found)
-                                    }
-                                    _ => None,
-                                });
-                        Box::pin(projections::attach_release_symbol_edges(read, found)).await;
-                    }
-                    Err(_) if several => {
-                        for (position, id) in &group.ids {
-                            symbols[*position] = Some(SymbolResult::Unavailable {
-                                fqdn: id.clone(),
-                                revision: None,
-                                reason: SymbolUnavailableReason::ReadFailed,
-                                warnings: Vec::new(),
-                            });
-                        }
-                    }
-                    Err(failure) => return Err(failure),
-                }
-            }
-            if let Some(lists) = &lists {
-                lists.warn_pending(&mut symbols);
-            }
-            for (slot, id) in symbols.iter_mut().zip(&params.fqdn) {
-                if slot.is_none() {
-                    let read =
-                        Box::pin(self.read_mcp_symbol(params.exact(id, &sections), &sections));
-                    *slot = Some(read.await?.0);
-                }
-            }
-            Ok(Json(SymbolsResult {
-                symbols: symbols.into_iter().flatten().collect(),
-            }))
-        }))
+        let ready = resolved.published.preparation.is_none();
+        self.current_tree_read(resolved, !resolved.verified_current, move |reads| {
+            candidate_read(reads, &params, ready)
+        })
         .await
     }
 
@@ -298,50 +247,6 @@ impl RiftMcp {
         let mut flows = within_deadline(deadline, "flows", client.flows(&params)).await?;
         flows.warnings.extend(resolved.context_pending.clone());
         Ok(Json(flows))
-    }
-
-    /// Reads one project symbol and its requested sections from one selected revision.
-    pub(in crate::server) async fn read_mcp_symbol(
-        &self,
-        mut exact: ExactSymbolParams,
-        sections: &SymbolSections,
-    ) -> Result<Json<SymbolResult>, super::ToolFailure> {
-        let sections = sections.clone();
-        // The history section cannot refuse an already established symbol.
-        exact.include.history = false;
-        let git = exact
-            .revision
-            .as_ref()
-            .and_then(rift_protocol::revision::Revision::git_revision);
-        if git.is_some() {
-            return self
-                .read_at(git, move |reads| {
-                    projections::project_symbol(reads, &exact, &sections, true, false)
-                })
-                .await;
-        }
-        let deadline = self.request_deadline().await;
-        let resolved = self
-            .published_or_preparing(super::wire::ErrorPhase::Read, deadline)
-            .await?;
-        let resolved = self.with_known_dependency_context(resolved, deadline).await;
-        self.mcp_symbol_in_publication(&resolved, exact, sections)
-            .await
-    }
-
-    /// Reads an exact symbol from the publication this request already resolved.
-    async fn mcp_symbol_in_publication(
-        &self,
-        resolved: &super::super::ResolvedWorkspace,
-        exact: ExactSymbolParams,
-        sections: SymbolSections,
-    ) -> Result<Json<SymbolResult>, super::ToolFailure> {
-        let ready = resolved.published.preparation.is_none();
-        let verified_current = resolved.verified_current;
-        self.current_tree_read(resolved, true, move |reads| {
-            projections::project_symbol(reads, &exact, &sections, ready, verified_current)
-        })
-        .await
     }
 }
 
@@ -566,13 +471,86 @@ impl super::ReadAnswer for SymbolEdges {
     }
 }
 
-impl super::ReadAnswer for SymbolResult {
+impl super::ReadAnswer for SymbolsResult {
     fn warnings_mut(&mut self) -> &mut Vec<super::ReadWarning> {
-        match self {
-            Self::Found(found) => &mut found.warnings,
-            Self::Missing { warnings, .. } | Self::Unavailable { warnings, .. } => warnings,
-        }
+        &mut self.warnings
     }
+}
+
+fn source_revision(
+    source: Option<&rift_protocol::identity::SourceAddress>,
+) -> Result<Option<rift_protocol::revision::Revision>, RiftError> {
+    source
+        .filter(|source| source.namespace() == rift_protocol::identity::SourceNamespace::Local)
+        .and_then(|source| source.selector("revision"))
+        .map(|revision| {
+            rift_protocol::revision::Revision::parse(&format!("rift://revision/git/{revision}"))
+        })
+        .transpose()
+}
+
+fn candidate_read(
+    reads: &rift_server::ReadService,
+    params: &SymbolsParams,
+    ready: bool,
+) -> Result<SymbolsResult, RiftError> {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::{SourceAddress, SourceNamespace, SourceTarget},
+        revision::RevisionPoint,
+        symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason},
+    };
+    let served = reads.served_revision()?;
+    let mut address = SourceAddress::builder(
+        SourceNamespace::Local,
+        SourceTarget::Key("workspace".into()),
+    )
+    .selector("project", "local")
+    .selector("worktree", "local");
+    if let RevisionPoint::Commit(commit) = served.point() {
+        address = address.selector("revision", commit);
+    }
+    let context = LocalContext::capture(address.build()?, ResolverInputs::default())
+        .map_err(crate::global::publication_failure)?;
+    let symbols = params
+        .fqdn
+        .iter()
+        .map(|fqdn| {
+            let mut request = params.candidate(fqdn);
+            if let Some(source) = &request.source {
+                if source.namespace() == SourceNamespace::Local
+                    && source.selector("revision").is_some()
+                {
+                    let selected = source_revision(Some(source))?;
+                    if selected != params.revision && selected.as_ref() != Some(&served) {
+                        let agrees = selected.as_ref().and_then(rift_protocol::revision::Revision::git_revision)
+                            .and_then(|revision| rift_history::Repository::open(reads.workspace_index().root()).ok()?.resolve(&revision.0).ok())
+                            .is_some_and(|resolved| matches!(served.point(), RevisionPoint::Commit(commit) if commit == &resolved.commit_id()));
+                        if !agrees { return Ok(SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::Selection)); }
+                    }
+                    let mut normalized =
+                        SourceAddress::builder(SourceNamespace::Local, source.target().clone());
+                    for key in ["project", "worktree", "submodule", "cached", "profile"] {
+                        if let Some(value) = source.selector(key) {
+                            normalized = normalized.selector(key, value);
+                        }
+                    }
+                    if let RevisionPoint::Commit(commit) = served.point() {
+                        normalized = normalized.selector("revision", commit);
+                    }
+                    if let Some(range) = source.range() {
+                        normalized = normalized.range(range.clone());
+                    }
+                    request.source = Some(normalized.build()?);
+                }
+            }
+            reads.symbol_candidates_in_context(&request, ready, &context)
+        })
+        .collect::<Result<Vec<_>, RiftError>>()?;
+    Ok(SymbolsResult {
+        symbols,
+        warnings: Vec::new(),
+    })
 }
 
 /// Awaits one global API read within the request's remaining time, refusing
@@ -600,7 +578,7 @@ mod tests {
     use super::*;
     use crate::server::{BlockingExecutor, ResolvedWorkspace, StaleIndexReason, ToolFailure};
     use rift_index::{PathChanges, WorkspaceIndexLimits};
-    use rift_protocol::symbol_read::SymbolUnavailableReason;
+    use rift_protocol::symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason};
     use serde_json::json;
     use std::future::{Future as _, poll_fn};
     use std::sync::Arc;
@@ -641,7 +619,7 @@ mod tests {
     async fn read_one(
         server: &RiftMcp,
         params: SymbolsParams,
-    ) -> Result<SymbolResult, ToolFailure> {
+    ) -> Result<SymbolCandidatesResult, ToolFailure> {
         let Json(mut answer) = server.read_symbols(params).await?;
         assert_eq!(
             answer.symbols.len(),
@@ -653,8 +631,8 @@ mod tests {
 
     fn request() -> TestResult<SymbolsParams> {
         Ok(serde_json::from_value(json!({
-            "fqdn": "rift://symbol/local/~/typescript/@file/index.ts#known",
-            "exclude": ["documentation"]
+            "fqdn": "rift://symbol/typescript/index#known",
+            "include": ["signatures", "documentation"]
         }))?)
     }
 
@@ -681,40 +659,43 @@ mod tests {
         assert!(current.stale.is_none());
         assert!(current.published.preparation.is_none());
         let params = request()?;
-        let [identity] = params.fqdn.as_slice() else {
-            return Err("the request names one id".into());
-        };
-        let identity = identity.clone();
-        let sections = params.selection();
         let accepted = server
-            .mcp_symbol_in_publication(
-                &current,
-                params.exact(&identity, &sections),
-                sections.clone(),
-            )
+            .symbols_in_publication(&current, params.clone())
             .await?
             .0;
-        let SymbolResult::Found(found) = &accepted else {
+        let [
+            SymbolCandidatesResult::Candidates {
+                fqdn, candidates, ..
+            },
+        ] = accepted.symbols.as_slice()
+        else {
             return Err("the verified current snapshot must establish the symbol".into());
         };
-        assert!(accepted.is_valid_for(&identity));
-        assert_eq!(found.revision, current.published.reads.served_revision()?);
-        assert_eq!(found.declarations.len(), 1);
-        let declaration = &found.declarations[0];
+        assert_eq!(fqdn, &params.fqdn.as_slice()[0]);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].sources.len(), 1);
+        let source = &candidates[0].sources[0];
         assert_eq!(
-            declaration
-                .binding
-                .path
-                .as_ref()
-                .map(|path| path.0.as_str()),
-            Some("index.ts")
+            source.uri.target(),
+            &rift_protocol::identity::SourceTarget::Path("index.ts".into())
         );
-        let source = declaration.source.as_ref().ok_or("source is selected")?;
-        assert_eq!(source.span.unit.as_str(), "rift://source/project/index.ts");
-        assert_eq!(source.span.range, declaration.binding.range);
-        assert_eq!(source.span.range.start, "export ".len() as u64);
-        assert_eq!(source.text, "function known(x: number) { return x; }");
-        assert_eq!(accepted, read_one(&server, params.clone()).await?);
+        assert_eq!(
+            source.uri.range().ok_or("source range")?.start,
+            "export ".len() as u64
+        );
+        assert_eq!(source.uri.selector("project"), Some("local"));
+        assert_eq!(source.uri.selector("worktree"), Some("local"));
+        let resource = server.read_source_resource(&source.uri.to_string()).await?;
+        let [rmcp::model::ResourceContents::TextResourceContents { text, .. }] =
+            resource.contents.as_slice()
+        else {
+            return Err("source bytes".into());
+        };
+        assert_eq!(text, "function known(x: number) { return x; }");
+        assert_eq!(
+            accepted.symbols[0],
+            read_one(&server, params.clone()).await?
+        );
 
         let publication = Arc::clone(&current.published);
         let captured = rift_index::TreeCapture::default();
@@ -733,10 +714,7 @@ mod tests {
         )?;
         assert_eq!(
             accepted,
-            server
-                .mcp_symbol_in_publication(&stale, params.exact(&identity, &sections), sections)
-                .await?
-                .0
+            server.symbols_in_publication(&stale, params).await?.0
         );
         Ok(())
     }
@@ -752,17 +730,25 @@ mod tests {
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let refused = serde_json::from_value::<SymbolsParams>(json!({
-            "fqdn": request()?.fqdn, "include": ["edges"]
+            "fqdn": "rift://symbol/local/~/typescript/@file/index.ts#known", "include": ["edges"]
         }));
         assert!(refused.is_err(), "the symbol read names no edges section");
-        let params: EdgesParams = serde_json::from_value(json!({"fqdn": request()?.fqdn}))?;
+        let params: EdgesParams = serde_json::from_value(
+            json!({"fqdn": "rift://symbol/local/~/typescript/@file/index.ts#known"}),
+        )?;
         let Json(mut answer) = server.read_edges(params).await?;
         let entry = answer.symbols.remove(0);
         assert!(answer.symbols.is_empty());
-        assert_eq!(entry.fqdn(), &request()?.fqdn.as_slice()[0]);
+        assert_eq!(
+            entry.fqdn(),
+            &SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?
+        );
         assert!(matches!(entry, SymbolEdges::Found { .. }), "{entry:#?}");
         let edges = entry.edges();
-        let absent = format!("{}_absent", request()?.fqdn.as_slice()[0].as_str());
+        let absent = format!(
+            "{}_absent",
+            "rift://symbol/local/~/typescript/@file/index.ts#known"
+        );
         let params: EdgesParams = serde_json::from_value(json!({"fqdn": absent}))?;
         let Json(missing) = server.read_edges(params).await?;
         assert!(
@@ -784,35 +770,21 @@ mod tests {
             "{edges:#?}"
         );
 
-        let SymbolResult::Found(found) = read_one(&server, request()?).await? else {
-            return Err("known symbol".into());
-        };
-        let edges = &found.declarations[0].edges;
-        assert!(
-            edges.iter().any(|direction| direction.direction
-                == rift_protocol::read::TraversalDirection::Out
-                && direction
-                    .edges
-                    .iter()
-                    .any(|edge| edge.kind.0 == "calls" && edge.fqdn.as_str().ends_with("#helper"))),
-            "{edges:#?}"
+        let result = read_one(&server, request()?).await?;
+        let wire = serde_json::to_value(result)?;
+        assert_eq!(
+            wire["candidates"][0]["sources"]
+                .as_array()
+                .ok_or("sources")?
+                .len(),
+            1
         );
-        assert!(
-            !edges
-                .iter()
-                .filter(
-                    |direction| direction.direction == rift_protocol::read::TraversalDirection::Out
-                )
-                .flat_map(|direction| &direction.edges)
-                .any(|edge| edge.fqdn.as_str().ends_with("#caller")),
-            "{edges:#?}"
-        );
+        assert!(wire["candidates"][0].get("edges").is_none());
         Ok(())
     }
 
     #[tokio::test]
     async fn each_contribution_lists_five_edges_per_direction_with_totals() -> TestResult {
-        use rift_protocol::mcp_symbol::CONTRIBUTION_EDGES_SHOWN_MAX;
         use rift_protocol::read::TraversalDirection;
         use std::fmt::Write as _;
 
@@ -838,81 +810,39 @@ mod tests {
         std::fs::write(directory.path().join("index.ts"), source)?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        let read = |name: &str| {
-            serde_json::from_value::<SymbolsParams>(json!({
-                "fqdn": format!("rift://symbol/local/~/typescript/@file/index.ts#{name}")
-            }))
-        };
-        let answer = read_one(&server, read("hub")?).await?;
-        assert!(answer.is_valid_for(&read("hub")?.fqdn.as_slice()[0]));
-        let SymbolResult::Found(hub) = answer else {
-            return Err("hub is found".into());
-        };
-        let [contribution] = hub.declarations.as_slice() else {
-            return Err("hub has one declaration".into());
-        };
-        let [arriving, leaving] = contribution.edges.as_slice() else {
-            return Err(format!("both directions: {:#?}", contribution.edges).into());
-        };
-        let params: EdgesParams = serde_json::from_value(json!({"fqdn": read("hub")?.fqdn}))?;
-        let Json(mut tool) = server.read_edges(params).await?;
-        let tool = tool.symbols.remove(0);
-        for (edges, direction) in [
-            (arriving, TraversalDirection::In),
-            (leaving, TraversalDirection::Out),
-        ] {
-            let known: Vec<_> = tool
-                .edges()
-                .iter()
-                .filter(|edge| edge.direction == direction)
-                .map(|edge| (edge.kind.0.as_str(), edge.symbol.as_str()))
-                .collect();
-            assert!(known.len() > 6, "{known:#?}");
-            assert_eq!(edges.direction, direction);
-            assert_eq!(
-                (edges.total, edges.shown, edges.edges.len()),
-                (known.len() as u64, CONTRIBUTION_EDGES_SHOWN_MAX, 5),
-                "{contribution:#?}"
-            );
-            for edge in &edges.edges {
-                assert!(
-                    known.contains(&(edge.kind.0.as_str(), edge.fqdn.as_str())),
-                    "{edge:#?}"
-                );
-                let name = edge.fqdn.as_str().rsplit('#').next().unwrap_or_default();
-                let declared = match (name.strip_prefix("leaf"), name.strip_prefix("caller")) {
-                    (Some(index), _) => index.parse::<u64>()? + 1,
-                    (_, Some(index)) => index.parse::<u64>()? + 8,
-                    _ => continue,
-                };
-                assert_eq!(
-                    (edge.path.as_ref().map(|path| path.0.as_str()), edge.line),
-                    (Some("index.ts"), Some(declared)),
-                    "{edge:#?}"
-                );
+        for name in ["hub", "lonely"] {
+            let params: EdgesParams = serde_json::from_value(
+                json!({"fqdn":format!("rift://symbol/local/~/typescript/@file/index.ts#{name}")}),
+            )?;
+            let answer = server.read_edges(params).await?.0;
+            let [entry] = answer.symbols.as_slice() else {
+                return Err("one edge entry".into());
+            };
+            if name == "hub" {
+                for direction in [TraversalDirection::In, TraversalDirection::Out] {
+                    let edges = entry
+                        .edges()
+                        .iter()
+                        .filter(|edge| edge.direction == direction)
+                        .collect::<Vec<_>>();
+                    assert!(edges.len() > 6, "{edges:?}");
+                    for index in 0..6 {
+                        let target = match direction {
+                            TraversalDirection::In => format!("#caller{index}"),
+                            TraversalDirection::Out => format!("#leaf{index}"),
+                        };
+                        assert!(
+                            edges
+                                .iter()
+                                .any(|edge| edge.symbol.as_str().ends_with(&target)),
+                            "{edges:?}"
+                        );
+                    }
+                }
+            } else {
+                assert!(!entry.edges().iter().any(|edge| edge.kind.0 == "calls"));
             }
         }
-        assert!(
-            arriving.edges.iter().any(|edge| edge.kind.0 == "calls")
-                && leaving.edges.iter().any(|edge| edge.kind.0 == "calls"),
-            "{contribution:#?}"
-        );
-
-        let SymbolResult::Found(lonely) = read_one(&server, read("lonely")?).await? else {
-            return Err("lonely is found".into());
-        };
-        // Its module contains it; it calls nothing, so its contribution omits the `out` direction.
-        let [contribution] = lonely.declarations.as_slice() else {
-            return Err("lonely has one declaration".into());
-        };
-        let [contained] = contribution.edges.as_slice() else {
-            return Err(format!("only incoming edges: {contribution:#?}").into());
-        };
-        assert_eq!(
-            (contained.direction, contained.total, contained.shown),
-            (TraversalDirection::In, 1, 1),
-            "{contribution:#?}"
-        );
         Ok(())
     }
 
@@ -926,40 +856,23 @@ mod tests {
         )?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        let id = |name: &str| format!("rift://symbol/local/~/typescript/@file/index.ts#{name}");
-        let one: SymbolsParams = serde_json::from_value(json!({"fqdn": id("load")}))?;
-        let listed: SymbolsParams = serde_json::from_value(json!({"fqdn": [id("load")]}))?;
+        let id = |name: &str| format!("rift://symbol/typescript/index#{name}");
+        let one: SymbolsParams = serde_json::from_value(json!({"fqdn":id("load")}))?;
+        let listed: SymbolsParams = serde_json::from_value(json!({"fqdn":[id("load")]}))?;
         assert_eq!(one, listed);
         let params: SymbolsParams =
-            serde_json::from_value(json!({"fqdn": [id("load"), id("absent"), id("parse")]}))?;
-        let Json(answer) = server
-            .read_symbols(params)
-            .await
-            .map_err(|failure| format!("{failure:?}"))?;
-        let symbols = answer
+            serde_json::from_value(json!({"fqdn":[id("load"),id("absent"),id("parse")]}))?;
+        let answer = server.read_symbols(params.clone()).await?.0;
+        assert!(answer.is_valid_for_request(&params));
+        let counts = answer
             .symbols
             .iter()
             .map(|entry| match entry {
-                SymbolResult::Found(found) => found
-                    .symbol
-                    .fqdn
-                    .as_ref()
-                    .expect("found identity")
-                    .as_str()
-                    .to_owned(),
-                SymbolResult::Missing {
-                    symbol_not_found, ..
-                } => symbol_not_found.fqdn.as_str().to_owned(),
-                SymbolResult::Unavailable { fqdn, .. } => fqdn.as_str().to_owned(),
+                SymbolCandidatesResult::Candidates { candidates, .. } => candidates.len(),
+                _ => usize::MAX,
             })
             .collect::<Vec<_>>();
-        assert_eq!(symbols, [id("load"), id("absent"), id("parse")]);
-        assert!(matches!(
-            answer.symbols.as_slice(),
-            [SymbolResult::Found(first), SymbolResult::Missing { symbol_not_found: missing, .. }, SymbolResult::Found(last)]
-                if first.declarations.len() == 1 && last.declarations.len() == 1
-                    && missing.fqdn.as_str() == id("absent")
-        ));
+        assert_eq!(counts, [1, 0, 1]);
         Ok(())
     }
 
@@ -1039,18 +952,25 @@ mod tests {
         let params = serde_json::from_value(json!({
             "fqdn": request()?.fqdn, "revision": "rift://revision/git/HEAD"
         }))?;
-        let SymbolResult::Found(found) = read_one(&server, params).await? else {
+        let SymbolCandidatesResult::Candidates { candidates, .. } =
+            read_one(&server, params).await?
+        else {
             return Err("the committed function is found".into());
         };
-        assert!(matches!(
-            found.revision.point(),
-            rift_protocol::revision::RevisionPoint::Commit(_)
-        ));
-        let declaration = &found.declarations[0];
-        let source = declaration.source.as_ref().ok_or("committed source")?;
-        assert_eq!(source.span.range, declaration.binding.range);
-        assert_eq!(source.span.range.start, "export ".len() as u64);
-        assert_eq!(source.text, "function known() { return 1; }");
+        let source = &candidates[0].sources[0].uri;
+        let commit = source.selector("revision").ok_or("commit pin")?;
+        assert_eq!(commit.len(), 40);
+        assert_eq!(
+            source.range().ok_or("committed range")?.start,
+            "export ".len() as u64
+        );
+        let resource = server.read_source_resource(&source.to_string()).await?;
+        let [rmcp::model::ResourceContents::TextResourceContents { text, .. }] =
+            resource.contents.as_slice()
+        else {
+            return Err("committed source bytes".into());
+        };
+        assert_eq!(text, "function known() { return 1; }");
         Ok(())
     }
 
@@ -1060,7 +980,7 @@ mod tests {
         let result = read_one(&assembled.server, request()?).await?;
         assert!(matches!(
             result,
-            SymbolResult::Unavailable {
+            SymbolCandidatesResult::Unavailable {
                 reason: SymbolUnavailableReason::IndexPreparing,
                 ..
             }

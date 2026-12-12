@@ -383,3 +383,39 @@ fn invalid_pages_and_source_selectors_are_typed_refusals() {
         SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::Selection)
     );
 }
+
+#[test]
+fn unselected_sources_do_not_spend_candidate_bound() {
+    let outside = source(
+        identity(OWNER, "outside", &[]),
+        "rift://source?namespace=local&path=outside.ts#0-12",
+        "typescript",
+        "open()",
+    );
+    let inside = source(identity(OWNER, "inside", &[]), URI, "typescript", "open()");
+    let rows = std::iter::repeat_n(outside, SYMBOL_SOURCES_MAX + 1)
+        .chain([inside])
+        .collect();
+    let catalog = SymbolCandidateCatalog::new(rows, true);
+    assert!(matches!(
+        catalog.read(&request()),
+        SymbolCandidatesResult::Unavailable {
+            reason: SymbolUnavailableReason::ResultBound,
+            ..
+        }
+    ));
+    let mut selected = request();
+    selected.source = Some(SourceAddress::parse(URI).expect("selected source"));
+    let SymbolCandidatesResult::Candidates {
+        candidates,
+        pagination,
+        ..
+    } = catalog.read(&selected)
+    else {
+        panic!("one selected source remains within the bound");
+    };
+    assert_eq!(pagination.total, 1);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].sources.len(), 1);
+    assert_eq!(candidates[0].sources[0].uri.to_string(), URI);
+}

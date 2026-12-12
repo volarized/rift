@@ -1,7 +1,7 @@
 use rift_error::{RiftError, errors};
 use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolFqdn, SymbolNamespace};
-use rift_protocol::mcp_symbol::SymbolResult;
 use rift_protocol::read::{ReadWarning, SearchHit, SearchHitTarget, Symbol, TypeBinding};
+use rift_protocol::symbol_read::SymbolCandidatesResult;
 
 pub(super) fn public_owner(
     owner: &SymbolNamespace,
@@ -212,40 +212,55 @@ pub(super) fn qualify_flows(
 }
 
 pub(super) fn qualify_symbol_result(
-    result: &mut SymbolResult,
+    result: &mut SymbolCandidatesResult,
     backend: &str,
 ) -> Result<(), RiftError> {
-    match result {
-        SymbolResult::Found(found) => {
-            qualify_symbol(&mut found.symbol, backend)?;
-            if let Some(history) = &mut found.history {
-                qualify_id(&mut history.symbol, backend)?;
-            }
-            if let Some(documentation) = &mut found.documentation {
-                for reference in &mut documentation.references {
-                    qualify_id(&mut reference.reference.target, backend)?;
-                    qualify_optional(&mut reference.documentation.block.symbol, backend)?;
+    use rift_protocol::identity::{SourceAddress, SourceNamespace};
+    let (project, profile) = match backend_owner(backend) {
+        Some(SymbolNamespace::NamedLocal { name }) => (name, None),
+        Some(SymbolNamespace::ProfileLocal { name }) => ("local".into(), Some(name)),
+        Some(SymbolNamespace::NamedProfileLocal { project, name }) => (project, Some(name)),
+        _ => ("local".into(), None),
+    };
+    if let SymbolCandidatesResult::Candidates { candidates, .. } = result {
+        for candidate in candidates {
+            for source in &mut candidate.sources {
+                if source.uri.namespace() == SourceNamespace::Local {
+                    if ["project", "worktree"].iter().any(|key| {
+                        source
+                            .uri
+                            .selector(key)
+                            .is_some_and(|value| value != "local")
+                    }) || source.uri.selector("profile").is_some()
+                    {
+                        return Err(errors::mcp::parameter_invalid()
+                            .tool("symbols")
+                            .field("source")
+                            .accepted("the selected connection's local source context")
+                            .error());
+                    }
+                    let mut uri =
+                        SourceAddress::builder(SourceNamespace::Local, source.uri.target().clone())
+                            .selector("project", &project);
+                    for key in ["worktree", "submodule", "revision", "cached"] {
+                        if let Some(value) = source.uri.selector(key) {
+                            uri = uri.selector(key, value);
+                        }
+                    }
+                    if let Some(profile) = &profile {
+                        uri = uri.selector("profile", profile);
+                    }
+                    if let Some(range) = source.uri.range() {
+                        uri = uri.range(range.clone());
+                    }
+                    source.uri = uri.build()?;
+                }
+                for signature in &mut source.signatures {
+                    for link in &mut signature.links {
+                        qualify_id(&mut link.symbol, backend)?;
+                    }
                 }
             }
-            qualify_warnings(&mut found.warnings, backend)?;
-        }
-        SymbolResult::Missing {
-            symbol_not_found,
-            warnings,
-            ..
-        } => {
-            qualify_id(&mut symbol_not_found.fqdn, backend)?;
-            symbol_not_found.refresh_message();
-            for alternative in &mut symbol_not_found.alternatives {
-                qualify_id(&mut alternative.fqdn, backend)?;
-            }
-            qualify_warnings(warnings, backend)?;
-        }
-        SymbolResult::Unavailable {
-            fqdn: id, warnings, ..
-        } => {
-            qualify_id(id, backend)?;
-            qualify_warnings(warnings, backend)?;
         }
     }
     Ok(())
@@ -257,8 +272,8 @@ mod tests {
         SymbolNamespace, backend_key, backend_owner, dispatch_id, qualify_hit, qualify_id,
         qualify_symbol_result, scope_key,
     };
-    use rift_protocol::mcp_symbol::SymbolResult;
     use rift_protocol::read::{SearchHit, SymbolFqdn};
+    use rift_protocol::symbol_read::SymbolCandidatesResult;
 
     #[test]
     fn named_identity_roundtrip_preserves_escaping() -> Result<(), Box<dyn std::error::Error>> {
@@ -388,33 +403,42 @@ mod tests {
 
     #[test]
     fn named_symbol_links_change_only_typed_identities() -> Result<(), Box<dyn std::error::Error>> {
-        let mut result: SymbolResult = serde_json::from_value(serde_json::json!({
-            "symbol":{"fqdn":"rift://symbol/local/~/rust/app#load", "language":"rust", "name":"load", "kind":"function", "container":"rift://symbol/local/~/rust/app", "documentation":[{"format":"markdown","text":"rift://symbol/local/~/rust/app#load"}], "signatures":[{"display":"load()", "language":"rust", "links":[{"range":{"start":0,"end":4},"symbol":"rift://symbol/local/~/rust/app#load"}]}]},
-            "revision":"rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123","pagination":{"page":1,"pages":1,"max_results":10,"total":1}, "declarations":[{"origin":{"location":"project","source_kind":"authored"},"path":"lib.rs","range":{"start":0,"end":12},"line":1,"signature_indices":[],"type_indices":[],"documentation_indices":[]}]
+        let mut result: SymbolCandidatesResult = serde_json::from_value(serde_json::json!({
+            "fqdn":"rift://symbol/rust/app#load", "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/app#load","name":"load","kind":"function"},
+            "sources":[{"uri":"rift://source?namespace=local&project=local&worktree=local&path=lib.rs#0-9","language":"rust","origin":{"location":"project","source_kind":"authored"},
+            "signatures":[{"display":"load()","language":"rust","links":[{"range":{"start":0,"end":4},"symbol":"rift://symbol/local/~/rust/app#load"}]}],
+            "documentation":[{"format":"markdown","text":"rift://symbol/local/~/rust/app#load"}]}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}
         }))?;
         let original = result.clone();
-        qualify_symbol_result(&mut result, "example")?;
-        let (SymbolResult::Found(found), SymbolResult::Found(original)) = (result, original) else {
-            return Err("found result required".into());
+        qualify_symbol_result(&mut result, "example:docs")?;
+        let (
+            SymbolCandidatesResult::Candidates {
+                fqdn, candidates, ..
+            },
+            SymbolCandidatesResult::Candidates {
+                fqdn: old_fqdn,
+                candidates: old,
+                ..
+            },
+        ) = (result, original)
+        else {
+            return Err("candidate result required".into());
         };
-        let symbol = &found.symbol;
-        let old_symbol = &original.symbol;
-        let declarations = &found.declarations;
-        let old_declarations = &original.declarations;
+        assert_eq!(fqdn, old_fqdn);
+        let source = &candidates[0].sources[0];
+        assert_eq!(source.uri.selector("project"), Some("example"));
+        assert_eq!(source.uri.selector("profile"), Some("docs"));
+        assert_eq!(source.uri.target(), old[0].sources[0].uri.target());
+        assert_eq!(source.uri.range(), old[0].sources[0].uri.range());
         assert_eq!(
-            symbol.fqdn.as_ref().map(SymbolFqdn::as_str),
-            Some("rift://symbol/local@example/~/rust/app#load")
+            source.signatures[0].links[0].symbol.as_str(),
+            "rift://symbol/local@example:docs/~/rust/app#load"
         );
         assert_eq!(
-            symbol.signatures[0].links[0].symbol.as_str(),
-            "rift://symbol/local@example/~/rust/app#load"
+            source.signatures[0].display,
+            old[0].sources[0].signatures[0].display
         );
-        assert_eq!(symbol.documentation, old_symbol.documentation);
-        assert_eq!(
-            symbol.signatures[0].display,
-            old_symbol.signatures[0].display
-        );
-        assert_eq!(declarations, old_declarations);
+        assert_eq!(source.documentation, old[0].sources[0].documentation);
         Ok(())
     }
 }

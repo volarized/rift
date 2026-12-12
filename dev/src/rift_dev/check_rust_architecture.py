@@ -22,6 +22,8 @@ TEST_ATTRIBUTE = re.compile(r"#\[(?:tokio::)?test\b")
 MODULE_DECLARATION = re.compile(r"^mod (\w+);", re.MULTILINE)
 
 EXPECTED_EDGES = {
+    # Development edge only: shared proxy fixtures use the analyzer public-address projection.
+    "rift -> rift-analysis",
     "rift -> rift-core",
     "rift -> rift-error",
     # Development edges only: share the surface-validation fixture with the proxy suite.

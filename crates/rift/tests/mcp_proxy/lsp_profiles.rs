@@ -6,8 +6,8 @@ use std::path::Path;
 
 use crate::workspace_client::query;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
-use rift_protocol::mcp_symbol::SymbolResult;
 use rift_protocol::query::{QueryLanguage, QueryParams};
+use rift_protocol::symbol_read::SymbolCandidatesResult;
 use serde_json::{Value, json};
 
 use crate::harness::{
@@ -130,40 +130,34 @@ async fn symbol_read(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
     hit: &ProfileSymbol,
 ) -> TestResult<Value> {
-    let id = &hit.id;
-    let arguments = json!({
-        "fqdn":id,
-    });
-    let answer = proxied_call(client, "symbols", &arguments).await?;
-    let result: SymbolResult = serde_json::from_value(answer.clone())
-        .map_err(|error| format!("invalid symbol result: {error}; {answer}"))?;
-    let SymbolResult::Found(found) = result else {
-        return Err(format!("symbol not found: request {arguments}; {answer}").into());
+    let request = crate::workspace_client::symbol_source_request(hit.id.as_str(), "lib.rs")?;
+    let answer = proxied_call(client, "symbols", &request).await?;
+    let result: SymbolCandidatesResult = serde_json::from_value(answer.clone())?;
+    let SymbolCandidatesResult::Candidates {
+        fqdn, candidates, ..
+    } = result
+    else {
+        return Err(format!("symbol not found: {request}; {answer}").into());
     };
-    let symbol = &found.symbol;
-    let declarations = &found.declarations;
-    assert_eq!(symbol.fqdn.as_ref(), Some(id), "{answer}");
-    assert_eq!(declarations.len(), 1, "{answer}");
-    let syntax_elements = proxied_call(
-        client,
-        "symbols",
-        &json!({"fqdn":id, "revision":answer["revision"]}),
-    )
-    .await?;
     assert_eq!(
-        syntax_elements["declarations"][0]["source"]["text"].as_str(),
-        Some(hit.source.as_str()),
-        "{syntax_elements}"
-    );
-    assert_eq!(
-        declarations[0]
-            .binding
-            .path
-            .as_ref()
-            .map(|path| path.0.as_str()),
-        Some("lib.rs"),
+        fqdn.as_str(),
+        request["fqdn"].as_str().ok_or("public address")?,
         "{answer}"
     );
+    assert_eq!(candidates.len(), 1, "{answer}");
+    assert_eq!(candidates[0].sources.len(), 1, "{answer}");
+    let source = &candidates[0].sources[0].uri;
+    assert_eq!(
+        source.target(),
+        &rift_protocol::identity::SourceTarget::Path("lib.rs".into()),
+        "{answer}"
+    );
+    let syntax = crate::workspace_client::syntax_rows(client, hit.id.as_str(), None).await?;
+    let root = syntax
+        .iter()
+        .find(|row| row["index"]["value"] == "0")
+        .ok_or("source syntax root")?;
+    assert_eq!(query::literal(root, "source")?, hit.source.as_str());
     Ok(answer)
 }
 
@@ -177,7 +171,7 @@ async fn named_missing_read(
     "beacpn".clone_into(declarations.last_mut().ok_or("symbol declaration absent")?);
     let missing = identity.with_path(&identity.path().with_declarations(declarations))?;
     for _ in 0..2 {
-        let arguments = json!({"fqdn":missing});
+        let arguments = crate::workspace_client::symbol_source_request(missing.as_str(), "lib.rs")?;
         let response = within(
             "named missing symbol",
             client.call_tool(
@@ -187,29 +181,22 @@ async fn named_missing_read(
         )
         .await??;
         assert_eq!(response.is_error, Some(false), "{response:?}");
-        assert!(
-            response.content[0]
-                .as_text()
-                .is_some_and(|block| block.text.contains("not found.")),
-            "{response:?}"
-        );
+        let text = &response.content[0]
+            .as_text()
+            .ok_or("compact candidate response")?
+            .text;
+        assert!(text.contains("unavailable"), "{response:?}");
         let value = response
             .structured_content
             .ok_or("typed missing answer absent")?;
-        let value = value["symbols"][0].clone();
-        assert_eq!(value["symbol_not_found"]["fqdn"], missing.as_str());
-        let message = format!("Symbol {} not found.", missing.as_str());
-        assert_eq!(value["symbol_not_found"]["message"], message);
-        assert!(
-            value["symbol_not_found"]["alternatives"]
-                .as_array()
-                .is_some_and(|matches| matches
-                    .iter()
-                    .any(|candidate| candidate["fqdn"] == found.as_str())),
-            "{value:#}"
-        );
-        let result: SymbolResult = serde_json::from_value(value)?;
-        assert!(matches!(result, SymbolResult::Missing { .. }));
+        let result: SymbolCandidatesResult = serde_json::from_value(value["symbols"][0].clone())?;
+        assert!(matches!(
+            result,
+            SymbolCandidatesResult::Unavailable {
+                reason: rift_protocol::symbol_read::SymbolUnavailableReason::Selection,
+                ..
+            }
+        ));
     }
     Ok(())
 }
@@ -235,11 +222,23 @@ async fn caller_read(
     let rows = query::rows(&answer)?;
     assert_eq!(rows.len(), 1, "{answer}");
     let caller = query::iri(&rows[0], "symbol")?;
-    let syntax_elements = proxied_call(client, "symbols", &json!({"fqdn":caller})).await?;
+    let request = crate::workspace_client::symbol_source_request(caller, "caller.rs")?;
+    let candidates = proxied_call(client, "symbols", &request).await?;
     assert_eq!(
-        syntax_elements["declarations"][0]["source"]["text"],
-        "pub fn caller() -> u32 {\n    beacon()\n}",
-        "{syntax_elements}"
+        candidates["candidates"]
+            .as_array()
+            .ok_or("caller candidates")?
+            .len(),
+        1
+    );
+    let syntax = crate::workspace_client::syntax_rows(client, caller, None).await?;
+    let root = syntax
+        .iter()
+        .find(|row| row["index"]["value"] == "0")
+        .ok_or("caller syntax root")?;
+    assert_eq!(
+        query::literal(root, "source")?,
+        "pub fn caller() -> u32 {\n    beacon()\n}"
     );
     assert_eq!(
         SymbolFqdn::parse(query::iri(&rows[0], "symbol")?)?.namespace(),
