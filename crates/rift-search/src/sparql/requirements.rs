@@ -296,6 +296,13 @@ impl GraphQuery {
                     expressions.extend([left.as_ref(), right.as_ref()]);
                 }
                 QueryExpression::Path { subject, path, .. } => locations.push((subject, path)),
+                QueryExpression::Graph {
+                    name: NamedNodePattern::NamedNode(graph),
+                    ..
+                } if self
+                    .retrieval_requests()
+                    .iter()
+                    .any(|selection| &selection.graph == graph) => {}
                 _ => return None,
             }
         }

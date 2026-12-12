@@ -200,6 +200,20 @@ fn discovery_keeps_compatible_artifacts_and_exact_addresses_select_the_artifact(
     let address = SourceAddress::parse("rift://source?namespace=pypi&registry=pypi.org&package=beacon-tools&revision=1.0.0&artifact=beacon_tools-1.0.0-py3-none-any.whl&path=beacon.py").expect("exact artifact");
     assert_eq!(catalog[0].accept_source(&address), Ok(()));
     assert_eq!(
+        GlobalContext::default().select_exact(&address, &catalog, &[]),
+        Err(SelectionUnavailable::InsufficientCoverage)
+    );
+    assert_eq!(
+        GlobalContext::default().select_exact(&address, &catalog, &native),
+        Err(SelectionUnavailable::Unavailable)
+    );
+    let source_address = SourceAddress::parse("rift://source?namespace=pypi&registry=pypi.org&package=beacon-tools&revision=1.0.0&artifact=beacon_tools-1.0.0.tar.gz&path=beacon.py").expect("source artifact");
+    assert_eq!(
+        GlobalContext::default().select_exact(&source_address, &catalog, &[]),
+        Ok(&catalog[2])
+    );
+
+    assert_eq!(
         GlobalContext::default().select_exact(&address, &catalog, &tags),
         Ok(&catalog[0])
     );

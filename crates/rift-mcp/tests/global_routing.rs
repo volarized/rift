@@ -3280,3 +3280,82 @@ async fn an_exact_global_query_refuses_conflicting_release_pins_before_http() ->
     server_task.await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn pattern_graph_acquisitions_preserve_publications_for_hits_and_misses() -> TestResult {
+    for empty in [false, true] {
+        for changed in [false, true] {
+            let second = if empty { "missing_pattern" } else { "beacon" };
+            let fixture = GlobalFixture::start_with(FixtureOptions {
+                changed_pattern: changed.then_some(second),
+                query_narrowed: false,
+                edges: EdgeFixture::Outgoing,
+                ..Default::default()
+            })
+            .await?;
+            let configuration = format!(
+                "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\nrequest_timeout = \"1s\"\nconnect_timeout = \"100ms\"\n",
+                fixture.endpoint
+            );
+            let configuration = format!("{configuration}\n{DEMO_PACKAGE}");
+            let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
+            let packages = json!([{"manager":"cargo", "registry":"crates.io", "name":"demo", "version":"1.0.0"}]).to_string();
+            let statement = format!(
+                "SELECT ?symbol {{ SERVICE :search {{ ?one :pattern 'helper_beacon'; :scope 'global'; :packages '{packages}'^^rdf:JSON; :target 'symbol'; :symbol ?symbol }} SERVICE :search {{ ?two :pattern '{second}'; :scope 'global'; :packages '{packages}'^^rdf:JSON; :target 'symbol'; :symbol ?symbol }} }}"
+            );
+            let answer = call_retrying_acceptance(
+                &client,
+                tool_request("search", &json!({"query":statement})),
+            )
+            .await?;
+            if changed {
+                assert_eq!(answer["reason"], "view_context", "{answer:#}");
+            } else {
+                assert!(answer.get("answer").is_some(), "{answer:#}");
+                assert_eq!(
+                    answer["answer"]["bindings"]
+                        .as_array()
+                        .expect("bindings")
+                        .len(),
+                    usize::from(!empty),
+                    "{answer:#}"
+                );
+            }
+            assert_eq!(pattern_requests(&fixture).await.len(), 2);
+            let seed = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+            let statement = format!(
+                "SELECT ?symbol {{ <{seed}> :contains ?callee . ?callee :name ?name . SERVICE :search {{ ?hit :pattern '{second}'; :scope 'global'; :target 'symbol'; :symbol ?symbol . ?symbol :name ?name }} }}"
+            );
+            let answer = call_retrying_acceptance(
+                &client,
+                tool_request("search", &json!({"query":statement})),
+            )
+            .await?;
+            if changed {
+                assert_eq!(answer["reason"], "view_context", "{answer:#}");
+            } else {
+                assert!(answer.get("answer").is_some(), "{answer:#}");
+                assert_eq!(
+                    answer["answer"]["bindings"]
+                        .as_array()
+                        .expect("bindings")
+                        .len(),
+                    usize::from(!empty),
+                    "{answer:#}; requests={:?}",
+                    fixture.requests().await
+                );
+            }
+            assert_eq!(pattern_requests(&fixture).await.len(), 3);
+            assert!(fixture.requests().await.iter().any(|request| {
+                request
+                    .uri
+                    .split('?')
+                    .next()
+                    .is_some_and(|path| path.ends_with("/edges"))
+            }));
+            client.cancel().await?;
+            server_task.await?;
+        }
+    }
+    Ok(())
+}

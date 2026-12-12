@@ -171,6 +171,8 @@ pub(crate) enum Hold {
 /// How the fixture answers, beyond the collection it holds.
 #[derive(Clone, Copy)]
 pub(crate) struct FixtureOptions {
+    /// A pattern whose response reports a changed analyzer revision.
+    pub(crate) changed_pattern: Option<&'static str>,
     /// What the symbol and search endpoints answer.
     pub(crate) symbol: SymbolFixture,
     /// The named symbol whose exact read the fixture refuses.
@@ -200,6 +202,7 @@ pub(crate) struct FixtureOptions {
 impl Default for FixtureOptions {
     fn default() -> Self {
         Self {
+            changed_pattern: None,
             symbol: SymbolFixture::Valid,
             refused_symbol: None,
             hold: None,
@@ -423,7 +426,15 @@ async fn global_handler(
     if path.ends_with("/search") && body.get("pattern").is_some() {
         return pattern_page(&body).map_or_else(
             || StatusCode::BAD_REQUEST.into_response(),
-            |page| state.response(numbered_result(page, "items", page_number, max_results)),
+            |mut page| {
+                if options
+                    .changed_pattern
+                    .is_some_and(|pattern| body["pattern"] == pattern)
+                {
+                    page["analyzer_revision"] = json!("analyzer-v2");
+                }
+                state.response(numbered_result(page, "items", page_number, max_results))
+            },
         );
     }
     if path.ends_with("/search") {
@@ -570,6 +581,13 @@ fn symbol_edges(request: &Value) -> Value {
         .map(|(index, seed)| {
             let mut edge = json!({"from": seed, "to": target,
                 "kind": "contains", "kinds": ["contains"], "derivation": "resolution"});
+            if request
+                .pointer("/include/providers")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                edge["providers"] = json!(["static"]);
+            }
             if let Some(name) = DECLARATIONS
                 .iter()
                 .find(|name| json!(collected_identity(SymbolFixture::Valid, name)) == *seed)

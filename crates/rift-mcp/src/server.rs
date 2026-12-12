@@ -19,6 +19,7 @@ use rift_protocol::configuration::{
     LspConfiguration, SEARCH_BUSY_TIMEOUT_MS_MAX, SEARCH_POOL_SLOTS_MAX, SERVER_NUM_WORKERS_MAX,
     SearchConfiguration, ServerConfiguration,
 };
+use rift_protocol::context::PublicationAgreement;
 use rift_protocol::error as wire;
 use rift_protocol::lock::ProductIdentity;
 use rift_protocol::map::LspState;
@@ -49,8 +50,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::failure::{McpErrorExt as _, McpErrorFailExt as _, WireFailure as _};
 use crate::global::{
-    GlobalRoute, GlobalState, ReadContext, callee_declarations, merge_patterns, merge_search,
-    package_patterns, package_search,
+    GlobalRoute, GlobalState, ReadContext, callee_declarations, captured_package_search,
+    merge_patterns, merge_search, package_patterns,
 };
 use crate::history::{AnalysisGate, HistoryLane};
 use crate::http::IdleTracker;
@@ -2342,41 +2343,41 @@ impl RiftMcp {
         Box::pin(self.graph_query(params)).await
     }
 
-    async fn search(
-        &self,
-        Parameters(params): Parameters<SearchParams>,
-    ) -> Result<Json<rift_protocol::search_read::SearchReadResult>, ToolFailure> {
-        if let Some(captured) = self.captured_query(&params, false).await? {
-            return Ok(Json(captured));
-        }
-        self.search_result(params).await.map(|(Json(answer), _)| {
-            Json(rift_protocol::search_read::SearchReadResult::Results(
-                Box::new(answer),
-            ))
-        })
-    }
-
     async fn graph_search(
         &self,
         params: SearchParams,
-    ) -> Result<rift_protocol::search_read::SearchReadResult, ToolFailure> {
+        require_ready_ranking: bool,
+    ) -> Result<
+        (
+            rift_protocol::search_read::SearchReadResult,
+            PublicationAgreement,
+        ),
+        ToolFailure,
+    > {
         use rift_protocol::search_read::SearchReadResult;
 
-        if let Some(captured) = self.captured_query(&params, true).await? {
-            return Ok(captured);
+        if let Some(captured) = self.captured_query(&params, require_ready_ranking).await? {
+            let publication = match &captured {
+                SearchReadResult::Results(page) => self.retrieval_publication(page)?,
+                SearchReadResult::Unavailable(_) => PublicationAgreement::Unread,
+            };
+            return Ok((captured, publication));
         }
         let current = params.view.is_none() && params.revision.is_none();
-        let (Json(page), lexical_commit_pending) = self.search_result(params).await?;
-        if current && lexical_commit_pending {
-            return Ok(SearchReadResult::Unavailable(
-                rift_protocol::search_read::SearchUnavailable::Unavailable {
-                    reason: rift_protocol::symbol_read::SymbolUnavailableReason::IndexPreparing,
-                    view: page.view,
-                    warnings: page.warnings,
-                },
+        let (Json(page), lexical_commit_pending, publication) = self.search_result(params).await?;
+        if require_ready_ranking && current && lexical_commit_pending {
+            return Ok((
+                SearchReadResult::Unavailable(
+                    rift_protocol::search_read::SearchUnavailable::Unavailable {
+                        reason: rift_protocol::symbol_read::SymbolUnavailableReason::IndexPreparing,
+                        view: page.view,
+                        warnings: page.warnings,
+                    },
+                ),
+                publication,
             ));
         }
-        Ok(SearchReadResult::Results(Box::new(page)))
+        Ok((SearchReadResult::Results(Box::new(page)), publication))
     }
 
     async fn search_retrieval_call(
@@ -2397,18 +2398,19 @@ impl RiftMcp {
                 }
             };
         let current = params.view.is_none() && params.revision.is_none();
-        match self.search(Parameters(params)).await {
-            Ok(answer) => {
+        match self.graph_search(params, false).await {
+            Ok((answer, publication)) => {
                 use rift_protocol::search_read::SearchReadResult;
-                let coverage = match &answer.0 {
+                let coverage = match &answer {
                     SearchReadResult::Results(page) => {
                         candidates::retrieval_coverage_for(page.warnings.iter(), current)
                     }
                     SearchReadResult::Unavailable(_) => None,
                 };
-                let mut response = answer.into_call_tool_result()?;
+                let mut response = Json(answer).into_call_tool_result()?;
                 if let CallToolResponse::Complete(result) = &mut response {
                     candidates::set_retrieval_coverage(result, coverage);
+                    candidates::set_retrieval_publication(result, &publication);
                 }
                 Ok(response)
             }
@@ -2419,18 +2421,18 @@ impl RiftMcp {
     async fn search_result(
         &self,
         params: SearchParams,
-    ) -> Result<(Json<SearchResult>, bool), ToolFailure> {
+    ) -> Result<(Json<SearchResult>, bool, PublicationAgreement), ToolFailure> {
         if params.target == rift_protocol::read::SearchParamsTarget::Commit {
             return self
                 .commit_search(params)
                 .await
-                .map(|answer| (answer, false));
+                .map(|answer| (answer, false, PublicationAgreement::Unread));
         }
         if let Some(change) = params.change.clone() {
             return self
                 .change_search(params, change)
                 .await
-                .map(|answer| (answer, false));
+                .map(|answer| (answer, false, PublicationAgreement::Unread));
         }
         let Some(git) = params.revision.as_ref().and_then(Revision::git_revision) else {
             return rift_tracing::traced!(
@@ -2446,7 +2448,7 @@ impl RiftMcp {
             reads.search(&params, &StoreAnswer::identifier_only())
         })
         .await
-        .map(|answer| (answer, false))
+        .map(|answer| (answer, false, PublicationAgreement::Unread))
     }
 
     /// Answers a commit search from the history store the server opened, behind the
@@ -2557,7 +2559,7 @@ impl RiftMcp {
     async fn current_tree_search(
         &self,
         params: SearchParams,
-    ) -> Result<(Json<SearchResult>, bool), ToolFailure> {
+    ) -> Result<(Json<SearchResult>, bool, PublicationAgreement), ToolFailure> {
         let (resolved, ranking, references, deadline) = self.current_search_inputs(&params).await?;
         let lexical_commit_pending = ranking.lexical_commit_pending;
         self.route_current_tree_search(
@@ -2569,7 +2571,7 @@ impl RiftMcp {
             deadline,
         )
         .await
-        .map(|answer| (answer, lexical_commit_pending))
+        .map(|(answer, publication)| (answer, lexical_commit_pending, publication))
     }
 
     async fn current_search_inputs(
@@ -2649,7 +2651,7 @@ impl RiftMcp {
         warnings: Vec<ReadWarning>,
         references: EngineReferences,
         deadline: RequestDeadline,
-    ) -> Result<Json<SearchResult>, ToolFailure> {
+    ) -> Result<(Json<SearchResult>, PublicationAgreement), ToolFailure> {
         let references = Arc::new(references);
         if params.pattern.is_some() && !params.scope.is_project() {
             return self
@@ -2668,7 +2670,7 @@ impl RiftMcp {
                 .current_tree_search_selected(&resolved, params, answer, references)
                 .await?;
             answer.0.warnings.extend(warnings);
-            return Ok(answer);
+            return Ok((answer, PublicationAgreement::Unread));
         };
 
         let limit = rift_server::search_page_limit(&params)
@@ -2699,16 +2701,21 @@ impl RiftMcp {
                 &configuration,
                 &read_context,
                 |client, packages| async move {
-                    package_search(&client, requested, parsed, &packages).await
+                    captured_package_search(&client, requested, parsed, &packages).await
                 },
             )
             .await;
-        let remote_warnings = std::mem::take(&mut remote.warnings);
-        let mut answer = merge_search(&params, limit, local, remote)
+        let publication = if route.client.is_some() && !route.remote_packages.is_empty() {
+            PublicationAgreement::Read(remote.publication.take())
+        } else {
+            PublicationAgreement::Unread
+        };
+        let remote_warnings = std::mem::take(&mut remote.candidates.warnings);
+        let mut answer = merge_search(&params, limit, local, remote.candidates)
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         answer.warnings.extend(remote_warnings);
         answer.warnings.extend(route.warnings());
-        Ok(Json(answer))
+        Ok((Json(answer), publication))
     }
 
     /// Routes one current-tree `pattern` search whose `scope` reaches packages: the
@@ -2724,7 +2731,7 @@ impl RiftMcp {
         warnings: Vec<ReadWarning>,
         references: Arc<EngineReferences>,
         deadline: RequestDeadline,
-    ) -> Result<Json<SearchResult>, ToolFailure> {
+    ) -> Result<(Json<SearchResult>, PublicationAgreement), ToolFailure> {
         let limit = rift_server::search_page_limit(&params)
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         let mut collected = params.clone();
@@ -2750,9 +2757,14 @@ impl RiftMcp {
                 package_patterns(&client, requested, &packages).await
             })
             .await;
+        let publication = if route.client.is_some() && !route.remote_packages.is_empty() {
+            PublicationAgreement::Read(remote.publication.clone())
+        } else {
+            PublicationAgreement::Unread
+        };
         let mut answer = merge_patterns(&params, limit, local, remote);
         answer.warnings.extend(route.warnings());
-        Ok(Json(answer))
+        Ok((Json(answer), publication))
     }
 
     /// Resolves the package context and runs `read` over the packages the global API
@@ -6496,7 +6508,7 @@ done
             &self,
             params: Parameters<SearchParams>,
         ) -> Result<super::Json<SearchResult>, super::ToolFailure> {
-            let super::Json(answer) = self.search(params).await?;
+            let (answer, _) = self.graph_search(params.0, false).await?;
             match answer {
                 rift_protocol::search_read::SearchReadResult::Results(answer) => {
                     Ok(super::Json(*answer))
@@ -11880,7 +11892,7 @@ done
         );
 
         let params = serde_json::from_value(json!({"query": "beacon", "scope": "local"}))?;
-        let pending = server.graph_search(params).await?;
+        let (pending, _) = server.graph_search(params, true).await?;
         assert!(matches!(
             pending,
             rift_protocol::search_read::SearchReadResult::Unavailable(

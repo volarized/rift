@@ -810,7 +810,8 @@ impl ReadService {
     /// removes its last, and no project environment it listed lists differently now.
     ///
     /// A revision snapshot has no source policy to place a path's language with and
-    /// answers `false`.
+    /// answers `false`. An incomplete resolver observation capture also answers `false`:
+    /// an omitted input cannot establish that the dependency context is unchanged.
     #[must_use]
     pub fn dependency_context_outlives(
         &self,
@@ -820,6 +821,9 @@ impl ReadService {
         let Some(source_policy) = self.source_policy.as_deref() else {
             return false;
         };
+        if self.context.resolver_inputs().is_none() {
+            return false;
+        }
         let touches_input = changes.paths().any(|path| {
             let path = project_path(path);
             self.context.depends_on(&path) || rift_dependency::is_claimed_manifest(&path)
@@ -2474,6 +2478,93 @@ pub(crate) mod tests {
             &|| false,
         )?;
         Ok(pending.with_dependency_context(Arc::new(context)))
+    }
+
+    #[test]
+    fn incomplete_resolver_observations_cannot_outlive_a_runtime_rebuild() -> TestResult {
+        use rift_dependency::{FileObservation, StaticInputs};
+        use rift_protocol::dependencies::DependenciesCollectionConfiguration;
+
+        struct Manifests;
+        impl StaticInputs for Manifests {
+            fn collection(&self) -> DependenciesCollectionConfiguration {
+                DependenciesCollectionConfiguration {
+                    manifests: 4096,
+                    ..Default::default()
+                }
+            }
+            fn read_file(&mut self, path: &std::path::Path, _: u64) -> FileObservation {
+                if path.file_name().is_some_and(|name| name == "package.json") {
+                    FileObservation::Bytes(br#"{"name":"beacon","version":"1.0.0"}"#.to_vec())
+                } else {
+                    FileObservation::Absent
+                }
+            }
+            fn canonical_path(&mut self, _: &std::path::Path) -> Option<std::path::PathBuf> {
+                None
+            }
+            fn list_directory(&mut self, _: &std::path::Path, _: usize) -> Vec<String> {
+                Vec::new()
+            }
+        }
+        let directory = TempDir::new()?;
+        let service = ReadService::build_awaiting_context(super::ReadServiceBuild {
+            root: directory.path(),
+            limits: WorkspaceIndexLimits::default(),
+            visibility: &SourceVisibility::default(),
+            text_inclusion: &rift_core::TextFileInclusion::default(),
+            languages: &LanguageFileSelections::default(),
+            history: HistoryConfiguration::default(),
+            dependencies: DependenciesConfiguration::default(),
+            cancelled: &|| false,
+            content_cache: None,
+        })?;
+        let resolve = |count| {
+            let visible = (0..count)
+                .map(|index| ProjectPath(format!("p{index:04}/package.json")))
+                .collect::<Vec<_>>();
+            rift_dependency::resolve_context(
+                directory.path(),
+                &visible,
+                &[&rift_dependency::NpmResolver, &rift_dependency::BunResolver],
+                &mut Manifests,
+                &[],
+            )
+        };
+        let complete = resolve(1);
+        assert!(complete.resolver_inputs().is_some());
+        let overflow = resolve(4096);
+        assert!(
+            overflow.resolver_inputs().is_none(),
+            "five probes per manifest exceed the observation bound"
+        );
+        let omitted = ProjectPath("p4095/bun.lock".into());
+        assert!(
+            !overflow.inputs().any(|path| path == &omitted),
+            "negative probe was omitted"
+        );
+        let changes = rift_index::PathChanges::between(
+            &rift_index::WorkspaceDigests::new([]),
+            &rift_index::WorkspaceDigests::new([(
+                rift_core::ProjectPath::new(&omitted.0)?,
+                rift_index::FileDigest::of(b"created"),
+            )]),
+        );
+        let complete = service.with_dependency_context(Arc::new(complete));
+        assert!(complete.dependency_context_outlives(&changes, complete.workspace_index()));
+        let incomplete = service.with_dependency_context(Arc::new(overflow));
+        assert!(!incomplete.dependency_context_outlives(&changes, incomplete.workspace_index()));
+        assert!(
+            !incomplete.dependency_context_outlives(
+                &rift_index::PathChanges::between(
+                    &rift_index::WorkspaceDigests::new([]),
+                    &rift_index::WorkspaceDigests::new([])
+                ),
+                incomplete.workspace_index()
+            ),
+            "an incomplete capture cannot establish reuse"
+        );
+        Ok(())
     }
 
     #[test]

@@ -10,6 +10,7 @@ impl GlobalContext {
     ///
     /// # Errors
     /// Refuses missing state, conflicting pins, ambiguous artifacts or uncovered source selectors.
+    /// A tagged wheel requires established compatibility tags even when its filename is explicit.
     pub fn select_exact<'catalog>(
         &self,
         source: &SourceAddress,
@@ -57,6 +58,13 @@ impl GlobalContext {
         let mut failure = SelectionUnavailable::Unavailable;
         for entry in selected {
             match entry.accept_source(source) {
+                Ok(())
+                    if entry
+                        .artifact()
+                        .is_some_and(|artifact| !artifact.applicable(compatibility)) =>
+                {
+                    failure = SelectionUnavailable::InsufficientCoverage;
+                }
                 Ok(()) if exact.is_some_and(|held| held != entry) => {
                     return Err(SelectionUnavailable::Ambiguous);
                 }

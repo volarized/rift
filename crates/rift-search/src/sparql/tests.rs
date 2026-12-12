@@ -276,6 +276,23 @@ fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
 }
 
 #[test]
+fn retrieval_graph_keeps_the_anchored_adjacency_selection() {
+    let limits = GraphLimits::default();
+    let plain = GraphQuery::parse(
+        &format!("SELECT ?target {{ <{MAIN}> :calls ?target }}"),
+        &limits,
+    )
+    .expect("anchored query");
+    let expected = plain.adjacency_selection().expect("anchored selection");
+    for input in ["query", "pattern"] {
+        let query = GraphQuery::parse(&format!("SELECT ?target {{ <{MAIN}> :calls ?target . SERVICE :search {{ ?hit :{input} 'beacon'; :scope 'global'; :symbol ?target }} }}"), &limits).expect("connected retrieval");
+        assert_eq!(query.adjacency_selection(), Some(expected.clone()));
+        let query = GraphQuery::parse(&format!("SELECT ?target {{ ?caller :calls ?target . SERVICE :search {{ ?hit :{input} 'beacon'; :scope 'global'; :symbol ?target }} }}"), &limits).expect("unanchored retrieval");
+        assert!(query.adjacency_selection().is_none());
+    }
+}
+
+#[test]
 fn one_anchored_reifier_selects_the_same_adjacency_as_its_call() {
     let source = format!(
         "SELECT ?target ?start {{ <{MAIN}> :calls ?target {{| :targetContribution [ :start ?start ] |}} . }}"
