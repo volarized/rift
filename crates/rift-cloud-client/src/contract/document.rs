@@ -718,9 +718,12 @@ fn symbols() -> Value {
 }
 
 fn sources() -> Value {
+    let unit = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs";
+    let uri = format!("{unit}#0-12");
+    let position = json!({"unit":unit,"line":0,"character":7});
     json!({
         "summary": "Read selected source bytes and syntax, or find declarations at source positions.",
-        "description": "The server reads the exact source address in `uri`. With `include: [\"syntax\"]`, the answer includes metadata for elements entirely in range. Offsets refer to the full file. A request naming `positions` finds declarations at those coordinates. Unavailable bytes or coverage produce a typed refusal.",
+        "description": "The server reads the exact source address in `uri`. With `include: [\"syntax\"]`, metadata identifies the established declaration holding each element. Offsets refer to the full file. Each position names a whole collected file in `unit`; origin and state are part of that address. Found results carry a logical symbol and exact target source. Missing requires complete coverage; competing innermost declarations yield unavailable.",
         "requestBody": {
             "required": true,
             "content": {"application/json": {
@@ -728,10 +731,11 @@ fn sources() -> Value {
                     {"$ref": "#/components/schemas/ReadSourceParams"},
                     {"$ref": "#/components/schemas/FindDeclarationsParams"}
                 ]},
-                "examples": {"source": {"value": {
-                    "uri": "rift://source?namespace=cargo&registry=crates.io&package=itoa&revision=1.0.18&path=src/lib.rs#0-12",
-                    "include": ["syntax"]
-                }}}
+                "examples": {
+                    "source": {"value": {"uri": uri, "include": ["syntax"]}},
+                    "positions_utf8": {"value": {"position_encoding":"utf-8","positions":[position]}},
+                    "positions_utf16": {"value": {"position_encoding":"utf-16","positions":[position]}}
+                }
             }}
         },
         "responses": {"200": {
@@ -741,12 +745,14 @@ fn sources() -> Value {
                     {"$ref": "#/components/schemas/ReadSourceResult"},
                     {"$ref": "#/components/schemas/FindDeclarationsResult"}
                 ]},
-                "examples": {"source": {"value": {
-                    "contents": [{
-                        "uri": "rift://source?namespace=cargo&registry=crates.io&package=itoa&revision=1.0.18&path=src/lib.rs#0-12",
-                        "mimeType": "text/plain", "text": "pub fn f(){}"
-                    }], "syntax": []
-                }}}
+                "examples": {
+                    "source": {"value": {
+                        "contents": [{"uri":uri,"mimeType":"text/plain","text":"pub fn f(){}"}],
+                        "syntax": [{"unit":unit,"contribution":uri,"range":{"start":0,"end":12},"language":"rust","kind":"function_item","kinds":["declaration","definition"],"index":0}]
+                    }},
+                    "positions": {"value": {"results":[{"outcome":"found","position":position,"fqdn":"rift://symbol/rust/demo#f","kind":"function","target_source":uri}]}},
+                    "unavailable": {"value": {"outcome":"unavailable","reason":"insufficient_coverage"}}
+                }
             }}
         }}
     })
@@ -1819,4 +1825,63 @@ fn patterns_200_valid() -> Value {
         "summary": "Valid response",
         "value": patterns_200_valid_value(),
     })
+}
+
+#[cfg(test)]
+mod source_example_tests {
+    #[test]
+    fn every_source_example_uses_generated_request_or_response_types() {
+        let operation = super::sources();
+        let requests = operation["requestBody"]["content"]["application/json"]["examples"]
+            .as_object()
+            .expect("request examples");
+        let mut count = 0;
+        for (name, example) in requests {
+            let value = example["value"].clone();
+            if name == "source" {
+                let request = crate::generated::ReadSourceParams {
+                    uri: value["uri"].as_str().expect("source URI").to_owned(),
+                    include: Some(
+                        serde_json::from_value(value["include"].clone()).expect("source include"),
+                    ),
+                };
+                validator::Validate::validate(&request).expect("valid generated source request");
+                assert_eq!(
+                    serde_json::to_value(request).expect("serialized request"),
+                    value
+                );
+            } else {
+                let request = crate::generated::FindDeclarationsParams {
+                    position_encoding: serde_json::from_value(value["position_encoding"].clone())
+                        .expect("encoding"),
+                    positions: serde_json::from_value(value["positions"].clone())
+                        .expect("whole-file positions"),
+                };
+                validator::Validate::validate(&request).expect("valid generated position request");
+                assert_eq!(
+                    serde_json::to_value(request).expect("serialized request"),
+                    value
+                );
+            }
+            count += 1;
+        }
+        let responses = operation["responses"]["200"]["content"]["application/json"]["examples"]
+            .as_object()
+            .expect("response examples");
+        for (name, example) in responses {
+            let value = example["value"].clone();
+            if name == "positions" {
+                serde_json::from_value::<crate::generated::FindDeclarationsResult>(value)
+                    .expect("generated position result");
+            } else {
+                serde_json::from_value::<crate::generated::ReadSourceResult>(value)
+                    .expect("generated source result");
+            }
+            count += 1;
+        }
+        assert_eq!(
+            count, 6,
+            "both position encodings, bytes, syntax and typed refusal remain covered"
+        );
+    }
 }

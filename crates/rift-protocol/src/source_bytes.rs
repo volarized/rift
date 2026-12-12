@@ -83,6 +83,10 @@ impl SourceContent {
 pub struct SourceSyntaxElement {
     /// File address without a byte-range fragment.
     pub unit: SourceAddress,
+    /// Established declaration that owns this element, using the shared syntax placement.
+    /// Omitted for file syntax outside established declarations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contribution: Option<SourceAddress>,
     /// Zero-based bytes in the file.
     pub range: TextRange,
     /// Grammar that supplied the element.
@@ -130,6 +134,33 @@ pub enum SourceUnavailable {
         /// Cause of unavailability.
         reason: SymbolUnavailableReason,
     },
+}
+
+/// Whether an address selects a collected source and its immutable state.
+#[must_use]
+pub fn is_collected_source(uri: &SourceAddress) -> bool {
+    match uri.namespace() {
+        SourceNamespace::Cargo
+        | SourceNamespace::Pypi
+        | SourceNamespace::Npm
+        | SourceNamespace::Maven => {
+            uri.selector("registry").is_some()
+                && uri.selector("package").is_some()
+                && uri.selector("revision").is_some()
+        }
+        SourceNamespace::Stdlib => {
+            uri.selector("runtime").is_some() && uri.selector("revision").is_some()
+        }
+        SourceNamespace::Git => {
+            uri.selector("host").is_some()
+                && uri.selector("repository").is_some()
+                && uri
+                    .selector("revision")
+                    .is_some_and(crate::revision::is_commit_id)
+        }
+        SourceNamespace::Url => true,
+        SourceNamespace::Local => false,
+    }
 }
 
 /// Converts an internal source key only after its owner and state were selected.

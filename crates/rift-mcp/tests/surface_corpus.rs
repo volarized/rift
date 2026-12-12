@@ -123,7 +123,7 @@ pub(crate) async fn prepared_corpus(
 ) -> Result<Vec<(&'static str, Value)>, Box<dyn std::error::Error>> {
     let mut requests = corpus();
     for (tool, request) in &mut requests {
-        if matches!(*tool, "symbols" | "edges") {
+        if matches!(*tool, "symbols" | "edges") && request.get("symbol_name").is_none() {
             let name = request["name"]
                 .as_str()
                 .ok_or("corpus declaration name")?

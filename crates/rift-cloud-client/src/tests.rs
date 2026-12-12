@@ -423,6 +423,9 @@ fn operation_response(
     if path.ends_with("/sources") {
         if request_names(request_body, "positions") {
             return match mode {
+                OperationFixture::Declarations => {
+                    json_response(&declaration::declaration_response_json(), None)
+                }
                 OperationFixture::SourceDeclarations(value, status) => {
                     let mut response = json_response(value, None);
                     *response.status_mut() = *status;
@@ -2486,8 +2489,8 @@ async fn declaration_positions_refuse_unproved_global_owners_before_http() {
     use rift_protocol::source_read::FindDeclarationsParams;
     let (server, client) = operation_client(OperationFixture::Valid).await;
     for unit in [
-        "rift://source/project/src/lib.rs",
-        "rift://source/custom/src/lib.rs",
+        "rift://source?namespace=local&path=src/lib.rs",
+        "rift://source?namespace=local&project=demo&path=src/lib.rs",
     ] {
         let request: FindDeclarationsParams = serde_json::from_value(serde_json::json!({
             "position_encoding":"utf-8","positions":[{"unit":unit,"line":0,"character":0}]
@@ -2506,15 +2509,15 @@ async fn declaration_positions_refuse_unproved_global_owners_before_http() {
 async fn source_declaration_batch_preserves_runtime_and_stub_owners_in_request_order() {
     use rift_protocol::source_read::FindDeclarationsParams;
     let positions = serde_json::json!([
-        {"unit":"rift://source/stdlib/cpython/~/Lib/pathlib.py","revision":"rift://revision/stdlib/cpython@3.12.9","line":0,"character":0},
-        {"unit":"rift://source/pypi/types-pathlib/~/pathlib.pyi","revision":"rift://revision/pypi/types-pathlib@1.0.0","origin":{"kind":"registry","endpoint":"pypi.org"},"line":2,"character":3}
+        {"unit":"rift://source?namespace=stdlib&runtime=cpython&revision=3.12.9&path=Lib/pathlib.py","line":0,"character":0},
+        {"unit":"rift://source?namespace=pypi&registry=pypi.org&package=types-pathlib&revision=1.0.0&path=pathlib.pyi","line":2,"character":3}
     ]);
     let request: FindDeclarationsParams = serde_json::from_value(
         serde_json::json!({"position_encoding":"utf-16","positions":positions}),
     )
     .expect("position request");
     let value = serde_json::json!({"results":[
-        {"outcome":"found","position":positions[0],"fqdn":"rift://symbol/stdlib/cpython/~/python/pathlib/Path","kind":"class","revision":"rift://revision/stdlib/cpython@3.12.9"},
+        {"outcome":"found","position":positions[0],"fqdn":"rift://symbol/python/pathlib#Path","kind":"class","target_source":"rift://source?namespace=stdlib&runtime=cpython&revision=3.12.9&path=Lib/pathlib.py#0-20"},
         {"outcome":"unavailable","position":positions[1],"reason":"insufficient_coverage"}
     ],"warnings":[]});
     let (server, client) = operation_client(OperationFixture::SourceDeclarations(
@@ -2550,8 +2553,8 @@ async fn source_declaration_batch_preserves_runtime_and_stub_owners_in_request_o
 async fn source_declaration_batch_refuses_reordering_views_and_whole_batch_missing() {
     use rift_protocol::source_read::FindDeclarationsParams;
     let positions = serde_json::json!([
-        {"unit":"rift://source/stdlib/cpython/~/Lib/pathlib.py","revision":"rift://revision/stdlib/cpython@3.12.9","line":0,"character":0},
-        {"unit":"rift://source/stdlib/cpython/~/Lib/pathlib.py","revision":"rift://revision/stdlib/cpython@3.12.9","line":1,"character":0}
+        {"unit":"rift://source?namespace=stdlib&runtime=cpython&revision=3.12.9&path=Lib/pathlib.py","line":0,"character":0},
+        {"unit":"rift://source?namespace=stdlib&runtime=cpython&revision=3.12.9&path=Lib/pathlib.py","line":1,"character":0}
     ]);
     let request: FindDeclarationsParams = serde_json::from_value(
         serde_json::json!({"position_encoding":"utf-8","positions":positions}),

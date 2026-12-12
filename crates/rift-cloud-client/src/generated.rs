@@ -46,8 +46,6 @@ static REGEX_FACT_PRODUCER_NAME: std::sync::LazyLock<regex::Regex> = std::sync::
 regex::Regex::new("^[a-z][a-z0-9._-]*$").expect("invalid regex"));
 static REGEX_FACT_PRODUCER_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 regex::Regex::new("^[A-Za-z0-9][A-Za-z0-9._+-]*$").expect("invalid regex"));
-static REGEX_RELEASE_ORIGIN_OBJECT_COMMIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-regex::Regex::new("^(?:[0-9a-f]{40}|[0-9a-f]{64})$").expect("invalid regex"));
 static REGEX_SEARCH_HIT_LAST_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new(
@@ -3264,7 +3262,7 @@ impl<'de> serde::Deserialize<'de> for SymbolMatchContext {
     }
 }
 /// The selected source of a package release's bytes.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum ReleaseOrigin {
     /// A package registry and its canonical endpoint.
@@ -3447,6 +3445,8 @@ pub enum SourceContent {
 pub struct SourceSyntaxElement {
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: String,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub contribution: Option<String>,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
     /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
@@ -3602,7 +3602,7 @@ impl SourceUnavailable {
         })
     }
 }
-/// Finds the declarations holding source positions at the releases the positions name.
+/// Finds the declarations holding positions in their selected source states.
 #[derive(
     Debug,
     Clone,
@@ -3651,8 +3651,7 @@ impl<'de> serde::Deserialize<'de> for PositionEncoding {
         }
     }
 }
-/// One exact position in a source unit, at the release of a package or runtime unit.
-#[serde_with::skip_serializing_none]
+/// One exact position in a whole collected source.
 #[derive(
     Debug,
     Clone,
@@ -3664,20 +3663,9 @@ impl<'de> serde::Deserialize<'de> for PositionEncoding {
 )]
 #[serde(deny_unknown_fields)]
 pub struct SourcePosition {
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
     pub unit: String,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    #[validate(
-        length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
-    )]
-    pub revision: Option<String>,
-    /// The selected source of a package release's bytes.
-    pub origin: Option<ReleaseOrigin>,
     /// Zero-based source line.
     #[validate(range(min = 0_u64, max = 2_147_483_647_u64))]
     pub line: u64,
@@ -3691,8 +3679,8 @@ pub struct SourcePosition {
 pub struct FindDeclarationsResult {
     /// Exact outcomes in request order.
     pub results: Vec<DeclarationPositionResult>,
-    /// Typed read warnings, including explicit partial coverage.
-    pub warnings: Option<Vec<ReadWarning>>,
+    /// Typed source refusals affecting batch coverage.
+    pub warnings: Option<Vec<SourceUnavailable>>,
 }
 /// One submitted source position and its exact declaration outcome.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -3701,13 +3689,13 @@ pub enum DeclarationPositionResult {
     /// An established declaration holds this exact position.
     #[default]
     Object(DeclarationPositionResultObject),
-    /// The complete facts of the position's release hold no declaration at this position.
+    /// The selected publication establishes no declaration at this position.
     SourcePosition(DeclarationPositionResultSourcePosition),
     /// Presence or absence cannot be established at this exact position.
     Object2(DeclarationPositionResultObject2),
 }
 impl DeclarationPositionResult {
-    /// The complete facts of the position's release hold no declaration at this position.
+    /// The selected publication establishes no declaration at this position.
     pub fn source(position: SourcePosition) -> Self {
         Self::SourcePosition(DeclarationPositionResultSourcePosition {
             position,
@@ -3715,6 +3703,8 @@ impl DeclarationPositionResult {
         })
     }
 }
+/// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+pub type SymbolAddress = String;
 /// Reads the paths of call edges that lead from one symbol to another at a selected revision.
 #[serde_with::skip_serializing_none]
 #[derive(
@@ -5319,7 +5309,7 @@ pub enum SourceRequestBody {
     /// Reads one file or byte range in its selected state.
     #[default]
     ReadSource(ReadSourceParams),
-    /// Finds the declarations holding source positions at the releases the positions name.
+    /// Finds the declarations holding positions in their selected source states.
     FindDeclarations(FindDeclarationsParams),
 }
 impl SourceRequestBody {
@@ -5331,7 +5321,7 @@ impl SourceRequestBody {
         })
     }
 }
-/// The server reads the exact source address in `uri`. With `include: ["syntax"]`, the answer includes metadata for elements entirely in range. Offsets refer to the full file. A request naming `positions` finds declarations at those coordinates. Unavailable bytes or coverage produce a typed refusal.
+/// The server reads the exact source address in `uri`. With `include: ["syntax"]`, metadata identifies the established declaration holding each element. Offsets refer to the full file. Each position names a whole collected file in `unit`; origin and state are part of that address. Found results carry a logical symbol and exact target source. Missing requires complete coverage; competing innermost declarations yield unavailable.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct SourcesRequest {
     pub body: SourceRequestBody,
@@ -5784,60 +5774,32 @@ pub struct HistoryEdgeRevision2 {
     pub revision: String,
 }
 /// A package registry and its canonical endpoint.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct ReleaseOriginRegistry {
     #[default("registry".to_string())]
     pub kind: String,
     /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
-    #[validate(length(min = 1u64, max = 4_096u64))]
     pub endpoint: String,
 }
 /// An exact commit of a Git repository.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct ReleaseOriginObject {
     #[default("git".to_string())]
     pub kind: String,
     /// Canonical repository URL.
-    #[validate(length(min = 1u64, max = 4_096u64))]
     pub url: String,
     /// Complete lowercase Git commit id.
-    #[validate(length(min = 1u64), regex(path = "REGEX_RELEASE_ORIGIN_OBJECT_COMMIT"))]
     pub commit: String,
 }
 /// A local source directory.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct ReleaseOriginObject2 {
     #[default("path".to_string())]
     pub kind: String,
     /// Local directory where the release was read.
-    #[validate(length(min = 1u64, max = 4_096u64))]
     pub path: String,
 }
 /// UTF-8 source bytes.
@@ -5879,26 +5841,22 @@ pub struct SourceUnavailableSymbolUnavailableReason {
 pub struct DeclarationPositionResultObject {
     #[default("found".to_string())]
     pub outcome: String,
-    /// One exact position in a source unit, at the release of a package or runtime unit.
+    /// One exact position in a whole collected source.
     pub position: SourcePosition,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
     pub fqdn: String,
     /// A provider-local kind preserving the construct name used by that language implementation.
     pub kind: String,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub revision: String,
-    /// One byte range in a source-catalog unit.
-    pub target_source: Option<SourceUnitSpan>,
-    /// The selected source of a package release's bytes.
-    pub origin: Option<ReleaseOrigin>,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub target_source: String,
 }
-/// The complete facts of the position's release hold no declaration at this position.
+/// The selected publication establishes no declaration at this position.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct DeclarationPositionResultSourcePosition {
     #[default("missing".to_string())]
     pub outcome: String,
-    /// One exact position in a source unit, at the release of a package or runtime unit.
+    /// One exact position in a whole collected source.
     pub position: SourcePosition,
 }
 /// Presence or absence cannot be established at this exact position.
@@ -5907,7 +5865,7 @@ pub struct DeclarationPositionResultSourcePosition {
 pub struct DeclarationPositionResultObject2 {
     #[default("unavailable".to_string())]
     pub outcome: String,
-    /// One exact position in a source unit, at the release of a package or runtime unit.
+    /// One exact position in a whole collected source.
     pub position: SourcePosition,
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,

@@ -24,10 +24,26 @@ pub(super) struct ExactFacts {
     history: Option<rift_protocol::read::SymbolHistory>,
     kinds: Vec<SyntaxElement>,
     source: bool,
+    partial: bool,
     warnings: Vec<ReadWarning>,
 }
 
 impl ExactFacts {
+    pub(super) const fn is_partial(&self) -> bool {
+        self.partial
+    }
+
+    fn cut(&mut self, bound: &'static str) {
+        self.partial = true;
+        self.warnings.push(ReadWarning::SourceUnavailable {
+            unit: None,
+            detail: format!(
+                "source syntax acquisition reached {bound}; selected syntax is incomplete"
+            ),
+        });
+        record_contribution_cut(bound);
+    }
+
     pub(super) fn take_warnings(&mut self) -> Vec<ReadWarning> {
         std::mem::take(&mut self.warnings)
     }
@@ -116,6 +132,7 @@ impl RiftMcp {
             history: None,
             kinds: Vec::new(),
             source: contributions.is_some_and(|selected| selected.source),
+            partial: false,
             warnings: Vec::new(),
         };
         let syntax_selection = contributions.is_some().then(|| answer.clone());
@@ -134,6 +151,7 @@ impl RiftMcp {
                 result.warnings = warnings;
             }
             ExactSymbolResult::Missing { warnings, .. } => {
+                result.partial = !warnings.is_empty();
                 result.warnings = warnings;
                 return Ok(Ok(Some(result)));
             }
@@ -176,7 +194,7 @@ impl RiftMcp {
         let client = self.global.client(configuration).await?;
         let mut remaining_bytes = limits.literal_bytes_max();
         for _ in 0..SYNTAX_ELEMENT_PAGES_MAX {
-            let mut page = crate::global::source_syntax_page(&client, &selected).await?;
+            let page = crate::global::source_syntax_page(&client, &selected).await?;
             if page.revision != revision || page.fqdn != id {
                 return Ok(Some(unavailable(SymbolUnavailableReason::ViewContext)));
             }
@@ -198,12 +216,11 @@ impl RiftMcp {
                 .iter()
                 .any(|warning| matches!(warning, ReadWarning::ResultsTruncated { .. }))
             {
-                page.warnings
-                    .retain(|warning| !matches!(warning, ReadWarning::ResultsTruncated { .. }));
+                result.partial = true;
                 record_contribution_cut("results_max");
             }
             let Ok(encoded) = crate::proxy::encode_bounded(&page, remaining_bytes) else {
-                record_contribution_cut("literal_bytes_max");
+                result.cut("literal_bytes_max");
                 return Ok(None);
             };
             remaining_bytes -= encoded.len();
@@ -223,13 +240,13 @@ impl RiftMcp {
             request.page += 1;
             selected = client.symbol(&request).await?;
         }
-        record_contribution_cut("syntax_element_pages_max");
+        result.cut("syntax_element_pages_max");
         Ok(None)
     }
 }
 
 /// Writes the one record naming the bound that ended a package contribution acquisition: the
-/// syntax kinds read before it stand, and the answer carries nothing for the cut.
+/// syntax kinds read before it stand with explicit partial coverage.
 fn record_contribution_cut(bound: &'static str) {
     rift_tracing::warn!(
         component = "search",

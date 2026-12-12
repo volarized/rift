@@ -178,8 +178,21 @@ impl GraphQuery {
     /// Proves that a graph pattern needs only the syntax elements of selected declarations.
     #[must_use]
     pub fn syntax_element_selection(&self) -> Option<SyntaxSelection<'_>> {
-        let QueryExpression::Bgp { patterns } = query_pattern(self) else {
-            return None;
+        let (patterns, parents) = match query_pattern(self) {
+            QueryExpression::Bgp { patterns } => (patterns, None),
+            QueryExpression::LeftJoin {
+                left,
+                right,
+                expression: None,
+            } => {
+                let (QueryExpression::Bgp { patterns }, QueryExpression::Bgp { patterns: parents }) =
+                    (left.as_ref(), right.as_ref())
+                else {
+                    return None;
+                };
+                (patterns, Some(parents))
+            }
+            _ => return None,
         };
         let owner = patterns.iter().find(|triple| {
             property(triple) == Some("of")
@@ -188,6 +201,18 @@ impl GraphQuery {
                         && (property(field) == Some("index") || is_class(field, "SyntaxElement"))
                 })
         })?;
+        if let Some(parents) = parents {
+            let parent = parents.iter().find(|triple| {
+                triple.subject == owner.subject && property(triple) == Some("parent")
+            })?;
+            if parents.len() != 2
+                || !parents.iter().any(|triple| {
+                    triple.subject == parent.object && property(triple) == Some("index")
+                })
+            {
+                return None;
+            }
+        }
         let ranges = patterns
             .iter()
             .filter(|triple| triple.subject == owner.subject && property(triple) == Some("range"))

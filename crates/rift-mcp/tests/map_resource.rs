@@ -279,7 +279,13 @@ async fn only_map_is_listed_and_previous_workspace_uris_are_refused() -> TestRes
             .collect::<Vec<_>>(),
         ["rift://map"]
     );
-    assert!(client.list_all_resource_templates().await?.is_empty());
+    let templates = client.list_all_resource_templates().await?;
+    assert_eq!(templates.len(), 1);
+    assert_eq!(
+        templates[0].uri_template,
+        "rift://source?namespace={namespace}&path={path}"
+    );
+    assert_eq!(templates[0].name, "source");
 
     for uri in [
         "rift://workspace",

@@ -3109,6 +3109,55 @@ fn control_characters_in_symbol_lookup_facts_are_escaped() {
     assert!(output.contains("\n\t\t\ta\\tb\n"), "{output}");
 }
 
+fn syntax_query(page: &SymbolSyntaxPage) -> super::QueryOutput {
+    use rift_protocol::query::{QueryAnswer, QueryReadResult, QueryResult};
+    use rift_search::sparql::{
+        GraphDataset, GraphLimits, GraphQuery, QueryCancellation, RevisionIri,
+    };
+    let limits = GraphLimits::default();
+    let mut dataset = GraphDataset::builder(limits);
+    let revision = RevisionIri::parse(&page.revision.to_string()).expect("syntax revision");
+    let count = page
+        .declarations
+        .iter()
+        .map(|declaration| declaration.syntax.len())
+        .sum::<usize>();
+    for element in page
+        .declarations
+        .iter()
+        .flat_map(|declaration| &declaration.syntax)
+    {
+        dataset
+            .insert_declared_syntax_element(&page.fqdn, &revision, element, true)
+            .expect("syntax facts");
+    }
+    let query = GraphQuery::parse(
+        "SELECT ?symbol ?contribution ?index ?kind ?language ?source ?unit ?start ?end ?parent { ?element a :SyntaxElement; :of ?symbol; :contribution ?contribution; :index ?index; :kind ?kind; :language ?language; :source ?source; :range [ :unit ?unit; :start ?start; :end ?end ] OPTIONAL { ?element :parent ?parent_element . ?parent_element :index ?parent } } ORDER BY ?unit ?start ?index", &limits
+    ).expect("syntax output query");
+    let answer: QueryAnswer = dataset
+        .build()
+        .evaluate(&query, &QueryCancellation::new())
+        .expect("syntax query answer")
+        .into();
+    let QueryAnswer::Bindings { bindings, .. } = &answer else {
+        panic!("syntax rows")
+    };
+    assert_eq!(
+        bindings.len(),
+        count,
+        "measurement retains every syntax element"
+    );
+    assert!(bindings.iter().all(|row| row.contains_key("source")));
+    QueryReadResult::Results(Box::new(QueryResult {
+        answer,
+        view: None,
+        pagination: Some(Pagination::new(1, count as u64, count as u64)),
+        revision: Some(page.revision.clone()),
+        warnings: page.warnings.clone(),
+    }))
+    .into()
+}
+
 fn source_symbols(page: &SymbolSyntaxPage) -> rift_protocol::mcp_symbol::SymbolsResult {
     use rift_protocol::mcp_symbol::{FoundSymbol, SymbolContribution, SymbolResult, SymbolsResult};
     let mut symbol = symbol(Some(page.fqdn.as_str()), "load_config");
@@ -3720,6 +3769,10 @@ fn output_allocation_cost() {
         "symbols_sources",
         vec![source_symbols(&example::<SymbolSyntaxPage>(0))],
     );
+    measure_answers(
+        "search_syntax",
+        vec![syntax_query(&example::<SymbolSyntaxPage>(0))],
+    );
 }
 
 #[test]
@@ -4230,4 +4283,29 @@ fn no_flow_names_the_requested_pair() {
              to rift://symbol/local/~/rust/example_project/config#parse_config",
         ],
     );
+}
+
+#[test]
+fn syntax_allocation_fixture_keeps_every_element_and_source() {
+    let page = example::<SymbolSyntaxPage>(0);
+    let answer = syntax_query(&page);
+    let text = rendered(&answer);
+    let structured = serde_json::to_value(&answer).expect("syntax output JSON");
+    for element in page
+        .declarations
+        .iter()
+        .flat_map(|declaration| &declaration.syntax)
+    {
+        assert!(
+            text.contains(&element.kind.0),
+            "syntax kind remains measured"
+        );
+        assert!(
+            structured["answer"]["bindings"]
+                .as_array()
+                .expect("syntax rows")
+                .iter()
+                .any(|row| row["source"]["value"] == element.source)
+        );
+    }
 }

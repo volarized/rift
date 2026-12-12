@@ -1254,28 +1254,45 @@ class Corpus:
             f":of <{identity}>; :index ?index; :source ?source; "
             ":range [ :unit ?unit; :start ?start; :end ?end ] } ORDER BY ?unit ?start ?index"
         }
+        found = False
+        selected_revision = None
+        selected_pages = None
         for _ in range(CONTRIBUTION_PAGES_MAX):
             answer = await client.call("search", arguments)
+            require(
+                not answer.get("warnings"), "sampled syntax requires complete coverage"
+            )
             elements = syntax_elements(answer)
             self.require_syntax_sources(elements, unit, content, path)
-            if any(
+            found |= any(
                 element.get("index") == 0
                 and unit_path(element) == unit
                 and object_value(element.get("range"), "element range").get("end")
                 == end
                 for element in elements
-            ):
-                return
+            )
             pagination = object_value(answer.get("pagination"), "syntax pagination")
             page = number(pagination.get("page"), "syntax page")
             pages = number(pagination.get("pages"), "syntax pages")
+            require(page == arguments.get("page", 1), "syntax page changed selection")
+            revision = answer.get("revision")
+            require(isinstance(revision, str), "syntax page requires selected revision")
+            require(
+                selected_revision in (None, revision), "syntax pages changed revision"
+            )
+            require(selected_pages in (None, pages), "syntax pages changed page count")
+            selected_revision, selected_pages = revision, pages
             if page >= pages:
-                break
+                require(
+                    found,
+                    f"elements omitted sampled declaration: {identity} ending at {path}:{end}",
+                )
+                return
             arguments["page"] = page + 1
             arguments["revision"] = answer["revision"]
         require(
             False,
-            f"elements omitted sampled declaration: {identity} ending at {path}:{end}",
+            f"sampled syntax exceeds page bound: {identity} ending at {path}:{end}",
         )
 
     async def lexical_persistence(self, link: Path | None = None) -> None:

@@ -3,8 +3,8 @@ use rift_error::RiftError;
 use std::collections::HashSet;
 
 use rift_protocol::{
-    identity::{SymbolAddressNamespace, SymbolFqdn, SymbolNamespace, parse_source_unit_identity},
-    source_read::{DeclarationPositionResult, FindDeclarationsParams, FindDeclarationsResult},
+    identity::SymbolNamespace,
+    source_read::{FindDeclarationsParams, FindDeclarationsResult},
 };
 
 use crate::{
@@ -36,16 +36,31 @@ impl GlobalClient {
                 if !request.is_valid() {
                     return Err(failure::request_invalid(
                         "find_declarations",
-                        "positions",
+                        if request.positions.iter().any(|position| {
+                            !rift_protocol::source_bytes::is_collected_source(&position.unit)
+                        }) {
+                            "unit"
+                        } else {
+                            "positions"
+                        },
                         "field failed validation",
                     ));
                 }
                 let mut selections = HashSet::new();
                 for position in &request.positions {
                     selections.insert((
-                        global_source_owner(position.unit.as_str())?,
-                        position.revision.as_ref(),
-                        position.origin.as_ref(),
+                        position.unit.namespace(),
+                        [
+                            "registry",
+                            "package",
+                            "runtime",
+                            "host",
+                            "repository",
+                            "revision",
+                            "artifact",
+                            "url",
+                        ]
+                        .map(|key| position.unit.selector(key)),
                     ));
                 }
                 let capabilities = self.capabilities().await?;
@@ -76,20 +91,7 @@ impl GlobalClient {
                     .await;
                 let raw = self.observed(raw).await?;
                 let parsed = self.observed(response::source_declarations(raw)).await?;
-                if !parsed.value.is_valid_for(request)
-                    || !parsed.value.results.iter().all(|result| match result {
-                        DeclarationPositionResult::Found { fqdn: id, .. } => {
-                            SymbolFqdn::parse(id.as_str()).is_ok_and(|identity| {
-                                matches!(
-                                    identity.namespace(),
-                                    SymbolNamespace::Package { .. }
-                                        | SymbolNamespace::Runtime { .. }
-                                )
-                            })
-                        }
-                        _ => true,
-                    })
-                {
+                if !parsed.value.is_valid_for(request) {
                     return self
                         .observed(Err(failure::response_invalid(
                             "find_declarations",
@@ -103,20 +105,6 @@ impl GlobalClient {
             }
         )
         .await
-    }
-}
-
-fn global_source_owner(unit: &str) -> Result<SymbolAddressNamespace, RiftError> {
-    let (owner, _) = parse_source_unit_identity(unit)?;
-    match owner {
-        Some(owner @ (SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. })) => {
-            Ok(owner)
-        }
-        _ => Err(failure::request_invalid(
-            "global_source_owner",
-            "unit",
-            "field failed validation",
-        )),
     }
 }
 
@@ -171,30 +159,7 @@ impl GlobalClient {
 fn validate_source_request(
     request: &rift_protocol::source_bytes::ReadSourceParams,
 ) -> Result<(), RiftError> {
-    use rift_protocol::identity::SourceNamespace;
-    let uri = &request.uri;
-    let release = match uri.namespace() {
-        SourceNamespace::Cargo
-        | SourceNamespace::Pypi
-        | SourceNamespace::Npm
-        | SourceNamespace::Maven => {
-            uri.selector("registry").is_some()
-                && uri.selector("package").is_some()
-                && uri.selector("revision").is_some()
-        }
-        SourceNamespace::Stdlib => {
-            uri.selector("runtime").is_some() && uri.selector("revision").is_some()
-        }
-        SourceNamespace::Git => {
-            uri.selector("host").is_some()
-                && uri.selector("repository").is_some()
-                && uri
-                    .selector("revision")
-                    .is_some_and(rift_protocol::revision::is_commit_id)
-        }
-        SourceNamespace::Url => true,
-        SourceNamespace::Local => false,
-    };
+    let release = rift_protocol::source_bytes::is_collected_source(&request.uri);
     if release {
         Ok(())
     } else {
@@ -253,6 +218,11 @@ fn valid_source_result(
     let mut previous = std::collections::BTreeMap::new();
     syntax.iter().all(|element| {
         let valid = element.unit == file
+            && element.contribution.as_ref().is_none_or(|source| {
+                source.without_range() == file && source.range().is_some_and(|range| {
+                    range.start <= element.range.start && range.end >= element.range.end
+                })
+            })
             && !matches!(request.uri.target(), rift_protocol::identity::SourceTarget::Path(path)
                 if request.uri.namespace() == rift_protocol::identity::SourceNamespace::Stdlib
                     && request.uri.selector("runtime") == Some("cpython") && path.starts_with("typeshed-")
@@ -287,8 +257,8 @@ mod source_tests {
         let value = json!({
             "contents":[{"uri":uri,"mimeType":"text/plain","text":"lamp"}],
             "syntax":[
-                {"unit":file,"range":{"start":4,"end":8},"language":"rust","kind":"function_item","index":2},
-                {"unit":file,"range":{"start":5,"end":7},"language":"rust","kind":"identifier","index":4,"parent":2}
+                {"unit":file,"contribution":uri,"range":{"start":4,"end":8},"language":"rust","kind":"function_item","index":2},
+                {"unit":file,"contribution":uri,"range":{"start":5,"end":7},"language":"rust","kind":"identifier","index":4,"parent":2}
             ]
         });
         let read: ReadSourceResult = serde_json::from_value(value.clone()).expect("source result");
@@ -305,6 +275,24 @@ mod source_tests {
                 "/syntax/1/unit",
                 json!(
                     "rift://source?namespace=cargo&registry=crates.io&package=other&revision=1.0.0&path=lib.rs"
+                ),
+            ),
+            (
+                "/syntax/1/contribution",
+                json!(
+                    "rift://source?namespace=cargo&registry=crates.io&package=other&revision=1.0.0&path=lib.rs#4-8"
+                ),
+            ),
+            (
+                "/syntax/1/contribution",
+                json!(
+                    "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=lib.rs#6-8"
+                ),
+            ),
+            (
+                "/syntax/1/contribution",
+                json!(
+                    "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=lib.rs"
                 ),
             ),
             ("/contents/0/text", json!("short")),

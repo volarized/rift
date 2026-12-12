@@ -557,26 +557,27 @@ pub(crate) async fn callee_declarations_bounded(
                 position,
                 fqdn: id,
                 kind,
-                revision,
-                origin,
                 target_source,
             } = result
             else {
                 continue;
             };
+            let (Some(selected), Some(target)) = (
+                released_source_lookup(&position.unit),
+                released_source_lookup(&target_source),
+            ) else {
+                continue;
+            };
+            let id = SymbolFqdn::new(target.owner.clone(), &id.language(), &id.path())?;
             if !captured_callee_source(client, callees, &position, &id, &mut verified, requests)
                 .await?
             {
                 continue;
             }
             let key = CalleePosition {
-                unit: position.unit.as_str().to_owned(),
-                revision: position
-                    .revision
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
-                origin: position.origin.clone(),
+                unit: selected.span.unit.as_str().to_owned(),
+                revision: selected.revision.to_string(),
+                origin: selected.origin,
                 line: position.line,
                 character: position.character,
             };
@@ -585,14 +586,65 @@ pub(crate) async fn callee_declarations_bounded(
                 NamedCallee {
                     id,
                     kind,
-                    revision,
-                    origin,
-                    target_source: target_source.map(|contribution| *contribution),
+                    revision: target.revision,
+                    origin: target.origin,
+                    target_source: Some(target.span),
                 },
             );
         }
     }
     Ok(CalleeDeclarations { named })
+}
+
+/// Internal owner and state selected by a collected package or runtime source.
+struct ReleasedSourceLookup {
+    owner: rift_protocol::identity::SymbolNamespace,
+    revision: rift_protocol::revision::Revision,
+    origin: Option<ReleaseOrigin>,
+    span: rift_protocol::read::SourceUnitSpan,
+}
+
+fn released_source_lookup(
+    uri: &rift_protocol::identity::SourceAddress,
+) -> Option<ReleasedSourceLookup> {
+    use rift_protocol::identity::{SourceNamespace, SourceTarget, SymbolNamespace};
+    let SourceTarget::Path(path) = uri.target() else {
+        return None;
+    };
+    let owner = match uri.namespace() {
+        SourceNamespace::Cargo
+        | SourceNamespace::Pypi
+        | SourceNamespace::Npm
+        | SourceNamespace::Maven => SymbolNamespace::registry_package(
+            uri.namespace().as_str(),
+            uri.selector("registry")?,
+            uri.selector("package")?,
+        )
+        .ok()?,
+        SourceNamespace::Stdlib => SymbolNamespace::Runtime {
+            runtime: uri.selector("runtime")?.to_owned(),
+        },
+        _ => return None,
+    };
+    let revision =
+        rift_protocol::revision::Revision::release(&owner, uri.selector("revision")?).ok()?;
+    let origin = uri
+        .selector("registry")
+        .and_then(|registry| Registry::parse(registry).ok())
+        .map(ReleaseOrigin::from);
+    let unit = rift_protocol::identity::released_source_identity(&owner, path).ok()?;
+    Some(ReleasedSourceLookup {
+        owner,
+        revision,
+        origin,
+        span: rift_protocol::read::SourceUnitSpan {
+            unit: rift_protocol::read::SourceUnitId::parse(&unit).ok()?,
+            range: uri
+                .range()
+                .cloned()
+                .unwrap_or(rift_protocol::read::TextRange { start: 0, end: 0 }),
+        },
+    })
 }
 
 /// Whether the declaration the global API named for a runtime callee carries the same bytes
@@ -605,6 +657,9 @@ async fn captured_callee_source(
     verified: &mut HashMap<String, bool>,
     requests: &mut u64,
 ) -> Result<bool, RiftError> {
+    let Some(selected) = released_source_lookup(&position.unit) else {
+        return Ok(false);
+    };
     for callee in callees {
         let Some(held) = callee.captured_source() else {
             continue;
@@ -616,14 +671,14 @@ async fn captured_callee_source(
             continue;
         };
         let unit = rift_protocol::read::SourceUnitId(unit.to_string());
-        if unit.0 != position.unit.as_str() {
+        if unit != selected.span.unit {
             continue;
         }
         let parsed = rift_protocol::identity::SymbolFqdn::parse(id.as_str());
         let CalleePackage::Runtime(runtime) = callee.package() else {
             return Ok(false);
         };
-        if position.revision.as_ref() != Some(&release)
+        if selected.revision != release
             || parsed.ok().is_none_or(|identity| {
                 runtime
                     .namespace()
@@ -636,18 +691,10 @@ async fn captured_callee_source(
         if let Some(matched) = verified.get(&verified_key) {
             return Ok(*matched);
         }
-        let span = rift_protocol::read::SourceUnitSpan {
-            unit: position.unit.clone(),
-            range: rift_protocol::read::TextRange {
-                start: 0,
-                end: held.len() as u64,
-            },
-        };
-        let uri = rift_protocol::source_bytes::selected_source_address(
-            &span,
-            &release,
-            position.origin.as_ref(),
-        )?;
+        let uri = position.unit.with_range(rift_protocol::read::TextRange {
+            start: 0,
+            end: held.len() as u64,
+        })?;
         let mut request = rift_protocol::source_bytes::ReadSourceParams::bytes(uri);
         request
             .include
@@ -771,10 +818,19 @@ fn batched_positions(
         {
             continue;
         }
-        request.positions.push(SourcePosition {
+        let span = rift_protocol::read::SourceUnitSpan {
             unit,
-            revision: Some(revision),
-            origin: key.origin,
+            range: rift_protocol::read::TextRange { start: 0, end: 0 },
+        };
+        let Ok(uri) = rift_protocol::source_bytes::selected_source_address(
+            &span,
+            &revision,
+            key.origin.as_ref(),
+        ) else {
+            continue;
+        };
+        request.positions.push(SourcePosition {
+            unit: uri.without_range(),
             line: key.line,
             character: key.character,
         });
@@ -2951,7 +3007,7 @@ mod tests {
                 let positions = request
                     .positions
                     .into_iter()
-                    .map(|position| (position.unit.as_str().to_owned(), position.line))
+                    .map(|position| (position.unit.to_string(), position.line))
                     .collect();
                 (request.position_encoding, positions)
             })
@@ -2962,13 +3018,13 @@ mod tests {
                 (
                     rift_protocol::source_read::PositionEncoding::Utf16,
                     vec![
-                        (position("greeting", 0).unit, 0),
-                        (position("other", 3).unit, 3)
+                        ("rift://source?namespace=pypi&registry=pypi.org&package=greeting&revision=1.0.0&path=greeting/core.py".to_owned(), 0),
+                        ("rift://source?namespace=pypi&registry=pypi.org&package=other&revision=1.0.0&path=other/core.py".to_owned(), 3)
                     ]
                 ),
                 (
                     rift_protocol::source_read::PositionEncoding::Utf8,
-                    vec![(position("greeting", 0).unit, 0)]
+                    vec![("rift://source?namespace=pypi&registry=pypi.org&package=greeting&revision=1.0.0&path=greeting/core.py".to_owned(), 0)]
                 ),
             ]
         );
@@ -3560,9 +3616,8 @@ pub(crate) async fn source_syntax_page(
 }
 
 fn source_syntax_unavailable() -> RiftError {
-    errors::server::read_unavailable()
-        .operation("sources")
-        .detail("the selected source does not establish its syntax")
+    errors::server::search_coverage_unavailable()
+        .operation("source syntax")
         .error()
 }
 
@@ -3576,7 +3631,10 @@ fn selected_source_syntax(
     let held = elements
         .iter()
         .filter(|element| {
-            element.range.start >= span.range.start && element.range.end <= span.range.end
+            element
+                .contribution
+                .as_ref()
+                .is_some_and(|source| source.range() == Some(&span.range))
         })
         .collect::<Vec<_>>();
     let root = held
@@ -3662,6 +3720,97 @@ mod source_syntax_tests {
     use rift_protocol::source_bytes::SourceSyntaxElement;
 
     #[test]
+    fn source_metadata_matches_local_placement_for_nested_and_equal_range_nodes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
+        use rift_protocol::configuration::HistoryConfiguration;
+        use rift_protocol::dependencies::{DependenciesConfiguration, DependencyResolution};
+        use rift_protocol::source_bytes::{ReadSourceParams, ReadSourceResult, SourceInclude};
+        for (text, names) in [
+            (
+                "pub mod lamp { pub fn light() -> u8 { 1 + 2 } }\n",
+                vec!["lamp", "light"],
+            ),
+            ("pub fn beacon() {}", vec!["beacon"]),
+        ] {
+            let root = tempfile::tempdir()?;
+            std::fs::write(
+                root.path().join("Cargo.toml"),
+                "[package]\nname='probe'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+            )?;
+            std::fs::write(root.path().join("lib.rs"), text)?;
+            let reads = rift_server::ReadService::build_with_languages(
+                root.path(),
+                rift_index::WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+                &LanguageFileSelections::default(),
+                HistoryConfiguration::default(),
+                DependenciesConfiguration {
+                    resolution: DependencyResolution::Static,
+                    ..DependenciesConfiguration::default()
+                },
+            )?;
+            let mut request = ReadSourceParams::bytes(SourceAddress::parse(
+                "rift://source?namespace=local&path=lib.rs",
+            )?);
+            request.include.insert(SourceInclude::Syntax);
+            let ReadSourceResult::Read(read) = reads.read_source(&request)? else {
+                panic!("source bytes")
+            };
+            let elements = read.syntax.expect("established syntax");
+            for name in names {
+                let selected = reads
+                    .lookup_symbol(&serde_json::from_value(serde_json::json!({"name":name}))?)?;
+                let id = selected
+                    .hits
+                    .iter()
+                    .find(|hit| hit.symbol.name == name)
+                    .and_then(|hit| hit.symbol.fqdn.clone())
+                    .ok_or("established fixture identity")?;
+                let local =
+                    reads.symbol_syntax(&rift_protocol::read::SymbolSyntaxParams::of(id))?;
+                for declaration in &local.declarations {
+                    let remote = selected_source_syntax(
+                        &declaration.span,
+                        &elements,
+                        &TextRange {
+                            start: 0,
+                            end: text.len() as u64,
+                        },
+                        text,
+                        &mut { rift_protocol::read::SOURCE_READ_BYTES_MAX },
+                    )?;
+                    assert_eq!(
+                        &remote, declaration,
+                        "same placement, indexes, parents and bytes for {name}"
+                    );
+                    if name == "lamp" {
+                        assert!(
+                            !remote
+                                .syntax
+                                .iter()
+                                .any(|element| element.kind.0 == "function_item")
+                        );
+                    }
+                }
+                if name == "beacon" {
+                    assert!(
+                        elements
+                            .iter()
+                            .enumerate()
+                            .any(|(index, left)| elements[index + 1..]
+                                .iter()
+                                .any(|right| left.range == right.range && left.kind != right.kind)),
+                        "fixture exercises equal-range grammar nodes"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn selected_syntax_reindexes_parents_and_counts_exact_source_bytes() {
         let span = SourceUnitSpan {
             unit: SourceUnitId::project("lib.rs"),
@@ -3670,6 +3819,7 @@ mod source_syntax_tests {
         let file = SourceAddress::parse("rift://source?namespace=local&path=lib.rs")
             .expect("source address");
         let root = SourceSyntaxElement {
+            contribution: Some(file.with_range(span.range.clone()).expect("contribution")),
             unit: file,
             range: span.range.clone(),
             language: Language {

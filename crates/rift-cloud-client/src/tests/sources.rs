@@ -248,7 +248,7 @@ async fn a_syntax_element_over_the_source_bound_refuses_and_one_at_it_passes() {
 
 #[tokio::test]
 async fn a_page_over_the_advertised_declaration_bound_refuses() {
-    let (_, client) =
+    let (_server, client) =
         operation_client(OperationFixture::Sources(Value::Null, StatusCode::OK)).await;
     let advertised = client
         .capabilities()

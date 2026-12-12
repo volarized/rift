@@ -105,30 +105,43 @@ impl ReadService {
         file: &SourceAddress,
         range: &rift_protocol::read::TextRange,
     ) -> Result<Option<Vec<SourceSyntaxElement>>, RiftError> {
-        Ok(self.index.syntax(path)?.map(|document| {
-            let mut selected = Vec::new();
-            let mut indexes = std::collections::BTreeSet::new();
-            for (index, element) in document.syntax_elements().iter().enumerate() {
-                if element.range.start < range.start || element.range.end > range.end {
-                    continue;
-                }
-                let parent = element
-                    .parent
-                    .filter(|parent| indexes.contains(&(*parent as u64)));
-                indexes.insert(index as u64);
-                selected.push(SourceSyntaxElement {
-                    unit: file.clone(),
-                    range: super::text_range(element.range),
-                    language: document.language().clone(),
-                    kind: super::wire_kind(element.kind),
-                    kinds: super::language_provider(document.language())
-                        .syntax_element_kinds(element.kind),
-                    index: index as u64,
-                    parent: parent.map(|parent| parent as u64),
-                });
+        let Some(document) = self.index.syntax(path)? else {
+            return Ok(None);
+        };
+        let addresses = (0..document.symbols().len())
+            .map(|position| self.index.symbol_fqdn_at(path, position))
+            .collect::<Result<Vec<_>, _>>()?;
+        let places = document.syntax_element_places(|position, _| addresses[position].is_some());
+        let mut selected = Vec::new();
+        let mut indexes = std::collections::BTreeSet::new();
+        for (index, element) in document.syntax_elements().iter().enumerate() {
+            if element.range.start < range.start || element.range.end > range.end {
+                continue;
             }
-            selected
-        }))
+            let parent = element
+                .parent
+                .filter(|parent| indexes.contains(&(*parent as u64)));
+            indexes.insert(index as u64);
+            selected.push(SourceSyntaxElement {
+                unit: file.clone(),
+                contribution: match places[index].holder {
+                    rift_syntax::SyntaxHolder::Declaration(position) => {
+                        Some(file.with_range(super::text_range(
+                            document.symbols()[position].item_range,
+                        ))?)
+                    }
+                    rift_syntax::SyntaxHolder::Unit => None,
+                },
+                range: super::text_range(element.range),
+                language: document.language().clone(),
+                kind: super::wire_kind(element.kind),
+                kinds: super::language_provider(document.language())
+                    .syntax_element_kinds(element.kind),
+                index: index as u64,
+                parent: parent.map(|parent| parent as u64),
+            });
+        }
+        Ok(Some(selected))
     }
 }
 

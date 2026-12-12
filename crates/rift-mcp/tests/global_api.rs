@@ -706,6 +706,21 @@ pub(crate) fn named_identity(named: &NamedPosition) -> String {
     .to_owned()
 }
 
+/// Whole collected file selected for a fixture position.
+pub(crate) fn named_source(named: &NamedPosition) -> rift_protocol::identity::SourceAddress {
+    let span = rift_protocol::read::SourceUnitSpan {
+        unit: rift_protocol::read::SourceUnitId::parse(&named_unit(named)).expect("internal unit"),
+        range: rift_protocol::read::TextRange { start: 0, end: 0 },
+    };
+    let revision =
+        rift_protocol::revision::Revision::parse(&named_release(named)).expect("release");
+    let origin = release_origin(&named_identity(named))
+        .map(|origin| serde_json::from_value(origin).expect("origin"));
+    rift_protocol::source_bytes::selected_source_address(&span, &revision, origin.as_ref())
+        .expect("selected source")
+        .without_range()
+}
+
 /// The declaration answer for `request`: each position [`NAMED_POSITIONS`] lists names its
 /// declaration, by the identity package analysis mints, and its kind; every other position
 /// names neither.
@@ -716,23 +731,31 @@ fn declarations(request: &Value) -> Value {
         .flatten()
         .map(|position| {
             let named = NAMED_POSITIONS.iter().find(|named| {
-                position["unit"] == named_unit(named)
-                    && position["revision"] == named_release(named)
+                position["unit"] == json!(named_source(named))
                     && named.line.is_none_or(|line| position["line"] == line)
             });
             match named {
                 Some(named) => {
                     let id = named_identity(named);
-                    let mut answer = json!({
-                        "outcome": "found",
-                        "position": position,
-                        "fqdn": id,
-                        "kind": named.kind,
-                        "revision": named_release(named)
+                    let identity =
+                        rift_protocol::identity::SymbolFqdn::parse(&id).expect("internal identity");
+                    let logical = rift_protocol::identity::SymbolAddress::new(
+                        &identity.language(),
+                        &identity.path(),
+                    )
+                    .expect("logical address");
+                    let syntax = syntax_fixture(SymbolFixture::Valid, &json!({"fqdn":id}))
+                        .expect("declaration syntax");
+                    let span: rift_protocol::read::SourceUnitSpan =
+                        serde_json::from_value(syntax["declarations"][0]["span"].clone())
+                            .expect("declaration span");
+                    let target = named_source(named)
+                        .with_range(span.range)
+                        .expect("target source");
+                    let answer = json!({
+                        "outcome": "found", "position": position,
+                        "fqdn": logical, "kind": named.kind, "target_source": target
                     });
-                    if let Some(origin) = release_origin(&id) {
-                        answer["origin"] = origin;
-                    }
                     answer
                 }
                 None => json!({"outcome": "missing", "position": position}),
@@ -952,7 +975,7 @@ fn sources_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) 
                     continue;
                 };
                 object.remove("source");
-                object.remove("contribution");
+                object.insert("contribution".to_owned(), json!(selected));
                 object.insert("unit".to_owned(), json!(uri.without_range()));
                 let index = object["index"].as_u64().unwrap_or(0) + base;
                 object.insert("index".to_owned(), json!(index));
