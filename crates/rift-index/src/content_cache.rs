@@ -45,12 +45,15 @@ struct ContentCacheState {
 
 const CACHE_PRUNE_INTERVAL: usize = 1_024;
 
-/// Weak references to source content and syntax facts shared by workspace builds.
+/// Source content and syntax facts shared by workspace builds and byte reads.
 ///
-/// Entries do not keep files alive after their workspace snapshots are dropped.
+/// Syntax entries hold weak references and release files with their workspace snapshots.
+/// Immutable Git object bytes use a separate cache bounded by the selected workspace's
+/// file-count and aggregate-byte limits.
 #[derive(Debug, Clone)]
 pub struct WorkspaceContentCache {
     state: Arc<RwLock<ContentCacheState>>,
+    pub(crate) object_bytes: Arc<Mutex<crate::source_bytes::ObjectBytes>>,
     entry_count: Arc<AtomicU64>,
     _entry_count_reading: Option<Arc<rift_tracing::ObservationGuard>>,
     repositories: Arc<Mutex<HashMap<PathBuf, Weak<RepositoryContent>>>>,
@@ -75,6 +78,7 @@ impl Default for WorkspaceContentCache {
             .map(Arc::new);
         Self {
             state: Arc::new(RwLock::new(ContentCacheState::default())),
+            object_bytes: Arc::default(),
             entry_count,
             _entry_count_reading: entry_count_reading,
             repositories: Arc::default(),

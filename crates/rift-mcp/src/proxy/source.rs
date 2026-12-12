@@ -1,0 +1,150 @@
+//! Routing local source resources through accepted project registrations.
+
+use rift_protocol::identity::{SourceAddress, SourceNamespace};
+use rmcp::ErrorData;
+use rmcp::model::{
+    ClientRequest, ReadResourceRequest, ReadResourceRequestParams, ReadResourceResponse,
+    ResourceContents, ServerResult,
+};
+
+use super::RiftProxy;
+use crate::resource::source_error;
+
+impl RiftProxy {
+    pub(super) async fn forward_resource(
+        &self,
+        request: ReadResourceRequestParams,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        if request
+            .uri
+            .starts_with(rift_protocol::identity::SOURCE_ADDRESS_PREFIX)
+        {
+            let address = SourceAddress::parse(&request.uri).map_err(source_error)?;
+            if address.namespace() == SourceNamespace::Local {
+                return self.read_local_resource(request, address).await;
+            }
+        }
+        self.forward(
+            ClientRequest::ReadResourceRequest(ReadResourceRequest::new(request)),
+            |result| match result {
+                ServerResult::ReadResourceResult(result) => {
+                    Some(ReadResourceResponse::Complete(result))
+                }
+                ServerResult::InputRequiredResult(result) => {
+                    Some(ReadResourceResponse::InputRequired(result))
+                }
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    fn source_backend(&self, address: &SourceAddress) -> Result<&Self, ErrorData> {
+        let key = match (address.selector("project"), address.selector("profile")) {
+            (Some(project), Some(profile)) => {
+                Some(super::identity::project_profile_key(project, profile))
+            }
+            (Some(project), None) => Some(project.to_owned()),
+            (None, Some(profile)) => Some(super::identity::profile_key(profile)),
+            (None, None) => None,
+        };
+        let selected = match key {
+            Some(ref key) => self
+                .backends
+                .get(key)
+                .ok_or_else(|| source_error("source project or profile is not served"))?,
+            None => self,
+        };
+        let Some(worktree) = address.selector("worktree") else {
+            return Ok(selected);
+        };
+        let matches = |backend: &&Self| backend.source_root() == Some(worktree);
+        if key.is_some() {
+            return matches(&selected)
+                .then_some(selected)
+                .ok_or_else(|| source_error("source selectors name different served roots"));
+        }
+        std::iter::once(self)
+            .chain(self.backends.values())
+            .find(matches)
+            .ok_or_else(|| source_error("source worktree is not served"))
+    }
+
+    fn source_root(&self) -> Option<&str> {
+        self.accepted_root.as_deref().unwrap_or(&self.root).to_str()
+    }
+
+    pub(super) async fn read_local_resource(
+        &self,
+        mut request: ReadResourceRequestParams,
+        address: SourceAddress,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        let backend = self.source_backend(&address)?;
+        request.uri = source_address(&address, None)?.to_string();
+        let response = backend
+            .forward(
+                ClientRequest::ReadResourceRequest(ReadResourceRequest::new(request)),
+                |result| match result {
+                    ServerResult::ReadResourceResult(result) => {
+                        Some(ReadResourceResponse::Complete(result))
+                    }
+                    ServerResult::InputRequiredResult(result) => {
+                        Some(ReadResourceResponse::InputRequired(result))
+                    }
+                    _ => None,
+                },
+            )
+            .await?;
+        let ReadResourceResponse::Complete(mut result) = response else {
+            return Ok(response);
+        };
+        for content in &mut result.contents {
+            let (ResourceContents::TextResourceContents { uri, .. }
+            | ResourceContents::BlobResourceContents { uri, .. }) = content
+            else {
+                return Err(source_error("source answer contains unsupported content"));
+            };
+            let resolved = SourceAddress::parse(uri).map_err(source_error)?;
+            if resolved.namespace() != SourceNamespace::Local
+                || resolved.target() != address.target()
+                || resolved.range() != address.range()
+                || resolved.selector("worktree") != address.selector("worktree")
+                || resolved.selector("submodule") != address.selector("submodule")
+                || resolved.selector("cached") != address.selector("cached")
+                || resolved.selector("revision").is_some() != address.selector("revision").is_some()
+            {
+                return Err(source_error(
+                    "source answer does not match the selected address",
+                ));
+            }
+            *uri = source_address(&resolved, Some(&address))?.to_string();
+        }
+        Ok(ReadResourceResponse::Complete(result))
+    }
+}
+
+fn source_address(
+    address: &SourceAddress,
+    selection: Option<&SourceAddress>,
+) -> Result<SourceAddress, ErrorData> {
+    let mut builder = SourceAddress::builder(SourceNamespace::Local, address.target().clone());
+    for key in ["worktree", "submodule", "revision", "cached"] {
+        if let Some(value) = address.selector(key) {
+            builder = builder.selector(key, value);
+        }
+    }
+    if let Some(selection) = selection {
+        for key in ["project", "profile"] {
+            if let Some(value) = selection.selector(key) {
+                builder = builder.selector(key, value);
+            }
+        }
+    }
+    if let Some(range) = address.range() {
+        builder = builder.range(range.clone());
+    }
+    builder.build().map_err(source_error)
+}
+
+#[cfg(test)]
+mod tests;

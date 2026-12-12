@@ -29,9 +29,8 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, ClientRequest, Extensions, Implementation,
     ListResourceTemplatesRequest, ListResourceTemplatesRequestMethod, ListResourceTemplatesResult,
     ListResourcesRequest, ListResourcesRequestMethod, ListResourcesResult, ListToolsRequest,
-    ListToolsRequestMethod, ListToolsResult, PaginatedRequestParams, ReadResourceRequest,
-    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
-    ServerPeerInfo, ServerResult,
+    ListToolsRequestMethod, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
+    ReadResourceResponse, ServerCapabilities, ServerConfig, ServerPeerInfo, ServerResult,
 };
 use rmcp::service::{
     Peer, PeerRequestOptions, QuitReason, RequestContext, RoleClient, RoleServer, RunningService,
@@ -67,6 +66,7 @@ mod query;
 pub(crate) use candidates::normalized_params;
 mod http_client;
 mod projects;
+mod source;
 pub(crate) use candidates::captured_expiry;
 pub(crate) use http_client::encode_bounded;
 
@@ -1756,20 +1756,9 @@ impl ServerHandler for RiftProxy {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        let request = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(request));
         let answered;
         let elapsed = rift_tracing::measure_elapsed!("resources/read", {
-            answered = self
-                .forward(request, |result| match result {
-                    ServerResult::ReadResourceResult(result) => {
-                        Some(ReadResourceResponse::Complete(result))
-                    }
-                    ServerResult::InputRequiredResult(result) => {
-                        Some(ReadResourceResponse::InputRequired(result))
-                    }
-                    _ => None,
-                })
-                .await;
+            answered = self.forward_resource(request).await;
         })
         .ok()
         .map(|((), measurement)| measurement.elapsed());

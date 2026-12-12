@@ -691,6 +691,7 @@ impl std::error::Error for ReadableSymbolMissing {}
 /// Compiled source visibility used by filesystem event inclusion.
 #[derive(Debug)]
 pub struct WorkspaceSourcePolicy {
+    selected_source: Option<PathBuf>,
     root: PathBuf,
     watched_root: PathBuf,
     limits: WorkspaceIndexLimits,
@@ -705,6 +706,18 @@ pub struct WorkspaceSourcePolicy {
 const REVISION_SEPARATOR: u8 = 0;
 
 impl WorkspaceSourcePolicy {
+    /// The accepted root used by source access and visibility checks.
+    #[must_use]
+    pub fn source_root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The bounds accepted with this source policy.
+    #[must_use]
+    pub fn source_limits(&self) -> WorkspaceIndexLimits {
+        self.limits
+    }
+
     /// Compiles path policy from accepted configuration and `.gitignore` files.
     ///
     /// Work is bounded by [`WorkspaceIndexLimits`].
@@ -726,6 +739,45 @@ impl WorkspaceSourcePolicy {
             text_inclusion,
             &LanguageFileSelections::default(),
         )
+    }
+
+    /// Compiles access for one source path without walking unrelated directories.
+    ///
+    /// Only this path is visible. Ignore precedence uses the same compiler and checks as
+    /// workspace scans, reading repository exclusions and the addressed path's ancestors.
+    /// Work is bounded by the selected directory depth and ignore-file byte bounds.
+    ///
+    /// # Errors
+    /// Refuses invalid paths, depth overflow, invalid configuration and unreadable ignore files.
+    pub fn for_source(
+        root: &Path,
+        limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        text_inclusion: &TextFileInclusion,
+        path: &str,
+    ) -> Result<Self, RiftError> {
+        if !rift_protocol::identity::source_unit_path_is_valid(path)
+            || path.matches('/').count() > limits.directory_depth_max()
+        {
+            return errors::server::read_source_unavailable().path(path).fail();
+        }
+        let selection = SourceVisibility::new(
+            visibility.include().to_vec(),
+            visibility.exclude().to_vec(),
+            false,
+        )
+        .with_force_include(visibility.force_include().to_vec());
+        let mut policy = Self::build(root, limits, &selection, text_inclusion)?;
+        let selected = policy.root.join(path);
+        if !hard_floor_includes_path(&policy.root, &selected) {
+            return errors::server::read_source_unavailable().path(path).fail();
+        }
+        policy.gitignore = visibility
+            .respect_gitignore()
+            .then(|| GitignoreChain::for_path(&policy.root, limits, &selected))
+            .transpose()?;
+        policy.selected_source = Some(selected);
+        Ok(policy)
     }
 
     /// Compiles path policy with configured language entries.
@@ -782,6 +834,7 @@ impl WorkspaceSourcePolicy {
             .transpose()?;
         let status_change_time = StatusChangeTime::of(&root);
         Ok(Self {
+            selected_source: None,
             root,
             watched_root,
             limits,
@@ -1019,6 +1072,7 @@ impl WorkspaceSourcePolicy {
     #[must_use]
     pub fn same_inclusion_rules(&self, other: &Self) -> bool {
         self.root == other.root
+            && self.selected_source == other.selected_source
             && self.gitignore.as_ref().map(|chain| &chain.inputs)
                 == other.gitignore.as_ref().map(|chain| &chain.inputs)
     }
@@ -1028,6 +1082,13 @@ impl WorkspaceSourcePolicy {
     /// globs in their own precedence, with the workspace's `.gitignore` chain deciding only
     /// what `force_include` did not already keep. Neither caller normalizes twice.
     fn visible_normalized(&self, path: &Path) -> bool {
+        if self
+            .selected_source
+            .as_ref()
+            .is_some_and(|selected| selected != path)
+        {
+            return false;
+        }
         let above_hard_floor = hard_floor_includes_path(&self.root, path);
         if !above_hard_floor {
             return false;
@@ -7647,6 +7708,68 @@ pub(crate) struct GitignoreChain {
 }
 
 impl GitignoreChain {
+    fn for_path(root: &Path, limits: WorkspaceIndexLimits, path: &Path) -> Result<Self, RiftError> {
+        let mut chain = Self {
+            observations: None,
+            layers: BTreeMap::new(),
+            inputs: BTreeMap::new(),
+            root: root.to_path_buf(),
+            directory_depth_max: limits.directory_depth_max(),
+        };
+        if let Ok(repository) = rift_history::Repository::open(root) {
+            let exclude = repository.exclude_path();
+            if exclude.is_file() {
+                chain.insert_source_layer(&exclude, repository.worktree_root(), limits)?;
+            }
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|error| capture_io_error(path, std::io::Error::other(error)))?;
+        let mut directory = root.to_path_buf();
+        chain.source_layer(&directory.join(VCS_IGNORE_FILE), &directory, limits)?;
+        for component in relative.parent().into_iter().flat_map(Path::components) {
+            directory.push(component);
+            match fs::symlink_metadata(&directory) {
+                Ok(metadata) if metadata.is_dir() => {
+                    chain.source_layer(&directory.join(VCS_IGNORE_FILE), &directory, limits)?;
+                }
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(capture_io_error(&directory, error)),
+            }
+        }
+        Ok(chain)
+    }
+
+    fn source_layer(
+        &mut self,
+        path: &Path,
+        directory: &Path,
+        limits: WorkspaceIndexLimits,
+    ) -> Result<(), RiftError> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => self.insert_source_layer(path, directory, limits),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(capture_io_error(path, error)),
+        }
+    }
+
+    fn insert_source_layer(
+        &mut self,
+        path: &Path,
+        directory: &Path,
+        limits: WorkspaceIndexLimits,
+    ) -> Result<(), RiftError> {
+        let (layer, bytes) = compiled_gitignore(path, directory, limits)?;
+        self.inputs.insert(path.to_path_buf(), bytes);
+        self.layers
+            .entry(directory.to_path_buf())
+            .or_default()
+            .push(layer);
+        Ok(())
+    }
+
     /// Compiles every `.gitignore` below `root`, each against its own directory.
     ///
     /// Work is bounded by [`WorkspaceIndexLimits::files_max`], counted over ignore files.

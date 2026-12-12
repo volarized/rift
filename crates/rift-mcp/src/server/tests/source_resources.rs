@@ -1,0 +1,171 @@
+use rmcp::ServiceExt as _;
+use rmcp::model::{ErrorCode, ReadResourceRequestParams, ResourceContents};
+
+use super::{TestResult, unsupervised_server};
+
+#[tokio::test]
+async fn profile_source_access_uses_its_root_file_settings() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let profile = directory.path().join("docs");
+    std::fs::create_dir(&profile)?;
+    std::fs::write(profile.join("file"), "profile bytes")?;
+    std::fs::write(
+        directory.path().join("rift.toml"),
+        "[profiles.docs]\nroot = 'docs'\n[profiles.docs.source]\nexclude = ['file']\n",
+    )?;
+    let harness = unsupervised_server(&profile).await?;
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (client, server) = tokio::join!(().serve(a), harness.server.clone().serve(b));
+    let client = client?;
+    let server = server?;
+    let error = client
+        .read_resource(ReadResourceRequestParams::new(
+            "rift://source?namespace=local&path=file",
+        ))
+        .await
+        .expect_err("profile exclusion");
+    let rmcp::ServiceError::McpError(error) = error else {
+        return Err("MCP resource error".into());
+    };
+    assert_eq!(error.code, ErrorCode::RESOURCE_NOT_FOUND);
+    client.cancel().await?;
+    server.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_resources_read_original_slices_and_refuse_unavailable_bytes() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("file"),
+        b"\xef\xbb\xbf\xc3\xa9\r\n\xff",
+    )?;
+    let harness = unsupervised_server(directory.path()).await?;
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (client, server) = tokio::join!(().serve(a), harness.server.clone().serve(b));
+    let client = client?;
+    let server = server?;
+    for (fragment, expected, is_text) in [
+        ("#3-5", &b"\xc3\xa9"[..], true),
+        ("#4-5", &b"\xa9"[..], false),
+        ("#5-7", &b"\r\n"[..], true),
+        ("#8-8", &b""[..], true),
+    ] {
+        let uri = format!("rift://source?namespace=local&path=file{fragment}");
+        let answer = client
+            .read_resource(ReadResourceRequestParams::new(uri))
+            .await?;
+        let (resolved, bytes, text) = match &answer.contents[..] {
+            [ResourceContents::TextResourceContents { uri, text, .. }] => {
+                (uri, text.as_bytes().to_vec(), true)
+            }
+            [ResourceContents::BlobResourceContents { uri, blob, .. }] => {
+                (uri, data_encoding::BASE64.decode(blob.as_bytes())?, false)
+            }
+            _ => return Err("one source resource content".into()),
+        };
+        assert_eq!(bytes, expected);
+        assert_eq!(text, is_text);
+        assert!(
+            rift_protocol::identity::SourceAddress::parse(resolved)?
+                .selector("worktree")
+                .is_none()
+        );
+    }
+    for uri in [
+        "rift://source?namespace=local&path=file#0-9",
+        "rift://source?namespace=local&path=missing",
+        "rift://source?namespace=local&key=builtin",
+        "rift://source?namespace=local&cached=true&path=file",
+    ] {
+        let error = client
+            .read_resource(ReadResourceRequestParams::new(uri))
+            .await
+            .expect_err("resource error");
+        let rmcp::ServiceError::McpError(error) = error else {
+            return Err("MCP resource error".into());
+        };
+        assert_eq!(error.code, ErrorCode::RESOURCE_NOT_FOUND);
+    }
+    std::fs::write(
+        directory.path().join("rift.toml"),
+        "[source]\nexclude = ['file']\n",
+    )?;
+    assert!(
+        client
+            .read_resource(ReadResourceRequestParams::new(
+                "rift://source?namespace=local&path=file"
+            ))
+            .await
+            .is_err()
+    );
+    client.cancel().await?;
+    server.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn selected_git_resources_pin_commits_and_never_read_saved_replacements() -> TestResult {
+    use rift_history::fixture::{commit_all, git, init};
+    use rift_protocol::identity::SourceAddress;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    init(root);
+    std::fs::write(root.join("file"), "committed\r\n")?;
+    commit_all(root, "initial bytes");
+    let harness = unsupervised_server(root).await?;
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (client, server) = tokio::join!(().serve(a), harness.server.clone().serve(b));
+    let client = client?;
+    let server = server?;
+    std::fs::write(root.join("file"), "staged\r\n")?;
+    git(root, &["add", "file"]);
+    std::fs::write(root.join("file"), b"\xff\0")?;
+    let mut pinned = None;
+    for (selector, expected) in [
+        ("", &b"\xff\0"[..]),
+        ("&cached=true", b"staged\r\n"),
+        ("&revision=main", b"committed\r\n"),
+    ] {
+        let answer = client
+            .read_resource(ReadResourceRequestParams::new(format!(
+                "rift://source?namespace=local{selector}&path=file"
+            )))
+            .await?;
+        let (uri, bytes) = match &answer.contents[..] {
+            [ResourceContents::TextResourceContents { uri, text, .. }] => {
+                (uri, text.as_bytes().to_vec())
+            }
+            [ResourceContents::BlobResourceContents { uri, blob, .. }] => {
+                (uri, data_encoding::BASE64.decode(blob.as_bytes())?)
+            }
+            _ => return Err("one source resource content".into()),
+        };
+        assert_eq!(bytes, expected);
+        let address = SourceAddress::parse(uri)?;
+        if selector == "&revision=main" {
+            assert_eq!(address.selector("revision").map(str::len), Some(40));
+            pinned = Some(uri.clone());
+        } else {
+            assert_eq!(
+                uri,
+                &format!("rift://source?namespace=local{selector}&path=file")
+            );
+        }
+    }
+    commit_all(root, "advance branch");
+    std::fs::remove_file(root.join("file"))?;
+    let answer = client
+        .read_resource(ReadResourceRequestParams::new(
+            pinned.ok_or("resolved commit")?,
+        ))
+        .await?;
+    let [ResourceContents::TextResourceContents { text, .. }] = answer.contents.as_slice() else {
+        return Err("committed text".into());
+    };
+    assert_eq!(text, "committed\r\n");
+    client.cancel().await?;
+    server.cancel().await?;
+    Ok(())
+}

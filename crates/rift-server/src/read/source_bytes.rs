@@ -1,7 +1,9 @@
-//! Source bytes and syntax from the selected immutable index state.
+//! Source bytes and syntax from the selected local state.
 
-use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
+mod local;
+
+use rift_error::RiftError;
+use rift_protocol::identity::{SourceAddress, SourceTarget};
 use rift_protocol::source_bytes::{
     ReadSourceParams, ReadSourceResult, SourceContent, SourceInclude, SourceRead,
     SourceSyntaxElement,
@@ -10,91 +12,51 @@ use rift_protocol::source_bytes::{
 use super::ReadService;
 
 impl ReadService {
-    /// Reads a visible file range from this publication, with syntax from the same bytes.
+    /// Reads a visible file range from saved files, stage 0 or a resolved commit.
+    ///
+    /// Syntax uses this publication only when it holds the same original file bytes.
+    /// Returned offsets refer to original bytes, before decoding. Project and profile
+    /// selection belongs to the serving router.
     ///
     /// # Errors
-    /// Refuses another owner or state, an unavailable file, invalid byte ranges and results
-    /// exceeding the source byte bound. File state resolution belongs to the caller.
-    pub fn read_source(&self, request: &ReadSourceParams) -> Result<ReadSourceResult, RiftError> {
-        let invalid = |detail| {
-            errors::server::read_unavailable()
-                .operation("sources")
-                .detail(detail)
-                .error()
+    /// Refuses unserved roots, fileless origins, hidden paths, symlinks, unavailable
+    /// bytes, invalid byte ranges and results exceeding the source byte bound.
+    pub fn read_source(
+        &self,
+        request: &ReadSourceParams,
+        policy: &rift_index::WorkspaceSourcePolicy,
+        cache: &rift_index::WorkspaceContentCache,
+    ) -> Result<ReadSourceResult, RiftError> {
+        let source = local::local_source_bytes(&request.uri, policy, cache)?;
+        let file = source.address().without_range();
+        let SourceTarget::Path(path) = file.target() else {
+            unreachable!("local bytes require a file path")
         };
-        let uri = &request.uri;
-        if uri.namespace() != SourceNamespace::Local
-            || ["project", "worktree", "submodule", "cached", "profile"]
-                .iter()
-                .any(|key| uri.selector(key).is_some())
-        {
-            return Err(invalid("source selectors do not select this publication"));
-        }
-        let revision = self.served_revision()?;
-        let requested_revision = uri
-            .selector("revision")
-            .map(|revision| {
-                rift_protocol::revision::Revision::parse(&format!("rift://revision/git/{revision}"))
-            })
-            .transpose()?;
-        self.accept_revision(requested_revision.as_ref())?;
-        let SourceTarget::Path(path) = uri.target() else {
-            return Err(invalid("source has no file bytes"));
-        };
-        let path = rift_core::ProjectPath::new(path)?;
-        let text = self
-            .index
-            .file(&path)
-            .map(rift_index::IndexedFile::source)
-            .or_else(|| {
-                self.index
-                    .text_file(&path)
-                    .map(rift_index::TextSourceFile::content)
-            })
-            .ok_or_else(|| invalid("the publication holds no bytes for this source"))?;
-        let length = u64::try_from(text.len())
-            .map_err(|_| invalid("source length exceeds the address bound"))?;
-        let range = uri
+        let relative = file
+            .selector("submodule")
+            .map_or_else(|| path.clone(), |child| format!("{child}/{path}"));
+        let path = rift_core::ProjectPath::new(relative)?;
+        let range = source
+            .address()
             .range()
             .cloned()
             .unwrap_or(rift_protocol::read::TextRange {
                 start: 0,
-                end: length,
+                end: source.whole_bytes().len() as u64,
             });
-        if range.start > range.end
-            || range.end > length
-            || range.end - range.start > rift_protocol::read::SOURCE_READ_BYTES_MAX
+        let syntax = if request.include.contains(&SourceInclude::Syntax)
+            && self.index.root() == policy.source_root()
+            && self
+                .index
+                .file(&path)
+                .is_some_and(|held| held.source().as_bytes() == source.whole_bytes())
         {
-            return Err(invalid(
-                "source range exceeds the file or source byte bound",
-            ));
-        }
-        let start = usize::try_from(range.start)
-            .map_err(|_| invalid("source range exceeds the platform bound"))?;
-        let end = usize::try_from(range.end)
-            .map_err(|_| invalid("source range exceeds the platform bound"))?;
-        let bytes = &text.as_bytes()[start..end];
-        let mut selected = SourceAddress::builder(
-            SourceNamespace::Local,
-            SourceTarget::Path(path.as_str().to_owned()),
-        );
-        if let rift_protocol::revision::RevisionPoint::Commit(commit) = revision.point() {
-            selected = selected.selector("revision", commit);
-        }
-        let file = selected.build()?;
-        let resolved = if uri.range().is_some() {
-            file.with_range(range.clone())?
-        } else {
-            file.clone()
-        };
-        let content = source_content(resolved, bytes);
-        let syntax = if request.include.contains(&SourceInclude::Syntax) {
             self.source_syntax(&path, &file, &range)?
         } else {
             None
         };
         Ok(ReadSourceResult::Read(SourceRead {
-            contents: vec![content],
+            contents: vec![source_content(source.address().clone(), source.bytes())],
             syntax,
         }))
     }
@@ -170,15 +132,19 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    #[test]
-    fn selected_bytes_and_syntax_use_the_same_publication() -> TestResult {
+    const TEXT: &str = "pub fn beacon() { let label = \"灯\"; }\n";
+
+    fn fixture()
+    -> Result<(tempfile::TempDir, ReadService, SourceAddress), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let text = "pub fn beacon() { let label = \"灯\"; }\n";
+        rift_history::fixture::init(root.path());
+        let text = TEXT;
         std::fs::write(
             root.path().join("Cargo.toml"),
             "[package]\nname='probe'\nversion='1.0.0'\n",
         )?;
         std::fs::write(root.path().join("lib.rs"), text)?;
+        rift_history::fixture::commit_all(root.path(), "source bytes");
         let reads = ReadService::build_with_languages(
             root.path(),
             WorkspaceIndexLimits::default(),
@@ -191,10 +157,29 @@ mod tests {
                 ..DependenciesConfiguration::default()
             },
         )?;
-        let uri = SourceAddress::parse("rift://source?namespace=local&path=lib.rs")?;
+        let uri = SourceAddress::builder(
+            rift_protocol::identity::SourceNamespace::Local,
+            SourceTarget::Path("lib.rs".into()),
+        )
+        .selector(
+            "revision",
+            rift_history::Repository::open(root.path())?
+                .resolve("HEAD")?
+                .commit_id(),
+        )
+        .build()?;
+        Ok((root, reads, uri))
+    }
+
+    #[test]
+    fn selected_bytes_and_syntax_use_the_same_publication() -> TestResult {
+        let (root, reads, uri) = fixture()?;
+        let text = TEXT;
+        let policy = reads.source_policy().expect("source policy");
+        let cache = rift_index::WorkspaceContentCache::default();
         let mut request = ReadSourceParams::bytes(uri.clone());
         request.include.insert(SourceInclude::Syntax);
-        let ReadSourceResult::Read(answer) = reads.read_source(&request)? else {
+        let ReadSourceResult::Read(answer) = reads.read_source(&request, policy, &cache)? else {
             panic!("source bytes")
         };
         assert_eq!(
@@ -214,13 +199,13 @@ mod tests {
         }
         std::fs::write(root.path().join("lib.rs"), "pub fn changed() {}")?;
         let ReadSourceResult::Read(held) =
-            reads.read_source(&ReadSourceParams::bytes(uri.clone()))?
+            reads.read_source(&ReadSourceParams::bytes(uri.clone()), policy, &cache)?
         else {
             panic!("held bytes")
         };
         assert_eq!(
             held.contents, answer.contents,
-            "a publication retains its selected bytes"
+            "a resolved commit retains its selected bytes"
         );
         assert!(held.syntax.is_none());
         let offset = text.find('灯').expect("multibyte source");
@@ -230,7 +215,7 @@ mod tests {
             end: start + 1,
         })?;
         let ReadSourceResult::Read(blob) =
-            reads.read_source(&ReadSourceParams::bytes(slice.clone()))?
+            reads.read_source(&ReadSourceParams::bytes(slice.clone()), policy, &cache)?
         else {
             panic!("byte slice")
         };
@@ -246,16 +231,63 @@ mod tests {
             "rift://source?namespace=local&path=lib.rs#0-999",
             "rift://source?namespace=local&path=missing.rs",
             "rift://source?namespace=local&key=generated",
-            "rift://source?namespace=local&cached=true&path=lib.rs",
+            "rift://source?namespace=local&profile=missing&path=lib.rs",
             "rift://source?namespace=stdlib&runtime=rust&revision=1.98&path=lib.rs",
         ] {
             assert!(
                 reads
-                    .read_source(&ReadSourceParams::bytes(SourceAddress::parse(uri)?))
+                    .read_source(
+                        &ReadSourceParams::bytes(SourceAddress::parse(uri)?),
+                        policy,
+                        &cache
+                    )
                     .is_err(),
                 "{uri}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_bytes_do_not_use_stale_publication_syntax() -> TestResult {
+        let (root, reads, _) = fixture()?;
+        let text = TEXT;
+        let policy = reads.source_policy().expect("source policy");
+        let cache = rift_index::WorkspaceContentCache::default();
+        std::fs::write(root.path().join("lib.rs"), "pub fn changed() {}")?;
+        let cached = SourceAddress::parse("rift://source?namespace=local&cached=true&path=lib.rs")?;
+        let ReadSourceResult::Read(staged) =
+            reads.read_source(&ReadSourceParams::bytes(cached.clone()), policy, &cache)?
+        else {
+            panic!("stage-0 bytes")
+        };
+        assert_eq!(
+            staged.contents,
+            vec![SourceContent::Text {
+                uri: cached,
+                mime_type: "text/plain".into(),
+                text: text.into(),
+            }]
+        );
+        let mut saved = ReadSourceParams::bytes(SourceAddress::parse(
+            "rift://source?namespace=local&path=lib.rs",
+        )?);
+        saved.include.insert(SourceInclude::Syntax);
+        let ReadSourceResult::Read(changed) = reads.read_source(&saved, policy, &cache)? else {
+            panic!("saved bytes")
+        };
+        assert_eq!(
+            changed.contents,
+            vec![SourceContent::Text {
+                uri: saved.uri,
+                mime_type: "text/plain".into(),
+                text: "pub fn changed() {}".into(),
+            }]
+        );
+        assert!(
+            changed.syntax.is_none(),
+            "old publication syntax cannot describe changed saved bytes"
+        );
         Ok(())
     }
 }
