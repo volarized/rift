@@ -4602,6 +4602,7 @@ dependencies = [
  "rift-cloud-client",
  "rift-mcp",
  "rift-protocol",
+ "schemars 1.2.3",
  "serde_json",
  "tempfile",
 ]

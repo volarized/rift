@@ -34,7 +34,7 @@ use surface_corpus::corpus;
 /// Keeps release metadata coverage on the supported HTTP client contract.
 async fn release_symbol(fixture: &surface_corpus::SurfaceFixture) -> TestResult<Value> {
     let client = rift_cloud_client::GlobalClient::new(rift_cloud_client::Config {
-        endpoint: fixture._global.endpoint.clone(),
+        endpoint: fixture.global.endpoint.clone(),
         token_env: "RIFT_TEST_UNUSED_SURFACE_TOKEN".into(),
         ..Default::default()
     })?;
@@ -635,7 +635,7 @@ async fn symbols_miss_bounds_matches_with_many_similar_declarations() -> TestRes
 
 #[tokio::test]
 async fn symbols_captures_requested_revision_and_keeps_remote_matches() -> TestResult {
-    let (_fixture, client, server_task) = served_canonical_miss_fixture(None, None).await?;
+    let (fixture, client, server_task) = served_canonical_miss_fixture(None, None).await?;
     let validators = tool_validators(&client.list_all_tools().await?)?;
     let (_, output) = validators.get("symbols").ok_or("symbols advertised")?;
     for revision in [None, Some("baseline")] {
@@ -646,7 +646,7 @@ async fn symbols_captures_requested_revision_and_keeps_remote_matches() -> TestR
         assert_definite_miss(output, &result)?;
     }
 
-    let remote = release_symbol(&_fixture).await?;
+    let remote = release_symbol(&fixture).await?;
     assert!(
         remote["symbol"]["fqdn"]
             .as_str()
@@ -876,7 +876,7 @@ async fn call_tool_retrying_acceptance(
 
 #[tokio::test]
 async fn every_tool_result_validates_against_served_output_schema() -> TestResult {
-    let (_fixture, client, server_task) = served_fixture().await?;
+    let (fixture, client, server_task) = served_fixture().await?;
     let warmup =
         workspace_client::query::retrieval(&serde_json::from_value(json!({"query":"beacon"}))?)?;
     workspace_client::query_after_population(&client, &warmup).await?;
@@ -950,7 +950,7 @@ async fn every_tool_result_validates_against_served_output_schema() -> TestResul
         }
     }
     assert_complete_remote_binding(&validators, &mut arms).await?;
-    arms.observe(&release_symbol(&_fixture).await?);
+    arms.observe(&release_symbol(&fixture).await?);
     arms.assert_proven();
     client.cancel().await?;
     server_task.await?;
@@ -1799,6 +1799,7 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
             assert_validates(input, &request, "paged request");
             let answer = structured_answer(&client, name, &request).await?;
             assert_validates(output, &answer, "paged answer");
+            let revision = answer["revision"].clone();
             let answer = if matches!(name, "symbols") {
                 answer["symbols"][0].clone()
             } else {
@@ -1817,9 +1818,7 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
                 rows.as_array().ok_or("answer rows")?.len(),
                 usize::from(page <= total)
             );
-            if name != "symbols" {
-                request["revision"] = answer["revision"].clone();
-            }
+            request["revision"] = revision;
         }
         for (field, value) in [
             ("page", 0),
@@ -1830,26 +1829,7 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
             request["max_results"] = json!(1);
             request[field] = json!(value);
             assert!(!input.is_valid(&request));
-            if name == "symbols" {
-                let result = client
-                    .call_tool(tools_call_request(name, &request)?)
-                    .await?;
-                assert_eq!(result.is_error, Some(false));
-                let answer = result
-                    .structured_content
-                    .ok_or("typed result-bound refusal")?;
-                assert_eq!(answer["symbols"][0]["outcome"], "unavailable");
-                assert_eq!(answer["symbols"][0]["reason"], "result_bound");
-                continue;
-            }
-            let failure = workspace_client::failed_call(
-                client.call_tool(tools_call_request(name, &request)?).await,
-            )?;
-            assert_eq!(
-                failure.code,
-                ErrorCode::InvalidRequest,
-                "{name}: {failure:?}"
-            );
+            assert_page_refusal(&client, name, &request).await?;
         }
     }
     for query in [
@@ -1879,6 +1859,72 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
     Ok(())
 }
 
+async fn assert_page_refusal(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    name: &'static str,
+    request: &Value,
+) -> TestResult {
+    if name == "symbols" {
+        let result = client.call_tool(tools_call_request(name, request)?).await?;
+        assert_eq!(result.is_error, Some(false));
+        let answer = result
+            .structured_content
+            .ok_or("typed result-bound refusal")?;
+        assert_eq!(answer["symbols"][0]["outcome"], "unavailable");
+        assert_eq!(answer["symbols"][0]["reason"], "result_bound");
+        return Ok(());
+    }
+    let failure =
+        workspace_client::failed_call(client.call_tool(tools_call_request(name, request)?).await)?;
+    assert_eq!(
+        failure.code,
+        ErrorCode::InvalidRequest,
+        "{name}: {failure:?}"
+    );
+    Ok(())
+}
+
+async fn assert_candidate_source(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    source: &Value,
+) -> TestResult {
+    assert_eq!(source["language"], "typescript");
+    assert!(
+        !source["signatures"]
+            .as_array()
+            .ok_or("overload signatures")?
+            .is_empty()
+    );
+    assert!(
+        !source["documentation"]
+            .as_array()
+            .ok_or("source documentation")?
+            .is_empty()
+    );
+    let uri = rift_protocol::identity::SourceAddress::parse(
+        source["uri"].as_str().ok_or("source address")?,
+    )?;
+    assert_eq!(uri.selector("project"), Some("local"));
+    assert_eq!(uri.selector("worktree"), Some("local"));
+    let resource = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(uri.to_string()))
+        .await?;
+    let [
+        rmcp::model::ResourceContents::TextResourceContents {
+            uri: returned,
+            text,
+            ..
+        },
+    ] = resource.contents.as_slice()
+    else {
+        return Err("selected source bytes".into());
+    };
+    assert_eq!(returned, &uri.to_string());
+    let range = uri.range().ok_or("selected range")?;
+    assert_eq!(text.len() as u64, range.end - range.start);
+    Ok(())
+}
+
 #[tokio::test]
 async fn symbols_candidates_select_sources_and_bindings_through_the_served_tool() -> TestResult {
     let (_directory, client, server_task) = workspace_client::served_workspace(&[
@@ -1905,40 +1951,7 @@ async fn symbols_candidates_select_sources_and_bindings_through_the_served_tool(
     let sources = candidates[0]["sources"].as_array().ok_or("source list")?;
     assert_eq!(sources.len(), 3);
     for source in sources {
-        assert_eq!(source["language"], "typescript");
-        assert!(
-            !source["signatures"]
-                .as_array()
-                .ok_or("overload signatures")?
-                .is_empty()
-        );
-        assert!(
-            !source["documentation"]
-                .as_array()
-                .ok_or("source documentation")?
-                .is_empty()
-        );
-        let uri = rift_protocol::identity::SourceAddress::parse(
-            source["uri"].as_str().ok_or("source address")?,
-        )?;
-        assert_eq!(uri.selector("project"), Some("local"));
-        assert_eq!(uri.selector("worktree"), Some("local"));
-        let resource = client
-            .read_resource(rmcp::model::ReadResourceRequestParams::new(uri.to_string()))
-            .await?;
-        let [
-            rmcp::model::ResourceContents::TextResourceContents {
-                uri: returned,
-                text,
-                ..
-            },
-        ] = resource.contents.as_slice()
-        else {
-            return Err("selected source bytes".into());
-        };
-        assert_eq!(returned, &uri.to_string());
-        let range = uri.range().ok_or("selected range")?;
-        assert_eq!(text.len() as u64, range.end - range.start);
+        assert_candidate_source(&client, source).await?;
     }
     let owner = workspace_client::captured_seed(&client, "open", "index.ts").await?;
     let mut selected = workspace_client::symbol_source_request(&owner, "index.ts")?;

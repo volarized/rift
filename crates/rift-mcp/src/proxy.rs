@@ -3882,8 +3882,45 @@ mod tests {
                 assert_ne!(value["outcome"], "unavailable", "{value}");
             }
         }
+        assert_registered_symbol_roots(&proxy, registered.path(), previous.as_ref()).await?;
         root_serving.cancel().await?;
         project_serving.cancel().await?;
+        Ok(())
+    }
+
+    async fn assert_registered_symbol_roots(
+        proxy: &RiftProxy,
+        registered: &std::path::Path,
+        expected: Option<&serde_json::Value>,
+    ) -> TestResult {
+        for project in [None, Some("sample")] {
+            let mut selected = rift_protocol::identity::SourceAddress::builder(
+                rift_protocol::identity::SourceNamespace::Local,
+                rift_protocol::identity::SourceTarget::Path("index.ts".into()),
+            )
+            .selector(
+                "worktree",
+                registered
+                    .canonicalize()?
+                    .to_str()
+                    .ok_or("registered root text")?,
+            );
+            if let Some(project) = project {
+                selected = selected.selector("project", project);
+            }
+            let rooted = CallToolRequestParams::new("symbols").with_arguments(
+                serde_json::from_value(json!({"fqdn":"rift://symbol/typescript/index#known", "source":selected.build()?}))?
+            );
+            let CallToolResponse::Complete(answer) = proxy
+                .routed_read(&rooted)
+                .await?
+                .ok_or("root-selected read")??
+            else {
+                return Err("complete root-selected symbol answer".into());
+            };
+            assert_ne!(answer.is_error, Some(true), "{answer:?}");
+            assert_eq!(answer.structured_content.as_ref(), expected);
+        }
         Ok(())
     }
 
@@ -4572,11 +4609,47 @@ mod tests {
     const COMMIT_REVISION: &str = "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1";
 
     #[cfg(unix)]
+    async fn answer_named_symbol_requests(
+        upstream: tokio::io::DuplexStream,
+    ) -> std::io::Result<u32> {
+        use tokio::io::AsyncWriteExt as _;
+        let (reading, mut writing) = tokio::io::split(upstream);
+        let mut lines = tokio::io::BufReader::new(reading).lines();
+        let mut count = 0;
+        while count < 2 {
+            let line = lines
+                .next_line()
+                .await?
+                .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+            let request: serde_json::Value = serde_json::from_str(&line)?;
+            assert_eq!(
+                request["params"]["arguments"]["fqdn"],
+                "rift://symbol/rust/app#load"
+            );
+            assert_eq!(request["params"]["arguments"]["revision"], HEAD);
+            assert_eq!(
+                request["params"]["arguments"]["source"],
+                "rift://source?namespace=local&project=local&worktree=local&path=lib.rs"
+            );
+            let answer = json!({"content":[],"structuredContent":{"revision":COMMIT_REVISION,"symbols":[{
+                "fqdn":"rift://symbol/rust/app#load",
+                "pagination":{"page":1,"pages":1,"max_results":10,"total":1},
+                "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/app#load","name":"load","kind":"function"},"sources":[{"uri":format!("rift://source?namespace=local&project=local&worktree=local&revision={}&path=lib.rs#0-12", COMMIT_REVISION.trim_start_matches("rift://revision/git/")),"language":"rust","origin":{"location":"project","source_kind":"authored"}}]}]
+            }]}});
+            let response = json!({"jsonrpc":"2.0","id":request["id"],"result":answer});
+            writing
+                .write_all(format!("{response}\n").as_bytes())
+                .await?;
+            count += 1;
+        }
+        Ok::<_, std::io::Error>(count)
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn named_get_keeps_typed_ids_and_the_accepted_root_after_registered_root_retargets()
     -> TestResult {
         use std::os::unix::fs::symlink;
-        use tokio::io::AsyncWriteExt as _;
         let primary = tempfile::tempdir()?;
         let first = tempfile::tempdir()?;
         let second = tempfile::tempdir()?;
@@ -4593,38 +4666,7 @@ mod tests {
             });
             slot.generation_next = 1;
         }
-        let answering = tokio::spawn(async move {
-            let (reading, mut writing) = tokio::io::split(upstream);
-            let mut lines = tokio::io::BufReader::new(reading).lines();
-            let mut count = 0;
-            while count < 2 {
-                let line = lines
-                    .next_line()
-                    .await?
-                    .ok_or(std::io::ErrorKind::UnexpectedEof)?;
-                let request: serde_json::Value = serde_json::from_str(&line)?;
-                assert_eq!(
-                    request["params"]["arguments"]["fqdn"],
-                    "rift://symbol/rust/app#load"
-                );
-                assert_eq!(request["params"]["arguments"]["revision"], HEAD);
-                assert_eq!(
-                    request["params"]["arguments"]["source"],
-                    "rift://source?namespace=local&project=local&worktree=local&path=lib.rs"
-                );
-                let answer = json!({"content":[],"structuredContent":{"symbols":[{
-                    "fqdn":"rift://symbol/rust/app#load",
-                    "pagination":{"page":1,"pages":1,"max_results":10,"total":1},
-                    "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/app#load","name":"load","kind":"function"},"sources":[{"uri":format!("rift://source?namespace=local&project=local&worktree=local&revision={}&path=lib.rs#0-12", COMMIT_REVISION.trim_start_matches("rift://revision/git/")),"language":"rust","origin":{"location":"project","source_kind":"authored"}}]}]
-                }]}});
-                let response = json!({"jsonrpc":"2.0","id":request["id"],"result":answer});
-                writing
-                    .write_all(format!("{response}\n").as_bytes())
-                    .await?;
-                count += 1;
-            }
-            Ok::<_, std::io::Error>(count)
-        });
+        let answering = tokio::spawn(answer_named_symbol_requests(upstream));
         let arguments = json!({"fqdn":"rift://symbol/rust/app#load","revision":HEAD,"source":"rift://source?namespace=local&project=sample&worktree=local&path=lib.rs"});
         let request = CallToolRequestParams::new("symbols")
             .with_arguments(serde_json::from_value(arguments.clone())?);

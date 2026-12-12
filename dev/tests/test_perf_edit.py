@@ -58,43 +58,39 @@ def syntax(page: int) -> dict:
 
 
 def source() -> dict:
+    address = edit.symbol_address(SYMBOL)
     return {
+        "revision": REVISION,
         "symbols": [
             {
-                "symbol": {"fqdn": SYMBOL},
-                "revision": REVISION,
-                "pagination": {"page": 1, "pages": 1, "total": 1},
-                "declarations": [
+                "fqdn": address,
+                "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1},
+                "candidates": [
                     {
-                        "path": PATH,
-                        "range": {"start": START, "end": END},
-                        "source": {
-                            "span": {
-                                "unit": UNIT,
-                                "range": {"start": START, "end": END},
-                            },
-                            "text": CONTENT[START:END].decode(),
-                        },
+                        "symbol": {"fqdn": address, "name": MARKER, "kind": "function"},
+                        "sources": [
+                            {
+                                "uri": f"rift://source?namespace=local&project=local&worktree=local&path={PATH}#{START}-{END}",
+                                "language": "python",
+                                "origin": {
+                                    "location": "project",
+                                    "source_kind": "authored",
+                                },
+                            }
+                        ],
                     }
                 ],
             }
-        ]
+        ],
     }
 
 
 def missing() -> dict:
-    return {
-        "symbols": [
-            {
-                "symbol_not_found": {
-                    "fqdn": SYMBOL,
-                    "message": f"Symbol {SYMBOL} not found.",
-                    "alternatives": [],
-                },
-                "revision": BEFORE,
-            }
-        ]
-    }
+    answer = source()
+    answer["revision"] = BEFORE
+    answer["symbols"][0]["candidates"] = []
+    answer["symbols"][0]["pagination"].update(pages=0, total=0)
+    return answer
 
 
 class EditLexicalTests(unittest.TestCase):
@@ -318,7 +314,10 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
             )
             task = asyncio.create_task(
                 measurement.measure_edit(
-                    SimpleNamespace(call=AsyncMock(side_effect=call)),
+                    SimpleNamespace(
+                        source=AsyncMock(return_value=CONTENT[START:END]),
+                        call=AsyncMock(side_effect=call),
+                    ),
                     b"# original\n",
                     0,
                 )
@@ -440,7 +439,8 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name=name), ExitStack() as stack:
                 measurement = self.measurement(stack)
                 client = SimpleNamespace(
-                    call=AsyncMock(side_effect=[source(), syntax(1), last])
+                    source=AsyncMock(return_value=CONTENT[START:END]),
+                    call=AsyncMock(side_effect=[source(), syntax(1), last]),
                 )
                 clock = stack.enter_context(
                     patch.object(edit.time, "perf_counter_ns", return_value=0)
@@ -464,7 +464,8 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
                         total=2 * (edit.CONTRIBUTION_PAGES_MAX + 1),
                     )
                 client = SimpleNamespace(
-                    call=AsyncMock(side_effect=[source(), first, syntax(2)])
+                    source=AsyncMock(return_value=CONTENT[START:END]),
+                    call=AsyncMock(side_effect=[source(), first, syntax(2)]),
                 )
                 with (
                     patch.object(edit, "QUERY_MAX_RESULTS", 2),
@@ -485,20 +486,27 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name=name):
                 answer = copy.deepcopy(source())
                 entry = answer["symbols"][0]
-                declaration = entry["declarations"][0]
+                source_value = entry["candidates"][0]["sources"][0]
                 if name == "document":
-                    declaration["path"] = "other.py"
+                    source_value["uri"] = source_value["uri"].replace(PATH, "other.py")
                 elif name == "bytes":
-                    declaration["source"]["text"] += "wrong"
+                    source_value["uri"] = source_value["uri"].replace(
+                        f"#{START}-{END}", f"#{START}-{END - 1}"
+                    )
                 elif name == "scope":
-                    declaration["range"]["start"] = 0
+                    source_value["uri"] = source_value["uri"].replace(
+                        f"#{START}-", "#0-"
+                    )
                 elif name == "revision":
-                    entry["revision"] = None
+                    answer["revision"] = None
                 elif name == "warning":
                     entry["warnings"] = [{"code": "stale_index"}]
                 else:
                     entry["pagination"]["pages"] = 2
-                client = SimpleNamespace(call=AsyncMock(return_value=answer))
+                client = SimpleNamespace(
+                    source=AsyncMock(return_value=CONTENT[START:END]),
+                    call=AsyncMock(return_value=answer),
+                )
                 with self.assertRaises(AssertionError):
                     await edit.read_edit(
                         client,
@@ -517,7 +525,8 @@ class EditPendingTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         client = SimpleNamespace(
-            call=AsyncMock(side_effect=[missing(), source(), syntax(1), syntax(2)])
+            source=AsyncMock(return_value=CONTENT[START:END]),
+            call=AsyncMock(side_effect=[missing(), source(), syntax(1), syntax(2)]),
         )
         with patch.object(edit, "QUERY_MAX_RESULTS", 2):
             result = await edit.read_edit(
@@ -530,21 +539,25 @@ class EditPendingTests(unittest.IsolatedAsyncioTestCase):
                 previous_revision=BEFORE,
             )
         self.assertEqual(result["retry_count"], 1)
-        self.assertEqual(json.loads(result["attempts"][0]), missing()["symbols"][0])
+        self.assertEqual(json.loads(result["attempts"][0]), missing())
         self.assertEqual(result["revision"], REVISION)
         self.assertEqual(result["syntax_pages"], 2)
         self.assertEqual(result["syntax_elements"], 3)
         calls = client.call.await_args_list
         self.assertEqual(calls[0], calls[1])
         self.assertEqual(
-            calls[0].args, ("symbols", {"fqdn": SYMBOL, "max_results": 10})
+            calls[0].args,
+            ("symbols", {"fqdn": edit.symbol_address(SYMBOL), "max_results": 10}),
         )
         self.assertEqual(
             [call.args[0] for call in calls], ["symbols", "symbols", "search", "search"]
         )
 
     async def test_permanent_absence_cannot_finish_before_deadline(self) -> None:
-        client = SimpleNamespace(call=AsyncMock(return_value=missing()))
+        client = SimpleNamespace(
+            source=AsyncMock(return_value=CONTENT[START:END]),
+            call=AsyncMock(return_value=missing()),
+        )
         with self.assertRaises(TimeoutError):
             async with asyncio.timeout(0.03):
                 await edit.read_edit(
@@ -572,30 +585,33 @@ class EditPendingTests(unittest.IsolatedAsyncioTestCase):
         ):
             answer = missing()
             entry = answer["symbols"][0]
-            absent = entry["symbol_not_found"]
             if name == "identity":
-                absent["fqdn"] = SYMBOL + "_other"
+                entry["fqdn"] += "_other"
             elif name == "revision":
-                entry["revision"] = REVISION
+                answer["revision"] = REVISION
             elif name == "message":
-                absent["message"] = "wrong"
+                entry["message"] = "wrong"
             elif name == "alternatives":
-                absent["alternatives"] = None
+                entry["pagination"]["total"] = 1
             elif name == "malformed":
-                del absent["fqdn"]
+                del entry["fqdn"]
             elif name == "stale_source":
                 answer = source()
-                answer["symbols"][0]["revision"] = BEFORE
+                answer["revision"] = BEFORE
             elif name in ("coverage", "preparing"):
                 answer["symbols"] = [
                     {
-                        "fqdn": SYMBOL,
+                        "fqdn": edit.symbol_address(SYMBOL),
+                        "outcome": "unavailable",
                         "reason": "insufficient_coverage"
                         if name == "coverage"
                         else "index_preparing",
                     }
                 ]
-            client = SimpleNamespace(call=AsyncMock(return_value=answer))
+            client = SimpleNamespace(
+                source=AsyncMock(return_value=CONTENT[START:END]),
+                call=AsyncMock(return_value=answer),
+            )
             with self.subTest(name=name), self.assertRaises(AssertionError):
                 await edit.read_edit(
                     client,

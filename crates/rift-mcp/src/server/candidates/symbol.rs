@@ -492,7 +492,7 @@ fn source_revision(
 fn candidate_read(
     reads: &rift_server::ReadService,
     params: &SymbolsParams,
-    ready: bool,
+    publication_ready: bool,
 ) -> Result<SymbolsResult, RiftError> {
     use rift_protocol::{
         context::{LocalContext, ResolverInputs},
@@ -517,37 +517,59 @@ fn candidate_read(
         .iter()
         .map(|fqdn| {
             let mut request = params.candidate(fqdn);
-            if let Some(source) = &request.source {
-                if source.namespace() == SourceNamespace::Local
-                    && source.selector("revision").is_some()
+            if let Some(source) = &request.source
+                && source.namespace() == SourceNamespace::Local
+            {
+                let selected = source_revision(Some(source))?;
+                if selected.is_some()
+                    && selected != params.revision
+                    && selected.as_ref() != Some(&served)
                 {
-                    let selected = source_revision(Some(source))?;
-                    if selected != params.revision && selected.as_ref() != Some(&served) {
-                        let agrees = selected.as_ref().and_then(rift_protocol::revision::Revision::git_revision)
-                            .and_then(|revision| rift_history::Repository::open(reads.workspace_index().root()).ok()?.resolve(&revision.0).ok())
-                            .is_some_and(|resolved| matches!(served.point(), RevisionPoint::Commit(commit) if commit == &resolved.commit_id()));
-                        if !agrees { return Ok(SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::Selection)); }
+                    let agrees = selected
+                        .as_ref()
+                        .and_then(rift_protocol::revision::Revision::git_revision)
+                        .and_then(|revision| {
+                            rift_history::Repository::open(reads.workspace_index().root())
+                                .ok()?
+                                .resolve(&revision.0)
+                                .ok()
+                        })
+                        .is_some_and(|resolved| matches!(served.point(), RevisionPoint::Commit(commit) if commit == resolved.commit_id()));
+                    if !agrees {
+                        return Ok(SymbolCandidatesResult::unavailable(
+                            &request, SymbolUnavailableReason::Selection,
+                        ));
                     }
-                    let mut normalized =
-                        SourceAddress::builder(SourceNamespace::Local, source.target().clone());
-                    for key in ["project", "worktree", "submodule", "cached", "profile"] {
-                        if let Some(value) = source.selector(key) {
-                            normalized = normalized.selector(key, value);
-                        }
-                    }
-                    if let RevisionPoint::Commit(commit) = served.point() {
-                        normalized = normalized.selector("revision", commit);
-                    }
-                    if let Some(range) = source.range() {
-                        normalized = normalized.range(range.clone());
-                    }
-                    request.source = Some(normalized.build()?);
                 }
+                let mut normalized =
+                    SourceAddress::builder(SourceNamespace::Local, source.target().clone());
+                for key in ["project", "worktree", "submodule", "cached", "profile"] {
+                    if let Some(value) = source.selector(key) {
+                        let value = if key == "worktree"
+                            && reads.workspace_index().root().to_str() == Some(value)
+                        {
+                            "local"
+                        } else {
+                            value
+                        };
+                        normalized = normalized.selector(key, value);
+                    }
+                }
+                if selected.is_some()
+                    && let RevisionPoint::Commit(commit) = served.point()
+                {
+                    normalized = normalized.selector("revision", commit);
+                }
+                if let Some(range) = source.range() {
+                    normalized = normalized.range(range.clone());
+                }
+                request.source = Some(normalized.build()?);
             }
-            reads.symbol_candidates_in_context(&request, ready, &context)
+            reads.symbol_candidates_in_context(&request, publication_ready, &context)
         })
         .collect::<Result<Vec<_>, RiftError>>()?;
     Ok(SymbolsResult {
+        revision: served,
         symbols,
         warnings: Vec::new(),
     })
@@ -692,6 +714,22 @@ mod tests {
             return Err("source bytes".into());
         };
         assert_eq!(text, "function known(x: number) { return x; }");
+        let selected = rift_protocol::identity::SourceAddress::builder(
+            rift_protocol::identity::SourceNamespace::Local,
+            source.uri.target().clone(),
+        )
+        .selector(
+            "worktree",
+            directory
+                .path()
+                .canonicalize()?
+                .to_str()
+                .ok_or("root text")?,
+        )
+        .build()?;
+        let mut selected_params = params.clone();
+        selected_params.source = Some(selected);
+        assert_eq!(server.read_symbols(selected_params).await?.0, accepted);
         assert_eq!(
             accepted.symbols[0],
             read_one(&server, params.clone()).await?
@@ -869,7 +907,7 @@ mod tests {
             .iter()
             .map(|entry| match entry {
                 SymbolCandidatesResult::Candidates { candidates, .. } => candidates.len(),
-                _ => usize::MAX,
+                SymbolCandidatesResult::Unavailable { .. } => usize::MAX,
             })
             .collect::<Vec<_>>();
         assert_eq!(counts, [1, 0, 1]);

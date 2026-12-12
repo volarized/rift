@@ -51,8 +51,16 @@ fn selectors_choose_only_registered_roots_and_must_agree() -> TestResult {
         proxy.source_backend(&address(&[]))?,
         &raw const proxy
     ));
+    assert!(std::ptr::eq(
+        proxy.source_backend(&address(&[("project", "local"), ("worktree", "local")]))?,
+        &raw const proxy
+    ));
     let selected = proxy.source_backend(&address(&[("project", "sample")]))?;
     assert_eq!(selected.source_root(), Some(root));
+    assert!(std::ptr::eq(
+        selected,
+        proxy.source_backend(&address(&[("project", "sample"), ("worktree", "local")]))?
+    ));
     assert!(std::ptr::eq(
         selected,
         proxy.source_backend(&address(&[("worktree", root)]))?
@@ -62,6 +70,24 @@ fn selectors_choose_only_registered_roots_and_must_agree() -> TestResult {
             .source_backend(&address(&[("project", "missing")]))
             .is_err()
     );
+    assert!(
+        proxy
+            .source_backend(&address(&[("project", "local"), ("worktree", root)]))
+            .is_err()
+    );
+    let request = rmcp::model::CallToolRequestParams::new("symbols");
+    for selectors in [
+        vec![("worktree", root)],
+        vec![("project", "sample"), ("worktree", root)],
+    ] {
+        let params = serde_json::from_value(serde_json::json!({
+            "fqdn":"rift://symbol/rust/app#load", "source":address(&selectors)
+        }))?;
+        assert!(std::ptr::eq(
+            selected,
+            proxy.symbols_backend(&request, &params)?
+        ));
+    }
     assert!(
         proxy
             .source_backend(&address(&[("profile", "missing")]))
@@ -162,6 +188,16 @@ async fn project_resource_reads_keep_resolved_selection_and_blob_through_rmcp() 
             .contents,
         response.contents
     );
+    let local = address(&[("project", "sample"), ("worktree", "local")]);
+    let response = client
+        .read_resource(ReadResourceRequestParams::new(local.to_string()))
+        .await?;
+    let [ResourceContents::BlobResourceContents { uri, blob, .. }] = response.contents.as_slice()
+    else {
+        return Err("blob source answer".into());
+    };
+    assert_eq!(data_encoding::BASE64.decode(blob.as_bytes())?, b"\xff\0");
+    assert_eq!(SourceAddress::parse(uri)?, local);
     client.cancel().await?;
     served_proxy.cancel().await?;
     server.cancel().await?;

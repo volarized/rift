@@ -3178,6 +3178,7 @@ fn source_symbols(page: &SymbolSyntaxPage) -> rift_protocol::mcp_symbol::Symbols
         documentation: logical.documentation.clone(),
     }).collect();
     rift_protocol::mcp_symbol::SymbolsResult {
+        revision: rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1").expect("tree"),
         symbols: vec![SymbolCandidatesResult::Candidates {
             fqdn: fqdn.clone(),
             candidates: vec![SymbolCandidate {
@@ -3884,6 +3885,7 @@ fn unavailable_search(
 #[test]
 fn a_preparing_symbol_read_keeps_the_reason_and_clears_progress_warnings() {
     let mut unavailable = rift_protocol::mcp_symbol::SymbolsResult {
+        revision: rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1").expect("tree"),
         symbols: vec![
             rift_protocol::symbol_read::SymbolCandidatesResult::Unavailable {
                 fqdn: rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/app/a#A")

@@ -68,7 +68,19 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
         identities.len() >= 4,
         "the served document advertises one pattern per identity: {identities:?}"
     );
+    let canonical_source = serde_json::to_value(schemars::schema_for!(
+        rift_protocol::identity::SourceAddress
+    ))?;
+    let mut source_patterns = Vec::new();
+    patterns(&canonical_source, &mut source_patterns);
     for pattern in identities {
+        if pattern.starts_with(r"^rift://source\?namespace=") {
+            assert!(
+                source_patterns.contains(pattern),
+                "source addresses use the canonical namespace grammar: {pattern}"
+            );
+            continue;
+        }
         // A revision carries a commit, release, or tree digest in place of a path.
         if pattern.starts_with("^rift://symbol/")
             || pattern.starts_with("^rift://source/")

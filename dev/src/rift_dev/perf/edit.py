@@ -47,11 +47,14 @@ from rift_dev.rift_test_client import (
     Server,
     ToolFailure,
     array_value,
+    candidate_sources,
     git_directories,
     object_value,
     only_symbol,
     require,
+    source_range,
     string_value,
+    symbol_address,
 )
 
 Corpus = Literal["bun", "fastapi"]
@@ -325,7 +328,10 @@ async def read_edit_syntax(
             )
             span = object_value(element["range"], "syntax range")
             require(
-                start <= span["start"] <= span["end"] <= end,
+                start
+                <= number(span["start"], "syntax start")
+                <= number(span["end"], "syntax end")
+                <= end,
                 "edited syntax exceeds declaration scope",
             )
             require(bool(literal(row, "kind")), "edited syntax omitted kind")
@@ -374,66 +380,61 @@ async def read_edit(
     attempt_count = 0
     while True:
         try:
-            result = only_symbol(
-                await client.call("symbols", {"fqdn": symbol, "max_results": 10})
-            )
+            address = symbol_address(symbol)
+            answer = await client.call("symbols", {"fqdn": address, "max_results": 10})
+            result = only_symbol(answer)
             require(
                 not result.get("warnings"), "edited source requires complete coverage"
             )
-            if "symbol_not_found" in result:
-                missing = object_value(result["symbol_not_found"], "missing symbol")
+            require(result.get("fqdn") == address, "edited source changed symbol")
+            revision = string_value(answer.get("revision"), "edited revision")
+            sources = candidate_sources(answer, address)
+            pagination = object_value(result.get("pagination"), "source pagination")
+            if not sources:
                 require(
-                    set(result) == {"symbol_not_found", "revision"}
-                    and set(missing) == {"fqdn", "message", "alternatives"}
-                    and missing.get("fqdn") == symbol
-                    and missing.get("message") == f"Symbol {symbol} not found."
-                    and isinstance(missing.get("alternatives"), list)
+                    set(result) == {"fqdn", "candidates", "pagination"}
+                    and pagination
+                    == {"page": 1, "pages": 0, "max_results": 10, "total": 0}
                     and previous_revision is not None
-                    and result.get("revision") == previous_revision,
-                    f"edited symbol absence is not from the pre-write revision: {result}",
+                    and revision == previous_revision,
+                    f"edited symbol absence is not from the pre-write revision: {answer}",
                 )
-                attempts.append(json.dumps(result, sort_keys=True))
+                attempts.append(json.dumps(answer, sort_keys=True))
                 attempt_count += 1
                 await asyncio.sleep(0.01)
                 continue
             require(
-                object_value(result.get("symbol"), "edited symbol").get("fqdn")
-                == symbol,
-                "edited source changed symbol",
-            )
-            revision = string_value(result.get("revision"), "edited revision")
-            require(
                 revision != previous_revision, "edited source did not advance revision"
             )
-            declarations = array_value(result["declarations"], "symbol declarations")
-            require(len(declarations) == 1, "edited source requires one declaration")
-            pagination = object_value(result.get("pagination"), "source pagination")
             require(
-                pagination.get("page")
-                == pagination.get("pages")
-                == pagination.get("total")
+                len(array_value(result.get("candidates"), "symbol candidates"))
+                == len(sources)
                 == 1,
-                "edited source omitted declaration pages",
+                "edited source requires one candidate and source",
             )
-            declaration = object_value(declarations[0], "declaration")
-            source = object_value(declaration.get("source"), "source")
-            span = object_value(source.get("span"), "source span")
+            candidate = object_value(
+                array_value(result["candidates"], "symbol candidates")[0], "candidate"
+            )
             require(
-                span.get("unit") == project_source_unit(path)
-                and declaration.get("path") == path
-                and span.get("range") == declaration.get("range"),
-                "edited source changed document or declaration scope",
+                object_value(candidate.get("symbol"), "edited symbol").get("name")
+                == marker,
+                "edited source changed marker",
             )
-            extent = object_value(span.get("range"), "source range")
-            start = number(extent.get("start"), "source start")
-            end = number(extent.get("end"), "source end")
-            text = string_value(source.get("text"), "source text")
+            require(
+                pagination == {"page": 1, "pages": 1, "max_results": 10, "total": 1},
+                "edited source omitted candidate pages",
+            )
+            source = sources[0]
+            source_path, start, end = source_range(source)
+            require(source_path == path, "edited source changed document")
+            data = await client.source(string_value(source.get("uri"), "source URI"))
+            text = data.decode()
             require(
                 0 <= start < end <= len(content)
-                and text.encode() == content[start:end]
+                and data == content[start:end]
                 and marker in text
                 and f"return {step}" in text,
-                f"source read missed {marker}: {result}",
+                f"source read missed {marker}: {answer}",
             )
             syntax = await read_edit_syntax(
                 client, symbol, revision, path, content, start, end

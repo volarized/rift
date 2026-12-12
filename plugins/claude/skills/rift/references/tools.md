@@ -7,7 +7,7 @@ Generated from the served tool surface.
 Reads the known edges of one symbol by its canonical `fqdn`, or of each symbol of a list
 of FQDNs, and reports the `revision` each was read at. The answer holds one entry per
 FQDN in request order. Each edge names its `direction` (`in` or `out`), its `kind`, and the
-symbol at its other end. Use `symbols` to read a symbol's declarations and `search` for
+symbol at its other end. Use `symbols` to select candidates and sources and `search` for
 walks over several edges.
 
 Parameters:
@@ -68,20 +68,19 @@ Parameters:
 
 ## symbols
 
-Reads one logical symbol by its canonical `fqdn`, or each symbol of a list of FQDNs, and
-reports the selected `revision`. The answer holds one entry per FQDN, in request order.
-`page` selects declarations at that revision. Documentation and declaration source are
-selected by default. `include` adds sections and `exclude` removes them. A complete miss
-returns no content. An unavailable selection returns its typed cause. Use `search` to
-discover FQDNs and search to read syntax structure.
+Reads independent candidates at each public `fqdn`, in request order. Full `binding`
+and `source` selection precedes grouping, result bounds and candidate paging.
+`include` requests source signatures or documentation, including fileless sources.
+Empty candidates establish absence; unavailable selections report a typed reason.
+Use source addresses with `resources/read` to read bytes.
 
 Parameters:
 
-- `fqdn` (required) - Canonical symbol address, or a list of distinct addresses.
-- `registry` - Selects the defining registry of a package symbol.
-- `include` - Sections to add to the default `documentation` and `source` selections.
-- `exclude` - Sections to remove after applying the defaults and `include`.
-- `revision` - Selects a commit, release, or served tree.
-- `page` - The 1-based declaration page.
-- `max_results` - Declarations per page, at most 10,000.
+- `fqdn` (required) - Public symbol address, or a bounded list of distinct addresses.
+- `revision` - State of the selected workspace.
+- `source` - Selects contributions before candidate grouping and result bounds.
+- `binding` - Complete resolver binding.
+- `include` - Metadata requested beside each source, including sources without bytes.
+- `page` - One-based candidate page after selection.
+- `max_results` - Candidates per page, at most 10,000.
 

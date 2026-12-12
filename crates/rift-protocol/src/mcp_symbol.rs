@@ -159,6 +159,7 @@ impl JsonSchema for SymbolAddresses {
 /// Reads independent candidates for each public symbol address in request order.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("rift:since" = "v0.0.4"))]
 #[schemars(extend("examples" = [
     {"fqdn": "rift://symbol/typescript/app/parser#parse"},
     {"fqdn": "rift://symbol/typescript/app/parser#parse", "include": ["signatures", "documentation"]}
@@ -222,11 +223,13 @@ impl SymbolsParams {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
-    {"symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","candidates":[{"symbol":{"fqdn":"rift://symbol/typescript/app/parser#parse","name":"parse","kind":"function"},"sources":[{"uri":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-24","language":"typescript","origin":{"location":"project","source_kind":"authored"}}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]},
-    {"symbols":[{"fqdn":"rift://symbol/typescript/app/parser#absent","candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]},
-    {"symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","outcome":"unavailable","reason":"insufficient_coverage"}]}
+    {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","candidates":[{"symbol":{"fqdn":"rift://symbol/typescript/app/parser#parse","name":"parse","kind":"function"},"sources":[{"uri":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-24","language":"typescript","origin":{"location":"project","source_kind":"authored"}}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]},
+    {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#absent","candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]},
+    {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","outcome":"unavailable","reason":"insufficient_coverage"}]}
 ]))]
 pub struct SymbolsResult {
+    /// Publication shared by every candidate and absence in this result.
+    pub revision: Revision,
     /// Candidates or a typed unavailable result for each requested address.
     #[schemars(length(min = 1, max = symbol_read::SYMBOL_FQDNS_MAX))]
     pub symbols: Vec<symbol_read::SymbolCandidatesResult>,
@@ -239,7 +242,17 @@ impl SymbolsResult {
     /// Checks that every result answers its requested public address.
     #[must_use]
     pub fn is_valid_for_request(&self, request: &SymbolsParams) -> bool {
-        self.symbols.len() == request.fqdn.as_slice().len()
+        request
+            .revision
+            .as_ref()
+            .is_none_or(|selected| match selected.point() {
+                crate::revision::RevisionPoint::Reference(_) => matches!(
+                    self.revision.point(),
+                    crate::revision::RevisionPoint::Commit(_)
+                ),
+                _ => selected == &self.revision,
+            })
+            && self.symbols.len() == request.fqdn.as_slice().len()
             && self
                 .symbols
                 .iter()
@@ -302,7 +315,7 @@ mod tests {
 
     #[test]
     fn candidate_results_keep_full_binding_source_language_and_fileless_metadata() {
-        let value = json!({"symbols":[{"fqdn":"rift://symbol/typescript/app#parse",
+        let value = json!({"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app#parse",
             "candidates":[{"symbol":{"fqdn":"rift://symbol/typescript/app#parse","name":"parse","kind":"function"},
                 "binding":{"module":"reader","graph":"complete"},"sources":[{
                     "uri":"rift://source?namespace=stdlib&runtime=typescript&revision=5.9&key=parse",
@@ -353,13 +366,44 @@ mod tests {
     fn empty_candidates_and_unavailable_have_distinct_results() {
         let request = request();
         for value in [
-            json!({"symbols":[{"fqdn":request.fqdn,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]}),
-            json!({"symbols":[{"fqdn":request.fqdn,"outcome":"unavailable","reason":"insufficient_coverage"}]}),
+            json!({"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":request.fqdn,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]}),
+            json!({"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":request.fqdn,"outcome":"unavailable","reason":"insufficient_coverage"}]}),
         ] {
             let result: SymbolsResult =
                 serde_json::from_value(value.clone()).expect("typed result");
             assert!(result.is_valid_for_request(&request));
             assert_eq!(serde_json::to_value(&result).expect("result wire"), value);
         }
+    }
+
+    #[test]
+    fn absence_keeps_publication_selection_and_resolves_git_references() {
+        let mut request = request();
+        let mut answer: SymbolsResult = serde_json::from_value(json!({
+            "revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+            "symbols":[{"fqdn":request.fqdn,"candidates":[],
+                "pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]
+        }))
+        .expect("absence at one publication");
+        request.revision = Some(answer.revision.clone());
+        assert!(answer.is_valid_for_request(&request));
+        request.revision = Some(
+            Revision::parse("rift://revision/tree/aaaaaaaaaaaaaaaa.2")
+                .expect("another publication"),
+        );
+        assert!(!answer.is_valid_for_request(&request));
+        request.revision = Some(Revision::parse("rift://revision/git/HEAD").expect("reference"));
+        assert!(!answer.is_valid_for_request(&request));
+        answer.revision =
+            Revision::parse("rift://revision/git/0123456789abcdef0123456789abcdef01234567")
+                .expect("resolved commit");
+        assert!(answer.is_valid_for_request(&request));
+        request.revision = Some(answer.revision.clone());
+        assert!(answer.is_valid_for_request(&request));
+        request.revision = Some(
+            Revision::parse("rift://revision/git/1123456789abcdef0123456789abcdef01234567")
+                .expect("another commit"),
+        );
+        assert!(!answer.is_valid_for_request(&request));
     }
 }

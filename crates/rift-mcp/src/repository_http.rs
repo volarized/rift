@@ -1403,39 +1403,8 @@ mod tests {
         let indigo = repository_symbol(&server, &roots[2], "indigo").await?;
         let others_answered = tokio::time::Instant::now();
         let quartz = repository_symbol(&server, &roots[3], "quartz").await?;
-        assert_eq!(
-            amber.entry["candidates"][0]["symbol"]["name"], "amber",
-            "{:?}",
-            amber.entry
-        );
-        assert_eq!(
-            cedar.entry["candidates"][0]["symbol"]["name"], "cedar",
-            "{:?}",
-            cedar.entry
-        );
-        assert_eq!(
-            indigo.entry["candidates"][0]["symbol"]["name"], "indigo",
-            "{:?}",
-            indigo.entry
-        );
-        assert_eq!(
-            quartz.entry["candidates"][0]["symbol"]["name"], "quartz",
-            "{:?}",
-            quartz.entry
-        );
         for (answer, (_, name)) in [&amber, &cedar, &indigo, &quartz].into_iter().zip(fixtures) {
-            assert!(answer.entry.get("outcome").is_none());
-            assert_eq!(answer.entry["candidates"].as_array().map(Vec::len), Some(1));
-            let uri: rift_protocol::identity::SourceAddress =
-                serde_json::from_value(answer.entry["candidates"][0]["sources"][0]["uri"].clone())?;
-            assert_eq!(
-                uri.target(),
-                &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
-            );
-            assert_eq!(
-                uri.range().ok_or("source range")?.end,
-                format!("pub fn {name}() {{}}").len() as u64
-            );
+            assert_repository_symbol(answer, name)?;
         }
         let expired_roots = u32::try_from(roots.len() - 1)?;
         keep_one_until_others_release(&server, &roots[3], "quartz", expired_roots, others_answered)
@@ -1475,6 +1444,30 @@ mod tests {
         stopped?;
         let lease = crate::election::claim(&roots[3])?;
         drop(lease);
+        Ok(())
+    }
+
+    fn assert_repository_symbol(
+        answer: &RepositorySymbol,
+        name: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            answer.entry["candidates"][0]["symbol"]["name"], name,
+            "{:?}",
+            answer.entry
+        );
+        assert!(answer.entry.get("outcome").is_none());
+        assert_eq!(answer.entry["candidates"].as_array().map(Vec::len), Some(1));
+        let uri: rift_protocol::identity::SourceAddress =
+            serde_json::from_value(answer.entry["candidates"][0]["sources"][0]["uri"].clone())?;
+        assert_eq!(
+            uri.target(),
+            &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
+        );
+        assert_eq!(
+            uri.range().ok_or("source range")?.end,
+            format!("pub fn {name}() {{}}").len() as u64
+        );
         Ok(())
     }
 

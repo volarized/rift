@@ -1913,18 +1913,7 @@ async fn live_proxied_read_resolves_incoming_references() -> TestResult {
         .ok_or_else(|| format!("incoming references must reach total: {result}"))?;
     let request = workspace_client::symbol_source_request(caller, "caller.rs")?;
     let exact = proxied_call(&client, "symbols", &request).await?;
-    let uri = rift_protocol::identity::SourceAddress::parse(
-        exact["candidates"][0]["sources"][0]["uri"]
-            .as_str()
-            .ok_or("caller source")?,
-    )?;
-    assert_eq!(
-        uri.target(),
-        &rift_protocol::identity::SourceTarget::Path("caller.rs".into())
-    );
-    let range = uri.range().ok_or("caller range")?;
-    let start = usize::try_from(range.start)?;
-    let end = usize::try_from(range.end)?;
+    let (uri, start, end) = caller_source_range(&exact)?;
     let resource = client
         .read_resource(rmcp::model::ReadResourceRequestParams::new(uri.to_string()))
         .await?;
@@ -1969,6 +1958,24 @@ async fn live_proxied_read_resolves_incoming_references() -> TestResult {
     )?;
     failure_window.passed();
     Ok(())
+}
+
+fn caller_source_range(
+    exact: &serde_json::Value,
+) -> TestResult<(rift_protocol::identity::SourceAddress, usize, usize)> {
+    let uri = rift_protocol::identity::SourceAddress::parse(
+        exact["candidates"][0]["sources"][0]["uri"]
+            .as_str()
+            .ok_or("caller source")?,
+    )?;
+    assert_eq!(
+        uri.target(),
+        &rift_protocol::identity::SourceTarget::Path("caller.rs".into())
+    );
+    let range = uri.range().ok_or("caller range")?;
+    let start = usize::try_from(range.start)?;
+    let end = usize::try_from(range.end)?;
+    Ok((uri, start, end))
 }
 
 #[tokio::test]

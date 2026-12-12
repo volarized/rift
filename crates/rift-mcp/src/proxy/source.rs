@@ -39,8 +39,14 @@ impl RiftProxy {
         .await
     }
 
-    fn source_backend(&self, address: &SourceAddress) -> Result<&Self, ErrorData> {
-        let key = match (address.selector("project"), address.selector("profile")) {
+    pub(in crate::proxy) fn source_backend(
+        &self,
+        address: &SourceAddress,
+    ) -> Result<&Self, ErrorData> {
+        let project = address
+            .selector("project")
+            .filter(|value| *value != "local");
+        let key = match (project, address.selector("profile")) {
             (Some(project), Some(profile)) => {
                 Some(super::identity::project_profile_key(project, profile))
             }
@@ -55,11 +61,14 @@ impl RiftProxy {
                 .ok_or_else(|| source_error("source project or profile is not served"))?,
             None => self,
         };
-        let Some(worktree) = address.selector("worktree") else {
+        let Some(worktree) = address
+            .selector("worktree")
+            .filter(|value| *value != "local")
+        else {
             return Ok(selected);
         };
         let matches = |backend: &&Self| backend.source_root() == Some(worktree);
-        if key.is_some() {
+        if key.is_some() || address.selector("project") == Some("local") {
             return matches(&selected)
                 .then_some(selected)
                 .ok_or_else(|| source_error("source selectors name different served roots"));

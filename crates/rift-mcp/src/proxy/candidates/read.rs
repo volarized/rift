@@ -41,8 +41,12 @@ impl RiftProxy {
             // method is entered.
             return Ok(Some(self.forward_read(request.clone()).await?));
         };
-        let key = symbol_backend(&params)?;
         let backend = self.symbols_backend(request, &params)?;
+        let key = symbol_backend(&params)?.or_else(|| {
+            self.backends
+                .iter()
+                .find_map(|(key, selected)| std::ptr::eq(selected, backend).then(|| key.clone()))
+        });
         let name = key.as_deref().unwrap_or("local");
         let dispatched = dispatch_symbols(&params, name)?;
         let response = backend
@@ -86,7 +90,26 @@ impl RiftProxy {
         request: &CallToolRequestParams,
         params: &SymbolsParams,
     ) -> Result<&Self, RiftError> {
-        match symbol_backend(params)? {
+        let key = symbol_backend(params)?;
+        if let Some(key) = &key {
+            self.project_backend(request, key)?;
+        }
+        if let Some(source) = params.source.as_ref()
+            && source.namespace() == rift_protocol::identity::SourceNamespace::Local
+        {
+            let backend = self
+                .source_backend(source)
+                .map_err(|error| invalid("source", &error.message))?;
+            return match self
+                .backends
+                .iter()
+                .find(|(_, selected)| std::ptr::eq(*selected, backend))
+            {
+                Some((key, _)) => self.project_backend(request, key),
+                None => Ok(backend),
+            };
+        }
+        match key {
             Some(key) => self.project_backend(request, &key),
             None => Ok(self),
         }
@@ -355,7 +378,8 @@ fn dispatch_symbols(params: &SymbolsParams, backend: &str) -> Result<SymbolsPara
             let mut uri = SourceAddress::builder(SourceNamespace::Local, source.target().clone());
             for key in ["worktree", "submodule", "revision", "cached"] {
                 if let Some(value) = source.selector(key) {
-                    uri = uri.selector(key, value);
+                    // The resource router already accepted this connection's root.
+                    uri = uri.selector(key, if key == "worktree" { "local" } else { value });
                 }
             }
             uri = uri.selector("project", "local");

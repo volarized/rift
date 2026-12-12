@@ -7753,34 +7753,7 @@ done
             .structured_content
             .ok_or("symbols must return structured content")?;
         let structured = &structured["symbols"][0];
-        assert!(structured.get("outcome").is_none());
-        assert_eq!(structured["candidates"][0]["symbol"]["name"], "beacon");
-        assert_eq!(structured["fqdn"], symbol_request(&id)?["fqdn"]);
-        let candidates = structured["candidates"]
-            .as_array()
-            .ok_or("candidate array")?;
-        assert_eq!(candidates.len(), 1);
-        let sources = candidates[0]["sources"]
-            .as_array()
-            .ok_or("candidate sources")?;
-        assert_eq!(sources.len(), 1);
-        let source_uri = rift_protocol::identity::SourceAddress::parse(
-            sources[0]["uri"].as_str().ok_or("source address")?,
-        )?;
-        assert_eq!(
-            source_uri.target(),
-            &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
-        );
-        assert_eq!(
-            source_uri.range(),
-            Some(&rift_protocol::read::TextRange {
-                start: 0,
-                end: "pub fn beacon() {}".len() as u64
-            })
-        );
-        assert_eq!(source_uri.selector("project"), Some("local"));
-        assert_eq!(source_uri.selector("worktree"), Some("local"));
-        assert!(structured.get("view").is_none());
+        let source_uri = beacon_candidate_source(structured, &id)?;
 
         let search = client
             .call_tool(
@@ -7836,6 +7809,42 @@ done
         client.cancel().await?;
         server_task.await?;
         Ok(())
+    }
+
+    fn beacon_candidate_source(
+        structured: &serde_json::Value,
+        id: &rift_protocol::read::SymbolFqdn,
+    ) -> TestResult<rift_protocol::identity::SourceAddress> {
+        assert!(structured.get("outcome").is_none());
+        assert_eq!(structured["candidates"][0]["symbol"]["name"], "beacon");
+        assert_eq!(structured["fqdn"], symbol_request(id)?["fqdn"]);
+        let candidates = structured["candidates"]
+            .as_array()
+            .ok_or("candidate array")?;
+        assert_eq!(candidates.len(), 1);
+        let sources = candidates[0]["sources"]
+            .as_array()
+            .ok_or("candidate sources")?;
+        assert_eq!(sources.len(), 1);
+        let source_uri = rift_protocol::identity::SourceAddress::parse(
+            sources[0]["uri"].as_str().ok_or("source address")?,
+        )?;
+        assert_eq!(
+            source_uri.target(),
+            &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
+        );
+        assert_eq!(
+            source_uri.range(),
+            Some(&rift_protocol::read::TextRange {
+                start: 0,
+                end: "pub fn beacon() {}".len() as u64
+            })
+        );
+        assert_eq!(source_uri.selector("project"), Some("local"));
+        assert_eq!(source_uri.selector("worktree"), Some("local"));
+        assert!(structured.get("view").is_none());
+
+        Ok(source_uri)
     }
 
     #[tokio::test]
@@ -13112,24 +13121,7 @@ done
             )
             .await?;
         assert_ne!(response.is_error, Some(true));
-        for (parameters, code) in [
-            (
-                {
-                    let mut request = symbol_request(&id)?;
-                    request["revision"] = json!("rift://revision/tree/0000000000000000.1");
-                    request
-                },
-                "resource_not_found",
-            ),
-            (
-                {
-                    let mut request = symbol_request(&id)?;
-                    request["max_results"] = json!(false);
-                    request
-                },
-                "invalid_request",
-            ),
-        ] {
+        for (parameters, code) in symbol_failure_requests(&id)? {
             let refused = client
                 .call_tool(
                     CallToolRequestParams::new("symbols").with_arguments(arguments(&parameters)?),
@@ -13198,6 +13190,16 @@ done
             2
         );
         Ok(())
+    }
+
+    fn symbol_failure_requests(
+        id: &rift_protocol::read::SymbolFqdn,
+    ) -> TestResult<[(serde_json::Value, &'static str); 2]> {
+        let mut revision = symbol_request(id)?;
+        revision["revision"] = json!("rift://revision/tree/0000000000000000.1");
+        let mut limit = symbol_request(id)?;
+        limit["max_results"] = json!(false);
+        Ok([(revision, "resource_not_found"), (limit, "invalid_request")])
     }
 
     #[tokio::test]

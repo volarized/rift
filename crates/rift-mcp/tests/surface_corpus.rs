@@ -494,7 +494,7 @@ version = \"0.1.0\"
 /// The workspace and global API used by the surface corpus.
 pub(crate) struct SurfaceFixture {
     workspace: tempfile::TempDir,
-    pub(crate) _global: GlobalFixture,
+    pub(crate) global: GlobalFixture,
 }
 
 impl SurfaceFixture {
@@ -507,7 +507,11 @@ impl SurfaceFixture {
             ..crate::global_api::FixtureOptions::default()
         })
         .await?;
-        let directory = tempfile::tempdir()?;
+        let fixture = Self {
+            workspace: tempfile::tempdir()?,
+            global,
+        };
+        let directory = &fixture.workspace;
         // The manifest names the helper by a path outside the workspace, which no index
         // serves, so every package-scoped answer names it `package_unavailable`.
         fs::write(
@@ -598,7 +602,7 @@ impl SurfaceFixture {
              [providers.history]\ncpu_share = 1.0\n\n\
              {ENGINE}",
             hermetic_search::HERMETIC_TABLES,
-            global.endpoint
+            fixture.global.endpoint
         );
         fs::write(directory.path().join("rift.toml"), edit(configuration)?)?;
         rift_history::fixture::init(directory.path());
@@ -613,10 +617,7 @@ impl SurfaceFixture {
             "pub fn change_witness() {}\npub fn calls_change_witness() {\n    change_witness();\n}\n",
         )?;
         rift_history::fixture::commit_all(directory.path(), "introduce the change witness");
-        Ok(Self {
-            workspace: directory,
-            _global: global,
-        })
+        Ok(fixture)
     }
 
     /// Returns workspace root used by direct and proxy clients.

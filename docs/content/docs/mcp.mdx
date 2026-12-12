@@ -64,8 +64,10 @@ A name is a fact rather than a ranking request:
 <ReadExample name="symbol-name" />
 
 A symbol's fully qualified name (**FQDN**) is its canonical `rift://symbol/...` address.
-Pass the FQDN returned by search to `symbols`. A syntax element relates to
-its symbol through `:of` and can carry a `:range` and `:source`.
+Search keeps owner-qualified identities for syntax queries. A syntax element relates to
+its symbol through `:of` and can carry a `:range` and `:source`. The [`symbols`](#tool-symbols)
+tool takes a public address containing the language, module and member path; its source
+address selects the context.
 
 ### Full-text search [#search-fulltext]
 
@@ -257,6 +259,7 @@ Several independent declarations can share one address, such as the `cfg(unix)` 
 A completed selection with no candidates proves absence. An unavailable entry carries the
 requested `fqdn` and a typed `reason`, including insufficient coverage or a refused selection.
 A conflicting source and binding cannot establish absence.
+The result's `revision` names the publication shared by candidates and proven absence.
 
 <ReadExample name="missing-symbol" />
 
@@ -344,16 +347,15 @@ which details to include automatically with `include`:
 As the agents edit the codebase, rift watches the project files and updates the local index
 when they change, so the next read can use the new code.
 
-`search` also reaches collected package and runtime facts. `symbols` reads the exact
-namespace named in its FQDN. Edits to project source update
-the local index. See [Index](/docs/developer/architecture#index) for local updates and
-[package scope](#symbols-scope) for dependency reads.
+`search` also reaches collected package and runtime facts. `symbols` selects candidates through
+their public address, source and binding. Edits to project source update the local index.
+See [Index](/docs/developer/architecture#index) for local updates.
 
 ## Reading results [#reads]
 
 `search` projects the variables named in `SELECT`, returns a boolean for `ASK`, or returns
-RDF triples for a graph query. `page` and `max_results` select answer rows. Exact `symbols`
-reads select declarations with the same pair at the reported revision.
+RDF triples for a graph query. `page` and `max_results` select answer rows. `symbols`
+reads select candidates with the same pair at the reported revision.
 
 A query over the captured inventory answers from partly covered facts. An empty result, a false
 `ASK`, a count, a negation, or an `OPTIONAL` requires complete coverage. The server returns

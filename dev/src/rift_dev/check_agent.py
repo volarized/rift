@@ -29,14 +29,16 @@ from rift_dev.rift_test_client import (
     Client,
     Server,
     array_value,
+    candidate_sources,
     collector_line,
     gate_deadline,
     object_value,
-    only_symbol,
     require,
     retain_collector,
     retained_directory,
+    source_range,
     string_value,
+    symbol_address,
     verify_version,
 )
 from rift_dev.trace import TEST_CASE_KEY, Collector, resource_attribute
@@ -195,35 +197,27 @@ async def declaration_contribution(client: Client, name: str) -> str:
     """Prove symbol and syntax reads answer the searched declaration at one revision."""
     hit = await symbol_hit(client, name)
     identity = symbol_fqdn(hit)
-    answer = only_symbol(await client.call("symbols", {"fqdn": identity}))
-    require(
-        object_value(answer.get("symbol"), "symbol").get("fqdn") == identity,
-        f"symbol FQDN changed: {answer}",
-    )
-    declarations = array_value(answer.get("declarations"), "symbol declarations")
-    require(len(declarations) == 1, f"expected one declaration: {answer}")
-    declaration = object_value(declarations[0], "declaration")
-    path = string_value(declaration.get("path"), "declaration.path")
+    address = symbol_address(identity)
+    answer = await client.call("symbols", {"fqdn": address})
+    sources = candidate_sources(answer, address)
+    require(len(sources) == 1, f"expected one candidate source: {answer}")
+    source = sources[0]
+    path, start, end = source_range(source)
     require(project_source_unit(path) == iri(hit, "unit"), f"changed unit: {answer}")
     require(
-        declaration.get("range")
-        == {"start": int(literal(hit, "start")), "end": int(literal(hit, "end"))},
+        start == int(literal(hit, "start")) and end == int(literal(hit, "end")),
         f"changed range: {answer}",
     )
-    span = object_value(declaration.get("range"), "declaration.range")
-    start, end = span.get("start"), span.get("end")
+    contribution_span = {
+        "unit": iri(hit, "unit"),
+        "range": {"start": start, "end": end},
+    }
     require(
-        type(start) is int and type(end) is int and 0 <= start < end,
-        f"declaration range is invalid: {span}",
+        await client.source(string_value(source.get("uri"), "source URI"))
+        == literal(hit, "source").encode(),
+        f"symbol source disagrees with selected declaration: {answer}",
     )
-    contribution_span = {"unit": iri(hit, "unit"), "range": span}
-    source = object_value(declaration.get("source"), "declaration source")
-    require(
-        source.get("span") == contribution_span
-        and source.get("text") == literal(hit, "source"),
-        f"symbol source disagrees with the selected declaration: {answer}",
-    )
-    revision = string_value(answer.get("revision"), "symbol.revision")
+    revision = string_value(answer.get("revision"), "symbol revision")
     listing = await client.call(
         "search",
         {

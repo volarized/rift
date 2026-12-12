@@ -36,14 +36,61 @@ def answer(page: int, index: int, start: int, end: int, source: str) -> dict:
 
 
 class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
+    async def test_each_corpus_requires_actual_symbol_sources_before_syntax(
+        self,
+    ) -> None:
+        for language, unit in [("typescript", "probe.ts"), ("python", "probe.py")]:
+            address = f"rift://symbol/{language}/probe#lamp"
+            logical = f"@file/{unit}" if language == "typescript" else "probe"
+            identity = f"rift://symbol/local/~/{language}/{logical}#lamp"
+            for entry in [
+                {"fqdn": address, "candidates": []},
+                {
+                    "fqdn": address,
+                    "outcome": "unavailable",
+                    "reason": "insufficient_coverage",
+                },
+                {"fqdn": address + "_other", "candidates": []},
+            ]:
+                with self.subTest(language=language, entry=entry):
+                    call = AsyncMock(return_value={"symbols": [entry]})
+                    client = SimpleNamespace(call=call, source=AsyncMock())
+                    with self.assertRaises(AssertionError):
+                        await Corpus.__new__(Corpus).require_symbol_item(
+                            client, identity, unit, 0, 4, b"lamp", Path(unit)
+                        )
+                    self.assertEqual(call.await_count, 1)
+                    self.assertEqual(call.await_args.args[0], "symbols")
+                    self.assertEqual(call.await_args.args[1]["fqdn"], address)
+                    client.source.assert_not_awaited()
+
     async def read_pages(self, pages: list[dict]) -> AsyncMock:
-        call = AsyncMock(side_effect=pages)
-        client = SimpleNamespace(call=call)
+        exact = {
+            "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+            "symbols": [
+                {
+                    "fqdn": "rift://symbol/python/probe#lamp",
+                    "candidates": [
+                        {
+                            "symbol": {"fqdn": "rift://symbol/python/probe#lamp"},
+                            "sources": [
+                                {
+                                    "uri": "rift://source?namespace=local&project=local&worktree=local&path=probe.py#0-4"
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        call = AsyncMock(side_effect=[exact, *pages])
+        client = SimpleNamespace(call=call, source=AsyncMock(return_value=b"lamp"))
         corpus = Corpus.__new__(Corpus)
         await corpus.require_symbol_item(
             client,
             "rift://symbol/local/~/python/probe#lamp",
             "probe.py",
+            0,
             4,
             b"lamp",
             Path("probe.py"),
@@ -56,7 +103,9 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
         call = await self.read_pages(
             [answer(1, 0, 0, 4, "lamp"), answer(2, 1, 1, 3, "am")]
         )
-        self.assertEqual(call.await_count, 2)
+        self.assertEqual(call.await_count, 3)
+        self.assertEqual(call.await_args_list[0].args[0], "symbols")
+        self.assertEqual(call.await_args_list[1].args[0], "search")
         self.assertEqual(call.call_args.args[1]["page"], 2)
         self.assertEqual(
             call.call_args.args[1]["revision"],
