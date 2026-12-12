@@ -3755,7 +3755,9 @@ mod source_syntax_tests {
                 "rift://source?namespace=local&path=lib.rs",
             )?);
             request.include.insert(SourceInclude::Syntax);
-            let ReadSourceResult::Read(read) = reads.read_source(&request)? else {
+            let policy = reads.source_policy().ok_or("source policy")?;
+            let cache = rift_index::WorkspaceContentCache::default();
+            let ReadSourceResult::Read(read) = reads.read_source(&request, policy, &cache)? else {
                 panic!("source bytes")
             };
             let elements = read.syntax.expect("established syntax");
