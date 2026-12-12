@@ -4985,6 +4985,7 @@ mod global_api;
 
 #[cfg(test)]
 mod tests {
+    mod source_resources;
     /// `initialize` describes the global index on a server whose `[search] default_scope`
     /// is `global`, and the workspace on one reading it by default.
     #[tokio::test]

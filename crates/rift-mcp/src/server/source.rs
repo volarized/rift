@@ -1,23 +1,11 @@
 //! MCP source resources use the selected source reader.
 
 use rift_protocol::identity::{SOURCE_ADDRESS_PREFIX, SourceAddress, SourceNamespace};
-use rift_protocol::read::ReadWarning;
 use rift_protocol::source_bytes::{ReadSourceParams, ReadSourceResult, SourceContent};
 use rmcp::ErrorData;
 use rmcp::model::{ReadResourceResult, ResourceContents};
 
-use super::{ReadAnswer, RiftMcp, wire};
-
-struct SourceAnswer {
-    result: ReadSourceResult,
-    warnings: Vec<ReadWarning>,
-}
-
-impl ReadAnswer for SourceAnswer {
-    fn warnings_mut(&mut self) -> &mut Vec<ReadWarning> {
-        &mut self.warnings
-    }
-}
+use super::{ConfigurationState, RiftMcp, read_published, wire};
 
 impl RiftMcp {
     pub(super) async fn read_source_resource(
@@ -28,28 +16,44 @@ impl RiftMcp {
         let address = SourceAddress::parse(uri).map_err(|error| refused(error.to_string()))?;
         let request = ReadSourceParams::bytes(address.clone());
         let result = if address.namespace() == SourceNamespace::Local {
-            let git = address
-                .selector("revision")
-                .map(|revision| {
-                    rift_protocol::revision::Revision::parse(&format!(
-                        "rift://revision/git/{revision}"
-                    ))
-                })
-                .transpose()
-                .map_err(|error| refused(error.to_string()))?
-                .and_then(|revision| revision.git_revision());
-            let answer = self
-                .read_at(git, move |reads| {
-                    Ok(SourceAnswer {
-                        result: reads.read_source(&request)?,
-                        warnings: Vec::new(),
-                    })
+            let root = self.root.clone();
+            let base_limits = self.limits;
+            let cache = self.blocking.content_cache();
+            let reads = std::sync::Arc::clone(&read_published(&self.published).await.current.reads);
+            self.blocking
+                .run("local source bytes", move || {
+                    let configuration = ConfigurationState::accept(&root);
+                    let _ = configuration
+                        .accepted
+                        .as_ref()
+                        .map_err(|error| error.as_ref().clone())?;
+                    let limits = configuration.index_limits(base_limits)?;
+                    let rift_protocol::identity::SourceTarget::Path(path) = request.uri.target()
+                    else {
+                        return rift_error::errors::server::read_source_unavailable()
+                            .path(request.uri.to_string())
+                            .fail();
+                    };
+                    let relative = request
+                        .uri
+                        .selector("submodule")
+                        .map_or_else(|| path.clone(), |child| format!("{child}/{path}"));
+                    let policy = rift_index::WorkspaceSourcePolicy::for_source(
+                        &root,
+                        limits,
+                        &configuration.source_visibility(),
+                        &configuration.text_inclusion(),
+                        &relative,
+                    )?;
+                    if policy.source_root() != root {
+                        return rift_error::errors::server::read_source_unavailable()
+                            .path(request.uri.to_string())
+                            .fail();
+                    }
+                    reads.read_source(&request, &policy, &cache)
                 })
                 .await
                 .map_err(|error| refused(error.to_string()))?
-                .0;
-            crate::output::log_warnings(&answer.warnings);
-            answer.result
         } else {
             let deadline = self.request_deadline().await;
             let resolved = self
