@@ -227,7 +227,11 @@ impl<'source> Index<'source> {
             }
             _ => self.edge_python_name(file, call.callee_range, work)?,
         };
-        self.python_callable_alias(target, work)
+        self.python_callable_alias(target, work).filter(|target| {
+            std::path::Path::new(target.file.path.as_str())
+                .extension()
+                .is_none_or(|extension| extension != "pyi")
+        })
     }
 
     /// A local name bound more than once in one callable scope, by assignments that all

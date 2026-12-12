@@ -26,6 +26,99 @@ fn build(files: &[(&str, &str)]) -> (tempfile::TempDir, WorkspaceIndex) {
 }
 
 #[test]
+fn python_call_publication_refuses_stub_only_targets() {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        read::{EdgeKind, EdgeProvider, TraversalDirection},
+        symbol_read::{SymbolCandidatesParams, SymbolUnavailableReason},
+    };
+    use rift_provider::OccurrenceSelection;
+    use std::collections::BTreeSet;
+
+    let main = "from mod import present, missing\ndef run():\n    present()\n    missing()\n";
+    let stub = "def present() -> None: ...\ndef missing() -> None: ...\n";
+    let directory = tempfile::tempdir().expect("workspace");
+    for (path, text) in [
+        ("main.py", main),
+        ("mod.py", "def present(): pass\n"),
+        ("mod.pyi", stub),
+    ] {
+        std::fs::write(directory.path().join(path), text).expect("source");
+    }
+    let index = WorkspaceIndex::build(
+        directory.path(),
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+    )
+    .expect("index");
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=main.py",
+        )
+        .expect("source"),
+        ResolverInputs::default(),
+    )
+    .expect("context");
+    let symbol: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/python/main#run"}))
+            .expect("selection");
+    let request = OccurrenceSelection {
+        symbol,
+        direction: TraversalDirection::Out,
+        providers: BTreeSet::from([EdgeProvider::Static]),
+        kinds: BTreeSet::from([EdgeKind::Calls]),
+    };
+    let read = |index: &WorkspaceIndex| {
+        let publication = index
+            .static_call_publication(&context)
+            .expect("publication");
+        let catalog = index
+            .symbol_candidates(&request.symbol.fqdn)
+            .expect("candidates");
+        publication.read(
+            &catalog,
+            &context,
+            &index.occurrence_evidence().expect("evidence"),
+            &request,
+        )
+    };
+    assert!(matches!(
+        read(&index),
+        Err(SymbolUnavailableReason::InsufficientCoverage)
+    ));
+    std::fs::write(
+        directory.path().join("mod.py"),
+        "def present(): pass\ndef missing(): pass\n",
+    )
+    .expect("implementation");
+    let rebuilt = WorkspaceIndex::build(
+        directory.path(),
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+    )
+    .expect("rebuilt index");
+    let rescanned = index
+        .rescanned(&SourceVisibility::default())
+        .expect("rescanned index");
+    let answer = read(&rebuilt).expect("runtime calls");
+    let incremental = read(&rescanned).expect("rescanned calls");
+    assert_eq!(answer.candidates[0].portable.len(), 2);
+    assert_eq!(
+        answer.candidates[0].portable,
+        incremental.candidates[0].portable
+    );
+    assert!(answer.candidates[0].records.iter().all(|row| {
+        row.target
+            .source
+            .as_ref()
+            .is_some_and(|source| source.to_string().contains("path=mod.py"))
+    }));
+}
+
+#[test]
 fn test_python_reexports_keep_the_written_module_and_terminal_import() {
     let source = "from __future__ import annotations\nimport typing\n\nif typing.TYPE_CHECKING:\n    from .barrel import Settings as Selected, Other\n\ndef enabled(record: Selected) -> bool:\n    return record.enabled\n";
     let direct_source = "from .model import Settings\n";
