@@ -375,6 +375,32 @@ fn unavailable(
     }
 }
 
+impl ReadService {
+    /// Reads an admitted occurrence publication through exact selected candidate membership.
+    ///
+    /// # Errors
+    /// Returns revision and provider metadata failures; unavailable selection remains a typed outcome.
+    pub fn occurrence_read(
+        &self,
+        publication: &rift_provider::OccurrencePublication,
+        context: &rift_protocol::context::LocalContext,
+        request: &rift_provider::OccurrenceSelection,
+        ready: bool,
+    ) -> Result<Result<rift_provider::OccurrenceRead, SymbolUnavailableReason>, RiftError> {
+        if !ready {
+            return Ok(Err(SymbolUnavailableReason::IndexPreparing));
+        }
+        self.accept_revision(request.symbol.revision.as_ref())?;
+        let served = self.served_revision()?;
+        if let rift_protocol::revision::RevisionPoint::Commit(commit) = served.point()
+            && context.source().selector("revision") != Some(commit)
+        {
+            return Ok(Err(SymbolUnavailableReason::Selection));
+        }
+        self.index.occurrence_read(publication, context, request)
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

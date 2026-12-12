@@ -124,6 +124,11 @@ impl CandidateContribution {
     pub const fn source(&self) -> &SymbolSource {
         &self.source
     }
+    /// Matches retained source metadata using the same selectors as candidate reads.
+    #[must_use]
+    pub fn matches_source(&self, source: &SourceAddress) -> bool {
+        source_matches(source, &self.source.uri)
+    }
     /// Public symbol address established by the language provider.
     #[must_use]
     pub const fn address(&self) -> &SymbolAddress {
@@ -156,32 +161,8 @@ impl SymbolCandidateCatalog {
         mut self,
         context: &rift_protocol::context::LocalContext,
     ) -> Result<Self, rift_protocol::context::SelectionUnavailable> {
-        use rift_protocol::{context::SelectionUnavailable, identity::SourceNamespace};
         for row in &mut self.contributions {
-            let uri = &row.source.uri;
-            if uri.namespace() != SourceNamespace::Local {
-                continue;
-            }
-            context.accept_source(uri)?;
-            let mut selected = SourceAddress::builder(SourceNamespace::Local, uri.target().clone());
-            for key in [
-                "project",
-                "worktree",
-                "submodule",
-                "profile",
-                "revision",
-                "cached",
-            ] {
-                if let Some(value) = context.source().selector(key) {
-                    selected = selected.selector(key, value);
-                }
-            }
-            if let Some(range) = uri.range() {
-                selected = selected.range(range.clone());
-            }
-            row.source.uri = selected
-                .build()
-                .map_err(|_| SelectionUnavailable::Unavailable)?;
+            row.source.uri = context.qualify_source(&row.source.uri)?;
         }
         Ok(self)
     }
@@ -242,6 +223,20 @@ impl SymbolCandidateCatalog {
         request: &SymbolCandidatesParams,
     ) -> Result<Vec<&SymbolCandidateIdentity>, SymbolUnavailableReason> {
         Ok(self.selected(request, None)?.keys().copied().collect())
+    }
+    /// Retains selected original members before candidate paging, under the symbol source bound.
+    ///
+    /// # Errors
+    /// Refuses the same source, binding, coverage and source-count failures as candidate reads.
+    pub fn selected_contributions(
+        &self,
+        request: &SymbolCandidatesParams,
+    ) -> Result<Vec<&CandidateContribution>, SymbolUnavailableReason> {
+        Ok(self
+            .selected(request, Some(SYMBOL_SOURCES_MAX))?
+            .into_values()
+            .flatten()
+            .collect())
     }
     /// Reads selected candidates without dropping retained locator metadata.
     #[must_use]

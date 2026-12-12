@@ -136,6 +136,39 @@ impl LocalContext {
         &self.inputs
     }
 
+    /// Applies captured local replay selectors without changing ranges or nonlocal addresses.
+    ///
+    /// # Errors
+    /// Refuses explicit owner, profile or state selectors that conflict with this context.
+    pub fn qualify_source(
+        &self,
+        source: &SourceAddress,
+    ) -> Result<SourceAddress, SelectionUnavailable> {
+        if source.namespace() != SourceNamespace::Local {
+            return Ok(source.clone());
+        }
+        self.accept_source(source)?;
+        let mut selected = SourceAddress::builder(SourceNamespace::Local, source.target().clone());
+        for key in [
+            "project",
+            "worktree",
+            "submodule",
+            "profile",
+            "revision",
+            "cached",
+        ] {
+            if let Some(value) = self.source.selector(key) {
+                selected = selected.selector(key, value);
+            }
+        }
+        if let Some(range) = source.range() {
+            selected = selected.range(range.clone());
+        }
+        selected
+            .build()
+            .map_err(|_| SelectionUnavailable::Unavailable)
+    }
+
     /// Checks agreement of every explicit selector after reference resolution.
     ///
     /// # Errors

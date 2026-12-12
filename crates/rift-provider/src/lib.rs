@@ -3,6 +3,11 @@
 mod adapter;
 mod assembly;
 mod fact;
+mod occurrence;
+pub use occurrence::{
+    CandidateOccurrences, OCCURRENCE_PUBLICATION_BYTES_MAX, OCCURRENCE_TARGETS_MAX,
+    OccurrencePublication, OccurrenceRead, OccurrenceSelection, PortableOccurrence,
+};
 
 pub use adapter::{
     AdapterError, AdapterPublication, AdapterViolation, ProviderInputMode, PublicationCoverage,
