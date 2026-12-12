@@ -1,4 +1,5 @@
 use rift_error::{RiftError, errors};
+use rift_protocol::context::PublicationAgreement;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::{SearchParams, SearchScope};
 use rift_protocol::search_read::{SearchReadResult, SearchUnavailable};
@@ -472,8 +473,10 @@ impl RiftProxy {
             }),
             None => SearchReadResult::Results(Box::new(merged)),
         };
-        Ok(Some(crate::output::Json(answer).into_call_tool_result()))
+        let publication = captured_publication(&captured.pools)?;
+        Ok(Some(retrieval_response(answer, &publication, coverage)))
     }
+
     fn candidate_context_matches(
         &self,
         params: &SearchParams,
@@ -848,19 +851,41 @@ fn invalid(field: &str, detail: &str) -> RiftError {
         .error()
 }
 
+fn captured_publication(pools: &[SearchCandidatePool]) -> Result<PublicationAgreement, RiftError> {
+    let mut publication = PublicationAgreement::default();
+    for pool in pools.iter().filter(|pool| pool.backend == "global") {
+        publication
+            .observe(pool.publication.as_ref())
+            .map_err(crate::global::publication_failure)?;
+    }
+    Ok(publication)
+}
+
+fn retrieval_response(
+    answer: SearchReadResult,
+    publication: &PublicationAgreement,
+    coverage: Option<SymbolUnavailableReason>,
+) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+    let mut response = crate::output::Json(answer).into_call_tool_result()?;
+    if let rmcp::model::CallToolResponse::Complete(result) = &mut response {
+        crate::server::candidates::set_retrieval_publication(result, publication);
+        crate::server::candidates::set_retrieval_coverage(result, coverage);
+    }
+    Ok(response)
+}
+
 fn unavailable_search(
     reason: SymbolUnavailableReason,
 ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-    use rmcp::handler::server::tool::IntoCallToolResult as _;
-
-    crate::output::Json(rift_protocol::search_read::SearchReadResult::Unavailable(
-        rift_protocol::search_read::SearchUnavailable::Unavailable {
+    retrieval_response(
+        SearchReadResult::Unavailable(SearchUnavailable::Unavailable {
             reason,
             view: None,
             warnings: Vec::new(),
-        },
-    ))
-    .into_call_tool_result()
+        }),
+        &PublicationAgreement::Unread,
+        None,
+    )
 }
 
 #[cfg(test)]

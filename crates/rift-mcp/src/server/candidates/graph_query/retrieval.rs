@@ -1,6 +1,7 @@
 //! Retains the selected producer pages, up to the retrieval bounds, before graph evaluation.
 
 use rift_error::RiftError;
+use rift_protocol::context::PublicationAgreement;
 use rift_protocol::read::{PAGE_LIMIT_MAX, ReadWarning, SearchParams, SearchResult};
 use rift_protocol::search_read::{SearchReadResult, SearchUnavailable};
 use rift_protocol::symbol_read::SymbolUnavailableReason;
@@ -15,12 +16,13 @@ impl RiftMcp {
         &self,
         selection: &RetrievalSelection,
         limits: rift_search::sparql::GraphLimits,
-    ) -> Result<Result<Box<SearchResult>, SearchUnavailable>, ToolFailure> {
+    ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, ToolFailure>
+    {
         Box::pin(collect_retrieval(
             selection.request.clone(),
             limits,
             read_failure,
-            |request| self.graph_search(request),
+            |request| self.graph_search(request, true),
         ))
         .await
     }
@@ -41,19 +43,29 @@ pub(crate) async fn collect_retrieval<E, F>(
     limits: rift_search::sparql::GraphLimits,
     map_error: impl Fn(RiftError) -> E,
     mut read: impl FnMut(SearchParams) -> F,
-) -> Result<Result<Box<SearchResult>, SearchUnavailable>, E>
+) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, E>
 where
-    F: std::future::Future<Output = Result<SearchReadResult, E>>,
+    F: std::future::Future<Output = Result<(SearchReadResult, PublicationAgreement), E>>,
 {
     let one_page = request.max_results.is_some() || request.page != 1;
     if !one_page {
         request.max_results = Some(PAGE_LIMIT_MAX);
     }
     let mut held: Option<Box<SearchResult>> = None;
+    let mut publication = PublicationAgreement::default();
     let mut cuts = ProducerCuts::default();
     let mut bytes_left = limits.literal_bytes_max();
     for _ in 0..PRODUCER_PAGES_MAX {
-        let result = read(request.clone()).await?;
+        let (result, observed) = read(request.clone()).await?;
+        if !matches!(observed, PublicationAgreement::Unread)
+            && let Err(reason) = publication.observe(observed.evidence())
+        {
+            return Ok(Err(SearchUnavailable::Unavailable {
+                reason: reason.reason(),
+                view: None,
+                warnings: Vec::new(),
+            }));
+        }
         let mut page = match result {
             SearchReadResult::Results(page) => page,
             SearchReadResult::Unavailable(reason) => return Ok(Err(reason)),
@@ -96,7 +108,9 @@ where
         hold_page(&mut held, &mut request, page);
         if !more || stopped {
             cuts.record(&request);
-            return held.map(Ok).ok_or_else(|| map_error(coverage_failure()));
+            return held
+                .map(|held| Ok((held, publication)))
+                .ok_or_else(|| map_error(coverage_failure()));
         }
         request.page = next;
     }
@@ -104,7 +118,8 @@ where
         max: PRODUCER_PAGES_MAX,
     });
     cuts.record(&request);
-    held.map(Ok).ok_or_else(|| map_error(coverage_failure()))
+    held.map(|held| Ok((held, publication)))
+        .ok_or_else(|| map_error(coverage_failure()))
 }
 
 /// Why one acquired page cannot join the held ones: it answers another page or another
@@ -563,15 +578,14 @@ mod tests {
             limits,
             |error| error.to_string(),
             |params: rift_protocol::read::SearchParams| async move {
-                Ok::<_, String>(super::SearchReadResult::Results(Box::new(page_of(
-                    rows,
-                    params.page,
-                    pages,
-                ))))
+                Ok::<_, String>((
+                    super::SearchReadResult::Results(Box::new(page_of(rows, params.page, pages))),
+                    super::PublicationAgreement::Unread,
+                ))
             },
         ));
         let held = match collected {
-            Ok(Ok(held)) => Ok(held),
+            Ok(Ok((held, _))) => Ok(held),
             Ok(Err(unavailable)) => Err(format!("{unavailable:?}")),
             Err(error) => Err(error),
         };
@@ -649,6 +663,67 @@ mod publication_tests {
     use super::super::{AcquiredAdjacency, AcquiredRetrieval, accept_acquired_publications};
     use rift_protocol::context::{PublicationAgreement, PublicationEvidence, SelectionUnavailable};
 
+    #[tokio::test]
+    async fn retrieval_pages_require_publication_agreement_before_retaining_rows() {
+        for (next, expected) in [
+            (Some(("analyzer-v1", "corpus-v1")), None),
+            (
+                Some(("analyzer-v1", "corpus-v2")),
+                Some(SelectionUnavailable::Stale.reason()),
+            ),
+            (
+                Some(("analyzer-v2", "corpus-v1")),
+                Some(SelectionUnavailable::Stale.reason()),
+            ),
+            (
+                None,
+                Some(SelectionUnavailable::InsufficientCoverage.reason()),
+            ),
+        ] {
+            let result = super::collect_retrieval(
+                serde_json::from_value(serde_json::json!({"pattern":"beacon"})).expect("selection"),
+                rift_search::sparql::GraphLimits::default(),
+                |error| error,
+                |request| async move {
+                    let evidence = if request.page == 1 {
+                        Some(("analyzer-v1", "corpus-v1"))
+                    } else {
+                        next
+                    };
+                    let publication =
+                        PublicationAgreement::Read(evidence.map(|(analyzer, corpus)| {
+                            PublicationEvidence::new(analyzer, corpus).expect("evidence")
+                        }));
+                    let page = serde_json::from_value(serde_json::json!({
+                        "view":{"id":"held.page","expires_at":"2099-01-01T00:00:00Z"},
+                        "results":[{"hit":{"target":"file","size":1},"path":"lib.rs"}],
+                        "pagination":{"page":request.page,"pages":2,"max_results":1,"total":2}
+                    }))
+                    .expect("page");
+                    Ok((
+                        super::SearchReadResult::Results(Box::new(page)),
+                        publication,
+                    ))
+                },
+            )
+            .await
+            .expect("acquisition");
+            match (result, expected) {
+                (Ok((held, publication)), None) => {
+                    assert_eq!(held.results.len(), 2);
+                    assert!(publication.evidence().is_some());
+                }
+                (
+                    Err(rift_protocol::search_read::SearchUnavailable::Unavailable {
+                        reason, ..
+                    }),
+                    Some(expected),
+                ) => assert_eq!(reason, expected),
+                (result, expected) => panic!("expected {expected:?}, got {result:?}"),
+            }
+        }
+    }
+
     #[test]
     fn inventory_change_between_empty_retrieval_and_adjacency_refuses_exact_evaluation() {
         let publication = |corpus| {
@@ -656,26 +731,37 @@ mod publication_tests {
                 PublicationEvidence::new("analyzer-v1", corpus).expect("covering revision"),
             ))
         };
-        let retrieved = AcquiredRetrieval {
-            result: Box::new(serde_json::from_value(serde_json::json!({"results":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}})).expect("complete empty retrieval")),
-            flows: None,
-            publication: publication("corpus-v1"),
-        };
-        let mut acquired = AcquiredAdjacency::default();
-        acquired.publication = publication("corpus-v2");
-        assert_eq!(
-            accept_acquired_publications(&acquired, None, std::slice::from_ref(&retrieved)),
-            Err(SelectionUnavailable::Stale)
-        );
-        acquired.publication = publication("corpus-v1");
-        assert_eq!(
-            accept_acquired_publications(&acquired, None, std::slice::from_ref(&retrieved)),
-            Ok(())
-        );
-        acquired.publication = PublicationAgreement::Read(None);
-        assert_eq!(
-            accept_acquired_publications(&acquired, None, &[retrieved]),
-            Err(SelectionUnavailable::InsufficientCoverage)
-        );
+        for empty in [false, true] {
+            let rows = if empty {
+                serde_json::json!([])
+            } else {
+                serde_json::json!([{"hit":{"target":"file","size":1},"path":"lib.rs"}])
+            };
+            let result = serde_json::from_value(serde_json::json!({
+                "results":rows,
+                "pagination":{"page":1,"pages":usize::from(!empty),"max_results":10,"total":usize::from(!empty)}
+            })).expect("complete retrieval");
+            let retrieved = AcquiredRetrieval {
+                result: Box::new(result),
+                flows: None,
+                publication: publication("corpus-v1"),
+            };
+            let mut acquired = AcquiredAdjacency::default();
+            acquired.publication = publication("corpus-v2");
+            assert_eq!(
+                accept_acquired_publications(&acquired, None, std::slice::from_ref(&retrieved)),
+                Err(SelectionUnavailable::Stale)
+            );
+            acquired.publication = publication("corpus-v1");
+            assert_eq!(
+                accept_acquired_publications(&acquired, None, std::slice::from_ref(&retrieved)),
+                Ok(())
+            );
+            acquired.publication = PublicationAgreement::Read(None);
+            assert_eq!(
+                accept_acquired_publications(&acquired, None, &[retrieved]),
+                Err(SelectionUnavailable::InsufficientCoverage)
+            );
+        }
     }
 }

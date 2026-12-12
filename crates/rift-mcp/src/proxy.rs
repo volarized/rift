@@ -3303,7 +3303,8 @@ mod tests {
                     )
                     .with_meta(Some(
                         serde_json::from_value(json!({
-                            crate::server::candidates::RETRIEVAL_COVERAGE_KEY: null
+                            crate::server::candidates::RETRIEVAL_COVERAGE_KEY: null,
+                            crate::server::candidates::RETRIEVAL_PUBLICATION_KEY: {"state":"unread"}
                         }))
                         .expect("complete candidate coverage"),
                     ))
@@ -3339,7 +3340,8 @@ mod tests {
                         )
                         .with_meta(Some(
                             serde_json::from_value(json!({
-                                crate::server::candidates::RETRIEVAL_COVERAGE_KEY: null
+                                crate::server::candidates::RETRIEVAL_COVERAGE_KEY: null,
+                            crate::server::candidates::RETRIEVAL_PUBLICATION_KEY: {"state":"unread"}
                             }))
                             .expect("complete retrieval coverage"),
                         ))
@@ -3352,16 +3354,7 @@ mod tests {
                         }}, "path":"lib.rs", "source":"fn beacon() {}", "range":{"start":0,"end":14}, "line":1}],
                         "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
                     })).expect("typed latest search result");
-                    let mut meta = rmcp::model::MetaObject::new();
-                    meta.insert("traceparent".to_owned(), json!("selected-search"));
-                    meta.insert(
-                        crate::server::candidates::RETRIEVAL_COVERAGE_KEY.to_owned(),
-                        if pattern == "partial" {
-                            json!("read_failed")
-                        } else {
-                            json!(null)
-                        },
-                    );
+                    let meta = search_retrieval_meta(pattern);
                     Ok(CallToolResult::structured(
                         serde_json::to_value(answer).expect("search result"),
                     )
@@ -3428,6 +3421,24 @@ mod tests {
             _connection: connection,
             _directory: directory,
         })
+    }
+
+    fn search_retrieval_meta(pattern: &str) -> rmcp::model::MetaObject {
+        let mut meta = rmcp::model::MetaObject::new();
+        meta.insert("traceparent".to_owned(), json!("selected-search"));
+        meta.insert(
+            crate::server::candidates::RETRIEVAL_PUBLICATION_KEY.to_owned(),
+            json!({"state":"unread"}),
+        );
+        meta.insert(
+            crate::server::candidates::RETRIEVAL_COVERAGE_KEY.to_owned(),
+            if pattern == "partial" {
+                json!("read_failed")
+            } else {
+                json!(null)
+            },
+        );
+        meta
     }
 
     #[tokio::test]

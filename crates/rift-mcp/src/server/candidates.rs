@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use rift_error::{RiftError, errors};
+use rift_protocol::context::PublicationAgreement;
 use rift_protocol::read::{ReadWarning, SearchParams};
 use rift_protocol::symbol_read::{CapturedView, SymbolUnavailableReason};
 use rift_server::SearchCandidateInputs;
@@ -24,12 +25,46 @@ use super::{ReadAnswer, RiftMcp, ToolFailure, wire};
 const BYTES_MAX: usize = crate::global::candidates::CANDIDATE_BYTES_MAX;
 /// The producer's typed coverage outcome on a peer read.
 pub(crate) const RETRIEVAL_COVERAGE_KEY: &str = "rift/retrieval-coverage";
+/// Publication agreement carried by an internal retrieval producer, including empty pages.
+pub(crate) const RETRIEVAL_PUBLICATION_KEY: &str = "rift/retrieval-publication";
+
+pub(crate) fn set_retrieval_publication(
+    result: &mut CallToolResult,
+    publication: &PublicationAgreement,
+) {
+    let value = serde_json::to_value(publication)
+        .unwrap_or_else(|error| unreachable!("publication agreement serializes: {error}"));
+    result
+        .meta
+        .get_or_insert_with(MetaObject::new)
+        .insert(RETRIEVAL_PUBLICATION_KEY.to_owned(), value);
+}
+
+pub(crate) fn retrieval_publication(
+    result: &CallToolResult,
+) -> Result<PublicationAgreement, RiftError> {
+    let value = result
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.0.get(RETRIEVAL_PUBLICATION_KEY))
+        .ok_or_else(|| {
+            crate::global::publication_failure(
+                rift_protocol::context::SelectionUnavailable::InsufficientCoverage,
+            )
+        })?;
+    serde_json::from_value(value.clone()).map_err(|_| {
+        crate::global::publication_failure(
+            rift_protocol::context::SelectionUnavailable::InsufficientCoverage,
+        )
+    })
+}
+
 // The default `[search.query] retained_views`, the rows' initial capacity.
 const SLOTS_DEFAULT: usize = 256;
 // The largest `[search.query] retained_views`, `QUERY_RETAINED_VIEWS_MAX`; a test pins it.
 const RELEASED_KEYS_MAX: usize = 4096;
 
-pub(super) fn set_retrieval_coverage(
+pub(crate) fn set_retrieval_coverage(
     result: &mut CallToolResult,
     reason: Option<SymbolUnavailableReason>,
 ) {
@@ -269,12 +304,12 @@ impl RiftMcp {
         ))
     }
 
-    fn retrieval_publication(
+    pub(super) fn retrieval_publication(
         &self,
         result: &rift_protocol::read::SearchResult,
-    ) -> Result<rift_protocol::context::PublicationAgreement, ToolFailure> {
+    ) -> Result<PublicationAgreement, ToolFailure> {
         let Some(view) = &result.view else {
-            return Ok(rift_protocol::context::PublicationAgreement::Unread);
+            return Ok(PublicationAgreement::Unread);
         };
         let Some(saved) = self.candidate_responses.read_used(view.id.as_str(), |row| {
             serde_json::from_slice::<SavedResponse>(&row.bytes)
@@ -284,10 +319,12 @@ impl RiftMcp {
             )));
         };
         let saved = saved.map_err(transport_failure)?;
-        Ok(saved.response.global.map_or(
-            rift_protocol::context::PublicationAgreement::Unread,
-            |global| rift_protocol::context::PublicationAgreement::Read(global.publication),
-        ))
+        Ok(saved
+            .response
+            .global
+            .map_or(PublicationAgreement::Unread, |global| {
+                PublicationAgreement::Read(global.publication)
+            }))
     }
 
     async fn current_captured_read<Answer>(
@@ -659,7 +696,7 @@ mod captured_search_startup_tests {
             "query": "beacon", "scope": "local", "include": {"source": true}
         }))?;
         let initial = server
-            .search(super::super::Parameters(params.clone()))
+            .graph_search(params.clone(), false)
             .await
             .map_err(|failure| format!("{failure:?}"))?
             .0;
@@ -674,7 +711,7 @@ mod captured_search_startup_tests {
         std::fs::write(directory.path().join("lib.rs"), "pub fn replacement() {}\n")?;
         params.view = Some(view.id.clone());
         let later = server
-            .search(super::super::Parameters(params.clone()))
+            .graph_search(params.clone(), false)
             .await
             .map_err(|failure| format!("{failure:?}"))?
             .0;
@@ -684,7 +721,7 @@ mod captured_search_startup_tests {
         assert_eq!(later, initial);
         params.page = 2;
         let page = server
-            .search(super::super::Parameters(params.clone()))
+            .graph_search(params.clone(), false)
             .await
             .map_err(|failure| format!("{failure:?}"))?
             .0;
@@ -696,7 +733,7 @@ mod captured_search_startup_tests {
         params.query = Some("replacement".to_owned());
         assert!(matches!(
             server
-                .search(super::super::Parameters(params))
+                .graph_search(params, false)
                 .await
                 .map_err(|failure| format!("{failure:?}"))?
                 .0,
@@ -1008,6 +1045,38 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
+    fn retrieval_publication_requires_explicit_valid_metadata() {
+        use rift_protocol::context::{PublicationAgreement, PublicationEvidence};
+        let mut result = rmcp::model::CallToolResult::structured(serde_json::json!({}));
+        assert!(super::retrieval_publication(&result).is_err());
+        for publication in [
+            PublicationAgreement::Unread,
+            PublicationAgreement::Read(None),
+            PublicationAgreement::Read(Some(
+                PublicationEvidence::new("analyzer-v1", "corpus-v1").expect("evidence"),
+            )),
+        ] {
+            super::set_retrieval_publication(&mut result, &publication);
+            let decoded = super::retrieval_publication(&result).expect("explicit publication");
+            assert_eq!(
+                serde_json::to_value(decoded).expect("decoded"),
+                serde_json::to_value(publication).expect("encoded")
+            );
+        }
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!({"state":"read","evidence":{"analyzer_revision":"","corpus_revision":"corpus-v1"}}),
+        ] {
+            result
+                .meta
+                .as_mut()
+                .expect("metadata")
+                .insert(super::RETRIEVAL_PUBLICATION_KEY.to_owned(), invalid);
+            assert!(super::retrieval_publication(&result).is_err());
+        }
+    }
+
+    #[test]
     fn retrieval_coverage_producer_always_sets_metadata() {
         for reason in [
             None,
@@ -1044,10 +1113,9 @@ mod tests {
         }))?;
         let failure = assembled
             .server
-            .search(super::super::Parameters(params))
+            .graph_search(params, false)
             .await
-            .err()
-            .expect("preparing publication must refuse the malformed query");
+            .expect_err("preparing publication must refuse the malformed query");
         let super::ToolFailure::Registered(failure, phase) = failure else {
             return Err("query refusal must remain registered".into());
         };
@@ -1150,7 +1218,7 @@ mod tests {
                 }))?;
                 let direct = assembled
                     .server
-                    .search(super::super::Parameters(params))
+                    .graph_search(params, false)
                     .await
                     .map_err(|failure| format!("{failure:?}"))?
                     .0;

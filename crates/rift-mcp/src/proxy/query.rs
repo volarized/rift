@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use rift_error::{RiftError, errors};
+use rift_protocol::context::PublicationAgreement;
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
 use rift_protocol::read::{
@@ -361,6 +362,7 @@ impl RiftProxy {
         limits: GraphLimits,
     ) -> Result<Result<Vec<Box<SearchResult>>, Box<Response>>, RiftError> {
         let mut selected = Vec::new();
+        let mut publication = PublicationAgreement::default();
         let mut bytes_left = limits.literal_bytes_max();
         for service in query.retrieval_requests() {
             let request = &service.request;
@@ -372,7 +374,7 @@ impl RiftProxy {
                 })
                 .await
             };
-            let mut result = match producer {
+            let (mut result, observed) = match producer {
                 Ok(Ok(result)) => result,
                 Ok(Err(reason)) => {
                     return Ok(Err(Box::new(render(QueryReadResult::Unavailable(reason)))));
@@ -380,6 +382,11 @@ impl RiftProxy {
                 Err(ProducerFailure::Forwarded(response)) => return Ok(Err(response)),
                 Err(ProducerFailure::Internal(error)) => return Err(error),
             };
+            if !matches!(observed, PublicationAgreement::Unread)
+                && let Err(reason) = publication.observe(observed.evidence())
+            {
+                return Ok(Err(Box::new(render(unavailable(reason.reason())))));
+            }
             // Each service's rows are already within the solution bound; the services
             // together share the byte bound, and a cut keeps the rows that fit.
             bound_combined_rows(&mut result, 0, bytes_left, limits, request)?;
@@ -432,11 +439,13 @@ impl RiftProxy {
         &self,
         request: &SearchParams,
         limits: GraphLimits,
-    ) -> Result<Result<Box<SearchResult>, SearchUnavailable>, ProducerFailure> {
+    ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, ProducerFailure>
+    {
         if request.view.is_some() {
             return Ok(Err(unavailable_read(SymbolUnavailableReason::ViewContext)));
         }
         let mut results = Vec::new();
+        let mut publication = PublicationAgreement::default();
         let mut warnings = Vec::new();
         let mut views = Vec::new();
         let mut revisions = Vec::new();
@@ -453,10 +462,15 @@ impl RiftProxy {
                 backend.direct_producer(page, name)
             })
             .await?;
-            let mut result = match collected {
+            let (mut result, observed) = match collected {
                 Ok(result) => result,
                 Err(reason) => return Ok(Err(reason)),
             };
+            if !matches!(observed, PublicationAgreement::Unread)
+                && let Err(reason) = publication.observe(observed.evidence())
+            {
+                return Ok(Err(unavailable_read(reason.reason())));
+            }
             let stopped =
                 bound_combined_rows(&mut result, results.len(), bytes_left, limits, request)?;
             let bytes = super::encode_bounded(&result, bytes_left)
@@ -481,19 +495,22 @@ impl RiftProxy {
             results.len().max(1)
         };
         let (results, pagination) = crate::global::page_window(results, request.page, limit);
-        Ok(Ok(Box::new(SearchResult {
-            view: Some(proxy_view(views.iter())?),
-            revision: combined_revision(revisions.iter().map(Option::as_ref))?,
-            results,
-            pagination,
-            warnings,
-        })))
+        Ok(Ok((
+            Box::new(SearchResult {
+                view: Some(proxy_view(views.iter())?),
+                revision: combined_revision(revisions.iter().map(Option::as_ref))?,
+                results,
+                pagination,
+                warnings,
+            }),
+            publication,
+        )))
     }
 
     async fn query_producer(
         &self,
         request: SearchParams,
-    ) -> Result<SearchReadResult, ProducerFailure> {
+    ) -> Result<(SearchReadResult, PublicationAgreement), ProducerFailure> {
         let ranking = request.pattern.is_none()
             && request.change.is_none()
             && request.revision.is_none()
@@ -514,19 +531,19 @@ impl RiftProxy {
             }
             return backend.direct_producer(dispatched, name).await;
         };
-        Ok(decode(&completed_producer(response)?)?)
+        producer_result(response)
     }
     async fn direct_producer(
         &self,
         request: SearchParams,
         name: &str,
-    ) -> Result<SearchReadResult, ProducerFailure> {
+    ) -> Result<(SearchReadResult, PublicationAgreement), ProducerFailure> {
         let response = self
             .forward_read(producer_request("search_retrieval", &request)?)
             .await?;
-        let mut result = producer_result(response)?;
+        let (mut result, publication) = producer_result(response)?;
         identity::qualify_search(&mut result, name)?;
-        Ok(result)
+        Ok((result, publication))
     }
 }
 
@@ -560,20 +577,26 @@ fn producer_request(
     Ok(CallToolRequestParams::new(name).with_arguments(arguments))
 }
 
-fn producer_result(response: Response) -> Result<SearchReadResult, ProducerFailure> {
+fn producer_result(
+    response: Response,
+) -> Result<(SearchReadResult, PublicationAgreement), ProducerFailure> {
     let result = completed_producer(response)?;
     let result_value = decode(&result)?;
     let coverage = super::candidates::decode_retrieval_coverage(&result)?;
-    Ok(match (result_value, coverage) {
-        (SearchReadResult::Results(page), Some(reason)) => {
-            SearchReadResult::Unavailable(SearchUnavailable::Unavailable {
-                reason,
-                view: page.view,
-                warnings: page.warnings,
-            })
-        }
-        (result, _) => result,
-    })
+    let publication = crate::server::candidates::retrieval_publication(&result)?;
+    Ok((
+        match (result_value, coverage) {
+            (SearchReadResult::Results(page), Some(reason)) => {
+                SearchReadResult::Unavailable(SearchUnavailable::Unavailable {
+                    reason,
+                    view: page.view,
+                    warnings: page.warnings,
+                })
+            }
+            (result, _) => result,
+        },
+        publication,
+    ))
 }
 
 fn completed_producer(response: Response) -> Result<rmcp::model::CallToolResult, ProducerFailure> {

@@ -383,32 +383,11 @@ impl RiftMcp {
         let mut retrieved = Vec::new();
         let mut acquisition = FlowAcquisition::new(self, resolved, limits, deadline);
         for selection in query.retrieval_requests() {
-            let result = match Box::pin(self.query_retrieval(selection, limits)).await? {
-                Ok(result) => result,
-                Err(reason) => return Ok(Err(reason)),
-            };
-            let mut publication = self.retrieval_publication(&result)?;
-            if matches!(
-                publication,
-                rift_protocol::context::PublicationAgreement::Unread
-            ) && !selection.request.scope.is_project()
-                && result.view.is_none()
-                && resolved
-                    .published
-                    .configuration
-                    .global_configuration()
-                    .enabled
-                && !resolved
-                    .published
-                    .reads
-                    .dependency_context()
-                    .entries()
-                    .is_empty()
-            {
-                publication
-                    .observe(None)
-                    .map_err(|reason| read_failure(crate::global::publication_failure(reason)))?;
-            }
+            let (result, publication) =
+                match Box::pin(self.query_retrieval(selection, limits)).await? {
+                    Ok(result) => result,
+                    Err(reason) => return Ok(Err(reason)),
+                };
             let flows = if let Some(limit) = selection.flow_limit {
                 let ranked = result.as_ref();
                 let ranked_rows = ranked.results.len();

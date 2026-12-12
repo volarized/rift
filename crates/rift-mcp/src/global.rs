@@ -831,18 +831,6 @@ fn callee_position(
     })
 }
 
-/// Reads precise and broad package search phases in order.
-pub(crate) async fn package_search(
-    client: &GlobalClient,
-    params: &SearchParams,
-    query: &ParsedQuery,
-    packages: &[WirePackageIdentity],
-) -> Result<GlobalSearchCandidates, RiftError> {
-    captured_package_search(client, params, query, packages)
-        .await
-        .map(|captured| captured.candidates)
-}
-
 /// Package candidate phases retained under their original captured view.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CapturedGlobalSearchCandidates {
@@ -970,12 +958,24 @@ pub(crate) async fn package_patterns(
         .iter()
         .map(PackagePatternMatch::try_from)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(GlobalPatternMatches { matches, warnings })
+    let publication = Some(
+        rift_protocol::context::PublicationEvidence::new(
+            &page.analyzer_revision,
+            &page.corpus_revision,
+        )
+        .map_err(publication_failure)?,
+    );
+    Ok(GlobalPatternMatches {
+        publication,
+        matches,
+        warnings,
+    })
 }
 
 /// Package pattern matches and page warnings returned by one remote read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct GlobalPatternMatches {
+    pub(crate) publication: Option<rift_protocol::context::PublicationEvidence>,
     pub(crate) matches: Vec<PackagePatternMatch>,
     pub(crate) warnings: Vec<ReadWarning>,
 }
@@ -2035,10 +2035,14 @@ mod tests {
         }))
         .expect("file search request");
         let query = ParsedQuery::parse("compass").expect("query");
-        let candidates = super::package_search(&client, &params, &query, &[])
+        let candidates = super::captured_package_search(&client, &params, &query, &[])
             .await
             .expect("file search does not call remote client");
-        assert_eq!(candidates, super::GlobalSearchCandidates::default());
+        assert_eq!(
+            candidates.candidates,
+            super::GlobalSearchCandidates::default()
+        );
+        assert!(candidates.publication.is_none());
     }
 
     /// A search carrying no `pattern` has no package matches to ask for, so it answers none
@@ -3250,6 +3254,7 @@ mod tests {
                 warnings: vec![ReadWarning::GlobalAccessDisabled],
             };
             let remote = super::GlobalPatternMatches {
+                publication: None,
                 matches: vec![matched(4), matched(14)],
                 warnings: vec![ReadWarning::GlobalPageWarning {
                     warning_code: rift_protocol::read::GlobalPageWarningCode::ResultTruncated,
@@ -3337,6 +3342,7 @@ mod tests {
             warnings: Vec::new(),
         };
         let remote = super::GlobalPatternMatches {
+            publication: None,
             matches: vec![
                 matched(facade, 28, &impl_block),
                 matched(facade, 40, &impl_block),
@@ -3409,6 +3415,7 @@ mod tests {
             warnings: Vec::new(),
         };
         let remote = super::GlobalPatternMatches {
+            publication: None,
             matches: packages.iter().cloned().map(matched).collect(),
             warnings: Vec::new(),
         };

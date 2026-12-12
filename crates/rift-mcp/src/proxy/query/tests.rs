@@ -28,6 +28,9 @@ struct RecordingUpstream {
     received: Arc<Mutex<Vec<ReceivedCall>>>,
     /// The revision its pattern search names, as a served project names its own.
     revision: Option<String>,
+    root: String,
+    publications: Vec<Option<&'static str>>,
+    empty: bool,
 }
 
 impl RecordingUpstream {
@@ -36,6 +39,91 @@ impl RecordingUpstream {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+}
+
+impl RecordingUpstream {
+    fn candidate_response(
+        &self,
+        retrieval: &Value,
+        publication: rift_protocol::context::PublicationAgreement,
+        call: usize,
+    ) -> CallToolResponse {
+        let view = rift_protocol::symbol_read::CapturedView {
+            id: rift_protocol::symbol_read::CapturedViewId::parse(&format!(
+                "project.{}",
+                crate::http::mint_token().expect("view token")
+            ))
+            .expect("view"),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+        };
+        let mut inputs = rift_server::SearchCandidateInputs::default();
+        if !self.empty {
+            inputs.precise.push(rift_server::SearchCandidateInput {
+                kind: rift_ranking::RankingInputKind::Identifier,
+                order: vec![rift_server::SearchCandidateItem {
+                    hit: serde_json::from_value(retrieval["results"][0].clone()).expect("hit"),
+                    ranked: rift_ranking::RankedIdentity::new(
+                        rift_ranking::DocumentIdentity::new("beacon").expect("identity"),
+                        rift_ranking::FieldSet::of(rift_ranking::SearchableField::Name),
+                    ),
+                }],
+            });
+        }
+        let global = if let rift_protocol::context::PublicationAgreement::Read(evidence) =
+            publication
+        {
+            let mut global_inputs = inputs.clone();
+            for item in global_inputs
+                .precise
+                .iter_mut()
+                .flat_map(|input| &mut input.order)
+            {
+                if let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &mut item.hit.hit {
+                    symbol.fqdn = Some(
+                        rift_protocol::identity::SymbolFqdn::parse(
+                            "rift://symbol/cargo/beacon/~/rust/app/beacon",
+                        )
+                        .expect("package identity"),
+                    );
+                    symbol.registry = Some(
+                        rift_protocol::identity::Registry::parse("crates.io").expect("registry"),
+                    );
+                    symbol.origin = serde_json::from_value(json!({"location":"dependency","source_kind":"authored","package":{"manager":"cargo","registry":"crates.io","name":"beacon","version":"1.0.0"}})).expect("release");
+                }
+            }
+            Some(crate::global::candidates::SearchCandidatePool {
+                namespace: None,
+                backend: "global".into(),
+                root: self.root.clone(),
+                view: rift_protocol::symbol_read::CapturedView {
+                    id: rift_protocol::symbol_read::CapturedViewId::parse(&format!(
+                        "global.read{call}"
+                    ))
+                    .expect("view"),
+                    expires_at: view.expires_at.clone(),
+                },
+                revision: None,
+                publication: evidence,
+                inputs: global_inputs,
+            })
+        } else {
+            None
+        };
+        let response = crate::server::candidates::SearchCandidateResponse {
+            root: self.root.clone(),
+            namespace: rift_protocol::identity::SymbolNamespace::Local,
+            view,
+            revision: None,
+            inputs,
+            ranking: rift_protocol::configuration::RankingConfiguration::default(),
+            results_max: 100,
+            global,
+        };
+        let mut result =
+            CallToolResult::structured(serde_json::to_value(response).expect("candidate response"));
+        crate::server::candidates::set_retrieval_coverage(&mut result, None);
+        result.into()
     }
 }
 
@@ -54,24 +142,44 @@ impl rmcp::ServerHandler for RecordingUpstream {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((request.name.to_string(), arguments));
+        let call = self
+            .received()
+            .iter()
+            .filter(|(tool, _)| tool == request.name.as_ref())
+            .count()
+            - 1;
+        let publication = if self.publications.is_empty() {
+            rift_protocol::context::PublicationAgreement::Unread
+        } else {
+            rift_protocol::context::PublicationAgreement::Read(
+                self.publications[call.min(self.publications.len() - 1)].map(|corpus| {
+                    rift_protocol::context::PublicationEvidence::new("analyzer-v1", corpus)
+                        .expect("publication")
+                }),
+            )
+        };
         let mut retrieval = json!({
             "results": [{"hit":{"target":"symbol", "symbol":{
                 "fqdn":"rift://symbol/local/~/rust/app/beacon", "language":"rust", "name":"beacon", "kind":"function"
             }}, "path":"lib.rs", "source":"fn beacon() {}", "range":{"start":0,"end":14}, "line":1}],
             "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
         });
+        if self.empty {
+            retrieval["results"] = json!([]);
+            retrieval["pagination"]["pages"] = json!(0);
+            retrieval["pagination"]["total"] = json!(0);
+        }
         if let Some(revision) = &self.revision {
             retrieval["revision"] = json!(revision);
         }
         std::future::ready(match request.name.as_ref() {
-            "search_retrieval" => Ok(CallToolResult::structured(retrieval)
-                .with_meta(Some(
-                    serde_json::from_value(json!({
-                        crate::server::candidates::RETRIEVAL_COVERAGE_KEY: null
-                    }))
-                    .expect("complete retrieval coverage"),
-                ))
-                .into()),
+            "search_retrieval" => {
+                let mut result = CallToolResult::structured(retrieval);
+                crate::server::candidates::set_retrieval_coverage(&mut result, None);
+                crate::server::candidates::set_retrieval_publication(&mut result, &publication);
+                Ok(result.into())
+            }
+            "search_candidates" => Ok(self.candidate_response(&retrieval, publication, call)),
             "search" => Ok(CallToolResult::structured(json!({
                 "answer": {"result":"bindings", "variables":["symbol"], "bindings":[]},
                 "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}
@@ -453,5 +561,72 @@ async fn combined_query_re_evaluates_a_view_released_by_configured_count() -> Te
     assert_eq!(binding_count(proxy.query_forward(&first).await??)?, 1);
     assert_eq!(tools(&local), ["search_retrieval"; 3]);
     assert_eq!(tools(&api), ["search_retrieval"; 3]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn combined_graph_retrieval_requires_matching_publications_including_empty_results()
+-> TestResult {
+    for pattern in [false, true] {
+        for empty in [false, true] {
+            for changed in [false, true] {
+                let primary = tempfile::tempdir()?;
+                let registered = tempfile::tempdir()?;
+                let proxy = proxy_with_api(primary.path(), registered.path())?;
+                let local = RecordingUpstream {
+                    root: primary.path().to_string_lossy().into_owned(),
+                    publications: vec![
+                        Some("corpus-v1"),
+                        Some(if changed { "corpus-v2" } else { "corpus-v1" }),
+                    ],
+                    empty,
+                    ..Default::default()
+                };
+                let api = RecordingUpstream {
+                    root: registered.path().to_string_lossy().into_owned(),
+                    empty,
+                    ..Default::default()
+                };
+                let (local, _local_connection) = connect_upstream(&proxy, local).await?;
+                let (api, _api_connection) = connect_upstream(&proxy.backends["api"], api).await?;
+                let field = if pattern { "pattern" } else { "query" };
+                let statement = format!(
+                    "SELECT ?symbol {{ SERVICE :search {{ ?one :{field} 'beacon'; :scope 'all'; :target 'symbol'; :symbol ?symbol }} SERVICE :search {{ ?two :{field} 'other'; :scope 'all'; :target 'symbol'; :symbol ?symbol }} }}"
+                );
+                let request = CallToolRequestParams::new("search")
+                    .with_arguments(serde_json::from_value(json!({"query":statement}))?);
+                let answer = proxy.query_forward(&request).await??;
+                if changed {
+                    let CallToolResponse::Complete(result) = answer else {
+                        return Err("complete answer".into());
+                    };
+                    let result: rift_protocol::query::QueryReadResult =
+                        serde_json::from_value(result.structured_content.ok_or("typed result")?)?;
+                    assert!(matches!(result, rift_protocol::query::QueryReadResult::Unavailable(
+                        rift_protocol::search_read::SearchUnavailable::Unavailable {
+                            reason: rift_protocol::symbol_read::SymbolUnavailableReason::ViewContext, ..
+                        })), "pattern={pattern}, empty={empty}: {result:?}");
+                } else {
+                    assert_eq!(
+                        binding_count(answer)?,
+                        if empty {
+                            0
+                        } else if pattern {
+                            2
+                        } else {
+                            3
+                        }
+                    );
+                }
+                let tool = if pattern {
+                    "search_retrieval"
+                } else {
+                    "search_candidates"
+                };
+                assert_eq!(tools(&local), [tool; 2]);
+                assert_eq!(tools(&api), [tool; 2]);
+            }
+        }
+    }
     Ok(())
 }

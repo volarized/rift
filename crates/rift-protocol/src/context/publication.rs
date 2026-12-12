@@ -162,7 +162,13 @@ pub struct PublicationRead<T> {
 }
 
 /// Agreement across operations covered by one corpus revision.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    content = "evidence",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum PublicationAgreement {
     /// No operation has been observed.
     #[default]
