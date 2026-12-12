@@ -2142,6 +2142,109 @@ mod tests {
     }
 
     #[test]
+    fn named_attachment_changes_keep_complete_output_and_held_content() {
+        use rift_protocol::documentation::{
+            DocumentationLinkResolution, DocumentationUnresolvedReason,
+        };
+
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        write_attachment_library(root, "pub mod a;\n");
+        let original = "/// Original comment.\npub fn beacon() {}\n";
+        std::fs::write(root.join("src/a.rs"), original).expect("attached source");
+        std::fs::write(root.join("guide.md"), "[Beacon](src/a.rs#beacon)\n").expect("guide");
+        let inclusion = TextFileInclusion::default();
+        let initial = Arc::new(attachment_workspace(root, &inclusion));
+        let held = initial.documentation_snapshot();
+        let before = held.index().clone();
+        let path = rift_core::ProjectPath::new("src/a.rs").expect("source path");
+        let owner = super::project_namespace(&path, None);
+        let mut current = Arc::clone(&initial);
+        for content in [
+            "/// Modified comment.\npub fn beacon() {}\n",
+            "\n\n/// Modified comment.\npub fn beacon() {}\n",
+            "\n\n/// Modified comment.\npub struct beacon;\n",
+        ] {
+            let changes = save_for_attachment_rebuild(&current, root, "src/a.rs", content);
+            current = Arc::new(
+                current
+                    .rebuilt(&changes)
+                    .expect("attached source publication"),
+            );
+            let cold = attachment_workspace(root, &inclusion);
+            assert_eq!(
+                current.documentation().index(),
+                cold.documentation().index()
+            );
+            assert_eq!(current.documentation_content(&owner), Some(content));
+            assert_eq!(initial.documentation_content(&owner), Some(original));
+            assert_eq!(held.index(), &before);
+            assert_changed_attachment_read(&current, &owner, content);
+        }
+        std::fs::remove_file(root.join("src/a.rs")).expect("remove attached source");
+        let changes = PathChanges::resolve([(path, None)], |path| current.record(path));
+        let removed = current.rebuilt(&changes).expect("source removal");
+        assert_eq!(
+            removed.documentation().index(),
+            attachment_workspace(root, &inclusion)
+                .documentation()
+                .index()
+        );
+        assert!(removed.documentation().source(&owner).is_none());
+        assert!(
+            removed
+                .documentation()
+                .index()
+                .links
+                .iter()
+                .any(|link| matches!(
+                    link.resolution,
+                    DocumentationLinkResolution::Unresolved {
+                        reason: DocumentationUnresolvedReason::Missing
+                    }
+                ))
+        );
+        assert_eq!(held.index(), &before);
+        assert_eq!(initial.documentation_content(&owner), Some(original));
+    }
+
+    fn assert_changed_attachment_read(
+        current: &WorkspaceIndex,
+        owner: &super::DocumentationContentIdentity,
+        content: &str,
+    ) {
+        let block = current
+            .documentation()
+            .index()
+            .blocks
+            .iter()
+            .find(|block| &block.source == owner)
+            .expect("current attachment");
+        let start = usize::try_from(block.range.start).expect("comment start");
+        let end = usize::try_from(block.range.end).expect("comment end");
+        assert_eq!(&content[start..end], "/// Modified comment.\n");
+        let reference = current
+            .documentation()
+            .index()
+            .references
+            .first()
+            .expect("authored reference");
+        let answer = rift_analysis::documentation::documentation_context(
+            current.documentation(),
+            &reference.target,
+            |identity| current.documentation_content(identity),
+        );
+        assert!(
+            answer.references[0]
+                .excerpt
+                .as_deref()
+                .expect("captured guide excerpt")
+                .contains("[Beacon](src/a.rs#beacon)")
+        );
+        assert!(answer.warnings.is_empty());
+    }
+
+    #[test]
     fn workspace_build_reports_malformed_and_oversized_documentation_sources() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let source_max = rift_protocol::documentation::DOCUMENTATION_SOURCE_BYTES_MAX as usize;
