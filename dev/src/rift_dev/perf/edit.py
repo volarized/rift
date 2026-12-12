@@ -23,7 +23,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from rift_dev.check_corpus import CONTRIBUTION_PAGES_MAX
 from rift_dev.check_corpus import Corpus as CorpusChecks
 from rift_dev.commands import REPOSITORY, Command, Process
-from rift_dev.corpus_assertions import number, syntax_elements
+from rift_dev.corpus_assertions import (
+    REPOSITORY_LIVE,
+    checkout_generation,
+    index_database,
+    number,
+    syntax_elements,
+)
 from rift_dev.corpus_cache import Pin, git, pins
 from rift_dev.log_records import Line, lines
 from rift_dev.machine import machine
@@ -41,6 +47,7 @@ from rift_dev.rift_test_client import (
     Server,
     ToolFailure,
     array_value,
+    git_directories,
     object_value,
     only_symbol,
     require,
@@ -171,8 +178,21 @@ async def wait_publication(
 
 def lexical_state(root: Path, marker: str, path: str) -> tuple[str, str] | None:
     """Observe the real FTS row and revision through a read-only connection."""
-    database_path = (root / ".rift/index").as_uri() + "?mode=ro"
+    database_path = index_database(root).as_uri() + "?mode=ro"
     with closing(sqlite3.connect(database_path, uri=True, timeout=0.1)) as database:
+        database.execute("BEGIN")
+        if git_directories(root) is not None:
+            generation = checkout_generation(database, root)
+            rows = database.execute(
+                f"{REPOSITORY_LIVE} SELECT d.identity,g.revision FROM live "
+                "JOIN repo_lexical_documents d ON d.projection=live.lexical "
+                "JOIN repo_lexical_fts ON repo_lexical_fts.rowid=d.id "
+                "JOIN repo_generations g ON g.id=?1 "
+                "JOIN repo_lexical_ready ready ON ready.generation=g.id "
+                "WHERE repo_lexical_fts MATCH ?2 AND live.path=?3",
+                {"1": generation, "2": 'name : "' + marker + '"', "3": path},
+            ).fetchall()
+            return (rows[0][0], rows[0][1]) if len(rows) == 1 else None
         rows = database.execute(
             "SELECT d.identity FROM lexical_documents_fts JOIN lexical_documents d "
             "ON d.id=lexical_documents_fts.rowid WHERE lexical_documents_fts MATCH ? AND d.path=? AND d.name=?",

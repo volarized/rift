@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import sqlite3
 import tempfile
 import unittest
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, closing
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from rift_dev.corpus_assertions import index_database
+from rift_dev.corpus_cache import git as corpus_git
 from rift_dev.perf import edit
 from rift_dev.query import project_source_unit
+from rift_dev.rift_test_client import git_directories
 
 MARKER, BODY, SYMBOL = edit.declaration("fastapi", 0)
 PATH = edit.PATHS["fastapi"]
@@ -73,6 +77,124 @@ def source() -> dict:
             }
         ]
     }
+
+
+class EditLexicalTests(unittest.TestCase):
+    def test_unversioned_fts_row_and_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            database = index_database(root)
+            database.parent.mkdir()
+            with closing(sqlite3.connect(database)) as connection:
+                connection.executescript("""
+                    CREATE TABLE lexical_documents(id INTEGER PRIMARY KEY, identity TEXT,
+                        path TEXT, name TEXT);
+                    CREATE VIRTUAL TABLE lexical_documents_fts USING fts5(name);
+                    CREATE TABLE lexical_index_state(tree_revision TEXT);
+                """)
+                connection.execute(
+                    "INSERT INTO lexical_documents VALUES(1,?,?,?)",
+                    (SYMBOL, PATH, MARKER),
+                )
+                connection.execute(
+                    "INSERT INTO lexical_documents_fts(rowid,name) VALUES(1,?)",
+                    (MARKER,),
+                )
+                connection.execute(
+                    "INSERT INTO lexical_index_state VALUES(?)", (REVISION,)
+                )
+                connection.commit()
+            self.assertEqual(edit.lexical_state(root, MARKER, PATH), (SYMBOL, REVISION))
+            self.assertIsNone(edit.lexical_state(root, MARKER, "other.py"))
+            self.assertIsNone(edit.lexical_state(root, "missing", PATH))
+
+    def test_git_fts_uses_checkout_generation_and_live_projection(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "main"
+            root.mkdir()
+            corpus_git(root, "init", "-q").output()
+            corpus_git(
+                root,
+                "-c",
+                "user.name=ci",
+                "-c",
+                "user.email=ci@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ).output()
+            linked = root.parent / "linked"
+            corpus_git(root, "worktree", "add", "-q", "--detach", str(linked)).output()
+            registrations = [b"m" * 16, b"l" * 16]
+            for checkout, registration in zip(
+                (root, linked), registrations, strict=True
+            ):
+                directories = git_directories(checkout)
+                self.assertIsNotNone(directories)
+                (directories[0] / "rift-worktree-id").write_bytes(registration)
+            database = index_database(root)
+            self.assertEqual(database, index_database(linked))
+            database.parent.mkdir()
+            with closing(sqlite3.connect(database)) as connection:
+                connection.executescript("""
+                    CREATE TABLE repo_generations(id INTEGER PRIMARY KEY, parent INTEGER, revision TEXT);
+                    CREATE TABLE repo_views(scope BLOB, registration BLOB, generation INTEGER);
+                    CREATE TABLE repo_paths(generation INTEGER, path TEXT, lexical INTEGER);
+                    CREATE TABLE repo_lexical_ready(generation INTEGER PRIMARY KEY);
+                    CREATE TABLE repo_lexical_documents(id INTEGER PRIMARY KEY, projection INTEGER, identity TEXT);
+                    CREATE VIRTUAL TABLE repo_lexical_fts USING fts5(name, content='');
+                    INSERT INTO repo_generations VALUES(1,NULL,'parent'),(2,1,'main'),(3,NULL,'linked');
+                    INSERT INTO repo_lexical_ready VALUES(1),(2),(3);
+                """)
+                connection.executemany(
+                    "INSERT INTO repo_views VALUES(?,?,?)",
+                    [(b"owner", registrations[0], 2), (b"owner", registrations[1], 3)],
+                )
+                connection.executemany(
+                    "INSERT INTO repo_paths VALUES(?,?,?)", [(1, PATH, 1), (3, PATH, 3)]
+                )
+                connection.executemany(
+                    "INSERT INTO repo_lexical_documents VALUES(?,?,?)",
+                    [(1, 1, SYMBOL), (3, 3, "linked-symbol")],
+                )
+                connection.executemany(
+                    "INSERT INTO repo_lexical_fts(rowid,name) VALUES(?,?)",
+                    [(1, MARKER), (3, MARKER)],
+                )
+                connection.commit()
+                self.assertEqual(
+                    edit.lexical_state(root, MARKER, PATH), (SYMBOL, "main")
+                )
+                self.assertEqual(
+                    edit.lexical_state(linked, MARKER, PATH),
+                    ("linked-symbol", "linked"),
+                )
+                self.assertIsNone(edit.lexical_state(root, "missing", PATH))
+                self.assertIsNone(edit.lexical_state(root, MARKER, "other.py"))
+                connection.execute("DELETE FROM repo_lexical_ready WHERE generation=2")
+                connection.commit()
+                self.assertIsNone(edit.lexical_state(root, MARKER, PATH))
+                connection.execute("INSERT INTO repo_lexical_ready VALUES(2)")
+                connection.execute("INSERT INTO repo_paths VALUES(2,?,NULL)", (PATH,))
+                connection.commit()
+                self.assertIsNone(edit.lexical_state(root, MARKER, PATH))
+                self.assertEqual(
+                    edit.lexical_state(linked, MARKER, PATH),
+                    ("linked-symbol", "linked"),
+                )
+                connection.execute(
+                    "INSERT INTO repo_views VALUES(?,?,3)",
+                    (b"other-owner", registrations[0]),
+                )
+                connection.commit()
+                with self.assertRaisesRegex(
+                    AssertionError, "expected one published checkout head"
+                ):
+                    edit.lexical_state(root, MARKER, PATH)
 
 
 class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
