@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -26,6 +27,8 @@ START = CONTENT.index(b"def ")
 END = len(CONTENT.rstrip(b"\n"))
 UNIT = project_source_unit(PATH)
 REVISION = "rift://revision/tree/aaaaaaaaaaaaaaaa.1"
+BEFORE = "rift://revision/tree/aaaaaaaaaaaaaaaa.0"
+LEXICAL_SYMBOL = f"rift://declaration/python/{PATH}/{MARKER}"
 
 
 def term(value: object, kind: str = "literal") -> dict:
@@ -79,6 +82,21 @@ def source() -> dict:
     }
 
 
+def missing() -> dict:
+    return {
+        "symbols": [
+            {
+                "symbol_not_found": {
+                    "fqdn": SYMBOL,
+                    "message": f"Symbol {SYMBOL} not found.",
+                    "alternatives": [],
+                },
+                "revision": BEFORE,
+            }
+        ]
+    }
+
+
 class EditLexicalTests(unittest.TestCase):
     def test_unversioned_fts_row_and_revision(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -107,6 +125,13 @@ class EditLexicalTests(unittest.TestCase):
             self.assertEqual(edit.lexical_state(root, MARKER, PATH), (SYMBOL, REVISION))
             self.assertIsNone(edit.lexical_state(root, MARKER, "other.py"))
             self.assertIsNone(edit.lexical_state(root, "missing", PATH))
+            with closing(sqlite3.connect(database)) as connection:
+                connection.execute(
+                    "UPDATE lexical_index_state SET tree_revision=?",
+                    (REVISION.removeprefix("rift://revision/tree/"),),
+                )
+                connection.commit()
+            self.assertEqual(edit.lexical_revision(root), REVISION)
 
     def test_git_fts_uses_checkout_generation_and_live_projection(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -159,7 +184,7 @@ class EditLexicalTests(unittest.TestCase):
                 )
                 connection.executemany(
                     "INSERT INTO repo_lexical_documents VALUES(?,?,?)",
-                    [(1, 1, SYMBOL), (3, 3, "linked-symbol")],
+                    [(1, 1, LEXICAL_SYMBOL), (3, 3, LEXICAL_SYMBOL)],
                 )
                 connection.executemany(
                     "INSERT INTO repo_lexical_fts(rowid,name) VALUES(?,?)",
@@ -167,13 +192,43 @@ class EditLexicalTests(unittest.TestCase):
                 )
                 connection.commit()
                 self.assertEqual(
-                    edit.lexical_state(root, MARKER, PATH), (SYMBOL, "main")
+                    edit.lexical_state(root, MARKER, PATH), (LEXICAL_SYMBOL, "main")
                 )
                 self.assertEqual(
                     edit.lexical_state(linked, MARKER, PATH),
-                    ("linked-symbol", "linked"),
+                    (LEXICAL_SYMBOL, "linked"),
                 )
+                for name in (
+                    MARKER + "_existing",
+                    MARKER.upper(),
+                    MARKER.replace("_", "__"),
+                    MARKER,
+                ):
+                    identity = f"rift://declaration/python/{PATH}/{name}"
+                    connection.execute(
+                        "UPDATE repo_lexical_documents SET identity=? WHERE id=1",
+                        (identity,),
+                    )
+                    connection.execute(
+                        "INSERT INTO repo_lexical_fts(repo_lexical_fts) VALUES('delete-all')"
+                    )
+                    connection.executemany(
+                        "INSERT INTO repo_lexical_fts(rowid,name) VALUES(?,?)",
+                        [(1, name), (3, MARKER)],
+                    )
+                    connection.commit()
+                    with self.subTest(name=name):
+                        expected = (LEXICAL_SYMBOL, "main") if name == MARKER else None
+                        self.assertEqual(
+                            edit.lexical_state(root, MARKER, PATH), expected
+                        )
                 self.assertIsNone(edit.lexical_state(root, "missing", PATH))
+                self.assertEqual(
+                    edit.lexical_revision(root), "rift://revision/tree/main"
+                )
+                self.assertEqual(
+                    edit.lexical_revision(linked), "rift://revision/tree/linked"
+                )
                 self.assertIsNone(edit.lexical_state(root, MARKER, "other.py"))
                 connection.execute("DELETE FROM repo_lexical_ready WHERE generation=2")
                 connection.commit()
@@ -184,7 +239,7 @@ class EditLexicalTests(unittest.TestCase):
                 self.assertIsNone(edit.lexical_state(root, MARKER, PATH))
                 self.assertEqual(
                     edit.lexical_state(linked, MARKER, PATH),
-                    ("linked-symbol", "linked"),
+                    (LEXICAL_SYMBOL, "linked"),
                 )
                 connection.execute(
                     "INSERT INTO repo_views VALUES(?,?,3)",
@@ -201,6 +256,7 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
     def measurement(self, stack: ExitStack) -> edit.EditRun:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         measurement = edit.EditRun.__new__(edit.EditRun)
+        measurement.root = root
         measurement.options = SimpleNamespace(corpus="fastapi")
         measurement.path = root / "exceptions.py"
         measurement.server = SimpleNamespace(
@@ -220,6 +276,7 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
         )
         for name, value in {
             "host": Mock(return_value={}),
+            "lexical_revision": Mock(return_value=BEFORE),
             "wait_publication": AsyncMock(return_value=(100_000_000, published)),
             "wait_lexical": AsyncMock(return_value=(100_000_000, (SYMBOL, REVISION))),
             "log_since": Mock(return_value=""),
@@ -280,6 +337,60 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(sample["d18_pass"])
             self.assertEqual(sample["syntax_pages"], 2)
             self.assertEqual(sample["syntax_elements"], 3)
+
+    async def test_bun_projection_wait_counts_toward_read_latency(self) -> None:
+        waiting = asyncio.Event()
+        release = asyncio.Event()
+
+        async def lexical(*_) -> tuple:
+            waiting.set()
+            await release.wait()
+            return 100_000_000, (LEXICAL_SYMBOL, REVISION)
+
+        with ExitStack() as stack:
+            measurement = self.measurement(stack)
+            measurement.options.corpus = "bun"
+            stack.enter_context(patch.object(edit, "wait_lexical", side_effect=lexical))
+            read = stack.enter_context(
+                patch.object(edit, "read_edit", new_callable=AsyncMock)
+            )
+            read.return_value = {
+                "revision": REVISION,
+                "syntax_pages": 1,
+                "syntax_elements": 6,
+            }
+            clock = stack.enter_context(
+                patch.object(
+                    edit.time,
+                    "perf_counter_ns",
+                    side_effect=[0, 2_000_000_000, 2_000_000_000],
+                )
+            )
+            task = asyncio.create_task(
+                measurement.measure_edit(SimpleNamespace(), b"// original\n", 0)
+            )
+            try:
+                async with asyncio.timeout(5):
+                    await waiting.wait()
+                read.assert_not_awaited()
+                self.assertEqual(clock.call_count, 1)
+                self.assertEqual(measurement.report["edits"], [])
+            finally:
+                release.set()
+                await task
+            sample = measurement.report["edits"][0]
+            self.assertEqual(sample["read_seconds"], 2)
+            self.assertFalse(sample["d18_pass"])
+            marker, body, symbol = edit.declaration("bun", 0)
+            self.assertEqual(read.await_args.args[1:], (symbol, marker, 0))
+            self.assertEqual(
+                read.await_args.kwargs,
+                {
+                    "path": edit.PATHS["bun"],
+                    "content": b"// original\n" + body,
+                    "previous_revision": BEFORE,
+                },
+            )
 
     async def test_missing_wrong_or_incomplete_syntax_cannot_finish_sample(
         self,
@@ -360,7 +471,13 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
                     self.assertRaises(AssertionError),
                 ):
                     await edit.read_edit(
-                        client, SYMBOL, MARKER, 0, path=PATH, content=CONTENT
+                        client,
+                        SYMBOL,
+                        MARKER,
+                        0,
+                        path=PATH,
+                        content=CONTENT,
+                        previous_revision=BEFORE,
                     )
 
     async def test_source_document_and_bytes_agree_before_syntax_read(self) -> None:
@@ -384,9 +501,112 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
                 client = SimpleNamespace(call=AsyncMock(return_value=answer))
                 with self.assertRaises(AssertionError):
                     await edit.read_edit(
-                        client, SYMBOL, MARKER, 0, path=PATH, content=CONTENT
+                        client,
+                        SYMBOL,
+                        MARKER,
+                        0,
+                        path=PATH,
+                        content=CONTENT,
+                        previous_revision=BEFORE,
                     )
                 self.assertEqual(client.call.await_count, 1)
+
+
+class EditPendingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_pre_write_absence_retries_same_symbol_before_complete_syntax(
+        self,
+    ) -> None:
+        client = SimpleNamespace(
+            call=AsyncMock(side_effect=[missing(), source(), syntax(1), syntax(2)])
+        )
+        with patch.object(edit, "QUERY_MAX_RESULTS", 2):
+            result = await edit.read_edit(
+                client,
+                SYMBOL,
+                MARKER,
+                0,
+                path=PATH,
+                content=CONTENT,
+                previous_revision=BEFORE,
+            )
+        self.assertEqual(result["retry_count"], 1)
+        self.assertEqual(json.loads(result["attempts"][0]), missing()["symbols"][0])
+        self.assertEqual(result["revision"], REVISION)
+        self.assertEqual(result["syntax_pages"], 2)
+        self.assertEqual(result["syntax_elements"], 3)
+        calls = client.call.await_args_list
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(
+            calls[0].args, ("symbols", {"fqdn": SYMBOL, "max_results": 10})
+        )
+        self.assertEqual(
+            [call.args[0] for call in calls], ["symbols", "symbols", "search", "search"]
+        )
+
+    async def test_permanent_absence_cannot_finish_before_deadline(self) -> None:
+        client = SimpleNamespace(call=AsyncMock(return_value=missing()))
+        with self.assertRaises(TimeoutError):
+            async with asyncio.timeout(0.03):
+                await edit.read_edit(
+                    client,
+                    SYMBOL,
+                    MARKER,
+                    0,
+                    path=PATH,
+                    content=CONTENT,
+                    previous_revision=BEFORE,
+                )
+        self.assertGreater(client.call.await_count, 1)
+
+    async def test_other_absence_and_unavailability_fail_without_retry(self) -> None:
+        for name in (
+            "identity",
+            "revision",
+            "message",
+            "alternatives",
+            "malformed",
+            "coverage",
+            "preparing",
+            "stale_source",
+            "no_previous",
+        ):
+            answer = missing()
+            entry = answer["symbols"][0]
+            absent = entry["symbol_not_found"]
+            if name == "identity":
+                absent["fqdn"] = SYMBOL + "_other"
+            elif name == "revision":
+                entry["revision"] = REVISION
+            elif name == "message":
+                absent["message"] = "wrong"
+            elif name == "alternatives":
+                absent["alternatives"] = None
+            elif name == "malformed":
+                del absent["fqdn"]
+            elif name == "stale_source":
+                answer = source()
+                answer["symbols"][0]["revision"] = BEFORE
+            elif name in ("coverage", "preparing"):
+                answer["symbols"] = [
+                    {
+                        "fqdn": SYMBOL,
+                        "reason": "insufficient_coverage"
+                        if name == "coverage"
+                        else "index_preparing",
+                    }
+                ]
+            client = SimpleNamespace(call=AsyncMock(return_value=answer))
+            with self.subTest(name=name), self.assertRaises(AssertionError):
+                await edit.read_edit(
+                    client,
+                    SYMBOL,
+                    MARKER,
+                    0,
+                    path=PATH,
+                    content=CONTENT,
+                    previous_revision=None if name == "no_previous" else BEFORE,
+                )
+            self.assertEqual(client.call.await_count, 1)
 
 
 class EditStartupTests(unittest.IsolatedAsyncioTestCase):
