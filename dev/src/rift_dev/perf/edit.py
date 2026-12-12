@@ -545,12 +545,12 @@ class EditRun:
         try:
             self.server.start(wait_for_publication=False)
             self.report["server_pid"] = self.server.process.pid
-            async with asyncio.timeout(self.options.startup_seconds):
-                await wait_publication(self.server, 0, "startup")
-                while "lexical commit settled" not in self.server.read_log():
-                    self.server.check_running()
-                    await asyncio.sleep(0.1)
             async with self.server.connect(self.options.timeout_seconds) as client:
+                async with asyncio.timeout(self.options.startup_seconds):
+                    await wait_publication(self.server, 0, "startup")
+                    while "lexical commit settled" not in self.server.read_log():
+                        self.server.check_running()
+                        await asyncio.sleep(0.1)
                 with ExitStack() as stack:
                     sampler = await self.sample(stack)
                     for step in range(self.options.steps):

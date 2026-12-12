@@ -6,7 +6,7 @@ import asyncio
 import copy
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -265,3 +265,80 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
                         client, SYMBOL, MARKER, 0, path=PATH, content=CONTENT
                     )
                 self.assertEqual(client.call.await_count, 1)
+
+
+class EditStartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_git_and_non_git_workspaces_initialize_before_readiness(self) -> None:
+        for git in [True, False]:
+            with self.subTest(git=git):
+                await self.check_startup(git)
+
+    async def check_startup(self, git: bool) -> None:
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            path = root / "source.py"
+            path.write_bytes(b"# original\n")
+            connected = False
+            published = False
+            lexical = False
+            client = object()
+            events = []
+
+            def start(*, wait_for_publication: bool) -> None:
+                nonlocal published
+                self.assertFalse(wait_for_publication)
+                published = not git
+
+            @asynccontextmanager
+            async def connect(seconds: float):
+                nonlocal connected, published
+                self.assertEqual(seconds, 120)
+                connected = True
+                published = True
+                events.append("initialize")
+                yield client
+                events.append("disconnect")
+
+            async def publication(server, offset: int, trigger: str) -> None:
+                self.assertTrue(published, "Git workspace needs its first request")
+                self.assertTrue(connected, "readiness uses the initialized session")
+                self.assertEqual((offset, trigger), (0, "startup"))
+                events.append("publication")
+
+            def check_running() -> None:
+                nonlocal lexical
+                lexical = True
+                events.append("lexical")
+
+            async def measure(actual_client, original: bytes, step: int) -> None:
+                self.assertIs(actual_client, client)
+                self.assertTrue(lexical, "edits wait for the lexical commit")
+                self.assertEqual(original, b"# original\n")
+                events.append(step)
+
+            measurement = edit.EditRun.__new__(edit.EditRun)
+            measurement.path = path
+            measurement.options = SimpleNamespace(
+                startup_seconds=900, timeout_seconds=120, steps=3
+            )
+            measurement.server = SimpleNamespace(
+                start=start,
+                process=SimpleNamespace(pid=1),
+                connect=connect,
+                read_log=lambda: "lexical commit settled" if lexical else "",
+                check_running=check_running,
+                close=Mock(),
+            )
+            measurement.report = {"edits": []}
+            measurement.save = Mock()
+            measurement.sample = AsyncMock(return_value=None)
+            measurement.measure_edit = AsyncMock(side_effect=measure)
+            stack.enter_context(patch.object(edit, "wait_publication", publication))
+            stack.enter_context(patch.object(edit, "host", return_value={}))
+            await measurement.run()
+            self.assertEqual(
+                events,
+                ["initialize", "publication", "lexical", 0, 1, 2, "disconnect"],
+            )
+            self.assertEqual(path.read_bytes(), b"# original\n")
+            measurement.server.close.assert_called_once()
