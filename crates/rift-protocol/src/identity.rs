@@ -10,6 +10,14 @@ use crate::read::Language;
 mod origin;
 mod path;
 mod registry;
+mod source_address;
+mod symbol_address;
+
+pub use symbol_address::{SYMBOL_ADDRESS_PATTERN, SymbolAddress};
+
+pub use source_address::{
+    SOURCE_ADDRESS_PREFIX, SourceAddress, SourceAddressBuilder, SourceNamespace, SourceTarget,
+};
 
 pub use origin::ReleaseOrigin;
 pub use path::SymbolPath;
@@ -222,7 +230,9 @@ fn source_digest_is_valid(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// A symbol's fully qualified name (FQDN), in its canonical spelling.
+/// A namespace-scoped lookup identity for captures and routing.
+/// [`SymbolAddress`] names the logical public symbol independently of its owner.
+/// This identity retains the owner until a read has selected its sources and context.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SymbolFqdn(std::sync::Arc<str>);
 

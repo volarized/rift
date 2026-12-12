@@ -1,0 +1,858 @@
+//! Source addresses select a namespace, a state and either bytes or a fileless origin.
+
+use std::fmt;
+
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use rift_error::RiftError;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use super::{
+    Registry, SYMBOL_FQDN_BYTES_MAX, decode_source_unit_key, source_unit_address_error,
+    source_unit_path_is_valid, source_unit_spelling_error, source_unit_too_long,
+};
+use crate::read::TextRange;
+
+/// Prefix of every source address. Selectors precede the optional byte-range fragment.
+pub const SOURCE_ADDRESS_PREFIX: &str = "rift://source?namespace=";
+
+const VALUE_ESCAPE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'/')
+    .remove(b':')
+    .remove(b'@')
+    .remove(b'!')
+    .remove(b'$')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')')
+    .remove(b'*')
+    .remove(b',')
+    .remove(b';')
+    .remove(b'=');
+
+/// The authority that supplies a source's bytes or fileless origin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum SourceNamespace {
+    /// A served project tree, Git index or commit.
+    Local,
+    /// A collected Git repository.
+    Git,
+    /// A Cargo package artifact.
+    Cargo,
+    /// A Python distribution artifact.
+    Pypi,
+    /// An npm package artifact.
+    Npm,
+    /// A Maven artifact.
+    Maven,
+    /// A runtime or compiler distribution.
+    Stdlib,
+    /// A collected response URL.
+    Url,
+}
+
+impl SourceNamespace {
+    /// The canonical namespace selector value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Git => "git",
+            Self::Cargo => "cargo",
+            Self::Pypi => "pypi",
+            Self::Npm => "npm",
+            Self::Maven => "maven",
+            Self::Stdlib => "stdlib",
+            Self::Url => "url",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, RiftError> {
+        match value {
+            "local" => Ok(Self::Local),
+            "git" => Ok(Self::Git),
+            "cargo" => Ok(Self::Cargo),
+            "pypi" => Ok(Self::Pypi),
+            "npm" => Ok(Self::Npm),
+            "maven" => Ok(Self::Maven),
+            "stdlib" => Ok(Self::Stdlib),
+            "url" => Ok(Self::Url),
+            _ => Err(source_unit_address_error()),
+        }
+    }
+
+    fn selectors(self) -> &'static [&'static str] {
+        match self {
+            Self::Local => &[
+                "project",
+                "worktree",
+                "submodule",
+                "revision",
+                "cached",
+                "profile",
+            ],
+            Self::Git => &["host", "repository", "submodule", "revision"],
+            Self::Cargo | Self::Pypi | Self::Npm | Self::Maven => {
+                &["registry", "package", "revision", "artifact"]
+            }
+            Self::Stdlib => &["runtime", "revision"],
+            Self::Url => &[],
+        }
+    }
+}
+
+/// A source's file path, fileless origin key or collected response URL.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SourceTarget {
+    /// Recorded, root-relative file path.
+    Path(String),
+    /// Provider-established origin without a file.
+    Key(String),
+    /// Collected response URL, including its own query and fragment when present.
+    Url(String),
+}
+
+impl SourceTarget {
+    fn parts(&self) -> (&'static str, &str) {
+        match self {
+            Self::Path(value) => ("path", value),
+            Self::Key(value) => ("key", value),
+            Self::Url(value) => ("url", value),
+        }
+    }
+}
+
+/// A validated canonical source address. Parsing performs no file or state lookup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceAddress {
+    namespace: SourceNamespace,
+    selectors: Vec<(String, String)>,
+    target: SourceTarget,
+    range: Option<TextRange>,
+}
+
+/// Collects source selectors before validating their combination and canonical spelling.
+#[derive(Clone, Debug)]
+pub struct SourceAddressBuilder(SourceAddress);
+
+impl SourceAddress {
+    /// Starts an address for a recorded path, fileless origin or response URL.
+    #[must_use]
+    pub fn builder(namespace: SourceNamespace, target: SourceTarget) -> SourceAddressBuilder {
+        SourceAddressBuilder(Self {
+            namespace,
+            selectors: Vec::new(),
+            target,
+            range: None,
+        })
+    }
+
+    /// Splits selectors and the range before decoding each value exactly once.
+    ///
+    /// # Errors
+    /// Refuses retired forms, repeated or unknown selectors, invalid ranges, paths and escapes.
+    pub fn parse(value: &str) -> Result<Self, RiftError> {
+        if value.len() > SYMBOL_FQDN_BYTES_MAX {
+            return Err(source_unit_too_long());
+        }
+        let address = value
+            .strip_prefix(SOURCE_ADDRESS_PREFIX)
+            .ok_or_else(source_unit_address_error)?;
+        let (query, range) = match address.split_once('#') {
+            Some((query, fragment)) => (query, Some(parse_range(fragment)?)),
+            None => (address, None),
+        };
+        let (namespace, fields) = query
+            .split_once('&')
+            .ok_or_else(source_unit_address_error)?;
+        let namespace = SourceNamespace::parse(namespace)?;
+        let mut selectors = Vec::new();
+        let mut target = None;
+        for field in fields.split('&') {
+            let (key, encoded) = field
+                .split_once('=')
+                .ok_or_else(source_unit_address_error)?;
+            let decoded = decode_source_unit_key(encoded)?;
+            match key {
+                "path" | "key" | "url" => {
+                    if target.is_some() {
+                        return Err(source_unit_address_error());
+                    }
+                    target = Some(match key {
+                        "path" => SourceTarget::Path(decoded),
+                        "key" => SourceTarget::Key(decoded),
+                        _ => SourceTarget::Url(decoded),
+                    });
+                }
+                _ => {
+                    if !namespace.selectors().contains(&key)
+                        || selectors.iter().any(|(held, _)| held == key)
+                    {
+                        return Err(source_unit_address_error());
+                    }
+                    selectors.push((key.to_owned(), decoded));
+                }
+            }
+        }
+        let mut address = Self {
+            namespace,
+            selectors,
+            target: target.ok_or_else(source_unit_address_error)?,
+            range,
+        };
+        address.validate()?;
+        let order = namespace.selectors();
+        address
+            .selectors
+            .sort_by_key(|(key, _)| order.iter().position(|held| *held == key));
+        if address.to_string() != value {
+            return Err(source_unit_spelling_error());
+        }
+        Ok(address)
+    }
+
+    /// The source authority, independent of file-state resolution.
+    #[must_use]
+    pub const fn namespace(&self) -> SourceNamespace {
+        self.namespace
+    }
+
+    /// Decoded origin or state selector, absent when the caller supplied none.
+    #[must_use]
+    pub fn selector(&self, key: &str) -> Option<&str> {
+        self.selectors
+            .iter()
+            .find(|(held, _)| held == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The decoded recorded path, fileless key or response URL.
+    #[must_use]
+    pub const fn target(&self) -> &SourceTarget {
+        &self.target
+    }
+
+    /// The optional half-open byte range; file length is checked by the reader.
+    #[must_use]
+    pub const fn range(&self) -> Option<&TextRange> {
+        self.range.as_ref()
+    }
+
+    /// Selects another half-open byte range in the same source state.
+    ///
+    /// # Errors
+    /// Refuses reversed ranges, fileless keys and an encoded address above the byte limit.
+    pub fn with_range(&self, range: TextRange) -> Result<Self, RiftError> {
+        let mut address = self.clone();
+        address.range = Some(range);
+        address.validate()?;
+        Ok(address)
+    }
+
+    fn validate(&self) -> Result<(), RiftError> {
+        let invalid = || Err(source_unit_address_error());
+        if self.selectors.len() > self.namespace.selectors().len() {
+            return invalid();
+        }
+        for (index, (key, value)) in self.selectors.iter().enumerate() {
+            if !self.namespace.selectors().contains(&key.as_str())
+                || !valid_value(value)
+                || self.selectors[..index].iter().any(|(held, _)| held == key)
+            {
+                return invalid();
+            }
+            if key == "cached" && value != "true" {
+                return invalid();
+            }
+            if key == "registry" && Registry::parse(value).is_err() {
+                return invalid();
+            }
+            if key == "submodule" && !source_unit_path_is_valid(value) {
+                return invalid();
+            }
+        }
+        if self.selector("revision").is_some() && self.selector("cached").is_some() {
+            return invalid();
+        }
+        let (_, value) = self.target.parts();
+        if !valid_value(value) {
+            return invalid();
+        }
+        match &self.target {
+            SourceTarget::Path(path) if self.namespace != SourceNamespace::Url => {
+                if !source_unit_path_is_valid(path) {
+                    return invalid();
+                }
+            }
+            SourceTarget::Key(_) if self.namespace != SourceNamespace::Url => {
+                if self.range.is_some() {
+                    return invalid();
+                }
+            }
+            SourceTarget::Url(value) if self.namespace == SourceNamespace::Url => {
+                if !url::Url::parse(value).is_ok_and(|url| url.as_str() == value) {
+                    return invalid();
+                }
+            }
+            _ => return invalid(),
+        }
+        if self
+            .range
+            .as_ref()
+            .is_some_and(|range| range.start > range.end)
+        {
+            return invalid();
+        }
+        if self.to_string().len() > SYMBOL_FQDN_BYTES_MAX {
+            return Err(source_unit_too_long());
+        }
+        Ok(())
+    }
+}
+
+impl SourceAddressBuilder {
+    /// Adds one state or origin selector. Repetition and namespace mismatches fail at build.
+    #[must_use]
+    pub fn selector(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.0.selectors.push((key.into(), value.into()));
+        self
+    }
+
+    /// Selects zero-based bytes `[start, end)` of a file or response.
+    #[must_use]
+    pub fn range(mut self, range: TextRange) -> Self {
+        self.0.range = Some(range);
+        self
+    }
+
+    /// Validates selectors, target and range before an address can be emitted.
+    ///
+    /// # Errors
+    /// Refuses invalid selectors, target, range or encoded length.
+    pub fn build(mut self) -> Result<SourceAddress, RiftError> {
+        self.0.validate()?;
+        let order = self.0.namespace.selectors();
+        self.0
+            .selectors
+            .sort_by_key(|(key, _)| order.iter().position(|held| *held == key));
+        Ok(self.0)
+    }
+}
+
+impl fmt::Display for SourceAddress {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{SOURCE_ADDRESS_PREFIX}{}",
+            self.namespace.as_str()
+        )?;
+        for (key, value) in &self.selectors {
+            write!(
+                formatter,
+                "&{key}={}",
+                utf8_percent_encode(value, VALUE_ESCAPE_SET)
+            )?;
+        }
+        let (key, value) = self.target.parts();
+        write!(
+            formatter,
+            "&{key}={}",
+            utf8_percent_encode(value, VALUE_ESCAPE_SET)
+        )?;
+        if let Some(range) = &self.range {
+            write!(formatter, "#{}-{}", range.start, range.end)?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for SourceAddress {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for SourceAddress {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+fn valid_value(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 4096 && !value.chars().any(char::is_control)
+}
+
+fn parse_range(fragment: &str) -> Result<TextRange, RiftError> {
+    fn offset(value: &str) -> Result<u64, RiftError> {
+        if value.is_empty()
+            || !value.bytes().all(|byte| byte.is_ascii_digit())
+            || value.len() > 1 && value.starts_with('0')
+        {
+            return Err(source_unit_address_error());
+        }
+        value.parse().map_err(|_| source_unit_address_error())
+    }
+    let (start, end) = fragment
+        .split_once('-')
+        .ok_or_else(source_unit_address_error)?;
+    let range = TextRange {
+        start: offset(start)?,
+        end: offset(end)?,
+    };
+    if range.start > range.end {
+        return Err(source_unit_address_error());
+    }
+    Ok(range)
+}
+
+impl schemars::JsonSchema for SourceAddress {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SourceAddress".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let patterns = [
+            SourceNamespace::Local,
+            SourceNamespace::Git,
+            SourceNamespace::Cargo,
+            SourceNamespace::Pypi,
+            SourceNamespace::Npm,
+            SourceNamespace::Maven,
+            SourceNamespace::Stdlib,
+            SourceNamespace::Url,
+        ]
+        .map(|namespace| schemars::json_schema!({"pattern": address_pattern(namespace)}));
+        schemars::json_schema!({
+            "type": "string",
+            "maxLength": SYMBOL_FQDN_BYTES_MAX,
+            "oneOf": patterns,
+            "not": {"anyOf": [
+                {"pattern": "&(?:path|submodule)=(?:/|[A-Za-z]:)"},
+                {"pattern": "&(?:path|submodule)=[^&#]*(?:%5C|%0[0-9A-F]|%1[0-9A-F]|%7F)"}
+            ]},
+            "description": "Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.",
+            "examples": [
+                "rift://source?namespace=local&path=src/lib.rs#0-12",
+                "rift://source?namespace=stdlib&runtime=cpython&revision=3.14.0&key=builtins.len",
+                "rift://source?namespace=url&url=https://example.com/main.js"
+            ]
+        })
+    }
+}
+
+fn address_pattern(namespace: SourceNamespace) -> String {
+    const VALUE: &str = r"(?:[A-Za-z0-9._~/:@!$'()*,;=-]|%[0-9A-F]{2})+";
+    const SEGMENT: &str = r"(?:\.*(?:[A-Za-z0-9_~:@!$'()*,;=-]|%[0-9A-F]{2})(?:[A-Za-z0-9._~:@!$'()*,;=-]|%[0-9A-F]{2})*|\.{3,})";
+    const RANGE: &str = r"(?:#(?:0|[1-9][0-9]*)-(?:0|[1-9][0-9]*))?";
+    let selectors = namespace
+        .selectors()
+        .iter()
+        .filter_map(|key| match *key {
+            "revision" if namespace == SourceNamespace::Local => {
+                Some(format!("(?:&revision={VALUE}|&cached=true)?"))
+            }
+            "cached" => None,
+            "submodule" => Some(format!("(?:&submodule={SEGMENT}(?:/{SEGMENT})*)?")),
+            _ => Some(format!("(?:&{key}={VALUE})?")),
+        })
+        .collect::<String>();
+    let target = if namespace == SourceNamespace::Url {
+        format!("&url={VALUE}{RANGE}")
+    } else {
+        format!("(?:&path={SEGMENT}(?:/{SEGMENT})*{RANGE}|&key={VALUE})")
+    };
+    format!(
+        "^rift://source\\?namespace={}{selectors}{target}$",
+        namespace.as_str()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_every_namespace_and_fileless_origins() {
+        for value in [
+            "rift://source?namespace=local&path=src/main.rs",
+            "rift://source?namespace=local&project=demo&worktree=feature&submodule=vendor/lib&revision=refs/heads/main&profile=docs&path=src/main.rs#0-12",
+            "rift://source?namespace=local&cached=true&path=src/main.rs#0-0",
+            "rift://source?namespace=git&host=github.com&repository=volarized/rift&submodule=vendor/lib&revision=main&path=src/main.rs",
+            "rift://source?namespace=cargo&registry=crates.io&package=regex-syntax&revision=0.8.8&artifact=regex-syntax-0.8.8.crate&path=src/lib.rs",
+            "rift://source?namespace=pypi&registry=pypi.org&package=beacon-tools&revision=1.2.0&artifact=beacon_tools-1.2.0-py3-none-any.whl&path=beacon/__init__.py#30-54",
+            "rift://source?namespace=npm&registry=registry.npmjs.org&package=@acme/ui&revision=1.2.0&artifact=ui-1.2.0.tgz&path=src/Button.tsx",
+            "rift://source?namespace=maven&registry=repo.maven.apache.org/maven2&package=com.acme:demo&revision=1.2.0&artifact=demo-1.2.0-sources.jar&path=com/acme/Main.java",
+            "rift://source?namespace=stdlib&runtime=cpython&revision=3.14.0&path=Lib/os.py",
+            "rift://source?namespace=stdlib&runtime=cpython&revision=3.14.0&key=builtins.len",
+            "rift://source?namespace=local&key=expansion:123",
+            "rift://source?namespace=url&url=https://example.com/a.js%3Fv=1%26x=a%2Bb%23part#1-8",
+        ] {
+            let parsed =
+                SourceAddress::parse(value).unwrap_or_else(|error| panic!("{value}: {error}"));
+            assert_eq!(parsed.to_string(), value);
+            let json = serde_json::to_string(&parsed).expect("source JSON");
+            assert_eq!(
+                serde_json::from_str::<SourceAddress>(&json).expect("source JSON"),
+                parsed
+            );
+            assert_eq!(
+                parsed.namespace().as_str(),
+                value
+                    .split('&')
+                    .next()
+                    .expect("namespace")
+                    .strip_prefix(SOURCE_ADDRESS_PREFIX)
+                    .expect("prefix")
+            );
+        }
+    }
+
+    #[test]
+    fn splits_before_one_decoding_pass_and_preserves_unicode() {
+        let address = SourceAddress::builder(
+            SourceNamespace::Local,
+            SourceTarget::Path("src/é +&#%2F.rs".into()),
+        )
+        .selector("profile", "docs+examples&preview#1%25")
+        .range(TextRange { start: 4, end: 9 })
+        .build()
+        .expect("escaped source");
+        assert_eq!(
+            address.to_string(),
+            "rift://source?namespace=local&profile=docs%2Bexamples%26preview%231%2525&path=src/%C3%A9%20%2B%26%23%252F.rs#4-9"
+        );
+        let parsed = SourceAddress::parse(&address.to_string()).expect("decode once");
+        assert_eq!(parsed.target(), address.target());
+        assert_eq!(
+            parsed.selector("profile"),
+            Some("docs+examples&preview#1%25")
+        );
+        assert_eq!(parsed.range(), Some(&TextRange { start: 4, end: 9 }));
+        assert_eq!(
+            SourceAddress::parse("rift://source?namespace=local&path=%252E%252E/file.rs")
+                .expect("literal percent names")
+                .target(),
+            &SourceTarget::Path("%2E%2E/file.rs".into())
+        );
+    }
+
+    #[test]
+    fn fileless_keys_and_encoded_limits_round_trip_without_state_defaults() {
+        for namespace in [
+            SourceNamespace::Local,
+            SourceNamespace::Git,
+            SourceNamespace::Cargo,
+            SourceNamespace::Pypi,
+            SourceNamespace::Npm,
+            SourceNamespace::Maven,
+            SourceNamespace::Stdlib,
+        ] {
+            let address =
+                SourceAddress::builder(namespace, SourceTarget::Key("origin:é/part+&#%2F".into()))
+                    .build()
+                    .expect("fileless origin");
+            assert_eq!(
+                SourceAddress::parse(&address.to_string()).expect("fileless round trip"),
+                address
+            );
+            assert!(address.selectors.is_empty());
+            assert!(address.with_range(TextRange { start: 0, end: 0 }).is_err());
+        }
+        let prefix = "rift://source?namespace=local&path=";
+        let budget = SYMBOL_FQDN_BYTES_MAX - prefix.len();
+        let path = format!("{}{}", "%".repeat(budget / 3), "x".repeat(budget % 3));
+        let exact =
+            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.clone()))
+                .build()
+                .expect("encoded ceiling");
+        assert_eq!(exact.to_string().len(), SYMBOL_FQDN_BYTES_MAX);
+        assert_eq!(
+            SourceAddress::parse(&exact.to_string()).expect("encoded ceiling"),
+            exact
+        );
+        assert!(exact.with_range(TextRange { start: 0, end: 0 }).is_err());
+        assert!(
+            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path + "x"))
+                .build()
+                .is_err()
+        );
+        for name in ["café.rs", "cafe\u{301}.rs"] {
+            let address =
+                SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(name.into()))
+                    .build()
+                    .expect("Unicode source path");
+            assert_eq!(
+                SourceAddress::parse(&address.to_string())
+                    .expect("Unicode round trip")
+                    .target(),
+                &SourceTarget::Path(name.into())
+            );
+        }
+        let oversized =
+            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path("a".into()));
+        assert!(
+            oversized
+                .clone()
+                .selector("unknown", "value")
+                .build()
+                .is_err()
+        );
+        assert!(
+            [
+                "project",
+                "worktree",
+                "submodule",
+                "revision",
+                "cached",
+                "profile",
+                "project"
+            ]
+            .into_iter()
+            .fold(oversized, |builder, key| builder.selector(key, "value"))
+            .build()
+            .is_err()
+        );
+        assert!(
+            SourceAddress::builder(SourceNamespace::Cargo, SourceTarget::Path("a".into()))
+                .selector("registry", "INVALID/")
+                .build()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn refuses_retired_forms_repeated_selectors_and_invalid_combinations() {
+        for value in [
+            "rift://source/project/src/lib.rs",
+            "rift://source/cargo/demo/~/src/lib.rs",
+            "rift://source?namespace=project&path=a",
+            "rift://source?path=a&namespace=local",
+            "rift://source?namespace=local",
+            "rift://source?namespace=local&path=a&path=b",
+            "rift://source?namespace=local&path=a&key=b",
+            "rift://source?namespace=local&namespace=local&path=a",
+            "rift://source?namespace=local&revision=main&revision=main&path=a",
+            "rift://source?namespace=local&revision=main&cached=true&path=a",
+            "rift://source?namespace=local&cached=false&path=a",
+            "rift://source?namespace=local&cached=1&path=a",
+            "rift://source?namespace=git&cached=true&path=a",
+            "rift://source?namespace=local&repository=demo&path=a",
+            "rift://source?namespace=url&path=a",
+            "rift://source?namespace=local&url=https://example.com/",
+            "rift://source?namespace=url&url=relative",
+            "rift://source?namespace=url&url=https://EXAMPLE.com/",
+            "rift://source?namespace=local&key=expansion#0-1",
+            "rift://source?namespace=local&path=",
+            "rift://source?namespace=local&key=",
+            "rift://source?namespace=local&profile=&path=a",
+            "rift://source?namespace=local&path=a&",
+            "rift://source?namespace=local&path=a#",
+        ] {
+            assert!(SourceAddress::parse(value).is_err(), "{value}");
+        }
+        assert!(
+            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path("a".into()))
+                .selector("profile", "x")
+                .selector("profile", "y")
+                .build()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn refuses_noncanonical_paths_ranges_and_escapes() {
+        for path in [
+            "/a", "a//b", "a/./b", "a/../b", "a/", "C:/a", "a%5Cb", "a%00b", "%2E%2E/a", "%2Fa",
+            "a%2Fb", "%61", "%FF", "%", "%G0", "%1", "a+b", "a%2bb", "a%7Eb",
+        ] {
+            let value = format!("rift://source?namespace=local&path={path}");
+            assert!(SourceAddress::parse(&value).is_err(), "{value}");
+        }
+        for range in [
+            "-1-2",
+            "1",
+            "1-",
+            "-2",
+            "2-1",
+            "01-2",
+            "0-01",
+            "0-1-2",
+            "0-1#2",
+            "0-%31",
+            "0-18446744073709551616",
+            "0-+1",
+            " 0-1",
+        ] {
+            let value = format!("rift://source?namespace=local&path=a#{range}");
+            assert!(SourceAddress::parse(&value).is_err(), "{value}");
+        }
+        assert!(
+            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path("a".into()))
+                .range(TextRange { start: 2, end: 1 })
+                .build()
+                .is_err()
+        );
+        assert!(
+            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path("a".into()))
+                .selector("submodule", "../b")
+                .build()
+                .is_err()
+        );
+        assert!(
+            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path("a".repeat(4097)))
+                .build()
+                .is_err()
+        );
+        assert!(SourceAddress::parse(&"a".repeat(SYMBOL_FQDN_BYTES_MAX + 1)).is_err());
+        assert!(
+            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path("%".repeat(4096)))
+                .build()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn builder_formats_selectors_in_namespace_order() {
+        let address =
+            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path("a".into()))
+                .selector("profile", "docs")
+                .selector("cached", "true")
+                .selector("project", "demo")
+                .build()
+                .expect("ordered selectors");
+        assert_eq!(
+            address.to_string(),
+            "rift://source?namespace=local&project=demo&cached=true&profile=docs&path=a"
+        );
+        assert!(
+            SourceAddress::parse("rift://source?namespace=local&profile=docs&project=demo&path=a")
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn schema_and_codec_agree_on_namespaces_selectors_and_targets() {
+        let schema =
+            serde_json::to_value(schemars::schema_for!(SourceAddress)).expect("source schema");
+        let validator = jsonschema::validator_for(&schema).expect("source pattern");
+        assert_eq!(schema["maxLength"], SYMBOL_FQDN_BYTES_MAX);
+        for (value, accepted) in [
+            ("rift://source?namespace=local&path=src/lib.rs#0-12", true),
+            (
+                "rift://source?namespace=local&project=demo&cached=true&profile=docs&path=src/caf%C3%A9%20file.rs",
+                true,
+            ),
+            (
+                "rift://source?namespace=local&submodule=vendor/lib&revision=refs/heads/main&path=src/lib.rs",
+                true,
+            ),
+            (
+                "rift://source?namespace=git&host=github.com&repository=volarized/rift&revision=main&path=src/lib.rs",
+                true,
+            ),
+            (
+                "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&artifact=demo.crate&path=src/lib.rs",
+                true,
+            ),
+            (
+                "rift://source?namespace=pypi&registry=pypi.org&package=demo&revision=1.0.0&artifact=demo.whl&path=demo/__init__.py",
+                true,
+            ),
+            (
+                "rift://source?namespace=npm&registry=registry.npmjs.org&package=@acme/ui&revision=1.0.0&artifact=ui.tgz&path=dist/main.js",
+                true,
+            ),
+            (
+                "rift://source?namespace=maven&registry=repo.maven.apache.org/maven2&package=com.acme:demo&revision=1.0.0&artifact=demo.jar&path=com/acme/Main.java",
+                true,
+            ),
+            (
+                "rift://source?namespace=stdlib&runtime=cpython&revision=3.14.0&key=builtins.len",
+                true,
+            ),
+            (
+                "rift://source?namespace=url&url=https://example.com/a.js%3Fv=1%26x=a%2Bb%23part#1-8",
+                true,
+            ),
+            ("rift://source?namespace=local&path=.../file.rs", true),
+            ("rift://source?namespace=local&path=.gitignore", true),
+            ("rift://source/project/src/lib.rs", false),
+            ("rift://source?namespace=project&path=a", false),
+            ("rift://source?namespace=local&path=a&path=b", false),
+            (
+                "rift://source?namespace=local&revision=main&cached=true&path=a",
+                false,
+            ),
+            ("rift://source?namespace=git&cached=true&path=a", false),
+            ("rift://source?namespace=local&key=builtin#0-1", false),
+            ("rift://source?namespace=local&path=a#01-2", false),
+            ("rift://source?namespace=local&path=../a", false),
+            ("rift://source?namespace=local&path=a/./b", false),
+            ("rift://source?namespace=local&path=a//b", false),
+            ("rift://source?namespace=local&path=/a", false),
+            ("rift://source?namespace=local&path=C:/a", false),
+            ("rift://source?namespace=local&path=a%5Cb", false),
+            ("rift://source?namespace=local&path=a%00b", false),
+        ] {
+            assert_eq!(
+                SourceAddress::parse(value).is_ok(),
+                accepted,
+                "codec: {value}"
+            );
+            assert_eq!(
+                validator.is_valid(&serde_json::json!(value)),
+                accepted,
+                "schema: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn slices_keep_origin_and_state_and_enforce_file_targets() {
+        let source =
+            SourceAddress::parse("rift://source?namespace=local&cached=true&path=src/lib.rs")
+                .expect("cached source");
+        let slice = source
+            .with_range(TextRange { start: 1, end: 5 })
+            .expect("slice");
+        assert_eq!(
+            slice.to_string(),
+            "rift://source?namespace=local&cached=true&path=src/lib.rs#1-5"
+        );
+        assert_eq!(source.range(), None);
+        assert!(source.with_range(TextRange { start: 5, end: 1 }).is_err());
+        let key =
+            SourceAddress::parse("rift://source?namespace=stdlib&runtime=cpython&key=builtins.len")
+                .expect("fileless source");
+        assert!(key.with_range(TextRange { start: 0, end: 1 }).is_err());
+        let span = crate::read::SourceUnitSpan {
+            unit: crate::read::SourceUnitId::project("src/é +&#%2F.rs"),
+            range: TextRange { start: 1, end: 5 },
+        };
+        assert_eq!(
+            span.saved_worktree_address()
+                .expect("saved address")
+                .to_string(),
+            "rift://source?namespace=local&path=src/%C3%A9%20%2B%26%23%252F.rs#1-5"
+        );
+        let released = crate::read::SourceUnitSpan {
+            unit: crate::read::SourceUnitId::parse("rift://source/cargo/demo/~/src/lib.rs")
+                .expect("internal released unit"),
+            range: TextRange { start: 1, end: 5 },
+        };
+        assert!(released.saved_worktree_address().is_err());
+        let invalid = crate::read::SourceUnitSpan {
+            unit: crate::read::SourceUnitId("rift://source/project/src%2Flib.rs".into()),
+            range: TextRange { start: 0, end: 1 },
+        };
+        assert!(invalid.saved_worktree_address().is_err());
+    }
+}

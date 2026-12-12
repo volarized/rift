@@ -388,6 +388,20 @@ fn external_work_limits(input: &ExactPackageInput<'_>) -> (std::cell::Cell<usize
 }
 
 impl PackageAnalyzer {
+    /// Forms a public symbol address from established module and declaration paths.
+    /// Lookup owners remain separate. Python members use NFKC; JSX and TSX keep their
+    /// semantic language. Relative ECMAScript files use extensionless module paths.
+    ///
+    /// # Errors
+    /// Refuses an invalid owner, unresolved file-module language or noncanonical address.
+    pub fn symbol_address(
+        namespace: &SymbolNamespace,
+        language: &Language,
+        path: &rift_protocol::identity::SymbolPath,
+    ) -> Result<rift_protocol::identity::SymbolAddress, RiftError> {
+        module::symbol_address(namespace, language, path)
+    }
+
     /// Analyzes one exact package's selected files.
     ///
     /// Each file retains its original path under the exact package or runtime source

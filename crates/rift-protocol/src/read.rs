@@ -2503,11 +2503,11 @@ pub struct SourceSpan {
     pub range: TextRange,
 }
 
-/// Identity of one physical source unit: its defining package or runtime owner and original
-/// root-relative path, or its source resolver and canonical unit key. Project sources use
+/// Internal lookup identity of one physical source unit: its defining package or runtime owner
+/// and original root-relative path, or its source resolver and canonical unit key. Project sources use
 /// `rift://source/project/src/lib.rs`. The codec validates ownership, UTF-8, relative paths
 /// and canonical percent-encoding before lookup. Content digests remain separate from source
-/// addresses.
+/// addresses. [`SourceAddress`] selects bytes at an explicit source state.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct SourceUnitId(pub String);
@@ -2604,6 +2604,25 @@ pub struct SourceUnitSpan {
     pub unit: SourceUnitId,
     /// Half-open UTF-8 byte range in that unit.
     pub range: TextRange,
+}
+
+impl SourceUnitSpan {
+    /// Addresses these bytes in the served project's saved worktree.
+    /// The source-unit key remains an internal lookup identity; this address selects bytes.
+    ///
+    /// # Errors
+    /// Refuses a non-project unit, a noncanonical unit or an invalid byte range.
+    pub fn saved_worktree_address(&self) -> Result<SourceAddress, rift_error::RiftError> {
+        SourceUnitId::parse(self.unit.as_str())?;
+        let path = self.unit.project_path().ok_or_else(|| {
+            rift_error::errors::core::source_unit_id_invalid_address()
+                .identity("source_unit")
+                .error()
+        })?;
+        SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path))
+            .range(self.range.clone())
+            .build()
+    }
 }
 
 /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
@@ -2969,7 +2988,9 @@ pub struct CoChangeTruncation {
     pub symbols_past_bound: u64,
 }
 
-pub use crate::identity::SymbolFqdn;
+pub use crate::identity::{
+    SourceAddress, SourceNamespace, SourceTarget, SymbolAddress, SymbolFqdn,
+};
 
 /// Where a symbol belongs and how its declaration came to exist. Source location and
 /// generation are separate: generated code can belong to the project or to a dependency.

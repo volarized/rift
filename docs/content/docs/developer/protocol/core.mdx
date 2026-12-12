@@ -114,6 +114,28 @@ a [`symbols`](/docs/mcp#tool-symbols) declaration binding, addressed by `unit` i
 of the `path` a project declaration carries. The logical symbol FQDN remains separate from
 that physical source address.
 
+## Address codecs
+
+`rift-protocol::identity::SourceAddress` selects bytes by namespace, origin selectors, state,
+and a path or fileless key. `SymbolAddress` names a logical symbol by language, module path,
+and optional member path:
+
+| Type | Example |
+| --- | --- |
+| `SourceAddress` | `rift://source?namespace=local&path=src/lib.rs#0-12` |
+| `SymbolAddress` | `rift://symbol/rust/demo#Sender/send` |
+
+Both codecs split fields before decoding values once and refuse noncanonical spelling.
+Source parsing checks selectors, paths and half-open range syntax. File length, symlinks and
+access require the selected file state. An empty module and an empty export remain distinct
+from an absent member fragment.
+
+`PackageAnalyzer::symbol_address` keeps Python name normalization and ECMAScript file-module
+naming in the producer. `SourceUnitSpan::saved_worktree_address` projects a project unit and
+range after the caller selects the saved worktree. Captures and routing retain namespace-scoped
+`SymbolFqdn` and `SourceUnitId` lookup identities. Distinct owners can share one public symbol
+address; the address does not select an owner or candidate.
+
 ## Edge provider
 
 Stored edges retain one row per analysis: `static` for static analysis captured into the

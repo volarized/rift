@@ -1,5 +1,8 @@
 //! Logical Python placement from accepted import roots, preserving original source paths.
 
+mod address;
+pub(super) use address::symbol_address;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound::{Included, Unbounded},
