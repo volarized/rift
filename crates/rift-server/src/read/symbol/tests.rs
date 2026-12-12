@@ -1194,3 +1194,157 @@ fn admitted_occurrences_read_original_records_through_selected_index_candidates(
     ));
     Ok(())
 }
+
+fn assert_original_static_call(
+    service: &ReadService,
+    context: &rift_protocol::context::LocalContext,
+    before: &rift_provider::OccurrenceRead,
+    body: &str,
+) -> TestResult {
+    use rift_protocol::{
+        occurrence::OccurrenceCandidate, read::EdgeProvider, symbol_read::SymbolCandidatesParams,
+    };
+    let target: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/typescript/index#first"}))?;
+    let catalog = service
+        .index
+        .symbol_candidates(&target.fqdn)?
+        .in_local_context(context)
+        .map_err(|error| format!("{error:?}"))?;
+    let members = catalog
+        .selected_contributions(&target)
+        .map_err(|error| format!("{error:?}"))?;
+    let provider = rift_core::ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)?;
+    let revision = service
+        .index
+        .normalized_graph()
+        .publications()
+        .provider(&provider)
+        .ok_or("syntax publication")?
+        .revision();
+    assert!(!before.candidates[0].records.is_empty());
+    for row in &before.candidates[0].records {
+        assert_eq!(
+            row.target.candidate,
+            OccurrenceCandidate::from(members[0].identity())
+        );
+        assert_eq!(row.target.source.as_ref(), Some(&members[0].source().uri));
+        assert_eq!(
+            row.owner.as_ref().map(|owner| &owner.candidate),
+            Some(&OccurrenceCandidate::from(&before.candidates[0].identity))
+        );
+        assert_eq!(row.provider, EdgeProvider::Static);
+        assert_eq!(row.provider_revision, revision.get());
+        assert!(row.producer.is_none());
+        assert!(row.confidence.is_none());
+        let range = row.source.range().ok_or("source range")?;
+        assert!(matches!(
+            &body[usize::try_from(range.start)?..usize::try_from(range.end)?],
+            "first" | "first()"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn normal_static_publication_follows_local_edits_without_graph_reconstruction() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        read::{EdgeKind, EdgeProvider, TraversalDirection},
+        symbol_read::SymbolCandidatesParams,
+    };
+    use std::collections::BTreeSet;
+    let directory = tempfile::tempdir()?;
+    let body = "export function first() {}\nexport function other() {}\nexport function caller() { first(); }\n";
+    std::fs::write(directory.path().join("index.ts"), body)?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let symbol: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+        "fqdn": "rift://symbol/typescript/index#caller",
+        "source": context.source(),
+        "binding": {}
+    }))?;
+    let request = rift_provider::OccurrenceSelection {
+        symbol,
+        direction: TraversalDirection::Out,
+        providers: BTreeSet::from([EdgeProvider::Static]),
+        kinds: BTreeSet::from([EdgeKind::Calls]),
+    };
+    let prepare = || -> TestResult<ReadService> {
+        build(directory.path())?
+            .with_static_call_publication(context.clone())
+            .map_err(|error| format!("{error:?}").into())
+    };
+    let service = prepare()?;
+    let before = service
+        .published_occurrences(&request, true)?
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(before.candidates.len(), 1);
+    assert_eq!(before.candidates[0].portable.len(), 1);
+    assert_original_static_call(&service, &context, &before, body)?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        body.replace("first();", "other();"),
+    )?;
+    let cold_service = prepare()?;
+    let changes = rift_index::PathChanges::between(
+        &service.workspace_digests(),
+        &cold_service.workspace_digests(),
+    );
+    let rebuilt = service.rebuilt(&changes)?;
+    assert!(matches!(
+        rebuilt.published_occurrences(&request, true)?,
+        Err(SymbolUnavailableReason::InsufficientCoverage)
+    ));
+    let after_service = rebuilt
+        .with_static_call_publication(context.clone())
+        .map_err(|error| format!("{error:?}"))?;
+    let after = after_service
+        .published_occurrences(&request, true)?
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(after.candidates[0].portable.len(), 1);
+    let cold = cold_service
+        .published_occurrences(&request, true)?
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(
+        after.candidates[0].portable[0].target,
+        cold.candidates[0].portable[0].target
+    );
+    assert_ne!(
+        before.candidates[0].portable[0].target.candidate,
+        after.candidates[0].portable[0].target.candidate
+    );
+    assert_eq!(
+        service
+            .published_occurrences(&request, true)?
+            .map_err(|error| format!("{error:?}"))?
+            .candidates[0]
+            .records,
+        before.candidates[0].records
+    );
+    std::fs::write(
+        directory.path().join("index.ts"),
+        body.replace("first();", "missing();"),
+    )?;
+    assert!(matches!(
+        prepare()?.published_occurrences(&request, true)?,
+        Err(SymbolUnavailableReason::InsufficientCoverage)
+    ));
+    std::fs::write(
+        directory.path().join("index.ts"),
+        body.replace("first();", ""),
+    )?;
+    let empty = prepare()?
+        .published_occurrences(&request, true)?
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(empty.candidates.len(), 1);
+    assert!(empty.candidates[0].records.is_empty());
+    assert!(empty.candidates[0].portable.is_empty());
+    Ok(())
+}

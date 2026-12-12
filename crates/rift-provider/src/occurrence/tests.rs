@@ -567,3 +567,42 @@ fn direct_and_restored_publications_match_for_agreement_and_disputes() {
         );
     }
 }
+
+#[test]
+fn scoped_kind_coverage_survives_storage_and_never_proves_other_absence() {
+    let publication = OccurrencePublication::new_for_kinds(
+        vec![row(EdgeProvider::Static)],
+        BTreeMap::from([(EdgeProvider::Static, true)]),
+        context(),
+        evidence(),
+        PublicationLimits::default(),
+        BTreeSet::from([EdgeKind::Calls]),
+    )
+    .expect("scoped publication");
+    let encoded = publication.encode().expect("encoded");
+    let restored =
+        OccurrencePublication::decode(&encoded, PublicationLimits::default()).expect("restored");
+    let mut selected = request(TraversalDirection::Out);
+    assert_eq!(
+        restored
+            .read(&catalog(), &context(), &evidence(), &selected)
+            .expect_err("unselected kinds"),
+        SymbolUnavailableReason::InsufficientCoverage
+    );
+    selected.kinds.insert(EdgeKind::Calls);
+    assert_eq!(read(&restored, &selected).candidates[0].portable.len(), 1);
+    selected.kinds.insert(EdgeKind::Reads);
+    assert_eq!(
+        restored
+            .read(&catalog(), &context(), &evidence(), &selected)
+            .expect_err("unsupported kind"),
+        SymbolUnavailableReason::InsufficientCoverage
+    );
+    let mut old = encoded;
+    old[FORMAT.len() - 1] = 1;
+    assert_eq!(
+        OccurrencePublication::decode(&old, PublicationLimits::default())
+            .expect_err("old coverage format"),
+        SymbolUnavailableReason::CorruptPublication
+    );
+}

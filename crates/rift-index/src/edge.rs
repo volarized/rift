@@ -1,5 +1,7 @@
 pub use rift_analysis::{EDGES_MAX, Edge, EdgeStore};
 
+mod occurrences;
+
 impl crate::WorkspaceIndex {
     /// Reads admitted occurrence records through this publication's selected candidate members.
     ///
