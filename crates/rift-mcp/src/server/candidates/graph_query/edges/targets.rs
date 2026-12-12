@@ -9,7 +9,7 @@ use rift_protocol::revision::Revision;
 use rift_search::sparql::RevisionIri;
 use rift_server::{CalleePackage, PackageCallee};
 
-use super::{AdjacencyWalk, claim_request, coverage_failure, exact_request, selected_release};
+use super::{AdjacencyWalk, claim_request, coverage_failure, exact_request};
 
 #[derive(Clone)]
 pub(super) struct NamedTarget {
@@ -113,6 +113,15 @@ impl AdjacencyWalk<'_> {
             &mut self.remaining.requests_max,
         )
         .await?;
+        if !matches!(
+            declarations.publication,
+            rift_protocol::context::PublicationAgreement::Unread
+        ) {
+            self.acquired
+                .publication
+                .observe(declarations.publication.evidence())
+                .map_err(crate::global::publication_failure)?;
+        }
         let dependencies = self.resolved.published.reads.dependency_context();
         let mut named = Vec::with_capacity(callees.len());
         for callee in callees {
@@ -149,15 +158,19 @@ impl AdjacencyWalk<'_> {
                 }
                 claim_request(&mut self.remaining, &mut self.reached)?;
                 let answer = client
-                    .symbol(&exact_request(
+                    .symbol_with_evidence(&exact_request(
                         &declaration.id,
                         &declaration.revision,
                         registry.cloned(),
                     ))
                     .await?;
+                self.acquired
+                    .publication
+                    .observe(answer.evidence.as_ref())
+                    .map_err(crate::global::publication_failure)?;
                 let rift_protocol::symbol_read::ExactSymbolResult::Found {
                     symbol, revision, ..
-                } = answer
+                } = answer.value
                 else {
                     named.push(None);
                     continue;
@@ -327,7 +340,10 @@ fn release_matches(
         CalleePackage::Runtime(runtime) if identity.matches_namespace(&runtime.namespace()?) => {
             Some(runtime.release()?)
         }
-        _ => selected_release(context, &identity.namespace()),
+        _ => context
+            .select_release(&identity.namespace(), None)
+            .ok()
+            .flatten(),
     };
     Ok(observed.as_ref() == Some(revision))
 }

@@ -3251,3 +3251,32 @@ async fn test_served_package_reads_apply_workspace_request_opt_out() -> TestResu
     server_task.await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn an_exact_global_query_refuses_conflicting_release_pins_before_http() -> TestResult {
+    let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
+        fixture.endpoint,
+    );
+    let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
+    let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+    for revision in [
+        "rift://revision/cargo/demo@2.0.0",
+        "rift://revision/cargo/other@1.0.0",
+    ] {
+        let answer = call_retrying_acceptance(&client, tool_request("search", &json!({
+            "language":"sparql",
+            "query": format!("SELECT ?kind {{ ?element a :SyntaxElement; :of <{id}>; :kind ?kind }}"),
+            "revision":revision,
+        }))).await?;
+        assert_eq!(answer["outcome"], "unavailable", "{answer:#}");
+        assert_eq!(answer["reason"], "view_context", "{answer:#}");
+    }
+    assert!(!fixture.requests().await.iter().any(|request| {
+        request.uri.ends_with("/v1/symbols") || request.uri.ends_with("/v1/sources")
+    }));
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}

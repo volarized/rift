@@ -25,7 +25,9 @@ impl GlobalClient {
         &self,
         request: &ExactSymbolsParams,
     ) -> Result<ExactSymbolsResult, RiftError> {
-        self.read_symbols(request, true).await
+        self.read_symbols(request, true)
+            .await
+            .map(|read| read.value)
     }
 
     /// Reads one canonical package or runtime symbol: [`Self::symbols`] for a list of one.
@@ -51,14 +53,52 @@ impl GlobalClient {
         &self,
         request: &ExactSymbolsParams,
     ) -> Result<ExactSymbolsResult, RiftError> {
+        self.read_symbols(request, false)
+            .await
+            .map(|read| read.value)
+    }
+
+    /// Reads a symbol list with operation evidence and available documentation.
+    ///
+    /// # Errors
+    /// Returns the request, response and transport failures of
+    /// [`Self::symbols_with_available_documentation`].
+    ///
+    /// # Cancel safety
+    /// Cancellation drops the request without changing the selected publication.
+    pub async fn symbols_with_evidence(
+        &self,
+        request: &ExactSymbolsParams,
+    ) -> Result<rift_protocol::context::PublicationRead<ExactSymbolsResult>, RiftError> {
         self.read_symbols(request, false).await
+    }
+
+    /// Reads one symbol with the publication evidence returned by its locator operation.
+    ///
+    /// # Errors
+    /// Returns the request, response and transport failures of [`Self::symbol`].
+    ///
+    /// # Cancel safety
+    /// Cancellation drops the request without changing the selected publication.
+    pub async fn symbol_with_evidence(
+        &self,
+        request: &ExactSymbolParams,
+    ) -> Result<rift_protocol::context::PublicationRead<ExactSymbolResult>, RiftError> {
+        let answer = self.read_symbols(&request.clone().into(), true).await?;
+        let value = answer.value.symbols.into_iter().next().ok_or_else(|| {
+            failure::response_invalid("symbols", "symbols", "field failed validation", None)
+        })?;
+        Ok(rift_protocol::context::PublicationRead {
+            value,
+            evidence: answer.evidence,
+        })
     }
 
     async fn read_symbols(
         &self,
         request: &ExactSymbolsParams,
         require_documentation: bool,
-    ) -> Result<ExactSymbolsResult, RiftError> {
+    ) -> Result<rift_protocol::context::PublicationRead<ExactSymbolsResult>, RiftError> {
         rift_tracing::traced!(component = "global", operation = "symbols", async {
             if !self.inner.enabled {
                 return Err(failure::configuration_invalid(
@@ -100,7 +140,11 @@ impl GlobalClient {
                 Ok(raw) => raw,
                 Err(error) => return self.observed(Err(error)).await,
             };
-            let response::Parsed { value, meta } = match response::exact_symbols(raw) {
+            let response::Parsed {
+                value,
+                meta,
+                evidence,
+            } = match response::exact_symbols(raw) {
                 Ok(parsed) => parsed,
                 Err(error) => return self.observed(Err(error)).await,
             };
@@ -123,7 +167,7 @@ impl GlobalClient {
                     )))
                     .await;
             }
-            Ok(value)
+            Ok(rift_protocol::context::PublicationRead { value, evidence })
         })
         .await
     }

@@ -233,6 +233,7 @@ impl RiftMcp {
             namespace: Some(captured.namespace),
             view: captured.view.clone(),
             revision: captured.revision,
+            publication: None,
             inputs: captured.inputs,
         }];
         pools.extend(captured.global);
@@ -265,6 +266,27 @@ impl RiftMcp {
         result.view = Some(view);
         Ok(rift_protocol::search_read::SearchReadResult::Results(
             Box::new(result),
+        ))
+    }
+
+    fn retrieval_publication(
+        &self,
+        result: &rift_protocol::read::SearchResult,
+    ) -> Result<rift_protocol::context::PublicationAgreement, ToolFailure> {
+        let Some(view) = &result.view else {
+            return Ok(rift_protocol::context::PublicationAgreement::Unread);
+        };
+        let Some(saved) = self.candidate_responses.read_used(view.id.as_str(), |row| {
+            serde_json::from_slice::<SavedResponse>(&row.bytes)
+        }) else {
+            return Err(read_failure(crate::global::publication_failure(
+                rift_protocol::context::SelectionUnavailable::InsufficientCoverage,
+            )));
+        };
+        let saved = saved.map_err(transport_failure)?;
+        Ok(saved.response.global.map_or(
+            rift_protocol::context::PublicationAgreement::Unread,
+            |global| rift_protocol::context::PublicationAgreement::Read(global.publication),
         ))
     }
 

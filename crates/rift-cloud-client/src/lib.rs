@@ -617,7 +617,7 @@ impl GlobalClient {
             Ok(raw) => raw,
             Err(error) => return self.observed(Err(error)).await,
         };
-        let response::Parsed { value, meta } = match response::context(raw) {
+        let response::Parsed { value, meta, .. } = match response::context(raw) {
             Ok(parsed) => parsed,
             Err(error) => return self.observed(Err(error)).await,
         };

@@ -196,10 +196,16 @@ impl RiftMcp {
         {
             return Ok(output);
         }
-        let graph = match Box::pin(self.prepare_graph(resolved, &query, limits, deadline)).await? {
-            Ok(graph) => graph,
-            Err(unavailable) => return Ok(Json(QueryReadResult::Unavailable(unavailable).into())),
-        };
+        let requested = params.revision.as_ref();
+        let graph =
+            match Box::pin(self.prepare_graph(resolved, &query, limits, deadline, requested))
+                .await?
+            {
+                Ok(graph) => graph,
+                Err(unavailable) => {
+                    return Ok(Json(QueryReadResult::Unavailable(unavailable).into()));
+                }
+            };
         let views = Arc::clone(&self.local_views);
         let cancellation = QueryCancellation::new();
         let _guard = QueryGuard(cancellation.clone());
@@ -268,6 +274,7 @@ impl RiftMcp {
         query: &GraphQuery,
         limits: GraphLimits,
         deadline: RequestDeadline,
+        requested_revision: Option<&rift_protocol::revision::Revision>,
     ) -> Result<Result<AcquiredGraph, SearchUnavailable>, ToolFailure> {
         if let Some(preparation) = &resolved.published.preparation {
             return Ok(Err(preparation.unavailable()));
@@ -310,7 +317,7 @@ impl RiftMcp {
         };
         let mut exact = match tokio::time::timeout_at(
             deadline.at(),
-            Box::pin(self.acquire_exact_graph(&resolved, query, limits)),
+            Box::pin(self.acquire_exact_graph(&resolved, query, limits, requested_revision)),
         )
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
@@ -339,6 +346,9 @@ impl RiftMcp {
                 SymbolUnavailableReason::InsufficientCoverage,
             )));
         }
+        if let Err(reason) = accept_acquired_publications(&acquired, exact.as_ref(), &retrieved) {
+            return Ok(Err(unavailable(reason.reason())));
+        }
         let reads = Arc::clone(&resolved.published.reads);
         let mut warnings = acquired.take_warnings();
         if local_semantics.is_some() {
@@ -349,13 +359,8 @@ impl RiftMcp {
         if let Some(exact) = &mut exact {
             warnings.extend(exact.take_warnings());
         }
-        extend_warnings(
-            &mut warnings,
-            retrieved
-                .iter()
-                .flat_map(|entry| &entry.result.warnings)
-                .cloned(),
-        );
+        let retrieved_warnings = retrieved.iter().flat_map(|entry| &entry.result.warnings);
+        extend_warnings(&mut warnings, retrieved_warnings.cloned());
         Ok(Ok(AcquiredGraph {
             limits,
             reads,
@@ -385,6 +390,28 @@ impl RiftMcp {
                 Ok(result) => result,
                 Err(reason) => return Ok(Err(reason)),
             };
+            let mut publication = self.retrieval_publication(&result)?;
+            if matches!(
+                publication,
+                rift_protocol::context::PublicationAgreement::Unread
+            ) && !selection.request.scope.is_project()
+                && result.view.is_none()
+                && resolved
+                    .published
+                    .configuration
+                    .global_configuration()
+                    .enabled
+                && !resolved
+                    .published
+                    .reads
+                    .dependency_context()
+                    .entries()
+                    .is_empty()
+            {
+                publication
+                    .observe(None)
+                    .map_err(|reason| read_failure(crate::global::publication_failure(reason)))?;
+            }
             let flows = if let Some(limit) = selection.flow_limit {
                 let ranked = result.as_ref();
                 let ranked_rows = ranked.results.len();
@@ -408,7 +435,11 @@ impl RiftMcp {
             } else {
                 None
             };
-            retrieved.push(AcquiredRetrieval { result, flows });
+            retrieved.push(AcquiredRetrieval {
+                result,
+                flows,
+                publication,
+            });
         }
         acquisition.validate().await.map_err(read_failure)?;
         Ok(Ok(retrieved))
@@ -470,29 +501,30 @@ fn selected_query_revision(
         resolved.published.reads.accept_revision(requested)?;
         return resolved.published.reads.served_revision().map(Some);
     };
-    let selection = query
-        .syntax_element_selection()
-        .map(|selection| selection.symbols)
-        .or_else(|| query.history_selection())
-        .or_else(|| query.symbol_selection());
-    let selected = if let Some(rift_search::sparql::SymbolSelection::Identified(id)) = selection {
-        let id = rift_protocol::identity::SymbolFqdn::parse(id)?;
-        let configuration = resolved.published.configuration.global_configuration();
-        let owner = id.namespace();
-        match &owner {
-            rift_protocol::identity::SymbolNamespace::Package { manager, .. } => {
-                crate::global::workspace_release(
-                    resolved.published.reads.dependency_context(),
-                    &owner,
-                    configuration.registries.for_manager(manager).as_ref(),
-                )
-            }
-            _ => exact::selected_release(resolved.published.reads.dependency_context(), &owner),
-        }
-    } else {
-        None
+    if query.names_local_graph() {
+        return Ok(None);
+    }
+    let Some(id) = exact::selected_symbol(query) else {
+        return Ok(None);
     };
-    Ok((selected.as_ref() == Some(requested)).then(|| requested.clone()))
+    let id = rift_protocol::identity::SymbolFqdn::parse(id)?;
+    let configuration = resolved.published.configuration.global_configuration();
+    let owner = id.namespace();
+    let registry = match &owner {
+        rift_protocol::identity::SymbolNamespace::Package { manager, .. } => {
+            configuration.registries.for_manager(manager)
+        }
+        _ => None,
+    };
+    Ok(resolved
+        .published
+        .reads
+        .dependency_context()
+        .select_release_origin(&owner, registry.as_ref(), Some(requested))
+        .ok()
+        .flatten()
+        .filter(|(revision, _)| revision == requested)
+        .map(|(revision, _)| revision))
 }
 
 fn extend_warnings(target: &mut Vec<ReadWarning>, warnings: impl IntoIterator<Item = ReadWarning>) {
@@ -518,6 +550,32 @@ struct AcquiredGraph {
 struct AcquiredRetrieval {
     result: Box<SearchResult>,
     flows: Option<(usize, edges::AcquiredFlows)>,
+    publication: rift_protocol::context::PublicationAgreement,
+}
+
+fn accept_acquired_publications(
+    acquired: &AcquiredAdjacency,
+    exact: Option<&exact::ExactFacts>,
+    retrieved: &[AcquiredRetrieval],
+) -> Result<(), rift_protocol::context::SelectionUnavailable> {
+    use rift_protocol::context::PublicationAgreement;
+    let mut agreement = PublicationAgreement::default();
+    let observations = std::iter::once(&acquired.publication)
+        .chain(exact.map(|exact| &exact.publication))
+        .chain(retrieved.iter().flat_map(|retrieved| {
+            std::iter::once(&retrieved.publication).chain(
+                retrieved
+                    .flows
+                    .as_ref()
+                    .map(|(_, flows)| &flows.publication),
+            )
+        }));
+    for observation in observations {
+        if !matches!(observation, PublicationAgreement::Unread) {
+            agreement.observe(observation.evidence())?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1264,7 +1322,7 @@ mod tests {
         let epoch = resolved.published.epoch;
         let key = query_key(&query, QueryLanguage::Sparql, &revision, epoch)?;
         let graph = server
-            .prepare_graph(resolved, &query, limits, deadline)
+            .prepare_graph(resolved, &query, limits, deadline, None)
             .await
             .map_err(|failure| format!("{failure:?}"))?
             .map_err(|reason| format!("{reason:?}"))?;
@@ -1677,6 +1735,20 @@ mod tests {
     const VIEW: &str = "7acfa78d70b3a8211b44149026dbab4c5f28bbf93240d7817235d3722481069d";
 
     fn json_response(value: &Value) -> impl axum::response::IntoResponse + use<> {
+        let mut value = value.clone();
+        if (value.get("symbols").is_some()
+            || value.get("results").is_some()
+            || value.get("contents").is_some()
+            || value.get("outcome").is_some())
+            && let Some(fields) = value.as_object_mut()
+        {
+            fields
+                .entry("analyzer_revision")
+                .or_insert(json!("analyzer-v1"));
+            fields
+                .entry("corpus_revision")
+                .or_insert(json!("corpus-v1"));
+        }
         ([("content-type", "application/json")], value.to_string())
     }
 
@@ -2049,12 +2121,12 @@ mod tests {
         let published = Arc::clone(&server.published.read().await.current);
         let identity = rift_protocol::identity::SymbolFqdn::parse(ROOT)?;
         assert!(
-            crate::global::workspace_release(
-                published.reads.dependency_context(),
-                &identity.namespace(),
-                None
-            )
-            .is_some(),
+            published
+                .reads
+                .dependency_context()
+                .select_release(&identity.namespace(), None)
+                .expect("unambiguous release")
+                .is_some(),
             "expected exact release in {:?}",
             published.reads.dependency_context().entries()
         );

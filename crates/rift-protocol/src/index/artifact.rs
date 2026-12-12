@@ -295,6 +295,18 @@ impl PackageArtifact {
         &self.content_digest
     }
 
+    /// Whether the artifact's tags intersect the established environment or importer tags.
+    ///
+    /// An archive without wheel tags imposes no wheel compatibility constraint. An empty
+    /// environment cannot establish compatibility for a tagged wheel.
+    #[must_use]
+    pub fn applicable(&self, compatibility: &[WheelTag]) -> bool {
+        self.tags.is_empty()
+            || compatibility
+                .iter()
+                .any(|tag| self.tags.binary_search(tag).is_ok())
+    }
+
     /// Expanded compatibility tags in deterministic order.
     #[must_use]
     pub fn tags(&self) -> &[WheelTag] {

@@ -466,9 +466,28 @@ fn first_place(declaration: rift_protocol::symbol_read::SymbolContribution) -> P
     (declaration.path, declaration.unit, declaration.line)
 }
 
+/// The locator publication that every attached release section must share.
+#[derive(Clone, Copy)]
+pub(super) struct ReleaseRead<'read> {
+    pub(super) client: &'read GlobalClient,
+    pub(super) deadline: RequestDeadline,
+    pub(super) publication: Option<&'read rift_protocol::context::PublicationEvidence>,
+}
+
+impl ReleaseRead<'_> {
+    fn accept(
+        self,
+        next: Option<&rift_protocol::context::PublicationEvidence>,
+    ) -> Result<(), ToolFailure> {
+        rift_protocol::context::PublicationAgreement::Read(self.publication.cloned())
+            .observe(next)
+            .map_err(crate::global::publication_failure)
+            .map_err(super::read_failure)
+    }
+}
+
 pub(super) async fn release_sections(
-    client: &GlobalClient,
-    deadline: RequestDeadline,
+    read: ReleaseRead<'_>,
     sections: &SymbolSections,
     id: &SymbolFqdn,
     found: &mut FoundSymbol,
@@ -479,21 +498,12 @@ pub(super) async fn release_sections(
     let declarations = &mut found.declarations;
     let sources = async {
         if sections.contains(&SymbolSection::Source) && !declarations.is_empty() {
-            attach_release_sources(
-                client,
-                deadline,
-                id,
-                revision,
-                registry,
-                offset,
-                declarations,
-            )
-            .await;
+            attach_release_sources(read, id, revision, registry, offset, declarations).await;
         }
     };
     let history = async {
         if sections.contains(&SymbolSection::History) {
-            release_history(client, deadline, id, revision, registry).await
+            release_history(read, id, revision, registry).await
         } else {
             None
         }
@@ -506,13 +516,12 @@ pub(super) async fn release_sections(
 /// request order, read from the global API with one request per direction for the whole
 /// list. `None` when neither direction's read answered.
 pub(super) async fn release_symbol_edges(
-    client: &GlobalClient,
-    deadline: RequestDeadline,
+    read: ReleaseRead<'_>,
     ids: &SymbolFqdns,
     revision: &Revision,
     registry: Option<&Registry>,
 ) -> Option<Vec<Vec<SymbolEdge>>> {
-    release_edge_inventories(client, deadline, ids, revision, registry)
+    release_edge_inventories(read, ids, revision, registry)
         .await
         .map(|inventories| {
             inventories
@@ -523,24 +532,14 @@ pub(super) async fn release_symbol_edges(
 }
 
 async fn attach_release_sources(
-    client: &GlobalClient,
-    deadline: RequestDeadline,
+    read: ReleaseRead<'_>,
     id: &SymbolFqdn,
     revision: &Revision,
     registry: Option<&Registry>,
     offset: usize,
     declarations: &mut [SymbolContribution],
 ) {
-    let result = release_sources(
-        client,
-        deadline,
-        id,
-        revision,
-        registry,
-        offset,
-        declarations,
-    )
-    .await;
+    let result = release_sources(read, id, revision, registry, offset, declarations).await;
     if let Err(error) = result {
         section_warning("source", &format!("{error:?}"));
     } else if declarations
@@ -555,8 +554,7 @@ async fn attach_release_sources(
 }
 
 async fn release_sources(
-    client: &GlobalClient,
-    deadline: RequestDeadline,
+    read: ReleaseRead<'_>,
     _id: &SymbolFqdn,
     revision: &Revision,
     registry: Option<&Registry>,
@@ -566,6 +564,9 @@ async fn release_sources(
     use rift_protocol::source_bytes::{
         ReadSourceParams, ReadSourceResult, SourceContent, selected_source_address,
     };
+    let ReleaseRead {
+        client, deadline, ..
+    } = read;
     let mut remaining = SOURCE_READ_BYTES_MAX;
     for declaration in declarations.iter_mut().take(SOURCE_PAGES_MAX) {
         let Some(span) = declaration.binding.span() else {
@@ -578,8 +579,14 @@ async fn release_sources(
         )
         .map_err(crate::server::candidates::read_failure)?;
         let request = ReadSourceParams::bytes(uri);
-        let answer = within_deadline(deadline, "sources", client.read_source(&request)).await?;
-        let ReadSourceResult::Read(read) = answer else {
+        let answer = within_deadline(
+            deadline,
+            "sources",
+            client.read_source_with_evidence(&request),
+        )
+        .await?;
+        read.accept(answer.evidence.as_ref())?;
+        let ReadSourceResult::Read(read) = answer.value else {
             continue;
         };
         if let [SourceContent::Text { text, .. }] = read.contents.as_slice() {
@@ -593,12 +600,14 @@ async fn release_sources(
 }
 
 async fn release_history(
-    client: &GlobalClient,
-    deadline: RequestDeadline,
+    read: ReleaseRead<'_>,
     id: &SymbolFqdn,
     revision: &Revision,
     registry: Option<&Registry>,
 ) -> Option<SymbolHistory> {
+    let ReleaseRead {
+        client, deadline, ..
+    } = read;
     let request = ExactSymbolParams {
         registry: registry.cloned(),
         fqdn: id.clone(),
@@ -610,24 +619,30 @@ async fn release_history(
             documentation: false,
         },
     };
-    match within_deadline(deadline, "symbols", client.symbol(&request)).await {
-        Ok(ExactSymbolResult::Found {
-            history, warnings, ..
-        }) => {
-            crate::output::log_warnings(&warnings);
-            history
-        }
-        Ok(_) => {
-            section_warning(
-                "history",
-                "the selected release did not supply symbol history",
-            );
-            None
-        }
-        Err(error) => {
-            section_warning("history", &format!("{error:?}"));
-            None
-        }
+    let answer =
+        match within_deadline(deadline, "symbols", client.symbol_with_evidence(&request)).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                section_warning("history", &format!("{error:?}"));
+                return None;
+            }
+        };
+    if let Err(error) = read.accept(answer.evidence.as_ref()) {
+        section_warning("history", &format!("{error:?}"));
+        return None;
+    }
+    if let ExactSymbolResult::Found {
+        history, warnings, ..
+    } = answer.value
+    {
+        crate::output::log_warnings(&warnings);
+        history
+    } else {
+        section_warning(
+            "history",
+            "the selected release did not supply symbol history",
+        );
+        None
     }
 }
 
@@ -639,15 +654,13 @@ struct ReleaseAdjacency {
 /// The adjacency of each symbol of `ids`, in request order: one outgoing and one incoming
 /// edge request for the whole list.
 async fn release_edge_inventories(
-    client: &GlobalClient,
-    deadline: RequestDeadline,
+    read: ReleaseRead<'_>,
     ids: &SymbolFqdns,
     revision: &Revision,
     registry: Option<&Registry>,
 ) -> Option<Vec<ReleaseAdjacency>> {
     let outgoing = Box::pin(release_edges(
-        client,
-        deadline,
+        read,
         ids,
         revision,
         registry,
@@ -657,8 +670,7 @@ async fn release_edge_inventories(
     .await;
     let view = outgoing.as_ref().map(|page| page.view.id.clone());
     let incoming = Box::pin(release_edges(
-        client,
-        deadline,
+        read,
         ids,
         revision,
         registry,
@@ -726,8 +738,7 @@ fn released_edges(
 /// and outgoing edges with their totals: one edge read per direction for the symbols of each
 /// release, then one exact read places the listed symbols of that release.
 pub(super) async fn attach_release_symbol_edges<'a>(
-    client: &GlobalClient,
-    deadline: RequestDeadline,
+    read: ReleaseRead<'_>,
     found: impl Iterator<Item = &'a mut FoundSymbol>,
 ) {
     let mut releases: Vec<(Revision, Option<Registry>, Vec<&mut FoundSymbol>)> = Vec::new();
@@ -755,7 +766,7 @@ pub(super) async fn attach_release_symbol_edges<'a>(
             continue;
         };
         let Some(inventories) =
-            release_edge_inventories(client, deadline, &ids, &revision, registry.as_ref()).await
+            release_edge_inventories(read, &ids, &revision, registry.as_ref()).await
         else {
             continue;
         };
@@ -797,7 +808,7 @@ pub(super) async fn attach_release_symbol_edges<'a>(
             .filter_map(|symbol| SymbolFqdn::parse(symbol).ok())
             .filter(|fqdn| matches!(owner, RevisionPoint::Release(namespace, _) if fqdn.namespace() == *namespace))
             .collect();
-        let places = release_places(client, deadline, listed, &revision, registry.as_ref()).await;
+        let places = release_places(read, listed, &revision, registry.as_ref()).await;
         let mut locate = |fqdn: &SymbolFqdn| places.get(fqdn).cloned();
         for (symbol, selected) in members.into_iter().zip(&selections) {
             selected.attach(&mut symbol.declarations, &mut locate);
@@ -808,12 +819,14 @@ pub(super) async fn attach_release_symbol_edges<'a>(
 /// The first declaration of each of `fqdns` at one release, read in requests of at most
 /// [`SYMBOL_FQDNS_MAX`] symbols; a symbol whose read fails has no place.
 async fn release_places(
-    client: &GlobalClient,
-    deadline: RequestDeadline,
+    read: ReleaseRead<'_>,
     fqdns: BTreeSet<SymbolFqdn>,
     revision: &Revision,
     registry: Option<&Registry>,
 ) -> BTreeMap<SymbolFqdn, Place> {
+    let ReleaseRead {
+        client, deadline, ..
+    } = read;
     let mut places = BTreeMap::new();
     let fqdns: Vec<_> = fqdns.into_iter().collect();
     for chunk in fqdns.chunks(SYMBOL_FQDNS_MAX) {
@@ -828,9 +841,13 @@ async fn release_places(
             page: 1,
             max_results: 1,
         };
-        match within_deadline(deadline, "symbols", client.symbols(&request)).await {
+        match within_deadline(deadline, "symbols", client.symbols_with_evidence(&request)).await {
             Ok(answer) => {
-                for (fqdn, exact) in chunk.iter().zip(answer.symbols) {
+                if let Err(error) = read.accept(answer.evidence.as_ref()) {
+                    section_warning("edges", &format!("{error:?}"));
+                    continue;
+                }
+                for (fqdn, exact) in chunk.iter().zip(answer.value.symbols) {
                     if let ExactSymbolResult::Found { declarations, .. } = exact
                         && let Some(declaration) = declarations.into_iter().next()
                     {
@@ -853,17 +870,17 @@ fn released_endpoint(direction: TraversalDirection, record: &EdgeRecord) -> Edge
     (direction, edge.kind.0.as_str(), symbol.as_str())
 }
 
-/// Attaches to each declaration of the selected symbols the release edges with an occurrence in it: one
-/// edge read per direction for the symbols of each release.
 async fn release_edges(
-    client: &GlobalClient,
-    deadline: RequestDeadline,
+    read: ReleaseRead<'_>,
     ids: &SymbolFqdns,
     revision: &Revision,
     registry: Option<&Registry>,
     direction: TraversalDirection,
     view: Option<CapturedViewId>,
 ) -> Option<EdgeSearchPage> {
+    let ReleaseRead {
+        client, deadline, ..
+    } = read;
     let RevisionPoint::Release(owner, version) = revision.point() else {
         return None;
     };
@@ -905,6 +922,18 @@ async fn release_edges(
     };
     match within_deadline(deadline, "edges", client.edge_pages(&request, limits)).await {
         Ok(EdgeSearchResult::Page(page)) => {
+            let evidence = rift_protocol::context::PublicationEvidence::new(
+                &page.analyzer_revision,
+                &page.corpus_revision,
+            );
+            if let Err(error) = evidence
+                .map_err(crate::global::publication_failure)
+                .map_err(super::read_failure)
+                .and_then(|evidence| read.accept(Some(&evidence)))
+            {
+                section_warning("edges", &format!("{error:?}"));
+                return None;
+            }
             crate::output::log_warnings(&page.warnings);
             Some(page)
         }

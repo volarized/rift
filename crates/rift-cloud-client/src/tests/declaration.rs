@@ -262,3 +262,77 @@ async fn test_declaration_responses_carry_a_well_formed_kind_exactly_beside_a_de
         );
     }
 }
+
+#[tokio::test]
+async fn position_misses_retain_the_evidence_of_the_operation_that_read_them() {
+    use rift_protocol::context::{PublicationAgreement, PublicationEvidence, SelectionUnavailable};
+    let mut first = declaration_response_json();
+    first["analyzer_revision"] = json!("analyzer-v1");
+    first["corpus_revision"] = json!("corpus-v1");
+    let (server, client) =
+        operation_client(OperationFixture::SourceDeclarations(first, StatusCode::OK)).await;
+    let first = client
+        .find_declarations_with_evidence(&declaration_request())
+        .await
+        .expect("position read");
+    assert!(matches!(
+        first.value.results[1],
+        DeclarationPositionResult::Missing { .. }
+    ));
+    assert_eq!(
+        first.evidence,
+        Some(PublicationEvidence::new("analyzer-v1", "corpus-v1").expect("first publication"))
+    );
+    let mut agreement = PublicationAgreement::default();
+    agreement
+        .observe(first.evidence.as_ref())
+        .expect("first read");
+    let mut changed = declaration_response_json();
+    changed["analyzer_revision"] = json!("analyzer-v1");
+    changed["corpus_revision"] = json!("corpus-v2");
+    let (_changed_server, changed_client) = operation_client(OperationFixture::SourceDeclarations(
+        changed,
+        StatusCode::OK,
+    ))
+    .await;
+    let changed = changed_client
+        .find_declarations_with_evidence(&declaration_request())
+        .await
+        .expect("changed publication");
+    assert_eq!(
+        agreement.observe(changed.evidence.as_ref()),
+        Err(SelectionUnavailable::Stale)
+    );
+    assert_eq!(
+        server.state.last_path.lock().await.as_deref(),
+        Some("/rift/rest/v1/sources")
+    );
+}
+
+#[tokio::test]
+async fn incomplete_or_invalid_publication_evidence_refuses_before_using_position_results() {
+    for (analyzer, corpus) in [
+        (Some(json!("a")), None),
+        (None, Some(json!("c"))),
+        (Some(json!("")), Some(json!("c"))),
+        (Some(json!(1)), Some(json!("c"))),
+    ] {
+        let mut response = declaration_response_json();
+        if let Some(analyzer) = analyzer {
+            response["analyzer_revision"] = analyzer;
+        }
+        if let Some(corpus) = corpus {
+            response["corpus_revision"] = corpus;
+        }
+        let (_server, client) = operation_client(OperationFixture::SourceDeclarations(
+            response,
+            StatusCode::OK,
+        ))
+        .await;
+        let error = client
+            .find_declarations_with_evidence(&declaration_request())
+            .await
+            .expect_err("evidence refusal");
+        assert_registered_field(&error, "rift.client.response_invalid", "corpus_revision");
+    }
+}

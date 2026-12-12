@@ -45,20 +45,15 @@ impl RiftMcp {
                 request.revision.clone_from(&group.revision);
                 // The history section cannot refuse an already established symbol.
                 request.include.history = false;
-                let read = lists.client.symbols_with_available_documentation(&request);
+                let read = lists.client.symbols_with_evidence(&request);
                 match within_deadline(lists.deadline, "symbols", read).await {
                     Ok(answer) => {
-                        for ((position, id), exact) in group.ids.iter().zip(answer.symbols) {
+                        let read = lists.read(answer.evidence.as_ref());
+                        for ((position, id), exact) in group.ids.iter().zip(answer.value.symbols) {
                             let mut answer = SymbolResult::from_exact(exact, &sections);
                             if let SymbolResult::Found(found) = &mut answer {
-                                Box::pin(projections::release_sections(
-                                    &lists.client,
-                                    lists.deadline,
-                                    &sections,
-                                    id,
-                                    found,
-                                ))
-                                .await;
+                                Box::pin(projections::release_sections(read, &sections, id, found))
+                                    .await;
                             }
                             symbols[*position] = Some(answer);
                         }
@@ -77,12 +72,7 @@ impl RiftMcp {
                                     }
                                     _ => None,
                                 });
-                        Box::pin(projections::attach_release_symbol_edges(
-                            &lists.client,
-                            lists.deadline,
-                            found,
-                        ))
-                        .await;
+                        Box::pin(projections::attach_release_symbol_edges(read, found)).await;
                     }
                     Err(_) if several => {
                         for (position, id) in &group.ids {
@@ -213,7 +203,8 @@ impl RiftMcp {
                 &owner,
                 &mut registry,
                 &mut revision,
-            );
+            )
+            .map_err(read_failure)?;
             match groups
                 .iter_mut()
                 .find(|group| group.registry == registry && group.revision == revision)
@@ -301,7 +292,8 @@ impl RiftMcp {
             &from.namespace(),
             &mut params.registry,
             &mut params.revision,
-        );
+        )
+        .map_err(read_failure)?;
         let client = within_deadline(deadline, "flows", self.global.client(&configuration)).await?;
         let mut flows = within_deadline(deadline, "flows", client.flows(&params)).await?;
         flows.warnings.extend(resolved.context_pending.clone());
@@ -365,6 +357,17 @@ pub(in crate::server) struct ReleaseLists {
 }
 
 impl ReleaseLists {
+    fn read<'read>(
+        &'read self,
+        publication: Option<&'read rift_protocol::context::PublicationEvidence>,
+    ) -> projections::ReleaseRead<'read> {
+        projections::ReleaseRead {
+            client: &self.client,
+            deadline: self.deadline,
+            publication,
+        }
+    }
+
     /// Adds the pending context warning of this list to the entry of each of its symbols,
     /// so no entry names a release selected without the workspace's versions silently.
     pub(in crate::server) fn warn_pending<A: super::ReadAnswer>(&self, entries: &mut [Option<A>]) {
@@ -421,14 +424,19 @@ async fn release_group_edges(
         page: 1,
         max_results: 1,
     };
-    let answer = within_deadline(lists.deadline, "edges", lists.client.symbols(&exact)).await?;
+    let answer = within_deadline(
+        lists.deadline,
+        "edges",
+        lists.client.symbols_with_evidence(&exact),
+    )
+    .await?;
     let mut entries: Vec<Option<SymbolEdges>> = vec![None; group.ids.len()];
     let mut found: Vec<(
         rift_protocol::revision::Revision,
         Option<Registry>,
         Vec<usize>,
     )> = Vec::new();
-    for (index, ((_, id), exact)) in group.ids.iter().zip(answer.symbols).enumerate() {
+    for (index, ((_, id), exact)) in group.ids.iter().zip(answer.value.symbols).enumerate() {
         match exact {
             ExactSymbolResult::Found {
                 revision, symbol, ..
@@ -478,8 +486,7 @@ async fn release_group_edges(
             )
         })?;
         let edges = Box::pin(projections::release_symbol_edges(
-            &lists.client,
-            lists.deadline,
+            lists.read(answer.evidence.as_ref()),
             &ids,
             &revision,
             registry.as_ref(),
@@ -513,15 +520,38 @@ fn select_package_release(
     owner: &rift_protocol::identity::SymbolAddressNamespace,
     registry: &mut Option<rift_protocol::identity::Registry>,
     revision: &mut Option<rift_protocol::revision::Revision>,
-) {
-    if let SymbolNamespace::Package { manager, .. } = owner {
-        if registry.is_none() {
-            *registry = defaults.for_manager(manager);
-        }
-        if revision.is_none() {
-            *revision = crate::global::workspace_release(context, owner, registry.as_ref());
-        }
+) -> Result<(), RiftError> {
+    if let SymbolNamespace::Package { manager, .. } = owner
+        && registry.is_none()
+    {
+        *registry = defaults.for_manager(manager);
     }
+    let selected = context
+        .select_release_origin(owner, registry.as_ref(), revision.as_ref())
+        .map_err(|reason| {
+            if reason == rift_protocol::context::SelectionUnavailable::Conflicting {
+                return errors::server::read_invalid()
+                    .field(if revision.is_some() {
+                        "revision"
+                    } else {
+                        "registry"
+                    })
+                    .violation("the requested selection conflicts with the dependency context")
+                    .error();
+            }
+            errors::server::read_unavailable()
+                .operation("select release")
+                .detail(format!(
+                    "context selection unavailable: {:?}",
+                    reason.reason()
+                ))
+                .error()
+        })?;
+    if let Some((selected, origin)) = selected {
+        *revision = Some(selected);
+        *registry = origin;
+    }
+    Ok(())
 }
 
 impl super::ReadAnswer for FlowsResult {
@@ -600,7 +630,7 @@ mod tests {
                 &package.namespace(),
                 &mut registry,
                 &mut revision,
-            );
+            )?;
             assert_eq!(registry, Some(expected));
             assert!(revision.is_none());
         }

@@ -602,6 +602,7 @@ impl RiftProxy {
                 root: root.to_owned(),
                 view: response.view,
                 revision: response.revision,
+                publication: None,
                 inputs: response.inputs,
             });
             super::encode_bounded(&pools, CANDIDATE_BYTES_MAX)
@@ -996,6 +997,7 @@ mod tests {
                 expires_at: expiry.to_owned(),
             },
             revision: None,
+            publication: None,
             inputs: serde_json::from_value(json!({"precise":[],"broad":[],"warnings":[]}))
                 .expect("empty captured inputs"),
         }

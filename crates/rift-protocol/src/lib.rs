@@ -14,6 +14,7 @@ pub use retained_size::{
     retained_vector_material,
 };
 pub mod configuration;
+pub mod context;
 pub mod contributions_read;
 pub mod dependencies;
 pub mod diagnostic;

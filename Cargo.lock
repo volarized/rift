@@ -4390,6 +4390,7 @@ dependencies = [
 name = "rift-dependency"
 version = "0.0.125"
 dependencies = [
+ "data-encoding",
  "ignore",
  "rift-core",
  "rift-protocol",
