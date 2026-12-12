@@ -1036,3 +1036,128 @@ fn candidates_merge_typescript_namespaces_and_keep_independent_values() -> TestR
     }
     Ok(())
 }
+
+const OCCURRENCE_BODY: &str = "export function open() { open(); }\n";
+
+fn admitted_occurrence_fixture(
+    service: &ReadService,
+) -> TestResult<(
+    rift_provider::OccurrencePublication,
+    rift_provider::OccurrenceSelection,
+    rift_protocol::context::LocalContext,
+    rift_protocol::occurrence::StoredOccurrence,
+    rift_provider::SymbolCandidateIdentity,
+)> {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        occurrence::{OccurrenceCandidate, OccurrenceOwner, OccurrenceTarget, StoredOccurrence},
+        read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, TextRange, TraversalDirection},
+        symbol_read::SymbolCandidatesParams,
+    };
+    use rift_provider::{
+        DirectFactAdapter, OccurrencePublication, OccurrenceSelection, PublicationCoverage,
+        PublicationLimits,
+    };
+    let start = u64::try_from(OCCURRENCE_BODY.find("open();").ok_or("call bytes")?)?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let symbol: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/typescript/index#open"}))?;
+    let catalog = service
+        .index
+        .symbol_candidates(&symbol.fqdn)?
+        .in_local_context(&context)
+        .map_err(|error| format!("{error:?}"))?;
+    let selected = catalog
+        .selected_contributions(&symbol)
+        .map_err(|error| format!("{error:?}"))?;
+    let contribution = selected.first().ok_or("selected candidate")?;
+    let identity = contribution.identity().clone();
+    let record = StoredOccurrence {
+        source: contribution.source().uri.with_range(TextRange {
+            start,
+            end: start + 6,
+        })?,
+        key: "open:25".to_owned(),
+        owner: Some(OccurrenceOwner::from(*contribution)),
+        target: OccurrenceTarget {
+            candidate: OccurrenceCandidate::from(contribution.identity()),
+            source: Some(contribution.source().uri.clone()),
+            scope: None,
+        },
+        kind: ExactKind("calls".to_owned()),
+        kinds: vec![EdgeKind::Calls],
+        provider: EdgeProvider::Static,
+        provider_revision: 7,
+        producer: None,
+        derivation: EdgeDerivation::Resolution,
+        confidence: None,
+    };
+    let adapter = DirectFactAdapter::new(
+        rift_core::ProviderId::new("syntax")?,
+        rift_core::ProviderRevision::new(7)?,
+        PublicationCoverage::Workspace,
+        PublicationLimits::default(),
+    );
+    let publication = adapter
+        .publish_occurrences(
+            vec![record.clone()],
+            std::collections::BTreeMap::from([(EdgeProvider::Static, true)]),
+            context.clone(),
+            service
+                .index
+                .occurrence_evidence()
+                .map_err(|error| format!("{error:?}"))?,
+        )
+        .map_err(|error| format!("{error:?}"))?;
+    let encoded = publication.encode().map_err(|error| format!("{error:?}"))?;
+    let restored = OccurrencePublication::decode(&encoded, PublicationLimits::default())
+        .map_err(|error| format!("{error:?}"))?;
+    let request = OccurrenceSelection {
+        symbol,
+        direction: TraversalDirection::Out,
+        providers: std::collections::BTreeSet::default(),
+        kinds: std::collections::BTreeSet::default(),
+    };
+    Ok((restored, request, context, record, identity))
+}
+
+#[test]
+fn admitted_occurrences_read_original_records_through_selected_index_candidates() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("index.ts"), OCCURRENCE_BODY)?;
+    let service = build(directory.path())?;
+    let (restored, request, context, record, identity) = admitted_occurrence_fixture(&service)?;
+    let answer = service
+        .occurrence_read(&restored, &context, &request, true)?
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(answer.candidates.len(), 1);
+    assert_eq!(answer.candidates[0].identity, identity);
+    assert_eq!(answer.candidates[0].records, [record]);
+    assert_eq!(answer.candidates[0].portable.len(), 1);
+    assert!(matches!(
+        service.occurrence_read(&restored, &context, &request, false)?,
+        Err(SymbolUnavailableReason::IndexPreparing)
+    ));
+    std::fs::write(
+        directory.path().join("index.ts"),
+        OCCURRENCE_BODY.replace("open();", "null();"),
+    )?;
+    let changed = build(directory.path())?;
+    assert!(matches!(
+        changed.occurrence_read(&restored, &context, &request, true)?,
+        Err(SymbolUnavailableReason::InsufficientCoverage)
+    ));
+    assert!(
+        service
+            .occurrence_read(&restored, &context, &request, true)?
+            .is_ok()
+    );
+    Ok(())
+}

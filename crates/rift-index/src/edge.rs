@@ -1,5 +1,49 @@
 pub use rift_analysis::{EDGES_MAX, Edge, EdgeStore};
 
+impl crate::WorkspaceIndex {
+    /// Reads admitted occurrence records through this publication's selected candidate members.
+    ///
+    /// # Errors
+    /// Returns candidate metadata failures; selection and coverage failures remain typed outcomes.
+    pub fn occurrence_read(
+        &self,
+        publication: &rift_provider::OccurrencePublication,
+        context: &rift_protocol::context::LocalContext,
+        request: &rift_provider::OccurrenceSelection,
+    ) -> Result<
+        Result<rift_provider::OccurrenceRead, rift_protocol::symbol_read::SymbolUnavailableReason>,
+        rift_error::RiftError,
+    > {
+        let catalog = self.symbol_candidates(&request.symbol.fqdn)?;
+        let evidence = match self.occurrence_evidence() {
+            Ok(evidence) => evidence,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        Ok(publication.read(&catalog, context, &evidence, request))
+    }
+}
+
+impl crate::WorkspaceIndex {
+    /// Captures analyzer, tree and admitted provider generation for an occurrence publication.
+    ///
+    /// # Errors
+    /// Refuses a revision label beyond the shared publication evidence bound.
+    pub fn occurrence_evidence(
+        &self,
+    ) -> Result<
+        rift_protocol::context::PublicationEvidence,
+        rift_protocol::symbol_read::SymbolUnavailableReason,
+    > {
+        let corpus = format!(
+            "{}:{}",
+            self.tree_revision(),
+            self.normalized_graph().index_revision().get()
+        );
+        rift_protocol::context::PublicationEvidence::new(&rift_analysis::analyzer_digest(), &corpus)
+            .map_err(|_| rift_protocol::symbol_read::SymbolUnavailableReason::InsufficientCoverage)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::EdgeStore;
