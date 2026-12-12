@@ -82,6 +82,22 @@ def write_client(destination: Path) -> None:
         + "pub type RegistryFilter = rift_protocol::identity::RegistryFilter;"
         + source[end:]
     )
+    # oas3-gen 0.28 emits String for enum items in arrays. Keep the
+    # source request's typed enum in the generated client as the contract declares.
+    source_include = document["components"]["schemas"]["ReadSourceParams"][
+        "properties"
+    ]["include"]["anyOf"]
+    array = next(branch for branch in source_include if branch.get("type") == "array")
+    items = array["items"]
+    if items.get("type") != "string" or not items.get("enum"):
+        fail("source include must retain its shared enum items")
+    field = "pub include: Option<Vec<String>>,"
+    if source.count(field) != 1:
+        fail("generated source include must have one enum array field")
+    source = source.replace(
+        field, "pub include: Option<Vec<rift_protocol::source_bytes::SourceInclude>>,"
+    )
+
     destination.write_text(
         source.replace(f"//! Source: {source_contract}", f"//! Source: {OPENAPI}")
         .replace(

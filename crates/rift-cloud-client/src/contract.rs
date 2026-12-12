@@ -788,25 +788,71 @@ fn component_schemas(document: &Value) -> Result<&serde_json::Map<String, Value>
         .ok_or_else(|| "components/schemas must be an object".to_owned())
 }
 
-/// Refuses a component schema whose optional property accepts `null`.
-///
-/// The service omits an absent optional field, as the MCP surface does, so an optional
-/// property's `null` arm advertises a value no answer carries. The rule is the one
-/// `rift_protocol::schema::strip_optional_null_arms` applies to the served MCP schemas: a
-/// schema that stripping changes still holds such an arm.
+/// Refuses an optional response property accepting `null`, across all content types.
+/// Request schemas retain the values callers can send. Response schemas omit absent fields.
 fn validate_optional_properties_omit_null(document: &Value) -> Result<(), String> {
-    for (name, schema) in component_schemas(document)? {
-        let Some(schema) = schema.as_object() else {
+    let mut pending = response_schemas(document);
+    let mut seen = BTreeSet::new();
+    while let Some((name, value)) = pending.pop() {
+        pending.extend(
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|child| (name, child)),
+        );
+        let Some(schema) = value.as_object() else {
             continue;
         };
-        let mut stripped = schema.clone();
-        rift_protocol::schema::strip_optional_null_arms(&mut stripped);
-        if &stripped != schema {
-            return Err(format!(
-                "schema `{name}` accepts `null` on an optional property; the service omits an \
-                 absent field, so the property states its value type alone"
-            ));
+        validate_response_properties(name, schema)?;
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+            && seen.insert(reference)
+        {
+            let target = reference
+                .strip_prefix('#')
+                .and_then(|path| document.pointer(path))
+                .ok_or_else(|| format!("response schema `{reference}` cannot resolve"))?;
+            pending.push((reference.rsplit('/').next().unwrap_or(reference), target));
         }
+        pending.extend(
+            schema
+                .iter()
+                .filter(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "examples" | "example" | "default" | "const" | "enum"
+                    )
+                })
+                .map(|(_, child)| (name, child)),
+        );
+    }
+    Ok(())
+}
+
+fn response_schemas(document: &Value) -> Vec<(&str, &Value)> {
+    document["paths"]
+        .as_object()
+        .into_iter()
+        .flat_map(|paths| paths.values())
+        .filter_map(Value::as_object)
+        .flat_map(|operations| operations.values())
+        .filter_map(|operation| operation["responses"].as_object())
+        .flat_map(|responses| responses.values())
+        .map(|response| ("response", response))
+        .collect()
+}
+
+fn validate_response_properties(
+    name: &str,
+    schema: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    let mut stripped = schema.clone();
+    rift_protocol::schema::strip_optional_null_arms(&mut stripped);
+    if &stripped != schema {
+        return Err(format!(
+            "schema `{name}` accepts `null` on an optional property; the service omits an \
+             absent field, so the property states its value type alone"
+        ));
     }
     Ok(())
 }
@@ -842,8 +888,8 @@ fn validate_patterns(document: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Compares each shared schema with its Rust model's, in the form the MCP surface serves:
-/// with the `null` arm stripped from every optional property.
+/// Compares each shared schema with its Rust model, retaining source input null arms
+/// and omitting absent response fields.
 fn validate_shared_schemas(document: &Value) -> Result<(), String> {
     let components = component_schemas(document)?;
     for (name, expected) in shared_schemas() {
@@ -865,6 +911,9 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let mut settings = SchemaSettings::draft2020_12();
     settings.definitions_path = "/components/schemas".into();
     settings.meta_schema = None;
+    // Source inputs retain null as an accepted omission; response schemas strip it.
+    let mut source_input = settings.clone().into_generator();
+    let _ = source_input.subschema_for::<rift_protocol::source_bytes::ReadSourceParams>();
     let mut generator = settings.into_generator();
     let _ = generator.subschema_for::<PackageContextEntry>();
     let _ = generator.subschema_for::<PackageIdentity>();
@@ -878,7 +927,6 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<rift_protocol::read::SearchTraversal>();
     let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolsParams>();
     let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolsResult>();
-    let _ = generator.subschema_for::<rift_protocol::source_bytes::ReadSourceParams>();
     let _ = generator.subschema_for::<rift_protocol::source_bytes::ReadSourceResult>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsParams>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsResult>();
@@ -902,6 +950,15 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
             }
             (name, schema)
         })
+        .chain(
+            source_input
+                .take_definitions(true)
+                .into_iter()
+                .map(|(name, mut schema)| {
+                    normalize_shared_string_enum(&mut schema);
+                    (name, schema)
+                }),
+        )
         .collect()
 }
 

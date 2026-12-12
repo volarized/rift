@@ -1841,9 +1841,7 @@ mod source_example_tests {
             if name == "source" {
                 let request = crate::generated::ReadSourceParams {
                     uri: value["uri"].as_str().expect("source URI").to_owned(),
-                    include: Some(
-                        serde_json::from_value(value["include"].clone()).expect("source include"),
-                    ),
+                    include: Some(vec![rift_protocol::source_bytes::SourceInclude::Syntax]),
                 };
                 validator::Validate::validate(&request).expect("valid generated source request");
                 assert_eq!(

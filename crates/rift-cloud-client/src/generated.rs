@@ -3354,53 +3354,6 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
         }
     }
 }
-/// Reads one file or byte range in its selected state.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
-#[serde(deny_unknown_fields)]
-pub struct ReadSourceParams {
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    #[validate(length(max = 8_192u64))]
-    pub uri: String,
-    /// Metadata to return with the bytes.
-    pub include: Option<Vec<String>>,
-}
-/// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-pub type SourceAddress = String;
-/// Optional metadata returned with source bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
-pub enum SourceInclude {
-    /// Syntax elements entirely within the requested range.
-    #[serde(rename = "syntax")]
-    #[default]
-    Syntax,
-}
-impl core::fmt::Display for SourceInclude {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Syntax => write!(f, "syntax"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for SourceInclude {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "syntax" => Ok(SourceInclude::Syntax),
-            _ => Err(serde::de::Error::unknown_variant(&s, &["syntax"])),
-        }
-    }
-}
 /// A source read or a typed refusal of the selected state.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
@@ -3439,6 +3392,8 @@ pub enum SourceContent {
     /// Source bytes that do not form UTF-8.
     Address2(SourceContentSourceAddress2),
 }
+/// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+pub type SourceAddress = String;
 /// One grammar element in the selected file. Offsets refer to the full file.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -3977,6 +3932,24 @@ impl SearchUnavailable {
             ..Default::default()
         })
     }
+}
+/// Reads one file or byte range in its selected state.
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields)]
+pub struct ReadSourceParams {
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
+    pub uri: String,
+    /// Metadata to return with the bytes.
+    pub include: Option<Vec<rift_protocol::source_bytes::SourceInclude>>,
 }
 /// One condition the caller must account for.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]

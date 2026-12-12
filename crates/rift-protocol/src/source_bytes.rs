@@ -26,7 +26,12 @@ pub struct ReadSourceParams {
     /// Address selecting the file state and optional byte range.
     pub uri: SourceAddress,
     /// Metadata to return with the bytes.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::mcp_projection::deserialize_set",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    #[schemars(schema_with = "crate::mcp_projection::optional_set_schema::<SourceInclude>")]
     pub include: BTreeSet<SourceInclude>,
 }
 

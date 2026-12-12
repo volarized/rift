@@ -76,6 +76,38 @@ async fn source_read_sends_only_the_selected_address_and_requested_syntax() {
 }
 
 #[tokio::test]
+async fn omitted_null_and_empty_source_include_read_bytes_without_syntax() {
+    for value in [
+        json!({"uri":URI}),
+        json!({"uri":URI,"include":null}),
+        json!({"uri":URI,"include":[]}),
+    ] {
+        let mut response = source_response_json();
+        response
+            .as_object_mut()
+            .expect("source response")
+            .remove("syntax");
+        let (server, client) =
+            operation_client(OperationFixture::Sources(response.clone(), StatusCode::OK)).await;
+        let request: ReadSourceParams =
+            serde_json::from_value(value).expect("optional source include");
+        let answer = client
+            .read_source(&request)
+            .await
+            .expect("source bytes without syntax");
+        assert_eq!(
+            serde_json::to_value(answer).expect("source result"),
+            response
+        );
+        let log = server.state.request_log.lock().await;
+        let sent: Value = serde_json::from_slice(&log.last().expect("source request").body)
+            .expect("request JSON");
+        let expected = json!({"uri":URI});
+        assert_eq!(sent, expected);
+    }
+}
+
+#[tokio::test]
 async fn source_requests_outside_the_served_form_refuse_before_any_request() {
     let (server, client) = operation_client(OperationFixture::Sources(
         source_response_json(),
