@@ -188,7 +188,7 @@ impl SelectedSide {
                     self.files
                         .get(path.as_str())
                         .map(|file| Ok(file.clone()))
-                        .or_else(|| selected.entry(path).transpose())
+                        .or_else(|| comparison_entry(selected, path).transpose())
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             git_index(
@@ -302,6 +302,15 @@ fn saved_identities(
             .index()
             .text_files()
             .map(|file| file.path().clone())
+            .chain(
+                current
+                    .index()
+                    .warnings()
+                    .iter()
+                    .map(|warning| warning.path().clone()),
+            )
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .collect::<Vec<_>>()
     } else {
         policy.visible_paths()?
@@ -540,6 +549,16 @@ struct Coverage {
 impl Coverage {
     fn complete(&self) -> bool {
         !self.unknown && self.paths.is_empty()
+    }
+}
+
+fn comparison_entry(
+    selected: &GitSourceSelection,
+    path: &str,
+) -> Result<Option<rift_history::TreeFile>, RiftError> {
+    match selected.entry(path) {
+        Err(error) if error.slug() == errors::server::read_source_unavailable::SLUG => Ok(None),
+        entry => entry,
     }
 }
 
@@ -897,7 +916,7 @@ pub(crate) fn committed_changes(
         let selected = repository.select_source(GitSourceState::Commit(revision.clone()), None)?;
         let files = paths
             .iter()
-            .filter_map(|path| selected.entry(path).transpose())
+            .filter_map(|path| comparison_entry(&selected, path).transpose())
             .map(|file| file.map(|file| (file.path().to_owned(), file)))
             .collect::<Result<BTreeMap<_, _>, _>>()?;
         Ok(SelectedSide {

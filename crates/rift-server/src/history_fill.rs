@@ -497,6 +497,12 @@ impl HistoryAnalysis {
             },
             self.tree_entries_max,
         )?;
+        if changed.is_truncated() {
+            return errors::history::tree_too_large()
+                .limit("revision_tree_entries_max")
+                .entries_max(self.tree_entries_max)
+                .fail();
+        }
         let limits = self
             .limits
             .with_revision_tree_entries(self.tree_entries_max)?;
@@ -506,14 +512,7 @@ impl HistoryAnalysis {
             limits,
             (&self.visibility, &self.inclusion, &self.languages),
             &self.cache,
-        )
-        .or_else(|error| {
-            if error.slug() == errors::history::tree_too_large::SLUG {
-                Ok((Vec::new(), false, 0))
-            } else {
-                Err(error)
-            }
-        })?;
+        )?;
         if cancelled() {
             return Ok(None);
         }
@@ -522,7 +521,7 @@ impl HistoryAnalysis {
             .iter()
             .map(|file| file.path().to_owned())
             .collect();
-        record.complete = complete && !changed.is_truncated();
+        record.complete = complete;
         record.contributions = contributions;
         Ok(Some(AnalyzedCommit {
             record,

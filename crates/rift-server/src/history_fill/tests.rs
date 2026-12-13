@@ -624,17 +624,23 @@ fn a_commit_changing_a_lockfile_writes_no_row_for_it() -> TestResult {
 }
 
 #[test]
-fn a_commit_changing_more_paths_than_the_bound_is_incomplete() -> TestResult {
+fn a_commit_changing_more_paths_than_the_bound_is_refused() -> TestResult {
     let directory = three_commits()?;
-    rift_history::fixture::commit_wide_folder(
-        directory.path(),
-        rift_history::REVISION_TREE_ENTRIES_MAX + 1,
-        "refs/heads/main",
+    rift_history::fixture::commit_wide_folder(directory.path(), 3, "refs/heads/main");
+    let analysis = analysis(directory.path(), &everything(1))?.with_collection_bounds(2, 1)?;
+    let plan = analysis.plan(&HashMap::new())?;
+    let error = analysis
+        .analyze(&plan.pending()[0], &|| false)
+        .expect_err("three changed paths exceed the configured two-path bound");
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::history::tree_too_large::SLUG
     );
-    let record = head_record(&analysis(directory.path(), &everything(1))?)?;
-    assert!(!record.boundary);
-    assert!(!record.complete);
-    assert!(record.contributions.is_empty());
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| key == "entries_max" && value == "2")
+    );
     Ok(())
 }
 

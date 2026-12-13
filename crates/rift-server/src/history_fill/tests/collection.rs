@@ -55,10 +55,20 @@ fn test_history_configuration_and_environment_apply_collection_bounds() -> TestR
     let root = directory.path();
     let document = "[providers.history]\ntree_entries = 2\nrelease_tags = 2\n";
     let configured = configured_history(document, &ConfigurationEnvironment::default())?;
-    let record = head_record(&analysis(root, &configured)?)?;
-    assert!(!record.boundary);
-    assert!(!record.complete);
-    assert!(record.contributions.is_empty());
+    let bounded = analysis(root, &configured)?;
+    let plan = bounded.plan(&HashMap::new())?;
+    let error = bounded
+        .analyze(&plan.pending()[0], &|| false)
+        .expect_err("configured path bound refuses the collection before comparison");
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::history::tree_too_large::SLUG
+    );
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| key == "entries_max" && value == "2")
+    );
 
     let environment = ConfigurationEnvironment::from_variables([
         ("RIFT_PROVIDERS_HISTORY_TREE_ENTRIES", "4"),
