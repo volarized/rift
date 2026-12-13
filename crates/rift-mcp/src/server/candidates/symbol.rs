@@ -207,8 +207,9 @@ fn source_revision(
         .transpose()
 }
 
-/// The revision this snapshot serves and the local source context of its candidate reads.
-fn local_scope(
+/// The revision this snapshot serves and the local source context of its candidate reads,
+/// with the resolver observations of its dependency context.
+pub(crate) fn local_scope(
     reads: &rift_server::ReadService,
 ) -> Result<
     (
@@ -218,7 +219,7 @@ fn local_scope(
     RiftError,
 > {
     use rift_protocol::{
-        context::{LocalContext, ResolverInputs},
+        context::LocalContext,
         identity::{SourceAddress, SourceNamespace, SourceTarget},
         revision::RevisionPoint,
     };
@@ -232,7 +233,12 @@ fn local_scope(
     if let RevisionPoint::Commit(commit) = served.point() {
         address = address.selector("revision", commit);
     }
-    let context = LocalContext::capture(address.build()?, ResolverInputs::default())
+    let inputs = reads
+        .dependency_context()
+        .resolver_inputs()
+        .cloned()
+        .unwrap_or_default();
+    let context = LocalContext::capture(address.build()?, inputs)
         .map_err(crate::global::publication_failure)?;
     Ok((served, context))
 }

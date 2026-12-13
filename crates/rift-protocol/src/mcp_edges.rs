@@ -224,9 +224,14 @@ impl SymbolEdgesResult {
         }
     }
 
-    /// Checks the selected address, binding and candidate page.
+    /// Checks the selected address, binding, sources and exact candidate page, and that every
+    /// edge leaves a selected contribution or reaches the address in a requested direction.
     #[must_use]
-    pub fn is_valid_for_request(&self, request: &SymbolCandidatesParams) -> bool {
+    pub fn is_valid_for_request(
+        &self,
+        request: &SymbolCandidatesParams,
+        directions: &[TraversalDirection],
+    ) -> bool {
         match self {
             Self::Unavailable { fqdn, .. } => fqdn == &request.fqdn,
             Self::Candidates {
@@ -235,10 +240,7 @@ impl SymbolEdgesResult {
                 pagination,
             } => {
                 fqdn == &request.fqdn
-                    && pagination
-                        == &Pagination::new(request.page, request.max_results, pagination.total)
-                    && u64::try_from(candidates.len())
-                        .is_ok_and(|count| count <= request.max_results)
+                    && request.accepts_page(pagination, candidates.len())
                     && candidates.iter().all(|candidate| {
                         request.binding.as_ref().is_none_or(|binding| {
                             candidate
@@ -247,13 +249,41 @@ impl SymbolEdgesResult {
                                 .unwrap_or(&SymbolBinding::default())
                                 == binding
                         }) && !candidate.sources.is_empty()
-                            && candidate.edges.len() <= CANDIDATE_EDGES_MAX
                             && candidate
-                                .edges
+                                .sources
                                 .iter()
-                                .all(|edge| edge.kind.is_valid() && !edge.entries.is_empty())
+                                .all(|source| request.accepts_retained_source(source))
+                            && candidate.edges.len() <= CANDIDATE_EDGES_MAX
+                            && candidate.edges.iter().all(|edge| {
+                                edge.kind.is_valid()
+                                    && !edge.entries.is_empty()
+                                    && directions.iter().any(|direction| {
+                                        edge.leaves_or_reaches(
+                                            *direction,
+                                            &request.fqdn,
+                                            &candidate.sources,
+                                        )
+                                    })
+                            })
                     })
             }
+        }
+    }
+}
+
+impl CandidateEdge {
+    /// Whether this edge leaves one of `sources` (outgoing) or reaches `fqdn` (incoming).
+    fn leaves_or_reaches(
+        &self,
+        direction: TraversalDirection,
+        fqdn: &SymbolAddress,
+        sources: &[SourceAddress],
+    ) -> bool {
+        match direction {
+            TraversalDirection::Out => sources
+                .iter()
+                .any(|source| SymbolCandidatesParams::accepts_selected_source(source, &self.from)),
+            TraversalDirection::In => &self.to == fqdn && self.from_symbol.is_some(),
         }
     }
 }
@@ -285,7 +315,9 @@ impl EdgesResult {
                 .symbols
                 .iter()
                 .zip(&request.fqdn)
-                .all(|(answer, fqdn)| answer.is_valid_for_request(&request.candidate(fqdn)))
+                .all(|(answer, fqdn)| {
+                    answer.is_valid_for_request(&request.candidate(fqdn), &request.directions())
+                })
     }
 }
 
@@ -335,7 +367,58 @@ mod tests {
             }]}],
             "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
         }))?;
-        assert!(!empty.is_valid_for_request(&request.candidate(&request.fqdn.as_slice()[0])));
+        assert!(!empty.is_valid_for_request(
+            &request.candidate(&request.fqdn.as_slice()[0]),
+            &request.directions()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn validation_matches_selected_sources_page_and_direction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let answer = |edge: serde_json::Value, total: u64| {
+            serde_json::from_value::<SymbolEdgesResult>(json!({
+                "fqdn": ID,
+                "candidates": [{
+                    "sources": ["rift://source?namespace=local&path=parser.ts#0-48"],
+                    "edges": [edge]
+                }],
+                "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": total}
+            }))
+        };
+        let outgoing = json!({
+            "from": "rift://source?namespace=local&path=parser.ts#0-48",
+            "to": "rift://symbol/typescript/app/lexer#next",
+            "kind": "calls", "kinds": ["calls"],
+            "entries": [{"range": {"start": 30, "end": 36}, "derivation": "resolution"}]
+        });
+        let request: EdgesParams = serde_json::from_value(json!({"fqdn": ID, "direction": "out"}))?;
+        let candidate = request.candidate(&request.fqdn.as_slice()[0]);
+        let out = [TraversalDirection::Out];
+        let incoming = [TraversalDirection::In];
+        assert!(answer(outgoing.clone(), 1)?.is_valid_for_request(&candidate, &out));
+        assert!(!answer(outgoing.clone(), 1)?.is_valid_for_request(&candidate, &incoming));
+        assert!(!answer(outgoing.clone(), 2)?.is_valid_for_request(&candidate, &out));
+        let empty_page: SymbolEdgesResult = serde_json::from_value(json!({
+            "fqdn": ID, "candidates": [],
+            "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
+        }))?;
+        assert!(!empty_page.is_valid_for_request(&candidate, &out));
+        let other_file: EdgesParams = serde_json::from_value(json!({
+            "fqdn": ID, "source": "rift://source?namespace=local&path=other.ts"
+        }))?;
+        let other_file = other_file.candidate(&other_file.fqdn.as_slice()[0]);
+        assert!(!answer(outgoing, 1)?.is_valid_for_request(&other_file, &out));
+        let reaching = json!({
+            "from": "rift://source?namespace=local&path=main.ts#0-20",
+            "from_symbol": "rift://symbol/typescript/app#main",
+            "to": ID,
+            "kind": "calls", "kinds": ["calls"],
+            "entries": [{"range": {"start": 5, "end": 10}, "derivation": "resolution"}]
+        });
+        assert!(answer(reaching.clone(), 1)?.is_valid_for_request(&candidate, &incoming));
+        assert!(!answer(reaching, 1)?.is_valid_for_request(&candidate, &out));
         Ok(())
     }
 }

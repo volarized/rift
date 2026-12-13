@@ -3805,6 +3805,26 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
                 }],
                 pagination: Pagination::new(1, 10, 1),
             },
+            serde_json::from_value(serde_json::json!({
+                "fqdn": "rift://symbol/rust/app/c#C",
+                "candidates": [{"sources": [target], "edges": [{
+                    "from": from,
+                    "from_symbol": id,
+                    "from_binding": {"cfg": "unix"},
+                    "to": "rift://symbol/rust/app/c#C",
+                    "kind": "calls", "kinds": ["calls"],
+                    "entries": [
+                        {"range": {"start": 20, "end": 23}, "derivation": "resolution",
+                         "target_source": target, "target_binding": {"range": {"start": 4, "end": 9}}},
+                        {"range": {"start": 20, "end": 23}, "derivation": "heuristic",
+                         "confidence": 0.5, "target_source": target,
+                         "target_binding": {"facts": {"cfg": "unix"}, "range": {"start": 11, "end": 19}},
+                         "producer": {"name": "demo-indexer", "revision": "0.6.1"}}
+                    ]
+                }]}],
+                "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
+            }))
+            .expect("incoming edges"),
             SymbolEdgesResult::Candidates {
                 fqdn: address(lonely),
                 candidates: vec![CandidateEdges {
@@ -3836,7 +3856,7 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
     assert_eq!(
         text,
         format!(
-            "{id}\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target}\n\n{lonely}\ncandidate:\n{from}\n\n{unread}\nunavailable | NoResultsFound\n"
+            "{id}\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target} | resolution\n\nrift://symbol/rust/app/c#C\ncandidate:\n{target}\ncalls | {id} | cfg: unix | rift://symbol/rust/app/c#C\n20-23 | {target} | resolution | scope 4-9\n20-23 | {target} | heuristic | confidence 0.5 | scope 11-19 | cfg: unix | demo-indexer 0.6.1\n\n{lonely}\ncandidate:\n{from}\n\n{unread}\nunavailable | NoResultsFound\n"
         )
     );
 }

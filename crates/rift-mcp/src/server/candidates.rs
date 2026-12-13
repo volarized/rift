@@ -4,7 +4,7 @@ pub(crate) use graph_query::{
     QueryPageOptions, query_page,
     retrieval::{bound_combined_rows, collect_retrieval, retrieval_coverage_for},
 };
-mod symbol;
+pub(crate) mod symbol;
 
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;

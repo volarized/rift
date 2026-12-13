@@ -53,7 +53,10 @@ impl ReadService {
         context: &LocalContext,
     ) -> Result<SymbolEdgesResult, RiftError> {
         let unavailable = |reason| Ok(SymbolEdgesResult::unavailable(request, reason));
-        let publication = match self.index.static_call_publication(context, &request.fqdn) {
+        let publication = match self
+            .index
+            .static_call_publication(context, request, directions)
+        {
             Ok(publication) => publication,
             Err(reason) => return unavailable(reason),
         };

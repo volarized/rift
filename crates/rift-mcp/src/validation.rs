@@ -12271,6 +12271,12 @@ pub(crate) mod tests {
             &twin.engine_inventory,
             &known.engine_inventory
         ));
+        // Occurrence reads capture the new resolver observations, so a publication accepted
+        // under the previous context no longer matches.
+        let (_, before) = crate::server::candidates::symbol::local_scope(&known.reads)?;
+        let (_, after) = crate::server::candidates::symbol::local_scope(&twin.reads)?;
+        assert!(before.inputs().inputs().next().is_some());
+        assert_ne!(before.inputs(), after.inputs());
         Ok(())
     }
 

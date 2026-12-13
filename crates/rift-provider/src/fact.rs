@@ -253,7 +253,7 @@ impl DirectFactAdapter {
     ) -> Result<crate::OccurrencePublication, rift_protocol::symbol_read::SymbolUnavailableReason>
     {
         if self.coverage != PublicationCoverage::Workspace {
-            return Err(rift_protocol::symbol_read::SymbolUnavailableReason::InsufficientCoverage);
+            return Err(rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound);
         }
         if rows
             .iter()
