@@ -1,10 +1,8 @@
 use super::*;
 use crate::{PackageImportRootOrigin, PackageSource};
 use rift_core::{ContributionOrigin, ProjectPath, SourcePath, SourceResolverId, SourceUnitId};
-use rift_protocol::identity::SourceDigest;
 use rift_protocol::read::{SourceKind, SourceLocation};
 use rift_syntax::{PythonSyntaxProvider, SyntaxProvider, SyntaxSource};
-use sha2::{Digest as _, Sha256};
 
 fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolFqdn> {
     let path = ProjectPath::new("main.py").expect("selected source");
@@ -18,15 +16,12 @@ fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolF
     .expect("captured unit");
     let origin = ContributionOrigin::new(Some(SourceLocation::External {}), SourceKind::Authored)
         .expect("captured origin");
-    let digest =
-        SourceDigest::parse(&data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes())))
-            .expect("complete digest");
     let source =
         PackageSource::new(&path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()));
     let source = if captured {
         source
-            .with_captured_source_unit(&unit, &origin, &original, &digest)
-            .expect("checked immutable bytes")
+            .with_captured_source_unit(&unit, &origin, &original)
+            .expect("captured source")
     } else {
         source
     };
