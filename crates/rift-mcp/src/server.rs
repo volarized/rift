@@ -1180,35 +1180,15 @@ type HistoryRows = (
     RepositoryRead,
 );
 
-/// The ranking one search request merges, and what the search index's own state adds to
-/// that answer's warnings.
-///
-/// The search store is read under the tree revision the request captured. A store that
-/// does not hold that tree because the lexical lane is still committing it, or missed a
-/// commit, contributes no ranking and says so in a warning naming the revision; a store
-/// that has moved past the captured tree contributes no ranking and no warning, because
-/// the request recaptures the newer publication instead. A store that will not answer at
-/// all until an operator acts carries the same warning with that reason.
+/// The store ranking one search request merges, with warnings for configured bounds.
+/// A store holding another tree asks the request to capture a matched publication.
 #[derive(Debug, Default)]
 struct SearchRanking {
     answer: StoreAnswer,
     warnings: Vec<ReadWarning>,
-    lexical_commit_pending: bool,
 }
 
 impl SearchRanking {
-    /// No store ranking, for the reason `detail` states. The identifier ranking answers
-    /// alone, under the shares `weights` carries.
-    fn unavailable(detail: &str, weights: RankingWeights) -> Self {
-        Self {
-            answer: StoreAnswer::without_store(weights),
-            warnings: vec![ReadWarning::LexicalRankingUnavailable {
-                detail: detail.to_owned(),
-            }],
-            lexical_commit_pending: false,
-        }
-    }
-
     /// No store ranking and no reason to report: the request never consulted the store.
     fn without_store(weights: RankingWeights) -> Self {
         Self::unranked(StoreAnswer::without_store(weights))
@@ -1219,28 +1199,17 @@ impl SearchRanking {
         Self {
             answer,
             warnings: Vec::new(),
-            lexical_commit_pending: false,
         }
     }
 }
 
-/// What one revision-qualified store answer means for the request that captured
-/// `tree_revision`, given where that revision stands with the lexical lane.
-///
-/// Nothing means the store has moved past the captured tree to a newer publication, which
-/// asks the request to capture the publication the store already answers for. A store
-/// that does not hold the captured tree while the lane is still committing it, or after
-/// the lane missed a commit, ranks nothing and says which, naming the revision. A ranking
-/// the lexical store cut at its bound carries that cut as a warning, since hits past the
-/// bound never reach a page.
+/// A matched store ranks one captured tree; any other stamp asks for another capture.
 fn ranking_of(
     searched: RevisionScoped<PhasedRanking>,
-    tree_revision: &str,
-    commit_state: LexicalCommitState,
     weights: RankingWeights,
 ) -> Option<SearchRanking> {
-    match (searched, commit_state) {
-        (RevisionScoped::Matched(phased), _) => {
+    match searched {
+        RevisionScoped::Matched(phased) => {
             let warnings = phased
                 .lexical_truncated_at
                 .map(lexical_truncated)
@@ -1254,43 +1223,9 @@ fn ranking_of(
                     None => answer,
                 },
                 warnings,
-                lexical_commit_pending: false,
             })
         }
-        (_, LexicalCommitState::Committing) => Some(SearchRanking {
-            lexical_commit_pending: true,
-            ..SearchRanking::unavailable(
-                &format!(
-                    "the lexical index is still committing tree revision {tree_revision}, so the \
-                     answer was ranked by identifier matching alone; resend the request once the \
-                     commit lands"
-                ),
-                weights,
-            )
-        }),
-        (_, LexicalCommitState::Owed { cause }) => Some(SearchRanking::unavailable(
-            &bounded_detail(
-                format!(
-                    "the lexical index missed a commit and compares every file with the \
-                     digests it recorded under the next publication, so the answer for tree \
-                     revision {tree_revision} was ranked by identifier matching alone: {cause}"
-                ),
-                WARNING_DETAIL_BYTES_MAX,
-            ),
-            weights,
-        )),
-        (RevisionScoped::OtherRevision(_), LexicalCommitState::Settled) => None,
-        (RevisionScoped::NoRevision, LexicalCommitState::Settled) => {
-            Some(SearchRanking::unavailable(
-                &format!(
-                    "the lexical index holds no indexed tree and no commit is under way for \
-                     tree revision {tree_revision}, so the answer was ranked by identifier \
-                     matching alone; rift server logs names what the lexical lane did, and a \
-                     restart retries it"
-                ),
-                weights,
-            ))
-        }
+        _ => None,
     }
 }
 
@@ -1505,8 +1440,7 @@ impl RequestDeadline {
 #[derive(Debug)]
 enum StoreReadFailure {
     /// The workspace database handed the read no pooled connection within
-    /// `[search] busy_timeout`, so the store answered nothing and the request
-    /// ranks without it.
+    /// `[search] busy_timeout`, so the request waits for the store within its read deadline.
     ConnectionUnavailable,
     /// The store refused, and the request refuses with it.
     Refused(ToolFailure),
@@ -1521,19 +1455,13 @@ impl From<RiftError> for StoreReadFailure {
                 component = "search",
                 operation = "search.store",
                 %error,
-                "the full-text store got no pooled connection; the answer ranks without it"
+                "the full-text store got no pooled connection"
             );
             return Self::ConnectionUnavailable;
         }
         Self::Refused(error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 }
-
-/// The `lexical_ranking_unavailable` detail for a store read that got no
-/// pooled connection.
-const STORE_CONNECTION_UNAVAILABLE: &str = "the workspace search database handed this request no connection: every one of its \
-     `[search] pool_slots` stayed in use past `[search] busy_timeout`, so the answer was \
-     ranked by identifier matching alone; a resent request reads the store again";
 
 /// The warning a lexical ranking cut at `matches_max` carries: hits past that bound never
 /// reach a page, so the caller narrows `query` rather than paging on.
@@ -2185,11 +2113,11 @@ impl RiftMcp {
         let preparation = current.preparation.as_ref();
         let observed = self.validation.observed_epoch();
         let failed = failure.is_some_and(|(epoch, _)| epoch == observed);
-        let committing = matches!(
+        let committing = !matches!(
             self.lexical
                 .commit_report(current.reads.tree_revision())
                 .state,
-            LexicalCommitState::Committing
+            LexicalCommitState::Settled
         );
         let rebuilding = !failed && current.epoch != observed;
         let live = preparation.filter(|_| !failed).map(|preparation| {
@@ -2339,7 +2267,6 @@ impl RiftMcp {
     async fn graph_search(
         &self,
         params: SearchParams,
-        require_ready_ranking: bool,
     ) -> Result<
         (
             rift_protocol::search_read::SearchReadResult,
@@ -2349,27 +2276,14 @@ impl RiftMcp {
     > {
         use rift_protocol::search_read::SearchReadResult;
 
-        if let Some(captured) = self.captured_query(&params, require_ready_ranking).await? {
+        if let Some(captured) = self.captured_query(&params).await? {
             let publication = match &captured {
                 SearchReadResult::Results(page) => self.retrieval_publication(page)?,
                 SearchReadResult::Unavailable(_) => PublicationAgreement::Unread,
             };
             return Ok((captured, publication));
         }
-        let current = params.view.is_none() && params.revision.is_none();
-        let (Json(page), lexical_commit_pending, publication) = self.search_result(params).await?;
-        if require_ready_ranking && current && lexical_commit_pending {
-            return Ok((
-                SearchReadResult::Unavailable(
-                    rift_protocol::search_read::SearchUnavailable::Unavailable {
-                        reason: rift_protocol::symbol_read::SymbolUnavailableReason::IndexPreparing,
-                        view: page.view,
-                        warnings: page.warnings,
-                    },
-                ),
-                publication,
-            ));
-        }
+        let (Json(page), publication) = self.search_result(params).await?;
         Ok((SearchReadResult::Results(Box::new(page)), publication))
     }
 
@@ -2391,7 +2305,7 @@ impl RiftMcp {
                 }
             };
         let current = params.view.is_none() && params.revision.is_none();
-        match self.graph_search(params, false).await {
+        match self.graph_search(params).await {
             Ok((answer, publication)) => {
                 use rift_protocol::search_read::SearchReadResult;
                 let coverage = match &answer {
@@ -2414,18 +2328,18 @@ impl RiftMcp {
     async fn search_result(
         &self,
         params: SearchParams,
-    ) -> Result<(Json<SearchResult>, bool, PublicationAgreement), ToolFailure> {
+    ) -> Result<(Json<SearchResult>, PublicationAgreement), ToolFailure> {
         if params.target == rift_protocol::read::SearchParamsTarget::Commit {
             return self
                 .commit_search(params)
                 .await
-                .map(|answer| (answer, false, PublicationAgreement::Unread));
+                .map(|answer| (answer, PublicationAgreement::Unread));
         }
         if let Some(change) = params.change.clone() {
             return self
                 .change_search(params, change)
                 .await
-                .map(|answer| (answer, false, PublicationAgreement::Unread));
+                .map(|answer| (answer, PublicationAgreement::Unread));
         }
         let Some(git) = params.revision.as_ref().and_then(Revision::git_revision) else {
             return rift_tracing::traced!(
@@ -2441,7 +2355,7 @@ impl RiftMcp {
             reads.search(&params, &StoreAnswer::identifier_only())
         })
         .await
-        .map(|answer| (answer, false, PublicationAgreement::Unread))
+        .map(|answer| (answer, PublicationAgreement::Unread))
     }
 
     /// Answers a commit search from the history store the server opened, behind the
@@ -2540,21 +2454,13 @@ impl RiftMcp {
     /// from `[server] readiness_timeout`. Recapturing a publication does not grant a new
     /// budget.
     ///
-    /// A request whose attempts or whose deadline are spent answers from the publication
-    /// it holds, with the ranked tier reported unavailable. Capturing the publication the
-    /// store holds is what the attempts already try and cannot reach while rebuilds keep
-    /// landing: the lexical lane stamps the store as each candidate publishes,
-    /// `published_workspace` resolves the publication separately, and under back-to-back
-    /// rebuilds the second trails the first every time the pair is read. `ReadService::search` answers identifier
-    /// matching from the publication itself, so an answer without a ranking is still one
-    /// snapshot's own rows; the ranked lane contributes the ordering alone, and its
-    /// absence is what the warning states.
+    /// A request that cannot capture a matched store waits until its read deadline and
+    /// fails through the shared readiness path with indexing progress.
     async fn current_tree_search(
         &self,
         params: SearchParams,
-    ) -> Result<(Json<SearchResult>, bool, PublicationAgreement), ToolFailure> {
+    ) -> Result<(Json<SearchResult>, PublicationAgreement), ToolFailure> {
         let (resolved, ranking, references, deadline) = self.current_search_inputs(&params).await?;
-        let lexical_commit_pending = ranking.lexical_commit_pending;
         self.route_current_tree_search(
             resolved,
             params,
@@ -2564,7 +2470,6 @@ impl RiftMcp {
             deadline,
         )
         .await
-        .map(|(answer, publication)| (answer, lexical_commit_pending, publication))
     }
 
     async fn current_search_inputs(
@@ -2592,7 +2497,7 @@ impl RiftMcp {
             ranking = self.ranking(params, &resolved.published).await?;
         }
         let requested = params;
-        let (resolved, ranking, mut references) = tokio::time::timeout_at(
+        let outcome = tokio::time::timeout_at(
             deadline.at(),
             Box::pin(rift_tracing::traced!(
                 component = "search",
@@ -2604,26 +2509,21 @@ impl RiftMcp {
                 }
             )),
         )
-        .await
-        .map_err(|_| {
-            errors::server::read_unavailable()
-                .operation("engine references")
-                .detail("request deadline exceeded")
-                .mcp()
-                .tool_failure(wire::ErrorPhase::Read)
-        })??;
+        .await;
+        let Ok(outcome) = outcome else {
+            return Err(self
+                .readiness_failure(wire::ErrorPhase::Read, deadline)
+                .await);
+        };
+        let (resolved, ranking, mut references) = outcome?;
         let callee_warnings = self
             .name_package_callees(&resolved, &mut references, deadline)
             .await;
-        let mut ranking = ranking.unwrap_or_else(|| {
-            SearchRanking::unavailable(
-                "the lexical index is stamped for a publication newer than the one this \
-                 request captured, and the workspace kept publishing across the bounded \
-                 attempts, so the answer was ranked by identifier matching alone; resend \
-                 the request once the rebuilds settle",
-                self.ranking_weights,
-            )
-        });
+        let Some(mut ranking) = ranking else {
+            return Err(self
+                .readiness_failure(wire::ErrorPhase::Read, deadline)
+                .await);
+        };
         ranking.warnings.extend(callee_warnings);
         Ok((resolved, ranking, references, deadline))
     }
@@ -3021,14 +2921,9 @@ impl RiftMcp {
     /// Runs the search index for one request against `published` - the exact snapshot the
     /// caller also runs `ReadService::search` against, never a separately resolved one.
     ///
-    /// Returns nothing when the store has moved past `published`'s tree to a newer
-    /// publication, which asks the caller to capture the publication the store already
-    /// answers for. Every other outcome ranks: an index the lexical lane is still
-    /// committing this tree into, and one that missed a commit warn
-    /// `lexical_ranking_unavailable` and leave identifier search to answer alone. A
-    /// query-term limit the index refuses surfaces as this request's own `limit_exceeded`
-    /// error, never a silent degrade. A `global` scope never consults the index: the ranked
-    /// lane serves the project alone, so nothing about it rides that answer.
+    /// Returns nothing when the store does not hold the captured tree or cannot supply a
+    /// connection. The caller waits within the same request deadline. A global scope reads
+    /// no project store, and a refused query remains the request's own error.
     async fn ranking(
         &self,
         params: &SearchParams,
@@ -3089,12 +2984,7 @@ impl RiftMcp {
         .await;
         let (searched, commit) = match stored {
             Ok(stored) => stored,
-            Err(StoreReadFailure::ConnectionUnavailable) => {
-                return Ok(Some(SearchRanking::unavailable(
-                    STORE_CONNECTION_UNAVAILABLE,
-                    self.ranking_weights,
-                )));
-            }
+            Err(StoreReadFailure::ConnectionUnavailable) => return Ok(None),
             Err(StoreReadFailure::Refused(refusal)) => return refusal.fail(),
         };
         // A matched store ranks whatever the lane holds; any other answer ranks nothing
@@ -3102,12 +2992,7 @@ impl RiftMcp {
         if !matches!(searched, RevisionScoped::Matched(_)) {
             commit.record_unranked(tree_revision);
         }
-        Ok(ranking_of(
-            searched,
-            tree_revision,
-            commit.state,
-            self.ranking_weights,
-        ))
+        Ok(ranking_of(searched, self.ranking_weights))
     }
 
     async fn repository_read(
@@ -3671,7 +3556,7 @@ impl RiftMcp {
         Ok(resolved)
     }
 
-    /// The current publication once the initial preparation is over: while a preparation is
+    /// The current publication once the initial preparation and lexical commit are over: while a preparation is
     /// the publication, waits for each next one instead of reconciling it with the tree. The
     /// caller bounds the wait with the request deadline.
     async fn prepared_workspace(
@@ -3682,18 +3567,52 @@ impl RiftMcp {
         let mut freshness = FreshnessWait::within(deadline);
         loop {
             let changed = self.validation.changed.notified();
+            let landed = self.lexical.landed();
             tokio::pin!(changed);
             changed.as_mut().enable();
             if !self.preparation_runs().await {
                 match self.reconcile_workspace(phase, &mut freshness).await {
                     Ok(resolved) if resolved.published.preparation.is_none() => {
-                        return Ok(resolved);
+                        let revision = resolved.published.reads.tree_revision();
+                        if self.lexical.commit_report(revision).state == LexicalCommitState::Settled
+                        {
+                            let ready = loop {
+                                let ready = match self.repository_read(&resolved.published).await {
+                                    Ok(Some(_generation)) => Ok(true),
+                                    Ok(None) => self
+                                        .search_index
+                                        .tree_revision()
+                                        .await
+                                        .map(|stored| stored.as_deref() == Some(revision)),
+                                    Err(error) => Err(error),
+                                };
+                                if let Err(error) = &ready
+                                    && is_connection_unavailable(error)
+                                {
+                                    continue;
+                                }
+                                break ready;
+                            };
+                            match ready {
+                                Ok(true) => return Ok(resolved),
+                                Err(error) => rift_tracing::warn!(
+                                    component = "search",
+                                    operation = "index.readiness",
+                                    %error,
+                                    "the lexical store did not report its published tree"
+                                ),
+                                Ok(false) => {}
+                            }
+                        }
                     }
                     Ok(_) => {}
                     Err(failure) => return Err(failure),
                 }
             }
-            changed.await;
+            tokio::select! {
+                () = changed => {},
+                () = landed => {},
+            }
         }
     }
 
@@ -3722,25 +3641,32 @@ impl RiftMcp {
         phase: wire::ErrorPhase,
         deadline: RequestDeadline,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
-        let Ok(result) =
-            tokio::time::timeout_at(deadline.at(), self.prepared_workspace(phase, deadline)).await
-        else {
-            let detail = self.readiness_stall(deadline.waited()).await;
-            rift_tracing::warn!(
-                component = "index",
-                operation = "index.readiness",
-                detail = detail.as_str(),
-                "a request spent its whole readiness budget"
-            );
-            rift_tracing::publish_in_flight("readiness_timeout");
-            return errors::server::read_unavailable()
-                .operation("current workspace read")
-                .detail(detail)
-                .mcp()
-                .tool_failure(phase)
-                .fail();
-        };
-        result
+        match tokio::time::timeout_at(deadline.at(), self.prepared_workspace(phase, deadline)).await
+        {
+            Ok(result) => result,
+            Err(_elapsed) => Err(self.readiness_failure(phase, deadline).await),
+        }
+    }
+
+    async fn readiness_failure(
+        &self,
+        phase: wire::ErrorPhase,
+        deadline: RequestDeadline,
+    ) -> ToolFailure {
+        tokio::time::sleep_until(deadline.at()).await;
+        let detail = self.readiness_stall(deadline.waited()).await;
+        rift_tracing::warn!(
+            component = "index",
+            operation = "index.readiness",
+            detail = detail.as_str(),
+            "a request spent its whole readiness budget"
+        );
+        rift_tracing::publish_in_flight("readiness_timeout");
+        errors::server::read_unavailable()
+            .operation("current workspace read")
+            .detail(detail)
+            .mcp()
+            .tool_failure(phase)
     }
 
     /// What the elapsed wait was waiting for, in the words an operator can act
@@ -3752,12 +3678,12 @@ impl RiftMcp {
     /// records that go with them.
     async fn readiness_stall(&self, timeout: Duration) -> String {
         let waited_ms = timeout.as_millis();
-        if self.preparation_runs().await {
-            let status = self.index_status().await;
+        let status = self.index_status().await;
+        let progress = status.progress_text(|count| count.to_string());
+        if status.indexing {
             return format!(
                 "the index is still {progress} after {waited_ms}ms; resend the request once \
-                 indexing finishes",
-                progress = status.progress_text(|count| count.to_string())
+                 indexing finishes"
             );
         }
         let observed = self.validation.observed_epoch();
@@ -3768,12 +3694,12 @@ impl RiftMcp {
         };
         if published == observed {
             return format!(
-                "the index settled at epoch {published}, but workspace validation did not finish \
+                "{progress}; the index settled at epoch {published}, but workspace validation did not finish \
                  within {waited_ms}ms; read rift server logs for capture and rebuild records"
             );
         }
         format!(
-            "the index is {behind} filesystem events behind the tree after {waited_ms}ms \
+            "{progress}; the index is {behind} filesystem events behind the tree after {waited_ms}ms \
              (published epoch {published}, observed epoch {observed}); read rift server logs for \
              what the index lane did",
             behind = observed.saturating_sub(published)
@@ -6392,7 +6318,7 @@ done
             &self,
             params: Parameters<SearchParams>,
         ) -> Result<super::Json<SearchResult>, super::ToolFailure> {
-            let (answer, _) = self.graph_search(params.0, false).await?;
+            let (answer, _) = self.graph_search(params.0).await?;
             match answer {
                 rift_protocol::search_read::SearchReadResult::Results(answer) => {
                     Ok(super::Json(*answer))
@@ -7901,21 +7827,10 @@ done
         Ok(())
     }
 
-    /// `build` returns before the lexical lane's first transaction ends and before the
-    /// population lane runs the run's first pass.
-    ///
-    /// Awaiting either inside `build` held the first answer on a real workspace: the
-    /// population pass for around fifteen seconds, and a whole lexical replace of every
-    /// unit for longer than the freshness deadline. The caller sees the fix directly: the
-    /// first search a freshly built server answers is answered, ranked by the store when
-    /// its transaction has landed and by identifier matching with the warning naming the
-    /// revision when it has not, and a later search is ranked by the store.
-    ///
-    /// `max_chunk` at its enforced minimum against a megabyte of text is what puts a
-    /// thousand lexical units in that transaction, so it is real work next to the one
-    /// in-process call that follows `build`.
+    /// Building the server starts lexical publication; the first search waits for the
+    /// committed rows before answering a prose query.
     #[tokio::test]
-    async fn build_answers_before_the_store_holds_its_tree() -> TestResult {
+    async fn the_first_search_waits_for_the_store_started_by_build() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         fs::write(
@@ -7926,39 +7841,9 @@ done
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
 
-        let revision = server
-            .published
-            .read()
-            .await
-            .current
-            .reads
-            .tree_revision()
-            .to_owned();
         let first = run_search(&server, "legacy sensor").await?;
-        if store_ranked(&first) {
-            let first = serde_json::to_value(&first)?;
-            assert!(
-                hit_paths(&first).contains(&"guide.txt"),
-                "the store-ranked first answer hits the text file: {first:#}"
-            );
-        } else {
-            assert!(
-                first.results.is_empty(),
-                "identifier matching has no declaration for the prose query: {first:#?}"
-            );
-            let detail = first
-                .warnings
-                .iter()
-                .find_map(|warning| match warning {
-                    ReadWarning::LexicalRankingUnavailable { detail } => Some(detail.clone()),
-                    _ => None,
-                })
-                .ok_or("an unranked first answer names the commit that has not landed")?;
-            assert!(
-                detail.contains(&format!("still committing tree revision {revision}")),
-                "{detail}"
-            );
-        }
+        assert!(store_ranked(&first));
+        assert!(hit_paths(&serde_json::to_value(&first)?).contains(&"guide.txt"));
         let ranked = search_after_population(&server, "legacy sensor").await?;
         assert!(
             !ranked.results.is_empty(),
@@ -11284,73 +11169,60 @@ done
         Ok((server, double, database))
     }
 
-    /// A search whose store read meets a pool with no free connection answers from its
-    /// other rankers, warning that the full-text ranking was unavailable and naming the
-    /// slot wait, instead of refusing the whole request.
+    /// A read that cannot acquire the store within its deadline reports indexing progress;
+    /// the next read uses the store after the connection is released.
     #[tokio::test]
-    async fn a_search_that_gets_no_pooled_connection_ranks_without_the_store() -> TestResult {
+    async fn a_search_with_no_pooled_connection_fails_at_its_read_deadline() -> TestResult {
         let directory = tempfile::tempdir()?;
-        let (server, _double, database) = server_over_one_slot(directory.path()).await?;
+        let (server, double, database) = server_over_one_slot(directory.path()).await?;
+        double.release_one();
+        search_after_population(&server, "beacon").await?;
         let held = database.hold_connection().await?;
-
-        let answer = tokio::time::timeout(UNWAITED_READ_MAX, run_search(&server, "beacon"))
+        let params = serde_json::from_value(json!({"query": "beacon"}))?;
+        let failure = super::LIST_DEADLINE
+            .scope(
+                RequestDeadline::starting(Duration::from_millis(100)),
+                server.answered_search(Parameters(params)),
+            )
             .await
-            .map_err(|_elapsed| "the search waited past its bound for the held connection")?
-            .map_err(|refusal| format!("the search must answer without the store: {refusal:?}"))?;
+            .err()
+            .ok_or("the held connection outlasts the read deadline")?;
+        let super::ToolFailure::Registered(failure, _) = failure else {
+            return Err("a store deadline returns a registered failure".into());
+        };
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        assert!(failure.to_string().contains("indexing"), "{failure:?}");
         drop(held);
-
-        assert!(
-            answer
-                .results
-                .iter()
-                .any(|hit| format!("{hit:?}").contains("beacon")),
-            "identifier matching answers while the store is out of reach: {:?}",
-            answer.results
-        );
-        let detail = answer
-            .warnings
-            .iter()
-            .find_map(|warning| match warning {
-                ReadWarning::LexicalRankingUnavailable { detail } => Some(detail.clone()),
-                _ => None,
-            })
-            .ok_or("the answer warns that the full-text ranking was unavailable")?;
-        assert!(detail.contains("pool_slots"), "{detail}");
-        assert!(detail.contains("busy_timeout"), "{detail}");
+        let answer = run_search(&server, "beacon").await?;
+        assert!(!answer.results.is_empty());
+        assert!(store_ranked(&answer));
         Ok(())
     }
 
-    /// A `pattern` search whose trigram read meets a pool with no free connection answers
-    /// from every held file instead of refusing the request.
+    /// A pattern read waits for a pooled connection and answers from the published rows.
     #[tokio::test]
-    async fn a_pattern_search_with_no_pooled_connection_verifies_every_held_file() -> TestResult {
+    async fn a_pattern_search_waits_for_its_pooled_connection() -> TestResult {
         let directory = tempfile::tempdir()?;
-        let (server, _double, database) = server_over_one_slot(directory.path()).await?;
-        let params: SearchParams =
-            serde_json::from_value(json!({"pattern": r"fn bea\w+\(", "target": "file"}))?;
+        let (server, double, database) = server_over_one_slot(directory.path()).await?;
+        double.release_one();
+        search_after_population(&server, "beacon").await?;
+        let params = serde_json::from_value(json!({"pattern": r"fn bea\w+\(", "target": "file"}))?;
         let held = database.hold_connection().await?;
-
-        let answer = tokio::time::timeout(
-            UNWAITED_READ_MAX,
-            server.answered_search(Parameters(params)),
-        )
-        .await
-        .map_err(|_elapsed| "the pattern search waited past its bound for the held connection")?
-        .map_err(|refusal| {
-            format!("the pattern search must answer without the store: {refusal:?}")
-        })?
-        .0;
+        let mut read = Box::pin(server.answered_search(Parameters(params)));
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(read.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::select! {
+            _answer = &mut read => return Err("the held connection must keep the read waiting".into()),
+            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
         drop(held);
-
+        let answer = read.await?.0;
         assert_eq!(
             pattern_hits(&answer),
-            vec![(Some("lib.rs".to_owned()), Some((4, 14)))],
-            "every held file is verified while the store is out of reach"
-        );
-        assert!(
-            answer.warnings.is_empty(),
-            "a complete answer warns nothing: {:?}",
-            answer.warnings
+            vec![(Some("lib.rs".to_owned()), Some((4, 14)))]
         );
         Ok(())
     }
@@ -11529,9 +11401,7 @@ done
         Arc::clone(&server.published.read().await.current)
     }
 
-    /// A `pattern` request answers from every held file while the store has not committed
-    /// the captured tree, with nothing about the store to warn, then reads the trigram
-    /// index once the commit lands; both answers carry the same verified hit.
+    /// A pattern read waits for the captured tree's lexical commit before selecting rows.
     #[tokio::test(start_paused = true)]
     async fn a_pattern_search_reads_the_trigram_candidates_of_the_captured_tree() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -11553,11 +11423,15 @@ done
         };
         let expected = [(Some("lib.rs".to_owned()), Some(1), Some((4, 14)))];
 
-        let before = server.answered_search(Parameters(params.clone())).await?.0;
-        assert_eq!(located(&before), expected);
-        assert!(before.warnings.is_empty(), "{:?}", before.warnings);
-
+        let mut read = Box::pin(server.answered_search(Parameters(params.clone())));
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(read.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
         double.release_one();
+        let answer = read.await?.0;
+        assert_eq!(located(&answer), expected);
         search_after_population(&server, "beacon").await?;
         let candidates = trigram_candidates_after_population(&server, &params).await?;
         assert_eq!(
@@ -11766,57 +11640,63 @@ done
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_search_answers_by_identifier_before_the_lexical_commit_lands() -> TestResult {
+    #[tokio::test]
+    async fn a_repository_generation_satisfies_the_readiness_gate() -> TestResult {
         let directory = tempfile::tempdir()?;
-        let (server, double) =
-            server_over_gated_store(directory.path(), "[server]\nreadiness_timeout = \"30s\"\n")
-                .await?;
-        let revision = current_publication(&server)
-            .await
-            .reads
-            .tree_revision()
-            .to_owned();
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        rift_history::fixture::commit_all(root, "seed");
+        super::hermetic_workspace(root, "")?;
+        let server = RiftMcp::build_settled(root, WorkspaceIndexLimits::default()).await?;
+        let answer = run_search(&server, "beacon").await?;
+        assert!(!answer.results.is_empty());
+        let published = current_publication(&server).await;
+        assert!(server.repository_read(&published).await?.is_some());
+        Ok(())
+    }
 
-        let answer = tokio::time::timeout(UNWAITED_READ_MAX, run_search(&server, "beacon"))
-            .await
-            .map_err(|_| "the identifier answer waits behind the held lexical write")??;
-        assert!(
-            !answer.results.is_empty(),
-            "identifier matching answers while the commit is held"
-        );
-        let detail = answer
-            .warnings
-            .iter()
-            .find_map(|warning| match warning {
-                ReadWarning::LexicalRankingUnavailable { detail } => Some(detail.clone()),
-                _ => None,
-            })
-            .ok_or("the identifier answer names the held lexical commit")?;
-        assert!(
-            detail.contains(&format!("still committing tree revision {revision}")),
-            "{detail}"
-        );
-
-        let params = serde_json::from_value(json!({"query": "beacon", "scope": "local"}))?;
-        let (pending, _) = server.graph_search(params, true).await?;
-        assert!(matches!(
-            pending,
-            rift_protocol::search_read::SearchReadResult::Unavailable(
-                rift_protocol::search_read::SearchUnavailable::Unavailable {
-                    reason: rift_protocol::symbol_read::SymbolUnavailableReason::IndexPreparing,
-                    ..
-                }
-            )
-        ));
-
+    #[tokio::test(start_paused = true)]
+    async fn a_search_waits_until_the_lexical_commit_lands() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (server, double) = server_over_gated_store(directory.path(), "").await?;
+        let mut read = Box::pin(run_search(&server, "beacon"));
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(read.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
         double.release_one();
-        let ranked = search_after_population(&server, "beacon").await?;
+        let answer = read.await?;
         assert!(
-            store_ranked(&ranked) && ranked.warnings.is_empty(),
-            "a landed commit clears the warning: {:?}",
-            ranked.warnings
+            store_ranked(&answer),
+            "the published store ranks the answer"
         );
+        assert!(!answer.results.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_search_deadline_reports_the_held_lexical_commit() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (server, _double) =
+            server_over_gated_store(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")
+                .await?;
+        let progress = server
+            .index_status()
+            .await
+            .progress_text(|count| count.to_string());
+        let params = serde_json::from_value(json!({"query": "beacon"}))?;
+        let failure = server
+            .answered_search(Parameters(params))
+            .await
+            .err()
+            .ok_or("the commit stays held")?;
+        let super::ToolFailure::Registered(failure, _) = failure else {
+            return Err("a held lexical commit returns a registered failure".into());
+        };
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        assert!(failure.to_string().contains(&progress), "{failure:?}");
         Ok(())
     }
 
@@ -13318,23 +13198,12 @@ done
         }
     }
 
-    /// The one `lexical_ranking_unavailable` detail a ranking carries, or nothing when it
-    /// carries none.
-    fn unavailable_detail(ranking: &super::SearchRanking) -> Option<&str> {
-        ranking.warnings.iter().find_map(|warning| match warning {
-            ReadWarning::LexicalRankingUnavailable { detail } => Some(detail.as_str()),
-            _ => None,
-        })
-    }
-
     #[test]
     fn a_settled_store_holding_another_tree_asks_the_request_to_recapture() {
         assert!(
             super::ranking_of(
                 RevisionScoped::OtherRevision("aaaaaaaa".to_owned()),
-                "bbbbbbbb",
-                LexicalCommitState::Settled,
-                shipped_weights(),
+                shipped_weights()
             )
             .is_none(),
             "rows from another tree are never merged into this answer, and no warning \
@@ -13343,78 +13212,9 @@ done
     }
 
     #[test]
-    fn a_settled_store_holding_no_tree_warns_that_it_will_not_answer() -> TestResult {
-        let ranking = super::ranking_of(
-            RevisionScoped::NoRevision,
-            "bbbbbbbb",
-            LexicalCommitState::Settled,
-            shipped_weights(),
-        )
-        .ok_or("a store holding no tree still ranks, by identifier matching alone")?;
-        assert!(!ranking.lexical_commit_pending);
-        assert!(ranks_by_identifier_alone(&ranking));
-        let detail = unavailable_detail(&ranking).ok_or("the tier warns")?;
-        assert!(detail.contains("holds no indexed tree"), "{detail}");
-        assert!(detail.contains("bbbbbbbb"), "{detail}");
-        assert_eq!(ranking.warnings.len(), 1, "exactly one warning is raised");
-        Ok(())
-    }
-
-    #[test]
-    fn a_store_the_lane_is_still_committing_into_warns_naming_the_revision() -> TestResult {
-        for searched in [
-            RevisionScoped::NoRevision,
-            RevisionScoped::OtherRevision("aaaaaaaa".to_owned()),
-        ] {
-            let ranking = super::ranking_of(
-                searched,
-                "bbbbbbbb",
-                LexicalCommitState::Committing,
-                shipped_weights(),
-            )
-            .ok_or("a tree still committing ranks by identifier matching alone")?;
-            assert!(ranks_by_identifier_alone(&ranking));
-            let detail = unavailable_detail(&ranking).ok_or("the tier warns")?;
-            assert!(
-                detail.contains("still committing tree revision bbbbbbbb"),
-                "{detail}"
-            );
-            assert_eq!(ranking.warnings.len(), 1);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_store_owed_a_whole_replace_warns_that_it_missed_a_commit() -> TestResult {
-        let ranking = super::ranking_of(
-            RevisionScoped::OtherRevision("aaaaaaaa".to_owned()),
-            "bbbbbbbb",
-            LexicalCommitState::Owed {
-                cause: "field units_max, observed 1101, maximum 1000".to_owned(),
-            },
-            shipped_weights(),
-        )
-        .ok_or("a store that missed a commit ranks by identifier matching alone")?;
-        assert!(!ranking.lexical_commit_pending);
-        let detail = unavailable_detail(&ranking).ok_or("the tier warns")?;
-        assert!(detail.contains("missed a commit"), "{detail}");
-        assert!(detail.contains("tree revision bbbbbbbb"), "{detail}");
-        assert!(
-            detail.ends_with("field units_max, observed 1101, maximum 1000"),
-            "the warning carries the refusal the store rendered: {detail}"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn a_matched_store_ranks_its_units_under_the_configured_shares() -> TestResult {
-        let ranking = super::ranking_of(
-            RevisionScoped::Matched(phased()),
-            "bbbbbbbb",
-            LexicalCommitState::Committing,
-            shipped_weights(),
-        )
-        .ok_or("a matched store ranks")?;
+        let ranking = super::ranking_of(RevisionScoped::Matched(phased()), shipped_weights())
+            .ok_or("a matched store ranks")?;
         assert!(ranks_by_identifier_alone(&ranking));
         assert_eq!(
             ranking.answer.weights(),
@@ -13436,8 +13236,6 @@ done
                 lexical_truncated_at: Some(1_000),
                 ..phased()
             }),
-            "bbbbbbbb",
-            LexicalCommitState::Settled,
             shipped_weights(),
         )
         .ok_or("a matched store ranks")?;
@@ -13463,30 +13261,6 @@ done
         assert!(
             server.ranking(&params, &moved).await?.is_none(),
             "a store that never held this tree ends the attempt rather than ranking"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_pending_store_warns_lexical_ranking_unavailable_and_keeps_the_shares() -> TestResult {
-        let configured = super::ranking_weights(&shipped_search_configuration());
-        let ranking =
-            super::SearchRanking::unavailable("the lexical commit is pending", configured);
-        let warnings = serde_json::to_value(&ranking.warnings)?;
-        assert_eq!(warnings[0]["code"], json!("lexical_ranking_unavailable"));
-        assert_eq!(
-            warnings[0]["detail"],
-            json!("the lexical commit is pending")
-        );
-        // The shares stay what `[search.ranking]` states: fusion normalizes them over
-        // the inputs that answered, so an absent store takes nothing from the rest.
-        assert!(
-            ranking
-                .answer
-                .weights()
-                .share(rift_ranking::RankingInputKind::Lexical)
-                > 0.0,
-            "the operator's full-text share survives an absent store"
         );
         Ok(())
     }

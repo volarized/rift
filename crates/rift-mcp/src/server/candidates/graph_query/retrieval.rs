@@ -22,7 +22,7 @@ impl RiftMcp {
             selection.request.clone(),
             limits,
             read_failure,
-            |request| self.graph_search(request, true),
+            |request| self.graph_search(request),
         ))
         .await
     }

@@ -378,7 +378,6 @@ impl RiftProxy {
     pub(super) async fn captured_search(
         &self,
         request: &CallToolRequestParams,
-        require_ready_ranking: bool,
     ) -> Result<Option<Result<rmcp::model::CallToolResponse, rmcp::ErrorData>>, RiftError> {
         if request.name != "search" {
             return Ok(None);
@@ -416,10 +415,7 @@ impl RiftProxy {
                 SymbolUnavailableReason::ViewContext,
             )));
         }
-        let (captured, coverage) = match self
-            .captured_candidates(&params, pools, require_ready_ranking)
-            .await?
-        {
+        let (captured, coverage) = match self.captured_candidates(&params, pools).await? {
             Err(error) => return Ok(Some(Err(error))),
             Ok(CandidateAnswer::Response(result)) => return Ok(Some(Ok(result.into()))),
             Ok(CandidateAnswer::Unavailable(reason)) => {
@@ -529,7 +525,6 @@ impl RiftProxy {
         &self,
         params: &SearchParams,
         previous: &[SearchCandidatePool],
-        require_ready_ranking: bool,
     ) -> Result<Result<CandidateAnswer, rmcp::ErrorData>, RiftError> {
         let mut pools = Vec::new();
         let mut coverage = None;
@@ -542,8 +537,7 @@ impl RiftProxy {
                 .ok_or_else(|| invalid("root", "accepted project root is unavailable"))?
                 .to_str()
                 .ok_or_else(|| invalid("root", "project root is not UTF-8"))?;
-            let request =
-                dispatch_candidate_request(params, name, root, previous, require_ready_ranking)?;
+            let request = dispatch_candidate_request(params, name, root, previous)?;
             let named = request.view.is_some();
             let result = backend.candidate_response(request).await?;
             let mut response = match result {
@@ -553,27 +547,17 @@ impl RiftProxy {
                 }
                 Ok(result) => match decode_response(&result)? {
                     SearchCandidateResult::Captured(response) => {
-                        if require_ready_ranking {
-                            coverage = combine_retrieval_coverage(
-                                coverage,
-                                decode_retrieval_coverage(&result)?,
-                            );
-                        }
+                        coverage = combine_retrieval_coverage(
+                            coverage,
+                            decode_retrieval_coverage(&result)?,
+                        );
                         *response
                     }
                     SearchCandidateResult::Unavailable(answer) => {
                         if let Some(reason) = view_refusal(&answer, named) {
                             return Ok(Ok(CandidateAnswer::Unavailable(reason)));
                         }
-                        validate_preparing_response(&answer, require_ready_ranking)?;
-                        let rift_protocol::search_read::SearchUnavailable::Unavailable {
-                            warnings,
-                            ..
-                        } = answer;
-                        crate::output::log_warnings(&warnings);
-                        return Ok(Ok(CandidateAnswer::Unavailable(
-                            SymbolUnavailableReason::IndexPreparing,
-                        )));
+                        return Err(invalid("view", "captured search selector is unavailable"));
                     }
                 },
             };
@@ -651,7 +635,6 @@ fn dispatch_candidate_request(
     name: &str,
     root: &str,
     previous: &[SearchCandidatePool],
-    require_ready_ranking: bool,
 ) -> Result<SearchCandidateRequest, RiftError> {
     let view = previous
         .iter()
@@ -670,7 +653,6 @@ fn dispatch_candidate_request(
     Ok(SearchCandidateRequest {
         params: selected,
         view,
-        require_ready_ranking,
     })
 }
 
@@ -740,31 +722,6 @@ fn view_refusal(
             SymbolUnavailableReason::ViewExpired | SymbolUnavailableReason::ViewContext
         ))
     .then_some(*reason)
-}
-
-fn validate_preparing_response(
-    answer: &rift_protocol::search_read::SearchUnavailable,
-    require_ready_ranking: bool,
-) -> Result<(), RiftError> {
-    let rift_protocol::search_read::SearchUnavailable::Unavailable {
-        reason,
-        view,
-        warnings,
-    } = answer;
-    let ranking_pending = require_ready_ranking
-        && warnings.iter().any(|warning| {
-            matches!(
-                warning,
-                rift_protocol::read::ReadWarning::LexicalRankingUnavailable { .. }
-            )
-        });
-    if *reason != SymbolUnavailableReason::IndexPreparing
-        || view.is_some()
-        || !warnings.is_empty() && !ranking_pending
-    {
-        return Err(invalid("view", "captured search selector is unavailable"));
-    }
-    Ok(())
 }
 
 fn validate_project_response(
@@ -957,42 +914,6 @@ mod tests {
             assert_eq!(combine_retrieval_coverage(left, right), expected);
             assert_eq!(combine_retrieval_coverage(right, left), expected);
         }
-    }
-
-    #[test]
-    fn preparing_response_rejects_wrong_reason_view_warning_and_extra_fields() {
-        let valid = json!({
-            "outcome": "unavailable",
-            "reason": "index_preparing",
-            "warnings": [{
-                "code": "lexical_ranking_unavailable",
-                "detail": "the lexical index is still committing"
-            }]
-        });
-        let answer: rift_protocol::search_read::SearchUnavailable =
-            serde_json::from_value(valid.clone()).expect("existing preparing outcome");
-        validate_preparing_response(&answer, true).expect("strict ranked producer");
-        assert!(validate_preparing_response(&answer, false).is_err());
-        for field in ["results", "root", "unexpected"] {
-            let mut invalid = valid.clone();
-            invalid[field] = json!([]);
-            assert!(serde_json::from_value::<SearchCandidateResult>(invalid).is_err());
-        }
-        let mut wrong_reason = valid.clone();
-        wrong_reason["reason"] = json!("read_failed");
-        let wrong_reason =
-            &serde_json::from_value(wrong_reason).expect("existing read-failed outcome");
-        assert!(validate_preparing_response(wrong_reason, true).is_err());
-        let mut no_warning = valid.clone();
-        no_warning["warnings"] = json!([]);
-        let no_warning = serde_json::from_value(no_warning).expect("existing empty warnings");
-        validate_preparing_response(&no_warning, false)
-            .expect("typed outcome needs no diagnostics");
-        let mut with_view = valid;
-        with_view["view"] =
-            serde_json::to_value(captured().pools[0].view.clone()).expect("existing captured view");
-        let with_view = serde_json::from_value(with_view).expect("existing selected view");
-        assert!(validate_preparing_response(&with_view, true).is_err());
     }
 
     fn pool(backend: &str, root: &str, key: &str, expiry: &str) -> SearchCandidatePool {

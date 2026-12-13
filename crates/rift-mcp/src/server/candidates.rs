@@ -82,8 +82,6 @@ pub(crate) struct SearchCandidateRequest {
     pub(crate) params: SearchParams,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) view: Option<CapturedView>,
-    #[serde(default)]
-    pub(crate) require_ready_ranking: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -161,31 +159,10 @@ fn validate_candidate_query(params: &SearchParams) -> Result<(), ToolFailure> {
     Ok(())
 }
 
-/// The refusal of a search that needs a ready ranking while the lexical commit of its tree
-/// is still pending.
-fn preparing_candidates(
-    resolved: &super::ResolvedWorkspace,
-    warnings: &[ReadWarning],
-    lexical_commit_pending: bool,
-) -> Option<rift_protocol::search_read::SearchUnavailable> {
-    if !lexical_commit_pending {
-        return None;
-    }
-    let mut answer_warnings = warnings.to_vec();
-    answer_warnings.extend(resolved.stale.clone());
-    answer_warnings.extend(resolved.context_pending.clone());
-    Some(rift_protocol::search_read::SearchUnavailable::Unavailable {
-        reason: rift_protocol::symbol_read::SymbolUnavailableReason::IndexPreparing,
-        view: None,
-        warnings: answer_warnings,
-    })
-}
-
 impl RiftMcp {
     pub(in crate::server) async fn captured_query(
         &self,
         params: &SearchParams,
-        require_ready_ranking: bool,
     ) -> Result<Option<rift_protocol::search_read::SearchReadResult>, ToolFailure> {
         use rift_protocol::symbol_read::SymbolUnavailableReason;
         let unavailable = |reason, view| {
@@ -239,7 +216,6 @@ impl RiftMcp {
         let arguments = serde_json::to_value(SearchCandidateRequest {
             params: normalized,
             view: selected,
-            require_ready_ranking,
         })
         .map_err(transport_failure)?
         .as_object()
@@ -441,13 +417,6 @@ impl RiftMcp {
         validate_candidate_query(&requested.params)?;
         let (resolved, ranking, references, deadline) =
             self.current_search_inputs(&requested.params).await?;
-        if let Some(answer) = preparing_candidates(
-            &resolved,
-            &ranking.warnings,
-            requested.require_ready_ranking && ranking.lexical_commit_pending,
-        ) {
-            return Ok(SearchCandidateResult::Unavailable(answer));
-        }
         let answer = ranking.answer;
         let warnings = ranking.warnings;
         let params = requested.params.clone();
@@ -686,7 +655,7 @@ mod captured_search_startup_tests {
             "query": "beacon", "scope": "local", "include": {"source": true}
         }))?;
         let initial = server
-            .graph_search(params.clone(), false)
+            .graph_search(params.clone())
             .await
             .map_err(|failure| format!("{failure:?}"))?
             .0;
@@ -701,7 +670,7 @@ mod captured_search_startup_tests {
         std::fs::write(directory.path().join("lib.rs"), "pub fn replacement() {}\n")?;
         params.view = Some(view.id.clone());
         let later = server
-            .graph_search(params.clone(), false)
+            .graph_search(params.clone())
             .await
             .map_err(|failure| format!("{failure:?}"))?
             .0;
@@ -711,7 +680,7 @@ mod captured_search_startup_tests {
         assert_eq!(later, initial);
         params.page = 2;
         let page = server
-            .graph_search(params.clone(), false)
+            .graph_search(params.clone())
             .await
             .map_err(|failure| format!("{failure:?}"))?
             .0;
@@ -723,7 +692,7 @@ mod captured_search_startup_tests {
         params.query = Some("replacement".to_owned());
         assert!(matches!(
             server
-                .graph_search(params, false)
+                .graph_search(params)
                 .await
                 .map_err(|failure| format!("{failure:?}"))?
                 .0,
@@ -757,7 +726,6 @@ mod captured_search_startup_tests {
         let request = serde_json::to_value(SearchCandidateRequest {
             params: params.clone(),
             view: None,
-            require_ready_ranking: false,
         })?
         .as_object()
         .ok_or("candidate arguments must be an object")?
@@ -839,7 +807,6 @@ mod captured_search_startup_tests {
         let arguments = serde_json::to_value(SearchCandidateRequest {
             params: params.clone(),
             view: None,
-            require_ready_ranking: false,
         })?
         .as_object()
         .ok_or("candidate arguments must be an object")?
@@ -861,7 +828,6 @@ mod captured_search_startup_tests {
         let arguments = serde_json::to_value(SearchCandidateRequest {
             params,
             view: Some(captured.view.clone()),
-            require_ready_ranking: false,
         })?
         .as_object()
         .ok_or("candidate arguments must be an object")?
@@ -1103,7 +1069,7 @@ mod tests {
         }))?;
         let failure = assembled
             .server
-            .graph_search(params, false)
+            .graph_search(params)
             .await
             .expect_err("preparing publication must refuse the malformed query");
         let super::ToolFailure::Registered(failure, phase) = failure else {
