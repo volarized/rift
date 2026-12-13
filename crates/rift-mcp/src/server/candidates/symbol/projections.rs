@@ -28,9 +28,6 @@ use rift_server::ReadService;
 use super::{super::ToolFailure, within_deadline};
 use crate::server::RequestDeadline;
 
-/// Most declaration pages read when the accepted contributions page is smaller than the symbol page.
-const SOURCE_PAGES_MAX: usize = 64;
-
 pub(super) fn project_symbol(
     reads: &ReadService,
     params: &ExactSymbolParams,
@@ -42,7 +39,7 @@ pub(super) fn project_symbol(
     let mut answer = SymbolResult::from_exact(exact, sections);
     if let SymbolResult::Found(found) = &mut answer {
         if sections.contains(&SymbolSection::Source) {
-            project_sources(reads, &mut found.declarations);
+            project_sources(reads, &found.revision, &mut found.declarations)?;
         }
         project_contribution_edges(reads, params, &mut found.declarations);
         if sections.contains(&SymbolSection::History) {
@@ -100,41 +97,50 @@ pub(super) fn project_symbol_edges(
     })
 }
 
-fn project_sources(reads: &ReadService, declarations: &mut [SymbolContribution]) {
+/// Attaches each declaration's source at the publication's revision. The answer carries
+/// every declaration's source or the read fails.
+fn project_sources(
+    reads: &ReadService,
+    revision: &Revision,
+    declarations: &mut [SymbolContribution],
+) -> Result<(), RiftError> {
     let mut remaining = SOURCE_READ_BYTES_MAX;
-    let mut omitted = false;
     for declaration in declarations {
         let binding = &declaration.binding;
-        declaration.source = binding.path.as_ref().and_then(|path| {
-            let text = reads.declaration_source(binding)?;
-            excerpt(
-                SourceAddress::local_file(path.0.clone()),
-                &binding.range,
-                text,
-                &mut remaining,
-            )
-        });
-        omitted |= declaration.source.is_none();
+        let Some(span) = binding.span() else {
+            continue;
+        };
+        let text = reads
+            .declaration_source(binding)
+            .ok_or_else(|| sources_unavailable("the publication holds no declaration source"))?;
+        let uri = rift_protocol::source_bytes::selected_source_address(&span, revision, None)?;
+        declaration.source = Some(excerpt(&uri, text, &mut remaining)?);
     }
-    if omitted {
-        section_warning(
-            "source",
-            "some declaration source was unavailable within the source byte bound",
-        );
-    }
+    Ok(())
 }
 
+fn sources_unavailable(detail: &'static str) -> RiftError {
+    rift_error::errors::server::read_unavailable()
+        .operation("sources")
+        .detail(detail)
+        .error()
+}
+
+/// The source text at `uri`, the address of the selected state that holds it, charged to
+/// the answer's source byte bound.
 fn excerpt(
-    unit: SourceAddress,
-    range: &TextRange,
+    uri: &SourceAddress,
     text: &str,
     remaining: &mut u64,
-) -> Option<SourceExcerpt> {
-    *remaining = remaining.checked_sub(u64::try_from(text.len()).ok()?)?;
-    Some(SourceExcerpt {
+) -> Result<SourceExcerpt, RiftError> {
+    let exceeded = || sources_unavailable("declaration sources exceed the source byte bound");
+    let length = u64::try_from(text.len()).map_err(|_| exceeded())?;
+    *remaining = remaining.checked_sub(length).ok_or_else(exceeded)?;
+    let range = uri.range().cloned().ok_or_else(exceeded)?;
+    Ok(SourceExcerpt {
         span: SourceUnitSpan {
-            unit,
-            range: range.clone(),
+            unit: uri.without_range(),
+            range,
         },
         text: text.to_owned(),
     })
@@ -472,23 +478,15 @@ pub(super) async fn release_sections(
     sections: &SymbolSections,
     id: &SymbolFqdn,
     found: &mut FoundSymbol,
-) {
+) -> Result<(), ToolFailure> {
     let revision = &found.revision;
     let registry = found.symbol.registry.as_ref();
-    let offset = found.pagination.offset();
     let declarations = &mut found.declarations;
     let sources = async {
-        if sections.contains(&SymbolSection::Source) && !declarations.is_empty() {
-            attach_release_sources(
-                client,
-                deadline,
-                id,
-                revision,
-                registry,
-                offset,
-                declarations,
-            )
-            .await;
+        if sections.contains(&SymbolSection::Source) {
+            release_sources(client, deadline, revision, registry, declarations).await
+        } else {
+            Ok(())
         }
     };
     let history = async {
@@ -498,8 +496,9 @@ pub(super) async fn release_sections(
             None
         }
     };
-    let ((), history) = tokio::join!(sources, history);
+    let (sources, history) = tokio::join!(sources, history);
     found.history = history;
+    sources
 }
 
 /// The edges of each package or runtime symbol of `ids` at one collected `revision`, in
@@ -522,72 +521,53 @@ pub(super) async fn release_symbol_edges(
         })
 }
 
-async fn attach_release_sources(
-    client: &GlobalClient,
-    deadline: RequestDeadline,
-    id: &SymbolFqdn,
-    revision: &Revision,
-    registry: Option<&Registry>,
-    offset: usize,
-    declarations: &mut [SymbolContribution],
-) {
-    let result = release_sources(
-        client,
-        deadline,
-        id,
-        revision,
-        registry,
-        offset,
-        declarations,
-    )
-    .await;
-    if let Err(error) = result {
-        section_warning("source", &format!("{error:?}"));
-    } else if declarations
-        .iter()
-        .any(|declaration| declaration.source.is_none())
-    {
-        section_warning(
-            "source",
-            "some released declaration source was unavailable within the source bounds",
-        );
-    }
-}
-
+/// Attaches each released declaration's source, read at its selected release. A global API
+/// that does not advertise sources answers none; otherwise the answer carries every
+/// declaration's source or the read fails.
 async fn release_sources(
     client: &GlobalClient,
     deadline: RequestDeadline,
-    _id: &SymbolFqdn,
     revision: &Revision,
     registry: Option<&Registry>,
-    _offset: usize,
     declarations: &mut [SymbolContribution],
 ) -> Result<(), ToolFailure> {
     use rift_protocol::source_bytes::{
         ReadSourceParams, ReadSourceResult, SourceContent, selected_source_address,
     };
+    let failure = crate::server::candidates::read_failure;
+    let origin = registry.cloned().map(ReleaseOrigin::from);
     let mut remaining = SOURCE_READ_BYTES_MAX;
-    for declaration in declarations.iter_mut().take(SOURCE_PAGES_MAX) {
+    for declaration in declarations.iter_mut() {
         let Some(span) = declaration.binding.span() else {
             continue;
         };
-        let uri = selected_source_address(
-            &span,
-            revision,
-            registry.cloned().map(ReleaseOrigin::from).as_ref(),
-        )
-        .map_err(crate::server::candidates::read_failure)?;
+        let uri = selected_source_address(&span, revision, origin.as_ref()).map_err(failure)?;
         let request = ReadSourceParams::bytes(uri);
-        let answer = within_deadline(deadline, "sources", client.read_source(&request)).await?;
-        let ReadSourceResult::Read(read) = answer else {
-            continue;
+        let read = async { Ok(client.read_source(&request).await) };
+        let answer = match within_deadline(deadline, "sources", read).await? {
+            Ok(answer) => answer,
+            Err(error) => {
+                let Some(feature) = crate::global::unadvertised_feature(&error) else {
+                    return Err(failure(error));
+                };
+                section_warning(
+                    "source",
+                    &format!("the global API does not advertise the `{feature}` feature"),
+                );
+                return Ok(());
+            }
         };
-        if let [SourceContent::Text { text, .. }] = read.contents.as_slice() {
-            declaration.source = excerpt(span.unit, &span.range, text, &mut remaining);
-        }
-        if remaining == 0 {
-            break;
-        }
+        let ReadSourceResult::Read(read) = answer else {
+            return Err(failure(sources_unavailable(
+                "the selected release holds no declaration source",
+            )));
+        };
+        let [SourceContent::Text { uri, text, .. }] = read.contents.as_slice() else {
+            return Err(failure(sources_unavailable(
+                "the selected release holds no declaration text",
+            )));
+        };
+        declaration.source = Some(excerpt(uri, text, &mut remaining).map_err(failure)?);
     }
     Ok(())
 }
@@ -994,6 +974,23 @@ mod tests {
             })
             .count();
         assert_eq!(warned, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn excerpts_keep_the_selected_address_and_refuse_past_the_byte_bound() -> Result<(), RiftError>
+    {
+        let uri = SourceAddress::parse(
+            "rift://source?namespace=local&revision=0123456789abcdef0123456789abcdef01234567&path=lib.rs#7-13",
+        )?;
+        let mut remaining = 8;
+        let selected = excerpt(&uri, "beacon", &mut remaining)?;
+        assert_eq!(selected.span.unit, uri.without_range());
+        assert_eq!(selected.span.range, TextRange { start: 7, end: 13 });
+        assert_eq!(selected.text, "beacon");
+        assert_eq!(remaining, 2);
+        assert!(excerpt(&uri, "beacon", &mut remaining).is_err());
+        assert!(excerpt(&uri.without_range(), "", &mut 8).is_err());
         Ok(())
     }
 

@@ -58,7 +58,7 @@ impl RiftMcp {
                                     id,
                                     found,
                                 ))
-                                .await;
+                                .await?;
                             }
                             symbols[*position] = Some(answer);
                         }

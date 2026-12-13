@@ -825,8 +825,9 @@ async fn a_package_symbol_read_names_the_release_the_workspace_pins() -> TestRes
         "{read:#}"
     );
     assert_eq!(
-        read["declarations"][0]["source"]["span"]["unit"], COLLECTED_UNIT,
-        "{read:#}"
+        read["declarations"][0]["source"]["span"]["unit"],
+        "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs",
+        "the excerpt names the release it was read at: {read:#}"
     );
     assert!(read["documentation"].is_object(), "{read:#}");
     assert!(read.get("edges").is_none(), "{read:#}");
