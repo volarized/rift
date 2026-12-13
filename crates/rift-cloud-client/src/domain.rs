@@ -499,39 +499,6 @@ fn protocol_content_identity(
     Ok(protocol::DocumentationContentIdentity { source, cell })
 }
 
-pub(crate) fn validate_documentation_context(
-    context: &rift_protocol::documentation::DocumentationContext,
-    target: &rift_protocol::read::SymbolFqdn,
-    package: &rift_protocol::read::PackageIdentity,
-) -> Result<(), RiftError> {
-    rift_analysis::documentation::validate_documentation_context(context, target)
-        .map_err(|_| invalid("documentation"))?;
-    for reference in &context.references {
-        let source = &reference.documentation.source;
-        if source.origin.package.as_ref() != Some(package) {
-            return Err(invalid("documentation"));
-        }
-        validate_package_content_identity(&source.identity, package)?;
-    }
-    for warning in &context.warnings {
-        validate_package_content_identity(&warning.source, package)?;
-    }
-    Ok(())
-}
-
-fn validate_package_content_identity(
-    identity: &rift_protocol::documentation::DocumentationContentIdentity,
-    package: &rift_protocol::read::PackageIdentity,
-) -> Result<(), RiftError> {
-    let rift_protocol::documentation::DocumentationSourceIdentity::Package { unit } =
-        &identity.source
-    else {
-        return Err(invalid("source_identity"));
-    };
-    package_source_unit_prefix(package, unit)?;
-    Ok(())
-}
-
 pub(crate) fn package_identity(value: &PackageIdentity) -> rift_protocol::read::PackageIdentity {
     rift_protocol::read::PackageIdentity {
         manager: value.manager.clone(),
@@ -993,35 +960,6 @@ mod tests {
         .expect("generated documentation fixture")
     }
 
-    fn documentation_context_and_target() -> (
-        rift_protocol::documentation::DocumentationContext,
-        rift_protocol::read::SymbolFqdn,
-    ) {
-        use rift_protocol::documentation as docs;
-        use rift_protocol::read::{Digest, SymbolFqdn, TextRange as Range};
-
-        let target = SymbolFqdn::parse("rift://symbol/cargo/helper/~/rust/helper#helper_beacon")
-            .expect("canonical symbol FQDN");
-        let context = docs::DocumentationContext {
-            documentation_revision: Digest("0123abcd".to_owned()),
-            references: vec![docs::DocumentationReferenceHit {
-                reference: docs::DocumentationReference {
-                    identity: rift_protocol::documentation::DocumentationDigest("5".repeat(64)),
-                    block: rift_protocol::documentation::DocumentationDigest("1".repeat(64)),
-                    target: target.clone(),
-                    evidence: docs::DocumentationReferenceEvidence::UniqueName,
-                    authored: "helper_beacon".to_owned(),
-                    range: Range { start: 1, end: 14 },
-                },
-                documentation: documentation(),
-                excerpt: Some("guide".to_owned()),
-            }],
-            truncated: false,
-            warnings: Vec::new(),
-        };
-        (context, target)
-    }
-
     #[test]
     fn signature_link_refuses_an_invalid_symbol_fqdn() {
         let link = serde_json::from_value(serde_json::json!({
@@ -1096,78 +1034,6 @@ mod tests {
         assert_response_field(
             &(PackageSearchCandidate::try_from(item)).expect_err("registered refusal"),
             "target",
-        );
-    }
-
-    #[test]
-    fn documentation_context_refuses_forged_reference_and_other_package_warning() {
-        use rift_protocol::documentation as docs;
-        let (mut context, target) = documentation_context_and_target();
-        let package = package_identity(&package());
-        validate_documentation_context(&context, &target, &package).expect("valid context");
-        context.references[0].reference.range.end = 41;
-        assert!(validate_documentation_context(&context, &target, &package).is_err());
-        context.references[0].reference.range.end = 14;
-        context.references[0].reference.block =
-            rift_protocol::documentation::DocumentationDigest("6".repeat(64));
-        assert!(validate_documentation_context(&context, &target, &package).is_err());
-        context.references[0].reference.block =
-            rift_protocol::documentation::DocumentationDigest("1".repeat(64));
-        let mut omitted = documentation().source.identity;
-        omitted.source = docs::DocumentationSourceIdentity::Package {
-            unit: rift_protocol::read::SourceUnitId(
-                "rift://source/cargo/other/~/README.md".to_owned(),
-            ),
-        };
-        context.warnings.push(docs::DocumentationWarning {
-            source: omitted,
-            stage: docs::DocumentationStage::Index,
-            kind: docs::DocumentationWarningKind::LimitExceeded,
-            count: 1,
-        });
-        assert!(validate_documentation_context(&context, &target, &package).is_err());
-    }
-
-    #[test]
-    fn documentation_context_refuses_reference_from_another_hit_package() {
-        let (context, target) = documentation_context_and_target();
-        let other_package = rift_protocol::read::PackageIdentity {
-            manager: "cargo".to_owned(),
-            registry: "crates.io".to_owned(),
-            name: "other".to_owned(),
-            version: "1.0.0".to_owned(),
-        };
-
-        assert_response_field(
-            &(validate_documentation_context(&context, &target, &other_package))
-                .expect_err("registered refusal"),
-            "documentation",
-        );
-    }
-
-    #[test]
-    fn documentation_context_refuses_project_warning_source_for_package_hit() {
-        use rift_protocol::documentation as docs;
-        use rift_protocol::read::ProjectPath;
-
-        let (mut context, target) = documentation_context_and_target();
-        let package = package_identity(&package());
-        context.warnings.push(docs::DocumentationWarning {
-            source: docs::DocumentationContentIdentity {
-                source: docs::DocumentationSourceIdentity::Project {
-                    path: ProjectPath("docs/guide.md".to_owned()),
-                },
-                cell: None,
-            },
-            stage: docs::DocumentationStage::Index,
-            kind: docs::DocumentationWarningKind::SourceUnavailable,
-            count: 1,
-        });
-
-        assert_response_field(
-            &(validate_documentation_context(&context, &target, &package))
-                .expect_err("registered refusal"),
-            "source_identity",
         );
     }
 

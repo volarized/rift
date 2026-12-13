@@ -23,15 +23,6 @@ fn hit() -> Value {
     })
 }
 
-fn context() -> Value {
-    json!({
-        "documentation_revision":"0123abcd","truncated":false,
-        "references":[{"reference":{"identity":"5".repeat(64),"block":"1".repeat(64),
-            "target":symbol_request().fqdn,"evidence":"unique_name",
-            "authored":"demo","range":{"start":1,"end":5}},"documentation":hit(),"excerpt":"guide"}]
-    })
-}
-
 pub(super) fn page() -> Value {
     let mut value = search_page_json("demo", None, "analyzer-v1", "first");
     value["documentation_revision"] = json!("0123abcd");
@@ -58,10 +49,8 @@ fn stored_pages() -> (Value, Value) {
         .push(current);
 
     let mut symbols = symbol_result_json("demo", "first");
-    let mut old_context = context();
-    old_context["documentation_revision"] = json!("abcdef01");
-    old_context["references"][0]["documentation"]["documentation_revision"] = json!("abcdef01");
-    symbols["documentation"] = old_context;
+    symbols["symbols"][0]["candidates"][0]["sources"][0]["documentation"] =
+        json!([{"format":"markdown","text":"guide"}]);
     (search, symbols)
 }
 
@@ -73,9 +62,11 @@ fn mixed_search_request() -> PackageSearchRequest {
     request
 }
 
-fn mixed_symbol_request() -> ExactSymbolParams {
+fn mixed_symbol_request() -> SymbolsParams {
     let mut request = symbol_request();
-    request.include.documentation = true;
+    request
+        .include
+        .insert(rift_protocol::symbol_read::SymbolSourceInclude::Documentation);
     request
 }
 
@@ -98,30 +89,12 @@ async fn native_http_reads_preserve_old_and_current_documentation() {
             .expect("stored search"),
         expected_search
     );
-    for revision in ["abcdef01", "0123abcd"] {
-        let mut value = symbols.clone();
-        value["documentation"]["documentation_revision"] = json!(revision);
-        value["documentation"]["references"][0]["documentation"]["documentation_revision"] =
-            json!(revision);
-        let expected: ExactSymbolResult =
-            serde_json::from_value(value.clone()).expect("stored symbol");
-        let actual = canonical_symbol_response(value, &mixed_symbol_request(), SOURCE_BYTES_MAX)
+    let actual =
+        canonical_symbol_response(symbols.clone(), &mixed_symbol_request(), SOURCE_BYTES_MAX)
             .await
-            .expect("stored symbol");
-        assert_eq!(actual, expected);
-        let ExactSymbolResult::Found {
-            declarations,
-            documentation,
-            ..
-        } = actual
-        else {
-            panic!("found symbol")
-        };
-        assert_eq!(declarations.len(), 1);
-        let context = documentation.expect("requested context");
-        assert_eq!(context.references.len(), 1);
-        assert_eq!(context.documentation_revision.0, revision);
-    }
+            .expect("source documentation");
+    let expected: SymbolsResult = serde_json::from_value(symbols).expect("candidate response");
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test]
@@ -191,41 +164,23 @@ async fn native_http_stored_documentation_refuses_foreign_origins_and_invalid_re
 }
 
 #[tokio::test]
-async fn native_http_stored_context_refuses_wrong_targets_revisions_and_duplicate_references() {
+async fn candidate_documentation_checks_target_and_metadata_format() {
     let (_, original) = stored_pages();
-    for (pointer, replacement) in [
+    for (pointer, value) in [
+        ("/symbols/0/fqdn", json!("rift://symbol/rust/other")),
         (
-            "/documentation/references/0/documentation/documentation_revision",
-            json!("0123abcd"),
+            "/symbols/0/candidates/0/sources/0/documentation/0/format",
+            json!("invalid"),
         ),
-        (
-            "/documentation/references/0/reference/target",
-            json!("rift://symbol/cargo/other/~/rust/other#item"),
-        ),
-        (
-            "/documentation/references/0/documentation/source/origin/package/name",
-            json!("foreign"),
-        ),
-        ("/documentation/references/0/reference/range/end", json!(41)),
-        ("/documentation/documentation_revision", json!("invalid")),
     ] {
-        let mut value = original.clone();
-        *value.pointer_mut(pointer).expect("stored field") = replacement;
-        let error = canonical_symbol_response(value, &mixed_symbol_request(), SOURCE_BYTES_MAX)
-            .await
-            .expect_err("stored context refusal");
-        assert_registered_field(&error, "rift.client.response_invalid", "body");
+        let mut answer = original.clone();
+        *answer.pointer_mut(pointer).expect("field") = value;
+        assert!(
+            canonical_symbol_response(answer, &mixed_symbol_request(), SOURCE_BYTES_MAX)
+                .await
+                .is_err()
+        );
     }
-    let mut value = original;
-    let reference = value["documentation"]["references"][0].clone();
-    value["documentation"]["references"]
-        .as_array_mut()
-        .expect("references")
-        .push(reference);
-    let error = canonical_symbol_response(value, &mixed_symbol_request(), SOURCE_BYTES_MAX)
-        .await
-        .expect_err("duplicate reference");
-    assert_registered_field(&error, "rift.client.response_invalid", "body");
 }
 
 fn request() -> PackageSearchRequest {
@@ -355,45 +310,16 @@ fn documentation_excerpt_bound_covers_total_page() {
 }
 
 #[tokio::test]
-async fn symbol_context_matches_requested_symbol_and_revision() {
-    let mut value = symbol_result_json("demo", "first");
-    value["documentation"] = context();
-    let request = mixed_symbol_request();
-    canonical_symbol_response(value.clone(), &request, SOURCE_BYTES_MAX)
+async fn symbol_documentation_requires_requested_metadata() {
+    let (_, value) = stored_pages();
+    canonical_symbol_response(value.clone(), &mixed_symbol_request(), SOURCE_BYTES_MAX)
         .await
-        .expect("valid context");
-    let mut absent = request.clone();
-    absent.include = SymbolInclude::default();
+        .expect("metadata");
     assert!(
-        canonical_symbol_response(value.clone(), &absent, SOURCE_BYTES_MAX)
+        canonical_symbol_response(value, &symbol_request(), SOURCE_BYTES_MAX)
             .await
             .is_err()
     );
-    for (pointer, replacement) in [
-        ("/documentation/documentation_revision", json!("abcdef01")),
-        (
-            "/documentation/references/0/reference/target",
-            json!("rift://symbol/cargo/other/~/rust/other#item"),
-        ),
-        (
-            "/documentation/references/0/documentation/source/origin/package/name",
-            json!("other"),
-        ),
-    ] {
-        let mut invalid = value.clone();
-        *invalid.pointer_mut(pointer).expect("context field") = replacement;
-        assert!(
-            canonical_symbol_response(invalid, &request, SOURCE_BYTES_MAX)
-                .await
-                .is_err()
-        );
-    }
-    value["documentation"]["documentation_revision"] = json!("abcdef01");
-    value["documentation"]["references"][0]["documentation"]["documentation_revision"] =
-        json!("abcdef01");
-    canonical_symbol_response(value, &request, SOURCE_BYTES_MAX)
-        .await
-        .expect("matching stored revision");
 }
 
 #[tokio::test]
@@ -408,7 +334,7 @@ async fn symbol_answer_carrying_declaration_source_is_refused() {
     .expect("declaration without source");
     for field in ["source", "source_complete", "syntax_element"] {
         let mut value = symbol_result_json("demo", "first");
-        value["declarations"][0][field] = json!("demo");
+        value["symbols"][0]["candidates"][0]["sources"][0][field] = json!("demo");
         assert!(
             canonical_symbol_response(value, &request, SOURCE_BYTES_MAX)
                 .await
@@ -427,69 +353,6 @@ fn documentation_capabilities_require_matching_revision() {
             &validate_capabilities(&value).expect_err("documentation revision refusal"),
             "rift.client.response_invalid",
             "documentation_revision",
-        );
-    }
-}
-
-#[test]
-fn generated_context_preserves_optional_metadata_and_enum_values() {
-    for (format, selection) in [
-        ("mdx", "package_archive"),
-        ("restructured_text", "cloud_resolver"),
-        ("text", "package_archive"),
-        ("notebook", "package_archive"),
-        ("attached_comment", "attached_comment"),
-    ] {
-        for evidence in ["provider", "authored_link", "qualified_name", "unique_name"] {
-            let mut value = context();
-            value["references"][0]["reference"]["evidence"] = json!(evidence);
-            let hit = &mut value["references"][0]["documentation"];
-            hit["source"]["format"] = json!(format);
-            hit["source"]["selection"] = json!(selection);
-            hit["source"]["license"] =
-                json!({"expression":"MIT","files":[{"path":"LICENSE","digest":"a".repeat(64)}]});
-            hit["block"]["kind"] = json!("code");
-            hit["block"]["heading_path"] = json!([{"level":1,"name":"Guide"}]);
-            hit["block"]["chunks"] =
-                json!([{"identity":"text:fixture","range":{"start":0,"end":40}}]);
-            let generated: crate::DocumentationContext =
-                serde_json::from_value(value.clone()).expect("generated context");
-            let expected: rift_protocol::documentation::DocumentationContext =
-                serde_json::from_value(value).expect("protocol context");
-            assert_eq!(
-                generated,
-                serde_json::from_value::<crate::DocumentationContext>(
-                    serde_json::to_value(&expected).expect("shared wire")
-                )
-                .expect("generated context from shared wire")
-            );
-        }
-    }
-}
-
-#[test]
-fn generated_context_preserves_notebook_cells_and_warnings() {
-    for (identity, kind) in [
-        (json!({"kind":"authored","id":"cell-one"}), "markdown"),
-        (json!({"kind":"indexed","index":3}), "code"),
-    ] {
-        let mut value = context();
-        let cell = json!({"identity":identity,"kind":kind});
-        value["references"][0]["documentation"]["source"]["identity"]["cell"] = cell.clone();
-        value["references"][0]["documentation"]["block"]["source"]["cell"] = cell;
-        let source = value["references"][0]["documentation"]["source"]["identity"].clone();
-        value["warnings"] = json!(["source_unavailable","source_truncated","unsupported_format","malformed_source","omitted_range","limit_exceeded"]
-            .into_iter().enumerate().map(|(index,kind)| json!({"source":source,"stage":(["source","extract","resolve","index"][index % 4]),"kind":kind,"count":1})).collect::<Vec<_>>());
-        let generated: crate::DocumentationContext =
-            serde_json::from_value(value.clone()).expect("generated context");
-        let expected: rift_protocol::documentation::DocumentationContext =
-            serde_json::from_value(value).expect("protocol context");
-        assert_eq!(
-            generated,
-            serde_json::from_value::<crate::DocumentationContext>(
-                serde_json::to_value(&expected).expect("shared wire")
-            )
-            .expect("generated context from shared wire")
         );
     }
 }

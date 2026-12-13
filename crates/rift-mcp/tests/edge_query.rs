@@ -942,15 +942,23 @@ async fn test_python_rebindings_share_the_existing_symbol_contributions() -> Tes
             json!({"result":"boolean", "value":true}),
             "{answer}"
         );
-        let params = rift_protocol::read::SymbolSyntaxParams::of(
-            rift_protocol::read::SymbolFqdn::parse(expected).expect("canonical symbol FQDN"),
-        );
-        let request = workspace_client::tool_request("symbols", &serde_json::to_value(params)?);
+        let internal = rift_protocol::identity::SymbolFqdn::parse(expected)?;
+        let logical =
+            rift_protocol::identity::SymbolAddress::new(&internal.language(), &internal.path())?;
+        let request = workspace_client::tool_request("symbols", &json!({"fqdn":logical}));
         let contributions = workspace_client::call_retrying_acceptance(&client, request).await?;
-        let contributions = &contributions["symbols"][0];
+        let candidates = &contributions["symbols"][0]["candidates"];
         assert_eq!(
-            contributions["pagination"]["total"],
-            json!(2),
+            candidates.as_array().map(Vec::len),
+            Some(2),
+            "{contributions}"
+        );
+        assert_eq!(
+            candidates.as_array().map(|candidates| candidates
+                .iter()
+                .map(|candidate| candidate["sources"].as_array().map_or(0, Vec::len))
+                .sum::<usize>()),
+            Some(2),
             "{contributions}"
         );
     }

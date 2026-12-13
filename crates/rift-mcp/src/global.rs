@@ -369,20 +369,6 @@ impl GlobalState {
         }
     }
 
-    pub(crate) async fn exact_symbol(
-        &self,
-        configuration: &GlobalConfiguration,
-        params: &rift_protocol::symbol_read::ExactSymbolParams,
-    ) -> Result<
-        rift_protocol::context::PublicationRead<rift_protocol::symbol_read::ExactSymbolResult>,
-        RiftError,
-    > {
-        self.client(configuration)
-            .await?
-            .symbol_with_evidence(params)
-            .await
-    }
-
     pub(crate) async fn client(
         &self,
         configuration: &GlobalConfiguration,
@@ -1668,7 +1654,7 @@ fn failure_class_label(class: GlobalFailureClass) -> &'static str {
     }
 }
 
-fn importer_context(
+pub(crate) fn importer_context(
     context: &DependencyContext,
 ) -> Result<rift_cloud_client::ReadContext, RiftError> {
     let mut selected = rift_cloud_client::ReadContext::default();
@@ -3067,40 +3053,27 @@ mod captured_runtime_tests {
     }
 }
 
-/// Acquires syntax for selected bindings through one source read per file and state.
-pub(crate) async fn source_syntax_page(
+/// Reads selected candidate contributions through their exact source addresses.
+pub(crate) async fn candidate_syntax(
     client: &GlobalClient,
-    selected: &rift_protocol::symbol_read::ExactSymbolResult,
+    candidate: &rift_protocol::symbol_read::SymbolCandidate,
     publication: &mut rift_protocol::context::PublicationAgreement,
-) -> Result<rift_protocol::read::SymbolSyntaxPage, RiftError> {
+) -> Result<Vec<rift_protocol::read::SyntaxElement>, RiftError> {
+    use rift_protocol::identity::SourceTarget;
     use rift_protocol::source_bytes::{
-        ReadSourceParams, ReadSourceResult, SourceContent, SourceInclude, selected_source_address,
+        ReadSourceParams, ReadSourceResult, SourceContent, SourceInclude,
     };
-    use rift_protocol::symbol_read::ExactSymbolResult;
-    let ExactSymbolResult::Found {
-        symbol,
-        revision,
-        declarations,
-        pagination,
-        warnings,
-        ..
-    } = selected
-    else {
-        return errors::server::read_unavailable()
-            .operation("sources")
-            .detail("symbol sources are unavailable")
-            .fail();
+    let source = candidate
+        .sources
+        .first()
+        .ok_or_else(source_syntax_unavailable)?;
+    let owner = if let Some(package) = &source.origin.package {
+        package.namespace()?
+    } else if let Some(runtime) = &source.origin.runtime {
+        runtime.namespace()?
+    } else {
+        return Err(source_syntax_unavailable());
     };
-    let id = symbol.fqdn.as_ref().ok_or_else(|| {
-        errors::server::read_unavailable()
-            .operation("sources")
-            .detail("the selected symbol has no identity")
-            .error()
-    })?;
-    let origin = symbol
-        .registry
-        .clone()
-        .map(rift_protocol::identity::ReleaseOrigin::from);
     let mut files: std::collections::BTreeMap<
         String,
         (
@@ -3108,17 +3081,29 @@ pub(crate) async fn source_syntax_page(
             Vec<rift_protocol::read::SourceUnitSpan>,
         ),
     > = std::collections::BTreeMap::new();
-    for binding in declarations {
-        let Some(span) = binding.span() else { continue };
-        let uri = selected_source_address(&span, revision, origin.as_ref())?;
-        let (_, spans) = files
-            .entry(uri.without_range().to_string())
-            .or_insert_with(|| (uri.without_range(), Vec::new()));
-        spans.push(span);
+    for source in &candidate.sources {
+        let SourceTarget::Path(path) = source.uri.target() else {
+            return Err(source_syntax_unavailable());
+        };
+        let range = source
+            .uri
+            .range()
+            .cloned()
+            .ok_or_else(source_syntax_unavailable)?;
+        let span = rift_protocol::read::SourceUnitSpan {
+            unit: rift_protocol::read::SourceUnitId::parse(
+                &rift_protocol::identity::released_source_identity(&owner, path)?,
+            )?,
+            range,
+        };
+        files
+            .entry(source.uri.without_range().to_string())
+            .or_insert_with(|| (source.uri.without_range(), Vec::new()))
+            .1
+            .push(span);
     }
     let mut result = Vec::new();
     let mut remaining = rift_protocol::read::SOURCE_READ_BYTES_MAX;
-    let warnings = warnings.clone();
     for (file, spans) in files.values() {
         let Some(first) = spans.first() else { continue };
         let range = spans.iter().fold(first.range.clone(), |mut range, span| {
@@ -3140,24 +3125,12 @@ pub(crate) async fn source_syntax_page(
         };
         let elements = read.syntax.as_ref().ok_or_else(source_syntax_unavailable)?;
         for span in spans {
-            result.push(selected_source_syntax(
-                span,
-                elements,
-                &range,
-                text,
-                &mut remaining,
-            )?);
+            result.extend(
+                selected_source_syntax(span, elements, &range, text, &mut remaining)?.syntax,
+            );
         }
     }
-
-    Ok(rift_protocol::read::SymbolSyntaxPage {
-        fqdn: id.clone(),
-        revision: revision.clone(),
-        declarations: result,
-        pagination: pagination.clone(),
-        origin,
-        warnings,
-    })
+    Ok(result)
 }
 
 fn source_syntax_unavailable() -> RiftError {

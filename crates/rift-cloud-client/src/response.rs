@@ -34,9 +34,9 @@ pub(crate) fn search(response: RawResponse) -> Result<Parsed<PackageSearchPage>,
     )
 }
 
-pub(crate) fn exact_symbols(
+pub(crate) fn symbols(
     response: RawResponse,
-) -> Result<Published<rift_protocol::symbol_read::ExactSymbolsResult>, RiftError> {
+) -> Result<Published<rift_protocol::mcp_symbol::SymbolsResult>, RiftError> {
     published_response(response, contract::Endpoint::Symbols.operation_id())
 }
 
@@ -251,7 +251,10 @@ mod tests {
     fn locator_source_and_position_decoders_retain_operation_evidence_for_empty_results() {
         let expected = rift_protocol::context::PublicationEvidence::new("analyzer-v1", "corpus-v1")
             .expect("publication");
-        let answer = exact_symbols(published(json!({"symbols":[]}))).expect("locator miss");
+        let answer = symbols(published(
+            json!({"revision":"rift://revision/cargo/demo@1.0.0","symbols":[]}),
+        ))
+        .expect("locator miss");
         assert!(answer.value.symbols.is_empty());
         assert_eq!(answer.evidence, expected);
         let answer = source_declarations(published(json!({"results":[]}))).expect("position miss");

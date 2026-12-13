@@ -315,7 +315,7 @@ impl RiftMcp {
             Ok(acquired) => acquired,
             Err(reason) => return Ok(Err(reason)),
         };
-        let mut exact = match tokio::time::timeout_at(
+        let exact = match tokio::time::timeout_at(
             deadline.at(),
             Box::pin(self.acquire_exact_graph(&resolved, query, limits, requested_revision)),
         )
@@ -356,9 +356,6 @@ impl RiftMcp {
         }
         warnings.extend(resolved.stale);
         warnings.extend(resolved.context_pending);
-        if let Some(exact) = &mut exact {
-            warnings.extend(exact.take_warnings());
-        }
         let retrieved_warnings = retrieved.iter().flat_map(|entry| &entry.result.warnings);
         extend_warnings(&mut warnings, retrieved_warnings.cloned());
         Ok(Ok(AcquiredGraph {
@@ -857,8 +854,7 @@ impl AcquiredGraph {
         if coverage == ProjectedRetrievals::Unavailable {
             return Ok(insufficient_coverage(warnings).into());
         }
-        let partial = exact.as_ref().is_some_and(exact::ExactFacts::is_partial)
-            || acquired.leaves_facts_out()
+        let partial = acquired.leaves_facts_out()
             || coverage == ProjectedRetrievals::Partial
             || inventory == InventoryCoverage::Partial;
         if partial && !query.admits_partial_rows() && !query.admits_partial_witness() {

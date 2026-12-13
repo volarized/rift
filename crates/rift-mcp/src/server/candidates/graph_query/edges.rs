@@ -23,7 +23,7 @@ use rift_search::sparql::{
 };
 
 use super::super::super::{RequestDeadline, ResolvedWorkspace, RiftMcp};
-use super::exact::exact_request;
+use super::exact::{candidate_request, candidate_symbol};
 use super::installed::{InstalledAnalyses, InstalledTarget};
 
 mod flows;

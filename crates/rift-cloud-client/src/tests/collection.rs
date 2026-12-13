@@ -29,7 +29,6 @@ async fn test_collection_documentation_source_uses_smaller_configured_and_advert
                 "format":"markdown","media_type":"text/markdown","selection":"package_archive","byte_length":40}
         }
     }]);
-    let documentation = value["items"][0]["documentation"].clone();
     let page: PackageSearchPage = serde_json::from_value(value).expect("documentation page");
     let mut request = search_request();
     request.target = Some(PackageSearchRequestTarget::Documentation);
@@ -65,16 +64,13 @@ async fn test_collection_documentation_source_uses_smaller_configured_and_advert
         .supported_features
         .push("symbol_documentation".to_owned());
     let mut value = symbol_result_json("demo", "first");
-    value["declarations"] = json!([]);
+    value["symbols"][0]["candidates"][0]["sources"][0]["documentation"] =
+        json!([{"format":"markdown","text":"guide"}]);
     let request = symbol_request();
-    value["documentation"] = json!({
-        "documentation_revision": "0123abcd", "truncated": false,
-        "references": [{"reference": {"identity": "5".repeat(64), "block": "1".repeat(64),
-            "target": request.fqdn, "evidence": "unique_name", "authored": "demo", "range": {"start": 1, "end": 5}},
-            "documentation": documentation, "excerpt": "guide"}]
-    });
     let mut request = request;
-    request.include.documentation = true;
+    request
+        .include
+        .insert(rift_protocol::symbol_read::SymbolSourceInclude::Documentation);
     let error = canonical_symbol_response(value.clone(), &request, 1)
         .await
         .expect_err("configured excerpt bound");

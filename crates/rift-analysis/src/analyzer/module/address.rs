@@ -15,7 +15,11 @@ pub(in crate::analyzer) fn symbol_address(
 ) -> Result<SymbolAddress, RiftError> {
     namespace.validate()?;
     let mut module = path.module().to_vec();
-    if path.is_file() {
+    let document = matches!(
+        language.name.as_str(),
+        "markdown" | "json" | "yaml" | "toml"
+    );
+    if path.is_file() && !document {
         if !matches!(language.name.as_str(), "javascript" | "typescript") {
             return errors::analysis::package_input_identity_invalid().fail();
         }

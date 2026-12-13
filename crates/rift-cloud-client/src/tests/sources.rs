@@ -185,7 +185,7 @@ async fn a_result_count_past_the_advertised_bound_and_a_disabled_client_refuse()
     let mut request = super::symbol_request();
     request.max_results = rift_protocol::symbol_read::SYMBOL_MAX_RESULTS + 1;
     let error = client
-        .symbol_with_evidence(&request)
+        .symbols_with_evidence(&request)
         .await
         .map(|read| read.value)
         .expect_err("result count past the bound");
@@ -299,12 +299,12 @@ async fn a_page_over_the_advertised_declaration_bound_refuses() {
         .page_limit_max;
     let count = usize::try_from(advertised).expect("bound fits usize") + 1;
     let mut value = super::symbol_result_json("demo", "beacon");
-    let declaration = value["declarations"][0].clone();
-    value["declarations"] = json!(vec![declaration; count]);
-    value["pagination"]["total"] = json!(count);
+    let candidate = value["symbols"][0]["candidates"][0].clone();
+    value["symbols"][0]["candidates"] = json!(vec![candidate; count]);
+    value["symbols"][0]["pagination"]["total"] = json!(count);
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(value)).await;
     let error = client
-        .symbol_with_evidence(&super::symbol_request())
+        .symbols_with_evidence(&super::symbol_request())
         .await
         .map(|read| read.value)
         .expect_err("page over the declaration bound");

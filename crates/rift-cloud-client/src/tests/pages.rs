@@ -15,12 +15,12 @@ async fn test_fixture_paged_reads_ask_for_the_advertised_page_limit() {
         assert!(pages.is_ok(), "{pages:?}");
         assert_eq!(server.state.last_query.lock().await.as_deref(), Some(asked));
         let result = client
-            .symbol_with_evidence(&symbol_request())
+            .symbols_with_evidence(&symbol_request())
             .await
             .map(|read| read.value)
             .expect("exact read");
         assert!(
-            matches!(result, ExactSymbolResult::Found { ref declarations, .. } if declarations.len() == 1)
+            matches!(&result.symbols[0], rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } if candidates.len() == 1)
         );
         assert_eq!(server.state.last_query.lock().await.as_deref(), None);
         let requests = server.state.request_log.lock().await;
@@ -136,7 +136,7 @@ async fn exact_declaration_page_keeps_its_bounds() {
     request.max_results = 1;
     let (server, client) = operation_client(OperationFixture::Valid).await;
     client
-        .symbol_with_evidence(&request)
+        .symbols_with_evidence(&request)
         .await
         .map(|read| read.value)
         .expect("exact page");

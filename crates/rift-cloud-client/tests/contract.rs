@@ -181,14 +181,14 @@ fn bound_and_shared_schema_changes_fail_validation() -> TestResult {
     assert_invalid(&document, "ReadBounds/properties/page_limit_max/maximum")?;
 
     let mut document = contract();
-    document["components"]["schemas"]["ExactSymbolResult"]["oneOf"][0]["properties"]["declarations"]
-        ["maxItems"] = json!(200);
-    assert_invalid(&document, "ExactSymbolResult/found/declarations/maxItems")?;
+    document["components"]["schemas"]["SymbolCandidate"]["properties"]["sources"]["maxItems"] =
+        json!(200);
+    assert_invalid(&document, "shared schema `SymbolCandidate` differs")?;
 
     let mut document = contract();
-    document["components"]["schemas"]["ExactSymbolsParams"]["properties"]["max_results"]["maximum"] =
+    document["components"]["schemas"]["SymbolsParams"]["properties"]["max_results"]["maximum"] =
         json!(200);
-    assert_invalid(&document, "ExactSymbolsParams/max_results/maximum")?;
+    assert_invalid(&document, "SymbolsParams/max_results/maximum")?;
 
     let mut document = contract();
     document["components"]["schemas"]["PackagePatternRequest"]["properties"]["pattern"]["maxLength"] =
@@ -251,13 +251,13 @@ fn the_source_read_bounds_are_the_ones_the_client_enforces() -> TestResult {
     assert_invalid(&document, "x-rift-page-source-bytes-max")?;
 
     let mut document = contract();
-    document["components"]["schemas"]["ExactSymbolsParams"]["properties"]["max_results"]["maximum"] =
+    document["components"]["schemas"]["SymbolsParams"]["properties"]["max_results"]["maximum"] =
         json!(99);
-    assert_invalid(&document, "ExactSymbolsParams/max_results/maximum")?;
+    assert_invalid(&document, "SymbolsParams/max_results/maximum")?;
 
     let mut document = contract();
     document["paths"]["/v1/sources"]["post"]["requestBody"]["content"]["application/json"]["schema"] =
-        json!({"$ref": "#/components/schemas/ExactSymbolsParams"});
+        json!({"$ref": "#/components/schemas/SymbolsParams"});
     assert_invalid(
         &document,
         "POST /v1/sources request must use the shared source models",
@@ -265,7 +265,7 @@ fn the_source_read_bounds_are_the_ones_the_client_enforces() -> TestResult {
 
     let mut document = contract();
     document["paths"]["/v1/sources"]["post"]["responses"]["200"]["content"]["application/json"]["schema"] =
-        json!({"$ref": "#/components/schemas/ExactSymbolResult"});
+        json!({"$ref": "#/components/schemas/SymbolCandidatesResult"});
     assert_invalid(
         &document,
         "POST /v1/sources response must use the shared source models",
@@ -511,18 +511,21 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
                 PackageSearchCandidate::try_from(item)?;
             }
         }
-        "#/components/schemas/ExactSymbolsResult" => {
-            let result =
-                serde_json::from_value::<rift_protocol::symbol_read::ExactSymbolsResult>(value)?;
-            let identity = rift_protocol::read::SymbolFqdn::parse(
-                "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+        "#/components/schemas/SymbolsResult" => {
+            let mut value = value;
+            value
+                .as_object_mut()
+                .ok_or("symbol result")?
+                .remove("analyzer_revision");
+            value
+                .as_object_mut()
+                .ok_or("symbol result")?
+                .remove("corpus_revision");
+            let result = serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsResult>(value)?;
+            let request: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(
+                json!({"fqdn":"rift://symbol/rust/itoa#Buffer","max_results":5}),
             )?;
-            assert!(
-                result
-                    .symbols
-                    .iter()
-                    .all(|entry| entry.is_valid_for(&identity))
-            );
+            assert!(result.is_valid_for_request(&request));
         }
         "#/components/schemas/EdgeSearchPage" => {
             let page: rift_protocol::edge_read::EdgeSearchPage = serde_json::from_value(value)?;
@@ -578,7 +581,7 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
         | "#/components/schemas/EdgeSearchRequest"
         | "#/components/schemas/FlowsParams"
         | "#/components/schemas/PackagePatternRequest"
-        | "#/components/schemas/ExactSymbolsParams"
+        | "#/components/schemas/SymbolsParams"
         | "#/components/schemas/ReadSourceParams"
         | "#/components/schemas/FindDeclarationsParams" => return Ok(false),
         other => return Err(format!("contract example names no generated type: {other}").into()),
@@ -700,7 +703,7 @@ fn exact_symbol_contract_rejects_name_selectors_and_hit_pages() -> TestResult {
     let mut document = contract();
     document["paths"]["/v1/symbols"]["post"]["requestBody"]["content"]["application/json"]["schema"] =
         json!({"$ref": "#/components/schemas/PackageSymbolRequest"});
-    assert_invalid(&document, "request must use ExactSymbolsParams")?;
+    assert_invalid(&document, "request must use SymbolsParams")?;
 
     let mut document = contract();
     document["paths"]["/v1/symbols"]["post"]["parameters"] =
@@ -710,7 +713,7 @@ fn exact_symbol_contract_rejects_name_selectors_and_hit_pages() -> TestResult {
     let mut document = contract();
     document["paths"]["/v1/symbols"]["post"]["responses"]["200"]["content"]["application/json"]["schema"] =
         json!({"$ref": "#/components/schemas/PackageSymbolPage"});
-    assert_invalid(&document, "200 response must use ExactSymbolsResult")?;
+    assert_invalid(&document, "200 response must use SymbolsResult")?;
     Ok(())
 }
 
@@ -722,15 +725,15 @@ fn exact_symbol_contract_answers_each_outcome_in_the_list() -> TestResult {
     assert_invalid(&document, "response statuses differ")?;
 
     let mut document = contract();
-    document["components"]["schemas"]["ExactSymbolsParams"]["required"] = json!([]);
-    assert_invalid(&document, "shared schema `ExactSymbolsParams` differs")?;
+    document["components"]["schemas"]["SymbolsParams"]["required"] = json!([]);
+    assert_invalid(&document, "shared schema `SymbolsParams` differs")?;
 
     let mut document = contract();
-    document["components"]["schemas"]["ExactSymbolResult"]["oneOf"]
+    document["components"]["schemas"]["SymbolCandidatesResult"]["anyOf"]
         .as_array_mut()
         .ok_or("symbol outcomes must be an array")?
         .truncate(1);
-    assert_invalid(&document, "shared schema `ExactSymbolResult` differs")?;
+    assert_invalid(&document, "shared schema `SymbolCandidatesResult` differs")?;
     Ok(())
 }
 

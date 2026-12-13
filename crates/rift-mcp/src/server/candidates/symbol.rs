@@ -22,7 +22,10 @@ impl RiftMcp {
                 .revision
                 .as_ref()
                 .and_then(rift_protocol::revision::Revision::git_revision);
-            let answer = if git.is_some() {
+            let remote_source = params.source.as_ref().is_some_and(|source| {
+                source.namespace() != rift_protocol::identity::SourceNamespace::Local
+            });
+            let answer = if git.is_some() && !remote_source {
                 self.read_at(git, move |reads| candidate_read(reads, &params, true))
                     .await?
             } else {
@@ -43,6 +46,26 @@ impl RiftMcp {
         resolved: &super::super::ResolvedWorkspace,
         params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
+        let remote = params.source.as_ref().is_some_and(|source| {
+            source.namespace() != rift_protocol::identity::SourceNamespace::Local
+        });
+        if remote {
+            let configuration = resolved.published.configuration.global_configuration();
+            let client = self
+                .global
+                .client(&configuration)
+                .await
+                .map_err(read_failure)?
+                .with_read_context(
+                    crate::global::importer_context(resolved.published.reads.dependency_context())
+                        .map_err(read_failure)?,
+                )
+                .map_err(read_failure)?;
+            let deadline = self.request_deadline().await;
+            let answer =
+                within_deadline(deadline, "symbols", client.symbols_with_evidence(&params)).await?;
+            return Ok(Json(answer.value));
+        }
         let ready = resolved.published.preparation.is_none();
         self.current_tree_read(resolved, !resolved.verified_current, move |reads| {
             candidate_read(reads, &params, ready)

@@ -32,10 +32,6 @@ use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
 /// The package the fixture collection holds, as `manager`, `name`, and `version`.
 pub(crate) const COLLECTED: (&str, &str, &str) = ("cargo", "demo", "1.0.0");
 
-/// The oldest release of [`COLLECTED`] whose history the fixture answers: the one that
-/// introduced each collected declaration.
-pub(crate) const INTRODUCING_RELEASE: &str = "rift://revision/cargo/demo@0.9.0";
-
 /// The source unit every collected declaration lives in.
 pub(crate) const COLLECTED_UNIT: &str = "rift://source/cargo/demo/~/src/lib.rs";
 
@@ -731,78 +727,49 @@ fn page(items: &[Value], warnings: &Value) -> Value {
     })
 }
 
-/// The `/v1/symbols` answer to `body`: one entry per requested symbol, in request order, a
-/// found symbol with its page of declarations.
 fn symbols_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) -> Response {
-    let entries = requested_ids(&body["fqdn"])
-        .into_iter()
-        .map(|id| {
-            let mut single = body.clone();
-            single["fqdn"] = id;
-            numbered_result(
-                symbols(fixture, &single),
-                "declarations",
-                body["page"].as_u64().unwrap_or(1),
-                body["max_results"].as_u64().unwrap_or(10),
-            )
-        })
-        .collect::<Vec<_>>();
-    state.response(json!({ "symbols": entries }))
+    use rift_protocol::identity::{SymbolAddress, SymbolFqdn};
+    let mut revision = body["revision"].as_str().map(str::to_owned);
+    let entries=requested_ids(&body["fqdn"]).into_iter().map(|logical| {
+        let internal=fixture_declarations(fixture).iter().map(|name|collected_identity(fixture,name)).chain(NAMED_POSITIONS.iter().map(named_identity)).find(|id| {
+            SymbolFqdn::parse(id).ok().and_then(|id|SymbolAddress::new(&id.language(),&id.path()).ok()).is_some_and(|id|json!(id)==logical)
+        });
+        let candidates=internal.map(|id| {
+            let request=json!({"fqdn":id});let symbol=symbol_metadata(fixture,&id);
+            revision=Some(release_revision(&id).as_str().expect("release").to_owned());
+            let selected=syntax_fixture(fixture,&request).expect("source fixture");
+            let origin:Option<rift_protocol::identity::ReleaseOrigin>=selected.get("origin").cloned().map(serde_json::from_value).transpose().expect("origin");
+            let state=rift_protocol::revision::Revision::parse(revision.as_deref().expect("revision")).expect("revision");
+            let sources=selected["declarations"].as_array().expect("declarations").iter().map(|entry| {
+                let span=serde_json::from_value(entry["span"].clone()).expect("span");
+                let uri=rift_protocol::source_bytes::selected_source_address(&span,&state,origin.as_ref()).expect("source");
+                json!({"uri":uri,"language":symbol["language"],"origin":symbol["origin"]})
+            }).collect::<Vec<_>>();
+            vec![json!({"symbol":{"fqdn":logical,"name":symbol["name"],"kind":symbol["kind"]},"sources":sources})]
+        }).unwrap_or_default();
+        let page=body["page"].as_u64().unwrap_or(1);let max=body["max_results"].as_u64().unwrap_or(10);let pagination=rift_protocol::read::Pagination::new(page,max,candidates.len() as u64);let candidates=candidates.into_iter().skip(pagination.offset()).take(usize::try_from(max).expect("fixture page size fits usize")).collect::<Vec<_>>();
+        json!({"fqdn":logical,"candidates":candidates,"pagination":pagination})
+    }).collect::<Vec<_>>();
+    state.response(json!({"revision":revision.unwrap_or_else(||"rift://revision/cargo/demo@1.0.0".into()),"symbols":entries}))
 }
 
-/// The exact result for the canonical object named by `request`, retaining its original
-/// location.
-fn symbols(fixture: SymbolFixture, request: &Value) -> Value {
-    let id = request["fqdn"].as_str().unwrap_or_default();
+/// Metadata of an established package or runtime declaration.
+fn symbol_metadata(fixture: SymbolFixture, id: &str) -> Value {
+    if id == named_identity(&NAMED_POSITIONS[0]) {
+        return json!({"language":"python", "name":"len", "kind":"function",
+            "origin":{"location":"stdlib", "source_kind":"authored",
+                "runtime":{"runtime":PYTHON_STANDARD_LIBRARY.1,"version":PYTHON_STANDARD_LIBRARY.2}}});
+    }
+    if id == named_identity(&NAMED_POSITIONS[1]) {
+        return json!({"language":"python", "name":"greet", "kind":"function",
+            "origin":{"location":"dependency","source_kind":"authored","package":package_value(GREETING)}});
+    }
     let declaration = fixture_declarations(fixture)
         .iter()
         .copied()
-        .find(|name| collected_identity(fixture, name) == id);
-    if id == named_identity(&NAMED_POSITIONS[0]) {
-        return runtime_symbol();
-    }
-    if id == named_identity(&NAMED_POSITIONS[1]) {
-        return greeting_symbol();
-    }
-    let Some(declaration) = declaration else {
-        let mut answer = json!({"outcome":"missing", "symbol_not_found":{"fqdn":id,"alternatives":[]},"revision":release_revision(id)});
-        if let Some(origin) = release_origin(id) {
-            answer["origin"] = origin;
-        }
-        return answer;
-    };
-    let hit = collected_hit(fixture, declaration, false);
-    let binding = json!({"origin":hit["symbol"]["origin"],"unit":hit["unit"],"range":hit["range"],"line":hit["line"],"signature_indices":[],"type_indices":[],"documentation_indices":[]});
-    let mut found = json!({"outcome":"found", "symbol":hit["symbol"], "declarations":[binding],"revision":release_revision(id)});
-    if request["include"]["documentation"] == json!(true) {
-        found["documentation"] = json!({
-            "documentation_revision": "0123abcd",
-            "references": [],
-            "truncated": false,
-        });
-    }
-    if request["include"]["history"] == json!(true) {
-        found["history"] = release_history(id);
-    }
-    found
-}
-
-/// The release history of a collected `demo` symbol `fqdn`: [`COLLECTED`] changed its body,
-/// and [`INTRODUCING_RELEASE`], the oldest release the fixture collected, introduced it.
-fn release_history(id: &str) -> Value {
-    let (manager, name, version) = COLLECTED;
-    json!({
-        "symbol": id,
-        "edges": [
-            {
-                "edge": "changed_in_release",
-                "revision": format!("rift://revision/{manager}/{name}@{version}"),
-                "change": "body_changed"
-            },
-            {"edge": "introduced_in_release", "revision": INTRODUCING_RELEASE}
-        ],
-        "complete": true
-    })
+        .find(|name| collected_identity(fixture, name) == id)
+        .expect("established fixture identity");
+    collected_hit(fixture, declaration, false)["symbol"].clone()
 }
 
 /// The release revision the global API answers a package or runtime symbol `fqdn` at: the one
@@ -1084,56 +1051,6 @@ fn runtime_syntax_fixture(request: &Value) -> Value {
         answer["revision"] = revision.clone();
     }
     answer
-}
-
-/// The runtime `len` declaration at its range in the embedded standard library stub.
-fn runtime_symbol() -> Value {
-    let builtins = python_runtime::builtins();
-    let (start, end) = runtime_declaration();
-    let line = builtins[..start].matches('\n').count() + 1;
-    let origin = json!({
-        "location":"stdlib", "source_kind":"authored",
-        "runtime":{"runtime":PYTHON_STANDARD_LIBRARY.1, "version":PYTHON_STANDARD_LIBRARY.2}
-    });
-    let declaration = json!({
-        "origin":origin, "unit":named_unit(&NAMED_POSITIONS[0]),
-        "range":{"start":start,"end":end}, "line":line,
-        "signature_indices":[], "type_indices":[], "documentation_indices":[]
-    });
-    json!({
-        "outcome":"found",
-        "revision":release_revision(&named_identity(&NAMED_POSITIONS[0])),
-        "symbol":{
-            "fqdn":named_identity(&NAMED_POSITIONS[0]), "language":"python",
-            "name":"len", "kind":"function", "origin":origin
-        },
-        "declarations":[declaration]
-    })
-}
-
-fn greeting_symbol() -> Value {
-    let source = GREETING_SOURCE
-        .split("\n\n")
-        .next()
-        .expect("greet declaration");
-    let origin = json!({
-        "location":"dependency", "package":package_value(GREETING),
-        "source_kind":"authored"
-    });
-    let declaration = json!({
-        "origin":origin, "unit":named_unit(&NAMED_POSITIONS[1]),
-        "range":{"start":0,"end":source.len()}, "line":1,
-        "signature_indices":[], "type_indices":[], "documentation_indices":[]
-    });
-    json!({
-        "outcome":"found",
-        "revision":release_revision(&named_identity(&NAMED_POSITIONS[1])),
-        "symbol":{
-            "fqdn":named_identity(&NAMED_POSITIONS[1]), "language":"python", "registry":origin["package"]["registry"],
-            "name":"greet", "kind":"function", "origin":origin
-        },
-        "declarations":[declaration]
-    })
 }
 
 /// The search page for `request`: in the precise phase, each collected declaration one of

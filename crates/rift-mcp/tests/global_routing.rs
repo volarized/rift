@@ -635,9 +635,9 @@ async fn successful_search_uses_remote_phases_without_local_request_fields() -> 
     Ok(())
 }
 
-/// #751: package history predicates name the collected releases.
+/// Released history is refused as a whole without acquiring candidate metadata.
 #[tokio::test]
-async fn a_package_history_query_reads_release_edges() -> TestResult {
+async fn a_package_history_query_refuses_the_unavailable_feature() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
@@ -646,22 +646,26 @@ async fn a_package_history_query_reads_release_edges() -> TestResult {
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (_directory, client, server_task) = workspace.served;
-    let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    for (predicate, revision) in [
-        ("introducedIn", global_api::INTRODUCING_RELEASE),
-        ("changedIn", "rift://revision/cargo/demo@1.0.0"),
+    for id in [
+        global_api::collected_identity(SymbolFixture::Valid, "beacon"),
+        global_api::named_identity(&global_api::NAMED_POSITIONS[0]),
     ] {
-        let text = format!("SELECT ?release {{ <{id}> :{predicate} ?release }}");
-        let request = tool_request("search", &json!({"query": text}));
-        let answer = call_retrying_acceptance(&client, request).await?;
-        assert_eq!(answer["answer"]["result"], "bindings", "{answer}");
-        assert_eq!(
-            answer["answer"]["bindings"],
-            json!([
-                {"release": {"type": "iri", "value": revision}}
-            ]),
-            "{answer}"
-        );
+        for predicate in ["introducedIn", "changedIn", "removedIn"] {
+            let text = format!("SELECT ?release {{ <{id}> :{predicate} ?release }}");
+            let request = tool_request("search", &json!({"query": text}));
+            let (answer, warnings) =
+                ReadDiagnostics::observe(call_retrying_acceptance(&client, request)).await?;
+            assert_eq!(answer["outcome"], "unavailable", "{answer}");
+            assert_eq!(answer["reason"], "no_results_found", "{answer}");
+            assert_eq!(
+                json!(warnings),
+                json!([{
+                    "code":"global_page_warning", "warning_code":"feature_unavailable",
+                    "detail":"history for released packages and runtimes is unavailable"
+                }]),
+                "{answer}"
+            );
+        }
     }
     client.cancel().await?;
     server_task.await?;

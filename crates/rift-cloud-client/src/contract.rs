@@ -446,30 +446,20 @@ fn validate_symbol_contract(document: &Value) -> Result<(), String> {
         return Err("POST /v1/symbols must not declare query selectors".to_owned());
     }
     let request = &operation["requestBody"]["content"]["application/json"]["schema"];
-    if request != &json!({"$ref": "#/components/schemas/ExactSymbolsParams"}) {
-        return Err("POST /v1/symbols request must use ExactSymbolsParams".to_owned());
+    if request != &json!({"$ref": "#/components/schemas/SymbolsParams"}) {
+        return Err("POST /v1/symbols request must use SymbolsParams".to_owned());
     }
     let response = &operation["responses"]["200"]["content"]["application/json"]["schema"];
-    if response != &json!({"$ref": "#/components/schemas/ExactSymbolsResult"}) {
-        return Err("POST /v1/symbols 200 response must use ExactSymbolsResult".to_owned());
+    if response != &json!({"$ref": "#/components/schemas/SymbolsResult"}) {
+        return Err("POST /v1/symbols 200 response must use SymbolsResult".to_owned());
     }
     let schemas = &document["components"]["schemas"];
     let max_results_max = rift_protocol::read::PAGE_LIMIT_MAX;
-    for (path, actual, expected) in [
-        (
-            "ExactSymbolResult/found/declarations/maxItems",
-            schemas["ExactSymbolResult"]["oneOf"][0]["properties"]["declarations"]["maxItems"]
-                .as_u64(),
-            max_results_max,
-        ),
-        (
-            "ExactSymbolsParams/max_results/maximum",
-            schemas["ExactSymbolsParams"]["properties"]["max_results"]["maximum"].as_u64(),
-            max_results_max,
-        ),
-    ] {
-        expect_bound(path, actual, expected)?;
-    }
+    expect_bound(
+        "SymbolsParams/max_results/maximum",
+        schemas["SymbolsParams"]["properties"]["max_results"]["maximum"].as_u64(),
+        max_results_max,
+    )?;
     Ok(())
 }
 
@@ -868,8 +858,8 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<DocumentationContext>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchHit>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchTraversal>();
-    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolsParams>();
-    let _ = generator.subschema_for::<rift_protocol::symbol_read::ExactSymbolsResult>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_symbol::SymbolsParams>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_symbol::SymbolsResult>();
     let _ = generator.subschema_for::<rift_protocol::source_bytes::ReadSourceResult>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsParams>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsResult>();
@@ -904,8 +894,9 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
                 }),
         )
         .collect();
+    restrict_symbol_reasons(&mut schemas["SymbolUnavailableReason"]);
     let mut requests = vec![
-        "ExactSymbolsParams".to_owned(),
+        "SymbolsParams".to_owned(),
         "EdgeSearchRequest".to_owned(),
         "FlowsParams".to_owned(),
         "ReadSourceParams".to_owned(),
@@ -933,10 +924,36 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
         }
     }
     let evidence = schemas["PublicationEvidence"].clone();
-    for name in ["SourceRead", "SourceUnavailable", "FindDeclarationsResult"] {
+    for name in [
+        "SourceRead",
+        "SourceUnavailable",
+        "FindDeclarationsResult",
+        "SymbolsResult",
+    ] {
         add_source_publication_evidence(&mut schemas[name], &evidence);
     }
     schemas
+}
+
+fn restrict_symbol_reasons(reasons: &mut Value) {
+    let allowed = crate::symbol::PUBLIC_SYMBOL_REASONS
+        .iter()
+        .map(|reason| serde_json::to_value(reason).expect("symbol reason is serializable"))
+        .collect::<Vec<_>>();
+    let descriptions = reasons["enum"]
+        .as_array()
+        .expect("reason values")
+        .iter()
+        .zip(
+            reasons["x-enum-descriptions"]
+                .as_array()
+                .expect("reason descriptions"),
+        )
+        .filter(|(reason, _)| allowed.contains(reason))
+        .map(|(_, description)| description.clone())
+        .collect::<Vec<_>>();
+    reasons["enum"] = json!(allowed);
+    reasons["x-enum-descriptions"] = json!(descriptions);
 }
 
 fn add_source_publication_evidence(schema: &mut Value, evidence: &Value) {

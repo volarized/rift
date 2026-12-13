@@ -1490,97 +1490,6 @@ pub struct DocumentationLicenseFile {
 /// The first eight lowercase hex characters of a SHA-256. The full digest is computed and
 /// compared internally; only this short form ever reaches the wire.
 pub type Digest = String;
-/// Bounded documentation context requested for one exact declaration.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct DocumentationContext {
-    /// The first eight lowercase hex characters of a SHA-256. The full digest is computed and
-    /// compared internally; only this short form ever reaches the wire.
-    pub documentation_revision: String,
-    /// References ordered by evidence, source, block range, and identity.
-    pub references: Vec<DocumentationReferenceHit>,
-    /// Whether the reference count or total excerpt bytes reached its bound.
-    pub truncated: bool,
-    /// Incomplete source conditions for requested excerpts.
-    pub warnings: Option<Vec<DocumentationWarning>>,
-}
-/// One exact declaration reference and the documentation containing it.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct DocumentationReferenceHit {
-    /// An exact declaration reference authored inside standalone documentation.
-    pub reference: DocumentationReference,
-    /// One documentation block projected from its existing content owner.
-    pub documentation: DocumentationHit,
-    /// Bytes read from the existing content owner within the response bound.
-    pub excerpt: Option<String>,
-}
-/// An exact declaration reference authored inside standalone documentation.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct DocumentationReference {
-    /// Full lowercase SHA-256 digest for documentation content and identity.
-    pub identity: String,
-    /// Full lowercase SHA-256 digest for documentation content and identity.
-    pub block: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    pub target: String,
-    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
-    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
-    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
-    /// another, so that `end` is never below `start` is asserted by the surface
-    /// validation tests instead.
-    pub range: TextRange,
-    /// Exact authored spelling.
-    pub authored: String,
-    /// Evidence establishing a documentation reference, ordered strongest first.
-    pub evidence: DocumentationReferenceEvidence,
-}
-/// Evidence establishing a documentation reference, ordered strongest first.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum DocumentationReferenceEvidence {
-    /// A typed contribution naming an exact declaration.
-    #[default]
-    Provider,
-    /// An authored link resolving to one declaration location.
-    AuthoredLink,
-    /// Inline code equal to one declaration's qualified name.
-    QualifiedName,
-    /// Inline code equal to one unique declaration name.
-    UniqueName,
-}
-impl core::fmt::Display for DocumentationReferenceEvidence {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Provider => write!(f, "provider"),
-            Self::AuthoredLink => write!(f, "authored_link"),
-            Self::QualifiedName => write!(f, "qualified_name"),
-            Self::UniqueName => write!(f, "unique_name"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for DocumentationReferenceEvidence {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "provider" => Ok(DocumentationReferenceEvidence::Provider),
-            "authored_link" => Ok(DocumentationReferenceEvidence::AuthoredLink),
-            "qualified_name" => Ok(DocumentationReferenceEvidence::QualifiedName),
-            "unique_name" => Ok(DocumentationReferenceEvidence::UniqueName),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &["provider", "authored_link", "qualified_name", "unique_name"],
-                    ),
-                )
-            }
-        }
-    }
-}
 /// One bounded warning with repeated conditions counted per source.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -2600,8 +2509,7 @@ impl<'de> serde::Deserialize<'de> for TraversalDirection {
         }
     }
 }
-/// Reads one exact logical symbol, or each of a list, by canonical address at one revision:
-/// the request `/v1/symbols` answers.
+/// Reads independent candidates for each public symbol address in request order.
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,
@@ -2612,62 +2520,700 @@ impl<'de> serde::Deserialize<'de> for TraversalDirection {
     oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields, default)]
-pub struct ExactSymbolsParams {
-    /// Canonical symbol address, or a list of distinct addresses. The answer holds one entry
-    /// per address, in request order.
-    pub fqdn: ExactSymbolsParamsFqdn,
-    /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
-    #[validate(length(min = 1u64, max = 4_096u64))]
-    pub registry: Option<String>,
-    /// The optional `symbols` projections the caller opts into. An omitted member is `false`.
-    pub include: Option<SymbolInclude>,
+pub struct SymbolsParams {
+    /// Public symbol address, or a bounded list of distinct addresses.
+    pub fqdn: SymbolsParamsFqdn,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
         regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
     )]
     pub revision: Option<String>,
-    /// Declarations per page of each entry, at most 10,000.
-    #[validate(range(min = 1, max = 10000))]
-    #[default(Some(10u64))]
-    pub max_results: Option<u64>,
-    /// The 1-based page of each entry's declarations.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
+    pub source: Option<String>,
+    pub binding: Option<std::collections::HashMap<String, String>>,
+    /// Metadata requested beside each source, including sources without bytes.
+    pub include: Option<Vec<SymbolsParamsInclude>>,
+    /// One-based candidate page after selection.
     #[validate(range(min = 1))]
     #[default(Some(1u64))]
     pub page: Option<u64>,
+    /// Candidates per page, at most 10,000.
+    #[validate(range(min = 1, max = 10000))]
+    #[default(Some(10u64))]
+    pub max_results: Option<u64>,
     /// Owners and optional states selected before a read groups or pages its results.
     #[validate(nested)]
     pub context: Option<ReadContext>,
 }
-/// The optional `symbols` projections the caller opts into. An omitted member is `false`.
+/// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+pub type SymbolAddress = String;
+/// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+pub type SourceAddress = String;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
+pub struct SymbolBinding {
+    /// Additional properties not defined in the schema.
+    #[serde(flatten)]
+    pub additional_properties: std::collections::HashMap<String, String>,
+}
+/// Candidate results in the same order as the requested public addresses.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolsResult {
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    pub revision: String,
+    /// Candidates or a typed unavailable result for each requested address.
+    pub symbols: Vec<SymbolCandidatesResult>,
+    /// Analyzer revision supplied by the operation that read the publication.
+    pub analyzer_revision: String,
+    /// Corpus revision covering the selected releases, artifacts and resolver inputs.
+    pub corpus_revision: String,
+}
+/// Candidates, proven absence, or explicit selection unavailability.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum SymbolCandidatesResult {
+    /// Presence or absence could not be established for the requested selection.
+    #[default]
+    Object(SymbolCandidatesResultObject),
+    /// The selection is established. Empty candidates prove absence only on the first page.
+    Object2(SymbolCandidatesResultObject2),
+}
+/// Why an exact selection cannot establish presence or definite absence.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
+pub enum SymbolUnavailableReason {
+    /// The selected release has no accepted publication.
+    #[default]
+    ExactRelease,
+    /// The selected index is preparing.
+    IndexPreparing,
+    /// The serving read failed.
+    ReadFailed,
+    /// The publication failed validation.
+    CorruptPublication,
+    /// The read found nothing for this selection.
+    NoResultsFound,
+    /// The requested captured view expired or was explicitly removed.
+    ViewExpired,
+    /// The captured view belongs to another workspace or scope mapping.
+    ViewContext,
+    /// The selected candidate set or projected response exceeds its advertised bound.
+    ResultBound,
+    /// Source and complete binding selectors do not establish one applicable selection.
+    Selection,
+}
+impl core::fmt::Display for SymbolUnavailableReason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ExactRelease => write!(f, "exact_release"),
+            Self::IndexPreparing => write!(f, "index_preparing"),
+            Self::ReadFailed => write!(f, "read_failed"),
+            Self::CorruptPublication => write!(f, "corrupt_publication"),
+            Self::NoResultsFound => write!(f, "no_results_found"),
+            Self::ViewExpired => write!(f, "view_expired"),
+            Self::ViewContext => write!(f, "view_context"),
+            Self::ResultBound => write!(f, "result_bound"),
+            Self::Selection => write!(f, "selection"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "exact_release" => Ok(SymbolUnavailableReason::ExactRelease),
+            "index_preparing" => Ok(SymbolUnavailableReason::IndexPreparing),
+            "read_failed" => Ok(SymbolUnavailableReason::ReadFailed),
+            "corrupt_publication" => Ok(SymbolUnavailableReason::CorruptPublication),
+            "no_results_found" => Ok(SymbolUnavailableReason::NoResultsFound),
+            "view_expired" => Ok(SymbolUnavailableReason::ViewExpired),
+            "view_context" => Ok(SymbolUnavailableReason::ViewContext),
+            "result_bound" => Ok(SymbolUnavailableReason::ResultBound),
+            "selection" => Ok(SymbolUnavailableReason::Selection),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "exact_release",
+                            "index_preparing",
+                            "read_failed",
+                            "corrupt_publication",
+                            "no_results_found",
+                            "view_expired",
+                            "view_context",
+                            "result_bound",
+                            "selection",
+                        ],
+                    ),
+                )
+            }
+        }
+    }
+}
+/// Language-established contributions belonging to one independent candidate.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolCandidate {
+    /// Logical fields of one independent candidate.
+    pub symbol: CandidateSymbol,
+    pub binding: Option<std::collections::HashMap<String, String>>,
+    /// Selected contributions, including metadata for fileless origins.
+    pub sources: Vec<SymbolSource>,
+}
+/// Logical fields of one independent candidate.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateSymbol {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub fqdn: String,
+    /// Provider-established display name.
+    pub name: String,
+    /// A provider-local kind preserving the construct name used by that language implementation.
+    pub kind: String,
+    /// Portable symbol categories supplied by the provider.
+    pub kinds: Option<Vec<SymbolKind>>,
+}
+/// One contribution's origin, language and requested metadata, independent of byte availability.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolSource {
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub uri: String,
+    /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
+    pub language: String,
+    /// Where a symbol belongs and how its declaration came to exist. Source location and
+    /// generation are separate: generated code can belong to the project or to a dependency.
+    /// Absent from `Symbol` entirely when it says a project declaration, authored, with no
+    /// package.
+    pub origin: SymbolOrigin,
+    /// Requested callable forms in their authored syntax languages.
+    pub signatures: Option<Vec<Signature>>,
+    /// Requested documentation in its authored markup.
+    pub documentation: Option<Vec<Documentation>>,
+}
+/// The requested page and the size of its complete result set.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct Pagination {
+    /// The 1-based page this answer serves.
+    pub page: u64,
+    /// Page count, zero when the result set is empty.
+    pub pages: u64,
+    /// Results per page.
+    pub max_results: u64,
+    /// Total results within the server's result bound.
+    pub total: u64,
+}
+/// A source read or a typed refusal of the selected state.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum ReadSourceResult {
+    /// Source bytes with syntax metadata when the selected context establishes it.
+    #[default]
+    Read(SourceRead),
+    /// A typed refusal of a source read.
+    Unavailable(SourceUnavailable),
+}
+/// Source bytes with syntax metadata when the selected context establishes it.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct SourceRead {
+    /// One content entry for the selected range.
+    pub contents: Vec<SourceContent>,
+    /// Elements entirely in range. An empty list establishes that no elements fit.
+    pub syntax: Option<Vec<SourceSyntaxElement>>,
+    /// Analyzer revision supplied by the operation that read the publication.
+    pub analyzer_revision: String,
+    /// Corpus revision covering the selected releases, artifacts and resolver inputs.
+    pub corpus_revision: String,
+}
+/// Bytes of one source, represented as UTF-8 text or base64.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum SourceContent {
+    /// UTF-8 source bytes.
+    #[default]
+    Address(SourceContentSourceAddress),
+    /// Source bytes that do not form UTF-8.
+    Address2(SourceContentSourceAddress2),
+}
+/// One grammar element in the selected file. Offsets refer to the full file.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct SourceSyntaxElement {
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub unit: String,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    pub contribution: Option<String>,
+    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
+    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
+    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
+    /// another, so that `end` is never below `start` is asserted by the surface
+    /// validation tests instead.
+    pub range: TextRange,
+    /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
+    pub language: String,
+    /// A provider-local kind preserving the construct name used by that language implementation.
+    pub kind: String,
+    /// Portable syntax kinds.
+    pub kinds: Option<Vec<SyntaxKind>>,
+    /// Pre-order position in the file's syntax table.
+    pub index: u64,
+    /// Enclosing element's position in this table.
+    pub parent: Option<u64>,
+}
+/// Portable structural kinds, so a filter can ask for bodies or imports without knowing the
+/// grammar that produced them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
+pub enum SyntaxKind {
+    /// Introduces a name.
+    #[default]
+    Declaration,
+    /// Supplies the implementation behind a declared name.
+    Definition,
+    /// The implementation part of a declaration.
+    Body,
+    /// A delimited group of statements.
+    Block,
+    /// One executable step.
+    Statement,
+    /// Computes a value.
+    Expression,
+    /// Spells a type.
+    TypeExpression,
+    /// Brings an external name into scope.
+    Import,
+    /// Exposes a name outside its unit.
+    Export,
+    /// A declared input of a callable.
+    Parameter,
+    /// A value passed at a call site.
+    Argument,
+    /// A decorator or attribute qualifying a construct.
+    Annotation,
+    /// Commentary the language ignores.
+    Comment,
+    /// A name as written in the source.
+    Identifier,
+    /// A value written out directly.
+    Literal,
+    /// A destructuring or match pattern.
+    Pattern,
+    /// Produced by a tool rather than authored.
+    Generated,
+    /// Belongs to test code.
+    Test,
+}
+impl core::fmt::Display for SyntaxKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Declaration => write!(f, "declaration"),
+            Self::Definition => write!(f, "definition"),
+            Self::Body => write!(f, "body"),
+            Self::Block => write!(f, "block"),
+            Self::Statement => write!(f, "statement"),
+            Self::Expression => write!(f, "expression"),
+            Self::TypeExpression => write!(f, "type_expression"),
+            Self::Import => write!(f, "import"),
+            Self::Export => write!(f, "export"),
+            Self::Parameter => write!(f, "parameter"),
+            Self::Argument => write!(f, "argument"),
+            Self::Annotation => write!(f, "annotation"),
+            Self::Comment => write!(f, "comment"),
+            Self::Identifier => write!(f, "identifier"),
+            Self::Literal => write!(f, "literal"),
+            Self::Pattern => write!(f, "pattern"),
+            Self::Generated => write!(f, "generated"),
+            Self::Test => write!(f, "test"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for SyntaxKind {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "declaration" => Ok(SyntaxKind::Declaration),
+            "definition" => Ok(SyntaxKind::Definition),
+            "body" => Ok(SyntaxKind::Body),
+            "block" => Ok(SyntaxKind::Block),
+            "statement" => Ok(SyntaxKind::Statement),
+            "expression" => Ok(SyntaxKind::Expression),
+            "type_expression" => Ok(SyntaxKind::TypeExpression),
+            "import" => Ok(SyntaxKind::Import),
+            "export" => Ok(SyntaxKind::Export),
+            "parameter" => Ok(SyntaxKind::Parameter),
+            "argument" => Ok(SyntaxKind::Argument),
+            "annotation" => Ok(SyntaxKind::Annotation),
+            "comment" => Ok(SyntaxKind::Comment),
+            "identifier" => Ok(SyntaxKind::Identifier),
+            "literal" => Ok(SyntaxKind::Literal),
+            "pattern" => Ok(SyntaxKind::Pattern),
+            "generated" => Ok(SyntaxKind::Generated),
+            "test" => Ok(SyntaxKind::Test),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "declaration",
+                            "definition",
+                            "body",
+                            "block",
+                            "statement",
+                            "expression",
+                            "type_expression",
+                            "import",
+                            "export",
+                            "parameter",
+                            "argument",
+                            "annotation",
+                            "comment",
+                            "identifier",
+                            "literal",
+                            "pattern",
+                            "generated",
+                            "test",
+                        ],
+                    ),
+                )
+            }
+        }
+    }
+}
+/// A typed refusal of a source read.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum SourceUnavailable {
+    /// The selected source is unavailable.
+    #[default]
+    SymbolUnavailableReason(SourceUnavailableSymbolUnavailableReason),
+}
+/// Finds the declarations holding positions in their selected source states.
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields)]
+pub struct FindDeclarationsParams {
+    /// How a language engine counts characters within a source line.
+    pub position_encoding: PositionEncoding,
+    /// Positions to answer once, retaining request order.
+    #[validate(length(min = 1u64, max = 1_000u64), nested)]
+    pub positions: Vec<SourcePosition>,
+    /// Owners and optional states selected before a read groups or pages its results.
+    #[validate(nested)]
+    pub context: Option<ReadContext>,
+}
+/// How a language engine counts characters within a source line.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+pub enum PositionEncoding {
+    /// UTF-8 bytes.
+    #[serde(rename = "utf-8")]
+    #[default]
+    Utf8,
+    /// UTF-16 code units.
+    #[serde(rename = "utf-16")]
+    Utf16,
+}
+impl core::fmt::Display for PositionEncoding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Utf8 => write!(f, "utf-8"),
+            Self::Utf16 => write!(f, "utf-16"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for PositionEncoding {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "utf-8" => Ok(PositionEncoding::Utf8),
+            "utf-16" => Ok(PositionEncoding::Utf16),
+            _ => Err(serde::de::Error::unknown_variant(&s, &["utf-8", "utf-16"])),
+        }
+    }
+}
+/// One exact position in a whole collected source. Lines end at LF, CRLF or EOF.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields)]
+pub struct SourcePosition {
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
+    pub unit: String,
+    /// Zero-based source line.
+    #[validate(range(min = 0_u64, max = 2_147_483_647_u64))]
+    pub line: u64,
+    /// Zero-based offset counted using the request's position encoding.
+    /// Positions use character boundaries within the decoded line, including its end.
+    #[validate(range(min = 0_u64, max = 2_147_483_647_u64))]
+    pub character: u64,
+}
+/// One answer per submitted position, in request order.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct FindDeclarationsResult {
+    /// Exact outcomes in request order.
+    pub results: Vec<DeclarationPositionResult>,
+    /// Analyzer revision supplied by the operation that read the publication.
+    pub analyzer_revision: String,
+    /// Corpus revision covering the selected releases, artifacts and resolver inputs.
+    pub corpus_revision: String,
+}
+/// One submitted source position and its exact declaration outcome.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(untagged)]
+pub enum DeclarationPositionResult {
+    /// An established declaration holds this exact position.
+    #[default]
+    Object(DeclarationPositionResultObject),
+    /// The selected publication establishes no declaration at this position.
+    SourcePosition(DeclarationPositionResultSourcePosition),
+    /// Presence or absence cannot be established at this exact position.
+    Object2(DeclarationPositionResultObject2),
+}
+impl DeclarationPositionResult {
+    /// The selected publication establishes no declaration at this position.
+    pub fn source(position: SourcePosition) -> Self {
+        Self::SourcePosition(DeclarationPositionResultSourcePosition {
+            position,
+            ..Default::default()
+        })
+    }
+}
+/// Reads the paths of call edges that lead from one symbol to another at a selected revision.
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields, default)]
+pub struct FlowsParams {
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
+    pub from: String,
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
+    pub to: String,
+    /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
+    #[validate(length(min = 1u64, max = 4_096u64))]
+    pub registry: Option<String>,
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    #[validate(
+        length(min = 1u64, max = 8_192u64),
+        regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
+    )]
+    pub revision: Option<String>,
+    /// Flows to return, at most 32.
+    #[validate(range(min = 1, max = 32))]
+    #[default(Some(5u64))]
+    pub max_results: Option<u64>,
+    /// Owners and optional states selected before a read groups or pages its results.
+    #[validate(nested)]
+    pub context: Option<ReadContext>,
+}
+/// The flows between a pair of symbols, shortest first.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct FlowsResult {
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    pub from: String,
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    pub to: String,
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    pub revision: String,
+    /// Distinct flows, shortest first, then in step order.
+    pub flows: Vec<Flow>,
+}
+/// One path of call edges from `from` to `to`.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct Flow {
+    /// The steps of the path in call order: `from` first, `to` last, each calling the next.
+    pub steps: Vec<FlowStep>,
+}
+/// One step of a flow: a symbol, and the kind of the edge that reaches it from the step before.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct FlowStep {
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    pub symbol: String,
+    /// One portable category an edge falls into. The local kinds `import` and `use` can share
+    /// the `imports` kind, which lets one query cross languages.
+    pub kind: Option<EdgeKind>,
+}
+/// The raw edge request `/v1/edges` answers.
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeSearchRequest {
+    /// One `in` or `out` adjacency selection, without ranking or path projection.
+    pub edges: EdgeSelection,
+    /// Exact eligible package domain. Required unless `view` retains that domain.
+    #[validate(length(min = 1u64, max = 20_000u64), nested)]
+    pub packages: Option<Vec<PackageIdentity>>,
+    /// Exact eligible runtime domain, retaining compiler or runtime versions.
+    #[validate(length(min = 1u64, max = 20_000u64), nested)]
+    pub runtimes: Option<Vec<RuntimeIdentity>>,
+    /// The optional projections of read records. An omitted member is `false`.
+    pub include: Option<EdgeInclude>,
+    /// A service-issued key for one immutable view in one serving context.
+    #[validate(
+        length(min = 3u64, max = 4_096u64),
+        regex(path = "REGEX_EDGE_SEARCH_REQUEST_VIEW")
+    )]
+    pub view: Option<String>,
+    /// Owners and optional states selected before a read groups or pages its results.
+    #[validate(nested)]
+    pub context: Option<ReadContext>,
+}
+/// One `in` or `out` adjacency selection, without ranking or path projection.
+#[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeSelection {
+    /// One established subject or a list of distinct subjects whose complete adjacency is
+    /// required. The answer holds one group per subject, in request order.
+    pub fqdn: EdgeSelectionFqdn,
+    /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
+    /// for edges leaving it.
+    pub direction: TraversalDirection,
+    /// Portable edge kinds. Empty selects every available kind.
+    pub kinds: Vec<EdgeKind>,
+}
+/// The optional projections of read records. An omitted member is `false`.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
-pub struct SymbolInclude {
-    /// Attaches bounded documentation referring to the exact declaration.
-    pub documentation: Option<bool>,
-    /// Attaches the symbol's timeline: the commits that touched a project symbol, or the
-    /// collected releases that introduced, changed, or removed a package or runtime symbol.
-    pub history: Option<bool>,
+pub struct EdgeInclude {
+    /// Attaches the sorted analyses that produced each merged edge.
+    pub providers: Option<bool>,
+    /// Attaches source text to the selected records.
+    pub source: Option<bool>,
 }
-/// One exact answer per requested address, in request order.
+/// A service-issued key for one immutable view in one serving context.
+pub type CapturedViewId = String;
+/// One raw edge page from an immutable selected publication.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
-pub struct ExactSymbolsResult {
-    /// The answer for each requested address, in request order.
-    pub symbols: Vec<ExactSymbolResult>,
+pub struct EdgeSearchPage {
+    /// One authoritative group for every requested subject, in request order.
+    pub groups: Vec<EdgeGroup>,
+    /// Exact symbols reached by this page. Identical captured records may repeat across pages;
+    /// conflicting records are refused.
+    pub symbols: Option<Vec<QuerySymbol>>,
+    /// Physical source catalog and requested bytes for reached declarations and occurrences.
+    /// Identical captured records may repeat across pages; conflicting records are refused.
+    pub sources: Option<Vec<QuerySource>>,
+    /// Existing warnings retained without treating missing facts as complete empty.
+    pub warnings: Option<Vec<ReadWarning>>,
+    /// Analyzer revision shared by every page and exact read.
+    pub analyzer_revision: String,
+    /// Corpus revision shared by every page and exact read.
+    pub corpus_revision: String,
+    /// The immutable serving view and the expiry promised by its namespace.
+    pub view: CapturedView,
 }
-/// Exactly one logical object, definite absence, or explicit selection unavailability.
+/// Merged edge records for one requested subject on this page.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(untagged)]
-pub enum ExactSymbolResult {
-    /// The exact identity was established, even when it has no source declarations.
-    #[default]
-    Object(ExactSymbolResultObject),
-    /// The valid identity is absent from the completely searched exact selection.
-    Object2(ExactSymbolResultObject2),
-    /// The exact selection cannot establish presence or absence.
-    Object3(ExactSymbolResultObject3),
+#[serde(deny_unknown_fields)]
+pub struct EdgeGroup {
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    pub seed: String,
+    /// Merged records, preserving distinct kinds and physical occurrences. Producer rows of the same edge consume one slot.
+    pub edges: Vec<EdgeRecord>,
+    /// Physical usages, including recursive and file-level locations without a caller symbol.
+    /// Page limits count distinct merged edges and physical usages across their record identities.
+    /// Multiple projections of one original record consume one slot; independent records
+    /// consume separate slots even when their payloads or locations are equal.
+    pub occurrences: Option<Vec<EdgeOccurrence>>,
+    /// Provider exhausted this subject's adjacency and established complete coverage.
+    /// A page with `edge_coverage_missing` can carry retained witnesses with `complete: false`.
+    pub complete: bool,
+}
+/// One edge merged by source, exact kind, target and physical occurrence.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeRecord {
+    /// Stable identity of one merged edge or physical usage: 8 lowercase hex characters of a SHA-256 digest of the record's source, kind, target, physical location, target release and publication revisions. The same record has the same identity in every answer and page.
+    pub id: String,
+    /// One directed edge between two symbols. Its occurrence is where it was read from, and its
+    /// derivation is how much the provider knew when it was read.
+    pub edge: Edge,
+}
+/// Stable identity of one merged edge or physical usage: 8 lowercase hex characters of a SHA-256 digest of the record's source, kind, target, physical location, target release and publication revisions. The same record has the same identity in every answer and page.
+pub type EdgeRecordId = String;
+/// One physical usage projected from an original selected-publication record.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeOccurrence {
+    /// Stable identity of one merged edge or physical usage: 8 lowercase hex characters of a SHA-256 digest of the record's source, kind, target, physical location, target release and publication revisions. The same record has the same identity in every answer and page.
+    pub id: String,
+    /// Stable identity of one merged edge or physical usage: 8 lowercase hex characters of a SHA-256 digest of the record's source, kind, target, physical location, target release and publication revisions. The same record has the same identity in every answer and page.
+    pub edge: Option<String>,
+    /// One physical reference or call supplied by a selected provider.
+    pub occurrence: QueryOccurrence,
+}
+/// One physical reference or call supplied by a selected provider.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct QueryOccurrence {
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    pub target: String,
+    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    pub enclosing: Option<String>,
+    /// One byte range in a source-catalog unit.
+    pub source: SourceUnitSpan,
+    /// One byte range in a source-catalog unit.
+    pub target_source: Option<SourceUnitSpan>,
+    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
+    pub target_revision: Option<String>,
+    /// One portable category an edge falls into. The local kinds `import` and `use` can share
+    /// the `imports` kind, which lets one query cross languages.
+    pub kind: EdgeKind,
+}
+/// A symbol together with the contributions selected for this read.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct QuerySymbol {
+    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
+    /// and is connected through Edge.
+    pub symbol: Symbol,
+    /// The selected contributions, each addressed by source unit, byte span, and revision.
+    pub declarations: Vec<SymbolContribution>,
 }
 /// One contribution of a logical symbol, at the answer's revision.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2702,181 +3248,19 @@ pub struct SymbolContribution {
     /// Entries in the result symbol's documentation array supplied by this declaration.
     pub documentation_indices: Vec<u64>,
 }
-/// The requested page and the size of its complete result set.
+/// Selected source bytes, when their projection was requested.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
-pub struct Pagination {
-    /// The 1-based page this answer serves.
-    pub page: u64,
-    /// Page count, zero when the result set is empty.
-    pub pages: u64,
-    /// Results per page.
-    pub max_results: u64,
-    /// Total results within the server's result bound.
-    pub total: u64,
+pub struct QuerySource {
+    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    pub unit: String,
+    /// Complete lowercase SHA-256 digest of immutable source bytes.
+    pub digest: String,
+    /// Exact UTF-8 text of the selected source unit, absent when unavailable or unrequested.
+    pub text: Option<String>,
 }
-/// One symbol's history as edges from the symbol to the points that touched it. A project
-/// symbol's history names commits and the symbols changed beside it: it follows first
-/// parents from the served revision, or the selected releases in version order, through the
-/// commits the history store holds, and follows the declaration's file across a rename that
-/// kept its bytes. It is bounded by `[providers.history] max_revisions` and by a shallow
-/// clone's boundary. A package or runtime symbol's history names the collected releases of
-/// its namespace that introduced, changed, or removed its declaration, and carries only release
-/// edges.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct SymbolHistory {
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    pub symbol: String,
-    /// The commit edges newest first, then the `co_changes` edges, most shared commits
-    /// first. A package or runtime symbol's release edges come newest release first.
-    pub edges: Vec<HistoryEdge>,
-    /// Whether the history reached the repository's first commit, or for a package or
-    /// runtime symbol the oldest collected release of its namespace. `false` when the
-    /// `max_revisions` bound, a shallow clone's boundary, or the oldest selected release
-    /// ended it first, or while the history store has not yet analyzed the served
-    /// revision, so commits older than the listed ones may have touched the symbol.
-    pub complete: bool,
-    /// The co-change edges a symbol history left out, counted per bound.
-    pub co_changes_truncated: Option<CoChangeTruncation>,
-}
-/// One edge from a symbol in its history. Every commit edge names the commit as a
-/// `rift://revision/git/<commit>` revision. Every release edge names the release as a
-/// `rift://revision/<authority>/<name>@<version>` or
-/// `rift://revision/stdlib/<runtime>@<version>` revision of the symbol's namespace.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(untagged)]
-pub enum HistoryEdge {
-    /// The commit brought the symbol into existence.
-    #[default]
-    HistoryCommit(HistoryEdgeHistoryCommit),
-    /// The commit changed the symbol's declaration in place.
-    Object(HistoryEdgeObject),
-    /// The commit deleted the symbol's declaration.
-    HistoryCommit2(HistoryEdgeHistoryCommit2),
-    /// The commit moved the symbol's declaration, unchanged, from another path: the file
-    /// moved with its bytes kept, or the declaration moved into another file. The
-    /// declaration at `from` under the same qualified name is the symbol it was renamed
-    /// from.
-    Object2(HistoryEdgeObject2),
-    /// The symbol and `symbol` changed in the same commits, counted over the commits the
-    /// history lists.
-    SymbolFqdn(HistoryEdgeSymbolFqdn),
-    /// The release brought the symbol into existence: it is the oldest collected release of
-    /// the symbol's namespace that declares the symbol.
-    Revision(HistoryEdgeRevision),
-    /// The release changed the symbol's declaration from the collected release before it.
-    Object3(HistoryEdgeObject3),
-    /// The release deleted the symbol's declaration: the collected release before it
-    /// declares the symbol, and this release does not.
-    Revision2(HistoryEdgeRevision2),
-}
-impl HistoryEdge {
-    /// The commit brought the symbol into existence.
-    pub fn commit(commit: HistoryCommit) -> Self {
-        Self::HistoryCommit(HistoryEdgeHistoryCommit {
-            commit,
-            ..Default::default()
-        })
-    }
-    /// The commit deleted the symbol's declaration.
-    pub fn commit2(commit: HistoryCommit) -> Self {
-        Self::HistoryCommit2(HistoryEdgeHistoryCommit2 {
-            commit,
-            ..Default::default()
-        })
-    }
-    /// The release brought the symbol into existence: it is the oldest collected release of
-    /// the symbol's namespace that declares the symbol.
-    pub fn revision(revision: String) -> Self {
-        Self::Revision(HistoryEdgeRevision {
-            revision,
-            ..Default::default()
-        })
-    }
-    /// The release deleted the symbol's declaration: the collected release before it
-    /// declares the symbol, and this release does not.
-    pub fn revision2(revision: String) -> Self {
-        Self::Revision2(HistoryEdgeRevision2 {
-            revision,
-            ..Default::default()
-        })
-    }
-}
-/// One commit a history edge names, with where the symbol's declaration lived in it.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct HistoryCommit {
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub revision: String,
-    /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
-    /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
-    /// names the root itself. Absolute paths, backslashes, control characters, empty segments,
-    /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
-    /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
-    /// fails the read that touches them with `content_unavailable`.
-    pub path: String,
-    /// When the commit was committed, as RFC 3339 date-time carrying the recorded offset:
-    /// the committer time, not the author time.
-    pub timestamp: String,
-    /// The commit's own first summary line, where the version control records one.
-    pub summary: Option<String>,
-    /// The author one revision records, as committed: no `.mailmap` rewrites the name or the
-    /// address.
-    pub author: CommitAuthor,
-}
-/// Which part of a declaration a `changed_in` commit or a `changed_in_release` release
-/// changed.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum HistoryChange {
-    /// The commit changed the declared interface.
-    #[default]
-    SignatureChanged,
-    /// The commit changed the implementation without touching the signature.
-    BodyChanged,
-    /// The commit changed the annotations on the declaration.
-    DecoratorsChanged,
-}
-impl core::fmt::Display for HistoryChange {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::SignatureChanged => write!(f, "signature_changed"),
-            Self::BodyChanged => write!(f, "body_changed"),
-            Self::DecoratorsChanged => write!(f, "decorators_changed"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for HistoryChange {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "signature_changed" => Ok(HistoryChange::SignatureChanged),
-            "body_changed" => Ok(HistoryChange::BodyChanged),
-            "decorators_changed" => Ok(HistoryChange::DecoratorsChanged),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &["signature_changed", "body_changed", "decorators_changed"],
-                    ),
-                )
-            }
-        }
-    }
-}
-/// The co-change edges a symbol history left out, counted per bound.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct CoChangeTruncation {
-    /// Listed commits that changed too many declarations to count toward any co-change
-    /// edge.
-    pub commits_past_bound: u64,
-    /// Co-changed symbols past the most `co_changes` edges one history answers.
-    pub symbols_past_bound: u64,
-}
+/// Complete lowercase SHA-256 digest of immutable source bytes.
+pub type SourceDigest = String;
 /// One warning attached to a read result. The answer stands; the warning carries evidence
 /// of a condition the caller weighs before relying on it.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -3223,732 +3607,6 @@ impl<'de> serde::Deserialize<'de> for PackageAvailability {
         }
     }
 }
-/// Definite absence after a complete exact selection, with bounded alternatives.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct SymbolNotFound {
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    pub fqdn: String,
-    /// Actual structural candidates, never substitutions for the requested object.
-    pub alternatives: Vec<SymbolAlternative>,
-    /// Unfinished candidate work, when the complete nearest set could not be proved.
-    pub detail: Option<String>,
-}
-/// An actual object proposed after a valid exact miss.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct SymbolAlternative {
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    pub fqdn: String,
-    /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
-    pub registry: Option<String>,
-    /// The candidate's displayed name.
-    pub name: String,
-    /// Structural comparisons that explain this candidate.
-    pub match_context: Vec<SymbolMatchContext>,
-}
-/// The structural parts compared when an alternative was selected.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum SymbolMatchContext {
-    /// Defining package, runtime or local scope.
-    #[default]
-    Namespace,
-    /// Language and dialect.
-    Language,
-    /// Semantic module path.
-    Module,
-    /// Owning container path.
-    Container,
-    /// Callable dispatch form.
-    Form,
-    /// Terminal declared name.
-    Name,
-    /// Exact release of the same namespace.
-    Version,
-}
-impl core::fmt::Display for SymbolMatchContext {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Namespace => write!(f, "namespace"),
-            Self::Language => write!(f, "language"),
-            Self::Module => write!(f, "module"),
-            Self::Container => write!(f, "container"),
-            Self::Form => write!(f, "form"),
-            Self::Name => write!(f, "name"),
-            Self::Version => write!(f, "version"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for SymbolMatchContext {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "namespace" => Ok(SymbolMatchContext::Namespace),
-            "language" => Ok(SymbolMatchContext::Language),
-            "module" => Ok(SymbolMatchContext::Module),
-            "container" => Ok(SymbolMatchContext::Container),
-            "form" => Ok(SymbolMatchContext::Form),
-            "name" => Ok(SymbolMatchContext::Name),
-            "version" => Ok(SymbolMatchContext::Version),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &[
-                            "namespace",
-                            "language",
-                            "module",
-                            "container",
-                            "form",
-                            "name",
-                            "version",
-                        ],
-                    ),
-                )
-            }
-        }
-    }
-}
-/// The selected source of a package release's bytes.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(untagged)]
-pub enum ReleaseOrigin {
-    /// A package registry and its canonical endpoint.
-    #[default]
-    Registry(ReleaseOriginRegistry),
-    /// An exact commit of a Git repository.
-    Object(ReleaseOriginObject),
-    /// A local source directory.
-    Object2(ReleaseOriginObject2),
-}
-impl ReleaseOrigin {
-    /// A package registry and its canonical endpoint.
-    pub fn registry(endpoint: String) -> Self {
-        Self::Registry(ReleaseOriginRegistry {
-            endpoint,
-            ..Default::default()
-        })
-    }
-    /// A local source directory.
-    pub fn object2(path: String) -> Self {
-        Self::Object2(ReleaseOriginObject2 {
-            path,
-            ..Default::default()
-        })
-    }
-}
-/// Why an exact selection cannot establish presence or definite absence.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum SymbolUnavailableReason {
-    /// The selected release has no accepted publication.
-    #[default]
-    ExactRelease,
-    /// The selected index is preparing.
-    IndexPreparing,
-    /// The serving read failed.
-    ReadFailed,
-    /// The publication failed validation.
-    CorruptPublication,
-    /// Accepted facts do not cover this exact selection.
-    InsufficientCoverage,
-    /// The read found nothing for this selection.
-    NoResultsFound,
-    /// The requested captured view expired or was explicitly removed.
-    ViewExpired,
-    /// The captured view belongs to another workspace or scope mapping.
-    ViewContext,
-    /// The selected candidate set or projected response exceeds its advertised bound.
-    ResultBound,
-    /// Source and complete binding selectors do not establish one applicable selection.
-    Selection,
-}
-impl core::fmt::Display for SymbolUnavailableReason {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::ExactRelease => write!(f, "exact_release"),
-            Self::IndexPreparing => write!(f, "index_preparing"),
-            Self::ReadFailed => write!(f, "read_failed"),
-            Self::CorruptPublication => write!(f, "corrupt_publication"),
-            Self::InsufficientCoverage => write!(f, "insufficient_coverage"),
-            Self::NoResultsFound => write!(f, "no_results_found"),
-            Self::ViewExpired => write!(f, "view_expired"),
-            Self::ViewContext => write!(f, "view_context"),
-            Self::ResultBound => write!(f, "result_bound"),
-            Self::Selection => write!(f, "selection"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "exact_release" => Ok(SymbolUnavailableReason::ExactRelease),
-            "index_preparing" => Ok(SymbolUnavailableReason::IndexPreparing),
-            "read_failed" => Ok(SymbolUnavailableReason::ReadFailed),
-            "corrupt_publication" => Ok(SymbolUnavailableReason::CorruptPublication),
-            "insufficient_coverage" => Ok(SymbolUnavailableReason::InsufficientCoverage),
-            "no_results_found" => Ok(SymbolUnavailableReason::NoResultsFound),
-            "view_expired" => Ok(SymbolUnavailableReason::ViewExpired),
-            "view_context" => Ok(SymbolUnavailableReason::ViewContext),
-            "result_bound" => Ok(SymbolUnavailableReason::ResultBound),
-            "selection" => Ok(SymbolUnavailableReason::Selection),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &[
-                            "exact_release",
-                            "index_preparing",
-                            "read_failed",
-                            "corrupt_publication",
-                            "insufficient_coverage",
-                            "no_results_found",
-                            "view_expired",
-                            "view_context",
-                            "result_bound",
-                            "selection",
-                        ],
-                    ),
-                )
-            }
-        }
-    }
-}
-/// A source read or a typed refusal of the selected state.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(untagged)]
-pub enum ReadSourceResult {
-    /// Source bytes with syntax metadata when the selected context establishes it.
-    #[default]
-    Read(SourceRead),
-    /// A typed refusal of a source read.
-    Unavailable(SourceUnavailable),
-}
-/// Source bytes with syntax metadata when the selected context establishes it.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct SourceRead {
-    /// One content entry for the selected range.
-    pub contents: Vec<SourceContent>,
-    /// Elements entirely in range. An empty list establishes that no elements fit.
-    pub syntax: Option<Vec<SourceSyntaxElement>>,
-    /// Analyzer revision supplied by the operation that read the publication.
-    pub analyzer_revision: String,
-    /// Corpus revision covering the selected releases, artifacts and resolver inputs.
-    pub corpus_revision: String,
-}
-/// Bytes of one source, represented as UTF-8 text or base64.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(untagged)]
-pub enum SourceContent {
-    /// UTF-8 source bytes.
-    #[default]
-    Address(SourceContentSourceAddress),
-    /// Source bytes that do not form UTF-8.
-    Address2(SourceContentSourceAddress2),
-}
-/// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-pub type SourceAddress = String;
-/// One grammar element in the selected file. Offsets refer to the full file.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct SourceSyntaxElement {
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    pub unit: String,
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    pub contribution: Option<String>,
-    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
-    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
-    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
-    /// another, so that `end` is never below `start` is asserted by the surface
-    /// validation tests instead.
-    pub range: TextRange,
-    /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
-    pub language: String,
-    /// A provider-local kind preserving the construct name used by that language implementation.
-    pub kind: String,
-    /// Portable syntax kinds.
-    pub kinds: Option<Vec<SyntaxKind>>,
-    /// Pre-order position in the file's syntax table.
-    pub index: u64,
-    /// Enclosing element's position in this table.
-    pub parent: Option<u64>,
-}
-/// Portable structural kinds, so a filter can ask for bodies or imports without knowing the
-/// grammar that produced them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum SyntaxKind {
-    /// Introduces a name.
-    #[default]
-    Declaration,
-    /// Supplies the implementation behind a declared name.
-    Definition,
-    /// The implementation part of a declaration.
-    Body,
-    /// A delimited group of statements.
-    Block,
-    /// One executable step.
-    Statement,
-    /// Computes a value.
-    Expression,
-    /// Spells a type.
-    TypeExpression,
-    /// Brings an external name into scope.
-    Import,
-    /// Exposes a name outside its unit.
-    Export,
-    /// A declared input of a callable.
-    Parameter,
-    /// A value passed at a call site.
-    Argument,
-    /// A decorator or attribute qualifying a construct.
-    Annotation,
-    /// Commentary the language ignores.
-    Comment,
-    /// A name as written in the source.
-    Identifier,
-    /// A value written out directly.
-    Literal,
-    /// A destructuring or match pattern.
-    Pattern,
-    /// Produced by a tool rather than authored.
-    Generated,
-    /// Belongs to test code.
-    Test,
-}
-impl core::fmt::Display for SyntaxKind {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Declaration => write!(f, "declaration"),
-            Self::Definition => write!(f, "definition"),
-            Self::Body => write!(f, "body"),
-            Self::Block => write!(f, "block"),
-            Self::Statement => write!(f, "statement"),
-            Self::Expression => write!(f, "expression"),
-            Self::TypeExpression => write!(f, "type_expression"),
-            Self::Import => write!(f, "import"),
-            Self::Export => write!(f, "export"),
-            Self::Parameter => write!(f, "parameter"),
-            Self::Argument => write!(f, "argument"),
-            Self::Annotation => write!(f, "annotation"),
-            Self::Comment => write!(f, "comment"),
-            Self::Identifier => write!(f, "identifier"),
-            Self::Literal => write!(f, "literal"),
-            Self::Pattern => write!(f, "pattern"),
-            Self::Generated => write!(f, "generated"),
-            Self::Test => write!(f, "test"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for SyntaxKind {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "declaration" => Ok(SyntaxKind::Declaration),
-            "definition" => Ok(SyntaxKind::Definition),
-            "body" => Ok(SyntaxKind::Body),
-            "block" => Ok(SyntaxKind::Block),
-            "statement" => Ok(SyntaxKind::Statement),
-            "expression" => Ok(SyntaxKind::Expression),
-            "type_expression" => Ok(SyntaxKind::TypeExpression),
-            "import" => Ok(SyntaxKind::Import),
-            "export" => Ok(SyntaxKind::Export),
-            "parameter" => Ok(SyntaxKind::Parameter),
-            "argument" => Ok(SyntaxKind::Argument),
-            "annotation" => Ok(SyntaxKind::Annotation),
-            "comment" => Ok(SyntaxKind::Comment),
-            "identifier" => Ok(SyntaxKind::Identifier),
-            "literal" => Ok(SyntaxKind::Literal),
-            "pattern" => Ok(SyntaxKind::Pattern),
-            "generated" => Ok(SyntaxKind::Generated),
-            "test" => Ok(SyntaxKind::Test),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &[
-                            "declaration",
-                            "definition",
-                            "body",
-                            "block",
-                            "statement",
-                            "expression",
-                            "type_expression",
-                            "import",
-                            "export",
-                            "parameter",
-                            "argument",
-                            "annotation",
-                            "comment",
-                            "identifier",
-                            "literal",
-                            "pattern",
-                            "generated",
-                            "test",
-                        ],
-                    ),
-                )
-            }
-        }
-    }
-}
-/// A typed refusal of a source read.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(untagged)]
-pub enum SourceUnavailable {
-    /// The selected source is unavailable.
-    #[default]
-    SymbolUnavailableReason(SourceUnavailableSymbolUnavailableReason),
-}
-/// Finds the declarations holding positions in their selected source states.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
-#[serde(deny_unknown_fields)]
-pub struct FindDeclarationsParams {
-    /// How a language engine counts characters within a source line.
-    pub position_encoding: PositionEncoding,
-    /// Positions to answer once, retaining request order.
-    #[validate(length(min = 1u64, max = 1_000u64), nested)]
-    pub positions: Vec<SourcePosition>,
-    /// Owners and optional states selected before a read groups or pages its results.
-    #[validate(nested)]
-    pub context: Option<ReadContext>,
-}
-/// How a language engine counts characters within a source line.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
-pub enum PositionEncoding {
-    /// UTF-8 bytes.
-    #[serde(rename = "utf-8")]
-    #[default]
-    Utf8,
-    /// UTF-16 code units.
-    #[serde(rename = "utf-16")]
-    Utf16,
-}
-impl core::fmt::Display for PositionEncoding {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Utf8 => write!(f, "utf-8"),
-            Self::Utf16 => write!(f, "utf-16"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for PositionEncoding {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "utf-8" => Ok(PositionEncoding::Utf8),
-            "utf-16" => Ok(PositionEncoding::Utf16),
-            _ => Err(serde::de::Error::unknown_variant(&s, &["utf-8", "utf-16"])),
-        }
-    }
-}
-/// One exact position in a whole collected source. Lines end at LF, CRLF or EOF.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
-#[serde(deny_unknown_fields)]
-pub struct SourcePosition {
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    #[validate(length(max = 8_192u64))]
-    pub unit: String,
-    /// Zero-based source line.
-    #[validate(range(min = 0_u64, max = 2_147_483_647_u64))]
-    pub line: u64,
-    /// Zero-based offset counted using the request's position encoding.
-    /// Positions use character boundaries within the decoded line, including its end.
-    #[validate(range(min = 0_u64, max = 2_147_483_647_u64))]
-    pub character: u64,
-}
-/// One answer per submitted position, in request order.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct FindDeclarationsResult {
-    /// Exact outcomes in request order.
-    pub results: Vec<DeclarationPositionResult>,
-    /// Analyzer revision supplied by the operation that read the publication.
-    pub analyzer_revision: String,
-    /// Corpus revision covering the selected releases, artifacts and resolver inputs.
-    pub corpus_revision: String,
-}
-/// One submitted source position and its exact declaration outcome.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(untagged)]
-pub enum DeclarationPositionResult {
-    /// An established declaration holds this exact position.
-    #[default]
-    Object(DeclarationPositionResultObject),
-    /// The selected publication establishes no declaration at this position.
-    SourcePosition(DeclarationPositionResultSourcePosition),
-    /// Presence or absence cannot be established at this exact position.
-    Object2(DeclarationPositionResultObject2),
-}
-impl DeclarationPositionResult {
-    /// The selected publication establishes no declaration at this position.
-    pub fn source(position: SourcePosition) -> Self {
-        Self::SourcePosition(DeclarationPositionResultSourcePosition {
-            position,
-            ..Default::default()
-        })
-    }
-}
-/// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-pub type SymbolAddress = String;
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
-pub struct SymbolBinding {
-    /// Additional properties not defined in the schema.
-    #[serde(flatten)]
-    pub additional_properties: std::collections::HashMap<String, String>,
-}
-/// Reads the paths of call edges that lead from one symbol to another at a selected revision.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
-#[serde(deny_unknown_fields, default)]
-pub struct FlowsParams {
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
-    pub from: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
-    pub to: String,
-    /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
-    #[validate(length(min = 1u64, max = 4_096u64))]
-    pub registry: Option<String>,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    #[validate(
-        length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
-    )]
-    pub revision: Option<String>,
-    /// Flows to return, at most 32.
-    #[validate(range(min = 1, max = 32))]
-    #[default(Some(5u64))]
-    pub max_results: Option<u64>,
-    /// Owners and optional states selected before a read groups or pages its results.
-    #[validate(nested)]
-    pub context: Option<ReadContext>,
-}
-/// The flows between a pair of symbols, shortest first.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct FlowsResult {
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    pub from: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    pub to: String,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub revision: String,
-    /// Distinct flows, shortest first, then in step order.
-    pub flows: Vec<Flow>,
-}
-/// One path of call edges from `from` to `to`.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct Flow {
-    /// The steps of the path in call order: `from` first, `to` last, each calling the next.
-    pub steps: Vec<FlowStep>,
-}
-/// One step of a flow: a symbol, and the kind of the edge that reaches it from the step before.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct FlowStep {
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    pub symbol: String,
-    /// One portable category an edge falls into. The local kinds `import` and `use` can share
-    /// the `imports` kind, which lets one query cross languages.
-    pub kind: Option<EdgeKind>,
-}
-/// The raw edge request `/v1/edges` answers.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeSearchRequest {
-    /// One `in` or `out` adjacency selection, without ranking or path projection.
-    pub edges: EdgeSelection,
-    /// Exact eligible package domain. Required unless `view` retains that domain.
-    #[validate(length(min = 1u64, max = 20_000u64), nested)]
-    pub packages: Option<Vec<PackageIdentity>>,
-    /// Exact eligible runtime domain, retaining compiler or runtime versions.
-    #[validate(length(min = 1u64, max = 20_000u64), nested)]
-    pub runtimes: Option<Vec<RuntimeIdentity>>,
-    /// The optional projections of read records. An omitted member is `false`.
-    pub include: Option<EdgeInclude>,
-    /// A service-issued key for one immutable view in one serving context.
-    #[validate(
-        length(min = 3u64, max = 4_096u64),
-        regex(path = "REGEX_EDGE_SEARCH_REQUEST_VIEW")
-    )]
-    pub view: Option<String>,
-    /// Owners and optional states selected before a read groups or pages its results.
-    #[validate(nested)]
-    pub context: Option<ReadContext>,
-}
-/// One `in` or `out` adjacency selection, without ranking or path projection.
-#[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeSelection {
-    /// One established subject or a list of distinct subjects whose complete adjacency is
-    /// required. The answer holds one group per subject, in request order.
-    pub fqdn: EdgeSelectionFqdn,
-    /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
-    /// for edges leaving it.
-    pub direction: TraversalDirection,
-    /// Portable edge kinds. Empty selects every available kind.
-    pub kinds: Vec<EdgeKind>,
-}
-/// The optional projections of read records. An omitted member is `false`.
-#[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeInclude {
-    /// Attaches the sorted analyses that produced each merged edge.
-    pub providers: Option<bool>,
-    /// Attaches source text to the selected records.
-    pub source: Option<bool>,
-}
-/// A service-issued key for one immutable view in one serving context.
-pub type CapturedViewId = String;
-/// One raw edge page from an immutable selected publication.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeSearchPage {
-    /// One authoritative group for every requested subject, in request order.
-    pub groups: Vec<EdgeGroup>,
-    /// Exact symbols reached by this page. Identical captured records may repeat across pages;
-    /// conflicting records are refused.
-    pub symbols: Option<Vec<QuerySymbol>>,
-    /// Physical source catalog and requested bytes for reached declarations and occurrences.
-    /// Identical captured records may repeat across pages; conflicting records are refused.
-    pub sources: Option<Vec<QuerySource>>,
-    /// Existing warnings retained without treating missing facts as complete empty.
-    pub warnings: Option<Vec<ReadWarning>>,
-    /// Analyzer revision shared by every page and exact read.
-    pub analyzer_revision: String,
-    /// Corpus revision shared by every page and exact read.
-    pub corpus_revision: String,
-    /// The immutable serving view and the expiry promised by its namespace.
-    pub view: CapturedView,
-}
-/// Merged edge records for one requested subject on this page.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeGroup {
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    pub seed: String,
-    /// Merged records, preserving distinct kinds and physical occurrences. Producer rows of the same edge consume one slot.
-    pub edges: Vec<EdgeRecord>,
-    /// Physical usages, including recursive and file-level locations without a caller symbol.
-    /// Page limits count distinct merged edges and physical usages across their record identities.
-    /// Multiple projections of one original record consume one slot; independent records
-    /// consume separate slots even when their payloads or locations are equal.
-    pub occurrences: Option<Vec<EdgeOccurrence>>,
-    /// Provider exhausted this subject's adjacency and established complete coverage.
-    /// A page with `edge_coverage_missing` can carry retained witnesses with `complete: false`.
-    pub complete: bool,
-}
-/// One edge merged by source, exact kind, target and physical occurrence.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeRecord {
-    /// Stable identity of one merged edge or physical usage: 8 lowercase hex characters of a SHA-256 digest of the record's source, kind, target, physical location, target release and publication revisions. The same record has the same identity in every answer and page.
-    pub id: String,
-    /// One directed edge between two symbols. Its occurrence is where it was read from, and its
-    /// derivation is how much the provider knew when it was read.
-    pub edge: Edge,
-}
-/// Stable identity of one merged edge or physical usage: 8 lowercase hex characters of a SHA-256 digest of the record's source, kind, target, physical location, target release and publication revisions. The same record has the same identity in every answer and page.
-pub type EdgeRecordId = String;
-/// One physical usage projected from an original selected-publication record.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeOccurrence {
-    /// Stable identity of one merged edge or physical usage: 8 lowercase hex characters of a SHA-256 digest of the record's source, kind, target, physical location, target release and publication revisions. The same record has the same identity in every answer and page.
-    pub id: String,
-    /// Stable identity of one merged edge or physical usage: 8 lowercase hex characters of a SHA-256 digest of the record's source, kind, target, physical location, target release and publication revisions. The same record has the same identity in every answer and page.
-    pub edge: Option<String>,
-    /// One physical reference or call supplied by a selected provider.
-    pub occurrence: QueryOccurrence,
-}
-/// One physical reference or call supplied by a selected provider.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct QueryOccurrence {
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    pub target: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    pub enclosing: Option<String>,
-    /// One byte range in a source-catalog unit.
-    pub source: SourceUnitSpan,
-    /// One byte range in a source-catalog unit.
-    pub target_source: Option<SourceUnitSpan>,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub target_revision: Option<String>,
-    /// One portable category an edge falls into. The local kinds `import` and `use` can share
-    /// the `imports` kind, which lets one query cross languages.
-    pub kind: EdgeKind,
-}
-/// A symbol together with the contributions selected for this read.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct QuerySymbol {
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-    /// and is connected through Edge.
-    pub symbol: Symbol,
-    /// The selected contributions, each addressed by source unit, byte span, and revision.
-    pub declarations: Vec<SymbolContribution>,
-}
-/// Selected source bytes, when their projection was requested.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct QuerySource {
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    pub unit: String,
-    /// Complete lowercase SHA-256 digest of immutable source bytes.
-    pub digest: String,
-    /// Exact UTF-8 text of the selected source unit, absent when unavailable or unrequested.
-    pub text: Option<String>,
-}
-/// Complete lowercase SHA-256 digest of immutable source bytes.
-pub type SourceDigest = String;
 /// The immutable serving view and the expiry promised by its namespace.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -4749,12 +4407,12 @@ pub enum SearchPackagesResponse {
     ///default: Unknown response
     Unknown,
 }
-/// Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `no_results_found` when it cannot establish that history.
+/// Returns candidates in requested address order after source and full binding selection. Each candidate retains its source addresses, language, origin and requested signatures or documentation. Candidate paging follows selection. Syntax and bytes are read through sources. An unavailable selection returns its typed reason; an unanswered read uses no_results_found.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct SymbolsRequest {
-    /// Reads one exact logical symbol, or each of a list, obtained from discovery or another read.
+    /// Selects language-qualified addresses, source and full binding before candidate paging.
     #[validate(nested)]
-    pub body: ExactSymbolsParams,
+    pub body: SymbolsParams,
 }
 impl SymbolsRequest {
     /// Parse the HTTP response into the response enum.
@@ -4764,7 +4422,7 @@ impl SymbolsRequest {
         let status = req.status();
         if status == http::StatusCode::OK {
             let data = oas3_gen_support::Diagnostics::<
-                ExactSymbolsResult,
+                SymbolsResult,
             >::json_with_diagnostics(req)
                 .await?;
             return Ok(SymbolsResponse::Ok(data));
@@ -4854,7 +4512,7 @@ impl SymbolsRequest {
 #[derive(Debug, Clone)]
 pub enum SymbolsResponse {
     ///200: One entry per requested address, in request order.
-    Ok(ExactSymbolsResult),
+    Ok(SymbolsResult),
     ///400: Request JSON, query parameters, or field edges are invalid.
     BadRequest(ProblemDetails),
     ///401: Authentication is required or credentials are invalid.
@@ -5487,196 +5145,75 @@ pub struct SearchHitTargetCommitHit {
     #[validate(nested)]
     pub commit: CommitHit,
 }
-/// Canonical symbol address, or a list of distinct addresses. The answer holds one entry
-/// per address, in request order.
+/// Public symbol address, or a bounded list of distinct addresses.
 #[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
 #[serde(untagged)]
-pub enum ExactSymbolsParamsFqdn {
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+pub enum SymbolsParamsFqdn {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
     #[default]
-    SymbolFqdn(SymbolFqdn),
+    SymbolAddress(SymbolAddress),
     Array(Vec<String>),
 }
-/// The exact identity was established, even when it has no source declarations.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct ExactSymbolResultObject {
-    #[default("found".to_string())]
-    pub outcome: String,
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-    /// and is connected through Edge.
-    pub symbol: Symbol,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub revision: String,
-    /// Declaration bindings in deterministic source order.
-    pub declarations: Vec<SymbolContribution>,
-    /// The requested page and the size of its complete result set.
-    pub pagination: Pagination,
-    /// One symbol's history as edges from the symbol to the points that touched it. A project
-    /// symbol's history names commits and the symbols changed beside it: it follows first
-    /// parents from the served revision, or the selected releases in version order, through the
-    /// commits the history store holds, and follows the declaration's file across a rename that
-    /// kept its bytes. It is bounded by `[providers.history] max_revisions` and by a shallow
-    /// clone's boundary. A package or runtime symbol's history names the collected releases of
-    /// its namespace that introduced, changed, or removed its declaration, and carries only release
-    /// edges.
-    pub history: Option<SymbolHistory>,
-    /// Bounded documentation context requested for one exact declaration.
-    pub documentation: Option<DocumentationContext>,
-    /// Projection cuts and other typed read warnings.
-    pub warnings: Option<Vec<ReadWarning>>,
+/// Source metadata included by an exact symbol read.
+/// - `signatures`: Callable forms supplied by each selected source.
+/// - `documentation`: Documentation supplied by each selected source, including fileless sources.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+pub enum SymbolsParamsInclude {
+    #[serde(rename = "signatures")]
+    #[default]
+    Signatures,
+    #[serde(rename = "documentation")]
+    Documentation,
 }
-/// The valid identity is absent from the completely searched exact selection.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct ExactSymbolResultObject2 {
-    #[default("missing".to_string())]
-    pub outcome: String,
-    /// Definite absence after a complete exact selection, with bounded alternatives.
-    pub symbol_not_found: SymbolNotFound,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub revision: String,
-    /// The selected source of a package release's bytes.
-    pub origin: Option<ReleaseOrigin>,
-    /// Warnings, including incomplete candidate work.
-    pub warnings: Option<Vec<ReadWarning>>,
+impl core::fmt::Display for SymbolsParamsInclude {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Signatures => write!(f, "signatures"),
+            Self::Documentation => write!(f, "documentation"),
+        }
+    }
 }
-/// The exact selection cannot establish presence or absence.
+impl<'de> serde::Deserialize<'de> for SymbolsParamsInclude {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "signatures" => Ok(SymbolsParamsInclude::Signatures),
+            "documentation" => Ok(SymbolsParamsInclude::Documentation),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &["signatures", "documentation"],
+                    ),
+                )
+            }
+        }
+    }
+}
+/// Presence or absence could not be established for the requested selection.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
-pub struct ExactSymbolResultObject3 {
+pub struct SymbolCandidatesResultObject {
     #[default("unavailable".to_string())]
     pub outcome: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
     pub fqdn: String,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub revision: Option<String>,
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,
-    /// Details and available partial-read warnings.
-    pub warnings: Option<Vec<ReadWarning>>,
 }
-/// The commit brought the symbol into existence.
+/// The selection is established. Empty candidates prove absence only on the first page.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct HistoryEdgeHistoryCommit {
-    #[default("introduced_in".to_string())]
-    pub edge: String,
-    /// One commit a history edge names, with where the symbol's declaration lived in it.
-    pub commit: HistoryCommit,
-}
-/// The commit changed the symbol's declaration in place.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct HistoryEdgeObject {
-    #[default("changed_in".to_string())]
-    pub edge: String,
-    /// One commit a history edge names, with where the symbol's declaration lived in it.
-    pub commit: HistoryCommit,
-    /// Which part of a declaration a `changed_in` commit or a `changed_in_release` release
-    /// changed.
-    pub change: HistoryChange,
-}
-/// The commit deleted the symbol's declaration.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct HistoryEdgeHistoryCommit2 {
-    #[default("removed_in".to_string())]
-    pub edge: String,
-    /// One commit a history edge names, with where the symbol's declaration lived in it.
-    pub commit: HistoryCommit,
-}
-/// The commit moved the symbol's declaration, unchanged, from another path: the file
-/// moved with its bytes kept, or the declaration moved into another file. The
-/// declaration at `from` under the same qualified name is the symbol it was renamed
-/// from.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct HistoryEdgeObject2 {
-    #[default("renamed_from".to_string())]
-    pub edge: String,
-    /// One commit a history edge names, with where the symbol's declaration lived in it.
-    pub commit: HistoryCommit,
-    /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
-    /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
-    /// names the root itself. Absolute paths, backslashes, control characters, empty segments,
-    /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
-    /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
-    /// fails the read that touches them with `content_unavailable`.
-    pub from: String,
-}
-/// The symbol and `symbol` changed in the same commits, counted over the commits the
-/// history lists.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct HistoryEdgeSymbolFqdn {
-    #[default("co_changes".to_string())]
-    pub edge: String,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    pub symbol: String,
-    /// How many listed commits changed both symbols.
-    pub commits: u64,
-}
-/// The release brought the symbol into existence: it is the oldest collected release of
-/// the symbol's namespace that declares the symbol.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct HistoryEdgeRevision {
-    #[default("introduced_in_release".to_string())]
-    pub edge: String,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub revision: String,
-}
-/// The release changed the symbol's declaration from the collected release before it.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct HistoryEdgeObject3 {
-    #[default("changed_in_release".to_string())]
-    pub edge: String,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub revision: String,
-    /// Which part of a declaration a `changed_in` commit or a `changed_in_release` release
-    /// changed.
-    pub change: HistoryChange,
-}
-/// The release deleted the symbol's declaration: the collected release before it
-/// declares the symbol, and this release does not.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct HistoryEdgeRevision2 {
-    #[default("removed_in_release".to_string())]
-    pub edge: String,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub revision: String,
-}
-/// A package registry and its canonical endpoint.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct ReleaseOriginRegistry {
-    #[default("registry".to_string())]
-    pub kind: String,
-    /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
-    pub endpoint: String,
-}
-/// An exact commit of a Git repository.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct ReleaseOriginObject {
-    #[default("git".to_string())]
-    pub kind: String,
-    /// Canonical repository URL.
-    pub url: String,
-    /// Complete lowercase Git commit id.
-    pub commit: String,
-}
-/// A local source directory.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct ReleaseOriginObject2 {
-    #[default("path".to_string())]
-    pub kind: String,
-    /// Local directory where the release was read.
-    pub path: String,
+#[serde(deny_unknown_fields)]
+pub struct SymbolCandidatesResultObject2 {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub fqdn: String,
+    /// Independent candidates in deterministic order.
+    pub candidates: Vec<SymbolCandidate>,
+    /// The requested page and the size of its complete result set.
+    pub pagination: Pagination,
 }
 /// UTF-8 source bytes.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]

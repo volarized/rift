@@ -517,19 +517,19 @@ fn flows() -> Value {
 
 fn symbols() -> Value {
     json!({
-        "summary": "Read one logical symbol or a list.",
-        "description": "Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `no_results_found` when it cannot establish that history.",
+        "summary": "Read independent symbol candidates.",
+        "description": "Returns candidates in requested address order after source and full binding selection. Each candidate retains its source addresses, language, origin and requested signatures or documentation. Candidate paging follows selection. Syntax and bytes are read through sources. An unavailable selection returns its typed reason; an unanswered read uses no_results_found.",
         "requestBody": {
-            "description": "Reads one exact logical symbol, or each of a list, obtained from discovery or another read.",
+            "description": "Selects language-qualified addresses, source and full binding before candidate paging.",
             "required": true,
             "content": {
                 "application/json": {
-                    "schema": { "$ref": "#/components/schemas/ExactSymbolsParams" },
+                    "schema": { "$ref": "#/components/schemas/SymbolsParams" },
                     "examples": {
                         "exact": {
                             "value": {
-                                "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
-                                "registry": "crates.io",
+                                "fqdn": "rift://symbol/rust/itoa#Buffer",
+                                "context": {"packages": [{"manager":"cargo","registry":"crates.io","name":"itoa","version":"1.0.18"}]},
                                 "revision": "rift://revision/cargo/itoa@1.0.18",
                                 "max_results": 5,
                             },
@@ -543,7 +543,7 @@ fn symbols() -> Value {
                 "description": "One entry per requested address, in request order.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/ExactSymbolsResult" },
+                        "schema": { "$ref": "#/components/schemas/SymbolsResult" },
                         "examples": {
                             "exact": symbols_200_exact(),
                         },
@@ -1521,71 +1521,15 @@ fn edges_200() -> Value {
     })
 }
 
-fn symbols_200_exact_value() -> Value {
-    json!({
-        "outcome": "found",
-        "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
-            "registry": "crates.io",
-            "language": "rust",
-            "name": "Buffer",
-            "kind": "struct",
-            "kinds": ["type", "public"],
-            "origin": {
-                "location": "dependency",
-                "package": {
-                    "manager": "cargo",
-                    "registry": "crates.io",
-                    "name": "itoa",
-                    "version": "1.0.18",
-                },
-                "source_kind": "authored",
-            },
-            "visibility": "pub",
-            "documentation": [
-                {
-                    "format": "markdown",
-                    "text": "A correctly sized stack allocation for the formatted integer to be written\ninto.\n\n# Example\n\n```\nlet mut buffer = itoa::Buffer::new();\nlet printed = buffer.format(1234);\nassert_eq!(printed, \"1234\");\n```",
-                },
-            ],
-        },
-        "revision": "rift://revision/cargo/itoa@1.0.18",
-        "declarations": [
-            {
-                "origin": {
-                    "location": "dependency",
-                    "package": {
-                        "manager": "cargo",
-                        "registry": "crates.io",
-                        "name": "itoa",
-                        "version": "1.0.18",
-                    },
-                    "source_kind": "authored",
-                },
-                "unit": "rift://source/cargo/itoa/~/src/lib.rs",
-                "range": {
-                    "start": 2357,
-                    "end": 2427,
-                },
-                "line": 72,
-                "signature_indices": [],
-                "type_indices": [],
-                "documentation_indices": [0],
-            },
-        ],
-        "pagination": {
-            "page": 1,
-            "pages": 1,
-            "max_results": 10,
-            "total": 1,
-        },
-    })
-}
-
 fn symbols_200_exact() -> Value {
-    json!({
-        "value": {"symbols": [symbols_200_exact_value()]},
-    })
+    json!({"value": {
+        "analyzer_revision":"analyzer-v1", "corpus_revision":"corpus-v1",
+        "revision":"rift://revision/cargo/itoa@1.0.18",
+        "symbols":[{"fqdn":"rift://symbol/rust/itoa#Buffer",
+            "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/itoa#Buffer","name":"Buffer","kind":"struct","kinds":["type"]},
+                "sources":[{"uri":"rift://source?namespace=cargo&registry=crates.io&package=itoa&revision=1.0.18&path=src/lib.rs#2357-2427","language":"rust","origin":{"location":"dependency","source_kind":"authored","package":{"manager":"cargo","registry":"crates.io","name":"itoa","version":"1.0.18"}}}]}],
+            "pagination":{"page":1,"pages":1,"max_results":5,"total":1}}]
+    }})
 }
 
 fn patterns_200_valid_value_items_1_declaration() -> Value {
