@@ -22,11 +22,27 @@ pub(super) struct ExactFacts {
     history: Option<rift_protocol::read::SymbolHistory>,
     kinds: Vec<SyntaxElement>,
     source: bool,
+    partial: bool,
     warnings: Vec<ReadWarning>,
     pub(super) publication: rift_protocol::context::PublicationAgreement,
 }
 
 impl ExactFacts {
+    pub(super) const fn is_partial(&self) -> bool {
+        self.partial
+    }
+
+    fn cut(&mut self, bound: &'static str) {
+        self.partial = true;
+        self.warnings.push(ReadWarning::SourceUnavailable {
+            unit: None,
+            detail: format!(
+                "source syntax acquisition reached {bound}; selected syntax is incomplete"
+            ),
+        });
+        record_contribution_cut(bound);
+    }
+
     fn capture(
         revision: &Revision,
         source: bool,
@@ -42,6 +58,7 @@ impl ExactFacts {
             history: None,
             kinds: Vec::new(),
             source,
+            partial: false,
             warnings: Vec::new(),
             publication,
         })
@@ -94,32 +111,6 @@ pub(super) fn selected_symbol(query: &GraphQuery) -> Option<&str> {
     }
 }
 
-/// A release pin selects one identified global starting owner.
-pub(super) fn selected_revision<'revision>(
-    query: &GraphQuery,
-    revision: Option<&'revision Revision>,
-) -> Option<&'revision Revision> {
-    revision.filter(|revision| {
-        revision.release_version().is_some()
-            && !query.names_local_graph()
-            && selected_symbol(query)
-                .is_some_and(|id| SymbolFqdn::parse(id).is_ok_and(|id| !id.namespace().is_local()))
-    })
-}
-
-/// Accepts the local tree revision or retains the global release for context validation.
-pub(super) fn accepted_revision(
-    reads: &rift_server::ReadService,
-    requested: Option<&Revision>,
-    global: Option<&Revision>,
-) -> Result<Revision, RiftError> {
-    if let Some(global) = global {
-        return Ok(global.clone());
-    }
-    reads.accept_revision(requested)?;
-    reads.served_revision()
-}
-
 impl RiftMcp {
     pub(super) async fn acquire_exact_graph(
         &self,
@@ -136,6 +127,8 @@ impl RiftMcp {
         if identity.namespace().is_local() {
             return Ok(Ok(None));
         }
+        let requested_revision =
+            requested_revision.filter(|revision| revision.release_version().is_some());
         let configuration = resolved.published.configuration.global_configuration();
         let context = resolved.published.reads.dependency_context();
         let owner = identity.namespace();
@@ -192,6 +185,7 @@ impl RiftMcp {
                 result.warnings = warnings;
             }
             ExactSymbolResult::Missing { warnings, .. } => {
+                result.partial = !warnings.is_empty();
                 result.warnings = warnings;
                 return Ok(Ok(Some(result)));
             }
@@ -234,7 +228,7 @@ impl RiftMcp {
         let client = self.global.client(configuration).await?;
         let mut remaining_bytes = limits.literal_bytes_max();
         for _ in 0..SYNTAX_ELEMENT_PAGES_MAX {
-            let mut page =
+            let page =
                 crate::global::source_syntax_page(&client, &selected, &mut result.publication)
                     .await?;
             if page.revision != revision || page.fqdn != id {
@@ -258,12 +252,11 @@ impl RiftMcp {
                 .iter()
                 .any(|warning| matches!(warning, ReadWarning::ResultsTruncated { .. }))
             {
-                page.warnings
-                    .retain(|warning| !matches!(warning, ReadWarning::ResultsTruncated { .. }));
+                result.partial = true;
                 record_contribution_cut("results_max");
             }
             let Ok(encoded) = crate::proxy::encode_bounded(&page, remaining_bytes) else {
-                record_contribution_cut("literal_bytes_max");
+                result.cut("literal_bytes_max");
                 return Ok(None);
             };
             remaining_bytes -= encoded.len();
@@ -287,13 +280,13 @@ impl RiftMcp {
             }
             selected = answer.value;
         }
-        record_contribution_cut("syntax_element_pages_max");
+        result.cut("syntax_element_pages_max");
         Ok(None)
     }
 }
 
 /// Writes the one record naming the bound that ended a package contribution acquisition: the
-/// syntax kinds read before it stand, and the answer carries nothing for the cut.
+/// syntax kinds read before it stand with explicit partial coverage.
 fn record_contribution_cut(bound: &'static str) {
     rift_tracing::warn!(
         component = "search",

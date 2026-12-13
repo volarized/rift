@@ -19,23 +19,21 @@ pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
         ("symbols", json!({ "name": "beacon_one" })),
         ("search", json!({ "query": "beacon", "max_results": 1 })),
         ("search", json!({ "query": "beacon", "include": {} })),
-        // The fixture global API's collected package answers these: a package hit
-        // carries `unit` in place of `path`.
+        // Explicit metadata selection is preserved in each candidate source.
         (
             "symbols",
-            json!({ "name": "helper_beacon", "scope": "global" }),
+            json!({ "name": "beacon_one", "include":["signatures"] }),
         ),
-        // The fixture global API answers a package symbol's history with release edges.
+        // Requested signatures and documentation share the candidate source.
         (
             "symbols",
-            json!({ "name": "helper_beacon", "scope": "global", "include": ["history"] }),
+            json!({ "name": "beacon_one", "include":["signatures","documentation"] }),
         ),
         ("search", json!({ "query": "beacon", "scope": "all" })),
-        // The fixture's committed baseline serves the timeline: one
-        // `introduced` version from the walk's first commit.
+        // Documentation remains available independently of source bytes.
         (
             "symbols",
-            json!({ "name": "beacon_one", "include": ["history"] }),
+            json!({ "name": "beacon_one", "include":["documentation"] }),
         ),
         ("search", json!({ "query": "beacon" })),
         (
@@ -123,7 +121,7 @@ pub(crate) async fn prepared_corpus(
 ) -> Result<Vec<(&'static str, Value)>, Box<dyn std::error::Error>> {
     let mut requests = corpus();
     for (tool, request) in &mut requests {
-        if matches!(*tool, "symbols" | "edges") && request.get("name").is_some() {
+        if matches!(*tool, "symbols" | "edges") && request.get("symbol_name").is_none() {
             let name = request["name"]
                 .as_str()
                 .ok_or("corpus declaration name")?
@@ -160,6 +158,10 @@ pub(crate) async fn prepared_corpus(
             object.remove("symbol_name");
             object.remove("symbol_path");
             object.insert("fqdn".to_owned(), json!(id));
+        }
+        if *tool == "symbols" {
+            let id = request["fqdn"].as_str().ok_or("observed internal symbol")?;
+            request["fqdn"] = crate::workspace_client::symbol_request(id)?["fqdn"].clone();
         }
         if *tool == "flows" {
             for (field, name, path) in [
@@ -492,7 +494,7 @@ version = \"0.1.0\"
 /// The workspace and global API used by the surface corpus.
 pub(crate) struct SurfaceFixture {
     workspace: tempfile::TempDir,
-    _global: GlobalFixture,
+    pub(crate) global: GlobalFixture,
 }
 
 impl SurfaceFixture {
@@ -505,7 +507,11 @@ impl SurfaceFixture {
             ..crate::global_api::FixtureOptions::default()
         })
         .await?;
-        let directory = tempfile::tempdir()?;
+        let fixture = Self {
+            workspace: tempfile::tempdir()?,
+            global,
+        };
+        let directory = &fixture.workspace;
         // The manifest names the helper by a path outside the workspace, which no index
         // serves, so every package-scoped answer names it `package_unavailable`.
         fs::write(
@@ -596,7 +602,7 @@ impl SurfaceFixture {
              [providers.history]\ncpu_share = 1.0\n\n\
              {ENGINE}",
             hermetic_search::HERMETIC_TABLES,
-            global.endpoint
+            fixture.global.endpoint
         );
         fs::write(directory.path().join("rift.toml"), edit(configuration)?)?;
         rift_history::fixture::init(directory.path());
@@ -611,10 +617,7 @@ impl SurfaceFixture {
             "pub fn change_witness() {}\npub fn calls_change_witness() {\n    change_witness();\n}\n",
         )?;
         rift_history::fixture::commit_all(directory.path(), "introduce the change witness");
-        Ok(Self {
-            workspace: directory,
-            _global: global,
-        })
+        Ok(fixture)
     }
 
     /// Returns workspace root used by direct and proxy clients.

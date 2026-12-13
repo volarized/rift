@@ -1156,11 +1156,16 @@ mod tests {
         }
     }
 
+    struct RepositorySymbol {
+        entry: serde_json::Value,
+        revision: serde_json::Value,
+    }
+
     async fn repository_symbol(
         server: &HttpServer,
         root: &Path,
         name: &str,
-    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    ) -> Result<RepositorySymbol, Box<dyn std::error::Error>> {
         let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
             "http://127.0.0.1:{}/api/mcp",
             server.port()
@@ -1174,7 +1179,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let lexical = oxrdf::Literal::from(name);
         let statement = format!("SELECT ?id {{ ?id a :Symbol; :name {lexical} }}");
-        let selected = loop {
+        let (selected, revision) = loop {
             let response = service
                 .call_tool(
                     CallToolRequestParams::new("search").with_arguments(
@@ -1195,7 +1200,10 @@ mod tests {
                 .filter_map(|row| row["id"]["value"].as_str())
                 .collect::<Vec<_>>();
             if let [id] = ids.as_slice() {
-                break rift_protocol::read::SymbolFqdn::parse(id)?;
+                break (
+                    rift_protocol::identity::SymbolFqdn::parse(id)?,
+                    response.structured_content.as_ref().ok_or("query result")?["revision"].clone(),
+                );
             }
             if ids.len() > 1 || tokio::time::Instant::now() >= deadline {
                 return Err(format!(
@@ -1208,7 +1216,7 @@ mod tests {
         let response = service
             .call_tool(
                 CallToolRequestParams::new("symbols").with_arguments(
-                    serde_json::json!({"fqdn": selected})
+                    serde_json::json!({"fqdn": rift_analysis::PackageAnalyzer::symbol_address(&selected.namespace().with_registry(None)?, &selected.language(), &selected.path())?})
                         .as_object()
                         .cloned()
                         .ok_or("tool arguments must be an object")?,
@@ -1219,7 +1227,10 @@ mod tests {
         let answer = response
             .structured_content
             .ok_or("structured content must be served")?;
-        Ok(answer["symbols"][0].clone())
+        Ok(RepositorySymbol {
+            entry: answer["symbols"][0].clone(),
+            revision,
+        })
     }
 
     #[tokio::test]
@@ -1392,17 +1403,8 @@ mod tests {
         let indigo = repository_symbol(&server, &roots[2], "indigo").await?;
         let others_answered = tokio::time::Instant::now();
         let quartz = repository_symbol(&server, &roots[3], "quartz").await?;
-        assert_eq!(amber["symbol"]["name"], "amber", "{amber}");
-        assert_eq!(cedar["symbol"]["name"], "cedar", "{cedar}");
-        assert_eq!(indigo["symbol"]["name"], "indigo", "{indigo}");
-        assert_eq!(quartz["symbol"]["name"], "quartz", "{quartz}");
         for (answer, (_, name)) in [&amber, &cedar, &indigo, &quartz].into_iter().zip(fixtures) {
-            assert!(answer.get("outcome").is_none());
-            assert_eq!(answer["declarations"][0]["path"], "lib.rs");
-            assert_eq!(
-                answer["declarations"][0]["range"]["end"],
-                format!("pub fn {name}() {{}}").len()
-            );
+            assert_repository_symbol(answer, name)?;
         }
         let expired_roots = u32::try_from(roots.len() - 1)?;
         keep_one_until_others_release(&server, &roots[3], "quartz", expired_roots, others_answered)
@@ -1442,6 +1444,30 @@ mod tests {
         stopped?;
         let lease = crate::election::claim(&roots[3])?;
         drop(lease);
+        Ok(())
+    }
+
+    fn assert_repository_symbol(
+        answer: &RepositorySymbol,
+        name: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            answer.entry["candidates"][0]["symbol"]["name"], name,
+            "{:?}",
+            answer.entry
+        );
+        assert!(answer.entry.get("outcome").is_none());
+        assert_eq!(answer.entry["candidates"].as_array().map(Vec::len), Some(1));
+        let uri: rift_protocol::identity::SourceAddress =
+            serde_json::from_value(answer.entry["candidates"][0]["sources"][0]["uri"].clone())?;
+        assert_eq!(
+            uri.target(),
+            &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
+        );
+        assert_eq!(
+            uri.range().ok_or("source range")?.end,
+            format!("pub fn {name}() {{}}").len() as u64
+        );
         Ok(())
     }
 
@@ -1534,7 +1560,7 @@ mod tests {
         let amber = repository_symbol(&server, &main, "amber").await?;
         let cedar = repository_symbol(&server, &linked, "cedar").await?;
         assert_ne!(
-            amber["revision"], cedar["revision"],
+            amber.revision, cedar.revision,
             "each worktree keeps its own tree revision"
         );
         let registry = server

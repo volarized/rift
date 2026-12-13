@@ -64,8 +64,10 @@ A name is a fact rather than a ranking request:
 <ReadExample name="symbol-name" />
 
 A symbol's fully qualified name (**FQDN**) is its canonical `rift://symbol/...` address.
-Pass the FQDN returned by search to `symbols`. A syntax element relates to
-its symbol through `:of` and can carry a `:range` and `:source`.
+Search keeps owner-qualified identities for syntax queries. A syntax element relates to
+its symbol through `:of` and can carry a `:range` and `:source`. The [`symbols`](#tool-symbols)
+tool takes a public address containing the language, module and member path; its source
+address selects the context.
 
 ### Full-text search [#search-fulltext]
 
@@ -220,92 +222,34 @@ set before paging. `ASK` returns a boolean without pagination.
 
 ## Symbols [#tool-symbols]
 
-Pass the symbol FQDN for `load_config` to `symbols`. `fqdn` takes one FQDN or a list of them, and the
-answer holds one entry per FQDN, in request order.
+Pass a public symbol address to `symbols`. `fqdn` takes one address or a list of addresses.
+The answer holds one entry per address, in request order. Each entry contains independent
+candidates. TypeScript overloads and merged declarations contribute sources to one candidate;
+independent declarations remain separate.
 
 <ReadExample name="local-symbol" />
 
-The `revision` for a runtime symbol such as Python's `len` names its release.
-
-<ReadExample name="runtime-symbol" />
-
-The default selection is `["documentation", "source"]`. Use `include` to add selections
-and `exclude` to remove them. If both arrays name a field, `exclude` wins.
-
-| Selection | Result |
-| --- | --- |
-| `documentation` | Attached documentation and bounded documentation that refers to the symbol |
-| `source` | A source excerpt from each declaration |
-| `history` | The commits that touched a project symbol and the symbols changed beside it, or the releases that changed a package or runtime symbol |
-
-This request excludes source.
+Use `include: ["signatures", "documentation"]` to request authored metadata. Each source keeps
+its language, dialect and origin. Fileless sources retain metadata even when source bytes
+are unavailable. Without `include`, the response omits signatures and documentation.
 
 <ReadExample name="local-symbol-selection" />
 
-Each declaration lists its known edges under `in` and `out`, at most 5 per direction, with the
-number shown and the total, such as `in: 2/5`. An edge line names the edge kind, the symbol at the
-other end, and the path and line where that symbol is declared. Outgoing edges occur in the
-declaration; incoming edges name the symbol, so each declaration lists the same ones. A direction
-without edges is left out. When some direction shows fewer edges than its total, the answer ends
-with a note.
+A candidate's `binding` contains its complete resolver facts. Pass that binding and a `source`
+address together to select their intersection. Selection occurs before grouping, bounds and
+paging. Local source addresses name the accepted project and worktree. A registered project or
+profile is selected through the source address; the public symbol address remains unchanged.
 
-Use [`symbols`](#tool-symbols) to read declarations with their source ranges and edges, and
-[`edges`](#tool-edges) to read every edge of a symbol.
+Use `resources/read` for source bytes and [`edges`](#tool-edges) for edges. The local `symbols`
+result contains candidates and sources. Public HTTP symbol transport and release reads have
+their own contract.
 
-`history` answers edges from the symbol. The commit edges come first, newest first, each naming
-its commit as a `rift://revision/git/<commit>` revision with the commit's author and the path the
-declaration lived at:
-
-- `introduced_in` - the commit brought the symbol into existence
-- `changed_in` - the commit changed the declaration in place. `change` says whether the
-  signature, the body, or the decorators changed
-- `renamed_from` - the commit moved the declaration unchanged. `from` is the path it came from
-- `removed_in` - the commit deleted the declaration
-
-The `co_changes` edges follow, most shared commits first: each names a symbol the listed commits
-changed beside this one and how many of them did. A commit that changed more than 256
-declarations, such as a sweeping rename, counts toward no co-change edge, and one history answers
-at most 32 of them. `co_changes_truncated` counts what either bound left out.
-
-The local server fills its history store in the background. An incomplete history answers
-`complete: false` until the store holds the selected revision.
-
-A package or runtime symbol has no commits in your project, so its `history` names releases
-instead. Rift reads it from the global API: the collected releases of the symbol's namespace that
-introduced, changed, or removed its declaration, newest release first. Each edge names its
-release as a revision such as `rift://revision/cargo/demo@1.0.0`:
-
-- `introduced_in_release` - the oldest collected release that declares the symbol
-- `changed_in_release` - the release changed the declaration from the collected release before
-  it. `change` names the part, as it does for `changed_in`
-- `removed_in_release` - the release no longer declares the symbol the release before it declared
-
-A release history carries no `co_changes` edges. `complete: false` means the history stopped
-before the oldest collected release of the namespace.
-
-<ReadExample name="global-symbol-history" />
-
-`max_results` bounds returned declarations. Send `page` and the reported `revision` for
-later declarations. The server refuses a tree revision once the index serves another tree.
+`max_results` bounds candidates. `page` selects a page after source and full binding selection.
+Readable output labels these pages `sources 1/2:` and `sources 2/2:` and lists each
+candidate's sources. Several independent candidates can share one address, such as the
+`cfg(unix)` and `cfg(windows)` sources of `data_dir`:
 
 <span id="symbols-scope" />
-
-A named local identity such as `rift://symbol/local@sdk/~/rust/docs_sdk#load_config` selects a
-project registered under `[projects]` and accepted by the connection.
-
-A package or runtime identity names a symbol across releases. Use
-`:registry "npmjs.org"` inside `SERVICE :search` to select that registry. To read a
-package result with `symbols`, pass its reported `fqdn`, `registry` and `revision`.
-For a runtime result, pass its `fqdn` and `revision`.
-
-<ReadExample name="global-symbol-documentation" />
-
-If the requested release has no complete coverage, `search` can return an unavailable
-answer. Check `rift server logs` for the release and the coverage details.
-
-Several declaration bindings share one identity, such as the `cfg(unix)` and `cfg(windows)`
-declarations of `data_dir` in the example below. `page` and `max_results` select those bindings
-at the same revision:
 
 <ReadExample name="multi-declaration-full" />
 
@@ -313,22 +257,16 @@ at the same revision:
 
 <ReadExample name="multi-declaration-next" />
 
-For a package or runtime symbol, `revision` can only name a release of the symbol's namespace. Released source units remain physical addresses separate from
-logical symbol FQDNs.
+A completed selection with no candidates proves absence. An unavailable entry carries the
+requested `fqdn` and a typed `reason`, including insufficient coverage or a refused selection.
+A conflicting source and binding cannot establish absence.
+The result's `revision` names the publication shared by candidates and proven absence.
 
 <ReadExample name="missing-symbol" />
 
-A malformed symbol FQDN fails validation before lookup.
+A malformed symbol address fails validation before lookup.
 
 <ReadExample name="malformed-symbol" />
-
-An unavailable entry carries the requested `fqdn` and a typed `reason`. When a server reads several
-FQDNs, a failed global request gives each affected FQDN the reason `read_failed`. The server refuses
-the request when a project read fails. It also refuses a request for one FQDN when its global read
-fails.
-
-For a list spanning several projects, the proxy keeps the entries from projects that answer.
-Each symbol from a project that refuses its read carries the reason `read_failed`.
 
 <McpTool name="symbols" />
 
@@ -341,7 +279,7 @@ as base64 `blob`. Unavailable bytes produce a resource error.
 <ReadExample name="source-bytes" />
 
 Use `search` to query syntax metadata for a symbol. `:SyntaxElement` records the grammar kind,
-byte range and exact source text. `symbols` reads the symbol's declarations and documentation.
+byte range and exact source text. `symbols` reads the symbol's candidates and requested metadata.
 
 ```sparql
 SELECT ?kind ?source {
@@ -410,16 +348,15 @@ which details to include automatically with `include`:
 As the agents edit the codebase, rift watches the project files and updates the local index
 when they change, so the next read can use the new code.
 
-`search` also reaches collected package and runtime facts. `symbols` reads the exact
-namespace named in its FQDN. Edits to project source update
-the local index. See [Index](/docs/developer/architecture#index) for local updates and
-[package scope](#symbols-scope) for dependency reads.
+`search` also reaches collected package and runtime facts. `symbols` selects candidates through
+their public address, source and binding. Edits to project source update the local index.
+See [Index](/docs/developer/architecture#index) for local updates.
 
 ## Reading results [#reads]
 
 `search` projects the variables named in `SELECT`, returns a boolean for `ASK`, or returns
-RDF triples for a graph query. `page` and `max_results` select answer rows. Exact `symbols`
-reads select declarations with the same pair at the reported revision.
+RDF triples for a graph query. `page` and `max_results` select answer rows. `symbols`
+reads select candidates with the same pair at the reported revision.
 
 A query over the captured inventory answers from partly covered facts. An empty result, a false
 `ASK`, a count, a negation, or an `OPTIONAL` requires complete coverage. The server returns

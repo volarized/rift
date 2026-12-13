@@ -302,6 +302,78 @@ fn an_optional_property_accepting_null_fails_validation() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn source_include_accepts_optional_typed_lists() -> TestResult {
+    use rift_protocol::source_bytes::{ReadSourceParams, SourceInclude};
+    let document = contract();
+    let components = document["components"]["schemas"]
+        .as_object()
+        .ok_or("schemas")?;
+    let schema = standalone_schema(&components["ReadSourceParams"], components);
+    let validator = jsonschema::validator_for(&schema)?;
+    let uri =
+        "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=lib.rs";
+    for value in [
+        json!({"uri":uri}),
+        json!({"uri":uri,"include":null}),
+        json!({"uri":uri,"include":[]}),
+        json!({"uri":uri,"include":["syntax"]}),
+    ] {
+        assert!(validator.is_valid(&value), "{value}");
+        let request: ReadSourceParams = serde_json::from_value(value.clone())?;
+        let includes_syntax = request.include.contains(&SourceInclude::Syntax);
+        assert_eq!(includes_syntax, value["include"] == json!(["syntax"]));
+        let serialized = serde_json::to_value(request)?;
+        assert!(validator.is_valid(&serialized), "{serialized}");
+    }
+    for include in [
+        json!(["unknown"]),
+        json!(["syntax", "syntax"]),
+        json!([null]),
+        json!("syntax"),
+        json!({}),
+    ] {
+        let value = json!({"uri":uri,"include":include});
+        assert!(!validator.is_valid(&value), "{value}");
+        assert!(serde_json::from_value::<ReadSourceParams>(value).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn optional_response_null_is_refused_in_every_content_type() -> TestResult {
+    for (status, media) in [
+        ("200", "application/json"),
+        ("400", "application/problem+json"),
+    ] {
+        let mut document = contract();
+        document["paths"]["/v1/stats"]["get"]["responses"][status]["content"][media]["schema"] =
+            json!({"type":"object","properties":{"value":{"type":["string","null"]}}});
+        assert_invalid(&document, "accepts `null` on an optional property")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn response_references_are_resolved_once_and_values_are_not_schemas() -> TestResult {
+    let mut document = contract();
+    document["components"]["schemas"]["Cycle"] = json!({
+        "type":"object","properties":{"next":{"$ref":"#/components/schemas/Cycle"}},
+        "examples":[{"properties":{"value":{"type":["string","null"]}}}]
+    });
+    document["paths"]["/v1/stats"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] =
+        json!({"$ref":"#/components/schemas/Cycle"});
+    let (_directory, path) = write_contract(&document)?;
+    contract::validate(&path)?;
+    document["components"]["schemas"]["Cycle"]["properties"]["next"]["$ref"] =
+        json!("#/components/schemas/Missing");
+    assert_invalid(
+        &document,
+        "response schema `#/components/schemas/Missing` cannot resolve",
+    )?;
+    Ok(())
+}
+
 /// A boolean component schema holds no property, so the `null` rule has nothing to refuse
 /// in it and the contract stays valid.
 #[test]
@@ -497,7 +569,18 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
             }
         }
         "#/components/schemas/FindDeclarationsResult" => {
-            serde_json::from_value::<rift_protocol::source_read::FindDeclarationsResult>(value)?;
+            let result = serde_json::from_value::<
+                rift_protocol::source_read::FindDeclarationsResult,
+            >(value)?;
+            let request = rift_protocol::source_read::FindDeclarationsParams {
+                position_encoding: rift_protocol::source_read::PositionEncoding::Utf8,
+                positions: result
+                    .results
+                    .iter()
+                    .map(|result| result.position().clone())
+                    .collect(),
+            };
+            assert!(result.is_valid_for(&request));
         }
         "#/components/schemas/ContextRequest"
         | "#/components/schemas/PackageSearchRequest"
@@ -763,5 +846,46 @@ fn an_empty_search_answer_matches_one_branch() -> TestResult {
     let validator = jsonschema::validator_for(&standalone_schema(&answer["schema"], components))?;
     assert!(validator.is_valid(&ranked), "{ranked}");
     assert!(validator.is_valid(&pattern), "{pattern}");
+    Ok(())
+}
+
+#[test]
+fn source_contract_uses_source_and_logical_addresses_throughout() -> TestResult {
+    let document = contract();
+    let schemas = document["components"]["schemas"]
+        .as_object()
+        .ok_or("schemas")?;
+    let mut pending = vec![&document["paths"]["/v1/sources"]];
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(object) => {
+                if let Some(reference) = object.get("$ref").and_then(Value::as_str)
+                    && let Some(name) = reference.strip_prefix("#/components/schemas/")
+                    && visited.insert(name)
+                {
+                    pending.push(schemas.get(name).ok_or("referenced schema")?);
+                }
+                pending.extend(object.values());
+            }
+            Value::Array(values) => pending.extend(values),
+            _ => {}
+        }
+    }
+    assert!(visited.contains("SourceAddress"));
+    assert!(visited.contains("SymbolAddress"));
+    for internal in [
+        "SourceUnitId",
+        "SourceUnitSpan",
+        "SymbolFqdn",
+        "Revision",
+        "ReleaseOrigin",
+        "ReadWarning",
+    ] {
+        assert!(
+            !visited.contains(internal),
+            "source boundary contains internal lookup model {internal}"
+        );
+    }
     Ok(())
 }

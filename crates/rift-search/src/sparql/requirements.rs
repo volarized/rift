@@ -178,7 +178,22 @@ impl GraphQuery {
     /// Proves that a graph pattern needs only the syntax elements of selected declarations.
     #[must_use]
     pub fn syntax_element_selection(&self) -> Option<SyntaxSelection<'_>> {
-        let (patterns, parent) = syntax_patterns(query_pattern(self))?;
+        let (patterns, parents) = match query_pattern(self) {
+            QueryExpression::Bgp { patterns } => (patterns, None),
+            QueryExpression::LeftJoin {
+                left,
+                right,
+                expression: None,
+            } => {
+                let (QueryExpression::Bgp { patterns }, QueryExpression::Bgp { patterns: parents }) =
+                    (left.as_ref(), right.as_ref())
+                else {
+                    return None;
+                };
+                (patterns, Some(parents))
+            }
+            _ => return None,
+        };
         let owner = patterns.iter().find(|triple| {
             property(triple) == Some("of")
                 && patterns.iter().any(|field| {
@@ -186,8 +201,17 @@ impl GraphQuery {
                         && (property(field) == Some("index") || is_class(field, "SyntaxElement"))
                 })
         })?;
-        if parent.is_some_and(|subject| subject != &owner.subject) {
-            return None;
+        if let Some(parents) = parents {
+            let parent = parents.iter().find(|triple| {
+                triple.subject == owner.subject && property(triple) == Some("parent")
+            })?;
+            if parents.len() != 2
+                || !parents.iter().any(|triple| {
+                    triple.subject == parent.object && property(triple) == Some("index")
+                })
+            {
+                return None;
+            }
         }
         let ranges = patterns
             .iter()
@@ -342,38 +366,6 @@ fn reified_adjacency(triples: &[&TriplePattern]) -> Option<AdjacencySelection> {
         return None;
     }
     adjacency(&relation.subject, &relation.object, kind, false, Some(1))
-}
-
-/// An optional parent index reads only the selected declaration's syntax table.
-fn syntax_patterns(
-    expression: &QueryExpression,
-) -> Option<(&[TriplePattern], Option<&TermPattern>)> {
-    if let QueryExpression::Bgp { patterns } = expression {
-        return Some((patterns, None));
-    }
-    let QueryExpression::LeftJoin {
-        left,
-        right,
-        expression: None,
-    } = expression
-    else {
-        return None;
-    };
-    let QueryExpression::Bgp { patterns } = left.as_ref() else {
-        return None;
-    };
-    let QueryExpression::Bgp { patterns: optional } = right.as_ref() else {
-        return None;
-    };
-    let [parent, index] = optional.as_slice() else {
-        return None;
-    };
-    (property(parent) == Some("parent")
-        && property(index) == Some("index")
-        && matches!(parent.object, TermPattern::Variable(_))
-        && index.subject == parent.object
-        && matches!(index.object, TermPattern::Variable(_)))
-    .then_some((patterns, Some(&parent.subject)))
 }
 
 fn query_pattern(query: &GraphQuery) -> &QueryExpression {

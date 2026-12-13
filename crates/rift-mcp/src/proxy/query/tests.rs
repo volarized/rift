@@ -574,7 +574,11 @@ async fn combined_graph_retrieval_requires_matching_publications_including_empty
                 let registered = tempfile::tempdir()?;
                 let proxy = proxy_with_api(primary.path(), registered.path())?;
                 let local = RecordingUpstream {
-                    root: primary.path().to_string_lossy().into_owned(),
+                    root: primary
+                        .path()
+                        .canonicalize()?
+                        .to_string_lossy()
+                        .into_owned(),
                     publications: vec![
                         Some("corpus-v1"),
                         Some(if changed { "corpus-v2" } else { "corpus-v1" }),
@@ -583,7 +587,11 @@ async fn combined_graph_retrieval_requires_matching_publications_including_empty
                     ..Default::default()
                 };
                 let api = RecordingUpstream {
-                    root: registered.path().to_string_lossy().into_owned(),
+                    root: registered
+                        .path()
+                        .canonicalize()?
+                        .to_string_lossy()
+                        .into_owned(),
                     empty,
                     ..Default::default()
                 };

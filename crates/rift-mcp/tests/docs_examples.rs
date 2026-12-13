@@ -9,7 +9,7 @@ mod workspace_client;
 use std::fs;
 use std::path::Path;
 
-use global_api::{FixtureOptions, GlobalFixture, NAMED_POSITIONS, SymbolFixture};
+use global_api::{FixtureOptions, GlobalFixture, SymbolFixture};
 use rift_history::fixture::{commit_all_at, git, init};
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::revision::Revision;
@@ -17,7 +17,7 @@ use rmcp::{RoleClient, model::ReadResourceRequestParams, service::RunningService
 use serde_json::{Map, Value, json};
 use workspace_client::{
     TestResult, captured_seed, query_after_population, resource_json, resource_text,
-    served_prepared_workspace, served_workspace, tool_request,
+    served_prepared_workspace, served_workspace, symbol_request, tool_request,
 };
 
 const MAP_URI: &str = "rift://map";
@@ -408,44 +408,6 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
         }
         examples.insert(name.to_owned(), example);
     }
-    for (name, arguments) in [
-        (
-            "global-symbol-documentation",
-            json!({
-                "fqdn": collected,
-                "revision": "rift://revision/cargo/demo@1.0.0",
-            }),
-        ),
-        (
-            "global-symbol-history",
-            json!({"fqdn": collected, "registry": "crates.io", "include": ["history"]}),
-        ),
-        (
-            "runtime-symbol",
-            json!({
-                "fqdn": global_api::named_identity(&NAMED_POSITIONS[0]),
-                "revision": global_api::named_release(&NAMED_POSITIONS[0]),
-            }),
-        ),
-    ] {
-        let example = capture_tool(&client, "symbols", arguments, false).await?;
-        assert_eq!(
-            example["json"]["symbols"][0]["symbol"]["fqdn"], example["arguments"]["fqdn"],
-            "{name}: {example}"
-        );
-        examples.insert(name.to_owned(), example);
-    }
-    assert!(
-        examples["global-symbol-documentation"]["json"]["symbols"][0]["documentation"].is_object()
-    );
-    assert!(examples["global-symbol-history"]["json"]["symbols"][0]["history"]["edges"].is_array());
-    let runtime = &examples["runtime-symbol"];
-    assert!(
-        runtime["text"]
-            .as_str()
-            .is_some_and(|text| text.lines().any(|line| line == "release: 3.12.3")),
-        "{runtime}"
-    );
     capture_missing_examples(&client, &local, directory.path(), examples).await?;
     capture_paged_examples(&client, examples).await?;
     client.cancel().await?;
@@ -458,22 +420,21 @@ async fn capture_paged_examples(
     examples: &mut Map<String, Value>,
 ) -> TestResult<()> {
     let id = captured_seed(client, "data_dir", "lib.rs").await?;
-    let all = capture_tool(client, "symbols", json!({"fqdn": id}), false).await?;
+    let request = symbol_request(&id)?;
+    let address = request["fqdn"].as_str().ok_or("public symbol address")?;
+    let all = capture_tool(client, "symbols", request.clone(), false).await?;
     assert_eq!(all["json"]["symbols"][0]["pagination"]["total"], 2, "{all}");
     let first = capture_tool(
         client,
         "symbols",
-        json!({"fqdn": id, "page": 1, "max_results": 1}),
+        json!({"fqdn": address, "page": 1, "max_results": 1}),
         false,
     )
     .await?;
-    let revision = first["json"]["symbols"][0]["revision"]
-        .as_str()
-        .ok_or("page revision")?;
     let next = capture_tool(
         client,
         "symbols",
-        json!({"fqdn": id, "page": 2, "max_results": 1, "revision": revision}),
+        json!({"fqdn": address, "page": 2, "max_results": 1}),
         false,
     )
     .await?;
@@ -482,13 +443,9 @@ async fn capture_paged_examples(
         "{next}"
     );
     let mut lines = next["text"].as_str().ok_or("paged symbol text")?.lines();
-    assert_eq!(lines.next(), Some(id.as_str()), "{next}");
-    assert_eq!(
-        lines.next().map(str::trim),
-        Some("page 2/2, total 2 results"),
-        "{next}"
-    );
-    assert!(lines.any(|line| line == "contribution:"), "{next}");
+    assert_eq!(lines.next(), Some(address), "{next}");
+    assert_eq!(lines.next().map(str::trim), Some("sources 2/2:"), "{next}");
+    assert!(lines.any(|line| line == "candidate:"), "{next}");
     for (name, example) in [
         ("multi-declaration-full", all),
         ("multi-declaration-first", first),
@@ -510,46 +467,21 @@ async fn capture_missing_examples(
         .with_path(&identity.path().with_declarations(vec!["beacn".to_owned()]))?
         .as_str()
         .to_owned();
-    let missing = capture_tool(client, "symbols", json!({"fqdn": missing_id}), false).await?;
-    let missing_symbol = &missing["json"]["symbols"][0]["symbol_not_found"];
-    let requested = missing["arguments"]["fqdn"]
-        .as_str()
-        .ok_or("missing symbol FQDN")?;
-    let message = format!("Symbol {requested} not found.");
-    assert_eq!(missing_symbol["fqdn"], requested, "{missing}");
-    assert_eq!(missing_symbol["message"], message, "{missing}");
-    let alternatives = missing_symbol["alternatives"]
-        .as_array()
-        .ok_or("close matches")?;
-    assert!(alternatives.len() <= 3, "{missing}");
-    assert!(
-        alternatives
-            .iter()
-            .any(|candidate| candidate["fqdn"] == anchor),
-        "{missing}"
-    );
-    let mut lines = missing["text"]
-        .as_str()
-        .ok_or("missing symbol text")?
-        .lines();
-    assert_eq!(lines.next(), Some(message.as_str()), "{missing}");
+    let missing = capture_tool(client, "symbols", symbol_request(&missing_id)?, false).await?;
     assert_eq!(
-        lines.next(),
-        Some("Please check you're passing the symbol name correctly."),
+        missing["json"]["symbols"][0]["candidates"],
+        json!([]),
         "{missing}"
     );
     assert_eq!(
-        lines.next(),
-        Some("Here are some closest matches:"),
+        missing["json"]["symbols"][0]["pagination"]["total"], 0,
         "{missing}"
     );
-    let matched = format!("- {anchor}");
-    assert!(lines.any(|line| line == matched), "{missing}");
     examples.insert("missing-symbol".to_owned(), missing);
     let mut unavailable = capture_tool(
         client,
         "symbols",
-        json!({"fqdn": anchor, "revision": "rift://revision/git/main"}),
+        json!({"fqdn": symbol_request(anchor)?["fqdn"], "revision": "rift://revision/git/main"}),
         true,
     )
     .await?;
@@ -605,12 +537,17 @@ async fn capture_local_symbol_examples(
 ) -> TestResult<()> {
     let symbol = captured_seed(client, "load_config", "src/config.rs").await?;
     for (name, tool, arguments, expected_error) in [
-        ("local-symbol", "symbols", json!({"fqdn": symbol}), false),
+        (
+            "local-symbol",
+            "symbols",
+            json!({"fqdn": symbol_request(&symbol)?["fqdn"], "include":["signatures","documentation"]}),
+            false,
+        ),
         ("local-edges", "edges", json!({"fqdn": symbol}), false),
         (
             "local-symbol-selection",
             "symbols",
-            json!({"fqdn": symbol, "exclude": ["source"]}),
+            symbol_request(&symbol)?,
             false,
         ),
         (
@@ -624,10 +561,10 @@ async fn capture_local_symbol_examples(
         queries.insert(name.to_owned(), example);
     }
     let local = &queries["local-symbol"]["json"]["symbols"][0];
-    let span = serde_json::from_value(local["declarations"][0]["source"]["span"].clone())?;
-    let revision = serde_json::from_value(local["revision"].clone())?;
-    let uri =
-        rift_protocol::source_bytes::selected_source_address(&span, &revision, None)?.to_string();
+    let uri = local["candidates"][0]["sources"][0]["uri"]
+        .as_str()
+        .ok_or("candidate source URI")?
+        .to_owned();
     let response = client
         .read_resource(ReadResourceRequestParams::new(uri.clone()))
         .await?;
@@ -675,24 +612,28 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     let local = &queries["local-symbol"];
     let local_text = local["text"].as_str().ok_or("local symbol text")?;
     let local_json = &local["json"]["symbols"][0];
-    assert_eq!(local_text.lines().next(), Some(symbol), "{local}");
+    let address = symbol_request(symbol)?["fqdn"]
+        .as_str()
+        .ok_or("public address")?
+        .to_owned();
+    assert_eq!(local_text.lines().next(), Some(address.as_str()), "{local}");
     assert!(
-        local_text.contains("contribution:\n")
-            && local_text.contains("source:")
-            && local_text.contains("doc:")
+        local_text.contains("sources 1/1:\n")
+            && local_text.contains("candidate:\n")
+            && local_text.contains("rift://source?")
+            && local_text.contains("Loads the workspace configuration")
             && !local_text.lines().any(|line| line == "edges:"),
         "{local}"
     );
     assert!(local_json.get("edges").is_none(), "{local}");
-    let source = &local_json["declarations"][0]["source"];
+    let source = &local_json["candidates"][0]["sources"][0];
     assert!(source.is_object(), "{local}");
     assert_eq!(
-        source["text"], queries["source-bytes"]["json"]["contents"][0]["text"],
+        source["uri"], queries["source-bytes"]["arguments"]["uri"],
         "{local}"
     );
     assert_eq!(
-        local_json["symbol"]["documentation"][0]["text"],
-        "Loads the workspace configuration from `rift.toml`.",
+        source["documentation"][0]["text"], "Loads the workspace configuration from `rift.toml`.",
         "{local}"
     );
     let edges_example = &queries["local-edges"];
@@ -723,25 +664,21 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     }
     let projected = &queries["local-symbol-selection"];
     let projected_json = &projected["json"]["symbols"][0];
+    let projected_source = &projected_json["candidates"][0]["sources"][0];
+    assert!(projected_source.get("signatures").is_none(), "{projected}");
     assert!(
-        projected_json["declarations"][0].get("source").is_none(),
+        projected_source.get("documentation").is_none(),
         "{projected}"
     );
-    assert_eq!(
-        projected_json["symbol"]["documentation"], local_json["symbol"]["documentation"],
-        "{projected}"
-    );
+    assert_eq!(projected_source["uri"], source["uri"], "{projected}");
     let source_example = &queries["source-bytes"];
     let text = source_example["text"].as_str().ok_or("source text")?;
-    assert_eq!(text, source["text"].as_str().ok_or("symbol source text")?);
+    assert!(text.contains("pub fn load_config"), "{source_example}");
     assert_eq!(
         source_example["json"]["contents"].as_array().map(Vec::len),
         Some(1)
     );
-    assert_eq!(
-        source_example["json"]["contents"][0]["uri"],
-        "rift://source?namespace=local&path=src/config.rs#218-361"
-    );
+    assert_eq!(source_example["json"]["contents"][0]["uri"], source["uri"]);
     assert!(!text.contains("code:"));
     assert!(
         listing.contains("contains | rift://symbol/local/~/rust/example_project/config"),
@@ -757,7 +694,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         .ok_or("source syntax rows")?;
     assert!(!syntax.is_empty());
     assert_eq!(syntax[0]["index"]["value"], "0");
-    assert_eq!(syntax[0]["source"]["value"], source["text"]);
+    assert_eq!(syntax[0]["source"]["value"], text);
     let invalid = &queries["malformed-symbol"];
     let invalid_text = invalid["text"].as_str().ok_or("invalid request text")?;
     assert_eq!(

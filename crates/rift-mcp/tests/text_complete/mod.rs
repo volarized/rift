@@ -138,114 +138,58 @@ fn edges_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
     Ok(())
 }
 
-/// Checks a `symbols` answer: one entry states what an exact read promises, and several
-/// entries each open their own block with their identity, in request order.
+/// Checks each public address, candidate source and requested metadata in result order.
 fn symbols_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     let entries = structured["symbols"].as_array().ok_or("$.symbols")?;
-    if let [entry] = entries.as_slice() {
-        return canonical_text_states(text, entry);
-    }
     let mut lines = text.lines();
     for entry in entries {
-        let opening = entry["symbol"]["fqdn"]
-            .as_str()
-            .or_else(|| entry["symbol_not_found"]["message"].as_str())
-            .or_else(|| entry["fqdn"].as_str())
-            .ok_or("$.symbols[].symbol.fqdn")?;
-        if !lines.any(|line| line == opening) {
-            return Err(format!("missing the block of {opening}"));
+        let address = entry["fqdn"].as_str().ok_or("$.symbols[].fqdn")?;
+        if !lines.any(|line| line == address) {
+            return Err(format!("missing the block of {address}"));
         }
+        canonical_text_states(text, entry)?;
     }
     Ok(())
 }
 
-/// Checks the exact symbol and its original declaration projections in canonical text.
+/// Checks source addresses, language and metadata, including fileless sources.
 fn canonical_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
-    if structured.get("outcome").is_some() || structured.get("warnings").is_some() {
-        return Err("symbol diagnostics or outcome tag in the response".to_owned());
+    token(text, &structured["fqdn"], "$.fqdn")?;
+    if structured.get("warnings").is_some() {
+        return Err("symbol diagnostics in the response".into());
     }
-    if let Some(id) = structured["symbol"]["fqdn"].as_str() {
-        if text.lines().next() != Some(id) {
-            return Err("compact symbol must begin with its exact identity".to_owned());
-        }
-        let declarations = structured["declarations"]
-            .as_array()
-            .ok_or("$.declarations")?;
-        if text.lines().filter(|line| *line == "contribution:").count() != declarations.len() {
-            return Err("wrong number of contributions".to_owned());
-        }
-        for declaration in declarations {
-            let place = declaration
-                .get("path")
-                .or_else(|| declaration.get("unit"))
-                .ok_or("declaration location")?;
-            token(text, place, "declaration location")?;
-            let range = format!(
-                "{}..{}",
-                declaration["range"]["start"], declaration["range"]["end"]
-            );
-            if !text.contains(&range) {
-                return Err(format!("declaration range {range}"));
-            }
-            if let Some(source) = declaration.get("source") {
-                source_lines(text, &source["text"], "\t\t")?;
-            }
-        }
-        if let Some(history) = structured.get("history") {
-            let label = if history["complete"] == true {
-                "history:"
-            } else {
-                "history (incomplete):"
-            };
-            if !text.contains(label) {
-                return Err("$.history.complete".to_owned());
-            }
-            for edge in history["edges"].as_array().ok_or("$.history.edges")? {
-                let spaced = edge["edge"].as_str().map(|name| name.replace('_', " "));
-                token(text, &serde_json::json!(spaced), "$.history.edges.edge")?;
-            }
-        }
-        if let Some(edges) = structured.get("edges") {
-            if !text.lines().any(|line| line == "edges:") {
-                return Err("missing edges section".to_owned());
-            }
-            for edge in edges.as_array().ok_or("$.edges")? {
-                token(text, &edge["kind"], "$.edges.kind")?;
-                token(text, &edge["symbol"], "$.edges.symbol")?;
-                let heading = format!(
-                    "\t{}:",
-                    edge["direction"].as_str().ok_or("$.edges.direction")?
-                );
-                if !text.lines().any(|line| line == heading) {
-                    return Err(format!("$.edges.direction: missing {heading:?}"));
-                }
-            }
-        }
-    } else if let Some(missing) = structured.get("symbol_not_found") {
-        token(text, &missing["message"], "$.symbol_not_found.message")?;
-        for candidate in missing["alternatives"]
-            .as_array()
-            .ok_or("$.symbol_not_found.alternatives")?
-        {
-            token(
-                text,
-                &candidate["fqdn"],
-                "$.symbol_not_found.alternatives.fqdn",
-            )?;
-        }
-    } else {
-        token(text, &structured["fqdn"], "$.fqdn")?;
+    if structured["outcome"] == "unavailable" {
         if !structured["reason"].is_string()
             || (!text.contains("unavailable") && !text.contains("Indexing in progress,"))
         {
-            return Err("missing typed symbol unavailability".to_owned());
+            return Err("missing typed symbol unavailability".into());
         }
+        return Ok(());
     }
-    if let Some(revision) = structured["revision"].as_str()
-        && revision.starts_with("rift://revision/tree/")
-        && text.contains(revision)
-    {
-        return Err("working tree revision in compact text".to_owned());
+    let candidates = structured["candidates"].as_array().ok_or("$.candidates")?;
+    for candidate in candidates {
+        if let Some(binding) = candidate["binding"].as_object() {
+            for (key, value) in binding {
+                token(text, value, key)?;
+            }
+        }
+        for source in candidate["sources"]
+            .as_array()
+            .ok_or("$.candidates[].sources")?
+        {
+            token(text, &source["uri"], "$.candidates[].sources[].uri")?;
+            token(
+                text,
+                &source["language"],
+                "$.candidates[].sources[].language",
+            )?;
+            for signature in source["signatures"].as_array().into_iter().flatten() {
+                source_lines(text, &signature["display"], "\t\t")?;
+            }
+            for block in source["documentation"].as_array().into_iter().flatten() {
+                source_lines(text, &block["text"], "\t\t")?;
+            }
+        }
     }
     Ok(())
 }
@@ -642,11 +586,9 @@ mod tests {
         assert!(text_states(SYMBOLS_TOOL, &search).is_err());
         assert!(text_states(EDGES_TOOL, &search).is_err());
         let syntax_elements = result_of(
-            "rift://symbol/local/~/rust/app#beacon\nNo declaration source available.\n",
+            "rift://symbol/rust/app#beacon\n",
             json!({"symbols": [{
-                "symbol": {"fqdn": "rift://symbol/local/~/rust/app#beacon"},
-                "declarations": [],
-                "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1"
+                "fqdn": "rift://symbol/rust/app#beacon", "candidates": []
             }]}),
         );
         assert_eq!(text_states(SYMBOLS_TOOL, &syntax_elements), Ok(()));

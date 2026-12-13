@@ -18,11 +18,13 @@ from rift_dev.rift_test_client import (
     Json,
     JsonObject,
     array_value,
+    candidate_sources,
     git_directories,
     object_value,
-    only_symbol,
     require,
+    source_range,
     string_value,
+    symbol_address,
 )
 
 SYMBOL_COUNT = 200
@@ -694,26 +696,21 @@ def churn_answer(
     sources: list[str],
     identity: str | None,
     probe_path: str = PROBE_PATH,
+    source_bytes: bytes | None = None,
 ) -> tuple[str, str]:
     """Require one probe declaration with source from a complete authored revision."""
-    answer = only_symbol(answer) if tool == "symbols" else answer
     warnings(answer)
     if tool == "symbols":
-        declarations = array_value(answer.get("declarations"), "symbol declarations")
-        require(len(declarations) == 1, "symbols lost probe declaration")
-        hit = object_value(declarations[0], "probe declaration")
-        require(hit.get("path") == probe_path, f"{tool} returned another probe path")
-        source = object_value(hit.get("source"), "probe source")
-        require(
-            source.get("span")
-            == {"unit": project_source_unit(probe_path), "range": hit.get("range")},
-            "source changed probe range",
-        )
-        excerpt = source.get("text")
-        found = string_value(
-            object_value(answer.get("symbol"), "probe symbol").get("fqdn"),
-            "probe identity",
-        )
+        if identity is None:
+            raise AssertionError("symbols require an established owner")
+        selected = candidate_sources(answer, symbol_address(identity))
+        require(len(selected) == 1, "symbols lost probe source")
+        path, start, end = source_range(selected[0])
+        require(path == probe_path, "symbols returned another probe path")
+        if source_bytes is None:
+            raise AssertionError("symbols require resource bytes")
+        excerpt = source_bytes.decode()
+        found = identity
     else:
         rows = bindings(answer)
         require(len(rows) == 1, f"{tool} lost probe declaration")
@@ -737,12 +734,6 @@ def churn_answer(
     )
     if tool == "search":
         start, end = int(literal(hit, "start")), int(literal(hit, "end"))
-    else:
-        span = object_value(hit.get("range"), "probe range")
-        start, end = (
-            number(span.get("start"), "probe start"),
-            number(span.get("end"), "probe end"),
-        )
     require(
         start == 0 and end == len(source.encode()),
         f"{tool} probe range disagrees with source",

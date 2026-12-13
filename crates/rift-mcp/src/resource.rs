@@ -14,6 +14,11 @@ const RESOURCE_MEDIA_TYPE: &str = "application/json";
 /// The media type of the compact text content of a resource read.
 const TEXT_MEDIA_TYPE: &str = "text/plain";
 
+/// The MCP resource failure for invalid selections or unavailable bytes.
+pub(crate) fn source_error(error: impl std::fmt::Display) -> ErrorData {
+    ErrorData::resource_not_found(error.to_string(), None)
+}
+
 /// The resource the server lists.
 pub(crate) fn declared_resources() -> Vec<Resource> {
     vec![

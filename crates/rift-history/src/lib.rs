@@ -13,7 +13,9 @@ mod contribution;
 pub mod fixture;
 mod git_index;
 mod repository;
+mod source;
 mod working;
+pub use source::{GitSourceFile, GitSourceState};
 
 pub use commits::{ChangedBlob, ChangedBlobs, CommitFacts, TaggedCommit, WindowCommit};
 pub use contribution::HistoryContributionAdapter;

@@ -2,7 +2,7 @@
 
 use rift_core::{ContributionReference, PortableSymbolFacts};
 use rift_protocol::{
-    identity::{SourceAddress, SourceTarget, SymbolAddress, SymbolFqdn},
+    identity::{SourceAddress, SymbolAddress, SymbolFqdn},
     read::{Pagination, SOURCE_READ_BYTES_MAX},
     symbol_read::{
         CandidateSymbol, SYMBOL_MAX_RESULTS, SYMBOL_SOURCES_MAX, SymbolBinding, SymbolCandidate,
@@ -127,7 +127,7 @@ impl CandidateContribution {
     /// Matches retained source metadata using the same selectors as candidate reads.
     #[must_use]
     pub fn matches_source(&self, source: &SourceAddress) -> bool {
-        source_matches(source, &self.source.uri)
+        SymbolCandidatesParams::accepts_selected_source(source, &self.source.uri)
     }
     /// Public symbol address established by the language provider.
     #[must_use]
@@ -302,11 +302,7 @@ impl SymbolCandidateCatalog {
             {
                 continue;
             }
-            if request
-                .source
-                .as_ref()
-                .is_some_and(|source| !source_matches(source, &contribution.source.uri))
-            {
+            if !request.accepts_source(&contribution.source.uri) {
                 continue;
             }
             if max_sources.is_some_and(|max| count >= max) {
@@ -407,39 +403,6 @@ fn append_unique<T: Clone + PartialEq>(selected: &mut Vec<T>, values: &[T]) {
             selected.push(value.clone());
         }
     }
-}
-fn source_matches(request: &SourceAddress, source: &SourceAddress) -> bool {
-    let same_target = match (request.target(), source.target()) {
-        (SourceTarget::Path(left), SourceTarget::Path(right))
-        | (SourceTarget::Key(left), SourceTarget::Key(right))
-        | (SourceTarget::Url(left), SourceTarget::Url(right)) => left == right,
-        _ => false,
-    };
-    request.namespace() == source.namespace()
-        && same_target
-        && [
-            "project",
-            "worktree",
-            "submodule",
-            "profile",
-            "revision",
-            "cached",
-            "registry",
-            "package",
-            "artifact",
-            "runtime",
-            "host",
-            "repository",
-        ]
-        .iter()
-        .all(|key| {
-            request
-                .selector(key)
-                .is_none_or(|value| source.selector(key) == Some(value))
-        })
-        && request
-            .range()
-            .is_none_or(|range| source.range() == Some(range))
 }
 #[cfg(test)]
 mod tests;

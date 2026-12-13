@@ -61,6 +61,7 @@ windows-sys.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+rift-analysis.workspace = true
 oxrdf.workspace = true
 rift-tracing = { workspace = true, features = ["fixtures"] }
 axum.workspace = true

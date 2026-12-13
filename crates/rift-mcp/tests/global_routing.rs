@@ -1241,7 +1241,7 @@ async fn a_package_contributions_list_keeps_read_entries_beside_an_unavailable_s
     );
     assert_eq!(
         missing,
-        &json!({"symbol_not_found": {"fqdn": ids[1], "message": format!("Symbol {} not found.", ids[1]), "alternatives": []}, "revision": "rift://revision/cargo/demo@1.0.0", "origin": {"kind":"registry", "endpoint":"crates.io"}})
+        &json!({"symbol_not_found": {"fqdn": ids[1], "message": format!("Symbol {} not found.", ids[1]), "alternatives": []}, "revision": "rift://revision/cargo/demo@1.0.0", "origin": {"kind":"registry","endpoint":"crates.io"}})
     );
     assert_eq!(last["symbol"]["fqdn"], json!(ids[2]));
     assert_eq!(
@@ -2835,14 +2835,13 @@ async fn an_unadvertised_feature_answers_project_hits_with_feature_unavailable()
                      package answers this read"
                 )
             })],
-            "{request}: {answer:#}; requests: {:#?}",
-            fixture.requests().await
+            "{request}: {answer:#}; warnings: {warnings:#?}"
         );
         assert!(
             warnings
                 .iter()
                 .all(|warning| warning["code"] != "global_response_invalid"),
-            "{request}: {answer:#}"
+            "{request}: {answer:#}; warnings: {warnings:#?}"
         );
     }
     let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");

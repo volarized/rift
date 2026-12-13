@@ -11,6 +11,7 @@ Harness output always lives outside the served workspace.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -19,6 +20,7 @@ import threading
 import time
 import tomllib
 import traceback
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections.abc import (
     AsyncGenerator,
@@ -34,6 +36,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import BinaryIO, NamedTuple, Self, TextIO, cast
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 import psutil
 from jsonschema import Draft202012Validator
@@ -111,6 +114,112 @@ def only_symbol(answer: JsonObject) -> JsonObject:
     if len(entries) != 1:
         raise AssertionError(f"one requested id answers one entry: {answer!r}")
     return object_value(entries[0], "symbols entry")
+
+
+def symbol_address(identity: str) -> str:
+    """Project a discovered local owner using the analyzer's language address rules.
+
+    >>> symbol_address("rift://symbol/local/~/rust/demo#load")
+    'rift://symbol/rust/demo#load'
+    >>> symbol_address("rift://symbol/local/~/typescript/@file/src/Button.d.ts#Button")
+    'rift://symbol/typescript/src/Button#Button'
+    """
+    address = urlsplit(identity)
+    require(
+        address.scheme == "rift" and address.netloc == "symbol", "symbol owner required"
+    )
+    owner, logical = address.path.lstrip("/").split("/~/", 1)
+    require(owner.startswith("local"), "local symbol owner required")
+    language, _, module = logical.partition("/")
+    language = language.split(":", 1)[0]
+    if module.startswith("@file/"):
+        require(language in ("javascript", "typescript"), "file symbol language")
+        module = module.removeprefix("@file/")
+        extensions = (
+            ".d.mts",
+            ".d.cts",
+            ".d.ts",
+            ".mts",
+            ".cts",
+            ".tsx",
+            ".ts",
+            ".jsx",
+            ".mjs",
+            ".cjs",
+            ".js",
+        )
+        extension = next(
+            (suffix for suffix in extensions if module.endswith(suffix)), None
+        )
+        if extension is None:
+            raise AssertionError("file symbol extension")
+        module = module[: -len(extension)]
+    fragment = address.fragment
+    if language == "python":
+        fragment = "/".join(
+            quote(
+                unicodedata.normalize("NFKC", unquote(part)), safe="!$&'()*+,;=:@-._~"
+            )
+            for part in fragment.split("/")
+        )
+    return (
+        "rift://symbol/"
+        + language
+        + ("/" + module if module else "")
+        + ("#" + fragment if "#" in identity else "")
+    )
+
+
+def candidate_sources(answer: JsonObject, address: str) -> list[JsonObject]:
+    """Validate the requested address and retain every candidate source without deduplication."""
+    entry = only_symbol(answer)
+    require(entry.get("fqdn") == address, "symbol response changed public address")
+    require(
+        entry.get("outcome") is None
+        and not entry.get("warnings")
+        and not answer.get("warnings"),
+        "symbol selection is unavailable",
+    )
+    candidates = array_value(entry.get("candidates"), "symbol candidates")
+    result = []
+    for value in candidates:
+        candidate = object_value(value, "symbol candidate")
+        require(
+            object_value(candidate.get("symbol"), "candidate symbol").get("fqdn")
+            == address,
+            "candidate changed public address",
+        )
+        sources = array_value(candidate.get("sources"), "candidate sources")
+        require(bool(sources), "candidate omitted sources")
+        result.extend(object_value(source, "candidate source") for source in sources)
+    return result
+
+
+def source_range(source: JsonObject) -> tuple[str, int, int]:
+    """Validate a local physical source address and its exact byte range."""
+    uri = urlsplit(string_value(source.get("uri"), "source URI"))
+    selectors = parse_qsl(uri.query, strict_parsing=True)
+    fields = dict(selectors)
+    require(
+        uri.scheme == "rift" and uri.netloc == "source" and not uri.path,
+        "source address required",
+    )
+    require(
+        len(fields) == len(selectors) and fields.get("namespace") == "local",
+        "local source selectors required",
+    )
+    require(
+        fields.get("project") == fields.get("worktree") == "local",
+        "source changed local selection",
+    )
+    path = string_value(fields.get("path"), "source path")
+    require(
+        re.fullmatch(r"[0-9]+-[0-9]+", uri.fragment) is not None,
+        "source byte range required",
+    )
+    start, end = map(int, uri.fragment.split("-"))
+    require(0 <= start < end, "source byte range is invalid")
+    return path, start, end
 
 
 def string_value(value: Json, context: str) -> str:
@@ -851,6 +960,21 @@ class Client:
         Draft202012Validator(tool.output_schema).validate(answer)
         self.exercised.add(name)
         return answer
+
+    async def source(self, uri: str) -> bytes:
+        """Read the exact bytes at a returned source URI through resources/read."""
+        async with asyncio.timeout(self.call_seconds):
+            result = await self.session.read_resource(uri)
+        require(len(result.contents) == 1, "one source resource content required")
+        content = result.contents[0]
+        require(str(content.uri) == uri, "source resource changed URI")
+        data = (
+            content.text.encode()
+            if isinstance(content, types.TextResourceContents)
+            else base64.b64decode(content.blob, validate=True)
+        )
+        require(len(data) <= MESSAGE_BYTES_MAX, "source resource exceeds byte bound")
+        return data
 
     async def resource(self, uri: str) -> JsonObject:
         """Select JSON beside the compact text in the SDK resource envelope."""

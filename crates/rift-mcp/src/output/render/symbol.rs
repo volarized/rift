@@ -4,12 +4,12 @@ use rift_protocol::documentation::{
     DocumentationContext, DocumentationHit, DocumentationReferenceHit,
 };
 use rift_protocol::mcp_edges::SymbolEdge;
-use rift_protocol::mcp_symbol::{ContributionEdges, FoundSymbol, SymbolContribution, SymbolResult};
 use rift_protocol::read::{
     CoChangeTruncation, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory, SymbolLookupHit,
     TraversalDirection,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
+use rift_protocol::symbol_read::SymbolCandidatesResult;
 
 use super::facts::{
     Facts, author_of, block_of, cut_hash, date_of, describe, location, spaced_name,
@@ -251,127 +251,45 @@ fn commit_spelling(revision: &Revision) -> &str {
 
 pub(super) fn canonical(
     out: &mut crate::output::text::TextWriter,
-    result: &SymbolResult,
+    result: &SymbolCandidatesResult,
 ) -> Result<(), TextError> {
     match result {
-        SymbolResult::Found(found) => found_symbol(out, found),
-        SymbolResult::Missing {
-            symbol_not_found, ..
+        SymbolCandidatesResult::Unavailable { fqdn, reason } => {
+            out.raw_line(0, fqdn.as_str())?;
+            out.raw_line(0, &super::unavailable::line(*reason))
+        }
+        SymbolCandidatesResult::Candidates {
+            fqdn,
+            candidates,
+            pagination,
         } => {
-            out.raw_line(0, &symbol_not_found.message)?;
-            out.raw_line(0, "Please check you're passing the symbol name correctly.")?;
-            if !symbol_not_found.alternatives.is_empty() {
-                out.raw_line(0, "Here are some closest matches:")?;
-                for candidate in &symbol_not_found.alternatives {
-                    out.raw_line(0, &format!("- {}", candidate.fqdn.as_str()))?;
+            out.raw_line(0, fqdn.as_str())?;
+            if pagination.pages > 0 || pagination.page > 1 {
+                out.raw_line(
+                    0,
+                    &format!("sources {}/{}:", pagination.page, pagination.pages),
+                )?;
+            }
+            for candidate in candidates {
+                out.raw_line(0, "candidate:")?;
+                if let Some(binding) = &candidate.binding {
+                    for (key, value) in binding.facts() {
+                        Lines::new(out, 0, 1).line(0, &format!("{key}: {value}"))?;
+                    }
+                }
+                for source in &candidate.sources {
+                    out.raw_line(1, &source.uri.to_string())?;
+                    Lines::new(out, 0, 1).line(1, &source.language.identity_segment())?;
+                    for signature in &source.signatures {
+                        Lines::new(out, 0, 1).verbatim(1, &signature.display)?;
+                    }
+                    for block in &source.documentation {
+                        Lines::new(out, 0, 1).verbatim(1, &block.text)?;
+                    }
                 }
             }
             Ok(())
         }
-        SymbolResult::Unavailable {
-            fqdn: id,
-            revision,
-            reason,
-            ..
-        } => {
-            let mut lines = Lines::new(out, 0, 1);
-            lines.head(&super::unavailable::line(*reason))?;
-            lines.line(0, id.as_str())?;
-            layout::selected_revision(out, revision.as_ref())
-        }
-    }
-}
-
-fn found_symbol(
-    out: &mut crate::output::text::TextWriter,
-    found: &FoundSymbol,
-) -> Result<(), TextError> {
-    let id = found
-        .symbol
-        .fqdn
-        .as_ref()
-        .ok_or(TextError::Unsupported("exact symbol without an identity"))?;
-    out.raw_line(0, id.as_str())?;
-    if let Some(page) = layout::page_fact(&found.pagination) {
-        out.raw_line(0, &page)?;
-    }
-    let total = found.pagination.total;
-    for declaration in &found.declarations {
-        out.raw_line(0, "contribution:")?;
-        declaration_section(&mut Lines::new(out, 0, 1), found, declaration)?;
-    }
-
-    let mut lines = Lines::new(out, 0, 1);
-    if total == 0 {
-        for block in &found.symbol.documentation {
-            text_section(&mut lines, &block.text)?;
-        }
-    }
-    if let Some(context) = &found.documentation {
-        context_section(&mut lines, context)?;
-    }
-    if let Some(history) = &found.history {
-        history_section(
-            &mut lines,
-            history,
-            found
-                .declarations
-                .first()
-                .and_then(|declaration| declaration.binding.path.as_ref()),
-        )?;
-    }
-    layout::selected_revision(out, Some(&found.revision))
-}
-
-fn declaration_section(
-    lines: &mut Lines<'_>,
-    found: &FoundSymbol,
-    declaration: &SymbolContribution,
-) -> Result<(), TextError> {
-    let binding = &declaration.binding;
-    let mut facts = Facts::default();
-    facts.push(&location(
-        binding.path.as_ref(),
-        binding.unit.as_ref(),
-        Some(binding.line),
-    ));
-    facts.push(&format!(
-        "bytes {}..{}",
-        binding.range.start, binding.range.end
-    ));
-    lines.line(0, facts.as_str())?;
-    if let Some(source) = &declaration.source {
-        lines.line(0, "source:")?;
-        lines.verbatim(1, &source.text)?;
-    }
-    for (index, documentation) in binding
-        .documentation_indices
-        .iter()
-        .filter_map(|index| usize::try_from(*index).ok())
-        .filter_map(|index| found.symbol.documentation.get(index))
-        .filter(|documentation| !documentation.text.trim().is_empty())
-        .enumerate()
-    {
-        if index == 0 {
-            lines.line(0, "doc:")?;
-        }
-        lines.verbatim(1, &documentation.text)?;
-    }
-    edge_directions(lines, declaration.edges.iter().map(EdgeDirection::counted))
-}
-
-/// The closing line of a symbols answer that lists fewer edges than some direction holds.
-pub(super) const EDGES_NOTE: &str = "note: to show more edges, use search or edges tool.";
-
-/// Whether some contribution of `result` lists fewer edges than its direction holds.
-pub(super) fn omits_edges(result: &SymbolResult) -> bool {
-    match result {
-        SymbolResult::Found(found) => found
-            .declarations
-            .iter()
-            .flat_map(|declaration| &declaration.edges)
-            .any(|direction| direction.shown < direction.total),
-        SymbolResult::Missing { .. } | SymbolResult::Unavailable { .. } => false,
     }
 }
 
@@ -392,23 +310,6 @@ struct EdgeLine<'a> {
 }
 
 impl<'a> EdgeDirection<'a> {
-    /// A direction of a `symbols` declaration: counted, each symbol placed where known.
-    pub(super) fn counted(edges: &'a ContributionEdges) -> Self {
-        Self {
-            direction: edges.direction,
-            count: Some((edges.shown, edges.total)),
-            edges: edges
-                .edges
-                .iter()
-                .map(|edge| EdgeLine {
-                    kind: &edge.kind.0,
-                    fqdn: edge.fqdn.as_str(),
-                    place: location(edge.path.as_ref(), edge.unit.as_ref(), edge.line),
-                })
-                .collect(),
-        }
-    }
-
     /// The directions of `edges`, `in` before `out`, in the order given within each; a
     /// direction without edges is left out. Neither counted nor placed.
     pub(super) fn listed(edges: &'a [SymbolEdge]) -> impl Iterator<Item = Self> {
