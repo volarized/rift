@@ -245,6 +245,7 @@ impl SourceAddress {
                     "cargo" => SourceNamespace::Cargo,
                     "pypi" => SourceNamespace::Pypi,
                     "npm" => SourceNamespace::Npm,
+                    "maven" => SourceNamespace::Maven,
                     _ => return Err(source_unit_address_error()),
                 },
                 "package",
@@ -278,13 +279,17 @@ impl SourceAddress {
             return None;
         };
         let owner = match (self.namespace, key.as_str()) {
-            (SourceNamespace::Cargo | SourceNamespace::Pypi | SourceNamespace::Npm, "package") => {
-                SymbolNamespace::Package {
-                    manager: self.namespace.as_str().to_owned(),
-                    registry: (),
-                    name: value.clone(),
-                }
-            }
+            (
+                SourceNamespace::Cargo
+                | SourceNamespace::Pypi
+                | SourceNamespace::Npm
+                | SourceNamespace::Maven,
+                "package",
+            ) => SymbolNamespace::Package {
+                manager: self.namespace.as_str().to_owned(),
+                registry: (),
+                name: value.clone(),
+            },
             (SourceNamespace::Stdlib, "runtime") => SymbolNamespace::Runtime {
                 runtime: value.clone(),
             },
@@ -610,25 +615,33 @@ impl schemars::JsonSchema for SourceAddress {
 }
 
 fn address_pattern(namespace: SourceNamespace) -> String {
-    const VALUE: &str = r"(?:[A-Za-z0-9._~/:@!$'()*,;=-]|%[0-9A-F]{2})+";
-    const SEGMENT: &str = r"(?:\.*(?:[A-Za-z0-9_~:@!$'()*,;=-]|%[0-9A-F]{2})(?:[A-Za-z0-9._~:@!$'()*,;=-]|%[0-9A-F]{2})*|\.{3,})";
+    // An ASCII byte the codec escapes, or one complete UTF-8 character.
+    const ESCAPE: &str = concat!(
+        r"(?:%(?:[01][0-9A-F]|2[02356B]|3[CEF]|5[B-E]|60|7[B-DF])|",
+        super::utf8_multibyte_escape_pattern!(),
+        r")"
+    );
+    const LITERAL: &str = r"[A-Za-z0-9._~:@!$'()*,;=-]";
+    const NON_DOT: &str = r"[A-Za-z0-9_~:@!$'()*,;=-]";
     const RANGE: &str = r"(?:#(?:0|[1-9][0-9]*)-(?:0|[1-9][0-9]*))?";
+    let value = format!("(?:{LITERAL}|/|{ESCAPE})+");
+    let segment = format!(r"(?:\.*(?:{NON_DOT}|{ESCAPE})(?:{LITERAL}|{ESCAPE})*|\.{{3,}})");
     let selectors = namespace
         .selectors()
         .iter()
         .filter_map(|key| match *key {
             "revision" if namespace == SourceNamespace::Local => {
-                Some(format!("(?:&revision={VALUE}|&cached=true)?"))
+                Some(format!("(?:&revision={value}|&cached=true)?"))
             }
             "cached" => None,
-            "submodule" => Some(format!("(?:&submodule={SEGMENT}(?:/{SEGMENT})*)?")),
-            _ => Some(format!("(?:&{key}={VALUE})?")),
+            "submodule" => Some(format!("(?:&submodule={segment}(?:/{segment})*)?")),
+            _ => Some(format!("(?:&{key}={value})?")),
         })
         .collect::<String>();
     let target = if namespace == SourceNamespace::Url {
-        format!("&url={VALUE}{RANGE}")
+        format!("&url={value}{RANGE}")
     } else {
-        format!("(?:&path={SEGMENT}(?:/{SEGMENT})*{RANGE}|&key={VALUE})")
+        format!("(?:&path={segment}(?:/{segment})*{RANGE}|&key={value})")
     };
     format!(
         "^rift://source\\?namespace={}{selectors}{target}$",
@@ -948,6 +961,12 @@ mod schema_tests {
             ),
             ("rift://source?namespace=local&path=.../file.rs", true),
             ("rift://source?namespace=local&path=.gitignore", true),
+            ("rift://source?namespace=local&path=caf%C3%A9.rs", true),
+            ("rift://source?namespace=local&path=%61", false),
+            ("rift://source?namespace=local&path=%FF", false),
+            ("rift://source?namespace=local&path=a%2Fb", false),
+            ("rift://source?namespace=local&key=a%2Fb", false),
+            ("rift://source?namespace=local&path=%C0%AF", false),
             ("rift://source?namespace=project&path=a", false),
             ("rift://source?namespace=local&path=a&path=b", false),
             (

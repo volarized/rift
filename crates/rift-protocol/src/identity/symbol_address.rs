@@ -8,12 +8,28 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::{SYMBOL_FQDN_BYTES_MAX, SYMBOL_URI_PREFIX, SymbolFqdnViolation, SymbolPath};
 use crate::read::Language;
 
-/// Structural public symbol spelling. The codec also checks canonical escapes and path segments.
+/// Canonical escape of one symbol path byte or character: an ASCII byte the codec escapes, or
+/// one complete UTF-8 character.
+macro_rules! symbol_escape_pattern {
+    () => {
+        concat!(
+            r"(?:%(?:[01][0-9A-F]|2[0235F]|3[CEF]|5[B-E]|60|7[B-DF])|",
+            super::utf8_multibyte_escape_pattern!(),
+            r")"
+        )
+    };
+}
+
+/// Structural public symbol spelling. The codec also checks dot segments and the decoded path.
 pub const SYMBOL_ADDRESS_PATTERN: &str = concat!(
     r"^rift://symbol/[a-z][a-z0-9._-]*",
-    r"(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+",
-    r"(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*)?",
-    r"(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|%[0-9A-F]{2})*)?$"
+    r"(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|",
+    symbol_escape_pattern!(),
+    r")+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|",
+    symbol_escape_pattern!(),
+    r")+)*)?(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|",
+    symbol_escape_pattern!(),
+    r")*)?$"
 );
 
 /// A language-qualified logical symbol address with no owner or release in its URI.
@@ -307,6 +323,13 @@ mod tests {
             ("rift://symbol/javascript/demo#a//b", true),
             ("rift://symbol/javascript/demo#a%2Fb", true),
             ("rift://symbol/javascript/demo#..", true),
+            ("rift://symbol/python/demo#%EF%AC%80", true),
+            ("rift://symbol/rust/%E6%A8%A1%E5%9D%97#x", true),
+            ("rift://symbol/rust/demo#%61", false),
+            ("rift://symbol/rust/demo#%FF", false),
+            ("rift://symbol/rust/demo#%C0%AF", false),
+            ("rift://symbol/rust/demo#%ED%A0%80", false),
+            ("rift://symbol/rust/demo#%2b", false),
             ("rift://symbol/local/~/rust/demo#x", false),
             ("rift://symbol/typescript:tsx/demo#x", false),
             ("rift://symbol/rust/../demo#x", false),

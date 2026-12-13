@@ -55,6 +55,23 @@ macro_rules! package_namespace_elements_pattern {
 }
 pub(crate) use package_namespace_elements_pattern;
 
+/// Percent-escapes of one complete multibyte UTF-8 character, in uppercase hex. Overlong
+/// forms, surrogates and code points above U+10FFFF stay outside the pattern.
+macro_rules! utf8_multibyte_escape_pattern {
+    () => {
+        concat!(
+            r"%(?:C[2-9A-F]|D[0-9A-F])%[89AB][0-9A-F]",
+            r"|%E0%[AB][0-9A-F]%[89AB][0-9A-F]",
+            r"|%E[1-9A-CEF](?:%[89AB][0-9A-F]){2}",
+            r"|%ED%[89][0-9A-F]%[89AB][0-9A-F]",
+            r"|%F0%[9AB][0-9A-F](?:%[89AB][0-9A-F]){2}",
+            r"|%F[1-3](?:%[89AB][0-9A-F]){3}",
+            r"|%F4%8[0-9A-F](?:%[89AB][0-9A-F]){2}"
+        )
+    };
+}
+pub(crate) use utf8_multibyte_escape_pattern;
+
 /// Structural wire pattern. The codec also validates namespace coordinates and canonical spelling.
 pub const SYMBOL_FQDN_PATTERN: &str = concat!(
     r"^rift://symbol/(?:local(?:@[a-z][a-z0-9_-]*)?(?::[a-z][a-z0-9_-]*)?",
