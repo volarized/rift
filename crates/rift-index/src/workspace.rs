@@ -5657,9 +5657,10 @@ impl WorkspaceIndex {
         self.semantics.static_usage_evidence(target)
     }
 
-    /// Original call evidence from the captured static pass, before graph projection.
-    pub fn static_calls(&self) -> impl Iterator<Item = rift_analysis::StaticCall<'_>> {
-        self.semantics.static_calls()
+    /// Original use evidence of every kind from the captured static pass, before graph
+    /// projection.
+    pub fn static_uses(&self) -> impl Iterator<Item = rift_analysis::StaticUse<'_>> {
+        self.semantics.static_uses()
     }
 
     pub(crate) fn static_call_evidence_complete(&self, path: &ProjectPath) -> bool {

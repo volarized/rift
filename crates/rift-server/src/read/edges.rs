@@ -38,8 +38,8 @@ struct Adjacency {
 }
 
 impl ReadService {
-    /// Reads the edges of each selected candidate of `request` from the captured static
-    /// occurrences of this snapshot, in `directions`, after context, candidate and source
+    /// Reads the edges of each selected candidate of `request` from the captured occurrences
+    /// of every kind in this snapshot, in `directions`, after context, candidate and source
     /// selection. A coverage gap is logged as an operator warning.
     ///
     /// # Errors
@@ -55,7 +55,7 @@ impl ReadService {
         let unavailable = |reason| Ok(SymbolEdgesResult::unavailable(request, reason));
         let publication = match self
             .index
-            .static_call_publication(context, request, directions)
+            .static_occurrence_publication(context, request, directions)
         {
             Ok(publication) => publication,
             Err(reason) => return unavailable(reason),
@@ -63,7 +63,7 @@ impl ReadService {
         let mut pagination: Option<Pagination> = None;
         let uncovered = EdgeKind::all()
             .iter()
-            .filter(|kind| !publication.kinds().contains(kind))
+            .filter(|kind| !publication.kinds().is_empty() && !publication.kinds().contains(kind))
             .map(AsRef::as_ref)
             .collect::<Vec<&str>>();
         if !uncovered.is_empty() {

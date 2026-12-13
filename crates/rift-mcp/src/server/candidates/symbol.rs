@@ -559,6 +559,17 @@ mod tests {
         }
     }
 
+    /// The `calls` edges of `candidate`. Calls also read their callee name.
+    fn calls(
+        candidate: &rift_protocol::mcp_edges::CandidateEdges,
+    ) -> Vec<&rift_protocol::mcp_edges::CandidateEdge> {
+        candidate
+            .edges
+            .iter()
+            .filter(|edge| edge.kind.0 == "calls")
+            .collect()
+    }
+
     async fn edge_server(body: &str) -> TestResult<(tempfile::TempDir, RiftMcp)> {
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(directory.path(), "")?;
@@ -579,6 +590,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn edges_carry_every_established_kind_in_both_directions() -> TestResult {
+        let (_directory, server) = edge_server(
+            "export const limit = 3;\nexport class Base {}\nexport class Child extends Base {}\nexport function known() { return limit; }\n",
+        )
+        .await?;
+        let kinds = |answer: &EdgesResult, name: &str| -> TestResult<Vec<(String, String)>> {
+            Ok(only_candidate(answer, name)?
+                .edges
+                .iter()
+                .map(|edge| (edge.kind.0.clone(), edge.to.as_str().to_owned()))
+                .collect())
+        };
+        let child = read_edges_of(&server, "Child").await?;
+        assert!(
+            kinds(&child, "Child")?
+                .iter()
+                .any(|(kind, to)| kind == "extends" && to.ends_with("#Base")),
+            "{child:#?}"
+        );
+        let base = read_edges_of(&server, "Base").await?;
+        let incoming = only_candidate(&base, "Base")?
+            .edges
+            .iter()
+            .find(|edge| edge.kind.0 == "extends")
+            .ok_or("incoming extends edge")?;
+        assert!(
+            incoming
+                .from_symbol
+                .as_ref()
+                .is_some_and(|symbol| symbol.as_str().ends_with("#Child"))
+        );
+        let known = read_edges_of(&server, "known").await?;
+        assert!(
+            kinds(&known, "known")?
+                .iter()
+                .any(|(kind, to)| kind == "reads" && to.ends_with("#limit")),
+            "{known:#?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn candidate_edges_keep_each_call_and_leave_the_symbol_read() -> TestResult {
         let (_directory, server) = edge_server(
             "export function helper() { return 1; }\nexport function known() { return helper() + helper(); }\nexport function caller() { return known(); }\n",
@@ -590,9 +643,8 @@ mod tests {
         assert!(refused.is_err(), "the symbol read names no edges section");
         let answer = read_edges_of(&server, "known").await?;
         let candidate = only_candidate(&answer, "known")?;
-        let helper = candidate
-            .edges
-            .iter()
+        let helper = calls(candidate)
+            .into_iter()
             .filter(|edge| edge.to.as_str().ends_with("#helper"))
             .collect::<Vec<_>>();
         let [helper] = helper.as_slice() else {
@@ -668,7 +720,7 @@ mod tests {
             }))?;
             let answer = server.read_edges(params).await?.0;
             let candidate = only_candidate(&answer, "hub")?;
-            assert_eq!(candidate.edges.len(), 6, "{candidate:#?}");
+            assert_eq!(calls(candidate).len(), 6, "{candidate:#?}");
             for index in 0..6 {
                 let neighbour = match direction {
                     TraversalDirection::In => format!("#caller{index}"),
@@ -728,8 +780,9 @@ mod tests {
         let (_directory, server) = edge_server(body).await?;
         let outgoing = read_edges_of(&server, "g").await?;
         let candidate = only_candidate(&outgoing, "g")?;
-        let [edge] = candidate.edges.as_slice() else {
-            return Err(format!("one edge to f: {candidate:#?}").into());
+        let outgoing_calls = calls(candidate);
+        let [edge] = outgoing_calls.as_slice() else {
+            return Err(format!("one call edge to f: {candidate:#?}").into());
         };
         assert!(edge.to.as_str().ends_with("#f"));
         let ranges = edge
@@ -751,8 +804,7 @@ mod tests {
             "a module-scope call has no owning contribution: {candidate:#?}"
         );
         assert_eq!(
-            candidate
-                .edges
+            calls(candidate)
                 .iter()
                 .map(|edge| edge.entries.len())
                 .sum::<usize>(),

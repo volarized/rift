@@ -1246,7 +1246,7 @@ fn normal_static_publication_follows_local_edits_without_graph_reconstruction() 
     > {
         let publication = match service
             .index
-            .static_call_publication(&context, &request.symbol, &[request.direction])
+            .static_occurrence_publication(&context, &request.symbol, &[request.direction])
         {
             Ok(publication) => publication,
             Err(reason) => return Ok(Err(reason)),

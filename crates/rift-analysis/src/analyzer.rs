@@ -1272,7 +1272,9 @@ fn primary_retained_source_max(file: &AnalyzedFile, record_limit: u32) -> u64 {
     bytes
 }
 
-pub(crate) fn edge_kind(kind: rift_core::EdgeKind) -> rift_protocol::read::EdgeKind {
+/// The portable kind of a provider contribution edge.
+#[must_use]
+pub fn edge_kind(kind: rift_core::EdgeKind) -> rift_protocol::read::EdgeKind {
     match kind {
         rift_core::EdgeKind::Reference => rift_protocol::read::EdgeKind::References,
         rift_core::EdgeKind::Definition => rift_protocol::read::EdgeKind::Declares,
