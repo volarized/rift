@@ -37,7 +37,7 @@ pub(super) fn retain(
         };
         if file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
-            || !source_is_valid(file.syntax, file.source)
+            || !source_is_valid(file.syntax)
         {
             continue;
         }

@@ -3374,11 +3374,10 @@ fn skipped_library_files_do_not_exempt_their_hidden_children() {
     let paths = ["src/lib.rs", "src/child.rs", "src/child/hidden.rs"]
         .map(|path| ProjectPath::new(path).expect("source path"));
     let texts = ["mod child;", "mod hidden;", "pub struct Hidden;"];
-    let files = paths
-        .iter()
-        .zip(texts)
-        .map(|(path, text)| PackageSource::new(path, text))
-        .collect::<Vec<_>>();
+    // The captured input lacks `src/child.rs`, so its selected facts are skipped.
+    let files = [0, 2]
+        .map(|index| PackageSource::new(&paths[index], texts[index]))
+        .to_vec();
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
     let metadata = [PackageSource::new(&manifest, MANIFEST)];
     let owner = SymbolNamespace::Local;
@@ -3393,45 +3392,30 @@ fn skipped_library_files_do_not_exempt_their_hidden_children() {
         (4, 4096, limits),
     )
     .expect("workspace");
-    for (selected_source, syntax_source) in [
-        ("mod hidden; // changed", "mod hidden; // changed"),
-        ("mod hidden;", "mod other;"),
-    ] {
-        let facts = paths
-            .iter()
-            .zip(texts)
-            .enumerate()
-            .map(|(index, (path, text))| {
-                RustSyntaxProvider::default()
-                    .analyze(
-                        SyntaxSource {
-                            path,
-                            text: if index == 1 { syntax_source } else { text },
-                        },
-                        limits,
-                    )
-                    .expect("Rust syntax")
-                    .into_facts()
-            })
-            .collect::<Vec<_>>();
-        let selected = paths
-            .iter()
-            .zip(&facts)
-            .zip(texts)
-            .enumerate()
-            .map(
-                |(index, ((path, syntax), text))| super::super::SelectedFile {
-                    path,
-                    source: if index == 1 { selected_source } else { text },
-                    syntax,
-                },
-            )
-            .collect::<Vec<_>>();
-        let prepared = super::prepare(&input, &selected);
-        assert!(!prepared.anchors.contains_key("src/child.rs"));
-        assert!(!prepared.anchors.contains_key("src/child/hidden.rs"));
-        assert!(!prepared.outside_modules.contains("src/child/hidden.rs"));
-    }
+    let facts = paths
+        .iter()
+        .zip(texts)
+        .map(|(path, text)| {
+            RustSyntaxProvider::default()
+                .analyze(SyntaxSource { path, text }, limits)
+                .expect("Rust syntax")
+                .into_facts()
+        })
+        .collect::<Vec<_>>();
+    let selected = paths
+        .iter()
+        .zip(&facts)
+        .zip(texts)
+        .map(|((path, syntax), source)| super::super::SelectedFile {
+            path,
+            source,
+            syntax,
+        })
+        .collect::<Vec<_>>();
+    let prepared = super::prepare(&input, &selected);
+    assert!(!prepared.anchors.contains_key("src/child.rs"));
+    assert!(!prepared.anchors.contains_key("src/child/hidden.rs"));
+    assert!(!prepared.outside_modules.contains("src/child/hidden.rs"));
 }
 
 #[test]

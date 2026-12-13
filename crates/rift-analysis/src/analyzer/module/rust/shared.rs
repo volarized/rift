@@ -145,9 +145,7 @@ impl Routes {
                 return None;
             }
             let file = inventory.get(path.as_str())?;
-            if originals.get(path.as_str()).copied() != Some(file.source)
-                || !leaf(file, &configurations.file(&path))
-            {
+            if !originals.contains_key(path.as_str()) || !leaf(file, &configurations.file(&path)) {
                 return None;
             }
             let mut placed = Vec::new();
@@ -215,7 +213,7 @@ impl Routes {
 }
 
 fn leaf(file: &SelectedFile<'_>, configuration: &super::configuration::Configuration<'_>) -> bool {
-    if !source_is_valid(file.syntax, file.source)
+    if !source_is_valid(file.syntax)
         || file.syntax.has_errors()
         || file.syntax.left_out_declaration_count() != 0
         || file.syntax.static_facts().is_none()

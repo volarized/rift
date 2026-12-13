@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use rift_core::{FileDigest, ProjectPath};
+use rift_core::ProjectPath;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_protocol::read::Language;
@@ -1110,18 +1110,17 @@ fn selected_libraries(
     }
 }
 
+/// Whether `file` is a captured source of the input with Rust facts. Selection proves the
+/// file is the captured one, and the index keys its facts by the file's identity.
 fn original_source_is_valid(
     file: &super::SelectedFile<'_>,
     originals: &BTreeMap<&str, &str>,
 ) -> bool {
-    originals.get(file.path.as_str()).copied() == Some(file.source)
-        && source_is_valid(file.syntax, file.source)
+    originals.contains_key(file.path.as_str()) && source_is_valid(file.syntax)
 }
 
-fn source_is_valid(syntax: &SyntaxFacts, source: &str) -> bool {
-    syntax.language().name == "rust"
-        && syntax.language().dialect.is_none()
-        && syntax.source_digest() == Some(&FileDigest::of(source.as_bytes()))
+fn source_is_valid(syntax: &SyntaxFacts) -> bool {
+    rift_syntax::ShippedLanguage::of(syntax.language()) == Some(rift_syntax::ShippedLanguage::Rust)
 }
 
 fn module_has_default_path(symbol: &rift_syntax::SyntaxSymbol) -> bool {
