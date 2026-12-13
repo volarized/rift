@@ -9251,9 +9251,18 @@ fn read_file(
     })?;
     let bytes = read_file_bytes(handle, path, limits)?;
     let project_path = project_path_below(root, path)?;
-    let mut file = included_file(project_path, bytes, path, provider, limits, workspace_bytes)?;
-    file.set_executable(metadata_is_executable(&metadata));
-    Ok(file)
+    included_file(
+        project_path,
+        bytes,
+        path,
+        provider,
+        limits,
+        workspace_bytes,
+        (
+            FileIdentity::Stat(FileStat::of(&metadata)),
+            metadata_is_executable(&metadata),
+        ),
+    )
 }
 
 /// Reads one cataloged file's syntax facts. A file the provider refuses for its source
@@ -9312,8 +9321,8 @@ fn analyze_source(
 
 /// Includes one provider-backed file under the workspace bounds.
 ///
-/// An on-demand read has no boundary to prove its stat, so the file is keyed by a digest
-/// of the bytes it read.
+/// The file is keyed by `identity`, the stat its handle reported before the read, so a
+/// later change to the file changes its key.
 pub(crate) fn included_file(
     project_path: ProjectPath,
     bytes: Vec<u8>,
@@ -9321,6 +9330,7 @@ pub(crate) fn included_file(
     provider: &dyn SyntaxProvider,
     limits: WorkspaceIndexLimits,
     workspace_bytes: &mut usize,
+    (identity, executable): (FileIdentity, bool),
 ) -> Result<IndexedFile, RiftError> {
     if bytes.len() > limits.file_bytes_max {
         return errors::index::workspace_file_too_large()
@@ -9354,12 +9364,11 @@ pub(crate) fn included_file(
         provider,
         limits.syntax(),
     )?;
-    let digest = FileDigest::of(source.as_bytes());
     Ok(IndexedFile::new(
         project_path,
         Arc::new(source),
-        digest,
-        false,
+        FileDigest::of_identity(identity),
+        executable,
         syntax,
     ))
 }
@@ -13690,6 +13699,36 @@ mod tests {
     }
 
     #[test]
+    fn test_read_file_keys_the_file_by_its_stat_record() {
+        let directory = fixture();
+        let source_path = directory.path().join("src/lib.rs");
+        let stat = FileStat::of(&fs::metadata(&source_path).expect("fixture stat"));
+        let file = read_file(
+            directory.path(),
+            &source_path,
+            &RustSyntaxProvider::default(),
+            WorkspaceIndexLimits::default(),
+            &mut 0,
+        )
+        .expect("read");
+        assert_eq!(
+            file.digest(),
+            FileDigest::of_identity(FileIdentity::Stat(stat))
+        );
+        let content = fs::read_to_string(&source_path).expect("fixture text");
+        fs::write(&source_path, format!("{content}\nfn added() {{}}\n")).expect("edit");
+        let edited = read_file(
+            directory.path(),
+            &source_path,
+            &RustSyntaxProvider::default(),
+            WorkspaceIndexLimits::default(),
+            &mut 0,
+        )
+        .expect("read edited");
+        assert_ne!(edited.digest(), file.digest());
+    }
+
+    #[test]
     fn test_read_file_classifies_syntax_and_non_nfc_path_failures() {
         let directory = fixture();
         let strict_limits = WorkspaceIndexLimits {
@@ -15851,6 +15890,10 @@ mod tests {
             &RustSyntaxProvider::default(),
             limits,
             &mut workspace_bytes,
+            (
+                FileIdentity::Stat(FileStat::of(&fs::metadata(".").expect("a stat record"))),
+                false,
+            ),
         )
         .expect_err(
             "6 already-counted bytes plus 5 more must cross a ten-byte bound without overflowing",
