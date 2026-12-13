@@ -257,8 +257,11 @@ candidate's sources. Several independent candidates can share one address, such 
 
 <ReadExample name="multi-declaration-next" />
 
-A completed selection with no candidates proves absence. An unavailable entry carries the
-requested `fqdn` and a typed `reason`, including insufficient coverage or a refused selection.
+A completed selection with no candidates proves absence. When some declarations of the
+address's language lack identity, found candidates still answer with `coverage: "incomplete"`:
+other candidates may exist. With no candidate found, that gap leaves the entry
+unavailable. An unavailable entry carries the requested `fqdn` and a typed `reason`, including
+insufficient coverage or a refused selection.
 A conflicting source and binding cannot establish absence.
 The result's `revision` names the publication shared by candidates and proven absence.
 

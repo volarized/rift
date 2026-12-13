@@ -291,6 +291,33 @@ impl NormalizedGraph {
         self.records.len()
     }
 
+    /// Whether both graphs read their records from one root carried across publications,
+    /// so a directory over [`Self::root_records`] holds for both.
+    #[must_use]
+    pub fn shares_record_root(&self, other: &Self) -> bool {
+        Arc::ptr_eq(self.records.segments().0, other.records.segments().0)
+    }
+
+    /// Records of the root this graph shares with every publication carrying it.
+    /// Record keys can name an earlier provider revision; identities are current.
+    #[must_use]
+    pub fn root_records(&self) -> &[SymbolRecord] {
+        self.records.segments().0
+    }
+
+    /// Records this graph added after its root, in addition order.
+    #[must_use]
+    pub fn added_records(&self) -> &[SymbolRecord] {
+        self.records.segments().1
+    }
+
+    /// Current position of the record at `offset` in [`Self::root_records`] (`root`) or
+    /// [`Self::added_records`], absent when this graph no longer holds it.
+    #[must_use]
+    pub fn record_position(&self, root: bool, offset: usize) -> Option<usize> {
+        self.records.position_of(root, offset)
+    }
+
     /// The resolution and established identity at one current record position.
     #[must_use]
     pub fn record_state(&self, position: usize) -> Option<(SymbolResolution, Option<&SymbolFqdn>)> {

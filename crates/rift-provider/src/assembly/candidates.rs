@@ -6,8 +6,8 @@ use rift_protocol::{
     read::{Pagination, SOURCE_READ_BYTES_MAX},
     symbol_read::{
         CandidateSymbol, SYMBOL_MAX_RESULTS, SYMBOL_SOURCES_MAX, SymbolBinding, SymbolCandidate,
-        SymbolCandidatesParams, SymbolCandidatesResult, SymbolSource, SymbolSourceInclude,
-        SymbolUnavailableReason,
+        SymbolCandidatesCoverage, SymbolCandidatesParams, SymbolCandidatesResult, SymbolSource,
+        SymbolSourceInclude, SymbolUnavailableReason,
     },
 };
 use std::collections::BTreeMap;
@@ -201,7 +201,8 @@ impl SymbolCandidateCatalog {
     /// Resolves selected candidate identities for later graph reads.
     ///
     /// # Errors
-    /// Refuses a source or complete binding that selects no contribution, or incomplete coverage.
+    /// Refuses a source or complete binding that selects no contribution, or an empty selection
+    /// that incomplete coverage cannot prove absent.
     pub fn identities(
         &self,
         request: &SymbolCandidatesParams,
@@ -239,6 +240,7 @@ impl SymbolCandidateCatalog {
             fqdn: request.fqdn.clone(),
             candidates,
             pagination,
+            coverage: (!self.complete).then_some(SymbolCandidatesCoverage::Incomplete),
         };
         rift_protocol::message::encode_bounded(&answer, byte_limit)
             .map_err(|_| SymbolUnavailableReason::ResultBound)?;
@@ -281,7 +283,8 @@ impl SymbolCandidateCatalog {
         if selected.is_empty() && explicit {
             return Err(SymbolUnavailableReason::Selection);
         }
-        if !self.complete {
+        // Found candidates are positive evidence; incomplete coverage refuses only absence.
+        if selected.is_empty() && !self.complete {
             return Err(SymbolUnavailableReason::InsufficientCoverage);
         }
         if selected.values().any(|rows| {

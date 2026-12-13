@@ -55,11 +55,36 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
     let (_directory, client, task) = served_workspace(&files, None).await?;
     for (path, source, name) in cases {
         let id = captured_seed(&client, name, path).await?;
+        let elements = workspace_client::syntax_rows(&client, &id, None).await?;
+        assert!(
+            elements.iter().any(|element| element["source"]["value"]
+                .as_str()
+                .is_some_and(|text| source.contains(text) && text.contains(name))),
+            "{elements:?}"
+        );
+        // Document keys are file-scoped and carry no public symbol address.
+        if [".md", ".json", ".yaml", ".toml"]
+            .iter()
+            .any(|suffix| path.ends_with(suffix))
+        {
+            continue;
+        }
         let request = workspace_client::symbol_request(&id)?;
         let read = call_retrying_acceptance(&client, tool_request("symbols", &request)).await?;
         let symbol = &read["symbols"][0];
         assert_eq!(symbol["fqdn"], request["fqdn"], "{symbol}");
         assert_eq!(symbol["pagination"]["total"], 1, "{symbol}");
+        // The broken Python file leaves Python coverage incomplete: found Python
+        // candidates still answer, marked that others may exist.
+        let python = std::path::Path::new(path)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("py"));
+        let coverage = if python {
+            serde_json::json!("incomplete")
+        } else {
+            serde_json::Value::Null
+        };
+        assert_eq!(symbol["coverage"], coverage, "{symbol}");
         let candidate = &symbol["candidates"][0];
         assert_eq!(candidate["symbol"]["name"], name, "{symbol}");
         assert_eq!(candidate["symbol"]["fqdn"], request["fqdn"], "{symbol}");
@@ -67,14 +92,6 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
             candidate["sources"].as_array().map(Vec::len),
             Some(1),
             "{symbol}"
-        );
-        let elements =
-            workspace_client::syntax_rows(&client, &id, read["revision"].as_str()).await?;
-        assert!(
-            elements.iter().any(|element| element["source"]["value"]
-                .as_str()
-                .is_some_and(|text| source.contains(text) && text.contains(name))),
-            "{elements:?}"
         );
     }
     client.cancel().await?;

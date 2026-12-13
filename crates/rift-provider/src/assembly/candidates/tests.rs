@@ -313,6 +313,40 @@ fn empty_inventory_distinguishes_coverage_failure_from_proven_absence() {
     );
 }
 #[test]
+fn found_candidates_answer_under_incomplete_coverage() {
+    let catalog = SymbolCandidateCatalog::new(
+        vec![source(
+            identity(OWNER, "open", &[]),
+            URI,
+            "typescript",
+            "open()",
+        )],
+        false,
+    );
+    let request = request();
+    let answer = catalog.read(&request);
+    assert!(answer.is_valid_for_request(&request), "{answer:?}");
+    let SymbolCandidatesResult::Candidates {
+        candidates,
+        coverage,
+        ..
+    } = answer
+    else {
+        panic!("candidate answer: {answer:?}")
+    };
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(
+        coverage,
+        Some(rift_protocol::symbol_read::SymbolCandidatesCoverage::Incomplete)
+    );
+    let SymbolCandidatesResult::Candidates { coverage, .. } =
+        SymbolCandidateCatalog::new(catalog.contributions.clone(), true).read(&request)
+    else {
+        panic!("complete candidate answer")
+    };
+    assert_eq!(coverage, None);
+}
+#[test]
 fn fileless_metadata_keeps_original_origin_without_requiring_bytes() {
     let uri = "rift://source?namespace=stdlib&runtime=cpython&revision=3.14.0&key=builtins.open";
     let catalog = SymbolCandidateCatalog::new(

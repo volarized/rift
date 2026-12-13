@@ -3448,6 +3448,7 @@ pub struct WorkspaceIndex {
     documentation_layer: OnceLock<Result<DocumentationLayer<'static>, RiftError>>,
     symbol_declarations: OnceLock<Result<Arc<SymbolDeclarations>, RiftError>>,
     symbol_view: OnceLock<Result<Arc<WorkspaceSymbolView>, RiftError>>,
+    candidate_reads: Arc<symbol_view::CandidateReads>,
     canonical_examples: Vec<SymbolFqdn>,
     /// The held text files holding a line longer than `[search.text] max_chunk`, found by
     /// the first pattern search that asks; the next publication is a new index and finds
@@ -3838,6 +3839,7 @@ impl WorkspaceIndex {
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
+            candidate_reads: Arc::default(),
             canonical_examples,
             split_line_files: OnceLock::new(),
             notebooks,
@@ -3991,25 +3993,7 @@ impl WorkspaceIndex {
             self.lineage.next()?
         };
         let read_proof = self.read_proof.extended(read.proof());
-        let frameworks = rift_tracing::traced!(
-            component = "index",
-            operation = "index.incremental_frameworks",
-            {
-                // A retained framework phase still observes cancellation at its boundary.
-                match contents.retained_frameworks(self, changes) {
-                    Some(frameworks) => check_cancelled(cancelled).map(|()| frameworks),
-                    None => contents
-                        .apply_frameworks(
-                            &self.root,
-                            &self.language,
-                            self.limits.syntax(),
-                            Some(self),
-                            cancelled,
-                        )
-                        .map(Arc::new),
-                }
-            }
-        )?;
+        let frameworks = self.incremental_frameworks(&mut contents, changes, cancelled)?;
         rift_tracing::traced!(
             component = "index",
             operation = "index.incremental_build_paths",
@@ -4050,6 +4034,9 @@ impl WorkspaceIndex {
         let documentation_declarations = declarations.into_filed();
         check_cancelled(cancelled)?;
         let lexical_projection_changes = self.projection_changes(&files, &raw_syntax, &frameworks);
+        let candidate_reads = self
+            .candidate_reads
+            .after(self.semantics.graph(), semantics.graph());
         Ok(Self {
             root: self.root.clone(),
             owner: self.owner.clone(),
@@ -4077,11 +4064,41 @@ impl WorkspaceIndex {
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
+            candidate_reads,
             canonical_examples,
             split_line_files: OnceLock::new(),
             notebooks,
             warnings,
         })
+    }
+
+    /// The framework context of a rebuild: the held context while no changed path bears
+    /// on it, and otherwise the context applied again over the changed contents.
+    fn incremental_frameworks(
+        &self,
+        contents: &mut IndexContents,
+        changes: &PathChanges,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Arc<rift_analysis::FrameworkContext>, RiftError> {
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.incremental_frameworks",
+            {
+                // A retained framework phase still observes cancellation at its boundary.
+                match contents.retained_frameworks(self, changes) {
+                    Some(frameworks) => check_cancelled(cancelled).map(|()| frameworks),
+                    None => contents
+                        .apply_frameworks(
+                            &self.root,
+                            &self.language,
+                            self.limits.syntax(),
+                            Some(self),
+                            cancelled,
+                        )
+                        .map(Arc::new),
+                }
+            }
+        )
     }
 
     /// The pages of a rebuild of an index holding pages alone: the stored pages and their
@@ -4417,6 +4434,7 @@ impl WorkspaceIndex {
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
+            candidate_reads: Arc::default(),
             canonical_examples,
             split_line_files: OnceLock::new(),
             notebooks,

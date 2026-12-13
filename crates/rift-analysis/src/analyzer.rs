@@ -402,6 +402,17 @@ impl PackageAnalyzer {
         module::symbol_address(namespace, language, path)
     }
 
+    /// Projects an established owner to its public symbol address, as
+    /// [`Self::symbol_address`] does for the owner's namespace under any registry.
+    ///
+    /// # Errors
+    /// Returns [`RiftError`] when the owner's language cannot address its path.
+    pub fn owner_address(
+        owner: &rift_protocol::identity::SymbolFqdn,
+    ) -> Result<rift_protocol::identity::SymbolAddress, RiftError> {
+        module::owner_address(owner)
+    }
+
     /// Analyzes one exact package's selected files.
     ///
     /// Each file retains its original path under the exact package or runtime source

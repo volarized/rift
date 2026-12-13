@@ -127,7 +127,7 @@ fn typescript_enum_groups_require_full_bindings_and_keep_unrelated_kinds_separat
     let request: SymbolCandidatesParams =
         serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/typescript/index#Mode"}))
             .expect("request");
-    let catalog = catalog(&graph, &request.fqdn, true, &BTreeMap::new()).expect("catalog");
+    let catalog = complete_catalog(&graph, &request.fqdn).expect("catalog");
     let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&request) else {
         panic!("candidates")
     };
@@ -200,7 +200,7 @@ fn admitted_java_overloads_and_jpms_bindings_keep_candidates_and_graph_identity(
     let graph = graph(Vec::from(rows));
     assert_eq!(graph.record_count(), 3);
     let request:SymbolCandidatesParams=serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/java/com/acme/util#Parser/parse","include":["signatures"]})).expect("request");
-    let catalog = catalog(&graph, &request.fqdn, true, &BTreeMap::new()).expect("catalog");
+    let catalog = complete_catalog(&graph, &request.fqdn).expect("catalog");
     let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&request) else {
         panic!("candidates")
     };
@@ -238,7 +238,7 @@ fn admitted_fileless_origins_keep_namespace_and_requested_metadata() {
         &[],
     )]);
     let request:SymbolCandidatesParams=serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/python/builtins#parse","source":uri,"include":["signatures","documentation"]})).expect("request");
-    let catalog = catalog(&graph, &request.fqdn, true, &BTreeMap::new()).expect("catalog");
+    let catalog = complete_catalog(&graph, &request.fqdn).expect("catalog");
     let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&request) else {
         panic!("fileless metadata")
     };
@@ -279,7 +279,7 @@ fn established_identity_without_presentation_cannot_prove_absence() {
     let request: SymbolCandidatesParams =
         serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/python/builtins#parse"}))
             .expect("request");
-    let catalog = catalog(&graph, &request.fqdn, true, &BTreeMap::new()).expect("catalog");
+    let catalog = complete_catalog(&graph, &request.fqdn).expect("catalog");
     assert!(matches!(
         catalog.read(&request),
         SymbolCandidatesResult::Unavailable {
@@ -473,6 +473,67 @@ fn candidate_reads_match_cold_metadata_without_building_the_declaration_director
 }
 
 #[test]
+fn an_edit_reuses_the_root_address_directory_and_answers_as_a_cold_build() {
+    let root = tempfile::tempdir().expect("workspace");
+    std::fs::write(
+        root.path().join("a.ts"),
+        "export function open() {}\nexport function read() {}\nexport function write() {}\n",
+    )
+    .expect("held source");
+    std::fs::write(root.path().join("b.ts"), "export function close() {}\n").expect("source");
+    let build = || {
+        WorkspaceIndex::build(
+            root.path(),
+            crate::WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+        )
+        .expect("index")
+    };
+    let read = |index: &WorkspaceIndex, address: &str| {
+        let request: SymbolCandidatesParams =
+            serde_json::from_value(serde_json::json!({"fqdn": address})).expect("request");
+        index
+            .symbol_candidates(&request.fqdn)
+            .expect("catalog")
+            .read(&request)
+    };
+    let index = build();
+    assert!(matches!(
+        read(&index, "rift://symbol/typescript/b#close"),
+        SymbolCandidatesResult::Candidates { candidates, .. } if candidates.len() == 1
+    ));
+    let content = "export function shut() {}\n";
+    std::fs::write(root.path().join("b.ts"), content).expect("edit");
+    let path = ProjectPath::new("b.ts").expect("path");
+    let current = crate::FileRecord::Identity(crate::FileDigest::of(content.as_bytes()));
+    let changes = crate::PathChanges::resolve([(path, Some(current))], |path| index.record(path));
+    let edited = index.rebuilt(&changes).expect("rebuild");
+    assert!(
+        edited
+            .normalized_graph()
+            .shares_record_root(index.normalized_graph())
+    );
+    assert!(Arc::ptr_eq(
+        &index.candidate_reads.root,
+        &edited.candidate_reads.root
+    ));
+    let cold = build();
+    for address in [
+        "rift://symbol/typescript/a#open",
+        "rift://symbol/typescript/a#write",
+        "rift://symbol/typescript/b#shut",
+        "rift://symbol/typescript/b#close",
+    ] {
+        assert_eq!(read(&edited, address), read(&cold, address), "{address}");
+    }
+    assert!(matches!(
+        read(&edited, "rift://symbol/typescript/b#close"),
+        SymbolCandidatesResult::Candidates { candidates, .. } if candidates.is_empty()
+    ));
+}
+
+#[test]
 fn incomplete_tsx_identity_coverage_refuses_semantic_typescript_absence() {
     let root = tempfile::tempdir().expect("workspace");
     let name = "n".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX + 1);
@@ -521,4 +582,13 @@ fn incomplete_tsx_identity_coverage_refuses_semantic_typescript_absence() {
             .expect("captured catalog")
             .read(&request)
     );
+}
+
+/// The catalog a complete publication holding `graph` reads for `address`.
+fn complete_catalog(
+    graph: &NormalizedGraph,
+    address: &SymbolAddress,
+) -> Result<rift_provider::SymbolCandidateCatalog, RiftError> {
+    let positions = super::CandidateReads::default().positions(graph, address)?;
+    catalog(graph, address, &positions, true, &BTreeMap::new())
 }

@@ -9,6 +9,8 @@ use super::{
 mod candidates;
 mod retained_size;
 
+pub(super) use candidates::CandidateReads;
+
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +27,7 @@ pub struct WorkspaceSymbolView {
     notebooks: NotebookFiles,
     semantics: Arc<WorkspaceSemantics>,
     declarations: Arc<SymbolDeclarations>,
+    candidate_reads: Arc<CandidateReads>,
     documentation: Arc<DocumentationCollection>,
     documents: Arc<[IndexDocument]>,
     limits: WorkspaceIndexLimits,
@@ -68,6 +71,7 @@ impl WorkspaceIndex {
             notebooks: self.notebooks.clone(),
             semantics: Arc::clone(&self.semantics),
             declarations: Arc::clone(declarations),
+            candidate_reads: Arc::clone(&self.candidate_reads),
             documentation: Arc::clone(&self.documentation),
             documents: Arc::from(self.index_documents()),
             limits: self.limits,
