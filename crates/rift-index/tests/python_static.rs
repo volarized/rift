@@ -938,3 +938,26 @@ fn test_python_aliased_annotation_reads_its_written_module_qualifier() {
         assert_eq!(occurrences, [(start, start + length)], "{source}");
     }
 }
+
+#[test]
+fn python_namespace_portions_merge_across_projects() {
+    const PROJECT: &str = "[project]\nname = 'part'\nversion = '0.1.0'\n";
+    let (_directory, index) = build(&[
+        ("a/pyproject.toml", PROJECT),
+        ("a/ns/left.py", "def left(): pass\n"),
+        ("b/pyproject.toml", PROJECT),
+        (
+            "b/ns/right.py",
+            "from ns.left import left\ndef right():\n    left()\n",
+        ),
+    ]);
+    assert!(
+        index.edges().edges().any(|edge| {
+            edge.kind().as_ref() == "calls"
+                && edge.from().as_str() == "rift://symbol/local/~/python/ns/right#right"
+                && edge.to().as_str() == "rift://symbol/local/~/python/ns/left#left"
+        }),
+        "{:?}",
+        index.edges()
+    );
+}
