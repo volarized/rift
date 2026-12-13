@@ -199,8 +199,8 @@ pub struct PackageIdentity {
 }
 /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
 pub type SourceAddress = String;
-/// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-/// and is connected through Edge.
+/// Readable Symbol assembled from normalized Contributions. Source structure comes from source
+/// reads, and relations to other symbols are edges.
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,
@@ -3844,8 +3844,8 @@ pub struct QueryOccurrence {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySymbol {
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-    /// and is connected through Edge.
+    /// Readable Symbol assembled from normalized Contributions. Source structure comes from source
+    /// reads, and relations to other symbols are edges.
     pub symbol: Symbol,
     /// The selected contributions, each addressed by source unit, byte span, and revision.
     pub declarations: Vec<SymbolContribution>,
@@ -4187,8 +4187,8 @@ pub struct PackageSearchHit {
     /// One package as its package manager identifies it.
     #[validate(nested)]
     pub package: PackageIdentity,
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-    /// and is connected through Edge.
+    /// Readable Symbol assembled from normalized Contributions. Source structure comes from source
+    /// reads, and relations to other symbols are edges.
     #[validate(nested)]
     pub symbol: Symbol,
     /// The provider's qualified declaration name used for identifier ranking, with its original spelling.
@@ -4319,8 +4319,8 @@ pub struct PackagePatternRequest {
 /// The smallest declaration whose range holds a match. A match no declaration holds carries none.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 pub struct PackagePatternDeclaration {
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-    /// and is connected through Edge.
+    /// Readable Symbol assembled from normalized Contributions. Source structure comes from source
+    /// reads, and relations to other symbols are edges.
     pub symbol: Symbol,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -5517,8 +5517,8 @@ pub struct SearchHitTargetDocumentationHit {
 pub struct SearchHitTargetSymbol {
     #[default("symbol".to_string())]
     pub target: String,
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-    /// and is connected through Edge.
+    /// Readable Symbol assembled from normalized Contributions. Source structure comes from source
+    /// reads, and relations to other symbols are edges.
     #[validate(nested)]
     pub symbol: Symbol,
 }
@@ -5579,8 +5579,8 @@ pub enum ExactSymbolsParamsFqdn {
 pub struct ExactSymbolResultObject {
     #[default("found".to_string())]
     pub outcome: String,
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-    /// and is connected through Edge.
+    /// Readable Symbol assembled from normalized Contributions. Source structure comes from source
+    /// reads, and relations to other symbols are edges.
     pub symbol: Symbol,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
@@ -6043,8 +6043,8 @@ impl<'de> serde::Deserialize<'de> for PackageDocumentationHitContributingField {
 pub struct PackageSearchItemVariant0 {
     /// One package as its package manager identifies it.
     pub package: PackageIdentity,
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-    /// and is connected through Edge.
+    /// Readable Symbol assembled from normalized Contributions. Source structure comes from source
+    /// reads, and relations to other symbols are edges.
     pub symbol: Symbol,
     /// The provider's qualified declaration name used for identifier ranking, with its original spelling.
     pub qualified_name: String,

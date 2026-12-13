@@ -7793,7 +7793,6 @@ done
         assert_eq!(rows[0]["index"]["value"], "0", "{structured}");
         assert_eq!(rows[0]["kind"]["value"], "function_item", "{structured}");
         assert_eq!(rows[0]["source"]["value"], text.as_str(), "{structured}");
-        assert!(rows[0].get("declaration").is_none());
         for field in ["path", "position", "scope", "syntax"] {
             let response = client
                 .call_tool(

@@ -740,16 +740,6 @@ impl Language {
     }
 }
 
-/// One named part of a syntax element, and the bytes it spans.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SyntaxRegion {
-    /// Which part of the syntax element this is.
-    pub role: RegionRole,
-    /// Offsets into the file, on the same scale as `SyntaxElement.range`.
-    pub range: TextRange,
-}
-
 /// Most bytes in one source read.
 pub const SOURCE_READ_BYTES_MAX: u64 = 1_048_576;
 
@@ -1538,29 +1528,6 @@ pub enum GlobalPageWarningCode {
     Unknown,
 }
 
-/// One named part of a syntax element. A language marks these out inside a declaration, so an
-/// operation can address the body of a function without addressing its documentation.
-#[derive(
-    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum RegionRole {
-    /// The stretch that best identifies the syntax element when presented.
-    Selection,
-    /// The name being declared.
-    Name,
-    /// The declaration up to where the body starts.
-    Header,
-    /// The implementation, without documentation or header.
-    Body,
-    /// The interior of the syntax element without its delimiters.
-    Content,
-    /// The doc comment attached to the declaration.
-    Documentation,
-    /// The full extent including what surrounds the syntax element proper.
-    Enclosing,
-}
-
 /// One directed edge between two symbols. Its occurrence is where it was read from, and its
 /// derivation is how much the provider knew when it was read.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -2124,8 +2091,8 @@ impl SourceUnitSpan {
     }
 }
 
-/// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-/// and is connected through Edge.
+/// Readable Symbol assembled from normalized Contributions. Source structure comes from source
+/// reads, and relations to other symbols are edges.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[schemars(transform = schema::declare_symbol_empty_defaults)]
 pub struct Symbol {

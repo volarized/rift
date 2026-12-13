@@ -302,7 +302,6 @@ fn syntax_declaration_spans(value: &Value, syntax: &[Value]) -> TestResult<Vec<(
         .ok_or("declarations")?
         .iter()
         .map(|contribution| {
-            assert!(contribution.get("declaration").is_none());
             let root = syntax
                 .iter()
                 .find(|row| {
