@@ -6,7 +6,9 @@ use rift_history::fixture::{commit_all, git, init};
 use rift_protocol::identity::SymbolNamespace;
 use rusqlite::{Connection, params};
 
-use super::{GenerationChange, GenerationFile, GenerationHead, PublishResult, RepositoryView};
+use super::{
+    GenerationChange, GenerationFile, GenerationHead, PublishResult, RepositoryView, StoredFile,
+};
 use crate::WorkspaceContentCache;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -211,17 +213,24 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     let cold = view(&cold_root, "changed")?;
     let cold_head = cold.head()?.expect("cold checkout");
     // A file identity names one checkout's file, so the two roots agree on the paths
-    // and on everything each stores for them, not on the keys.
+    // and on everything each stores for them except the keys, which the stored semantic
+    // replay records.
     let cold_inventory = cold.inventory(cold_head.id, 32)?;
     assert!(current.keys().eq(cold_inventory.keys()));
+    let keyless = |stored: StoredFile| (stored.source, stored.executable, stored.lexical);
     for (path, entry) in &current {
         assert_eq!(
             entry.lexical_context, cold_inventory[path].lexical_context,
             "{path}"
         );
-        let stored = store.file(after.id, path)?;
-        assert!(stored.is_some(), "{path}");
-        assert_eq!(stored, cold.file(cold_head.id, path)?, "{path}");
+        let stored = store.file(after.id, path)?.expect("stored warm file");
+        let cold_stored = cold.file(cold_head.id, path)?.expect("stored cold file");
+        assert_eq!(
+            stored.semantic.is_some(),
+            cold_stored.semantic.is_some(),
+            "{path}"
+        );
+        assert_eq!(keyless(stored), keyless(cold_stored), "{path}");
     }
     Ok(())
 }

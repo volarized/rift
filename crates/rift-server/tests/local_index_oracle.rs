@@ -481,6 +481,9 @@ const STORED_FACT_QUERIES: &[&str] = &[
     "SELECT term, col, doc, cnt FROM lexical_documents_vocabulary ORDER BY term, col",
 ];
 
+/// Positions in [`STORED_FACT_QUERIES`] whose rows record file identity keys.
+const KEYED_FACT_QUERIES: [usize; 2] = [2, 4];
+
 type StoredFacts = Vec<Vec<Vec<rusqlite::types::Value>>>;
 
 fn stored_facts(path: &Path) -> TestResult<StoredFacts> {
@@ -600,9 +603,19 @@ async fn persisted_incremental_facts_match_cold_after_restart_and_restore() -> T
     write_tree_a(root)?;
     service = updated(&service, root)?;
     assert_persisted_matches_cold(&service, root, &database_path).await?;
+    // Rewritten bytes stand under a new file identity key, which the documentation
+    // sources and manifest record; every other stored fact returns.
+    let keyless = |facts: StoredFacts| {
+        facts
+            .into_iter()
+            .enumerate()
+            .filter(|(query, _)| !KEYED_FACT_QUERIES.contains(query))
+            .map(|(_, rows)| rows)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        stored_facts(&database_path)?,
-        initial,
+        keyless(stored_facts(&database_path)?),
+        keyless(initial),
         "restored source restores all stored facts"
     );
     Ok(())

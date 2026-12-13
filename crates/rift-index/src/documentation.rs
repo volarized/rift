@@ -1307,6 +1307,21 @@ fn warning_kind(error: &RiftError) -> DocumentationWarningKind {
     }
 }
 
+/// `index` with the identity keys its sources record left out: equal bytes may stand under
+/// a blob key in one build and a stat key in another.
+#[cfg(test)]
+pub(crate) fn without_identity_keys(
+    index: &rift_protocol::documentation::DocumentationIndex,
+) -> rift_protocol::documentation::DocumentationIndex {
+    let mut index = index.clone();
+    index.selection_digest = DocumentationDigest(String::new());
+    for source in &mut index.sources {
+        source.revision = DocumentationDigest(String::new());
+        source.content_digest = DocumentationDigest(String::new());
+    }
+    index
+}
+
 #[cfg(test)]
 mod tests {
     use super::{NotebookFiles, cell_documents, cell_documents_for, decode_notebooks, errors};
@@ -2067,8 +2082,8 @@ mod tests {
         assert_reuses_attached_input(&held, &current, "src/z.rs", &inclusion);
         let cold = attachment_workspace(root, &inclusion);
         assert_eq!(
-            current.documentation().index(),
-            cold.documentation().index()
+            super::without_identity_keys(current.documentation().index()),
+            super::without_identity_keys(cold.documentation().index())
         );
         assert_eq!(held.index(), &initial_rows);
         assert_attachment_paths(current.documentation().index());
@@ -2089,13 +2104,18 @@ mod tests {
         let restored = current
             .rebuilt(&input)
             .expect("named documentation restore");
-        assert_eq!(restored.documentation().index(), &initial_rows);
+        assert_eq!(
+            super::without_identity_keys(restored.documentation().index()),
+            super::without_identity_keys(&initial_rows)
+        );
         assert_eq!(held.index(), &initial_rows);
         assert_eq!(
-            restored.documentation().index(),
-            attachment_workspace(root, &inclusion)
-                .documentation()
-                .index()
+            super::without_identity_keys(restored.documentation().index()),
+            super::without_identity_keys(
+                attachment_workspace(root, &inclusion)
+                    .documentation()
+                    .index()
+            )
         );
     }
 

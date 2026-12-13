@@ -20000,8 +20000,8 @@ mod tests {
     fn assert_publishes_as_cold(published: &WorkspaceIndex, root: &Path, case: &str) {
         let cold = indexed(root, &TextFileInclusion::default());
         assert_eq!(
-            published.documentation().index(),
-            cold.documentation().index(),
+            crate::documentation::without_identity_keys(published.documentation().index()),
+            crate::documentation::without_identity_keys(cold.documentation().index()),
             "documentation: {case}"
         );
         assert_eq!(
