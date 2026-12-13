@@ -727,3 +727,237 @@ fn members_of<'rows>(
 ) -> impl Iterator<Item = &'rows CandidateContribution> {
     rows.iter().filter(move |row| row.identity() == identity)
 }
+
+/// The graph of several providers' publications, each named by its provider.
+fn graph_of(publications: Vec<(&str, Vec<Contribution>)>) -> NormalizedGraph {
+    let mut set = PublicationSet::empty(PublicationLimits::default());
+    for (provider, rows) in publications {
+        let publication = ProviderPublication::new(
+            ProviderId::new(provider).expect("provider"),
+            ProviderRevision::new(1).expect("revision"),
+            rows,
+            PublicationLimits::default(),
+        )
+        .expect("publication");
+        set = set.replaced(publication).expect("set");
+    }
+    Normalizer::normalize(
+        IndexRevision::new(1).expect("index"),
+        SourceRevision::new(1).expect("source"),
+        TreeRevision::new(1).expect("tree"),
+        &Arc::new(set),
+        None,
+    )
+    .expect("graph")
+}
+
+/// One `provider`'s Java method `member` of `Parser/parse`, declared at `range` of
+/// `Parser.java`, with `equivalence` evidence.
+fn java_method(
+    provider: &str,
+    member: &str,
+    range: (u64, u64),
+    equivalence: Vec<rift_core::EquivalenceEvidence>,
+) -> Contribution {
+    let facts = PortableSymbolFacts::new(
+        Language::from_identity_segment("java").expect("language"),
+        "parse",
+        "Parser.parse",
+        ExactKind("method".into()),
+    );
+    Contribution::builder(
+        ContributionKey::new(
+            ProviderId::new(provider).expect("provider"),
+            ProviderRevision::new(1).expect("revision"),
+            ProviderSymbolId::new(member).expect("member"),
+        ),
+        SourceApplicability::Independent,
+        facts,
+        ContributionOrigin::new(
+            Some(SourceLocation::Project { package: None }),
+            SourceKind::Authored,
+        )
+        .expect("origin"),
+    )
+    .identity_anchor(
+        SymbolFqdn::parse("rift://symbol/local/~/java/com/acme/util#Parser/parse").expect("owner"),
+    )
+    .source(rift_core::DeclarationBinding::new(
+        rift_core::SourceUnitId::parse("rift://source/project/Parser.java").expect("unit"),
+        rift_core::SourceRange::new(range.0, range.1).expect("range"),
+    ))
+    .equivalence(equivalence)
+    .build()
+    .expect("admitted contribution")
+}
+
+/// Two providers' evidence of one Java method, at its shared range or stated equivalent,
+/// is one candidate; the second overload beside it is another.
+#[test]
+fn java_groups_one_declaration_across_providers_and_separates_overloads() {
+    let syntax = rift_core::ContributionReference::new(
+        ProviderId::new("java.syntax").expect("provider"),
+        ProviderSymbolId::new("parse(int)").expect("member"),
+    );
+    let graph = graph_of(vec![
+        (
+            "java.syntax",
+            vec![
+                java_method("java.syntax", "parse(int)", (0, 20), Vec::new()),
+                java_method("java.syntax", "parse(String)", (30, 50), Vec::new()),
+            ],
+        ),
+        (
+            "java.engine",
+            vec![
+                java_method("java.engine", "int", (0, 20), Vec::new()),
+                java_method(
+                    "java.engine",
+                    "int.name",
+                    (7, 12),
+                    vec![rift_core::EquivalenceEvidence::Explicit(syntax)],
+                ),
+            ],
+        ),
+    ]);
+    assert_eq!(graph.record_count(), 1, "one owner and binding");
+    let request = unselected(
+        &SymbolAddress::parse("rift://symbol/java/com/acme/util#Parser/parse").expect("address"),
+    );
+    let SymbolCandidatesResult::Candidates {
+        candidates,
+        pagination,
+        ..
+    } = complete_catalog(&graph, &request)
+        .expect("catalog")
+        .read(&request)
+    else {
+        panic!("candidates");
+    };
+    let ranges = candidates
+        .iter()
+        .map(|candidate| {
+            candidate
+                .sources
+                .iter()
+                .map(|source| {
+                    let range = source.uri.range().expect("source range");
+                    (range.start, range.end)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ranges, [vec![(0, 20), (7, 12)], vec![(30, 50)]]);
+    assert_eq!(pagination.total, 3, "the page counts sources");
+    let rows = complete_rows(&graph, &request.fqdn);
+    let identities = selected_identities(&rows, &request);
+    assert_eq!(identities.len(), 2);
+    assert_eq!(members_of(&rows, identities[0]).count(), 3);
+    assert_eq!(members_of(&rows, identities[1]).count(), 1);
+}
+
+/// The index of `files` under one fresh workspace root.
+fn indexed_files(files: &[(&str, &str)]) -> (tempfile::TempDir, WorkspaceIndex) {
+    let root = tempfile::tempdir().expect("workspace");
+    for (path, text) in files {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("directories");
+        std::fs::write(path, text).expect("source");
+    }
+    let index = WorkspaceIndex::build(
+        root.path(),
+        crate::WorkspaceIndexLimits::default(),
+        &rift_core::SourceVisibility::default(),
+        &rift_core::TextFileInclusion::default(),
+    )
+    .expect("index");
+    (root, index)
+}
+
+/// The source ranges of each candidate `index` answers for `address`, in candidate order.
+fn candidate_sources(index: &WorkspaceIndex, address: &str) -> Vec<Vec<String>> {
+    let request = unselected(&SymbolAddress::parse(address).expect("address"));
+    let SymbolCandidatesResult::Candidates { candidates, .. } = index
+        .symbol_candidates(&request)
+        .expect("catalog")
+        .read(&request)
+    else {
+        panic!("{address} answers candidates");
+    };
+    candidates
+        .iter()
+        .map(|candidate| {
+            candidate
+                .sources
+                .iter()
+                .map(|source| source.uri.to_string())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn rust_impl_blocks_stay_in_the_candidate_of_their_type() {
+    let (_root, index) = indexed_files(&[
+        ("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n"),
+        (
+            "src/lib.rs",
+            "pub struct Sender;\nimpl Sender { pub fn send(&self) {} }\nimpl Clone for Sender { fn clone(&self) -> Self { Sender } }\n",
+        ),
+    ]);
+    assert_eq!(
+        candidate_sources(&index, "rift://symbol/rust/beacon#Sender"),
+        [["0-18", "19-56", "57-117"]
+            .map(|range| format!("rift://source?namespace=local&path=src/lib.rs#{range}"))
+            .to_vec()],
+        "the struct and both impl blocks are one candidate"
+    );
+}
+
+#[test]
+fn kotlin_expect_and_actual_declarations_stay_one_candidate() {
+    let owner = "rift://symbol/local/~/kotlin/com/acme#load";
+    let paths = [
+        "src/commonMain/kotlin/com/acme/Cfg.kt",
+        "src/jvmMain/kotlin/com/acme/Cfg.kt",
+    ];
+    let graph = graph(
+        [("expect.load", paths[0]), ("actual.load", paths[1])]
+            .map(|(member, path)| {
+                row(
+                    owner,
+                    member,
+                    path,
+                    "kotlin",
+                    &[("signature", "load(): String")],
+                )
+            })
+            .to_vec(),
+    );
+    assert_eq!(
+        graph.record_count(),
+        1,
+        "the provider placed both in one record"
+    );
+    let request =
+        unselected(&SymbolAddress::parse("rift://symbol/kotlin/com/acme#load").expect("address"));
+    let catalog = complete_catalog(&graph, &request).expect("catalog");
+    let SymbolCandidatesResult::Candidates {
+        candidates,
+        pagination,
+        ..
+    } = catalog.read(&request)
+    else {
+        panic!("expect and actual candidates");
+    };
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(
+        candidates[0]
+            .sources
+            .iter()
+            .map(|source| source.uri.clone())
+            .collect::<Vec<_>>(),
+        paths.map(local).to_vec()
+    );
+    assert_eq!(pagination.total, 2);
+}

@@ -85,7 +85,7 @@ fn contributions(
             complete = false;
             continue;
         }
-        for (binding, members) in candidate_groups(owner, &members, files, request)? {
+        for (binding, members) in candidate_groups(owner, &members, files, request) {
             append_group(graph, owner, request, binding, &members, files, &mut rows)?;
         }
     }
@@ -94,19 +94,65 @@ fn contributions(
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 enum CandidateGroup {
+    /// The members of one normalized record, the membership its providers established.
+    Record,
+    /// A TypeScript declaration merge.
     Merged,
-    Source(String),
-    Member(ContributionReference),
+    /// One independent declaration: every member describing it, from any provider.
+    Declaration(DeclarationKey),
 }
+
+/// The declaration one contribution describes: its declaration binding, or its own
+/// provider reference when it binds no source.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+enum DeclarationKey {
+    Bound(String, u64, u64),
+    Unbound(ContributionReference),
+}
+
+impl DeclarationKey {
+    fn of(binding: &rift_core::DeclarationBinding) -> Self {
+        Self::Bound(
+            binding.unit().to_string(),
+            binding.range().start(),
+            binding.range().end(),
+        )
+    }
+
+    /// The declaration `member` describes. Equivalence evidence naming another member's
+    /// declaration, or stating it describes another member, takes that declaration, so
+    /// evidence of one declaration from several providers stays one declaration.
+    fn described(member: &Contribution, members: &[&Contribution]) -> Self {
+        let stated = member
+            .equivalence()
+            .iter()
+            .find_map(|evidence| match evidence {
+                rift_core::EquivalenceEvidence::Declaration(binding) => Some(Self::of(binding)),
+                rift_core::EquivalenceEvidence::Explicit(target) => members
+                    .iter()
+                    .find(|other| other.key().reference() == target)
+                    .and_then(|other| other.source())
+                    .map(Self::of),
+                rift_core::EquivalenceEvidence::Candidate(_) => None,
+            });
+        stated
+            .or_else(|| member.source().map(Self::of))
+            .unwrap_or_else(|| Self::Unbound(member.key().reference().clone()))
+    }
+}
+
 type Group<'graph> = ((SymbolBinding, CandidateGroup), Vec<&'graph Contribution>);
-/// Groups the members `request`'s binding selects. Grouping weighs every member, so a
-/// selected candidate keeps the identity an unselected read gives it.
+/// Groups the members `request`'s binding selects. A record's members are one candidate,
+/// the membership its providers established, except where the language makes declarations
+/// at one address independent: Java overloads and TypeScript declarations outside a
+/// declaration merge. Grouping weighs every member, so a selected candidate keeps the
+/// identity an unselected read gives it.
 fn candidate_groups<'graph>(
     owner: &SymbolFqdn,
     members: &[&'graph Contribution],
     files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
     request: &SymbolCandidatesParams,
-) -> Result<Vec<Group<'graph>>, RiftError> {
+) -> Vec<Group<'graph>> {
     // A TypeScript source anchored under a JavaScript owner carries the resolver's
     // established declaration alias. Keep its overloads with that implementation.
     let typescript = owner.language().name == "typescript"
@@ -115,6 +161,7 @@ fn candidate_groups<'graph>(
                 .facts()
                 .is_some_and(|facts| source_language(member, facts, files).name == "typescript")
         });
+    let java = owner.language().name == "java";
     let mut declarations = BTreeMap::<SymbolBinding, (usize, usize, bool)>::new();
     for member in members {
         let counts = declarations
@@ -141,26 +188,21 @@ fn candidate_groups<'graph>(
             .facts()
             .map(|facts| facts.kind().0.as_str())
             .unwrap_or_default();
-        let independent = match (owner.language().name.as_str(), kind) {
-            ("java", _) => CandidateGroup::Member(member.key().reference().clone()),
+        let independent = if typescript && typescript_merge(kind, declarations[&binding]) {
             // These declarations share an established TypeScript identity. Type aliases
             // and ordinary values remain independent of that declaration group.
-            (_, _) if typescript && typescript_merge(kind, declarations[&binding]) => {
-                CandidateGroup::Merged
-            }
-            _ => match source_address(member) {
-                Ok(uri) => CandidateGroup::Source(uri.to_string()),
-                // A source-selected read cannot select a source without an address.
-                Err(_) if request.source.is_some() => continue,
-                Err(error) => return Err(error),
-            },
+            CandidateGroup::Merged
+        } else if java || typescript {
+            CandidateGroup::Declaration(DeclarationKey::described(member, members))
+        } else {
+            CandidateGroup::Record
         };
         groups
             .entry((binding, independent))
             .or_default()
             .push(*member);
     }
-    Ok(groups.into_iter().collect())
+    groups.into_iter().collect()
 }
 
 fn typescript_merge(kind: &str, (classes, enums, functions): (usize, usize, bool)) -> bool {
