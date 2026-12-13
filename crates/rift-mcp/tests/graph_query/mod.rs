@@ -124,7 +124,7 @@ async fn an_anchored_call_read_keeps_local_edges_beside_unaddressed_callees() ->
         format!("SELECT (COUNT(?t) AS ?n) {{ <{root}> :calls ?t }}"),
     )
     .await?;
-    assert_eq!(count["reason"], "insufficient_coverage", "{count}");
+    assert_eq!(count["reason"], "no_results_found", "{count}");
     client.cancel().await?;
     Ok(())
 }
@@ -330,7 +330,7 @@ async fn rust_analyzer_supplies_a_call_on_an_inferred_receiver() -> TestResult {
             );
         } else {
             assert_eq!(composed["outcome"], "unavailable", "{composed}");
-            assert_eq!(composed["reason"], "insufficient_coverage", "{composed}");
+            assert_eq!(composed["reason"], "no_results_found", "{composed}");
         }
         client.cancel().await?;
     }
@@ -499,7 +499,7 @@ async fn anchored_call_usages_keep_exact_invocation_ranges() -> TestResult {
     assert_eq!(empty["answer"], calls["answer"], "{empty}");
     assert_eq!(empty["reason"], calls["reason"], "{empty}");
     if empty["answer"].is_null() {
-        assert_eq!(empty["reason"], "insufficient_coverage", "{empty}");
+        assert_eq!(empty["reason"], "no_results_found", "{empty}");
     } else {
         assert_eq!(empty["answer"], json!({"result":"boolean", "value": false}));
     }
@@ -510,7 +510,7 @@ async fn anchored_call_usages_keep_exact_invocation_ranges() -> TestResult {
          :usages ?u . ?u :kind 'calls' }",
     )
     .await?;
-    assert_eq!(uncovered["reason"], "insufficient_coverage", "{uncovered}");
+    assert_eq!(uncovered["reason"], "no_results_found", "{uncovered}");
     client.cancel().await?;
     Ok(())
 }
@@ -544,10 +544,7 @@ async fn retrieval_projections_keep_ranked_and_regex_results_and_refuse_missing_
     ] {
         let unavailable = statement(&client, text).await?;
         assert_eq!(unavailable["outcome"], "unavailable", "{unavailable}");
-        assert_eq!(
-            unavailable["reason"], "insufficient_coverage",
-            "{unavailable}"
-        );
+        assert_eq!(unavailable["reason"], "no_results_found", "{unavailable}");
     }
     client.cancel().await?;
     Ok(())
@@ -823,7 +820,7 @@ async fn captured_calls_answer_an_inventory_when_the_engine_is_unavailable() -> 
         statement_with_diagnostics(&client, "SELECT (COUNT(?t) AS ?n) WHERE { ?s :calls ?t }")
             .await?;
     assert_eq!(count["outcome"], "unavailable", "{count}");
-    assert_eq!(count["reason"], "insufficient_coverage", "{count}");
+    assert_eq!(count["reason"], "no_results_found", "{count}");
     assert_logged_warning(&count, &diagnostics, "engine_analysis_unavailable");
     client.cancel().await?;
     Ok(())
@@ -859,10 +856,7 @@ async fn disabled_local_symbol_inventory_refuses_absence_and_keeps_package_reads
     ] {
         let (answer, diagnostics) = statement_with_diagnostics(&client, text).await?;
         assert_eq!(answer["outcome"], "unavailable", "{text}: {answer}");
-        assert_eq!(
-            answer["reason"], "insufficient_coverage",
-            "{text}: {answer}"
-        );
+        assert_eq!(answer["reason"], "no_results_found", "{text}: {answer}");
         assert_logged_warning(&answer, &diagnostics, "local_symbol_inventory_unavailable");
         assert!(answer.get("answer").is_none(), "{text}: {answer}");
         assert!(answer.get("pagination").is_none(), "{text}: {answer}");
@@ -967,10 +961,7 @@ async fn a_left_out_file_makes_the_symbol_inventory_partial_but_answered() -> Te
         "SELECT (COUNT(?s) AS ?n) WHERE { ?s a :Symbol }",
     ] {
         let (answer, diagnostics) = statement_with_diagnostics(&client, absent).await?;
-        assert_eq!(
-            answer["reason"], "insufficient_coverage",
-            "{absent}: {answer}"
-        );
+        assert_eq!(answer["reason"], "no_results_found", "{absent}: {answer}");
         assert_logged_warning(&answer, &diagnostics, "source_unavailable");
     }
     let witness = statement(&client, "ASK { ?s a :Symbol; :name 'graph_leaf' }").await?;

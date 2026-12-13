@@ -34,7 +34,7 @@ pub use analyzer::{
     RustLspForeignDeclarationRole, RustLspMacroAdmission, RustLspMacroConstantFile,
     RustLspMacroDefinition, RustLspMacroDependency, RustLspMacroFile, RustLspMacroItems,
     RustLspMacroReference, RustLspMacroReferenceEdges, RustLspMacroSite, RustLspOperatorDefinition,
-    RustLspOperatorEdges, RustLspOperatorSite, RustLspTraitMethodFile, StubForm,
+    RustLspOperatorEdges, RustLspOperatorSite, RustLspTraitMethodFile, StubForm, edge_kind,
     public_qualified_names,
 };
 pub use chunk::{TextChunk, text_chunks};
@@ -62,8 +62,8 @@ pub use selection::{
 };
 #[cfg(feature = "collector")]
 pub use semantic::{
-    BuiltSemantics, PlacedDocument, PreparedProjectSemantics, PreparedSemantics, StaticCall,
-    StaticUsage, WorkspaceSemantics,
+    BuiltSemantics, PlacedDocument, PreparedProjectSemantics, PreparedSemantics, StaticUsage,
+    StaticUse, WorkspaceSemantics,
 };
 #[cfg(feature = "collector")]
 pub use source::{FileDigest, IndexedFile};

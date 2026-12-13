@@ -153,7 +153,7 @@ async fn failing_observed_symbol_error(
     workspace_client::tool_failure(&result)
 }
 
-async fn assert_symbol_without_history(root: &std::path::Path) -> TestResult {
+async fn assert_symbol_found(root: &std::path::Path) -> TestResult {
     let result = observed_symbol_call(root, json!({})).await?;
     assert_eq!(result.is_error, Some(false), "{result:?}");
     let answer = result.structured_content.ok_or("found symbol absent")?;
@@ -196,14 +196,14 @@ async fn revision_read_without_a_repository_names_the_remedy() -> TestResult {
 }
 
 #[tokio::test]
-async fn symbol_without_a_repository_keeps_the_found_declarations() -> TestResult {
+async fn symbol_without_a_repository_keeps_the_found_candidates() -> TestResult {
     let directory = tempfile::tempdir()?;
     fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
     fs::write(
         directory.path().join("rift.toml"),
         hermetic_search::HERMETIC_TABLES,
     )?;
-    assert_symbol_without_history(directory.path()).await
+    assert_symbol_found(directory.path()).await
 }
 
 /// The symbol request accepts typed section sets and refuses the former boolean map.
@@ -234,7 +234,7 @@ async fn symbol_include_refuses_the_former_boolean_map() -> TestResult {
 }
 
 #[tokio::test]
-async fn symbol_history_disabled_keeps_the_found_declarations() -> TestResult {
+async fn symbol_history_disabled_keeps_the_found_candidates() -> TestResult {
     let directory = tempfile::tempdir()?;
     fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
     fs::write(
@@ -244,7 +244,7 @@ async fn symbol_history_disabled_keeps_the_found_declarations() -> TestResult {
             hermetic_search::HERMETIC_TABLES
         ),
     )?;
-    assert_symbol_without_history(directory.path()).await
+    assert_symbol_found(directory.path()).await
 }
 
 #[tokio::test]

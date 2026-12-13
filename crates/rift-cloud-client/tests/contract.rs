@@ -738,30 +738,19 @@ fn exact_symbol_contract_answers_each_outcome_in_the_list() -> TestResult {
 }
 
 #[test]
-fn merged_edges_validate_with_optional_provider_sets() -> TestResult {
-    use rift_protocol::edge_read::EdgeInclude;
-    use rift_protocol::index::StoredEdge;
+fn edges_validate_with_optional_provider_sets() -> TestResult {
     let document = contract();
     let schema = json!({"$ref":"#/components/schemas/Edge", "components": document["components"]});
     let validator = jsonschema::validator_for(&schema)?;
-    let mut rows = Vec::new();
-    for provider in ["static", "engine", "lsp"] {
-        rows.push(serde_json::from_value::<StoredEdge>(json!({
+    for included in [false, true] {
+        let mut edge = json!({
             "from":"rift://symbol/cargo/demo/~/rust/demo#caller",
             "to":"rift://symbol/cargo/demo/~/rust/demo#callee",
-            "kind":"calls", "kinds":["calls"], "provider":provider, "derivation":"resolution"
-        }))?);
-    }
-    for included in [false, true] {
-        let edges = StoredEdge::project(
-            rows.clone(),
-            EdgeInclude {
-                providers: included,
-                ..Default::default()
-            },
-        );
-        assert_eq!(edges.len(), 1);
-        let mut edge = serde_json::to_value(&edges[0])?;
+            "kind":"calls", "kinds":["calls"], "derivation":"resolution"
+        });
+        if included {
+            edge["providers"] = json!(["engine", "lsp", "static"]);
+        }
         assert!(validator.is_valid(&edge), "{edge}");
         let page: rift_cloud_client::EdgeSearchPage = serde_json::from_value(json!({
             "groups": [{"seed":edge["from"], "complete":true, "edges":[{"id":"a".repeat(8), "edge":edge}]}],

@@ -26,12 +26,12 @@ impl RiftMcp {
                 source.namespace() != rift_protocol::identity::SourceNamespace::Local
             });
             let answer = if git.is_some() && !remote_source {
-                self.read_at(git, move |reads| candidate_read(reads, &params, true))
+                self.read_at(git, move |reads| candidate_read(reads, &params))
                     .await?
             } else {
                 let deadline = self.request_deadline().await;
                 let resolved = self
-                    .published_or_preparing(super::wire::ErrorPhase::Read, deadline)
+                    .published_workspace(super::wire::ErrorPhase::Read, deadline)
                     .await?;
                 let resolved = self.with_known_dependency_context(resolved, deadline).await;
                 self.symbols_in_publication(&resolved, params).await?
@@ -66,11 +66,8 @@ impl RiftMcp {
                 within_deadline(deadline, "symbols", client.symbols_with_evidence(&params)).await?;
             return Ok(Json(answer.value));
         }
-        let ready = resolved.published.preparation.is_none();
-        self.current_tree_read(resolved, !resolved.verified_current, move |reads| {
-            candidate_read(reads, &params, ready)
-        })
-        .await
+        self.current_tree_read(resolved, move |reads| candidate_read(reads, &params))
+            .await
     }
 
     /// Reads the edges of each selected candidate from one accepted local publication.
@@ -88,19 +85,27 @@ impl RiftMcp {
                 .and_then(rift_protocol::revision::Revision::git_revision);
             if git.is_some() {
                 return self
-                    .read_at(git, move |reads| edge_read(reads, &params, true))
+                    .read_at(git, move |reads| {
+                        edge_read(reads, &params, &rift_index::ProviderClaims::default())
+                    })
                     .await;
             }
             let deadline = self.request_deadline().await;
             let resolved = self
-                .published_or_preparing(super::wire::ErrorPhase::Read, deadline)
+                .published_workspace(super::wire::ErrorPhase::Read, deadline)
                 .await?;
             let resolved = self.with_known_dependency_context(resolved, deadline).await;
-            let ready = resolved.published.preparation.is_none();
-            self.current_tree_read(&resolved, !resolved.verified_current, move |reads| {
-                edge_read(reads, &params, ready)
-            })
-            .await
+            let addresses = params
+                .fqdn
+                .iter()
+                .map(|fqdn| params.candidate(fqdn).fqdn)
+                .collect::<Vec<_>>();
+            let claims = self
+                .provider_claims(&resolved, &addresses, &params.directions(), deadline.at())
+                .await
+                .map_err(read_failure)?;
+            self.current_tree_read(&resolved, move |reads| edge_read(reads, &params, &claims))
+                .await
         }))
         .await
     }
@@ -230,36 +235,6 @@ fn source_revision(
         .transpose()
 }
 
-/// The revision this snapshot serves and the local source context of its candidate reads.
-fn local_scope(
-    reads: &rift_server::ReadService,
-) -> Result<
-    (
-        rift_protocol::revision::Revision,
-        rift_protocol::context::LocalContext,
-    ),
-    RiftError,
-> {
-    use rift_protocol::{
-        context::{LocalContext, ResolverInputs},
-        identity::{SourceAddress, SourceNamespace, SourceTarget},
-        revision::RevisionPoint,
-    };
-    let served = reads.served_revision()?;
-    let mut address = SourceAddress::builder(
-        SourceNamespace::Local,
-        SourceTarget::Key("workspace".into()),
-    )
-    .selector("project", "local")
-    .selector("worktree", "local");
-    if let RevisionPoint::Commit(commit) = served.point() {
-        address = address.selector("revision", commit);
-    }
-    let context = LocalContext::capture(address.build()?, ResolverInputs::default())
-        .map_err(crate::global::publication_failure)?;
-    Ok((served, context))
-}
-
 /// Normalizes the local source selector of one candidate request to this connection's
 /// context. A source pinned to another revision than the one served is a selection failure.
 fn select_source(
@@ -325,19 +300,16 @@ fn select_source(
 fn candidate_read(
     reads: &rift_server::ReadService,
     params: &SymbolsParams,
-    publication_ready: bool,
 ) -> Result<SymbolsResult, RiftError> {
     use rift_protocol::symbol_read::SymbolCandidatesResult;
-    let (served, context) = local_scope(reads)?;
+    let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let symbols = params
         .fqdn
         .iter()
         .map(|fqdn| {
             let request = params.candidate(fqdn);
             match select_source(reads, &served, params.revision.as_ref(), request.clone())? {
-                Ok(request) => {
-                    reads.symbol_candidates_in_context(&request, publication_ready, &context)
-                }
+                Ok(request) => reads.symbol_candidates(&request, &context),
                 Err(reason) => Ok(SymbolCandidatesResult::unavailable(&request, reason)),
             }
         })
@@ -352,10 +324,10 @@ fn candidate_read(
 fn edge_read(
     reads: &rift_server::ReadService,
     params: &EdgesParams,
-    publication_ready: bool,
+    claims: &rift_index::ProviderClaims,
 ) -> Result<EdgesResult, RiftError> {
     use rift_protocol::mcp_edges::SymbolEdgesResult;
-    let (served, context) = local_scope(reads)?;
+    let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let directions = params.directions();
     let mut symbols = Vec::with_capacity(params.fqdn.as_slice().len());
     for fqdn in &params.fqdn {
@@ -366,8 +338,8 @@ fn edge_read(
                 &request,
                 &directions,
                 params.include.unwrap_or_default(),
-                publication_ready,
                 &context,
+                claims,
             )?,
             Err(reason) => SymbolEdgesResult::unavailable(&request, reason),
         };
@@ -405,7 +377,7 @@ mod tests {
     use super::*;
     use crate::server::{BlockingExecutor, ResolvedWorkspace, StaleIndexReason, ToolFailure};
     use rift_index::{PathChanges, WorkspaceIndexLimits};
-    use rift_protocol::symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason};
+    use rift_protocol::symbol_read::SymbolCandidatesResult;
     use serde_json::json;
     use std::future::{Future as _, poll_fn};
     use std::sync::Arc;
@@ -482,7 +454,6 @@ mod tests {
         let current = server
             .published_workspace(phase, server.request_deadline().await)
             .await?;
-        assert!(current.verified_current);
         assert!(current.stale.is_none());
         assert!(current.published.preparation.is_none());
         let params = request()?;
@@ -549,7 +520,6 @@ mod tests {
         };
         let stale =
             ResolvedWorkspace::stale(publication, &captured, None, &reason, phase, Duration::ZERO)?;
-        assert!(!stale.verified_current);
         assert!(stale.stale.is_none());
         std::fs::write(
             directory.path().join("index.ts"),
@@ -576,6 +546,17 @@ mod tests {
         }
     }
 
+    /// The `calls` edges of `candidate`. Calls also read their callee name.
+    fn calls(
+        candidate: &rift_protocol::mcp_edges::CandidateEdges,
+    ) -> Vec<&rift_protocol::mcp_edges::CandidateEdge> {
+        candidate
+            .edges
+            .iter()
+            .filter(|edge| edge.kind.0 == "calls")
+            .collect()
+    }
+
     async fn edge_server(body: &str) -> TestResult<(tempfile::TempDir, RiftMcp)> {
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(directory.path(), "")?;
@@ -596,20 +577,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn candidate_edges_keep_each_call_and_leave_the_symbol_read() -> TestResult {
+    async fn edges_carry_every_established_kind_in_both_directions() -> TestResult {
+        let (_directory, server) = edge_server(
+            "export const limit = 3;\nexport class Base { open() { return 1; } }\nexport class Child extends Base { open() { return 2; } }\nexport function known() { return limit; }\n",
+        )
+        .await?;
+        let kinds = |answer: &EdgesResult, name: &str| -> TestResult<Vec<(String, String)>> {
+            Ok(only_candidate(answer, name)?
+                .edges
+                .iter()
+                .map(|edge| (edge.kind.0.clone(), edge.to.as_str().to_owned()))
+                .collect())
+        };
+        let child = read_edges_of(&server, "Child").await?;
+        assert!(
+            kinds(&child, "Child")?
+                .iter()
+                .any(|(kind, to)| kind == "extends" && to.ends_with("#Base")),
+            "{child:#?}"
+        );
+        let method = kinds(&child, "Child")?
+            .into_iter()
+            .find(|(kind, to)| kind == "contains" && to.ends_with("open"))
+            .ok_or(format!("Child contains open: {child:#?}"))?
+            .1;
+        let name = method.rsplit_once('#').ok_or("method address")?.1;
+        let open = read_edges_of(&server, name).await?;
+        assert!(
+            kinds(&open, name)?
+                .iter()
+                .any(|(kind, to)| kind == "overrides" && to.contains("Base")),
+            "{open:#?}"
+        );
+        let base = read_edges_of(&server, "Base").await?;
+        let incoming = only_candidate(&base, "Base")?
+            .edges
+            .iter()
+            .find(|edge| edge.kind.0 == "extends")
+            .ok_or("incoming extends edge")?;
+        assert!(
+            incoming
+                .from_symbol
+                .as_ref()
+                .is_some_and(|symbol| symbol.as_str().ends_with("#Child"))
+        );
+        let known = read_edges_of(&server, "known").await?;
+        assert!(
+            kinds(&known, "known")?
+                .iter()
+                .any(|(kind, to)| kind == "reads" && to.ends_with("#limit")),
+            "{known:#?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn candidate_edges_keep_each_call() -> TestResult {
         let (_directory, server) = edge_server(
             "export function helper() { return 1; }\nexport function known() { return helper() + helper(); }\nexport function caller() { return known(); }\n",
         )
         .await?;
-        let refused = serde_json::from_value::<SymbolsParams>(json!({
-            "fqdn": "rift://symbol/typescript/index#known", "include": ["edges"]
-        }));
-        assert!(refused.is_err(), "the symbol read names no edges section");
         let answer = read_edges_of(&server, "known").await?;
         let candidate = only_candidate(&answer, "known")?;
-        let helper = candidate
-            .edges
-            .iter()
+        let helper = calls(candidate)
+            .into_iter()
             .filter(|edge| edge.to.as_str().ends_with("#helper"))
             .collect::<Vec<_>>();
         let [helper] = helper.as_slice() else {
@@ -649,9 +680,6 @@ mod tests {
             ),
             "{absent:#?}"
         );
-        let result = read_one(&server, request()?).await?;
-        let wire = serde_json::to_value(result)?;
-        assert!(wire["candidates"][0].get("edges").is_none());
         Ok(())
     }
 
@@ -685,7 +713,7 @@ mod tests {
             }))?;
             let answer = server.read_edges(params).await?.0;
             let candidate = only_candidate(&answer, "hub")?;
-            assert_eq!(candidate.edges.len(), 6, "{candidate:#?}");
+            assert_eq!(calls(candidate).len(), 6, "{candidate:#?}");
             for index in 0..6 {
                 let neighbour = match direction {
                     TraversalDirection::In => format!("#caller{index}"),
@@ -745,8 +773,9 @@ mod tests {
         let (_directory, server) = edge_server(body).await?;
         let outgoing = read_edges_of(&server, "g").await?;
         let candidate = only_candidate(&outgoing, "g")?;
-        let [edge] = candidate.edges.as_slice() else {
-            return Err(format!("one edge to f: {candidate:#?}").into());
+        let outgoing_calls = calls(candidate);
+        let [edge] = outgoing_calls.as_slice() else {
+            return Err(format!("one call edge to f: {candidate:#?}").into());
         };
         assert!(edge.to.as_str().ends_with("#f"));
         let ranges = edge
@@ -768,8 +797,7 @@ mod tests {
             "a module-scope call has no owning contribution: {candidate:#?}"
         );
         assert_eq!(
-            candidate
-                .edges
+            calls(candidate)
                 .iter()
                 .map(|edge| edge.entries.len())
                 .sum::<usize>(),
@@ -845,9 +873,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flows_during_preparation_refuse_with_missing_coverage() -> TestResult {
+    async fn flows_during_preparation_fail_once_the_readiness_timeout_ends() -> TestResult {
         let directory = tempfile::tempdir()?;
-        crate::server::hermetic_workspace(directory.path(), "")?;
+        crate::server::hermetic_workspace(
+            directory.path(),
+            "[server]\nreadiness_timeout = \"1s\"\n",
+        )?;
         std::fs::write(
             directory.path().join("index.ts"),
             "export function leaf() { return 1; }\nexport function caller() { return leaf(); }\n",
@@ -861,11 +892,11 @@ mod tests {
         assert_eq!(server.read_flows(params.clone()).await?.0.flows.len(), 1);
         server.publish_preparing_fixture().await?;
         let Err(ToolFailure::Registered(failure, _)) = server.read_flows(params).await else {
-            return Err("preparation must refuse an unready walk, never answer no flow".into());
+            return Err("preparation must fail the walk, never answer no flow".into());
         };
         assert_eq!(
             failure.registered().slug(),
-            errors::server::search_coverage_unavailable::SLUG
+            errors::server::read_unavailable::SLUG
         );
         Ok(())
     }
@@ -907,16 +938,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preparing_exact_read_keeps_its_typed_response() -> TestResult {
+    async fn an_exact_read_during_preparation_fails_after_the_readiness_timeout() -> TestResult {
         let (_directory, assembled) = crate::server::tests::starting_fixture().await?;
-        let result = read_one(&assembled.server, request()?).await?;
-        assert!(matches!(
-            result,
-            SymbolCandidatesResult::Unavailable {
-                reason: SymbolUnavailableReason::IndexPreparing,
-                ..
-            }
-        ));
+        let Err(ToolFailure::Registered(failure, _)) =
+            read_one(&assembled.server, request()?).await
+        else {
+            return Err("a read during preparation fails once the readiness timeout ends".into());
+        };
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
         Ok(())
     }
 

@@ -241,11 +241,6 @@ impl RustLate {
         work.exhausted = self.exhausted;
     }
 
-    /// The rows to keep whole in the publication, so the next one can share them.
-    pub(in crate::static_resolution) fn rows(&self) -> Option<&PrimaryRows> {
-        self.rows.as_ref()
-    }
-
     /// Adds the held output in the order the passes produced it.
     pub(in crate::static_resolution) fn append_into(&self, resolution: &mut StaticResolution) {
         // The extern crate pass consumes every candidate, resolved or not.

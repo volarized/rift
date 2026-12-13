@@ -89,15 +89,19 @@ pub struct StaticUsage<'a> {
     pub target_revision: Option<&'a rift_protocol::revision::Revision>,
 }
 
-/// Original local call evidence before adjacency projection or span deduplication.
+/// Original static use before adjacency projection or span deduplication.
 #[derive(Clone, Debug)]
-pub struct StaticCall<'a> {
-    /// Stable row position within this immutable static publication.
-    pub ordinal: usize,
+pub struct StaticUse<'a> {
     /// Exact source expression and physical unit.
     pub source: &'a rift_core::DeclarationBinding,
-    /// Exact callee bytes, explicitly linked to this expression by the resolver.
-    pub callee: rift_syntax::ByteRange,
+    /// Exact callee bytes of a call, explicitly linked to this expression by the resolver.
+    pub callee: Option<rift_syntax::ByteRange>,
+    /// The relation the resolver or syntax established.
+    pub kind: rift_protocol::read::EdgeKind,
+    /// `syntax` for a structural relation, `resolution` for a resolved reference.
+    pub derivation: rift_protocol::read::EdgeDerivation,
+    /// Owner the syntax names explicitly, before the enclosing declaration.
+    pub owner: Option<&'a rift_protocol::identity::SymbolFqdn>,
     /// Established target, before selection by logical address.
     pub target: rift_provider::NormalizedTarget,
     /// Exact target contribution when established.
@@ -713,19 +717,9 @@ impl WorkspaceSemantics {
 
     fn hold_static_resolution(
         &mut self,
-        mut resolution: StaticResolution,
+        resolution: StaticResolution,
         previous: Option<&Arc<crate::static_resolution::UsageOrder>>,
     ) {
-        let anchored = resolution
-            .replay
-            .as_ref()
-            .map_or_else(std::collections::HashSet::new, |replay| {
-                replay.anchored_primary_rows()
-            });
-        resolution.occurrences.retain_usages(
-            |address| anchored.contains(&address),
-            StaticOccurrence::is_usage,
-        );
         self.static_occurrence_order = rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.static_usage_index",
@@ -762,42 +756,47 @@ impl WorkspaceSemantics {
             .filter(|row| row.is_usage())
     }
 
-    /// Original local calls of the captured static pass, including ownerless calls.
+    /// Original uses of the captured static pass, every kind, including ownerless uses.
     /// No legacy adjacency or span deduplication participates in this read.
-    pub fn static_calls(&self) -> impl Iterator<Item = StaticCall<'_>> {
-        self.static_resolution
+    pub fn static_uses(&self) -> impl Iterator<Item = StaticUse<'_>> {
+        use rift_protocol::read::EdgeDerivation;
+        let internal = self
+            .static_resolution
             .occurrences
             .iter()
-            .enumerate()
-            .filter(|(_, row)| {
-                row.edge_kind == Some(rift_protocol::read::EdgeKind::Calls)
-                    || (row.edge_kind.is_none() && row.role == rift_core::ReferenceRole::Call)
-            })
-            .map(|(ordinal, row)| StaticCall {
-                ordinal,
+            // A structural relation names its owner; without one it establishes no use.
+            .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
+            .map(|row| StaticUse {
                 source: &row.binding,
-                callee: row.callee_range,
+                callee: (row.role == rift_core::ReferenceRole::Call).then_some(row.callee_range),
+                kind: row
+                    .edge_kind
+                    .unwrap_or_else(|| crate::edge::role_kind(row.role)),
+                derivation: if row.edge_kind.is_some() {
+                    EdgeDerivation::Syntax
+                } else {
+                    EdgeDerivation::Resolution
+                },
+                owner: row.edge_from.as_ref(),
                 target: row.target.clone(),
                 target_source: row.target_binding.as_ref(),
-            })
-            .chain(
-                self.static_resolution
-                    .external
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, row)| {
-                        row.edge_kind == Some(rift_protocol::read::EdgeKind::Calls)
-                            || (row.edge_kind.is_none()
-                                && row.role == rift_core::ReferenceRole::Call)
-                    })
-                    .map(|(ordinal, row)| StaticCall {
-                        ordinal: self.static_resolution.occurrences.len() + ordinal,
-                        source: &row.binding,
-                        callee: row.callee_range,
-                        target: rift_provider::NormalizedTarget::Symbol(row.target.clone()),
-                        target_source: row.target_binding.as_ref(),
-                    }),
-            )
+            });
+        let external = self.static_resolution.external.iter().map(|row| StaticUse {
+            source: &row.binding,
+            callee: (row.role == rift_core::ReferenceRole::Call).then_some(row.callee_range),
+            kind: row
+                .edge_kind
+                .unwrap_or_else(|| crate::edge::role_kind(row.role)),
+            derivation: if row.declared {
+                EdgeDerivation::Resolution
+            } else {
+                EdgeDerivation::Syntax
+            },
+            owner: row.edge_from.as_ref(),
+            target: rift_provider::NormalizedTarget::Symbol(row.target.clone()),
+            target_source: row.target_binding.as_ref(),
+        });
+        internal.chain(external)
     }
 
     /// Resolved occurrences for one canonical target in this captured publication.

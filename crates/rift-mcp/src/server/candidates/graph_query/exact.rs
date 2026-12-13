@@ -3,10 +3,11 @@ use super::super::super::ResolvedWorkspace;
 use super::{RiftMcp, edges::coverage_failure, unavailable};
 use rift_error::RiftError;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
-use rift_protocol::mcp_symbol::{SymbolAddresses, SymbolsParams};
+use rift_protocol::mcp_symbol::SymbolsParams;
 use rift_protocol::read::{Symbol, SyntaxElement};
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
+use rift_protocol::symbol_read::SymbolAddresses;
 use rift_protocol::symbol_read::{
     SymbolCandidate, SymbolCandidatesResult, SymbolUnavailableReason,
 };

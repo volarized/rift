@@ -26,6 +26,7 @@ use super::super::super::{RequestDeadline, ResolvedWorkspace, RiftMcp};
 use super::exact::{candidate_request, candidate_symbol};
 use super::installed::{InstalledAnalyses, InstalledTarget};
 
+mod claims;
 mod flows;
 mod inventory;
 mod precision;
@@ -1208,9 +1209,7 @@ impl<'request> AdjacencyWalk<'request> {
             .server
             .blocking
             .run("local reverse caller seeds", move || {
-                capture
-                    .local_search_view_input(true)?
-                    .semantic_seeds(maximum)
+                capture.local_search_view_input()?.semantic_seeds(maximum)
             })
             .await?;
         let deadline = self.deadline.graph_walk_end(self.resolved.capture_elapsed);

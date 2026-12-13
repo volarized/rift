@@ -32,11 +32,7 @@ pub(crate) type ServedWorkspace = (
 /// Projects a discovered internal owner onto the public symbol address.
 pub(crate) fn symbol_request(id: &str) -> TestResult<Value> {
     let id = rift_protocol::identity::SymbolFqdn::parse(id)?;
-    let fqdn = rift_analysis::PackageAnalyzer::symbol_address(
-        &id.namespace().with_registry(None)?,
-        &id.language(),
-        &id.path(),
-    )?;
+    let fqdn = rift_analysis::PackageAnalyzer::owner_address(&id)?;
     Ok(json!({"fqdn":fqdn}))
 }
 

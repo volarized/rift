@@ -11,7 +11,7 @@ use rift_protocol::{
         EdgesInclude, SymbolEdgesResult,
     },
     occurrence::{OccurrenceCandidate, StoredOccurrence},
-    read::{EdgeKind, EdgeProvider, Pagination, TraversalDirection},
+    read::{EdgeProvider, Pagination, TraversalDirection},
     symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
 };
 use rift_provider::{CandidateOccurrences, OccurrenceSelection, SymbolCandidateIdentity};
@@ -38,8 +38,8 @@ struct Adjacency {
 }
 
 impl ReadService {
-    /// Reads the edges of each selected candidate of `request` from the captured static
-    /// occurrences of this snapshot, in `directions`, after context, candidate and source
+    /// Reads the edges of each selected candidate of `request` from the captured occurrences
+    /// of every kind in this snapshot and the language engine `claims`, in `directions`, after context, candidate and source
     /// selection. A coverage gap is logged as an operator warning.
     ///
     /// # Errors
@@ -49,38 +49,27 @@ impl ReadService {
         request: &SymbolCandidatesParams,
         directions: &[TraversalDirection],
         include: EdgesInclude,
-        ready: bool,
         context: &LocalContext,
+        claims: &rift_index::ProviderClaims,
     ) -> Result<SymbolEdgesResult, RiftError> {
         let unavailable = |reason| Ok(SymbolEdgesResult::unavailable(request, reason));
-        let publication = match self.index.static_call_publication(context, &request.fqdn) {
+        let publication = match self
+            .index
+            .occurrence_publication(context, request, directions, claims)
+        {
             Ok(publication) => publication,
             Err(reason) => return unavailable(reason),
         };
         let mut pagination: Option<Pagination> = None;
-        let uncovered = EdgeKind::all()
-            .iter()
-            .filter(|kind| !publication.kinds().contains(kind))
-            .map(AsRef::as_ref)
-            .collect::<Vec<&str>>();
-        if !uncovered.is_empty() {
-            rift_tracing::warn!(
-                component = "server",
-                operation = "read.edges",
-                symbol = %request.fqdn,
-                kinds = ?uncovered,
-                "no occurrence provider covers these edge kinds"
-            );
-        }
         let mut candidates = BTreeMap::<SymbolCandidateIdentity, Adjacency>::new();
         for direction in directions {
             let selection = OccurrenceSelection {
                 symbol: request.clone(),
                 direction: *direction,
                 providers: std::collections::BTreeSet::new(),
-                kinds: publication.kinds().clone(),
+                kinds: std::collections::BTreeSet::new(),
             };
-            let read = match self.occurrence_read(&publication, context, &selection, ready)? {
+            let read = match self.occurrence_read(&publication, context, &selection)? {
                 Ok(read) => read,
                 Err(reason) => return unavailable(reason),
             };

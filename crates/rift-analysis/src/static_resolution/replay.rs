@@ -1713,25 +1713,6 @@ impl<'index, 'source> Replay<'index, 'source> {
 }
 
 impl StaticReplay {
-    /// Pointer addresses are scoped to the current retained entries and their output.
-    pub(crate) fn anchored_primary_rows(&self) -> HashSet<usize> {
-        self.entries
-            .values()
-            .filter_map(|entry| {
-                entry
-                    .primary_rows
-                    .as_ref()
-                    .map(|anchor| anchor.rows.as_ptr().addr())
-            })
-            .chain(
-                self.rust_late
-                    .as_ref()
-                    .and_then(|late| late.rows())
-                    .map(|rows| Arc::as_ptr(rows).addr()),
-            )
-            .collect()
-    }
-
     /// Whether this publication records the Rust context its late Rust passes read.
     pub(super) fn records_rust(&self) -> bool {
         self.rust.is_some()
