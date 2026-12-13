@@ -2,8 +2,8 @@
 
 mod local;
 
-use rift_error::RiftError;
-use rift_protocol::identity::{SourceAddress, SourceTarget};
+use rift_error::{RiftError, errors};
+use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
 use rift_protocol::source_bytes::{
     ReadSourceParams, ReadSourceResult, SourceContent, SourceInclude, SourceRead,
     SourceSyntaxElement,
@@ -61,6 +61,47 @@ impl ReadService {
         }))
     }
 
+    /// Reads `range` of the file this publication holds at `path`, with its syntax, for
+    /// projections of the publication itself.
+    ///
+    /// # Errors
+    /// Refuses a file this publication does not hold, a range outside it or above the source
+    /// byte bound.
+    pub(crate) fn publication_source(
+        &self,
+        path: &rift_core::ProjectPath,
+        range: rift_protocol::read::TextRange,
+    ) -> Result<SourceRead, RiftError> {
+        let unavailable = || {
+            errors::server::search_coverage_unavailable()
+                .operation("source syntax")
+                .error()
+        };
+        let text = self
+            .index
+            .file(path)
+            .map(rift_index::IndexedFile::source)
+            .ok_or_else(unavailable)?;
+        if range.end.saturating_sub(range.start) > rift_protocol::read::SOURCE_READ_BYTES_MAX {
+            return Err(unavailable());
+        }
+        let bytes = usize::try_from(range.start)
+            .ok()
+            .zip(usize::try_from(range.end).ok())
+            .and_then(|(start, end)| text.as_bytes().get(start..end))
+            .ok_or_else(unavailable)?;
+        let file = SourceAddress::builder(
+            SourceNamespace::Local,
+            SourceTarget::Path(path.as_str().to_owned()),
+        )
+        .build()?;
+        let syntax = self.source_syntax(path, &file, &range)?;
+        Ok(SourceRead {
+            contents: vec![source_content(file.with_range(range)?, bytes)],
+            syntax,
+        })
+    }
+
     fn source_syntax(
         &self,
         path: &rift_core::ProjectPath,
@@ -70,10 +111,13 @@ impl ReadService {
         let Some(document) = self.index.syntax(path)? else {
             return Ok(None);
         };
-        let addresses = (0..document.symbols().len())
-            .map(|position| self.index.symbol_fqdn_at(path, position))
-            .collect::<Result<Vec<_>, _>>()?;
-        let places = document.syntax_element_places(|position, _| addresses[position].is_some());
+        let established = match self.index.file_declarations_established(path) {
+            Some(established) if established.len() == document.symbols().len() => established,
+            _ => (0..document.symbols().len())
+                .map(|position| Ok(self.index.symbol_fqdn_at(path, position)?.is_some()))
+                .collect::<Result<Vec<_>, RiftError>>()?,
+        };
+        let places = document.syntax_element_places(|position, _| established[position]);
         let mut selected = Vec::new();
         let mut indexes = std::collections::BTreeSet::new();
         for (index, element) in document.syntax_elements().iter().enumerate() {

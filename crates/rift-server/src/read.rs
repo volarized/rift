@@ -23,8 +23,7 @@ use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
     Digest, ExactKind, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
     SOURCE_WARNINGS_MAX, SearchScope, SourceLocationKind, SourceUnitId, Symbol, SymbolFqdn,
-    SymbolLookupHit, SymbolLookupParams, SymbolLookupResult, SymbolSyntaxPage, SymbolSyntaxParams,
-    TextRange, TreeRevision,
+    SymbolLookupHit, SymbolLookupParams, SymbolLookupResult, TextRange, TreeRevision,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
 use rift_syntax::{ByteRange, SyntaxProvider, registry};
@@ -32,7 +31,6 @@ use rift_syntax::{ByteRange, SyntaxProvider, registry};
 use crate::history::{StoredHistory, SymbolTimelines};
 
 mod canonical;
-mod contributions;
 mod source_bytes;
 mod symbol;
 pub use canonical::{
@@ -1441,60 +1439,6 @@ impl ReadService {
         self.index.chunked_text_files()
     }
 
-    /// Reads every declaration of one symbol with its source and syntax structure. A caller
-    /// reading several symbols reads each one on its own.
-    ///
-    /// # Errors
-    /// Returns [`RiftError`] for an invalid symbol or revision, a `page` or `max_results` outside
-    /// its bounds, an absent symbol, or a request naming more than one symbol.
-    pub fn symbol_syntax(
-        &self,
-        params: &SymbolSyntaxParams,
-    ) -> Result<SymbolSyntaxPage, RiftError> {
-        if params.registry.is_some() {
-            return errors::server::read_invalid()
-                .field("registry")
-                .violation("registry selects a package symbol")
-                .fail();
-        }
-        self.accept_revision(params.revision.as_ref())?;
-        let [id] = params.fqdn.as_slice() else {
-            return errors::server::read_invalid()
-                .field("fqdn")
-                .violation("one read names one symbol")
-                .fail();
-        };
-        accept_page(params.page)?;
-        let limit =
-            accepted_max_results(params.max_results, rift_protocol::read::SYNTAX_MAX_RESULTS)?;
-        let pagination = Pagination::new(params.page, params.max_results, 0);
-        let bounds = contributions::PageBounds {
-            contributions_max: limit,
-            source_bytes_max: rift_protocol::read::SOURCE_READ_BYTES_MAX,
-        };
-        let direct = if pagination.offset() == 0 && params.revision.is_none() {
-            contributions::direct_singleton_page(&self.index, id, bounds)?
-        } else {
-            None
-        };
-        let Some(page) = direct.map_or_else(
-            || contributions::symbol_page(self.index(), id, pagination.offset(), bounds),
-            |page| Ok(Some(page)),
-        )?
-        else {
-            return errors::server::read_symbol_not_found()
-                .fqdn(id.as_str())
-                .fail();
-        };
-        Ok(contributions_result(
-            page,
-            self.served_revision()?,
-            self.revisions.warnings(),
-            params.page,
-            params.max_results,
-        ))
-    }
-
     /// Finds declarations by name, with each hit's version-control timeline
     /// when the request asks for history. The project index answers `local` and
     /// `all`; package facts come from the global index, so a `global` lookup
@@ -1835,25 +1779,6 @@ pub(crate) fn page<T>(results: Vec<T>, page: u64, limit: usize) -> (Vec<T>, Pagi
 pub(crate) fn results_truncation_warning(results_max: usize) -> ReadWarning {
     ReadWarning::ResultsTruncated {
         results_max: u64::try_from(results_max).unwrap_or(u64::MAX),
-    }
-}
-
-/// The wire answer of one page, the revision it was read at, and the warnings the read
-/// carries.
-fn contributions_result(
-    page: contributions::ContributionsPage,
-    revision: Revision,
-    warnings: Vec<ReadWarning>,
-    requested_page: u64,
-    max_results: u64,
-) -> SymbolSyntaxPage {
-    SymbolSyntaxPage {
-        fqdn: page.symbol,
-        declarations: page.declarations,
-        pagination: Pagination::new(requested_page, max_results, page.total as u64),
-        revision,
-        origin: None,
-        warnings,
     }
 }
 
@@ -2308,8 +2233,7 @@ pub(crate) mod tests {
     use rift_protocol::configuration::{LanguageConfiguration, WorkspaceConfiguration};
     use rift_protocol::read::{
         Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
-        SOURCE_WARNINGS_MAX, SearchScope, SymbolFqdn, SymbolLookupParams, SymbolSyntaxParams,
-        SyntaxElement, SyntaxKind,
+        SOURCE_WARNINGS_MAX, SearchScope, SymbolLookupParams, SyntaxKind, TextRange,
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -2700,20 +2624,47 @@ pub(crate) mod tests {
             .to_owned())
     }
 
-    /// The item syntax element `service` lists for the symbol a name lookup hit names.
+    /// The outermost declaration syntax element a name lookup hit spans, with its source text.
+    struct ItemSyntax {
+        contribution: Option<rift_protocol::identity::SourceAddress>,
+        unit: rift_protocol::identity::SourceAddress,
+        range: TextRange,
+        source: String,
+    }
+
+    /// The item syntax element `service`'s publication holds over the bytes a name lookup hit
+    /// spans.
     fn item_syntax_element(
         service: &ReadService,
         hit: &serde_json::Value,
-    ) -> TestResult<SyntaxElement> {
-        let id = SymbolFqdn::parse(hit["symbol"]["fqdn"].as_str().ok_or("hit identity")?)
-            .expect("canonical symbol FQDN");
-        service
-            .symbol_syntax(&SymbolSyntaxParams::of(id))?
-            .declarations
-            .into_iter()
-            .flat_map(|declaration| declaration.syntax)
-            .find(|syntax_element| syntax_element.index == 0)
-            .ok_or_else(|| "the symbol's item syntax element".into())
+    ) -> TestResult<ItemSyntax> {
+        use rift_protocol::identity::SourceAddress;
+        use rift_protocol::source_bytes::SourceContent;
+        let path = rift_core::ProjectPath::new(hit["path"].as_str().ok_or("hit path")?)?;
+        let range = TextRange {
+            start: hit["range"]["start"].as_u64().ok_or("range start")?,
+            end: hit["range"]["end"].as_u64().ok_or("range end")?,
+        };
+        let read = service.publication_source(&path, range.clone())?;
+        let [SourceContent::Text { text, .. }] = read.contents.as_slice() else {
+            return Err("source text".into());
+        };
+        let item = read
+            .syntax
+            .iter()
+            .flatten()
+            .find(|element| {
+                element.contribution.as_ref().and_then(SourceAddress::range) == Some(&element.range)
+            })
+            .ok_or("the symbol's item syntax element")?;
+        let start = usize::try_from(item.range.start - range.start)?;
+        let end = usize::try_from(item.range.end - range.start)?;
+        Ok(ItemSyntax {
+            contribution: item.contribution.clone(),
+            unit: item.unit.clone(),
+            range: item.range.clone(),
+            source: text.get(start..end).ok_or("item bytes")?.to_owned(),
+        })
     }
 
     fn fixture() -> TestResult<(TempDir, ReadService)> {
@@ -2821,32 +2772,6 @@ pub(crate) mod tests {
 
     /// Exercises every Rust declaration kind, a private and a restricted
     /// visibility, and a comment plus an expression statement.
-
-    #[test]
-    fn contributions_keep_stale_index_warning_without_unrelated_source_warnings() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        fs::write(
-            directory.path().join("Cargo.toml"),
-            "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\npath='kept.rs'\n",
-        )?;
-        fs::write(directory.path().join("kept.rs"), "pub fn kept() {}\n")?;
-        fs::write(directory.path().join("invalid.rs"), [0xff])?;
-        let mut service = contributions_service(directory.path(), &SourceVisibility::default())?;
-        service.revisions = super::CapturedRevisions {
-            tree_revision: "bbbbbbbbbbbbbbbb.2".to_owned(),
-            index_tree_revision: "bbbbbbbbbbbbbbbb.1".to_owned(),
-        };
-
-        let matched = service.index().symbols("kept", 10)?[0];
-        let id = super::symbol_fqdn(service.index(), matched)?.ok_or("kept identity")?;
-        let result = service.symbol_syntax(&SymbolSyntaxParams::of(id))?;
-        assert_eq!(result.warnings, service.revisions.warnings());
-        assert!(matches!(
-            result.warnings.as_slice(),
-            [ReadWarning::StaleIndex { .. }]
-        ));
-        Ok(())
-    }
 
     #[test]
     fn hit_location_answers_exactly_one_address_for_every_location_kind() -> TestResult {
@@ -3036,16 +2961,12 @@ pub(crate) mod tests {
         );
 
         let item = item_syntax_element(&service, &value["hits"][0])?;
-        assert_eq!(
-            item.index, 0,
-            "the contribution's item syntax element comes first"
-        );
         let contribution = item
             .contribution
             .as_ref()
             .ok_or("the item belongs to a contribution")?;
-        assert_eq!(contribution.unit, item.unit);
-        assert_eq!(contribution.range, item.range);
+        assert_eq!(contribution.without_range(), item.unit);
+        assert_eq!(contribution.range(), Some(&item.range));
 
         let top_level: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
         let top_value = serde_json::to_value(service.lookup_symbol(&top_level)?)?;
@@ -3060,21 +2981,6 @@ pub(crate) mod tests {
             "a top-level declaration serves no container"
         );
         Ok(())
-    }
-
-    /// `projection` left `SymbolSyntaxParams`'s served fields; a request naming it is refused as an
-    /// unknown field, not accepted and silently ignored.
-    #[test]
-    fn contributions_rejects_projection_as_an_unknown_field() {
-        let result: Result<SymbolSyntaxParams, _> = serde_json::from_value(json!({
-            "path": "src/lib.rs",
-            "position": 0,
-            "projection": "rift://projection/my-feature-one"
-        }));
-        assert!(
-            result.is_err(),
-            "a withdrawn projection field must fail deserialization"
-        );
     }
 
     #[test]
@@ -4108,56 +4014,58 @@ pub(crate) mod tests {
         Ok((directory, service))
     }
 
-    /// An edit that moves a contribution's bytes preserves its syntax preorder positions.
+    /// An edit that moves a contribution's bytes preserves its syntax preorder below its item.
     #[test]
     fn an_edit_in_one_declaration_leaves_another_declarations_indexes() -> TestResult {
         let (_before_directory, before) = service_over(NESTED_SOURCE)?;
         let edited = NESTED_SOURCE.replace("        1\n", "        let one = 1;\n        one\n");
         let (_after_directory, after) = service_over(&edited)?;
-        let address = |syntax_element: &rift_protocol::read::SyntaxElement| {
-            (
-                syntax_element.kind.0.clone(),
-                syntax_element.index,
-                syntax_element.parent,
-            )
+        let read = |service: &ReadService, source: &str| -> TestResult<_> {
+            let start = u64::try_from(source.find("pub fn dim").ok_or("dim")?)?;
+            let range = TextRange {
+                start,
+                end: u64::try_from(source.len())?,
+            };
+            let read =
+                service.publication_source(&rift_core::ProjectPath::new("src/lib.rs")?, range)?;
+            let elements = read.syntax.ok_or("syntax")?;
+            let root = elements.first().ok_or("dim item")?.clone();
+            let contribution = root.contribution.clone().ok_or("dim contribution")?;
+            assert_eq!(contribution.range(), Some(&root.range));
+            let item = usize::try_from(root.range.start)?..usize::try_from(root.range.end)?;
+            assert_eq!(&source[item], "pub fn dim() {}");
+            assert!(
+                elements
+                    .iter()
+                    .all(|element| element.contribution.as_ref() == Some(&contribution))
+            );
+            let preorder = elements
+                .iter()
+                .map(|element| {
+                    (
+                        element.kind.0.clone(),
+                        element.index - root.index,
+                        element.parent.map(|parent| parent - root.index),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Ok((contribution, root.index, preorder))
         };
-        let dim_before = before.symbol_syntax(&SymbolSyntaxParams::of(
-            SymbolFqdn::parse(&(local_identity("rust", &["beacon", "dim"])))
-                .expect("canonical symbol FQDN"),
-        ))?;
-        let dim_after = after.symbol_syntax(&SymbolSyntaxParams::of(dim_before.fqdn.clone()))?;
-        assert_eq!(dim_before.fqdn, dim_after.fqdn);
-        assert_ne!(dim_before.revision, dim_after.revision);
+        let (dim_before, index_before, preorder_before) = read(&before, NESTED_SOURCE)?;
+        let (dim_after, index_after, preorder_after) = read(&after, &edited)?;
+        assert_ne!(before.served_revision()?, after.served_revision()?);
         assert_eq!(
-            dim_before.declarations[0]
-                .syntax
-                .iter()
-                .map(address)
-                .collect::<Vec<_>>(),
-            dim_after.declarations[0]
-                .syntax
-                .iter()
-                .map(address)
-                .collect::<Vec<_>>(),
+            preorder_before, preorder_after,
             "the edit inside `light` preserves `dim`'s syntax preorder"
         );
         assert_ne!(
-            dim_before.declarations[0].span, dim_after.declarations[0].span,
+            dim_before, dim_after,
             "the edit moved the contribution's bytes"
         );
-        for (page, source) in [(&dim_before, NESTED_SOURCE), (&dim_after, edited.as_str())] {
-            let contribution = &page.declarations[0];
-            let span = &contribution.span;
-            assert_eq!(span.unit.as_str(), "rift://source/project/src/lib.rs");
-            let range = usize::try_from(span.range.start)?..usize::try_from(span.range.end)?;
-            assert_eq!(&source[range], "pub fn dim() {}");
-            assert!(
-                contribution
-                    .syntax
-                    .iter()
-                    .all(|element| element.contribution.as_ref() == Some(span))
-            );
-        }
+        assert_ne!(
+            index_before, index_after,
+            "the edit moved `dim` in the file"
+        );
         Ok(())
     }
 
@@ -4170,13 +4078,12 @@ pub(crate) mod tests {
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let hit = &value["hits"][0];
         let item = item_syntax_element(&service, hit)?;
-        assert_eq!(item.index, 0);
         let contribution = item
             .contribution
             .as_ref()
             .ok_or("the item belongs to a contribution")?;
-        assert_eq!(contribution.unit, item.unit);
-        assert_eq!(contribution.range, item.range);
+        assert_eq!(contribution.without_range(), item.unit);
+        assert_eq!(contribution.range(), Some(&item.range));
         assert_eq!(item.source, "pub struct Beacon;");
         assert_eq!(
             declared_text(directory.path(), hit)?,

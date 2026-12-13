@@ -942,10 +942,7 @@ async fn test_python_rebindings_share_the_existing_symbol_contributions() -> Tes
             json!({"result":"boolean", "value":true}),
             "{answer}"
         );
-        let params = rift_protocol::read::SymbolSyntaxParams::of(
-            rift_protocol::read::SymbolFqdn::parse(expected).expect("canonical symbol FQDN"),
-        );
-        let request = workspace_client::tool_request("symbols", &serde_json::to_value(params)?);
+        let request = workspace_client::tool_request("symbols", &json!({"fqdn": expected}));
         let contributions = workspace_client::call_retrying_acceptance(&client, request).await?;
         let contributions = &contributions["symbols"][0];
         assert_eq!(
@@ -1075,10 +1072,10 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
     };
     let answer = query_after_population(&client, &params).await?;
     assert_eq!(answer["answer"], json!({"result":"boolean", "value":true}));
-    let symbol = rift_protocol::read::SymbolFqdn::parse("rift://symbol/local/~/python/pkg/empty")
-        .expect("canonical symbol FQDN");
-    let params = rift_protocol::read::SymbolSyntaxParams::of(symbol);
-    let request = workspace_client::tool_request("symbols", &serde_json::to_value(params)?);
+    let request = workspace_client::tool_request(
+        "symbols",
+        &json!({"fqdn": "rift://symbol/local/~/python/pkg/empty"}),
+    );
     let contributions = workspace_client::call_retrying_acceptance(&client, request).await?;
     let contributions = &contributions["symbols"][0];
     assert_eq!(

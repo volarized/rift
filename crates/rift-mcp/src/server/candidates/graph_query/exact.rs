@@ -2,15 +2,15 @@
 
 use std::collections::BTreeSet;
 
-use rift_error::RiftError;
+use rift_error::{RiftError, errors};
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
-use rift_protocol::read::{ReadWarning, Symbol, SyntaxElement};
+use rift_protocol::read::{ReadWarning, Symbol};
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult, SymbolUnavailableReason};
 use rift_search::sparql::{
     GraphDatasetBuilder, GraphFact, GraphLimits, GraphQuery, RevisionIri, SymbolAddress,
-    SymbolSelection,
+    SymbolSelection, SyntaxLocation,
 };
 
 use super::super::super::ResolvedWorkspace;
@@ -22,7 +22,7 @@ pub(super) struct ExactFacts {
     revision: RevisionIri,
     symbol: Option<Box<Symbol>>,
     history: Option<rift_protocol::read::SymbolHistory>,
-    kinds: Vec<SyntaxElement>,
+    sources: Vec<crate::global::SelectedSource>,
     source: bool,
     partial: bool,
     warnings: Vec<ReadWarning>,
@@ -66,13 +66,19 @@ impl ExactFacts {
             }
             dataset.insert_history(history)?;
         }
-        for syntax_element in &self.kinds {
-            dataset.insert_declared_syntax_element(
-                id,
-                &self.revision,
-                syntax_element,
-                self.source,
-            )?;
+        for selected in &self.sources {
+            for span in &selected.spans {
+                dataset.insert_contribution_syntax(
+                    id,
+                    &self.revision,
+                    SyntaxLocation {
+                        unit: &span.unit,
+                        range: &span.range,
+                    },
+                    &selected.read,
+                    self.source,
+                )?;
+            }
         }
         Ok(())
     }
@@ -130,7 +136,7 @@ impl RiftMcp {
             revision: RevisionIri::parse(&revision.to_string())?,
             symbol: None,
             history: None,
-            kinds: Vec::new(),
+            sources: Vec::new(),
             source: contributions.is_some_and(|selected| selected.source),
             partial: false,
             warnings: Vec::new(),
@@ -194,11 +200,23 @@ impl RiftMcp {
         let client = self.global.client(configuration).await?;
         let mut remaining_bytes = limits.literal_bytes_max();
         for _ in 0..SYNTAX_ELEMENT_PAGES_MAX {
-            let page = crate::global::source_syntax_page(&client, &selected).await?;
-            if page.revision != revision || page.fqdn != id {
+            let ExactSymbolResult::Found {
+                symbol,
+                revision: answered,
+                pagination,
+                warnings,
+                ..
+            } = &selected
+            else {
+                return errors::server::read_unavailable()
+                    .operation("sources")
+                    .detail("symbol sources are unavailable")
+                    .fail();
+            };
+            if answered != &revision || symbol.fqdn.as_ref() != Some(&id) {
                 return Ok(Some(unavailable(SymbolUnavailableReason::ViewContext)));
             }
-            if page.warnings.iter().any(|warning| {
+            if warnings.iter().any(|warning| {
                 matches!(
                     warning,
                     ReadWarning::SourceUnavailable { .. } | ReadWarning::ObjectUnavailable(_)
@@ -207,34 +225,30 @@ impl RiftMcp {
                 return Ok(Some(SearchUnavailable::Unavailable {
                     reason: SymbolUnavailableReason::InsufficientCoverage,
                     view: None,
-                    warnings: page.warnings,
+                    warnings: warnings.clone(),
                 }));
             }
             // A producer bound on the contribution page leaves the kinds it returned standing.
-            if page
-                .warnings
+            if warnings
                 .iter()
                 .any(|warning| matches!(warning, ReadWarning::ResultsTruncated { .. }))
             {
                 result.partial = true;
                 record_contribution_cut("results_max");
             }
-            let Ok(encoded) = crate::proxy::encode_bounded(&page, remaining_bytes) else {
+            let sources = crate::global::selected_sources(&client, &selected).await?;
+            let Ok(encoded) = crate::proxy::encode_bounded(&sources, remaining_bytes) else {
                 result.cut("literal_bytes_max");
                 return Ok(None);
             };
             remaining_bytes -= encoded.len();
-            result.kinds.extend(
-                page.declarations
-                    .into_iter()
-                    .flat_map(|declaration| declaration.syntax),
-            );
-            for warning in page.warnings {
-                if !result.warnings.contains(&warning) {
-                    result.warnings.push(warning);
+            result.sources.extend(sources);
+            for warning in warnings {
+                if !result.warnings.contains(warning) {
+                    result.warnings.push(warning.clone());
                 }
             }
-            if request.page >= page.pagination.pages {
+            if request.page >= pagination.pages {
                 return Ok(None);
             }
             request.page += 1;

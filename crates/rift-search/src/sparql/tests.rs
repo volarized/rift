@@ -1381,3 +1381,84 @@ fn history_projection_preserves_commit_and_release_events() {
         vec![vec![COMMIT]]
     );
 }
+
+/// A source read for `lamp` at bytes 4..8 of a file: the declaration's item element and one
+/// nested element, numbered in the file's pre-order.
+fn lamp_read(text: &str) -> rift_protocol::source_bytes::SourceRead {
+    let element = |index: u64, parent: Option<u64>, kind: &str, start: u64, end: u64| {
+        serde_json::json!({
+            "unit": "rift://source?namespace=local&path=lib.rs",
+            "contribution": "rift://source?namespace=local&path=lib.rs#4-8",
+            "index": index, "parent": parent, "kind": kind, "language": "rust",
+            "range": {"start": start, "end": end},
+        })
+    };
+    serde_json::from_value(serde_json::json!({
+        "contents": [{
+            "uri": "rift://source?namespace=local&path=lib.rs#4-8",
+            "mimeType": "text/plain",
+            "text": text,
+        }],
+        "syntax": [
+            element(12, None, "function_item", 4, 8),
+            element(15, Some(12), "identifier", 5, 7),
+        ],
+    }))
+    .expect("source read fixture")
+}
+
+#[test]
+fn contribution_syntax_renumbers_parents_from_the_item_and_slices_read_bytes()
+-> Result<(), RiftError> {
+    let lamp = symbol(MAIN);
+    let unit = SourceUnitId::project("lib.rs");
+    let span = TextRange { start: 4, end: 8 };
+    let location = SyntaxLocation {
+        unit: &unit,
+        range: &span,
+    };
+    let mut builder = GraphDataset::builder(GraphLimits::default());
+    builder.insert_contribution_syntax(
+        &lamp,
+        &revision(TREE),
+        location,
+        &lamp_read("lamp"),
+        true,
+    )?;
+    let dataset = builder.build();
+    assert_eq!(
+        rows(
+            &dataset,
+            "SELECT ?index ?kind ?parent ?source { ?n a :SyntaxElement ; :index ?index ; :kind ?kind ; :source ?source OPTIONAL { ?n :parent/:index ?parent } } ORDER BY ?index"
+        ),
+        vec![
+            vec!["0", "function_item", "unbound", "lamp"],
+            vec!["1", "identifier", "0", "am"],
+        ]
+    );
+
+    for (text, nested) in [("灯a", 2_usize), ("lam", 2), ("lamp", 1)] {
+        let mut read = lamp_read(text);
+        if let Some(syntax) = read.syntax.as_mut() {
+            syntax.truncate(nested);
+            if nested == 1 {
+                syntax.remove(0);
+            }
+        }
+        let refused = GraphDataset::builder(GraphLimits::default())
+            .insert_contribution_syntax(&lamp, &revision(TREE), location, &read, true)
+            .expect_err("bytes or item the read does not hold");
+        assert_eq!(
+            refused.slug(),
+            errors::server::search_coverage_unavailable::SLUG
+        );
+    }
+    let mut unparsed = lamp_read("lamp");
+    unparsed.syntax = None;
+    assert!(
+        GraphDataset::builder(GraphLimits::default())
+            .insert_contribution_syntax(&lamp, &revision(TREE), location, &unparsed, false)
+            .is_err()
+    );
+    Ok(())
+}
