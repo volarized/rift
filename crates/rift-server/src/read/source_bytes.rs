@@ -46,10 +46,7 @@ impl ReadService {
             });
         let syntax = if request.include.contains(&SourceInclude::Syntax)
             && self.index.root() == policy.source_root()
-            && self
-                .index
-                .file(&path)
-                .is_some_and(|held| held.source().as_bytes() == source.whole_bytes())
+            && self.index.holds_source(&path, source.identity())
         {
             self.source_syntax(&path, &file, &range)?
         } else {
@@ -188,6 +185,15 @@ mod tests {
             "[package]\nname='probe'\nversion='1.0.0'\n",
         )?;
         std::fs::write(root.path().join("lib.rs"), text)?;
+        // Git stages each file under a modification time older than its index, so the
+        // publication names the staged blob rather than a racy stat.
+        let settled = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        for file in ["Cargo.toml", "lib.rs"] {
+            std::fs::File::options()
+                .write(true)
+                .open(root.path().join(file))?
+                .set_modified(settled)?;
+        }
         rift_history::fixture::commit_all(root.path(), "source bytes");
         let reads = ReadService::build_with_languages(
             root.path(),
@@ -289,6 +295,32 @@ mod tests {
                 "{uri}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_bytes_reuse_syntax_only_under_the_stat_the_publication_read() -> TestResult {
+        let (root, reads, _) = fixture()?;
+        let policy = reads.source_policy().expect("source policy");
+        let cache = rift_index::WorkspaceContentCache::default();
+        let mut saved = ReadSourceParams::bytes(SourceAddress::parse(
+            "rift://source?namespace=local&path=lib.rs",
+        )?);
+        saved.include.insert(SourceInclude::Syntax);
+        let ReadSourceResult::Read(held) = reads.read_source(&saved, policy, &cache)? else {
+            panic!("saved bytes")
+        };
+        assert!(
+            held.syntax.is_some(),
+            "the publication read these saved bytes"
+        );
+        // The same bytes under a new stat record are not proven to be the bytes it read.
+        std::fs::write(root.path().join("lib.rs"), TEXT)?;
+        let ReadSourceResult::Read(rewritten) = reads.read_source(&saved, policy, &cache)? else {
+            panic!("rewritten bytes")
+        };
+        assert_eq!(rewritten.contents, held.contents);
+        assert!(rewritten.syntax.is_none());
         Ok(())
     }
 

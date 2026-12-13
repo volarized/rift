@@ -5338,6 +5338,23 @@ impl WorkspaceIndex {
             .or_else(|| self.left_out.get(path).map(|state| state.content))
     }
 
+    /// Whether this publication read `path` from the bytes `identity` names, without reading
+    /// them: the same Git blob, or a working-tree read that observed the same stat record.
+    #[must_use]
+    pub fn holds_source(&self, path: &ProjectPath, identity: &FileIdentity) -> bool {
+        let Some(file) = self.text_files.get(path) else {
+            return false;
+        };
+        let read = file.read_record();
+        match identity {
+            FileIdentity::Blob { .. } => read.map_or_else(
+                || file.digest() == identity.digest(),
+                |read| read.identity == *identity,
+            ),
+            FileIdentity::Stat(stat) => read.is_some_and(|read| read.stat == *stat),
+        }
+    }
+
     /// Returns the captured bytes and executable state identity of a path.
     #[must_use]
     pub fn file_state_digest(&self, path: &ProjectPath) -> Option<FileDigest> {
