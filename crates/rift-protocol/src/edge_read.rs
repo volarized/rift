@@ -1,10 +1,9 @@
-//! Complete adjacency acquired through the existing global search operation.
+//! Internal graph records and advertised occurrence read bounds.
 
 use crate::read::{
-    Edge, EdgeKind, PackageIdentity, RuntimeIdentity, SourceUnitId, SourceUnitSpan, Symbol,
-    SymbolFqdn, TraversalDirection,
+    Edge, EdgeKind, SourceUnitId, SourceUnitSpan, Symbol, SymbolFqdn, TraversalDirection,
 };
-use crate::symbol_read::{CapturedView, CapturedViewId, SymbolContribution, SymbolFqdns};
+use crate::symbol_read::SymbolContribution;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -283,20 +282,6 @@ pub struct EdgeOccurrence {
     pub occurrence: QueryOccurrence,
 }
 
-/// One `in` or `out` adjacency selection, without ranking or path projection.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeSelection {
-    /// One established subject or a list of distinct subjects whose complete adjacency is
-    /// required. The answer holds one group per subject, in request order.
-    pub fqdn: SymbolFqdns,
-    /// Direction relative to each selected subject.
-    pub direction: TraversalDirection,
-    /// Portable edge kinds. Empty selects every available kind.
-    #[schemars(extend("uniqueItems" = true))]
-    pub kinds: Vec<EdgeKind>,
-}
-
 /// The optional projections of read records. An omitted member is `false`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -389,91 +374,6 @@ pub struct QuerySource {
     /// Exact UTF-8 text of the selected source unit, absent when unavailable or unrequested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-}
-
-/// The raw edge request `/v1/edges` answers.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[schemars(extend("anyOf" = [{"required": ["packages"]}, {"required": ["runtimes"]}, {"required": ["view"]}]))]
-pub struct EdgeSearchRequest {
-    /// Subjects, direction and kinds selected for this adjacency batch.
-    pub edges: EdgeSelection,
-    /// Exact eligible package domain. Required unless `view` retains that domain.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(min = 1, max = 20000))]
-    pub packages: Vec<PackageIdentity>,
-    /// Exact eligible runtime domain, retaining compiler or runtime versions.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(min = 1, max = 20000))]
-    pub runtimes: Vec<RuntimeIdentity>,
-    /// Requested exact projections; source bytes use the same selected publication.
-    #[serde(default, skip_serializing_if = "EdgeInclude::is_empty")]
-    pub include: EdgeInclude,
-    /// Original serving context. Continuation never selects latest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub view: Option<CapturedViewId>,
-}
-
-/// Merged edge records for one requested subject on this page.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeGroup {
-    /// Requested canonical subject, including when its adjacency is empty.
-    pub seed: SymbolFqdn,
-    /// Merged records, preserving distinct kinds and physical occurrences. Producer rows of the same edge consume one slot.
-    pub edges: Vec<EdgeRecord>,
-    /// Physical usages, including recursive and file-level locations without a caller symbol.
-    /// Page limits count distinct merged edges and physical usages across their record identities.
-    /// Multiple projections of one original record consume one slot; independent records
-    /// consume separate slots even when their payloads or locations are equal.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub occurrences: Vec<EdgeOccurrence>,
-    /// Provider exhausted this subject's adjacency and established complete coverage.
-    /// A page with `edge_coverage_missing` can carry retained witnesses with `complete: false`.
-    pub complete: bool,
-}
-
-/// One raw edge page from an immutable selected publication.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeSearchPage {
-    /// One authoritative group for every requested subject, in request order.
-    #[schemars(length(min = 1))]
-    pub groups: Vec<EdgeGroup>,
-    /// Exact symbols reached by this page. Identical captured records may repeat across pages;
-    /// conflicting records are refused.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub symbols: Vec<QuerySymbol>,
-    /// Physical source catalog and requested bytes for reached declarations and occurrences.
-    /// Identical captured records may repeat across pages; conflicting records are refused.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sources: Vec<QuerySource>,
-    /// Existing warnings retained without treating missing facts as complete empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 32))]
-    pub warnings: Vec<crate::read::ReadWarning>,
-    /// Analyzer revision shared by every page and exact read.
-    #[schemars(length(min = 1, max = 128))]
-    pub analyzer_revision: String,
-    /// Corpus revision shared by every page and exact read.
-    #[schemars(length(min = 1, max = 128))]
-    pub corpus_revision: String,
-    /// Original serving context and expiry, including an empty adjacency.
-    pub view: CapturedView,
-}
-
-/// A raw page or the existing typed unavailable outcome.
-/// An unsupported operation uses the declared `503 application/problem+json` response
-/// with the registered `rift.server.read_unsupported` value in `code`. Missing required
-/// facts use the typed unavailable outcome, including `no_results_found`.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum EdgeSearchResult {
-    /// Bounded records from the selected domain. Incomplete coverage is explicit in the
-    /// affected groups and requires a coverage warning and at least one witnessed record.
-    Page(EdgeSearchPage),
-    /// Required edge facts cannot be established.
-    Unavailable(crate::search_read::SearchUnavailable),
 }
 
 #[cfg(test)]

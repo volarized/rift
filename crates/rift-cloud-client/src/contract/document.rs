@@ -388,79 +388,21 @@ fn search() -> Value {
 
 fn edges() -> Value {
     json!({
-        "summary": "Read the edges of package symbols.",
-        "description": "Returns one complete page of the raw edges of the selected seed symbols in the selected exact package versions, in one direction and of the selected kinds. The caller pins a later read to the same view with the returned `view`.",
-        "parameters": [
-            { "$ref": "#/components/parameters/Page" },
-            { "$ref": "#/components/parameters/MaxResults" },
-        ],
-        "requestBody": {
-            "description": "Exact edge request.",
-            "required": true,
-            "content": {
-                "application/json": {
-                    "schema": { "$ref": "#/components/schemas/EdgeSearchRequest" },
-                    "examples": {
-                        "edges": {
-                            "summary": "Exact edge request",
-                            "value": {
-                                "edges": {
-                                    "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
-                                    "direction": "out",
-                                    "kinds": ["contains"],
-                                },
-                                "packages": [
-                                    {
-                                        "manager": "pypi",
-                                        "name": "idna",
-                                        "version": "3.12",
-                                        "registry": "pypi.org",
-                                    },
-                                ],
-                            },
-                        },
-                    },
-                },
-            },
-        },
-        "responses": {
-            "200": {
-                "description": "One complete edge page.",
-                "content": {
-                    "application/json": {
-                        "schema": { "$ref": "#/components/schemas/EdgeSearchPage" },
-                        "examples": {
-                            "edges": edges_200(),
-                        },
-                    },
-                },
-            },
-            "503": {
-                "description": "The service is temporarily unavailable.",
-                "content": {
-                    "application/problem+json": {
-                        "schema": { "$ref": "#/components/schemas/ProblemDetails" },
-                    },
-                    "application/json": {
-                        "schema": { "$ref": "#/components/schemas/SearchUnavailable" },
-                        "examples": {
-                            "no_results_found": {
-                                "summary": "No answer for the selected publication",
-                                "value": {
-                                    "outcome": "unavailable",
-                                    "reason": "no_results_found",
-                                },
-                            },
-                        },
-                    },
-                },
-                "headers": {
-                    "Retry-After": {
-                        "schema": { "$ref": "#/components/schemas/RetryAfter" },
-                    },
-                },
-            },
-        },
+        "summary": "Read candidate edge occurrences.",
+        "description": "Selects candidate contributions and resolver bindings before grouping and paging. The result uses the same occurrence records as MCP edges. Importer-selected owners and releases travel in context.",
+        "requestBody": {"required":true,"content":{"application/json":{
+            "schema":{"$ref":"#/components/schemas/EdgesParams"},
+            "examples":{"edges":{"value":{"fqdn":"rift://symbol/rust/demo#entry","direction":"out","context":{"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]}}}}
+        }}},
+        "responses":{
+            "200":{"description":"Candidate occurrences or typed unavailable entries.","content":{"application/json":{
+                "schema":{"$ref":"#/components/schemas/EdgesResult"},"examples":{"edges":edges_200(),"unavailable":{"value":{
+                    "revision":"rift://revision/cargo/demo@1.0.0","analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1",
+                    "symbols":[{"fqdn":"rift://symbol/rust/demo#entry","outcome":"unavailable","reason":"no_results_found"}]
+                }}}
+            }}},
+            "503":{"description":"The service is temporarily unavailable.","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/ProblemDetails"}}}}
+        }
     })
 }
 
@@ -1300,225 +1242,16 @@ fn search_200_documentation() -> Value {
     })
 }
 
-fn edges_200_value_symbols_1() -> Value {
-    json!({
-        "symbol": {
-            "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
-            "registry": "pypi.org",
-            "language": "python",
-            "name": "Codec",
-            "kind": "class",
-            "kinds": ["type"],
-            "origin": {
-                "location": "dependency",
-                "package": {
-                    "manager": "pypi",
-                    "registry": "pypi.org",
-                    "name": "idna",
-                    "version": "3.12",
-                },
-                "source_kind": "authored",
-            },
-        },
-        "declarations": [
-            {
-                "origin": {
-                    "location": "dependency",
-                    "package": {
-                        "manager": "pypi",
-                        "registry": "pypi.org",
-                        "name": "idna",
-                        "version": "3.12",
-                    },
-                    "source_kind": "authored",
-                },
-                "unit": "rift://source/pypi/idna/~/idna/codec.py",
-                "range": {
-                    "start": 188,
-                    "end": 764,
-                },
-                "line": 10,
-                "signature_indices": [],
-                "type_indices": [],
-                "documentation_indices": [],
-            },
-        ],
-    })
-}
-
-fn edges_200_value_symbols_2() -> Value {
-    json!({
-        "symbol": {
-            "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/decode",
-            "registry": "pypi.org",
-            "language": "python",
-            "name": "decode",
-            "kind": "function",
-            "kinds": ["value", "callable"],
-            "origin": {
-                "location": "dependency",
-                "package": {
-                    "manager": "pypi",
-                    "registry": "pypi.org",
-                    "name": "idna",
-                    "version": "3.12",
-                },
-                "source_kind": "authored",
-            },
-            "container": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
-            "signatures": [
-                {
-                    "display": "def decode(self, data: bytes, errors: str = \"strict\") -> Tuple[str, int]:",
-                    "language": "python",
-                },
-            ],
-        },
-        "declarations": [
-            {
-                "origin": {
-                    "location": "dependency",
-                    "package": {
-                        "manager": "pypi",
-                        "registry": "pypi.org",
-                        "name": "idna",
-                        "version": "3.12",
-                    },
-                    "source_kind": "authored",
-                },
-                "unit": "rift://source/pypi/idna/~/idna/codec.py",
-                "range": {
-                    "start": 495,
-                    "end": 764,
-                },
-                "line": 20,
-                "signature_indices": [0],
-                "type_indices": [],
-                "documentation_indices": [],
-            },
-        ],
-    })
-}
-
-fn edges_200_value_symbols_3() -> Value {
-    json!({
-        "symbol": {
-            "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
-            "registry": "pypi.org",
-            "language": "python",
-            "name": "encode",
-            "kind": "function",
-            "kinds": ["value", "callable"],
-            "origin": {
-                "location": "dependency",
-                "package": {
-                    "manager": "pypi",
-                    "registry": "pypi.org",
-                    "name": "idna",
-                    "version": "3.12",
-                },
-                "source_kind": "authored",
-            },
-            "container": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
-            "signatures": [
-                {
-                    "display": "def encode(self, data: str, errors: str = \"strict\") -> Tuple[bytes, int]:",
-                    "language": "python",
-                },
-            ],
-        },
-        "declarations": [
-            {
-                "origin": {
-                    "location": "dependency",
-                    "package": {
-                        "manager": "pypi",
-                        "registry": "pypi.org",
-                        "name": "idna",
-                        "version": "3.12",
-                    },
-                    "source_kind": "authored",
-                },
-                "unit": "rift://source/pypi/idna/~/idna/codec.py",
-                "range": {
-                    "start": 219,
-                    "end": 489,
-                },
-                "line": 11,
-                "signature_indices": [0],
-                "type_indices": [],
-                "documentation_indices": [],
-            },
-        ],
-    })
-}
-
-fn edges_200_value_symbols() -> Value {
-    json!([
-        edges_200_value_symbols_1(),
-        edges_200_value_symbols_2(),
-        edges_200_value_symbols_3(),
-    ])
-}
-
-fn edges_200_value() -> Value {
-    json!({
-        "groups": [
-            {
-                "seed": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
-                "edges": [
-                    {
-                        "id": "158b56c8",
-                        "edge": {
-                            "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
-                            "kind": "contains",
-                            "kinds": ["contains"],
-                            "to": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/decode",
-                            "derivation": "resolution",
-                            "producer": {
-                                "name": "canonical-containment",
-                                "revision": "1",
-                            },
-                        },
-                    },
-                    {
-                        "id": "31fe0ffe",
-                        "edge": {
-                            "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
-                            "kind": "contains",
-                            "kinds": ["contains"],
-                            "to": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
-                            "derivation": "resolution",
-                            "producer": {
-                                "name": "canonical-containment",
-                                "revision": "1",
-                            },
-                        },
-                    },
-                ],
-                "complete": true,
-            },
-        ],
-        "symbols": edges_200_value_symbols(),
-        "sources": [
-            {
-                "unit": "rift://source/pypi/idna/~/idna/codec.py",
-                "digest": "33648658dedcb3fe81df6426293c9337ac50199798420436c225f7fc347a9681",
-            },
-        ],
-        "analyzer_revision": "8f3371e3",
-        "corpus_revision": "9ed97ad7",
-        "view": {
-            "id": "eyJ2ZXJzaW9uIjo0LCJzbG90Ijo0MiwiZGVzY3JpcHRvcl9kaWdlc3QiOiI1OWMxOTFlZjJlNWNiYmFkNDQ2ZWMzODc3ZGVhYjg4ZGNkODU4MmVmZGI4ZWI4MDExMTVkYzFmN2ZiODA2MjEzIiwiY29sbGVjdGlvbl9jb250ZXh0IjoiZDJkODI0YjMyMDk1NzM0MzgzZTgwZmYyZjdmNGM3NDM2ZGJkYzQ0MWQzZGU5NmU0YzE3OWQyOWMyOTMzYmU5MiIsImV4cGlyZXNfYXQiOjE3OTQ5MTg5NzN9.zXcYE4XqU0zS0KCFfZXH4cWmq8hvIltc2uMea-5Pu8s",
-            "expires_at": "2026-11-17T12:36:13Z",
-        },
-    })
-}
-
 fn edges_200() -> Value {
-    json!({
-        "summary": "Edge page",
-        "value": edges_200_value(),
-    })
+    json!({"value":{
+        "analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1",
+        "revision":"rift://revision/cargo/demo@1.0.0",
+        "symbols":[{"fqdn":"rift://symbol/rust/demo#entry","candidates":[{
+            "sources":["rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-25"],
+            "edges":[{"from":"rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-25", "to":"rift://symbol/rust/demo#helper", "kind":"call","kinds":["calls"],
+            "entries":[{"range":{"start":10,"end":16},"derivation":"resolution"}]}]
+        }],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]
+    }})
 }
 
 fn symbols_200_exact() -> Value {

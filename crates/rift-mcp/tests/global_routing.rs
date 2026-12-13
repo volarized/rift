@@ -2554,10 +2554,10 @@ async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
         .filter_map(|request| request.body.as_ref())
         .collect::<Vec<_>>();
     assert_eq!(edges.len(), 1, "{requests:#?}");
-    assert_eq!(edges[0]["edges"]["fqdn"], json!(id));
-    assert_eq!(edges[0]["edges"]["direction"], "out");
+    assert_eq!(edges[0]["fqdn"], request["fqdn"][0]);
+    assert_eq!(edges[0]["direction"], "out");
     assert_eq!(
-        edges[0]["packages"],
+        edges[0]["context"]["packages"],
         json!([{"manager":"cargo", "registry":"crates.io", "name":"demo", "version":"1.0.0"}])
     );
     let symbols = requests
@@ -2764,7 +2764,7 @@ async fn a_package_list_reads_each_release_with_one_request() -> TestResult {
         .filter_map(|request| request.body.as_ref())
         .collect::<Vec<_>>();
     assert_eq!(edges.len(), 1, "{requests:#?}");
-    assert_eq!(edges[0]["edges"]["fqdn"], json!(ids));
+    assert_eq!(edges[0]["fqdn"], request["fqdn"]);
     client.cancel().await?;
     server_task.await?;
     Ok(())
@@ -2830,14 +2830,15 @@ async fn source_selected_package_edges_keep_release_candidates_and_occurrences()
         assert_eq!(
             edges
                 .iter()
-                .filter(|body| body["edges"]["fqdn"] == json!(id))
+                .filter(|body| body["fqdn"]
+                    == workspace_client::symbol_request(id).expect("public address")["fqdn"])
                 .count(),
             1
         );
     }
     for body in edges {
         assert_eq!(
-            body["packages"],
+            body["context"]["packages"],
             json!([{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}])
         );
     }

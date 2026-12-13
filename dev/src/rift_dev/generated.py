@@ -39,13 +39,6 @@ def generate(check: bool) -> None:
 def write_client(destination: Path) -> None:
     """Generates the global API client's Rust types into `destination`."""
     document = json.loads((REPOSITORY / OPENAPI).read_text(encoding="utf-8"))
-    request = document["components"]["schemas"]["EdgeSearchRequest"]
-    if request.get("type") != "object" or "properties" not in request:
-        fail("edge request must retain its shared object schema")
-    # oas3-gen 0.28 treats this object-presence condition as enum<Value>, then
-    # emits a struct constructor for it. Rust owns the fields and admission;
-    # the published contract retains its complete condition unchanged.
-    request.pop("anyOf", None)
     address = document["components"]["schemas"]["SourceAddress"]
     if address.get("type") != "string" or "oneOf" not in address:
         fail("source address must retain its shared string schema")

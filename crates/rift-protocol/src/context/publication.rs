@@ -73,6 +73,18 @@ impl PublicationEvidence {
         })
     }
 
+    /// Analyzer revision supplied by the selected publication.
+    #[must_use]
+    pub fn analyzer_revision(&self) -> &str {
+        &self.analyzer_revision
+    }
+
+    /// Corpus revision covering the selected releases and resolver inputs.
+    #[must_use]
+    pub fn corpus_revision(&self) -> &str {
+        &self.corpus_revision
+    }
+
     /// Requires agreement with another operation's publication, including empty results.
     ///
     /// # Errors

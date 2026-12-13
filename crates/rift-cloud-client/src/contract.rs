@@ -332,9 +332,7 @@ fn validate_response_media(
             }
             continue;
         }
-        if matches!(endpoint, Endpoint::Search | Endpoint::Edges)
-            && *status == StatusCode::SERVICE_UNAVAILABLE
-        {
+        if matches!(endpoint, Endpoint::Search) && *status == StatusCode::SERVICE_UNAVAILABLE {
             if response.content.len() != 2
                 || !response.content.contains_key("application/json")
                 || !response.content.contains_key("application/problem+json")
@@ -412,25 +410,21 @@ fn validate_search_contract(document: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Pins `/v1/edges` to the raw edge request, its page, and the typed unavailable outcome.
+/// Pins `/v1/edges` to the shared candidate occurrence request and result.
 fn validate_edges_contract(document: &Value) -> Result<(), String> {
     let operation = &document["paths"]["/v1/edges"]["post"];
     for (schema, expected) in [
         (
             &operation["requestBody"]["content"]["application/json"]["schema"],
-            json!({"$ref": "#/components/schemas/EdgeSearchRequest"}),
+            json!({"$ref": "#/components/schemas/EdgesParams"}),
         ),
         (
             &operation["responses"]["200"]["content"]["application/json"]["schema"],
-            json!({"$ref": "#/components/schemas/EdgeSearchPage"}),
-        ),
-        (
-            &operation["responses"]["503"]["content"]["application/json"]["schema"],
-            json!({"$ref": "#/components/schemas/SearchUnavailable"}),
+            json!({"$ref": "#/components/schemas/EdgesResult"}),
         ),
     ] {
         if schema != &expected {
-            return Err("POST /v1/edges must declare raw edge reads".to_owned());
+            return Err("POST /v1/edges must declare candidate occurrence reads".to_owned());
         }
     }
     Ok(())
@@ -867,9 +861,10 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
 
     let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsParams>();
     let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsResult>();
-    let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeSearchRequest>();
-    let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeSearchPage>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_edges::EdgesParams>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_edges::EdgesResult>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeFeature>();
+    let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeInclude>();
     let _ = generator.subschema_for::<rift_protocol::search_read::SearchUnavailable>();
 
     // oas3 0.22 omits JSON Schema keywords used by shared models, including
@@ -897,7 +892,7 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     restrict_symbol_reasons(&mut schemas["SymbolUnavailableReason"]);
     let mut requests = vec![
         "SymbolsParams".to_owned(),
-        "EdgeSearchRequest".to_owned(),
+        "EdgesParams".to_owned(),
         "FlowsParams".to_owned(),
         "ReadSourceParams".to_owned(),
         "FindDeclarationsParams".to_owned(),
@@ -929,6 +924,7 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
         "SourceUnavailable",
         "FindDeclarationsResult",
         "SymbolsResult",
+        "EdgesResult",
     ] {
         add_source_publication_evidence(&mut schemas[name], &evidence);
     }

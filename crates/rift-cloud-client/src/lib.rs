@@ -63,7 +63,7 @@ pub use generated::{
     DocumentationContentIdentity, DocumentationFormat, DocumentationHit, DocumentationLicense,
     DocumentationSelectionReason, DocumentationSource, DocumentationSourceFormat,
     DocumentationSourceIdentity, DocumentationStage, DocumentationWarningKind,
-    EdgeInclude as PackageSearchRequestInclude, EdgeKind, EdgeSearchPage, ExactKind, Extensions,
+    EdgeInclude as PackageSearchRequestInclude, EdgeKind, ExactKind, Extensions,
     IdentifierMatchClass, Language, NamespaceStats, NotebookCellIdentity, NotebookCellKind,
     PackageAvailability, PackageContextEntry, PackageDocumentationHit,
     PackageDocumentationHitContributingField, PackageIdentity, PackagePatternDeclaration,

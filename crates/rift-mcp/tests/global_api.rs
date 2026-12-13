@@ -540,60 +540,26 @@ fn requested_ids(selection: &Value) -> Vec<Value> {
 /// One group per requested subject, each with one `contains` edge to `helper_beacon` that
 /// occurs in the subject's collected declaration.
 fn symbol_edges(request: &Value) -> Value {
-    let seeds = requested_ids(&request["edges"]["fqdn"]);
-    let target = collected_identity(SymbolFixture::Valid, "helper_beacon");
-    let symbol = |id: &Value, name: &str| {
-        json!({
-            "symbol": {"fqdn": id, "name": name, "language": "rust", "kind": "function", "registry": "crates.io",
-                       "origin": {"source_kind": "synthetic"}},
-            "declarations": []
-        })
-    };
-    let groups = seeds
-        .iter()
-        .enumerate()
-        .map(|(index, seed)| {
-            let mut edge = json!({"from": seed, "to": target,
-                "kind": "contains", "kinds": ["contains"], "derivation": "resolution"});
-            if request
-                .pointer("/include/providers")
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
-                edge["providers"] = json!(["static"]);
-            }
-            if let Some(name) = DECLARATIONS
-                .iter()
-                .find(|name| json!(collected_identity(SymbolFixture::Valid, name)) == *seed)
-            {
-                let hit = collected_hit(SymbolFixture::Valid, name, false);
-                edge["occurrence"] = json!({"unit": hit["unit"], "range": hit["range"]});
-            }
-            json!({"seed": seed, "complete": true, "edges": [{
-                "id": index.to_string().repeat(8), "edge": edge
-            }]})
-        })
-        .collect::<Vec<_>>();
-    let mut symbols = seeds
-        .iter()
-        .map(|seed| {
-            let name = seed
-                .as_str()
-                .and_then(|id| id.rsplit('#').next())
-                .unwrap_or_default();
-            symbol(seed, name)
-        })
-        .collect::<Vec<_>>();
-    if !seeds.contains(&json!(target)) {
-        symbols.push(symbol(&json!(target), "helper_beacon"));
-    }
-    json!({
-        "groups": groups,
-        "symbols": symbols,
-        "sources": [{"unit": COLLECTED_UNIT, "digest": "c".repeat(64)}],
-        "analyzer_revision": "analyzer-v1", "corpus_revision": "corpus-v1",
-        "view": {"id": "a".repeat(64), "expires_at": "2099-10-10T10:05:00Z"}
-    })
+    let target = "rift://symbol/rust/demo#helper_beacon";
+    let symbols=requested_ids(&request["fqdn"]).into_iter().map(|seed| {
+        let found=DECLARATIONS.iter().find(|name| json!(format!("rift://symbol/rust/demo#{name}")) == seed);
+        let candidates=found.map(|name| {
+            let hit=collected_hit(SymbolFixture::Valid,name,false);
+            let range:rift_protocol::read::TextRange=serde_json::from_value(hit["range"].clone()).expect("range");
+            let selected=syntax_fixture(SymbolFixture::Valid,&json!({"fqdn":collected_identity(SymbolFixture::Valid,name)})).expect("selected source");
+            let span=serde_json::from_value(selected["declarations"][0]["span"].clone()).expect("contribution");
+            let state=rift_protocol::revision::Revision::parse("rift://revision/cargo/demo@1.0.0").expect("revision");
+            let origin=serde_json::from_value(selected["origin"].clone()).expect("origin");
+            let at=rift_protocol::source_bytes::selected_source_address(&span,&state,Some(&origin)).expect("source").to_string();
+            let mut edge=json!({"from":at,"to":target,"kind":"contains","kinds":["contains"],"entries":[{"range":range,"derivation":"resolution"}]});
+            if request.pointer("/include/providers").and_then(Value::as_bool)==Some(true){edge["providers"]=json!(["static"]);}
+            vec![json!({"sources":[at],"edges":[edge]})]
+        }).unwrap_or_default();
+        let page=request["page"].as_u64().unwrap_or(1);let max=request["max_results"].as_u64().unwrap_or(10);
+        let pagination=rift_protocol::read::Pagination::new(page,max,candidates.len() as u64);
+        json!({"fqdn":seed,"candidates":candidates,"pagination":pagination})
+    }).collect::<Vec<_>>();
+    json!({"revision":"rift://revision/cargo/demo@1.0.0","symbols":symbols,"analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1"})
 }
 
 fn package_value((manager, name, version): (&str, &str, &str)) -> Value {

@@ -6,7 +6,6 @@ use rift_error::RiftError;
 use rift_protocol::{
     identity::{Registry, SymbolFqdn, SymbolNamespace},
     mcp_symbol::{SymbolsParams, SymbolsResult},
-    read::{SourceKind, SourceLocationKind, SymbolOrigin},
     revision::Revision,
     symbol_read::SymbolSourceInclude,
 };
@@ -184,36 +183,6 @@ pub(crate) fn validate_release_selector(
         return Err(invalid("revision"));
     }
     Ok(identity)
-}
-
-/// Whether `origin` names `owner` at the answered release `version`.
-pub(crate) fn valid_origin(
-    origin: &SymbolOrigin,
-    owner: &SymbolNamespace,
-    version: Option<&str>,
-) -> bool {
-    if origin.source_kind == SourceKind::Synthetic {
-        return false;
-    }
-    match owner {
-        SymbolNamespace::Package { .. } => {
-            origin.location == Some(SourceLocationKind::Dependency)
-                && origin.runtime.is_none()
-                && origin.package.as_ref().is_some_and(|package| {
-                    package.namespace().is_ok_and(|actual| &actual == owner)
-                        && version == Some(package.version.as_str())
-                })
-        }
-        SymbolNamespace::Runtime { .. } => {
-            origin.location == Some(SourceLocationKind::Stdlib)
-                && origin.package.is_none()
-                && origin.runtime.as_ref().is_some_and(|runtime| {
-                    runtime.namespace().is_ok_and(|actual| &actual == owner)
-                        && version == Some(runtime.version.as_str())
-                })
-        }
-        _ => false,
-    }
 }
 
 #[cfg(test)]

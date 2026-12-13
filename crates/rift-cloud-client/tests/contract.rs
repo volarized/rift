@@ -500,7 +500,7 @@ fn decode_examples(syntax_element: &Value, checked: &mut usize) -> TestResult {
     Ok(())
 }
 
-fn decode_generated_response_example(reference: &str, value: Value) -> TestResult<bool> {
+fn decode_generated_response_example(reference: &str, mut value: Value) -> TestResult<bool> {
     match reference {
         "#/components/schemas/Stats" => {
             serde_json::from_value::<Stats>(value)?;
@@ -527,9 +527,20 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
             )?;
             assert!(result.is_valid_for_request(&request));
         }
-        "#/components/schemas/EdgeSearchPage" => {
-            let page: rift_protocol::edge_read::EdgeSearchPage = serde_json::from_value(value)?;
-            assert!(page.groups.iter().all(|group| group.complete));
+        "#/components/schemas/EdgesResult" => {
+            value
+                .as_object_mut()
+                .ok_or("edge result")?
+                .remove("analyzer_revision");
+            value
+                .as_object_mut()
+                .ok_or("edge result")?
+                .remove("corpus_revision");
+            let result: rift_protocol::mcp_edges::EdgesResult = serde_json::from_value(value)?;
+            let request: rift_protocol::mcp_edges::EdgesParams = serde_json::from_value(
+                json!({"fqdn":"rift://symbol/rust/demo#entry","direction":"out"}),
+            )?;
+            assert!(result.is_valid_for_request(&request));
         }
         "#/components/schemas/FlowsResult" => {
             let result = serde_json::from_value::<rift_protocol::mcp_flows::FlowsResult>(value)?;
@@ -578,7 +589,7 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
             assert!(result.is_valid_for(&request));
         }
         "#/components/schemas/PackageSearchRequest"
-        | "#/components/schemas/EdgeSearchRequest"
+        | "#/components/schemas/EdgesParams"
         | "#/components/schemas/FlowsParams"
         | "#/components/schemas/PackagePatternRequest"
         | "#/components/schemas/SymbolsParams"
@@ -740,44 +751,20 @@ fn exact_symbol_contract_answers_each_outcome_in_the_list() -> TestResult {
 #[test]
 fn edges_validate_with_optional_provider_sets() -> TestResult {
     let document = contract();
-    let schema = json!({"$ref":"#/components/schemas/Edge", "components": document["components"]});
+    let schema =
+        json!({"$ref":"#/components/schemas/CandidateEdge","components":document["components"]});
     let validator = jsonschema::validator_for(&schema)?;
     for included in [false, true] {
-        let mut edge = json!({
-            "from":"rift://symbol/cargo/demo/~/rust/demo#caller",
-            "to":"rift://symbol/cargo/demo/~/rust/demo#callee",
-            "kind":"calls", "kinds":["calls"], "derivation":"resolution"
-        });
+        let mut edge = json!({"from":"rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-25","to":"rift://symbol/rust/demo#callee","kind":"calls","kinds":["calls"],"entries":[{"range":{"start":10,"end":16},"derivation":"resolution"}]});
         if included {
             edge["providers"] = json!(["engine", "lsp", "static"]);
         }
         assert!(validator.is_valid(&edge), "{edge}");
-        let page: rift_cloud_client::EdgeSearchPage = serde_json::from_value(json!({
-            "groups": [{"seed":edge["from"], "complete":true, "edges":[{"id":"a".repeat(8), "edge":edge}]}],
-            "analyzer_revision":"fixture", "corpus_revision":"fixture",
-            "view":{"id":"fixture.view", "expires_at":"2099-01-01T00:00:00Z"}
-        }))?;
-        assert_eq!(
-            serde_json::to_value(&page.groups[0].edges[0].edge)?.get("providers"),
-            included
-                .then(|| json!(["engine", "lsp", "static"]))
-                .as_ref()
-        );
+        let decoded: rift_protocol::mcp_edges::CandidateEdge =
+            serde_json::from_value(edge.clone())?;
+        assert_eq!(decoded.providers.len(), if included { 3 } else { 0 });
         edge["provider"] = json!("static");
-        assert!(
-            !validator.is_valid(&edge),
-            "singular provider leaves the wire"
-        );
-        edge.as_object_mut()
-            .ok_or("edge object")?
-            .remove("provider");
-        edge["providers"] = json!(["static", "static"]);
-        assert!(!validator.is_valid(&edge), "provider set is unique");
-        edge["providers"] = json!(["unknown"]);
-        assert!(
-            !validator.is_valid(&edge),
-            "provider set uses the declared analyses"
-        );
+        assert!(!validator.is_valid(&edge));
     }
     Ok(())
 }

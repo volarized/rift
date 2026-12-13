@@ -1625,7 +1625,7 @@ async fn operation_failure(
             .map(|read| read.value)
             .err(),
         Endpoint::Edges => client
-            .edge_page(&edges::request(), OPERATION_PAGE_LIMIT)
+            .edges_with_evidence(&edges::request())
             .await
             .err(),
         Endpoint::Flows => client
@@ -2856,40 +2856,7 @@ fn numbered_page(value: &mut serde_json::Value, query: Option<&str>, total: u64)
 }
 
 fn edge_response(pages: &[serde_json::Value]) -> Response {
-    let Some(mut answer) = pages.first().cloned() else {
-        return json_response(&serde_json::Value::Null, None);
-    };
-    for page in pages.iter().skip(1) {
-        for key in ["symbols", "sources"] {
-            for value in page[key].as_array().into_iter().flatten() {
-                let target = answer
-                    .as_object_mut()
-                    .expect("batch")
-                    .entry(key)
-                    .or_insert_with(|| serde_json::json!([]))
-                    .as_array_mut()
-                    .expect("catalog");
-                if !target.contains(value) {
-                    target.push(value.clone());
-                }
-            }
-        }
-        for (index, group) in page["groups"].as_array().into_iter().flatten().enumerate() {
-            for key in ["edges", "occurrences"] {
-                let values = group[key].as_array().cloned().unwrap_or_default();
-                answer["groups"][index]
-                    .as_object_mut()
-                    .expect("group")
-                    .entry(key)
-                    .or_insert_with(|| serde_json::json!([]))
-                    .as_array_mut()
-                    .expect("group records")
-                    .extend(values);
-            }
-            answer["groups"][index]["complete"] = group["complete"].clone();
-        }
-    }
-    json_response(&answer, None)
+    json_response(pages.first().unwrap_or(&serde_json::Value::Null), None)
 }
 
 fn candidate_page(mut value: serde_json::Value, request_body: &[u8]) -> serde_json::Value {

@@ -34,6 +34,12 @@ pub(crate) fn search(response: RawResponse) -> Result<Parsed<PackageSearchPage>,
     )
 }
 
+pub(crate) fn edges(
+    response: RawResponse,
+) -> Result<Published<rift_protocol::mcp_edges::EdgesResult>, RiftError> {
+    published_response(response, contract::Endpoint::Edges.operation_id())
+}
+
 pub(crate) fn symbols(
     response: RawResponse,
 ) -> Result<Published<rift_protocol::mcp_symbol::SymbolsResult>, RiftError> {
