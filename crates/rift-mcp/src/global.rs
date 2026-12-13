@@ -521,16 +521,11 @@ pub(crate) async fn callee_declarations(
     callees: &[PackageCallee],
     _served: &[WirePackageIdentity],
 ) -> Result<CalleeDeclarations, RiftError> {
-    let mut requests = u64::try_from(
-        declaration_requests(callees)
-            .len()
-            .saturating_add(callees.len()),
-    )
-    .unwrap_or(u64::MAX);
+    let mut requests = u64::try_from(declaration_requests(callees).len()).unwrap_or(u64::MAX);
     callee_declarations_bounded(client, callees, &mut requests).await
 }
 
-/// Names every position the accepted HTTP request budget can verify; other positions stay unnamed.
+/// Names every position the accepted HTTP request budget can ask; other positions stay unnamed.
 pub(crate) async fn callee_declarations_bounded(
     client: &GlobalClient,
     callees: &[PackageCallee],
@@ -538,7 +533,6 @@ pub(crate) async fn callee_declarations_bounded(
 ) -> Result<CalleeDeclarations, RiftError> {
     use rift_protocol::source_read::DeclarationPositionResult;
     let mut named = HashMap::new();
-    let mut verified = HashMap::new();
     for request in declaration_requests(callees) {
         if !claim_declaration_request(requests) {
             break;
@@ -569,9 +563,7 @@ pub(crate) async fn callee_declarations_bounded(
                 continue;
             };
             let id = SymbolFqdn::new(target.owner.clone(), &id.language(), &id.path())?;
-            if !captured_callee_source(client, callees, &position, &id, &mut verified, requests)
-                .await?
-            {
+            if !runtime_callee_selected(callees, &selected, &target) {
                 continue;
             }
             let key = CalleePosition {
@@ -647,72 +639,31 @@ fn released_source_lookup(
     })
 }
 
-/// Whether the declaration the global API named for a runtime callee carries the same bytes
-/// as the embedded stub the callee was found in. Callees without embedded stub bytes pass.
-async fn captured_callee_source(
-    client: &GlobalClient,
+/// Whether the declaration the global API named for a runtime callee lies in the runtime
+/// release and file the callee was found in. A runtime release and path identify immutable
+/// stub bytes, so the selected address decides membership; callees outside a runtime pass.
+fn runtime_callee_selected(
     callees: &[PackageCallee],
-    position: &rift_protocol::source_read::SourcePosition,
-    id: &SymbolFqdn,
-    verified: &mut HashMap<String, bool>,
-    requests: &mut u64,
-) -> Result<bool, RiftError> {
-    let Some(selected) = released_source_lookup(&position.unit) else {
-        return Ok(false);
-    };
+    selected: &ReleasedSourceLookup,
+    target: &ReleasedSourceLookup,
+) -> bool {
     for callee in callees {
-        let Some(held) = callee.captured_source() else {
-            continue;
-        };
         let Some((origin, release)) = callee_release(callee) else {
             continue;
         };
         let Ok(unit) = rift_core::SourceUnitId::for_origin(&origin, callee.path()) else {
             continue;
         };
-        let unit = unit.address();
-        if unit != selected.span.unit {
+        if unit.address() != selected.span.unit {
             continue;
         }
-        let parsed = rift_protocol::identity::SymbolFqdn::parse(id.as_str());
         let CalleePackage::Runtime(runtime) = callee.package() else {
-            return Ok(false);
+            return true;
         };
-        if selected.revision != release
-            || parsed.ok().is_none_or(|identity| {
-                runtime
-                    .namespace()
-                    .map_or(true, |owner| !identity.matches_namespace(&owner))
-            })
-        {
-            return Ok(false);
-        }
-        let verified_key = format!("{} {release}", id.as_str());
-        if let Some(matched) = verified.get(&verified_key) {
-            return Ok(*matched);
-        }
-        let uri = position.unit.with_range(rift_protocol::read::TextRange {
-            start: 0,
-            end: held.len() as u64,
-        })?;
-        let mut request = rift_protocol::source_bytes::ReadSourceParams::bytes(uri);
-        request
-            .include
-            .insert(rift_protocol::source_bytes::SourceInclude::Syntax);
-        if !claim_declaration_request(requests) {
-            return Ok(false);
-        }
-        let answer = client.read_source(&request).await?;
-        let matched = match answer {
-            rift_protocol::source_bytes::ReadSourceResult::Read(read) => {
-                captured_source_matches(&read, &request.uri, held)
-            }
-            rift_protocol::source_bytes::ReadSourceResult::Unavailable(_) => false,
-        };
-        verified.insert(verified_key, matched);
-        return Ok(matched);
+        return selected.revision == release
+            && runtime.namespace().is_ok_and(|owner| owner == target.owner);
     }
-    Ok(true)
+    true
 }
 
 fn claim_declaration_request(requests: &mut u64) -> bool {
@@ -721,40 +672,6 @@ fn claim_declaration_request(requests: &mut u64) -> bool {
     };
     *requests = remaining;
     true
-}
-
-/// Verifies exact runtime bytes and declaration metadata at the selected source address.
-fn captured_source_matches(
-    read: &rift_protocol::source_bytes::SourceRead,
-    uri: &rift_protocol::identity::SourceAddress,
-    held: &str,
-) -> bool {
-    let [
-        rift_protocol::source_bytes::SourceContent::Text {
-            uri: returned,
-            text,
-            ..
-        },
-    ] = read.contents.as_slice()
-    else {
-        return false;
-    };
-    if returned != uri || text != held {
-        return false;
-    }
-    let Some(syntax) = &read.syntax else {
-        return false;
-    };
-    let file = uri.without_range();
-    syntax.iter().any(|element| {
-        element
-            .kinds
-            .contains(&rift_protocol::read::SyntaxKind::Declaration)
-    }) && syntax.iter().all(|element| {
-        element.unit == file
-            && element.range.start <= element.range.end
-            && element.range.end <= held.len() as u64
-    })
 }
 
 /// The requests asking for `callees`' positions: one per position encoding, each within
@@ -1514,11 +1431,7 @@ impl GlobalRoute {
     pub(crate) fn discard_remote(&mut self, error: &RiftError) {
         self.client = None;
         self.remote_packages.clear();
-        if error.slug().as_str() == "rift.client.configuration_invalid"
-            && client_field(error, "field") == Some("feature")
-            && let Some(feature) = client_field(error, "violation")
-                .and_then(|value| value.strip_prefix("global API does not advertise feature: "))
-        {
+        if let Some(feature) = unadvertised_feature(error) {
             self.unadvertised_feature = Some(feature.to_owned());
             return;
         }
@@ -1827,6 +1740,17 @@ fn protocol_package_identity(package: WirePackageIdentity) -> PackageIdentity {
         name: package.name,
         version: package.version,
     }
+}
+
+/// The feature a global read was refused for because the global API does not advertise it.
+pub(crate) fn unadvertised_feature(error: &RiftError) -> Option<&str> {
+    if error.slug().as_str() != "rift.client.configuration_invalid"
+        || client_field(error, "field") != Some("feature")
+    {
+        return None;
+    }
+    client_field(error, "violation")
+        .and_then(|value| value.strip_prefix("global API does not advertise feature: "))
 }
 
 fn client_field<'a>(error: &'a RiftError, key: &str) -> Option<&'a str> {
@@ -3485,61 +3409,18 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod captured_runtime_tests {
-    use super::captured_source_matches;
-    use rift_protocol::identity::SourceAddress;
-    use rift_protocol::source_bytes::SourceRead;
-    use serde_json::json;
-
-    const UNIT: &str =
-        "rift://source?namespace=stdlib&runtime=cpython&revision=3.12.3&path=builtins.pyi";
-    const STUB: &str = "x = 1\ndef len(obj): ...\n";
-
-    fn answer(unit: &str) -> SourceRead {
-        serde_json::from_value(json!({
-            "contents":[{"uri":format!("{UNIT}#0-23"),"mimeType":"text/plain","text":STUB}],
-            "syntax":[
-                {"index":0,"unit":unit,"language":"python","kind":"function_definition","kinds":["declaration"],"range":{"start":6,"end":22}},
-                {"index":1,"parent":0,"unit":unit,"language":"python","kind":"identifier","range":{"start":10,"end":13}}
-            ]
-        })).expect("source answer")
-    }
-
-    #[test]
-    fn runtime_stub_sources_require_exact_bytes_and_unit() {
-        let uri = SourceAddress::parse(&format!("{UNIT}#0-23")).expect("runtime source");
-        let matching = answer(UNIT);
-        assert!(captured_source_matches(&matching, &uri, STUB));
-        assert!(!captured_source_matches(
-            &matching,
-            &uri,
-            "x = 1\ndef len(arg): ...\n"
-        ));
-        assert!(!captured_source_matches(&matching, &uri, "short"));
-        let other_unit =
-            answer("rift://source?namespace=stdlib&runtime=cpython&revision=3.12.3&path=other.pyi");
-        assert!(!captured_source_matches(&other_unit, &uri, STUB));
-        let shifted = SourceAddress::parse(&format!("{UNIT}#5-23")).expect("shifted range");
-        assert!(!captured_source_matches(&matching, &shifted, STUB));
-        let unnamed = SourceAddress::parse(
-            "rift://source?namespace=stdlib&runtime=cpython&revision=3.12.3&key=other",
-        )
-        .expect("fileless source");
-        assert!(!captured_source_matches(&matching, &unnamed, STUB));
-    }
-}
-
-/// One source read covering the selected contributions of one file and state.
+/// One source read of the contributions that share one file, state and byte range.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct SelectedSource {
     /// Contributions the read covers, at the answer's revision.
     pub(crate) spans: Vec<rift_protocol::read::SourceUnitSpan>,
-    /// Bytes and syntax of the covering range.
+    /// Bytes and syntax of the contributions' range.
     pub(crate) read: rift_protocol::source_bytes::SourceRead,
 }
 
-/// Reads the bytes and syntax of the selected bindings, one source read per file and state.
+/// Reads the bytes and syntax of the selected bindings, one source read per distinct range.
+/// Separate contributions of one file are read separately, so no read spans the bytes
+/// between them.
 pub(crate) async fn selected_sources(
     client: &GlobalClient,
     selected: &rift_protocol::symbol_read::ExactSymbolResult,
@@ -3564,7 +3445,7 @@ pub(crate) async fn selected_sources(
         .registry
         .clone()
         .map(rift_protocol::identity::ReleaseOrigin::from);
-    let mut files: std::collections::BTreeMap<
+    let mut ranges: std::collections::BTreeMap<
         String,
         (
             rift_protocol::identity::SourceAddress,
@@ -3574,24 +3455,15 @@ pub(crate) async fn selected_sources(
     for binding in declarations {
         let Some(span) = binding.span() else { continue };
         let uri = selected_source_address(&span, revision, origin.as_ref())?;
-        let (_, spans) = files
-            .entry(uri.without_range().to_string())
-            .or_insert_with(|| (uri.without_range(), Vec::new()));
-        spans.push(span);
+        ranges
+            .entry(uri.to_string())
+            .or_insert_with(|| (uri, Vec::new()))
+            .1
+            .push(span);
     }
-    let mut sources = Vec::with_capacity(files.len());
-    for (file, spans) in files.into_values() {
-        let Some(range) = spans
-            .iter()
-            .map(|span| span.range.clone())
-            .reduce(|covering, range| rift_protocol::read::TextRange {
-                start: covering.start.min(range.start),
-                end: covering.end.max(range.end),
-            })
-        else {
-            continue;
-        };
-        let mut request = ReadSourceParams::bytes(file.with_range(range)?);
+    let mut sources = Vec::with_capacity(ranges.len());
+    for (uri, spans) in ranges.into_values() {
+        let mut request = ReadSourceParams::bytes(uri);
         request.include.insert(SourceInclude::Syntax);
         let ReadSourceResult::Read(read) = client.read_source(&request).await? else {
             return errors::server::search_coverage_unavailable()
