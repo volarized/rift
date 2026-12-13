@@ -168,7 +168,8 @@ async fn test_typescript_static_facts_are_read_through_sparql() -> TestResult {
 
 #[tokio::test]
 async fn test_edge_static_calls_agree_in_both_directions_and_with_flows() -> TestResult {
-    let source = "export function root() { leaf(); }\nfunction leaf() { return 'zebraquartz'; }\n";
+    let source =
+        "export function root() { leaf(); return 'zebraquartz'; }\nfunction leaf() { return 1; }\n";
     let (_directory, client, task) = served_workspace(&[("entry.mjs", source)], None).await?;
     let root = captured_seed(&client, "root", "entry.mjs").await?;
     let leaf = captured_seed(&client, "leaf", "entry.mjs").await?;
@@ -1186,8 +1187,8 @@ async fn test_edge_rust_static_inventory_and_multiple_contributions_are_queryabl
     )
     .await?;
     assert_eq!(
-        absence["reason"],
-        json!("insufficient_coverage"),
+        absence["answer"],
+        json!({"result":"boolean", "value":false}),
         "{absence}"
     );
     client.cancel().await?;

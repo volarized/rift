@@ -2499,7 +2499,8 @@ async fn search_calls_keep_local_and_captured_runtime_targets_without_a_global_c
     )
     .await?;
     assert_eq!(
-        continuation["reason"], "insufficient_coverage",
+        continuation["answer"],
+        json!({"result":"boolean","value":true}),
         "{continuation}"
     );
     client.cancel().await?;

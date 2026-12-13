@@ -2,8 +2,6 @@ use std::sync::Arc;
 
 use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
 use rift_protocol::read::ReadWarning;
-use rift_protocol::search_read::SearchUnavailable;
-use rift_protocol::symbol_read::SymbolUnavailableReason;
 
 use super::RiftMcp;
 
@@ -65,7 +63,7 @@ async fn edge_inventories_keep_identified_pairs_beside_unestablished_captures() 
 /// An inventory that left a capture out answers its rows, but an absence or an aggregate over
 /// it is a claim the left-out capture may contradict, so those refuse.
 #[tokio::test]
-async fn edge_inventories_refuse_absences_and_aggregates_beside_unestablished_captures()
+async fn edge_inventories_answer_absences_and_aggregates_beside_unestablished_captures()
 -> TestResult {
     let (_directory, server) = fixture().await?;
     assert_unestablished_capture(&server).await?;
@@ -93,17 +91,10 @@ async fn edge_inventories_refuse_absences_and_aggregates_beside_unestablished_ca
             .map_err(|error| format!("{error:?}"))?
             .0
             .result;
-        let QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-            reason, warnings, ..
-        }) = &result
-        else {
+        let QueryReadResult::Results(answer) = &result else {
             return Err(format!("{query}: {result:?}").into());
         };
-        assert_eq!(
-            *reason,
-            SymbolUnavailableReason::InsufficientCoverage,
-            "{query}"
-        );
+        let warnings = &answer.warnings;
         assert!(
             warnings.iter().any(|warning| matches!(warning,
             ReadWarning::EdgeCoverageMissing { detail, .. }

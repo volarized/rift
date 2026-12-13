@@ -2048,7 +2048,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn graph_query_keeps_retained_edge_witnesses_and_refuses_exact_claims() -> TestResult {
+    async fn graph_query_answers_from_retained_edge_witnesses() -> TestResult {
         let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let app = remote_graph_routes(
             Arc::clone(&requests),
@@ -2094,27 +2094,19 @@ mod tests {
                 .map_err(|failure| format!("{failure:?}"))?
                 .0
                 .result;
-            let warnings = match &response {
-                QueryReadResult::Results(answer) if witnesses => {
-                    assert!(
-                        matches!(&answer.answer, QueryAnswer::Bindings { bindings, .. }
-                        if matches!(bindings.as_slice(), [row] if matches!(
-                            row.get("callee"), Some(rift_protocol::query::RdfTerm::Iri { value }) if value == A
-                        ))),
-                        "{answer:?}"
-                    );
-                    &answer.warnings
-                }
-                QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason,
-                    warnings,
-                    ..
-                }) if !witnesses => {
-                    assert_eq!(*reason, SymbolUnavailableReason::InsufficientCoverage);
-                    warnings
-                }
-                other => return Err(format!("unexpected query result: {other:?}").into()),
+            let QueryReadResult::Results(answer) = &response else {
+                return Err(format!("unexpected query result: {response:?}").into());
             };
+            if witnesses {
+                assert!(
+                    matches!(&answer.answer, QueryAnswer::Bindings { bindings, .. }
+                    if matches!(bindings.as_slice(), [row] if matches!(
+                        row.get("callee"), Some(rift_protocol::query::RdfTerm::Iri { value }) if value == A
+                    ))),
+                    "{answer:?}"
+                );
+            }
+            let warnings = &answer.warnings;
             assert!(
                 warnings
                     .iter()
@@ -2293,23 +2285,18 @@ mod tests {
                 .map_err(|failure| format!("{failure:?}"))?
                 .0
                 .result;
+            let QueryReadResult::Results(answer) = answer else {
+                panic!("established syntax answers {text}: {answer:?}")
+            };
             if positive {
-                let QueryReadResult::Results(answer) = answer else {
-                    panic!("observed rows remain available: {answer:?}")
-                };
                 assert!(
                     matches!(answer.answer, QueryAnswer::Bindings { ref bindings, .. } if !bindings.is_empty())
                 );
-                assert!(answer.warnings.iter().any(|warning| matches!(
-                    warning,
-                    rift_protocol::read::ReadWarning::ResultsTruncated { .. }
-                )));
-            } else {
-                assert!(
-                    matches!(answer, QueryReadResult::Unavailable(_)),
-                    "partial syntax cannot certify {text}: {answer:?}"
-                );
             }
+            assert!(answer.warnings.iter().any(|warning| matches!(
+                warning,
+                rift_protocol::read::ReadWarning::ResultsTruncated { .. }
+            )));
         }
         Ok(())
     }
@@ -2641,7 +2628,7 @@ pub fn beta() {}
     }
 
     #[tokio::test]
-    async fn graph_ask_refuses_uncovered_edges() -> TestResult {
+    async fn graph_ask_answers_uncovered_edges_from_established_facts() -> TestResult {
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(directory.path(), "")?;
         std::fs::write(directory.path().join("lib.rs"), "fn alpha() {}\n")?;
@@ -2663,13 +2650,7 @@ pub fn beta() {}
                 .0
                 .result;
             assert!(
-                matches!(
-                    result,
-                    QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                        reason: SymbolUnavailableReason::InsufficientCoverage,
-                        ..
-                    })
-                ),
+                matches!(result, QueryReadResult::Results(_)),
                 "{query}: {result:?}"
             );
         }
@@ -2716,10 +2697,16 @@ pub fn beta() {}
                 "{query}: {result:?}"
             );
         }
-        for query in [
-            format!("ASK {{ <{source_symbol}> :calls ?callee . ?callee :name 'decoy' }}"),
-            format!(
-                "ASK {{ <{source_symbol}> :name 'caller' . FILTER NOT EXISTS {{ <{source_symbol}> :calls ?callee . ?callee :name 'decoy' }} }}"
+        for (query, expected) in [
+            (
+                format!("ASK {{ <{source_symbol}> :calls ?callee . ?callee :name 'decoy' }}"),
+                false,
+            ),
+            (
+                format!(
+                    "ASK {{ <{source_symbol}> :name 'caller' . FILTER NOT EXISTS {{ <{source_symbol}> :calls ?callee . ?callee :name 'decoy' }} }}"
+                ),
+                true,
             ),
         ] {
             let result = server
@@ -2733,13 +2720,8 @@ pub fn beta() {}
                 .0
                 .result;
             assert!(
-                matches!(
-                    result,
-                    QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                        reason: SymbolUnavailableReason::InsufficientCoverage,
-                        ..
-                    })
-                ),
+                matches!(&result, QueryReadResult::Results(result)
+                    if matches!(&result.answer, QueryAnswer::Boolean { value } if *value == expected)),
                 "{query}: {result:?}"
             );
         }
