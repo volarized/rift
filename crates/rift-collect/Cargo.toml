@@ -20,6 +20,8 @@ lsp-types = { workspace = true, optional = true }
 rift-core.workspace = true
 rift-error = { workspace = true, optional = true }
 rift-lsp = { workspace = true, optional = true }
+rift-protocol.workspace = true
+rift-tracing.workspace = true
 rift-syntax = { workspace = true, optional = true }
 schemars.workspace = true
 serde.workspace = true
