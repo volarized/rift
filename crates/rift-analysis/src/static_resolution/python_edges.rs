@@ -24,8 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, PythonBuiltin, PythonKeyword, StaticBinding, StaticBindingKind, StaticCall,
-    StaticCallee, SyntaxSymbol,
+    ByteRange, PythonBuiltin, PythonExtension, PythonKeyword, StaticBinding, StaticBindingKind,
+    StaticCall, StaticCallee, SyntaxSymbol,
 };
 
 pub(super) use self::star_imports::Read;
@@ -93,9 +93,13 @@ impl EdgePythonModules {
                 .and_modify(|entry| {
                     if let Some(implementation) = entry.as_deref() {
                         // Physical path order visits a .py file before its adjacent .pyi.
-                        if path
-                            .strip_suffix(".pyi")
-                            .is_some_and(|stem| implementation.strip_suffix(".py") == Some(stem))
+                        if let (
+                            Some((stem, PythonExtension::Pyi)),
+                            Some((implementation_stem, PythonExtension::Py)),
+                        ) = (
+                            PythonExtension::split(path),
+                            PythonExtension::split(implementation),
+                        ) && stem == implementation_stem
                         {
                             stubs.insert(implementation.to_owned(), path.to_owned());
                             return;
@@ -227,10 +231,10 @@ impl<'source> Index<'source> {
             }
             _ => self.edge_python_name(file, call.callee_range, work)?,
         };
+        // A stub declaration gives type evidence alone; a call binds at runtime.
         self.python_callable_alias(target, work).filter(|target| {
-            std::path::Path::new(target.file.path.as_str())
-                .extension()
-                .is_none_or(|extension| extension != "pyi")
+            PythonExtension::split(target.file.path.as_str())
+                .is_none_or(|(_, extension)| !extension.is_stub())
         })
     }
 

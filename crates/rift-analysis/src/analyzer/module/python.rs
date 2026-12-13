@@ -194,10 +194,7 @@ pub(super) fn local_module(input: &ModulePlacementInput<'_>, path: &str) -> Opti
         &path[parent.len() + 1..]
     };
     let relative = relative.strip_prefix("src/").unwrap_or(relative);
-    let (module, extension) = relative.rsplit_once('.')?;
-    if !matches!(extension, "py" | "pyi") {
-        return None;
-    }
+    let (module, _) = rift_syntax::PythonExtension::split(relative)?;
     let mut parts = module.split('/').collect::<Vec<_>>();
     if parts
         .last()

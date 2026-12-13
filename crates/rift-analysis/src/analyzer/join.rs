@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProviderSymbolId;
 use rift_protocol::read::{ProjectPath, TextRange};
-use rift_syntax::{EcmaScriptExtension, SyntaxSymbol};
+use rift_syntax::{EcmaScriptExtension, PythonExtension, SyntaxSymbol};
 
 use super::AnalyzedFile;
 
@@ -175,7 +175,7 @@ struct StubPath<'path> {
 impl<'path> StubPath<'path> {
     /// The stub `path` is, when its suffix is one a stub carries.
     fn of(path: &'path str, position: usize) -> Option<Self> {
-        if let Some(stem) = path.strip_suffix(".pyi") {
+        if let Some((stem, PythonExtension::Pyi)) = PythonExtension::split(path) {
             return Some(Self {
                 position,
                 stem,
@@ -200,7 +200,7 @@ impl<'path> StubPath<'path> {
     fn candidate(&self, rank: usize, positions: &BTreeMap<&str, usize>) -> Option<usize> {
         let suffix = match self.candidates {
             ImplementationCandidates::EcmaScript(candidates) => candidates.get(rank)?.as_str(),
-            ImplementationCandidates::Python if rank == 0 => ".py",
+            ImplementationCandidates::Python if rank == 0 => PythonExtension::Py.as_str(),
             ImplementationCandidates::Python => return None,
         };
         positions
