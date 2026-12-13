@@ -3527,21 +3527,28 @@ mod captured_runtime_tests {
     }
 }
 
-/// Acquires syntax for selected bindings through one source read per file and state.
-pub(crate) async fn source_syntax_page(
+/// One source read covering the selected contributions of one file and state.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct SelectedSource {
+    /// Contributions the read covers, at the answer's revision.
+    pub(crate) spans: Vec<rift_protocol::read::SourceUnitSpan>,
+    /// Bytes and syntax of the covering range.
+    pub(crate) read: rift_protocol::source_bytes::SourceRead,
+}
+
+/// Reads the bytes and syntax of the selected bindings, one source read per file and state.
+pub(crate) async fn selected_sources(
     client: &GlobalClient,
     selected: &rift_protocol::symbol_read::ExactSymbolResult,
-) -> Result<rift_protocol::read::SymbolSyntaxPage, RiftError> {
+) -> Result<Vec<SelectedSource>, RiftError> {
     use rift_protocol::source_bytes::{
-        ReadSourceParams, ReadSourceResult, SourceContent, SourceInclude, selected_source_address,
+        ReadSourceParams, ReadSourceResult, SourceInclude, selected_source_address,
     };
     use rift_protocol::symbol_read::ExactSymbolResult;
     let ExactSymbolResult::Found {
         symbol,
         revision,
         declarations,
-        pagination,
-        warnings,
         ..
     } = selected
     else {
@@ -3550,12 +3557,6 @@ pub(crate) async fn source_syntax_page(
             .detail("symbol sources are unavailable")
             .fail();
     };
-    let id = symbol.fqdn.as_ref().ok_or_else(|| {
-        errors::server::read_unavailable()
-            .operation("sources")
-            .detail("the selected symbol has no identity")
-            .error()
-    })?;
     let origin = symbol
         .registry
         .clone()
@@ -3575,285 +3576,26 @@ pub(crate) async fn source_syntax_page(
             .or_insert_with(|| (uri.without_range(), Vec::new()));
         spans.push(span);
     }
-    let mut result = Vec::new();
-    let mut remaining = rift_protocol::read::SOURCE_READ_BYTES_MAX;
-    let warnings = warnings.clone();
-    for (file, spans) in files.values() {
-        let Some(first) = spans.first() else { continue };
-        let range = spans.iter().fold(first.range.clone(), |mut range, span| {
-            range.start = range.start.min(span.range.start);
-            range.end = range.end.max(span.range.end);
-            range
-        });
-        let mut request = ReadSourceParams::bytes(file.with_range(range.clone())?);
+    let mut sources = Vec::with_capacity(files.len());
+    for (file, spans) in files.into_values() {
+        let Some(range) = spans
+            .iter()
+            .map(|span| span.range.clone())
+            .reduce(|covering, range| rift_protocol::read::TextRange {
+                start: covering.start.min(range.start),
+                end: covering.end.max(range.end),
+            })
+        else {
+            continue;
+        };
+        let mut request = ReadSourceParams::bytes(file.with_range(range)?);
         request.include.insert(SourceInclude::Syntax);
         let ReadSourceResult::Read(read) = client.read_source(&request).await? else {
-            return Err(source_syntax_unavailable());
-        };
-        let [SourceContent::Text { text, .. }] = read.contents.as_slice() else {
-            return Err(source_syntax_unavailable());
-        };
-        let elements = read.syntax.as_ref().ok_or_else(source_syntax_unavailable)?;
-        for span in spans {
-            result.push(selected_source_syntax(
-                span,
-                elements,
-                &range,
-                text,
-                &mut remaining,
-            )?);
-        }
-    }
-
-    Ok(rift_protocol::read::SymbolSyntaxPage {
-        fqdn: id.clone(),
-        revision: revision.clone(),
-        declarations: result,
-        pagination: pagination.clone(),
-        origin,
-        warnings,
-    })
-}
-
-fn source_syntax_unavailable() -> RiftError {
-    errors::server::search_coverage_unavailable()
-        .operation("source syntax")
-        .error()
-}
-
-fn selected_source_syntax(
-    span: &rift_protocol::read::SourceUnitSpan,
-    elements: &[rift_protocol::source_bytes::SourceSyntaxElement],
-    range: &rift_protocol::read::TextRange,
-    text: &str,
-    remaining: &mut u64,
-) -> Result<rift_protocol::contributions_read::ContributionDeclaration, RiftError> {
-    let held = elements
-        .iter()
-        .filter(|element| {
-            element
-                .contribution
-                .as_ref()
-                .is_some_and(|source| source.range() == Some(&span.range))
-        })
-        .collect::<Vec<_>>();
-    let root = held
-        .first()
-        .filter(|root| root.range == span.range)
-        .ok_or_else(source_syntax_unavailable)?;
-    let mut syntax = Vec::new();
-    let mut indexes = std::collections::BTreeMap::new();
-    for (index, element) in held.iter().enumerate() {
-        let start = element
-            .range
-            .start
-            .checked_sub(range.start)
-            .and_then(|offset| usize::try_from(offset).ok());
-        let end = element
-            .range
-            .end
-            .checked_sub(range.start)
-            .and_then(|offset| usize::try_from(offset).ok());
-        let Some(source) = start.zip(end).and_then(|(start, end)| text.get(start..end)) else {
-            return Err(source_syntax_unavailable());
-        };
-        let Some(left) = remaining.checked_sub(source.len() as u64) else {
-            return errors::server::read_unavailable()
-                .operation("sources")
-                .detail("syntax exceeds the source byte bound")
+            return errors::server::search_coverage_unavailable()
+                .operation("source syntax")
                 .fail();
         };
-        *remaining = left;
-        let parent = element
-            .parent
-            .and_then(|parent| indexes.get(&parent).copied());
-        indexes.insert(element.index, index as u64);
-        syntax.push(rift_protocol::read::SyntaxElement {
-            contribution: Some(span.clone()),
-            index: index as u64,
-            unit: span.unit.clone(),
-            language: element.language.clone(),
-            kind: element.kind.clone(),
-            kinds: element.kinds.clone(),
-            range: element.range.clone(),
-            source: source.to_owned(),
-            regions: Vec::new(),
-            parent,
-            extensions: rift_protocol::read::Extensions::default(),
-        });
+        sources.push(SelectedSource { spans, read });
     }
-    let start = usize::try_from(span.range.start - range.start).map_err(|_| {
-        errors::server::read_unavailable()
-            .operation("sources")
-            .detail("source range exceeds platform bounds")
-            .error()
-    })?;
-    let end = usize::try_from(span.range.end - range.start).map_err(|_| {
-        errors::server::read_unavailable()
-            .operation("sources")
-            .detail("source range exceeds platform bounds")
-            .error()
-    })?;
-    let source = text.get(start..end).ok_or_else(|| {
-        errors::server::read_unavailable()
-            .operation("sources")
-            .detail("source bytes do not cover the selected binding")
-            .error()
-    })?;
-    Ok(rift_protocol::contributions_read::ContributionDeclaration {
-        span: span.clone(),
-        kind: root.kind.clone(),
-        source: rift_protocol::read::SourceExcerpt {
-            span: span.clone(),
-            text: source.to_owned(),
-        },
-        regions: Vec::new(),
-        syntax,
-    })
-}
-
-#[cfg(test)]
-mod source_syntax_tests {
-    use super::selected_source_syntax;
-    use rift_protocol::identity::SourceAddress;
-    use rift_protocol::read::{ExactKind, Language, SourceUnitId, SourceUnitSpan, TextRange};
-    use rift_protocol::source_bytes::SourceSyntaxElement;
-
-    #[test]
-    fn source_metadata_matches_local_placement_for_nested_and_equal_range_nodes()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
-        use rift_protocol::configuration::HistoryConfiguration;
-        use rift_protocol::dependencies::{DependenciesConfiguration, DependencyResolution};
-        use rift_protocol::source_bytes::{ReadSourceParams, ReadSourceResult, SourceInclude};
-        for (text, names) in [
-            (
-                "pub mod lamp { pub fn light() -> u8 { 1 + 2 } }\n",
-                vec!["lamp", "light"],
-            ),
-            ("pub fn beacon() {}", vec!["beacon"]),
-        ] {
-            let root = tempfile::tempdir()?;
-            std::fs::write(
-                root.path().join("Cargo.toml"),
-                "[package]\nname='probe'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
-            )?;
-            std::fs::write(root.path().join("lib.rs"), text)?;
-            let reads = rift_server::ReadService::build_with_languages(
-                root.path(),
-                rift_index::WorkspaceIndexLimits::default(),
-                &SourceVisibility::default(),
-                &TextFileInclusion::default(),
-                &LanguageFileSelections::default(),
-                HistoryConfiguration::default(),
-                DependenciesConfiguration {
-                    resolution: DependencyResolution::Static,
-                    ..DependenciesConfiguration::default()
-                },
-            )?;
-            let mut request = ReadSourceParams::bytes(SourceAddress::parse(
-                "rift://source?namespace=local&path=lib.rs",
-            )?);
-            request.include.insert(SourceInclude::Syntax);
-            let ReadSourceResult::Read(read) = reads.read_source(&request)? else {
-                panic!("source bytes")
-            };
-            let elements = read.syntax.expect("established syntax");
-            for name in names {
-                let selected = reads
-                    .lookup_symbol(&serde_json::from_value(serde_json::json!({"name":name}))?)?;
-                let id = selected
-                    .hits
-                    .iter()
-                    .find(|hit| hit.symbol.name == name)
-                    .and_then(|hit| hit.symbol.fqdn.clone())
-                    .ok_or("established fixture identity")?;
-                let local =
-                    reads.symbol_syntax(&rift_protocol::read::SymbolSyntaxParams::of(id))?;
-                for declaration in &local.declarations {
-                    let remote = selected_source_syntax(
-                        &declaration.span,
-                        &elements,
-                        &TextRange {
-                            start: 0,
-                            end: text.len() as u64,
-                        },
-                        text,
-                        &mut { rift_protocol::read::SOURCE_READ_BYTES_MAX },
-                    )?;
-                    assert_eq!(
-                        &remote, declaration,
-                        "same placement, indexes, parents and bytes for {name}"
-                    );
-                    if name == "lamp" {
-                        assert!(
-                            !remote
-                                .syntax
-                                .iter()
-                                .any(|element| element.kind.0 == "function_item")
-                        );
-                    }
-                }
-                if name == "beacon" {
-                    assert!(
-                        elements
-                            .iter()
-                            .enumerate()
-                            .any(|(index, left)| elements[index + 1..]
-                                .iter()
-                                .any(|right| left.range == right.range && left.kind != right.kind)),
-                        "fixture exercises equal-range grammar nodes"
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn selected_syntax_reindexes_parents_and_counts_exact_source_bytes() {
-        let span = SourceUnitSpan {
-            unit: SourceUnitId::project("lib.rs"),
-            range: TextRange { start: 4, end: 8 },
-        };
-        let file = SourceAddress::parse("rift://source?namespace=local&path=lib.rs")
-            .expect("source address");
-        let root = SourceSyntaxElement {
-            contribution: Some(file.with_range(span.range.clone()).expect("contribution")),
-            unit: file,
-            range: span.range.clone(),
-            language: Language {
-                name: "rust".to_owned(),
-                dialect: None,
-            },
-            kind: ExactKind("function_item".to_owned()),
-            kinds: Vec::new(),
-            index: 12,
-            parent: None,
-        };
-        let mut child = root.clone();
-        child.range = TextRange { start: 5, end: 7 };
-        child.kind = ExactKind("identifier".to_owned());
-        child.index = 15;
-        child.parent = Some(12);
-        let elements = [root, child];
-        let mut remaining = 6;
-        let selected =
-            selected_source_syntax(&span, &elements, &span.range, "lamp", &mut remaining)
-                .expect("syntax from selected bytes");
-        assert_eq!(remaining, 0);
-        assert_eq!(selected.span, span);
-        assert_eq!(selected.source.text, "lamp");
-        assert_eq!(selected.syntax.len(), 2);
-        assert_eq!(selected.syntax[0].index, 0);
-        assert_eq!(selected.syntax[1].index, 1);
-        assert_eq!(selected.syntax[1].parent, Some(0));
-        assert_eq!(selected.syntax[1].source, "am");
-        assert!(selected_source_syntax(&span, &elements, &span.range, "lamp", &mut 5).is_err());
-        assert!(selected_source_syntax(&span, &elements, &span.range, "灯a", &mut 6).is_err());
-        assert!(
-            selected_source_syntax(&span, &elements[1..], &span.range, "lamp", &mut 6).is_err()
-        );
-        assert!(selected_source_syntax(&span, &elements, &span.range, "lam", &mut 6).is_err());
-    }
+    Ok(sources)
 }

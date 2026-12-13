@@ -394,11 +394,12 @@ impl LocalSymbolViewInput {
         Ok(coverage)
     }
 
-    /// Projects the revision-pinned syntax read of each selected canonical declaration,
-    /// with the coverage [`Self::project_symbols`] reports for the selected symbols.
+    /// Projects the source syntax of each contribution of the selected canonical symbols, read
+    /// once per file from the served publication, with the coverage [`Self::project_symbols`]
+    /// reports for the selected symbols.
     ///
     /// # Errors
-    /// Returns a syntax read or graph admission refusal before completing the projection.
+    /// Returns a source read or graph admission refusal before completing the projection.
     pub fn project_syntax_elements(
         &self,
         reads: &ReadService,
@@ -407,11 +408,15 @@ impl LocalSymbolViewInput {
         cancellation: &rift_search::sparql::QueryCancellation,
         deadline: std::time::Instant,
     ) -> Result<InventoryCoverage, RiftError> {
-        use rift_protocol::read::SymbolSyntaxParams;
-        use rift_search::sparql::{RevisionIri, SymbolAddress};
+        use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
+        use rift_protocol::read::TextRange;
+        use rift_protocol::source_bytes::{ReadSourceParams, ReadSourceResult, SourceInclude};
+        use rift_search::sparql::{RevisionIri, SymbolAddress, SyntaxLocation};
 
         let coverage = self.project_symbols(selection.symbols, dataset, cancellation, deadline)?;
-        for (id, symbol) in self.material.index.objects() {
+        let index = &self.material.index;
+        let revision = RevisionIri::parse(&reads.served_revision()?.to_string())?;
+        for (id, symbol) in index.objects() {
             check_graph_projection(cancellation, deadline)?;
             if !matches_symbol(
                 selection.symbols,
@@ -420,28 +425,57 @@ impl LocalSymbolViewInput {
             ) {
                 continue;
             }
-            let mut request = SymbolSyntaxParams::of(id.clone());
+            let mut files = BTreeMap::<&rift_core::ProjectPath, Vec<TextRange>>::new();
+            let mut offset = 0;
             loop {
                 check_graph_projection(cancellation, deadline)?;
-                let page = reads.symbol_syntax(&request)?;
-                let revision = RevisionIri::parse(&page.revision.to_string())?;
-                for syntax_element in page
-                    .declarations
-                    .into_iter()
-                    .flat_map(|declaration| declaration.syntax)
-                {
-                    dataset.insert_declared_syntax_element(
+                let (page, total) =
+                    index.contributions_by_identity_page(id, offset, index.results_max())?;
+                if page.is_empty() {
+                    break;
+                }
+                offset += page.len();
+                for matched in page {
+                    files
+                        .entry(matched.file.path())
+                        .or_default()
+                        .push(super::text_range(matched.symbol.item_range));
+                }
+                if offset >= total {
+                    break;
+                }
+            }
+            for (path, ranges) in files {
+                check_graph_projection(cancellation, deadline)?;
+                let Some(covering) = ranges.iter().cloned().reduce(|covering, range| TextRange {
+                    start: covering.start.min(range.start),
+                    end: covering.end.max(range.end),
+                }) else {
+                    continue;
+                };
+                let file = SourceAddress::builder(
+                    SourceNamespace::Local,
+                    SourceTarget::Path(path.as_str().to_owned()),
+                )
+                .range(covering)
+                .build()?;
+                let mut request = ReadSourceParams::bytes(file);
+                request.include.insert(SourceInclude::Syntax);
+                let ReadSourceResult::Read(read) = reads.read_source(&request)? else {
+                    return errors::server::search_coverage_unavailable()
+                        .operation("source syntax")
+                        .fail();
+                };
+                let unit = super::file_id(path);
+                for range in &ranges {
+                    dataset.insert_contribution_syntax(
                         id,
                         &revision,
-                        &syntax_element,
+                        SyntaxLocation { unit: &unit, range },
+                        &read,
                         selection.source,
                     )?;
                 }
-                if request.page >= page.pagination.pages {
-                    break;
-                }
-                request.revision = Some(page.revision);
-                request.page += 1;
             }
         }
         Ok(coverage)

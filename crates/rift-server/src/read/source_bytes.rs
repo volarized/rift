@@ -108,10 +108,13 @@ impl ReadService {
         let Some(document) = self.index.syntax(path)? else {
             return Ok(None);
         };
-        let addresses = (0..document.symbols().len())
-            .map(|position| self.index.symbol_fqdn_at(path, position))
-            .collect::<Result<Vec<_>, _>>()?;
-        let places = document.syntax_element_places(|position, _| addresses[position].is_some());
+        let established = match self.index.file_declarations_established(path) {
+            Some(established) if established.len() == document.symbols().len() => established,
+            _ => (0..document.symbols().len())
+                .map(|position| Ok(self.index.symbol_fqdn_at(path, position)?.is_some()))
+                .collect::<Result<Vec<_>, RiftError>>()?,
+        };
+        let places = document.syntax_element_places(|position, _| established[position]);
         let mut selected = Vec::new();
         let mut indexes = std::collections::BTreeSet::new();
         for (index, element) in document.syntax_elements().iter().enumerate() {
