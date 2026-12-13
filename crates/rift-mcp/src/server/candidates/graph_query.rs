@@ -85,7 +85,11 @@ impl RiftMcp {
         }
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_workspace(super::super::wire::ErrorPhase::Read, deadline)
+            .published_workspace(
+                super::super::wire::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::Skipped,
+            )
             .await?;
         let resolved = self.with_known_dependency_context(resolved, deadline).await;
         resolved
@@ -141,7 +145,11 @@ impl RiftMcp {
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
         .map_err(read_failure)?;
         let resolved = self
-            .published_workspace(super::super::wire::ErrorPhase::Read, deadline)
+            .published_workspace(
+                super::super::wire::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::of(query.history_selection().is_some()),
+            )
             .await?;
         let resolved = self.with_known_dependency_context(resolved, deadline).await;
         let Some(revision) = selected_query_revision(&resolved, &query, params.revision.as_ref())
@@ -1266,7 +1274,11 @@ mod tests {
         )?;
         let deadline = server.request_deadline().await;
         let resolved = server
-            .published_workspace(super::super::super::wire::ErrorPhase::Read, deadline)
+            .published_workspace(
+                super::super::super::wire::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::Skipped,
+            )
             .await
             .map_err(|failure| format!("{failure:?}"))?;
         let revision = resolved.published.reads.served_revision()?;

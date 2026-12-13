@@ -15,7 +15,6 @@ use tokio::time::Instant;
 
 use super::{
     ReferenceTarget, graph_reference_coverage, project_declaration, readiness_unconfirmed_warning,
-    walk_unsettled_warning,
 };
 use crate::ReadService;
 use crate::engine::{EnginePool, EngineSlot, OutgoingAnswer};
@@ -144,15 +143,6 @@ pub async fn graph_heritage_edges(
                 .name()
                 .to_owned()]))],
         ),
-        OutgoingAnswer::Unsettled { attempts } => {
-            return Ok((
-                Vec::new(),
-                vec![walk_unsettled_warning(
-                    declaration.file.syntax().language().clone(),
-                    attempts,
-                )],
-            ));
-        }
         OutgoingAnswer::Unprepared => return Ok((Vec::new(), Vec::new())),
     };
     let edges = edge_locations(reads, slot, seed, (kind, direction), report)?;

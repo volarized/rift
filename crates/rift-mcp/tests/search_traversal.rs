@@ -376,15 +376,36 @@ done
 "#;
 
 /// An incoming walk whose engine still reads analyzing when its wait is
-/// spent answers with `engine_analysis_unavailable` and keeps the session, as an outgoing
+/// spent fails with readiness progress and keeps the session, as an outgoing
 /// walk does: every later walk meets the same engine process instead of starting a
 /// replacement.
 #[cfg(unix)]
 #[tokio::test]
-async fn search_traversal_past_the_readiness_timeout_warns_and_keeps_the_engine() -> TestResult {
+async fn search_traversal_past_the_readiness_timeout_refuses_and_keeps_the_engine() -> TestResult {
     incoming_walks_past_the_readiness_timeout(ANALYZING_ENGINE, "")
         .await
         .map(drop)
+}
+
+/// A read whose engine remains unready reports its progress and can be retried.
+#[cfg(unix)]
+fn assert_readiness_failure(refused: &workspace_client::ToolFailure) {
+    assert_eq!(
+        refused.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{refused:?}"
+    );
+    assert_eq!(refused.retry, RetryDirective::SameRequest, "{refused:?}");
+    assert!(
+        [
+            "language engine ",
+            "the index is still ",
+            "the index settled at epoch "
+        ]
+        .iter()
+        .any(|progress| refused.text.contains(progress)),
+        "{refused:?}"
+    );
 }
 
 /// A `sh` engine that reads analyzing on every attempt, as [`ANALYZING_ENGINE`] does,
@@ -439,7 +460,7 @@ done
 const IMMEDIATE_RETRY: &str = "retry = { delay = \"1ms\", delay_limit = \"1ms\" }\n";
 
 /// A retry still in flight when an incoming walk's wait is spent is abandoned there: the
-/// walk answers `engine_analysis_unavailable` inside `[server] readiness_timeout` instead
+/// walk fails with readiness progress inside `[server] readiness_timeout` instead
 /// of holding the request past its deadline, and the next walk meets the same engine
 /// process, which discards the held answer it reads first.
 #[cfg(unix)]
@@ -457,7 +478,7 @@ async fn search_traversal_abandons_a_retry_in_flight_past_the_readiness_timeout(
 
 /// Runs three incoming walks under a 1 s `[server] readiness_timeout` over the `sh` engine
 /// `script_source`, whose `[languages.rust.lsp]` table also holds `lsp_keys`, checks
-/// the static caller, the engine timeout, and reuse of the same engine process, then
+/// the readiness failure and reuse of the same engine process, then
 /// returns the log the engine appended to by the end of the third walk.
 ///
 /// The engine's paused-clock unit owns the retry deadline. This integration covers the LSP
@@ -505,28 +526,11 @@ async fn incoming_walks_past_the_readiness_timeout(
     };
     let mut starts_after = Vec::new();
     for _walk in 0..3 {
-        let (structured, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
-            &client,
-            tool_request(
-                "search_retrieval",
-                &json!({"traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}}),
-            ),
-        ))
-        .await?;
-        eprintln!("incoming walk: answer={structured}");
-        assert_eq!(symbol_names(&structured), ["caller"], "{structured}");
-        let warning = &warnings[0];
-        assert_eq!(
-            warning["code"],
-            json!("engine_analysis_unavailable"),
-            "{structured}"
-        );
-        assert!(
-            warning["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains("readiness_timeout")),
-            "{structured}"
-        );
+        let refused = failed_call(client.call_tool(tool_request(
+            "search_retrieval",
+            &json!({"traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}}),
+        )).await)?;
+        assert_readiness_failure(&refused);
         starts_after.push(started_lines());
     }
     let log = std::fs::read_to_string(&log)?;
@@ -1614,7 +1618,7 @@ async fn engine_log_reaches(log: &std::path::Path, lines: usize) {
 
 /// A walk whose engine answers only after the request deadline ends its wait at the walk's
 /// deadline: the session cancels the request, the walk answers its static edge with
-/// `engine_analysis_unavailable`, and it keeps its engine session. The next walk is served
+/// readiness progress, and it keeps its engine session. The next walk is served
 /// by the same engine process, which reads `didClose` for the document the first walk opened
 /// before it reads that document's next `didOpen`, and the first walk's late answer is
 /// discarded on the way.
@@ -1652,28 +1656,10 @@ async fn search_traversal_refused_at_the_request_deadline_keeps_the_engine() -> 
         &json!({"traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}}),
     );
 
-    let mut diagnostics = ReadDiagnostics::capture()?;
-    let first = client.call_tool(walk.clone()).await?;
-    assert_ne!(first.is_error, Some(true), "{first:?}");
-    let first = first
-        .structured_content
-        .ok_or("the cut walk answers with structured content")?;
-    assert!(first.get("warnings").is_none(), "{first}");
-    let first_warnings = diagnostics.take()?;
-    assert_eq!(symbol_names(&first), ["caller"], "{first}");
-    assert_eq!(
-        first_warnings[0]["code"],
-        json!("engine_analysis_unavailable"),
-        "{first}"
-    );
-
-    let (structured, warnings) =
-        ReadDiagnostics::observe(call_retrying_acceptance(&client, walk)).await?;
-    assert_eq!(
-        warnings[0]["code"],
-        json!("engine_analysis_unavailable"),
-        "{structured}"
-    );
+    let first = failed_call(client.call_tool(walk.clone()).await)?;
+    assert_readiness_failure(&first);
+    let next = failed_call(client.call_tool(walk).await)?;
+    assert_readiness_failure(&next);
     engine_log_reaches(&log, 5).await;
     client.cancel().await?;
     let recorded = std::fs::read_to_string(&log)?;
@@ -1733,8 +1719,8 @@ done
 "#;
 
 /// A walk whose request waits past `request_timeout` on an engine that announced work keeps
-/// that engine: the walk made while the engine holds its work carries
-/// `engine_analysis_unavailable`, a walk after the engine ends that work takes its answer,
+/// that engine: the walk made while the engine holds its work fails with readiness
+/// progress, a walk after the engine ends that work takes its answer,
 /// and one engine process serves every walk.
 #[cfg(unix)]
 #[tokio::test]
@@ -1772,26 +1758,18 @@ async fn search_traversal_waiting_on_announced_work_keeps_the_engine() -> TestRe
         "search_retrieval",
         &json!({"traversal": {"seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "out"}}),
     );
-    let (first, first_warnings) =
-        ReadDiagnostics::observe(call_retrying_acceptance(&client, walk.clone())).await?;
-    let codes: Vec<&Value> = first_warnings
-        .iter()
-        .map(|warning| &warning["code"])
-        .collect();
-    assert_eq!(
-        codes,
-        [&json!("engine_analysis_unavailable")],
-        "the walk made while the engine holds its work: warnings {first_warnings:?}, answer {first}"
-    );
+    let first = failed_call(client.call_tool(walk.clone()).await)?;
+    assert_readiness_failure(&first);
     std::fs::write(&loaded, "")?;
     let mut answered = None;
     for _walk in 0..20 {
-        let (structured, warnings) =
-            ReadDiagnostics::observe(call_retrying_acceptance(&client, walk.clone())).await?;
-        if warnings.is_empty() {
-            answered = Some(structured);
-            break;
+        let result = client.call_tool(walk.clone()).await?;
+        if result.is_error == Some(true) {
+            assert_readiness_failure(&workspace_client::tool_failure(&result)?);
+            continue;
         }
+        answered = result.structured_content;
+        break;
     }
     let answered = answered.ok_or("a later walk takes the engine's answer")?;
     assert_eq!(symbol_names(&answered), ["beacon"], "{answered}");
@@ -1863,26 +1841,11 @@ async fn search_traversal_refused_while_the_engine_starts_keeps_the_start() -> T
         &json!({"traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}}),
     );
 
-    // The second walk overlaps the engine startup the first walk began.
-    // Keep one tracing dispatcher for that startup and both walks.
-    let mut diagnostics = ReadDiagnostics::capture()?;
+    // The second read meets the engine startup the first read began.
     let refused = failed_call(client.call_tool(walk.clone()).await)?;
-    assert_eq!(
-        refused.code,
-        ErrorCode::TemporarilyUnavailable,
-        "{refused:?}"
-    );
-    assert_eq!(refused.retry, RetryDirective::SameRequest, "{refused:?}");
-    drop(diagnostics.take()?);
-
-    let structured = call_retrying_acceptance(&client, walk).await?;
-    assert!(structured.get("warnings").is_none(), "{structured}");
-    let warnings = diagnostics.take()?;
-    assert_eq!(
-        warnings[0]["code"],
-        json!("engine_analysis_unavailable"),
-        "{structured}"
-    );
+    assert_readiness_failure(&refused);
+    let next = failed_call(client.call_tool(walk).await)?;
+    assert_readiness_failure(&next);
     client.cancel().await?;
     let recorded = std::fs::read_to_string(&log)?;
     assert_eq!(
@@ -1913,10 +1876,10 @@ done
 "#;
 
 /// An outgoing walk whose engine still reads analyzing when its wait is spent
-/// retains its static callee and reuses the engine session on the next walk.
+/// fails with readiness progress and reuses the engine session on the next walk.
 #[cfg(unix)]
 #[tokio::test]
-async fn search_traversal_outgoing_past_the_readiness_timeout_warns_and_keeps_the_engine()
+async fn search_traversal_outgoing_past_the_readiness_timeout_refuses_and_keeps_the_engine()
 -> TestResult {
     let engine = tempfile::tempdir()?;
     let script = engine.path().join("engine.sh");
@@ -1948,31 +1911,14 @@ async fn search_traversal_outgoing_past_the_readiness_timeout_warns_and_keeps_th
     let mut starts_after = Vec::new();
     for _walk in 0..2 {
         let started = std::time::Instant::now();
-        let (structured, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
-            &client,
-            tool_request(
-                "search_retrieval",
-                &json!({"traversal": {
-                    "seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "out"
-                }}),
-            ),
-        ))
-        .await?;
+        let refused = failed_call(client.call_tool(tool_request(
+            "search_retrieval",
+            &json!({"traversal": {
+                "seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "out"
+            }}),
+        )).await)?;
+        assert_readiness_failure(&refused);
         let elapsed = started.elapsed();
-        eprintln!("outgoing walk: elapsed={elapsed:?} answer={structured}");
-        assert_eq!(symbol_names(&structured), ["beacon"], "{structured}");
-        let warning = &warnings[0];
-        assert_eq!(
-            warning["code"],
-            json!("engine_analysis_unavailable"),
-            "{structured}"
-        );
-        assert!(
-            warning["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains("readiness_timeout")),
-            "{structured}"
-        );
         assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
         starts_after.push(started_lines());
     }

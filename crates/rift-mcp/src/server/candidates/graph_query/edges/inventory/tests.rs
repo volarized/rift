@@ -198,7 +198,11 @@ async fn package_calls_spend_inventory_records_before_naming()
     let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
     let deadline = server.request_deadline().await;
     let resolved = server
-        .published_workspace(crate::server::wire::ErrorPhase::Read, deadline)
+        .published_workspace(
+            crate::server::wire::ErrorPhase::Read,
+            deadline,
+            crate::server::HistoryRead::Skipped,
+        )
         .await
         .map_err(|error| format!("{error:?}"))?;
     let engines = server.engine_pool_for(&resolved.published).await;

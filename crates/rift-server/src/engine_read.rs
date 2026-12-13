@@ -447,9 +447,6 @@ async fn extend_references(
             SymbolReferences::Unmapped { language, detail } => {
                 return Ok(Some(engine_analysis_warning(language, detail)));
             }
-            SymbolReferences::Unsettled { language, attempts } => {
-                return Ok(Some(walk_unsettled_warning(language, attempts)));
-            }
         };
         let Some(left) = remaining.checked_sub(edges.len()) else {
             return Ok(Some(engine_analysis_warning(
@@ -496,13 +493,6 @@ enum SymbolReferences {
         /// What did not fit the served bytes.
         detail: String,
     },
-    /// The readiness wait was spent before the engine read ready.
-    Unsettled {
-        /// The seed declaration's language, the one whose engine is still analyzing.
-        language: Language,
-        /// Attempts the walk made before the wait was spent.
-        attempts: u64,
-    },
 }
 
 /// The warning a read carries once the engine tier's contribution is dropped.
@@ -511,23 +501,6 @@ fn engine_analysis_warning(language: Language, detail: impl Into<String>) -> Rea
         language: Some(language),
         detail: detail.into(),
     }
-}
-
-/// The warning a walk carries when `[server] readiness_timeout` was spent
-/// before the seed's engine read ready.
-///
-/// The engine's edges are missing from the answer, and the session stays live
-/// and keeps loading, so a resend meets an engine further along.
-fn walk_unsettled_warning(language: Language, attempts: u64) -> ReadWarning {
-    let noun = if attempts == 1 { "attempt" } else { "attempts" };
-    engine_analysis_warning(
-        language,
-        format!(
-            "the language engine was still analyzing after {attempts} {noun} when \
-             `[server] readiness_timeout` was spent, so this walk carries none of its \
-             edges; resend the request once the engine reads ready"
-        ),
-    )
 }
 
 /// The warning an outgoing walk carries for the edges it dropped at callees it named no
@@ -656,9 +629,6 @@ async fn extend_callees(
             SymbolCallees::Unmapped { language, detail } => {
                 return Ok(Some(engine_analysis_warning(language, detail)));
             }
-            SymbolCallees::Unsettled { language, attempts } => {
-                return Ok(Some(walk_unsettled_warning(language, attempts)));
-            }
         };
         let Some(left) = remaining.checked_sub(edges.len() + held.len()) else {
             return Ok(Some(engine_analysis_warning(
@@ -719,13 +689,6 @@ enum SymbolCallees {
         /// What did not fit the served bytes.
         detail: String,
     },
-    /// The readiness wait was spent before the engine read ready.
-    Unsettled {
-        /// The declaration's language, the one whose engine is still analyzing.
-        language: Language,
-        /// Attempts the walk made before the wait was spent.
-        attempts: u64,
-    },
 }
 
 async fn resolve_symbol_callees(
@@ -752,9 +715,6 @@ async fn resolve_symbol_callees(
         Ok(OutgoingAnswer::Unconfirmed(report)) => (report, Some(slot.name().to_owned())),
         Ok(OutgoingAnswer::Unprepared) => {
             return Ok(SymbolCallees::Unprepared { kind: symbol.kind });
-        }
-        Ok(OutgoingAnswer::Unsettled { attempts }) => {
-            return Ok(SymbolCallees::Unsettled { language, attempts });
         }
         Err(error) if error.slug() == errors::lsp::engine_capability_absent::SLUG => {
             return Ok(SymbolCallees::NotServed);
@@ -1414,14 +1374,6 @@ async fn graph_calls_for_declaration(
                 .name()
                 .to_owned()]))),
         ),
-        OutgoingAnswer::Unsettled { attempts } => {
-            let mut answer = GraphCalls::default();
-            answer.edge_warnings.push(walk_unsettled_warning(
-                file.syntax().language().clone(),
-                attempts,
-            ));
-            return Ok(Some(answer));
-        }
         OutgoingAnswer::Unprepared => return Ok(None),
     };
     let engine = map_graph_calls(
@@ -1843,14 +1795,6 @@ async fn resolve_symbol_references(
         Err(error) if error.slug() == errors::lsp::engine_capability_absent::SLUG => {
             return Ok(SymbolReferences::NotServed);
         }
-        Err(error) if error.slug() == errors::lsp::engine_analyzing::SLUG => {
-            let attempts = error
-                .context()
-                .find(|(key, _)| *key == "attempts")
-                .and_then(|(_, value)| value.parse::<u64>().ok())
-                .unwrap_or(0);
-            return Ok(SymbolReferences::Unsettled { language, attempts });
-        }
         Err(error) => return error.fail(),
     };
     symbol_references(
@@ -2191,9 +2135,6 @@ async fn references_on_engine(
         OutgoingAnswer::Ready(report) => Ok((report, false)),
         OutgoingAnswer::Unconfirmed(report) => Ok((report, true)),
         OutgoingAnswer::Unprepared => Err(graph_reference_coverage()),
-        OutgoingAnswer::Unsettled { attempts } => {
-            errors::lsp::engine_analyzing().attempts(attempts).fail()
-        }
     }
 }
 
@@ -2250,18 +2191,6 @@ pub async fn graph_references(
         {
             Ok(GraphReferences {
                 complete: false,
-                ..captured
-            })
-        }
-        Err(error) if error.slug() == errors::lsp::engine_analyzing::SLUG => {
-            let attempts = error
-                .context()
-                .find(|(key, _)| *key == "attempts")
-                .and_then(|(_, value)| value.parse().ok())
-                .unwrap_or_default();
-            Ok(GraphReferences {
-                complete: false,
-                edge_warnings: vec![walk_unsettled_warning(language, attempts)],
                 ..captured
             })
         }
@@ -3292,51 +3221,6 @@ mod tests {
         assert!(reads.static_edges_complete()?);
         assert!(reads.edge_identity_warning().is_some());
         Ok(())
-    }
-
-    #[test]
-    fn a_spent_walk_wait_warns_with_the_existing_engine_analysis_code() {
-        let warning = super::walk_unsettled_warning(
-            rift_protocol::read::Language {
-                name: "rust".to_owned(),
-                dialect: None,
-            },
-            18,
-        );
-        let wire = serde_json::to_value(&warning).expect("warning serializes");
-        assert_eq!(wire["code"], "engine_analysis_unavailable");
-        assert!(
-            wire["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains("readiness_timeout")),
-            "{wire}"
-        );
-    }
-
-    /// The detail counts one attempt in the singular and any other count in the plural.
-    #[test]
-    fn a_spent_walk_wait_counts_its_attempts_in_the_detail() {
-        let detail = |attempts| {
-            let warning = super::walk_unsettled_warning(
-                rift_protocol::read::Language {
-                    name: "rust".to_owned(),
-                    dialect: None,
-                },
-                attempts,
-            );
-            serde_json::to_value(&warning).expect("warning serializes")["detail"]
-                .as_str()
-                .expect("the warning carries a detail")
-                .to_owned()
-        };
-        for (attempts, counted) in [
-            (1, "after 1 attempt when"),
-            (2, "after 2 attempts when"),
-            (18, "after 18 attempts when"),
-        ] {
-            let detail = detail(attempts);
-            assert!(detail.contains(counted), "{detail}");
-        }
     }
 
     /// One call hierarchy item naming `name` at `location`.

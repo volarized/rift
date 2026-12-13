@@ -1145,7 +1145,7 @@ fn bounded_detail(mut detail: String, bytes_max: usize) -> String {
     detail
 }
 
-/// Whether one search request reads the rows retained revisions hold.
+/// Whether a request reads retained history.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HistoryRead {
     /// The request reads retained revisions after the served tree.
@@ -2354,22 +2354,37 @@ impl RiftMcp {
     /// carries no `stale_index`.
     async fn commit_search(&self, params: SearchParams) -> Result<Json<SearchResult>, ToolFailure> {
         let deadline = self.request_deadline().await;
-        let resolved = self
-            .published_for_revisions(wire::ErrorPhase::Read, deadline)
-            .await?;
-        resolved
-            .published
-            .configuration
-            .accepted_for_tool(wire::ErrorPhase::Read)?;
-        let reads = Arc::clone(&resolved.published.reads);
-        if let Some(history) = &self.history {
-            reads.attach_history_store(history.stored());
+        loop {
+            if deadline.is_spent() {
+                return Err(self
+                    .readiness_failure(wire::ErrorPhase::Read, deadline)
+                    .await);
+            }
+            let resolved = self
+                .published_for_revisions(wire::ErrorPhase::Read, deadline, HistoryRead::Kept)
+                .await?;
+            resolved
+                .published
+                .configuration
+                .accepted_for_tool(wire::ErrorPhase::Read)?;
+            let reads = Arc::clone(&resolved.published.reads);
+            if let Some(history) = &self.history {
+                reads.attach_history_store(history.stored());
+            }
+            let asked = params.clone();
+            let answer = self
+                .blocking
+                .run("commit search", move || reads.search_commits(&asked))
+                .await;
+            match answer {
+                Err(error) if error.slug() == errors::server::read_unavailable::SLUG => {}
+                result => {
+                    return result
+                        .map(Json)
+                        .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read));
+                }
+            }
         }
-        self.blocking
-            .run("commit search", move || reads.search_commits(&params))
-            .await
-            .map(Json)
-            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 
     /// Compares the committed revision `change` names against another revision or the
@@ -2389,7 +2404,11 @@ impl RiftMcp {
     ) -> Result<Json<SearchResult>, ToolFailure> {
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_for_revisions(wire::ErrorPhase::Read, deadline)
+            .published_for_revisions(
+                wire::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::Skipped,
+            )
             .await?;
         // A committed head reads no publication, so only the working tree answers for the
         // publication's lag or a Git workspace's refusal of it.
@@ -3333,7 +3352,11 @@ impl RiftMcp {
     {
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_workspace(wire::ErrorPhase::Read, deadline)
+            .published_workspace(
+                wire::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::Skipped,
+            )
             .await?;
         let Some(git) = git else {
             return self.current_tree_read(&resolved, operation).await;
@@ -3445,7 +3468,11 @@ impl RiftMcp {
         deadline: RequestDeadline,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
         let resolved = self
-            .published_workspace(wire::ErrorPhase::Read, deadline)
+            .published_workspace(
+                wire::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::Skipped,
+            )
             .await?;
         let outgoing = params
             .traversal
@@ -3535,25 +3562,30 @@ impl RiftMcp {
         &self,
         phase: wire::ErrorPhase,
         deadline: RequestDeadline,
+        history: HistoryRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
         // The reconciliation future is large; boxing it keeps every caller's future small.
-        let resolved = Box::pin(self.published_for_revisions(phase, deadline)).await?;
+        let resolved = Box::pin(self.published_for_revisions(phase, deadline, history)).await?;
         if let Some(refusal) = &resolved.current_tree_refusal {
             return refusal.as_ref().mcp().tool_failure(phase).fail();
         }
         Ok(resolved)
     }
 
-    /// The current publication once the initial preparation and lexical commit are over: while a preparation is
-    /// the publication, waits for each next one instead of reconciling it with the tree. The
-    /// caller bounds the wait with the request deadline.
+    /// The publication once preparation, lexical commits, trigram batches and the
+    /// requested history fill have landed, within the caller's one read deadline.
     async fn prepared_workspace(
         &self,
         phase: wire::ErrorPhase,
         deadline: RequestDeadline,
+        history: HistoryRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
+        let progress = (history == HistoryRead::Kept)
+            .then(|| self.history.as_ref().map(|lane| lane.stored().progress()))
+            .flatten();
         let mut freshness = FreshnessWait::within(deadline);
         loop {
+            let history_changed = progress.as_ref().map(|progress| progress.changed());
             let changed = self.validation.changed.notified();
             let landed = self.lexical.landed();
             tokio::pin!(changed);
@@ -3583,7 +3615,14 @@ impl RiftMcp {
                                 break ready;
                             };
                             match ready {
-                                Ok(true) => return Ok(resolved),
+                                Ok(true) => {
+                                    if history == HistoryRead::Skipped
+                                        || self.history_ready(&resolved.published.reads).await
+                                    {
+                                        return Ok(resolved);
+                                    }
+                                }
+
                                 Err(error) => rift_tracing::warn!(
                                     component = "search",
                                     operation = "index.readiness",
@@ -3601,6 +3640,33 @@ impl RiftMcp {
             tokio::select! {
                 () = changed => {},
                 () = landed => {},
+                () = async {
+                    match history_changed {
+                        Some(changed) => changed.await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {},
+            }
+        }
+    }
+
+    /// Reads the fill state on the existing blocking executor; the shared gate owns waiting.
+    async fn history_ready(&self, reads: &ReadService) -> bool {
+        let Some(history) = &self.history else {
+            return true;
+        };
+        let stored = history.stored().clone();
+        let root = reads.workspace_index().root().to_owned();
+        match self
+            .blocking
+            .run("history readiness", move || stored.ready(&root))
+            .await
+        {
+            Ok(settled) => settled,
+            Err(error) => {
+                rift_tracing::warn!(component = "history", operation = "index.readiness", %error,
+                    "history readiness could not be read");
+                false
             }
         }
     }
@@ -3629,8 +3695,13 @@ impl RiftMcp {
         &self,
         phase: wire::ErrorPhase,
         deadline: RequestDeadline,
+        history: HistoryRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
-        match tokio::time::timeout_at(deadline.at(), self.prepared_workspace(phase, deadline)).await
+        match tokio::time::timeout_at(
+            deadline.at(),
+            self.prepared_workspace(phase, deadline, history),
+        )
+        .await
         {
             Ok(result) => result,
             Err(_elapsed) => Err(self.readiness_failure(phase, deadline).await),
@@ -3674,6 +3745,21 @@ impl RiftMcp {
                 "the index is still {progress} after {waited_ms}ms; resend the request once \
                  indexing finishes"
             );
+        }
+        if let Some(history) = &self.history {
+            let counts = history.stored().progress().counts();
+            if counts.is_none_or(|counts| counts.analyzed() < counts.total()) {
+                return counts.map_or_else(
+                    || format!("{progress}; waiting for the history fill plan after {waited_ms}ms"),
+                    |counts| {
+                        format!(
+                            "{progress}; history {}/{} commits analyzed after {waited_ms}ms",
+                            counts.analyzed(),
+                            counts.total()
+                        )
+                    },
+                );
+            }
         }
         let observed = self.validation.observed_epoch();
         let published = {
@@ -4340,7 +4426,11 @@ impl RiftMcp {
         self.ensure_workspace_root().await?;
         let deadline = self.request_deadline().await;
         let current = self
-            .published_for_revisions(wire::ErrorPhase::Read, deadline)
+            .published_for_revisions(
+                wire::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::Skipped,
+            )
             .await
             .map_err(ErrorData::from)?
             .published;
@@ -4631,9 +4721,13 @@ impl ServerHandler for RiftMcp {
                 .instrument(async {
                     if let Some(answer) = crate::skills::read(&request.uri) {
                         let deadline = self.request_deadline().await;
-                        self.published_for_revisions(wire::ErrorPhase::Read, deadline)
-                            .await
-                            .map_err(ErrorData::from)?;
+                        self.published_for_revisions(
+                            wire::ErrorPhase::Read,
+                            deadline,
+                            crate::server::HistoryRead::Skipped,
+                        )
+                        .await
+                        .map_err(ErrorData::from)?;
                         Ok(answer.into())
                     } else if source::is_source(&request.uri) {
                         self.read_source_resource(&request.uri)
@@ -8701,7 +8795,11 @@ done
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let deadline = server.request_deadline().await;
         let resolved = server
-            .published_workspace(rift_protocol::error::ErrorPhase::Read, deadline)
+            .published_workspace(
+                rift_protocol::error::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::Skipped,
+            )
             .await?;
         let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&captures);
@@ -8748,7 +8846,11 @@ done
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let deadline = server.request_deadline().await;
         let resolved = server
-            .published_workspace(rift_protocol::error::ErrorPhase::Read, deadline)
+            .published_workspace(
+                rift_protocol::error::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::Skipped,
+            )
             .await?;
         let before = resolved.published.revision;
         let seed = captured_traversal_seed(&resolved.published.reads, "serve")?;
@@ -9376,15 +9478,12 @@ done
             server.answered_search(Parameters(params)),
         )
         .await
-        .map_err(|_| "a commit search waits on no fill")??
+        .map_err(|_| "the commit search did not become ready")??
         .0)
     }
 
-    /// While the history task is held before its first commit, a commit search answers
-    /// nothing and says the store is filling, naming how many selected commits it holds;
-    /// once the fill lands, the same search answers the commit and carries no warning.
-    #[tokio::test]
-    async fn a_commit_search_says_the_store_is_filling_until_the_fill_lands() -> TestResult {
+    /// A workspace ready for reads while its history worker is held on the first commit.
+    async fn server_with_history_held() -> TestResult<(tempfile::TempDir, RiftMcp, HeldAnalysis)> {
         let directory = tempfile::tempdir()?;
         rift_history::fixture::init(directory.path());
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
@@ -9403,33 +9502,53 @@ done
         .await?;
         let server = assembled.supervised().await;
         held.reached().await?;
+        let map = server.read_map("rift://map").await?;
+        assert!(!map.contents.is_empty());
+        Ok((directory, server, held))
+    }
 
-        let filling = beacon_commits(&server).await?;
-
-        assert!(filling.results.is_empty(), "{filling:#?}");
-        let [
-            ReadWarning::HistoryStoreFilling {
-                analyzed, total, ..
-            },
-        ] = filling.warnings.as_slice()
-        else {
-            return Err(format!("one filling warning: {:?}", filling.warnings).into());
-        };
-        assert_eq!((*analyzed, *total), (0, 1));
-
+    #[tokio::test]
+    async fn a_commit_search_waits_until_the_history_fill_lands() -> TestResult {
+        let (_directory, server, held) = server_with_history_held().await?;
+        let params = serde_json::from_value(json!({"target":"commit", "query":"beacon"}))?;
+        let mut read = Box::pin(server.answered_search(Parameters(params)));
+        tokio::select! {
+            _ = &mut read => return Err("a held history fill must keep the read waiting".into()),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {},
+        }
         held.release();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let filled = loop {
-            let answer = beacon_commits(&server).await?;
-            if answer.warnings.is_empty() {
-                break answer;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(format!("the store never filled: {answer:#?}").into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        let answer = read.await?.0;
+        assert_eq!(answer.results.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_commit_search_deadline_reports_the_held_history_fill() -> TestResult {
+        let (_directory, server, held) = server_with_history_held().await?;
+        let progress = server
+            .index_status()
+            .await
+            .progress_text(|count| count.to_string());
+        let params = serde_json::from_value(json!({"target":"commit", "query":"beacon"}))?;
+        let failure = super::LIST_DEADLINE
+            .scope(
+                RequestDeadline::starting(Duration::from_millis(100)),
+                server.answered_search(Parameters(params)),
+            )
+            .await
+            .err()
+            .ok_or("the held history fill outlasts the read deadline")?;
+        let super::ToolFailure::Registered(failure, _) = failure else {
+            return Err("a history deadline returns a registered failure".into());
         };
-        assert_eq!(filled.results.len(), 1, "{filled:#?}");
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        assert!(failure.to_string().contains(&progress), "{failure:?}");
+        assert!(
+            failure.to_string().contains("history 0/1 commits"),
+            "{failure:?}"
+        );
+        held.release();
+        assert_eq!(beacon_commits(&server).await?.results.len(), 1);
         Ok(())
     }
 
@@ -11782,7 +11901,11 @@ done
 
         let started = std::time::Instant::now();
         let resolved = server
-            .published_workspace(rift_protocol::error::ErrorPhase::Read, deadline)
+            .published_workspace(
+                rift_protocol::error::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::Skipped,
+            )
             .await?;
         let waited = started.elapsed();
 
@@ -11835,6 +11958,7 @@ done
             .published_workspace(
                 rift_protocol::error::ErrorPhase::Read,
                 RequestDeadline::starting(budget),
+                crate::server::HistoryRead::Skipped,
             )
             .await?;
         assert_eq!(resolved.published.epoch, 0);
@@ -12007,7 +12131,11 @@ done
 
         let started = std::time::Instant::now();
         let Err(error) = server
-            .published_workspace(rift_protocol::error::ErrorPhase::Read, deadline)
+            .published_workspace(
+                rift_protocol::error::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::Skipped,
+            )
             .await
         else {
             return Err("a rebuild nothing runs spends the request's remaining budget".into());

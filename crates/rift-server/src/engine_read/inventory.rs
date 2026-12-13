@@ -166,8 +166,7 @@ pub(super) async fn outgoing_calls(
             Err(error)
                 if super::graph_engine_method_missing(&error)
                     || error.slug()
-                        == rift_error::errors::server::search_coverage_unavailable::SLUG
-                    || error.slug() == rift_error::errors::lsp::engine_analyzing::SLUG =>
+                        == rift_error::errors::server::search_coverage_unavailable::SLUG =>
             {
                 let mut captured =
                     super::captured_graph_calls(reads, seed, TraversalDirection::Out)?;
@@ -367,11 +366,6 @@ impl EngineInventoryFile {
                     slot.name().to_owned(),
                 ]))],
             ),
-            OutgoingAnswer::Unsettled { attempts } => {
-                return Err(rift_error::errors::lsp::engine_analyzing()
-                    .attempts(attempts)
-                    .error());
-            }
             OutgoingAnswer::Unprepared => return Ok(None),
         };
         Ok(Some(EngineInventoryAnswer {

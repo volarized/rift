@@ -31,7 +31,11 @@ impl RiftMcp {
             } else {
                 let deadline = self.request_deadline().await;
                 let resolved = self
-                    .published_workspace(super::wire::ErrorPhase::Read, deadline)
+                    .published_workspace(
+                        super::wire::ErrorPhase::Read,
+                        deadline,
+                        crate::server::HistoryRead::Skipped,
+                    )
                     .await?;
                 let resolved = self.with_known_dependency_context(resolved, deadline).await;
                 self.symbols_in_publication(&resolved, params).await?
@@ -131,7 +135,11 @@ impl RiftMcp {
         }
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_workspace(super::wire::ErrorPhase::Read, deadline)
+            .published_workspace(
+                super::wire::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::Skipped,
+            )
             .await?;
         let resolved = self.with_known_dependency_context(resolved, deadline).await;
         resolved
@@ -224,7 +232,11 @@ impl RiftMcp {
         }
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_workspace(super::wire::ErrorPhase::Read, deadline)
+            .published_workspace(
+                super::wire::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::Skipped,
+            )
             .await?;
         let resolved = self.with_known_dependency_context(resolved, deadline).await;
         resolved
@@ -660,7 +672,11 @@ mod tests {
         let (directory, server) = fixture().await?;
         let phase = crate::server::wire::ErrorPhase::Read;
         let current = server
-            .published_workspace(phase, server.request_deadline().await)
+            .published_workspace(
+                phase,
+                server.request_deadline().await,
+                crate::server::HistoryRead::Skipped,
+            )
             .await?;
         assert!(current.stale.is_none());
         assert!(current.published.preparation.is_none());

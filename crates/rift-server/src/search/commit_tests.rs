@@ -113,11 +113,11 @@ fn service(
         history,
     )?;
     if let Some(store) = store {
-        service.attach_history_store(&StoredHistory::new(
-            store.reader(),
-            strategy,
-            Arc::new(|| {}),
-        ));
+        let stored = StoredHistory::new(store.reader(), strategy, Arc::new(|| {}));
+        stored
+            .progress()
+            .record_plan(store.reader().connect()?.held()?.len(), 0);
+        service.attach_history_store(&stored);
     }
     Ok(service)
 }
@@ -583,44 +583,27 @@ fn partly_filled(
     Ok((store, service, lagged))
 }
 
-/// The filling warning an answer carries, as its two counts.
-fn filling_counts(answer: &SearchResult) -> Vec<(u64, u64)> {
-    answer
-        .warnings
-        .iter()
-        .filter_map(|warning| match warning {
-            ReadWarning::HistoryStoreFilling {
-                analyzed, total, ..
-            } => Some((*analyzed, *total)),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
-fn a_partly_filled_store_answers_what_it_holds_and_says_so() -> TestResult {
+fn a_partly_filled_store_refuses_with_history_progress() -> TestResult {
     let directory = three_commits()?;
     let folder = tempfile::tempdir()?;
     let (_store, service, lagged) = partly_filled(directory.path(), folder.path(), 1)?;
-
-    let answer = service.search_commits(&commit_search("the")?)?;
-
-    assert_eq!(summaries(&answer), ["Fix the release notes"]);
-    assert_eq!(filling_counts(&answer), [(1, 3)], "{answer:?}");
-    assert_eq!(lagged.load(Ordering::SeqCst), 0, "the store holds HEAD");
+    let error = service
+        .search_commits(&commit_search("the")?)
+        .expect_err("the fill is pending");
+    assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
+    assert!(error.to_string().contains("history 1/3 commits"), "{error}");
+    assert_eq!(lagged.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
 #[test]
-fn a_filled_store_carries_no_filling_warning() -> TestResult {
+fn a_filled_store_answers_every_selected_commit() -> TestResult {
     let directory = three_commits()?;
     let folder = tempfile::tempdir()?;
     let (_store, service, _) = partly_filled(directory.path(), folder.path(), 3)?;
-
     let answer = service.search_commits(&commit_search("the")?)?;
-
     assert_eq!(summaries(&answer).len(), 3);
-    assert!(filling_counts(&answer).is_empty(), "{answer:?}");
     Ok(())
 }
 
@@ -650,20 +633,19 @@ fn a_commit_search_reads_messages_after_observing_fill_progress() -> TestResult 
     )?;
     service.attach_history_store(&stored);
     let query = commit_search("release")?;
-
-    let filling = service.search_commits(&query)?;
-    assert_eq!(summaries(&filling), ["Fix the release notes"]);
-    assert_eq!(filling_counts(&filling), [(0, 3)]);
-
+    let error = service
+        .search_commits(&query)
+        .expect_err("the fill has not landed");
+    assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
+    assert!(error.to_string().contains("history 0/3 commits"), "{error}");
     progress.record_written(3);
     let filled = service.search_commits(&query)?;
     assert_eq!(summaries(&filled), ["Fix the release notes"]);
-    assert!(filled.warnings.is_empty(), "{filled:?}");
     Ok(())
 }
 
 #[test]
-fn a_store_missing_the_checked_out_head_says_so_and_asks_for_a_fill() -> TestResult {
+fn a_store_missing_the_checked_out_head_refuses_and_asks_for_a_fill() -> TestResult {
     let directory = three_commits()?;
     let folder = tempfile::tempdir()?;
     let (_store, service, lagged) = partly_filled(directory.path(), folder.path(), 3)?;
@@ -673,21 +655,12 @@ fn a_store_missing_the_checked_out_head_says_so_and_asks_for_a_fill() -> TestRes
         "Extend the release notes\n",
         "2026-01-01T00:04:00 +0000",
     );
-
-    let answer = service.search_commits(&commit_search("release")?)?;
-
-    assert_eq!(summaries(&answer), ["Fix the release notes"]);
-    assert_eq!(filling_counts(&answer), [(3, 3)], "{answer:?}");
-    let detail = answer
-        .warnings
-        .iter()
-        .find_map(|warning| match warning {
-            ReadWarning::HistoryStoreFilling { detail, .. } => Some(detail.as_str()),
-            _ => None,
-        })
-        .ok_or("the answer says the store is filling")?;
-    assert!(detail.contains("HEAD"), "{detail}");
-    assert_eq!(lagged.load(Ordering::SeqCst), 1, "the read asks for a fill");
+    let error = service
+        .search_commits(&commit_search("release")?)
+        .expect_err("HEAD is not indexed");
+    assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
+    assert!(error.to_string().contains("history 3/3 commits"), "{error}");
+    assert_eq!(lagged.load(Ordering::SeqCst), 1);
     Ok(())
 }
 

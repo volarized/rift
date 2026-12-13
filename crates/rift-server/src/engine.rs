@@ -598,12 +598,6 @@ pub enum OutgoingAnswer<T> {
     /// The engine read ready and prepared no call hierarchy item at the
     /// seed, so the walk refuses the seed and names its kind.
     Unprepared,
-    /// The readiness wait was spent before the engine read ready. The
-    /// session stays live, so a later walk continues from its load.
-    Unsettled {
-        /// Attempts the walk made before the wait was spent.
-        attempts: u64,
-    },
 }
 
 /// The wait before the next attempt, capped by the remaining read deadline.
@@ -1070,7 +1064,7 @@ impl EngineSlot {
     /// The exchange is an incoming walk's, and waits as an outgoing one does
     /// ([`EngineSlot::request_outgoing`]): past the retry table's attempt
     /// bound, up to `deadline`, so a spent wait ends inside the loop with
-    /// an analyzing error and the session kept. A retry still in
+    /// a readiness error and the session kept. A retry still in
     /// flight at `deadline` is abandoned there and counts among the attempts
     /// the walk reports. A wait that follows an attempt the engine answered
     /// while analyzing ends once the session no longer reads analyzing, and
@@ -1153,7 +1147,14 @@ impl EngineSlot {
                     }
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.slug() == errors::lsp::engine_analyzing::SLUG {
+                    self.readiness_failure(Some(&error))
+                } else {
+                    error
+                }
+            })?;
         Ok((answer, settled == Settlement::Unconfirmed))
     }
 
@@ -1166,9 +1167,8 @@ impl EngineSlot {
     /// does not hold a walk back. The waits between attempts follow the
     /// retry table and continue past its attempt bound up to `deadline`, so a
     /// spent wait ends inside the loop: `finish` runs, the session stays
-    /// live, and the answer is `OutgoingAnswer::Unsettled` instead of a
-    /// dropped request that refuses the caller. A retry still in flight at
-    /// `deadline` is abandoned there and ends the walk the same way.
+    /// live, and the read fails with its readiness progress. A retry still in flight at
+    /// `deadline` is abandoned there and fails the read the same way.
     /// [`EngineWalkDeadline::AdmitBefore`] also bounds admission to the slot.
     /// [`EngineWalkDeadline::RetryUntil`] permits a first probe when no retry time remains.
     ///
@@ -1223,12 +1223,7 @@ impl EngineSlot {
             }
             Ok(Some(callees)) => Ok(OutgoingAnswer::Ready(callees)),
             Err(error) if error.slug() == errors::lsp::engine_analyzing::SLUG => {
-                let attempts = error
-                    .context()
-                    .find(|(key, _)| *key == "attempts")
-                    .and_then(|(_, value)| value.parse().ok())
-                    .unwrap_or_default();
-                Ok(OutgoingAnswer::Unsettled { attempts })
+                Err(self.readiness_failure(Some(&error)))
             }
             Err(error) => error.fail(),
         }
@@ -2793,10 +2788,15 @@ done
         })
         .await;
         tokio::time::advance(Duration::from_millis(100)).await;
-        assert!(matches!(
-            queued.await,
-            Ok(OutgoingAnswer::Unsettled { attempts: 0 })
-        ));
+        let refused = queued
+            .await
+            .expect_err("the queued read reached its deadline");
+        assert_eq!(refused.slug(), errors::server::read_unavailable::SLUG);
+        assert!(
+            refused
+                .to_string()
+                .contains("read readiness deadline elapsed")
+        );
         assert_eq!(Instant::now(), cutoff);
         let late = slot
             .request_outgoing(
@@ -2806,10 +2806,13 @@ done
                 EngineWalkDeadline::AdmitBefore(cutoff),
             )
             .await;
-        assert!(matches!(
-            late,
-            Ok(OutgoingAnswer::Unsettled { attempts: 0 })
-        ));
+        let refused = late.expect_err("the read deadline already elapsed");
+        assert_eq!(refused.slug(), errors::server::read_unavailable::SLUG);
+        assert!(
+            refused
+                .to_string()
+                .contains("read readiness deadline elapsed")
+        );
         drop(held);
 
         let state = slot.state.lock().await;
@@ -3274,16 +3277,15 @@ done
         pool.shutdown().await;
     }
 
-    /// A wait spent before the engine reads ready answers `Unsettled` and
-    /// keeps the session, where a request dropped at its deadline discards it.
+    /// A read whose engine stays unready fails at its deadline and keeps the session.
     ///
     /// The deadline bounds the waits between attempts and the retries they
     /// lead to: the second attempt starts under it and is held past it, and
-    /// the walk abandons that attempt at the deadline and still answers. The
+    /// the walk abandons that attempt at the deadline and reports progress. The
     /// engine starts before the deadline is taken ([`start_engine`]).
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_spent_walk_wait_answers_unsettled_and_keeps_the_session() {
+    async fn a_spent_walk_wait_refuses_with_progress_and_keeps_the_session() {
         let directory = tempfile::tempdir().expect("workspace");
         let pool = analyzing_slot(directory.path(), 50);
         let key = LspProcessKey::named("rust");
@@ -3314,7 +3316,7 @@ done
                 deadline,
             )
             .await
-            .expect("a spent wait is an answer, not a failure");
+            .expect_err("the read stayed unready until its deadline");
         let returned = Instant::now();
         let times = times.lock().expect("attempt times").clone();
         rift_tracing::info!(
@@ -3324,10 +3326,12 @@ done
             answer = ?answer,
             "spent walk"
         );
-        assert_eq!(
-            answer,
-            OutgoingAnswer::Unsettled { attempts: 2 },
-            "the wait after the first attempt fits the deadline, the held second one is abandoned"
+        assert_eq!(answer.slug(), errors::server::read_unavailable::SLUG);
+        assert!(answer.to_string().contains("after 2 attempts"), "{answer}");
+        assert!(
+            answer
+                .to_string()
+                .contains("read readiness deadline elapsed")
         );
         assert_eq!(
             attempts.load(std::sync::atomic::Ordering::SeqCst),
@@ -3439,10 +3443,10 @@ done
         }
     }
 
-    /// A spent wait on a retryable refusal answers like analyzing and keeps
-    /// the session for outgoing and incoming walks.
+    /// A retryable refusal spends the read deadline and reports progress while
+    /// preserving the session for outgoing and incoming walks.
     #[tokio::test(start_paused = true)]
-    async fn a_retryable_refusal_at_a_spent_walk_wait_answers_unsettled() {
+    async fn a_retryable_refusal_at_a_spent_walk_wait_reports_progress() {
         const CONTENT_MODIFIED: i64 = -32_801;
         let directory = tempfile::tempdir().expect("workspace");
         let mut refusals = vec![Some(CONTENT_MODIFIED); 5];
@@ -3460,13 +3464,13 @@ done
                 outgoing_deadline,
             )
             .await
-            .expect("a retryable refusal at the spent wait is an answer");
+            .expect_err("the retryable refusal spent the read deadline");
         let outgoing_attempts = attempts.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(
-            answer,
-            OutgoingAnswer::Unsettled {
-                attempts: outgoing_attempts
-            }
+        assert_eq!(answer.slug(), errors::server::read_unavailable::SLUG);
+        assert!(
+            answer
+                .to_string()
+                .contains(&format!("after {outgoing_attempts} attempts"))
         );
         assert_eq!(Instant::now(), outgoing_deadline);
         assert!(
@@ -3485,18 +3489,15 @@ done
             )
             .await
             .expect_err("the incoming walk reports the spent wait");
-        assert_eq!(incoming.slug(), errors::lsp::engine_analyzing::SLUG);
+        assert_eq!(incoming.slug(), errors::server::read_unavailable::SLUG);
         assert_eq!(Instant::now(), deadline, "the last reply was withheld");
-        let incoming_attempts = incoming
-            .context()
-            .find(|(key, _)| *key == "attempts")
-            .expect("the error counts its attempts")
-            .1
-            .parse::<u64>()
-            .expect("attempt count");
-        assert_eq!(
-            attempts.load(std::sync::atomic::Ordering::SeqCst),
-            outgoing_attempts + incoming_attempts
+        let incoming_attempts =
+            attempts.load(std::sync::atomic::Ordering::SeqCst) - outgoing_attempts;
+        assert!(incoming_attempts > 0);
+        assert!(
+            incoming
+                .to_string()
+                .contains(&format!("after {incoming_attempts} attempts"))
         );
         assert!(slot.state.lock().await.session.is_some());
         pool.shutdown().await;
@@ -3739,7 +3740,7 @@ done
 
     /// An incoming report that never settles - a ready engine answering no reference
     /// beyond the seed's own - keeps the walk waiting until its deadline, and the spent
-    /// wait answers an analyzing error with the session kept, as a wait spent on
+    /// wait reports readiness progress with the session kept, as a wait spent on
     /// an engine still analyzing does. The engine starts before the deadline is taken
     /// ([`start_engine`]).
     #[cfg(unix)]
@@ -3766,11 +3767,13 @@ done
         let returned = Instant::now();
         let times = times.lock().expect("attempt times").clone();
         let made = attempts.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(spent.slug(), errors::server::read_unavailable::SLUG);
+        assert!(made >= 2);
         assert!(
-            spent.context().any(|(key, value)| {
-                key == "attempts" && value == made.to_string() && made >= 2
-            }),
-            "{made} attempts: {spent:?}"
+            spent
+                .to_string()
+                .contains(&format!("after {made} attempts")),
+            "{spent}"
         );
         assert_waits_under_the_deadline(&table("sh").retry, deadline, &times, returned);
         assert!(
@@ -3828,10 +3831,8 @@ done
         };
         let (spent, ()) = tokio::join!(request, owe);
         let spent = spent.expect_err("a partial report never settles");
-        assert!(
-            spent.context().any(|(key, _)| key == "attempts"),
-            "{spent:?}"
-        );
+        assert_eq!(spent.slug(), errors::server::read_unavailable::SLUG);
+        assert!(spent.to_string().contains("attempts"), "{spent}");
         assert!(
             !directory.path().join("notified.log").exists(),
             "past the bound the live session is told nothing"

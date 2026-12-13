@@ -7,8 +7,8 @@ use std::collections::HashSet;
 use rift_error::errors;
 use rift_history_store::StoreReads;
 use rift_protocol::read::{
-    COMMIT_MESSAGE_BYTES_MAX, COMMIT_PATHS_MAX, CommitHit, ProjectPath, ReadWarning, RevisionId,
-    SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget, SearchResult, SearchScope,
+    COMMIT_MESSAGE_BYTES_MAX, COMMIT_PATHS_MAX, CommitHit, ProjectPath, RevisionId, SearchHit,
+    SearchHitTarget, SearchParams, SearchParamsTarget, SearchResult, SearchScope,
 };
 use rift_ranking::{ParsedQuery, QueryPhase};
 
@@ -76,9 +76,8 @@ pub(super) fn commit_conflict(params: &SearchParams) -> Option<RiftError> {
 impl ReadService {
     /// Answers one commit search from the attached history store: the commits whose
     /// message carries every term of `query`, then the ones carrying some, each group
-    /// newest first, bounded by the index's `results_max`. While the store lacks a commit
-    /// the history task's latest fill selects, or the commit `HEAD` names, the answer
-    /// carries `history_store_filling`.
+    /// newest first, bounded by the index's `results_max`. The caller waits for the
+    /// history fill before reading; a store that still owes selected commits refuses.
     ///
     /// # Errors
     ///
@@ -97,12 +96,8 @@ impl ReadService {
         let parsed = parsed_query(query)?;
         let stored = self.commit_store()?;
         let reads = stored.connect()?;
-        // The filler records progress after writing its batch. Read progress first
-        // so a completed batch cannot hide the warning on older search results.
-        let mut warnings: Vec<ReadWarning> = stored
-            .filling(&reads, self.index().root())?
-            .into_iter()
-            .collect();
+        stored.require_ready(&reads, self.index().root())?;
+        let mut warnings = Vec::new();
         let results_max = self.index().results_max();
         let matched = rift_tracing::traced!(component = "search", operation = "search.commits", {
             matched_commits(&reads, &parsed, results_max)

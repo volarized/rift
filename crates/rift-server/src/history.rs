@@ -26,8 +26,7 @@ use rift_index::{SymbolMatch, WorkspaceIndex};
 use rift_protocol::configuration::{HISTORY_REVISIONS_MAX, HistoryConfiguration, HistoryStrategy};
 use rift_protocol::read::{
     CO_CHANGE_COMMIT_DECLARATIONS_MAX, CommitAuthor, HistoryCommit, HistoryEdge,
-    ProjectPath as WireProjectPath, ReadWarning, RevisionId, SymbolFqdn, SymbolHistory,
-    SymbolVersionKind,
+    ProjectPath as WireProjectPath, RevisionId, SymbolFqdn, SymbolHistory, SymbolVersionKind,
 };
 use rift_protocol::revision::Revision;
 use rift_syntax::{SyntaxDocument, SyntaxLimits, SyntaxProvider, SyntaxSource, SyntaxSymbol};
@@ -60,8 +59,7 @@ pub struct StoredHistory {
 
 impl StoredHistory {
     /// The store `reader` opens, filled under `strategy`. A read that meets
-    /// a served revision the store does not hold yet calls `lagging` once
-    /// and answers from what the store holds.
+    /// a served revision the store does not hold yet calls `lagging` to request a fill.
     #[must_use]
     pub fn new(
         reader: StoreReader,
@@ -88,32 +86,22 @@ impl StoredHistory {
         Arc::clone(&self.progress)
     }
 
-    /// The `history_store_filling` warning a commit search over `reads`
-    /// carries, or `None` when the store holds every commit the latest fill
-    /// selects and, under `everything`, the commit `HEAD` names in the
-    /// workspace at `root`.
-    ///
-    /// A store missing `HEAD`'s commit was planned against an older head, so
-    /// the read asks the history task to fill, as a lagging timeline does.
-    /// Before the task's first plan lands there is nothing to compare with,
-    /// and no warning.
+    /// Whether the latest fill plan and its selected revisions can answer a read.
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when `HEAD` does not resolve or the store cannot
-    /// be read.
-    pub(crate) fn filling(
-        &self,
-        reads: &StoreReads,
-        root: &Path,
-    ) -> Result<Option<ReadWarning>, RiftError> {
+    /// Returns [`RiftError`] when the store or the checked-out revision cannot be read.
+    pub fn ready(&self, root: &Path) -> Result<bool, RiftError> {
+        self.ready_with(&self.connect()?, root)
+    }
+
+    fn ready_with(&self, reads: &StoreReads, root: &Path) -> Result<bool, RiftError> {
         let Some(counts) = self.progress.counts() else {
-            return Ok(None);
+            return Ok(false);
         };
         let head_missing = match self.strategy {
             HistoryStrategy::Everything => {
-                let head =
-                    Repository::open(root).and_then(|repository| repository.resolve("HEAD"))?;
+                let head = Repository::open(root)?.resolve("HEAD")?;
                 reads.commit(&head.commit_id())?.is_none()
             }
             HistoryStrategy::Selective => false,
@@ -121,7 +109,34 @@ impl StoredHistory {
         if head_missing {
             (self.lagging)();
         }
-        Ok(counts.filling_warning(head_missing))
+        Ok(counts.analyzed() == counts.total() && !head_missing)
+    }
+
+    /// Refuses a synchronous read whose caller has not established history readiness.
+    pub(crate) fn require_ready(&self, reads: &StoreReads, root: &Path) -> Result<(), RiftError> {
+        if self.ready_with(reads, root)? {
+            return Ok(());
+        }
+        let status = rift_protocol::lock::ServerIndexStatus {
+            indexing: true,
+            phase: Some(rift_protocol::lock::IndexPhase::Publishing),
+            ..Default::default()
+        };
+        let progress = status.progress_text(|count| count.to_string());
+        let detail = self.progress.counts().map_or_else(
+            || format!("{progress}; waiting for the history fill plan"),
+            |counts| {
+                format!(
+                    "{progress}; history {}/{} commits analyzed; waiting for selected revisions",
+                    counts.analyzed(),
+                    counts.total()
+                )
+            },
+        );
+        errors::server::read_unavailable()
+            .operation("history read")
+            .detail(detail)
+            .fail()
     }
 }
 
@@ -131,6 +146,7 @@ impl StoredHistory {
 #[derive(Debug, Default)]
 pub struct FillProgress {
     latest: Mutex<Option<FillCounts>>,
+    changed: tokio::sync::Notify,
 }
 
 impl FillProgress {
@@ -142,6 +158,7 @@ impl FillProgress {
             owed: u64::try_from(owed.min(selected)).unwrap_or(u64::MAX),
         };
         *self.lock() = Some(counts);
+        self.changed.notify_waiters();
     }
 
     /// Records one written batch of `commits` commits the latest plan owed.
@@ -151,6 +168,12 @@ impl FillProgress {
                 .owed
                 .saturating_sub(u64::try_from(commits).unwrap_or(u64::MAX));
         }
+        self.changed.notify_waiters();
+    }
+
+    /// A notification created before checking counts observes the next plan or batch.
+    pub fn changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
     }
 
     /// The latest plan's counts, or `None` before the first plan lands.
@@ -186,33 +209,6 @@ impl FillCounts {
     #[must_use]
     pub const fn total(self) -> u64 {
         self.total
-    }
-
-    /// The warning these counts call for: one while the store lacks a
-    /// selected commit, or the served `HEAD` commit when `head_missing`.
-    fn filling_warning(self, head_missing: bool) -> Option<ReadWarning> {
-        let analyzed = self.analyzed();
-        let detail = match (head_missing, self.owed) {
-            (true, _) => format!(
-                "the history store has not analyzed the commit HEAD names yet, and holds \
-                 {analyzed} of the {} commits its latest fill selects, so a commit it has \
-                 not reached answers nothing; the fill runs in the background, and a later \
-                 search answers the rest",
-                self.total
-            ),
-            (false, 0) => return None,
-            (false, _) => format!(
-                "the history store holds {analyzed} of the {} commits its latest fill \
-                 selects, so a commit it has not reached answers nothing; the fill runs in \
-                 the background, and a later search answers the rest",
-                self.total
-            ),
-        };
-        Some(ReadWarning::HistoryStoreFilling {
-            analyzed,
-            total: self.total,
-            detail,
-        })
     }
 }
 
@@ -1938,13 +1934,13 @@ mod tests {
         let (everything, _) = stored(&store, HistoryStrategy::Everything);
         selective.progress().record_plan(2, 1);
         everything.progress().record_plan(2, 1);
-        let counts = selective.progress().counts().ok_or("a plan landed")?;
-
-        let warning = selective.filling(&selective.connect()?, unversioned.path())?;
-        let refused = everything.filling(&everything.connect()?, unversioned.path());
-
-        assert!(warning.is_some());
-        assert_eq!(warning, counts.filling_warning(false));
+        let pending = selective
+            .require_ready(&selective.connect()?, unversioned.path())
+            .expect_err("one selected commit is pending");
+        assert_eq!(pending.slug(), errors::server::read_unavailable::SLUG);
+        let refused = everything.ready(unversioned.path());
+        selective.progress().record_written(1);
+        assert!(selective.ready(unversioned.path())?);
         assert_eq!(lagged.load(Ordering::SeqCst), 0);
         assert!(refused.is_err(), "`everything` reads the commit HEAD names");
         let rendered = format!("{selective:?}");

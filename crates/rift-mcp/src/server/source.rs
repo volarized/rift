@@ -18,7 +18,11 @@ impl RiftMcp {
         let request = ReadSourceParams::bytes(selected);
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_for_revisions(wire::ErrorPhase::Read, deadline)
+            .published_for_revisions(
+                wire::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::Skipped,
+            )
             .await
             .map_err(ErrorData::from)?;
         let result = if address.namespace() == SourceNamespace::Local {
