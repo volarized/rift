@@ -1,6 +1,7 @@
 //! TypeScript and JavaScript module identities from captured package metadata.
 
 use rift_syntax::EcmaScriptExtension;
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -242,8 +243,7 @@ fn prepare_relative_files(
 ) {
     for (position, file) in selected.iter().enumerate() {
         let language = file.syntax.language();
-        let supported = matches!(language.name.as_str(), "javascript" | "typescript")
-            && matches!(language.dialect.as_deref(), None | Some("tsx"));
+        let supported = ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript);
         if supported
             && !prepared.anchors.contains_key(file.path.as_str())
             && selected_source_is_valid(files, file)
@@ -374,7 +374,9 @@ fn prepare_ambient_modules(
         return;
     }
     for file in selected {
-        if file.syntax.language().name == "typescript" && selected_source_is_valid(files, file) {
+        if ShippedLanguage::of(file.syntax.language()).is_some_and(ShippedLanguage::is_typescript)
+            && selected_source_is_valid(files, file)
+        {
             let ambient = declaration_anchors(input, file, None);
             if !ambient.is_empty() {
                 let anchors = prepared
@@ -441,7 +443,9 @@ fn place_scoped_function_parameters(
     anchors: &mut BTreeMap<String, SymbolFqdn>,
     scopes: &rift_syntax::ScopedIdentityAnchors,
 ) {
-    if scopes.is_empty() || file.syntax.language().name != "javascript" {
+    if scopes.is_empty()
+        || ShippedLanguage::of(file.syntax.language()) != Some(ShippedLanguage::JavaScript)
+    {
         return;
     }
     let Some(facts) = file.syntax.static_facts() else {
@@ -691,10 +695,8 @@ fn declaration_targets<'facts>(
 }
 
 fn selected_source_is_valid(files: &PackageFiles<'_>, file: &SelectedFile<'_>) -> bool {
-    matches!(
-        file.syntax.language().name.as_str(),
-        "typescript" | "javascript"
-    ) && file.syntax.source_digest().is_some()
+    ShippedLanguage::of(file.syntax.language()).is_some_and(ShippedLanguage::is_ecmascript)
+        && file.syntax.source_digest().is_some()
         && files.contains_source(file.path, file.source.len())
 }
 
@@ -1162,8 +1164,10 @@ fn map_declared_types(
     };
     if types.next().is_some()
         || implementations.next().is_some()
-        || types_file.syntax.language().name != "typescript"
-        || implementation.syntax.language().name != "javascript"
+        || !ShippedLanguage::of(types_file.syntax.language())
+            .is_some_and(ShippedLanguage::is_typescript)
+        || ShippedLanguage::of(implementation.syntax.language())
+            != Some(ShippedLanguage::JavaScript)
         || !selected_source_is_valid(files, types_file)
         || !selected_source_is_valid(files, implementation)
     {

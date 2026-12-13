@@ -3,6 +3,7 @@
 mod address;
 pub(super) use address::symbol_address;
 
+use rift_syntax::ShippedLanguage;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound::{Included, Unbounded},
@@ -378,7 +379,7 @@ fn finish_context(
         }));
     }
     for file in selected {
-        if file.syntax.language().name == "python" {
+        if ShippedLanguage::of(file.syntax.language()) == Some(ShippedLanguage::Python) {
             prepared.anchors.insert(
                 file.path.as_str().to_owned(),
                 captured
@@ -471,7 +472,9 @@ fn identity_anchors_with_roots(
     roots: &[PackageImportRoot],
     ordinary_python_paths: &BTreeSet<&str>,
 ) -> BTreeMap<String, SymbolFqdn> {
-    if syntax.language().name != "python" || syntax.language().dialect.is_some() {
+    if ShippedLanguage::of(syntax.language()) != Some(ShippedLanguage::Python)
+        || syntax.language().dialect.is_some()
+    {
         return BTreeMap::new();
     }
     let digest = source.source_digest();

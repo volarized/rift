@@ -97,6 +97,12 @@ impl ShippedLanguage {
         )
     }
 
+    /// Whether the variant is TypeScript in either dialect.
+    #[must_use]
+    pub const fn is_typescript(self) -> bool {
+        matches!(self, Self::TypeScript | Self::TypeScriptTsx)
+    }
+
     /// The language name this variant spells on the wire, without its dialect.
     #[must_use]
     pub const fn name(self) -> &'static str {

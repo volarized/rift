@@ -170,7 +170,7 @@ fn prepared_observed(
             };
             let provider_language =
                 languages.map_or_else(|| language.clone(), |languages| languages[index].language());
-            if provider_language.name == "javascript" {
+            if ShippedLanguage::of(&provider_language) == Some(ShippedLanguage::JavaScript) {
                 JavaScriptSyntaxProvider::default().analyze(source, input.limits().syntax())
             } else {
                 TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript)

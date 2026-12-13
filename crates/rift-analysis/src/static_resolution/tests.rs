@@ -837,6 +837,7 @@ fn test_typescript_declared_receiver_types_resolve_imported_members() {
 }
 
 use rift_protocol::{identity::SymbolNamespace, read::Language};
+use rift_syntax::ShippedLanguage;
 use rift_syntax::{SyntaxDocument, SyntaxLimits, SyntaxSource, registry};
 
 use std::fmt::Write as _;
@@ -1883,7 +1884,7 @@ fn resolution_with_contents(
                 ),
         })
         .collect::<Vec<_>>();
-    if language.name == "rust" {
+    if ShippedLanguage::of(&language) == Some(ShippedLanguage::Rust) {
         let placements = placed
             .iter()
             .map(|placed| &placed.placement)

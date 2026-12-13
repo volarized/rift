@@ -6,6 +6,7 @@ use rift_protocol::{
     read::Language,
 };
 use rift_syntax::EcmaScriptExtension;
+use rift_syntax::ShippedLanguage;
 use unicode_normalization::UnicodeNormalization;
 
 pub(in crate::analyzer) fn symbol_address(
@@ -16,7 +17,7 @@ pub(in crate::analyzer) fn symbol_address(
     namespace.validate()?;
     let mut module = path.module().to_vec();
     if path.is_file() {
-        if !matches!(language.name.as_str(), "javascript" | "typescript") {
+        if !ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript) {
             return errors::analysis::package_input_identity_invalid().fail();
         }
         let file = module
@@ -51,7 +52,7 @@ pub(in crate::analyzer) fn symbol_address(
         .declarations()
         .iter()
         .map(|member| {
-            if language.name == "python" {
+            if ShippedLanguage::of(language) == Some(ShippedLanguage::Python) {
                 member.nfkc().collect()
             } else {
                 member.clone()

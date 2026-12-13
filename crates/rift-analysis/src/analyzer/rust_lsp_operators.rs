@@ -1,5 +1,6 @@
 //! Checked Rust operator sites and the authored calls a language server resolves.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -316,7 +317,7 @@ pub(super) fn checked_units<'a>(
         .filter_map(|object| {
             let id = object.fqdn.as_ref()?;
             let identity = SymbolFqdn::parse(id.as_str()).ok()?;
-            (object.language.name == "rust"
+            (ShippedLanguage::of(&object.language) == Some(ShippedLanguage::Rust)
                 && object.kinds.contains(&SymbolKind::Callable)
                 && identity.matches_namespace(&publication.namespace))
             .then_some((id, object))
@@ -351,7 +352,7 @@ pub(super) fn checked_units<'a>(
         .units
         .iter()
         .filter_map(|unit| {
-            if unit.language.name != "rust"
+            if ShippedLanguage::of(&unit.language) != Some(ShippedLanguage::Rust)
                 || !unit.source_complete
                 || !paths.contains(unit.path.0.as_str())
             {

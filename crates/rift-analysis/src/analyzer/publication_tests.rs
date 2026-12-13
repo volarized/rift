@@ -6,6 +6,7 @@ use crate::{
     PackageSource,
 };
 use rift_core::ProjectPath;
+use rift_syntax::ShippedLanguage;
 
 mod aliases;
 mod annotations;
@@ -365,16 +366,15 @@ fn coverage_retains_each_actual_selected_language() {
         .collect::<Vec<_>>();
     assert_eq!(languages, ["javascript", "python"]);
     assert!(
-        result
-            .objects
-            .iter()
-            .any(|object| object.language.name == "javascript")
+        result.objects.iter().any(
+            |object| ShippedLanguage::of(&object.language) == Some(ShippedLanguage::JavaScript)
+        )
     );
     assert!(
         result
             .objects
             .iter()
-            .any(|object| object.language.name == "python")
+            .any(|object| ShippedLanguage::of(&object.language) == Some(ShippedLanguage::Python))
     );
     assert!(
         result

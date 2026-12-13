@@ -21,6 +21,7 @@
 //! Building stops at [`EDGES_MAX`] edges and [`EdgeStore::dropped_edges`] counts the rest. Static
 //! resolution ends on its work budgets. [`EdgeStore::is_complete`] reports both.
 
+use rift_syntax::ShippedLanguage;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -269,7 +270,7 @@ impl UnitDefinitions {
         let mut by_unit: BTreeMap<SourceUnitId, Vec<(u64, u64, SymbolFqdn)>> = BTreeMap::new();
         let mut namespaces = BTreeMap::<SourceUnitId, (SymbolFqdn, usize)>::new();
         let mut declared_edge_modules = BTreeMap::<SourceUnitId, SymbolFqdn>::new();
-        let rust = rift_syntax::ShippedLanguage::Rust.language();
+        let rust = ShippedLanguage::Rust.language();
         // A Rust source module shares its record with the `mod` item of its parent file,
         // so only its own whole-file contribution is classified as the module.
         let rust_source_module = |facts: &rift_core::PortableSymbolFacts| {
@@ -295,7 +296,8 @@ impl UnitDefinitions {
                         .clone()
                         .filter_map(|(_, facts)| facts)
                         .any(|facts| {
-                            facts.language().name == "python" && facts.kind().0 == "module"
+                            ShippedLanguage::of(facts.language()) == Some(ShippedLanguage::Python)
+                                && facts.kind().0 == "module"
                         })
                 });
                 if python_module || facts.is_some_and(rust_source_module) {

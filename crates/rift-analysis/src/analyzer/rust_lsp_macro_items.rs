@@ -1,5 +1,6 @@
 //! Uses locally selected Rust expansions to establish the identities of written name tokens.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, SourceRange, SourceUnitId};
@@ -891,7 +892,7 @@ fn same_source(
         return false;
     };
     unit.source_complete
-        && unit.language.name == "rust"
+        && ShippedLanguage::of(&unit.language) == Some(ShippedLanguage::Rust)
         && identity.source_owner() == Some(&publication.namespace.address_namespace())
         && identity.key().as_str() == path.as_str()
         && digest == FileDigest::of(unit.source.as_bytes())

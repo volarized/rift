@@ -1120,7 +1120,7 @@ fn original_source_is_valid(
 }
 
 fn source_is_valid(syntax: &SyntaxFacts) -> bool {
-    rift_syntax::ShippedLanguage::of(syntax.language()) == Some(rift_syntax::ShippedLanguage::Rust)
+    ShippedLanguage::of(syntax.language()) == Some(ShippedLanguage::Rust)
 }
 
 fn module_has_default_path(symbol: &rift_syntax::SyntaxSymbol) -> bool {
@@ -2350,7 +2350,7 @@ pub(super) fn module_source_paths(
         }
     }
     for document in documents {
-        if document.syntax().language().name != "rust" {
+        if ShippedLanguage::of(document.syntax().language()) != Some(ShippedLanguage::Rust) {
             continue;
         }
         let path = document.path().as_str();

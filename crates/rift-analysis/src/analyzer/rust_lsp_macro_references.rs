@@ -1,5 +1,6 @@
 //! Checks uses of original Rust macro names after admitting their declarations.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, ReferenceRole, SourceRange};
@@ -199,7 +200,7 @@ fn macro_targets<'a>(
             let identity = object.fqdn.as_ref()?;
             let owner = SymbolFqdn::parse(identity.as_str()).ok()?;
             (owner.matches_namespace(&publication.namespace)
-                && object.language.name == "rust"
+                && ShippedLanguage::of(&object.language) == Some(ShippedLanguage::Rust)
                 && matches!(
                     object.kind.0.as_str(),
                     RustSymbolKind::ENUM
@@ -219,7 +220,7 @@ fn macro_targets<'a>(
         .filter_map(|unit| {
             if !paths.contains(unit.path.0.as_str())
                 || !unit.source_complete
-                || unit.language.name != "rust"
+                || ShippedLanguage::of(&unit.language) != Some(ShippedLanguage::Rust)
             {
                 return None;
             }
@@ -768,7 +769,7 @@ pub fn unrelated() -> u8 {
         publication
             .coverage
             .iter_mut()
-            .find(|coverage| coverage.language.name == "rust")
+            .find(|coverage| ShippedLanguage::of(&coverage.language) == Some(ShippedLanguage::Rust))
             .expect("Rust package coverage")
             .facts
             .push(FactCoverage {

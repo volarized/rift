@@ -1,5 +1,6 @@
 //! Logical stub package roots backed by captured wheel ownership.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::BTreeSet;
 
 use rift_dependency::{
@@ -18,7 +19,7 @@ pub(in crate::analyzer::module) fn stub_wheel_root(
     let SymbolNamespace::Package { manager, name, .. } = input.namespace() else {
         return None;
     };
-    if manager != "pypi" || input.language().name != "python" {
+    if manager != "pypi" || ShippedLanguage::of(input.language()) != Some(ShippedLanguage::Python) {
         return None;
     }
     let version = input.release_version()?;

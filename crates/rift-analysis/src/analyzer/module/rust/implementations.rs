@@ -1,5 +1,6 @@
 //! Places implementations written outside their type's module on the type's identity.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::{SymbolFqdn, SymbolPath};
@@ -148,7 +149,7 @@ fn placements<'source>(
         if let Some(facts) = file.syntax.static_facts()
             && let Some(module) = file_modules.get(path)
             && let Some(anchors) = anchors.get(path)
-            && file.syntax.language().name == "rust"
+            && ShippedLanguage::of(file.syntax.language()) == Some(ShippedLanguage::Rust)
         {
             files.push((file, facts, module.as_slice(), anchors));
         }

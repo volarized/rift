@@ -2,6 +2,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol};
 use rift_protocol::revision::{Revision, RevisionPoint};
+use rift_syntax::ShippedLanguage;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -106,7 +107,7 @@ impl<'input> PackageDependency<'input> {
             || self.manifest.text() != admitted.text()
             || self.manifest.source_unit() != admitted.source_unit()
             || self.manifest.origin() != admitted.origin()
-            || input.language().name != "rust"
+            || ShippedLanguage::of(input.language()) != Some(ShippedLanguage::Rust)
             || input.language().dialect.is_some()
             || self.publication.analyzer_revision != crate::analyzer_revision()
         {
@@ -234,7 +235,7 @@ impl<'input> PackageDependency<'input> {
     ) -> Option<(&'input PackageSymbol, &'input PackageSourceUnit)> {
         let parsed = SymbolFqdn::parse(identity.as_str()).ok()?;
         if !parsed.matches_namespace(&self.publication.namespace)
-            || parsed.language().name != "rust"
+            || ShippedLanguage::of(&parsed.language()) != Some(ShippedLanguage::Rust)
             || parsed.language().dialect.is_some()
         {
             return None;

@@ -1,5 +1,6 @@
 //! Reuses Rust namespace preparation when a workspace changes only ECMAScript source.
 
+use rift_syntax::ShippedLanguage;
 use std::sync::{Arc, Weak};
 
 use rift_syntax::{EcmaScriptExtension, SyntaxFacts};
@@ -291,10 +292,8 @@ fn source_witnesses(documents: &[&IndexedFile]) -> Vec<(Weak<String>, Weak<Synta
 /// the key. The resolver validates the Rust language before reading that source as Rust.
 /// Cargo configuration and every other context input are checked in full.
 fn checks_source(file: &IndexedFile) -> bool {
-    let ecmascript = matches!(
-        file.syntax().language().name.as_str(),
-        "javascript" | "typescript"
-    );
+    let ecmascript =
+        ShippedLanguage::of(file.syntax().language()).is_some_and(ShippedLanguage::is_ecmascript);
     let extension = file
         .path()
         .as_str()
@@ -320,9 +319,9 @@ fn inventory_key(input: &ModulePlacementInput<'_>, documents: &[&IndexedFile]) -
         || !input.import_roots().is_empty()
         || !input.modules().is_empty()
         || input.files().len() != documents.len()
-        || !documents
-            .iter()
-            .any(|file| file.syntax().language().name == "rust")
+        || !documents.iter().any(|file| {
+            ShippedLanguage::of(file.syntax().language()) == Some(ShippedLanguage::Rust)
+        })
     {
         return None;
     }
