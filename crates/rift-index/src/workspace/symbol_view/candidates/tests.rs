@@ -40,11 +40,21 @@ fn row(
     language: &str,
     binding: &[(&str, &str)],
 ) -> Contribution {
+    row_with_kind(owner, member, uri, language, binding, "method")
+}
+fn row_with_kind(
+    owner: &str,
+    member: &str,
+    uri: &str,
+    language: &str,
+    binding: &[(&str, &str)],
+    kind: &str,
+) -> Contribution {
     let facts = PortableSymbolFacts::new(
         Language::from_identity_segment(language).expect("language"),
         "parse",
         "Parser.parse",
-        ExactKind("method".into()),
+        ExactKind(kind.into()),
     )
     .signatures(vec![
         serde_json::from_value(serde_json::json!({"display":member,"language":language}))
@@ -77,6 +87,93 @@ fn row(
     .source_address(SourceAddress::parse(uri).expect("origin address"))
     .build()
     .expect("admitted contribution")
+}
+
+#[test]
+fn typescript_enum_groups_require_full_bindings_and_keep_unrelated_kinds_separate() {
+    let owner = "rift://symbol/local/~/typescript/index#Mode";
+    let mut rows = Vec::new();
+    for resolution in ["one", "two"] {
+        for (member, kind) in [
+            ("first", "enum"),
+            ("second", "enum"),
+            ("extension", "namespace"),
+        ] {
+            rows.push(row_with_kind(
+                owner,
+                &format!("{resolution}.{member}"),
+                &format!("rift://source?namespace=local&key={member}"),
+                "typescript",
+                &[("module", "app"), ("resolution", resolution)],
+                kind,
+            ));
+        }
+    }
+    for (member, kind, resolution) in [
+        ("alias", "type", "one"),
+        ("invalid.enum", "enum", "invalid"),
+        ("invalid.class", "class", "invalid"),
+    ] {
+        rows.push(row_with_kind(
+            owner,
+            member,
+            &format!("rift://source?namespace=local&key={member}"),
+            "typescript",
+            &[("module", "app"), ("resolution", resolution)],
+            kind,
+        ));
+    }
+    let graph = graph(rows);
+    let request: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/typescript/index#Mode"}))
+            .expect("request");
+    let catalog = catalog(&graph, &request.fqdn, true, &BTreeMap::new()).expect("catalog");
+    let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&request) else {
+        panic!("candidates")
+    };
+    assert_eq!(candidates.len(), 5);
+    assert_eq!(catalog.contributions().count(), 9);
+    for resolution in ["one", "two"] {
+        let mut selected = request.clone();
+        selected.binding = Some(
+            SymbolBinding::new(BTreeMap::from([
+                ("module".into(), "app".into()),
+                ("resolution".into(), resolution.into()),
+            ]))
+            .expect("binding"),
+        );
+        selected.source =
+            Some(SourceAddress::parse("rift://source?namespace=local&key=second").expect("source"));
+        let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&selected) else {
+            panic!("selected candidate")
+        };
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].binding, selected.binding);
+        assert_eq!(candidates[0].sources.len(), 1);
+        let identities = catalog.identities(&selected).expect("selected identity");
+        assert_eq!(identities.len(), 1);
+        let members = catalog
+            .candidate_contributions(identities[0])
+            .filter(|member| selected.accepts_source(&member.source().uri))
+            .collect::<Vec<_>>();
+        assert_eq!(members.len(), 1);
+        assert_eq!(
+            members[0].member().symbol().as_str(),
+            format!("{resolution}.second")
+        );
+    }
+    let mut partial = request;
+    partial.binding = Some(
+        SymbolBinding::new(BTreeMap::from([("module".into(), "app".into())]))
+            .expect("partial binding"),
+    );
+    assert!(matches!(
+        catalog.read(&partial),
+        SymbolCandidatesResult::Unavailable {
+            reason: rift_protocol::symbol_read::SymbolUnavailableReason::Selection,
+            ..
+        }
+    ));
 }
 #[test]
 fn admitted_java_overloads_and_jpms_bindings_keep_candidates_and_graph_identity() {
@@ -243,6 +340,92 @@ fn resolved_typescript_declarations_group_with_javascript_implementation() {
             .collect::<std::collections::BTreeSet<_>>(),
         std::collections::BTreeSet::from(["javascript", "typescript"])
     );
+}
+
+#[test]
+fn typescript_enum_sources_and_namespace_keep_one_candidate_after_source_selection() {
+    for namespace in [false, true] {
+        let root = tempfile::tempdir().expect("workspace");
+        let mut source =
+            String::from("export enum Mode { One = 1 }\nexport enum Mode { Two = 2 }\n");
+        if namespace {
+            source.push_str("export namespace Mode { export const value = 3; }\n");
+        }
+        std::fs::write(root.path().join("index.ts"), source).expect("source");
+        std::fs::write(
+            root.path().join("other.ts"),
+            "export enum Mode { Other = 4 }\n",
+        )
+        .expect("independent module");
+        let index = WorkspaceIndex::build(
+            root.path(),
+            crate::WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+        )
+        .expect("index");
+        let request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+            "fqdn":"rift://symbol/typescript/index#Mode", "include":["signatures"]
+        }))
+        .expect("request");
+        let catalog = index.symbol_candidates(&request.fqdn).expect("catalog");
+        let SymbolCandidatesResult::Candidates {
+            candidates,
+            pagination,
+            ..
+        } = catalog.read(&request)
+        else {
+            panic!("enum candidate");
+        };
+        assert_eq!(candidates.len(), 1, "namespace={namespace}");
+        assert_eq!(pagination.total, 1);
+        assert_eq!(candidates[0].sources.len(), if namespace { 3 } else { 2 });
+        let identities = catalog.identities(&request).expect("candidate identity");
+        assert_eq!(identities.len(), 1);
+        let view = index.symbol_view().expect("captured publication");
+        for source in &candidates[0].sources {
+            let mut selected = request.clone();
+            selected.source = Some(source.uri.clone());
+            selected.binding = candidates[0].binding.clone();
+            let answer = catalog.read(&selected);
+            let SymbolCandidatesResult::Candidates {
+                candidates,
+                pagination,
+                ..
+            } = &answer
+            else {
+                panic!("source-selected enum candidate");
+            };
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(pagination.total, 1);
+            assert_eq!(
+                candidates[0].sources.as_slice(),
+                std::slice::from_ref(source)
+            );
+            assert_eq!(
+                catalog.identities(&selected).expect("selected identity"),
+                identities
+            );
+            let members = catalog
+                .candidate_contributions(identities[0])
+                .filter(|member| selected.accepts_source(&member.source().uri))
+                .collect::<Vec<_>>();
+            assert_eq!(members.len(), 1);
+            assert_eq!(members[0].source().uri, source.uri);
+            assert!(
+                index
+                    .normalized_graph()
+                    .record_for(members[0].member())
+                    .is_some()
+            );
+            assert_eq!(
+                answer,
+                view.symbol_candidates(&request.fqdn)
+                    .expect("captured catalog")
+                    .read(&selected)
+            );
+        }
+    }
 }
 
 #[test]
