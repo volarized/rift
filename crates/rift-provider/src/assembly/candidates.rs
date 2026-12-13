@@ -191,19 +191,6 @@ impl SymbolCandidateCatalog {
     pub const fn is_complete(&self) -> bool {
         self.complete
     }
-    /// Retained locator metadata. Response cuts never remove entries from this inventory.
-    pub fn contributions(&self) -> impl Iterator<Item = &CandidateContribution> {
-        self.contributions.iter()
-    }
-    /// Original provider members belonging to this exact candidate, without address deduplication.
-    pub fn candidate_contributions<'catalog>(
-        &'catalog self,
-        identity: &'catalog SymbolCandidateIdentity,
-    ) -> impl Iterator<Item = &'catalog CandidateContribution> {
-        self.contributions
-            .iter()
-            .filter(move |row| &row.identity == identity)
-    }
     /// Reads selected candidates without dropping retained locator metadata.
     #[must_use]
     pub fn read(&self, request: &SymbolCandidatesParams) -> SymbolCandidatesResult {
@@ -219,7 +206,7 @@ impl SymbolCandidateCatalog {
         if !valid_page {
             return Err(SymbolUnavailableReason::ResultBound);
         }
-        let selected = self.selected(request, Some(SYMBOL_SOURCES_MAX))?;
+        let selected = self.selected(request)?;
         let pagination = Pagination::new(request.page, request.max_results, selected.len() as u64);
         let byte_limit = usize::try_from(SOURCE_READ_BYTES_MAX)
             .map_err(|_| SymbolUnavailableReason::ResultBound)?;
@@ -243,7 +230,6 @@ impl SymbolCandidateCatalog {
     fn selected<'catalog>(
         &'catalog self,
         request: &SymbolCandidatesParams,
-        max_sources: Option<usize>,
     ) -> Result<
         BTreeMap<&'catalog SymbolCandidateIdentity, Vec<&'catalog CandidateContribution>>,
         SymbolUnavailableReason,
@@ -264,7 +250,7 @@ impl SymbolCandidateCatalog {
             if !request.accepts_source(&contribution.source.uri) {
                 continue;
             }
-            if max_sources.is_some_and(|max| count >= max) {
+            if count >= SYMBOL_SOURCES_MAX {
                 return Err(SymbolUnavailableReason::ResultBound);
             }
             count = count.saturating_add(1);

@@ -156,7 +156,7 @@ fn metadata_byte_bound_preserves_locator_inventory_and_allows_omitted_sections()
             ..
         }
     ));
-    assert_eq!(catalog.contributions().count(), 1);
+    assert_eq!(catalog.contributions.len(), 1);
     assert_eq!(
         identities(&catalog, &request)
             .expect("locator identity")
@@ -168,7 +168,7 @@ fn identities<'catalog>(
     catalog: &'catalog SymbolCandidateCatalog,
     request: &SymbolCandidatesParams,
 ) -> Result<Vec<&'catalog SymbolCandidateIdentity>, SymbolUnavailableReason> {
-    Ok(catalog.selected(request, None)?.into_keys().collect())
+    Ok(catalog.selected(request)?.into_keys().collect())
 }
 fn candidates(answer: SymbolCandidatesResult) -> Vec<SymbolCandidate> {
     let SymbolCandidatesResult::Candidates { candidates, .. } = answer else {
@@ -262,7 +262,7 @@ fn source_plus_binding_is_checked_before_bounds_and_paging() {
         catalog.read(&request),
         SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::ResultBound)
     );
-    assert_eq!(catalog.contributions().count(), SYMBOL_SOURCES_MAX + 1);
+    assert_eq!(catalog.contributions.len(), SYMBOL_SOURCES_MAX + 1);
     request.source = Some(
         SourceAddress::parse("rift://source?namespace=local&path=f10000.ts#0-12").expect("source"),
     );

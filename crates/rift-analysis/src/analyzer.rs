@@ -413,6 +413,13 @@ impl PackageAnalyzer {
         module::owner_address(owner)
     }
 
+    /// Whether an established owner has a public symbol address. A document key, such as
+    /// a Markdown heading or a TOML table keyed by its file, has none.
+    #[must_use]
+    pub fn has_public_address(owner: &rift_protocol::identity::SymbolFqdn) -> bool {
+        module::has_public_address(owner)
+    }
+
     /// Analyzes one exact package's selected files.
     ///
     /// Each file retains its original path under the exact package or runtime source

@@ -11,8 +11,6 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use super::super::super::SymbolDeclarations;
-
 /// Record offsets by public address, and the owners, by language, that have none.
 #[derive(Debug, Default)]
 pub(super) struct Directory {
@@ -29,6 +27,8 @@ impl Directory {
             };
             match rift_analysis::PackageAnalyzer::owner_address(owner) {
                 Ok(address) => directory.offsets.entry(address).or_default().push(offset),
+                // A document key names no public symbol, so no read can select it.
+                Err(_) if !rift_analysis::PackageAnalyzer::has_public_address(owner) => {}
                 Err(error) => directory
                     .failures
                     .entry(owner.language().name)
@@ -40,12 +40,11 @@ impl Directory {
     }
 }
 
-/// Candidate read state of one publication: record addresses and declaration coverage.
+/// Candidate read state of one publication: the addresses of its records.
 #[derive(Debug, Default)]
 pub(in crate::workspace) struct CandidateReads {
     pub(super) root: Arc<OnceLock<Directory>>,
     added: OnceLock<Directory>,
-    coverage: OnceLock<SymbolDeclarations>,
 }
 
 impl CandidateReads {
@@ -64,14 +63,6 @@ impl CandidateReads {
             },
             ..Self::default()
         })
-    }
-
-    /// Declaration coverage of this publication, established by its first candidate read.
-    pub(in crate::workspace) fn coverage(
-        &self,
-        establish: impl FnOnce() -> SymbolDeclarations,
-    ) -> &SymbolDeclarations {
-        self.coverage.get_or_init(establish)
     }
 
     /// Current positions of the records `address` names, in position order.

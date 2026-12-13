@@ -17,6 +17,18 @@ pub(in crate::analyzer) fn symbol_address(
     project(namespace, language, path)
 }
 
+/// Whether an established owner has a public address. A file-keyed owner has one only in a
+/// language whose module is its file; the document keys of other languages have none.
+pub(in crate::analyzer) fn has_public_address(owner: &SymbolFqdn) -> bool {
+    let (_, language, path) = owner.parts();
+    !path.is_file() || file_is_module(&language)
+}
+
+/// Whether `language` names a module by its file path.
+fn file_is_module(language: &Language) -> bool {
+    matches!(language.name.as_str(), "javascript" | "typescript")
+}
+
 /// The public address of an established owner. Its registry plays no part in the address.
 pub(in crate::analyzer) fn owner_address(owner: &SymbolFqdn) -> Result<SymbolAddress, RiftError> {
     let (namespace, language, path) = owner.parts();
@@ -30,7 +42,7 @@ fn project<Registry>(
 ) -> Result<SymbolAddress, RiftError> {
     let mut module = path.module().to_vec();
     if path.is_file() {
-        if !matches!(language.name.as_str(), "javascript" | "typescript") {
+        if !file_is_module(language) {
             return errors::analysis::package_input_identity_invalid().fail();
         }
         let file = module
