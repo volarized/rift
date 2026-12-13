@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use rift_cloud_client::contract::{self, ContractError};
 use rift_cloud_client::search::PackageSearchPage;
-use rift_cloud_client::{ContextResponse, PackagePatternPage, PackageSearchCandidate, Stats};
+use rift_cloud_client::{PackagePatternPage, PackageSearchCandidate, Stats};
 use rift_protocol::read::SEARCH_PATTERN_CHARS_MAX;
 use serde_json::{Map, Value, json};
 
@@ -140,7 +140,7 @@ fn request_and_response_changes_fail_validation() -> TestResult {
     assert_invalid(&document, "must not declare a request body")?;
 
     let mut document = contract();
-    document["paths"]["/v1/context"]["post"]["requestBody"]["required"] = json!(false);
+    document["paths"]["/v1/search"]["post"]["requestBody"]["required"] = json!(false);
     assert_invalid(&document, "request body must be required")?;
 
     let mut document = contract();
@@ -156,7 +156,7 @@ fn request_and_response_changes_fail_validation() -> TestResult {
     assert_invalid(&document, "application/problem+json")?;
 
     let mut document = contract();
-    document["paths"]["/v1/context"]["post"]["requestBody"]["content"] =
+    document["paths"]["/v1/search"]["post"]["requestBody"]["content"] =
         json!({"application/problem+json": {}});
     assert_invalid(
         &document,
@@ -224,12 +224,6 @@ fn bound_and_shared_schema_changes_fail_validation() -> TestResult {
     document["components"]["schemas"]["Warning"]["properties"]["detail"]["maxLength"] = json!(1024);
     assert_invalid(&document, "Warning/properties/detail/maxLength")?;
 
-    // A longer requirement makes a longer `requirement_unsatisfied` detail than the warning
-    // bound holds.
-    let mut document = contract();
-    document["components"]["schemas"]["PackageContextEntry"]["properties"]["requirement"]["maxLength"] =
-        json!(8192);
-    assert_invalid(&document, "Warning/properties/detail/maxLength")?;
     Ok(())
 }
 
@@ -394,7 +388,7 @@ fn every_contract_example_validates_against_its_schema() -> TestResult {
     let mut checked = 0_usize;
     validate_examples(&document, components, &mut checked)?;
     assert_eq!(
-        checked, 25,
+        checked, 21,
         "each request and success response carries an example"
     );
     Ok(())
@@ -406,7 +400,7 @@ fn every_contract_response_example_decodes_through_generated_types() -> TestResu
     let mut checked = 0_usize;
     decode_examples(&document, &mut checked)?;
     assert_eq!(
-        checked, 14,
+        checked, 12,
         "each success response carries a generated response type"
     );
     Ok(())
@@ -511,9 +505,6 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
         "#/components/schemas/Stats" => {
             serde_json::from_value::<Stats>(value)?;
         }
-        "#/components/schemas/ContextResponse" => {
-            serde_json::from_value::<ContextResponse>(value)?;
-        }
         "#/components/schemas/PackageSearchPage" => {
             let page = serde_json::from_value::<PackageSearchPage>(value)?;
             for item in page.items {
@@ -583,8 +574,7 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
             };
             assert!(result.is_valid_for(&request));
         }
-        "#/components/schemas/ContextRequest"
-        | "#/components/schemas/PackageSearchRequest"
+        "#/components/schemas/PackageSearchRequest"
         | "#/components/schemas/EdgeSearchRequest"
         | "#/components/schemas/FlowsParams"
         | "#/components/schemas/PackagePatternRequest"

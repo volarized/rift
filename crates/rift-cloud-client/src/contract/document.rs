@@ -112,7 +112,6 @@ fn components() -> Value {
 fn operation(endpoint: Endpoint) -> Value {
     let mut operation = match endpoint {
         Endpoint::Stats => stats(),
-        Endpoint::Context => context(),
         Endpoint::Search => search(),
         Endpoint::Symbols => symbols(),
         Endpoint::Edges => edges(),
@@ -209,7 +208,7 @@ fn problem_response(status: StatusCode) -> Value {
 fn stats() -> Value {
     json!({
         "summary": "Read the collected facts of each namespace.",
-        "description": "Returns the namespaces the global API serves and, per namespace, the features it serves and the count of collected packages, symbols, and edges. No read depends on it: a read takes its bounds from `/v1/context`.",
+        "description": "Returns the namespaces the global API serves and, per namespace, the features it serves and the count of collected packages, symbols, and edges. Reads learn their bounds and features from this endpoint.",
         "responses": {
             "200": {
                 "description": "Namespaces and their collected facts.",
@@ -220,172 +219,23 @@ fn stats() -> Value {
                             "valid": {
                                 "summary": "Valid response",
                                 "value": {
+                                    "capabilities": bounds_value(),
                                     "namespaces": [
                                         {
                                             "namespace": "cargo",
-                                            "features": ["context", "search", "symbols", "sources", "edges"],
+                                            "features": ["search", "symbols", "sources", "edges"],
                                             "packages": 1200,
                                             "symbols": 2_450_000,
                                             "edges": 9_800_000,
                                         },
                                         {
                                             "namespace": "stdlib",
-                                            "features": ["context", "search", "symbols"],
+                                            "features": ["search", "symbols"],
                                             "packages": 3,
                                             "symbols": 98_000,
                                             "edges": 410_000,
                                         },
                                     ],
-                                },
-                            },
-                        },
-                    },
-                },
-            },
-        },
-    })
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "the operation specifies complete wire examples"
-)]
-fn context() -> Value {
-    json!({
-        "summary": "Resolve package context.",
-        "description": "Answers the bounds and features every read respects, and each canonical entry with a collected release of its package. A caller sends this one request before its reads; an empty context reads the bounds alone. An exact version answers with that release and a requirement with the newest release it admits; when the package holds no such release, the entry answers with the release nearest the version it names, for a requirement the lowest version it admits. An entry whose package holds no collected release answers as missing.",
-        "requestBody": {
-            "description": "Canonical package context.",
-            "required": true,
-            "content": {
-                "application/json": {
-                    "schema": { "$ref": "#/components/schemas/ContextRequest" },
-                    "examples": {
-                        "valid": {
-                            "summary": "Valid request",
-                            "value": {
-                                "entries": [
-                                    {
-                                        "manager": "cargo",
-                                        "name": "serde",
-                                        "availability": "canonical",
-                                        "version": "1.0.219",
-                                        "registry": "crates.io",
-                                    },
-                                    {
-                                        "manager": "npm",
-                                        "name": "typescript",
-                                        "availability": "canonical",
-                                        "requirement": "^5.7.2",
-                                        "registry": "npmjs.org",
-                                    },
-                                ],
-                            },
-                        },
-                        "nearest": {
-                            "summary": "Entries no collected release answers exactly",
-                            "value": {
-                                "entries": [
-                                    {
-                                        "manager": "npm",
-                                        "name": "typescript",
-                                        "availability": "canonical",
-                                        "requirement": "~5.7.2",
-                                        "registry": "npmjs.org",
-                                    },
-                                    {
-                                        "manager": "pypi",
-                                        "name": "sqlalchemy",
-                                        "availability": "canonical",
-                                        "version": "2.0.30",
-                                        "registry": "pypi.org",
-                                    },
-                                ],
-                            },
-                        },
-                    },
-                },
-            },
-        },
-        "responses": {
-            "200": {
-                "description": "Resolution result accounting for every submitted entry.",
-                "content": {
-                    "application/json": {
-                        "schema": { "$ref": "#/components/schemas/ContextResponse" },
-                        "examples": {
-                            "valid": {
-                                "summary": "Valid response",
-                                "value": {
-                                    "bounds": bounds_value(),
-                                    "available_exact": [
-                                        {
-                                            "manager": "cargo",
-                                            "registry": "crates.io",
-                                            "name": "serde",
-                                            "version": "1.0.219",
-                                        },
-                                    ],
-                                    "resolved_requirements": [
-                                        {
-                                            "entry": {
-                                                "manager": "npm",
-                                                "name": "typescript",
-                                                "registry": "npmjs.org",
-                                                "requirement": "^5.7.2",
-                                                "availability": "canonical",
-                                            },
-                                            "package": {
-                                                "manager": "npm",
-                                                "registry": "npmjs.org",
-                                                "name": "typescript",
-                                                "version": "5.9.3",
-                                            },
-                                        },
-                                    ],
-                                    "missing_exact": [],
-                                    "missing_requirements": [],
-                                },
-                            },
-                            "nearest": {
-                                "summary": "Answers from the nearest collected release",
-                                "value": {
-                                    "bounds": bounds_value(),
-                                    "available_exact": [],
-                                    "resolved_requirements": [
-                                        {
-                                            "entry": {
-                                                "manager": "npm",
-                                                "name": "typescript",
-                                                "registry": "npmjs.org",
-                                                "requirement": "~5.7.2",
-                                                "availability": "canonical",
-                                            },
-                                            "package": {
-                                                "manager": "npm",
-                                                "registry": "npmjs.org",
-                                                "name": "typescript",
-                                                "version": "5.7.3",
-                                            },
-                                        },
-                                        {
-                                            "entry": {
-                                                "manager": "pypi",
-                                                "name": "sqlalchemy",
-                                                "registry": "pypi.org",
-                                                "version": "2.0.30",
-                                                "availability": "canonical",
-                                            },
-                                            "package": {
-                                                "manager": "pypi",
-                                                "registry": "pypi.org",
-                                                "name": "sqlalchemy",
-                                                "version": "2.0.48",
-                                            },
-                                        },
-                                    ],
-                                    "missing_exact": [],
-                                    "missing_requirements": [],
                                 },
                             },
                         },
@@ -778,7 +628,6 @@ fn bounds_value() -> Value {
     json!({
         "supported_package_managers": ["cargo", "npm", "pypi"],
         "supported_features": [
-            "context",
             "search",
             "symbols",
             "documentation_search",
@@ -1856,6 +1705,7 @@ mod source_example_tests {
             let value = example["value"].clone();
             if name == "source" {
                 let request = crate::generated::ReadSourceParams {
+                    context: None,
                     uri: value["uri"].as_str().expect("source URI").to_owned(),
                     include: Some(vec![rift_protocol::source_bytes::SourceInclude::Syntax]),
                 };
@@ -1866,6 +1716,7 @@ mod source_example_tests {
                 );
             } else {
                 let request = crate::generated::FindDeclarationsParams {
+                    context: None,
                     position_encoding: serde_json::from_value(value["position_encoding"].clone())
                         .expect("encoding"),
                     positions: serde_json::from_value(value["positions"].clone())

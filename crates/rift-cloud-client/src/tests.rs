@@ -51,7 +51,6 @@ mod documentation;
 mod exact_runtime;
 mod pages;
 mod pattern;
-mod resolution;
 mod sources;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -67,7 +66,7 @@ use tokio::{net::TcpListener, sync::Mutex as AsyncMutex, task::JoinHandle};
 
 #[derive(Clone)]
 enum FixtureMode {
-    ContextBounds,
+    Capabilities,
     CapabilitiesDelay(Duration),
     Redirect,
     WrongMedia,
@@ -113,8 +112,6 @@ enum OperationFixture {
         symbols: serde_json::Value,
         source_bytes_max: usize,
     },
-    EchoResolution,
-    InvalidResolutionAccounting,
     SearchPages,
     RepeatedPage,
     PageRevisionChange,
@@ -137,10 +134,6 @@ enum OperationFixture {
     InvalidMatchClass,
     UnknownMatchClass,
     PageLimitMax(i64),
-    NamedSubstitution,
-    UnnamedSubstitution,
-    SubstitutionAtRequestedVersion,
-    RequirementOutsideRange,
     BodyBoundStop,
     Patterns,
     Declarations,
@@ -278,7 +271,7 @@ async fn fixture_handler(
         operation_response(&mode, &path, query.as_deref(), request_number, &body).await
     } else {
         match &state.mode {
-            FixtureMode::ContextBounds | FixtureMode::CapabilitiesDelay(_) => {
+            FixtureMode::Capabilities | FixtureMode::CapabilitiesDelay(_) => {
                 if let FixtureMode::CapabilitiesDelay(delay) = &state.mode {
                     tokio::time::sleep(*delay).await;
                 }
@@ -293,7 +286,7 @@ async fn fixture_handler(
             }
             FixtureMode::Redirect => (
                 StatusCode::TEMPORARY_REDIRECT,
-                [(header::LOCATION, "/rift/rest/v1/context")],
+                [(header::LOCATION, "/rift/rest/v1/stats")],
                 Body::empty(),
             )
                 .into_response(),
@@ -424,22 +417,11 @@ fn operation_answer(
     request_number: usize,
     request_body: &[u8],
 ) -> Response {
-    if path.ends_with("/context") && context_entries(request_body) == 0 {
+    if path.ends_with("/stats") {
         return operation_capabilities_response(mode);
     }
     if let OperationFixture::Problem(status) = mode {
         return problem_response(*status);
-    }
-    if path.ends_with("/context") {
-        // The fixture refuses a context past the entry bound it advertises.
-        let advertised = operation_capabilities_value(mode)["bounds"]["dependency_entries_max"]
-            .as_u64()
-            .and_then(|bound| usize::try_from(bound).ok())
-            .unwrap_or(usize::MAX);
-        if context_entries(request_body) > advertised {
-            return problem_response(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-        return operation_resolution_response(mode, request_body);
     }
     if path.ends_with("/search") && request_names(request_body, "pattern") {
         return operation_pattern_response(mode, query, request_body);
@@ -526,36 +508,9 @@ fn request_names(request_body: &[u8], field: &str) -> bool {
         .is_ok_and(|request| request.get(field).is_some())
 }
 
-/// The count of entries a `/v1/context` request names; none reads the capabilities alone.
-fn context_entries(request_body: &[u8]) -> usize {
-    serde_json::from_slice::<serde_json::Value>(request_body)
-        .ok()
-        .and_then(|request| request["entries"].as_array().map(Vec::len))
-        .unwrap_or(0)
-}
-
-/// A `/v1/context` answer: `resolution` with the capabilities the operation fixture advertises.
-fn with_capabilities(
-    mode: &OperationFixture,
-    mut resolution: serde_json::Value,
-) -> serde_json::Value {
-    resolution["bounds"] = operation_capabilities_value(mode);
-    resolution
-}
-
-/// The resolution of an empty dependency context.
-fn empty_resolution() -> serde_json::Value {
-    serde_json::json!({
-        "available_exact": [],
-        "resolved_requirements": [],
-        "missing_exact": [],
-        "missing_requirements": []
-    })
-}
-
 fn operation_capabilities_response(mode: &OperationFixture) -> Response {
     json_response(
-        &with_capabilities(mode, empty_resolution()),
+        &serde_json::json!({"namespaces":[],"capabilities":operation_capabilities_value(mode)}),
         Some("max-age=60"),
     )
 }
@@ -567,8 +522,7 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
         }
         | OperationFixture::EdgeBounds { .. }
         | OperationFixture::EdgeRefusal { .. } => {
-            value["supported_features"] =
-                serde_json::json!(["context", "search", "symbols", "edges"]);
+            value["supported_features"] = serde_json::json!(["search", "symbols", "edges"]);
             value["edge_features"] = operation_edge_capabilities(mode);
             if let OperationFixture::EdgeBounds {
                 page_limit_min,
@@ -583,7 +537,6 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
         }
         OperationFixture::Documentation { .. } | OperationFixture::DocumentationBounds { .. } => {
             value["supported_features"] = serde_json::json!([
-                "context",
                 "search",
                 "symbols",
                 "documentation_search",
@@ -616,7 +569,7 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
             source_bytes_max, ..
         } => {
             value["supported_features"] =
-                serde_json::json!(["context", "search", "symbols", "patterns", "sources"]);
+                serde_json::json!(["search", "symbols", "patterns", "sources"]);
             value["bounds"]["request_body_bytes_max"] =
                 serde_json::json!(rift_protocol::configuration::GLOBAL_REQUEST_BYTES_MAX);
             value["bounds"]["response_body_bytes_max"] =
@@ -633,27 +586,18 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
             value["bounds"]["page_limit_max"] = serde_json::json!(advertised);
         }
         OperationFixture::Sources(_, _) => {
-            value["supported_features"] =
-                serde_json::json!(["context", "search", "symbols", "sources"]);
+            value["supported_features"] = serde_json::json!(["search", "symbols", "sources"]);
         }
         OperationFixture::Declarations | OperationFixture::SourceDeclarations(_, _) => {
-            value["supported_features"] =
-                serde_json::json!(["context", "search", "symbols", "declarations"]);
+            value["supported_features"] = serde_json::json!(["search", "symbols", "declarations"]);
         }
         OperationFixture::Patterns => {
-            value["supported_features"] =
-                serde_json::json!(["context", "search", "symbols", "patterns"]);
+            value["supported_features"] = serde_json::json!(["search", "symbols", "patterns"]);
             value["bounds"]["page_limit_max"] = serde_json::json!(PATTERN_PAGE_LIMIT_ADVERTISED);
         }
         OperationFixture::Problem(_) => {
-            value["supported_features"] = serde_json::json!([
-                "context",
-                "search",
-                "symbols",
-                "patterns",
-                "declarations",
-                "sources"
-            ]);
+            value["supported_features"] =
+                serde_json::json!(["search", "symbols", "patterns", "declarations", "sources"]);
         }
         _ => {}
     })
@@ -676,63 +620,6 @@ fn operation_edge_capabilities(mode: &OperationFixture) -> serde_json::Value {
         }
     }
     operations
-}
-
-fn operation_resolution_response(mode: &OperationFixture, request_body: &[u8]) -> Response {
-    if matches!(mode, OperationFixture::EchoResolution) {
-        let request: serde_json::Value =
-            serde_json::from_slice(request_body).expect("resolution request fixture");
-        let entries = request["entries"]
-            .as_array()
-            .expect("resolution entries fixture");
-        let mut available_exact = Vec::new();
-        let mut missing_requirements = Vec::new();
-        for entry in entries {
-            if let Some(version) = entry["version"].as_str() {
-                available_exact.push(serde_json::json!({
-                    "manager": entry["manager"],
-                    "registry": entry["registry"],
-                    "name": entry["name"],
-                    "version": version,
-                }));
-            } else {
-                missing_requirements.push(entry.clone());
-            }
-        }
-        return json_response(
-            &with_capabilities(
-                mode,
-                serde_json::json!({
-                    "available_exact": available_exact,
-                    "resolved_requirements": [],
-                    "missing_exact": [],
-                    "missing_requirements": missing_requirements,
-                }),
-            ),
-            Some("max-age=60"),
-        );
-    }
-    if let Some(body) = resolution::substitution_response(mode) {
-        return json_response(&with_capabilities(mode, body), Some("max-age=60"));
-    }
-    let body = match mode {
-        OperationFixture::InvalidResolutionAccounting => serde_json::json!({
-            "available_exact": [],
-            "resolved_requirements": [],
-            "missing_exact": [],
-            "missing_requirements": []
-        }),
-        _ => serde_json::json!({
-            "available_exact": [],
-            "resolved_requirements": [{
-                "entry": {"availability":"canonical","manager":"cargo","registry":"crates.io","name":"demo","requirement":"^1","version":null},
-                "package": {"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}
-            }],
-            "missing_exact": [],
-            "missing_requirements": []
-        }),
-    };
-    json_response(&with_capabilities(mode, body), Some("max-age=60"))
 }
 
 fn operation_search_response(
@@ -981,11 +868,9 @@ fn invalid_search_page(mode: &OperationFixture) -> serde_json::Value {
     page
 }
 
-/// The `/v1/context` answer to an empty dependency context: the fixture capabilities alone.
+/// The stats answer carrying the fixture capabilities.
 fn capabilities_response() -> Response {
-    let mut value = empty_resolution();
-    value["bounds"] =
-        serde_json::from_str(&capabilities_json()).expect("capabilities fixture JSON");
+    let value = serde_json::json!({"namespaces":[],"capabilities":serde_json::from_str::<serde_json::Value>(&capabilities_json()).expect("capabilities fixture JSON")});
     json_response(&value, Some("max-age=0"))
 }
 
@@ -993,7 +878,7 @@ fn capabilities_json() -> String {
     serde_json::json!({
         "supported_package_managers": ["cargo"],
         "edge_features": [],
-        "supported_features": ["context", "search", "symbols"],
+        "supported_features": ["search", "symbols"],
         "analyzer_revision": "analyzer-v1",
         "corpus_revision": "corpus-v1",
         "required_search_fields": [
@@ -1087,8 +972,8 @@ fn test_config_rejects_every_out_of_range_setting_and_token_name() {
         }),
         ("attempts", |value| value.attempts = 0),
         ("max_in_flight", |value| value.max_in_flight = 0),
-        ("resolution_ttl", |value| {
-            value.resolution_ttl = Duration::from_hours(25);
+        ("capabilities_ttl", |value| {
+            value.capabilities_ttl = Duration::from_hours(25);
         }),
         ("failure_ttl", |value| {
             value.failure_ttl = Duration::from_millis(999);
@@ -1258,72 +1143,6 @@ fn test_client_response_errors_use_bounded_messages() {
 }
 
 #[test]
-fn test_request_edges_are_validated_before_transport() {
-    let mut resolution = resolution_request();
-    resolution.entries[0].availability = PackageAvailability::Path;
-    assert_registered_field(
-        &(validate_resolution_request(&resolution)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "availability",
-    );
-    let mut resolution = resolution_request();
-    resolution.entries[0].version = Some("1.0.0".to_owned());
-    assert_registered_field(
-        &(validate_resolution_request(&resolution)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "version_or_requirement",
-    );
-    let mut resolution = resolution_request();
-    resolution.entries.push(resolution.entries[0].clone());
-    assert_registered_field(
-        &(validate_resolution_request(&resolution)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "duplicate_entry",
-    );
-
-    let mut search = search_request();
-    search.terms.as_mut().expect("lexical terms")[0].phrase = true;
-    search.terms.as_mut().expect("lexical terms")[0].prefix = true;
-    assert_registered_field(
-        &(validate_search_request(&search)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "phrase_prefix",
-    );
-    let mut search = search_request();
-    search.terms.as_mut().expect("lexical terms")[0].text = "ab".to_owned();
-    search.terms.as_mut().expect("lexical terms")[0].prefix = true;
-    assert_registered_field(
-        &(validate_search_request(&search)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "prefix",
-    );
-    let mut search = search_request();
-    search.phase = Some(PackageSearchRequestPhase::Broad);
-    assert_registered_field(
-        &(validate_search_request(&search)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "broad_phase",
-    );
-    let mut search = search_request();
-    search.packages = Some(vec![package_request(), package_request()]);
-    assert_registered_field(
-        &(validate_search_request(&search)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "duplicate_package",
-    );
-    assert_registered_field(
-        &(validate_numbered_page(0, 1)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "max_results",
-    );
-    assert_registered_field(
-        &(validate_numbered_page(1, 0)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "page",
-    );
-}
-
-#[test]
 fn test_disabled_client_makes_no_request() {
     let config = Config {
         enabled: false,
@@ -1350,7 +1169,7 @@ fn test_generated_requests_serialize_only_declared_fields() {
 
 #[tokio::test]
 async fn test_documentation_request_requires_advertised_capability() {
-    let mut capabilities: ContextBounds =
+    let mut capabilities: Capabilities =
         serde_json::from_str(&capabilities_json()).expect("capabilities fixture");
     let mut request = search_request();
     request.target = Some(PackageSearchRequestTarget::Documentation);
@@ -1400,10 +1219,6 @@ async fn test_documentation_request_requires_advertised_capability() {
 #[test]
 fn test_generated_unit_enums_use_wire_strings() {
     assert_eq!(
-        serde_json::to_string(&PackageAvailability::Canonical).ok(),
-        Some("\"canonical\"".to_owned())
-    );
-    assert_eq!(
         serde_json::to_string(&PackageSearchRequestPhase::Broad).ok(),
         Some("\"broad\"".to_owned())
     );
@@ -1418,8 +1233,8 @@ fn test_generated_values_allow_response_additions_and_reject_request_additions()
     let mut value = serde_json::from_str::<serde_json::Value>(&capabilities_json())
         .expect("capabilities fixture JSON");
     value["future_field"] = serde_json::json!("ignored by this client");
-    let capabilities = serde_json::from_value::<ContextBounds>(value)
-        .expect("additive response field must decode");
+    let capabilities =
+        serde_json::from_value::<Capabilities>(value).expect("additive response field must decode");
     assert_eq!(
         capabilities.additional_properties.get("future_field"),
         Some(&serde_json::json!("ignored by this client"))
@@ -1544,7 +1359,7 @@ fn test_token_construction_cases_do_not_touch_environment() {
 
 #[tokio::test]
 async fn test_fixture_sends_valid_authorization_header() {
-    let server = FixtureServer::start(FixtureMode::ContextBounds)
+    let server = FixtureServer::start(FixtureMode::Capabilities)
         .await
         .expect("fixture server");
     let client = GlobalClient::new_with_token(server.config(), Some("secret".to_owned()))
@@ -1558,7 +1373,7 @@ async fn test_fixture_sends_valid_authorization_header() {
 
 #[tokio::test]
 async fn test_fixture_capabilities_cache_headers_and_anonymous_auth() {
-    let server = FixtureServer::start(FixtureMode::ContextBounds)
+    let server = FixtureServer::start(FixtureMode::Capabilities)
         .await
         .expect("fixture server");
     let mut config = server.config();
@@ -1584,13 +1399,13 @@ async fn test_fixture_capabilities_cache_headers_and_anonymous_auth() {
     );
     assert_eq!(
         server.state.last_path.lock().await.as_deref(),
-        Some("/rift/rest/v1/context")
+        Some("/rift/rest/v1/stats")
     );
 }
 
 #[tokio::test]
 async fn test_fixture_new_clients_replace_capability_and_credential_cache_state() {
-    let first_server = FixtureServer::start(FixtureMode::ContextBounds)
+    let first_server = FixtureServer::start(FixtureMode::Capabilities)
         .await
         .expect("first fixture server");
     let first_client =
@@ -1608,7 +1423,7 @@ async fn test_fixture_new_clients_replace_capability_and_credential_cache_state(
         Some("Bearer first-secret")
     );
 
-    let second_server = FixtureServer::start(FixtureMode::ContextBounds)
+    let second_server = FixtureServer::start(FixtureMode::Capabilities)
         .await
         .expect("second fixture server");
     let second_client =
@@ -1809,10 +1624,6 @@ async fn operation_failure(
     use crate::contract::Endpoint;
     match endpoint {
         Endpoint::Stats => client.stats().await.err(),
-        Endpoint::Context => client
-            .resolve_package_context(&resolution_request())
-            .await
-            .err(),
         Endpoint::Search => client
             .search_packages(&search_request(), OPERATION_PAGE_LIMIT, 1)
             .await
@@ -1957,12 +1768,7 @@ const DOCUMENTED_PROBLEM_STATUSES: [StatusCode; 11] = [
 #[tokio::test]
 async fn test_fixture_every_operation_answers_problem_statuses() {
     use crate::contract::Endpoint;
-    let operations = [
-        Endpoint::Context,
-        Endpoint::Search,
-        Endpoint::Symbols,
-        Endpoint::Sources,
-    ];
+    let operations = [Endpoint::Search, Endpoint::Symbols, Endpoint::Sources];
     let statuses = DOCUMENTED_PROBLEM_STATUSES
         .map(|status| (status, true))
         .into_iter()
@@ -2173,8 +1979,8 @@ async fn test_fixture_capabilities_single_flight() {
 }
 
 #[tokio::test]
-async fn test_fixture_context_flight_records_the_wait_and_its_holder() {
-    let server = FixtureServer::start(FixtureMode::ContextBounds)
+async fn test_fixture_capabilities_flight_records_the_wait_and_its_holder() {
+    let server = FixtureServer::start(FixtureMode::Capabilities)
         .await
         .expect("fixture server");
     let client = GlobalClient::new(server.config()).expect("fixture client");
@@ -2183,8 +1989,8 @@ async fn test_fixture_context_flight_records_the_wait_and_its_holder() {
         .expect("the default filter parses");
     let holding =
         rift_tracing::traced!(component = "global", operation = "global.request", async {
-            rift_tracing::lock(CONTEXT_FLIGHT_LOCK)
-                .acquire(client.inner.context_flight.lock())
+            rift_tracing::lock(CAPABILITIES_FLIGHT_LOCK)
+                .acquire(client.inner.capabilities_flight.lock())
                 .await
         })
         .await;
@@ -2201,7 +2007,7 @@ async fn test_fixture_context_flight_records_the_wait_and_its_holder() {
     drop(recorder);
 
     let flight = [
-        ("lock.name", CONTEXT_FLIGHT_LOCK),
+        ("lock.name", CAPABILITIES_FLIGHT_LOCK),
         ("lock.mode", "exclusive"),
     ];
     for name in ["lock.wait.duration", "lock.held.duration"] {
@@ -2222,7 +2028,7 @@ async fn test_fixture_context_flight_records_the_wait_and_its_holder() {
         })
         .expect("the waiting caller opened a wait span");
     let wait: serde_json::Value = serde_json::from_str(wait.fields()).expect("fields");
-    assert_eq!(wait["lock.name"], CONTEXT_FLIGHT_LOCK, "{wait}");
+    assert_eq!(wait["lock.name"], CAPABILITIES_FLIGHT_LOCK, "{wait}");
     assert_eq!(wait["outcome"], "acquired", "{wait}");
     assert_eq!(wait["holder"], "global.request", "{wait}");
 }
@@ -2264,19 +2070,6 @@ async fn test_fixture_in_flight_bound() {
     assert!(first.await.is_ok());
     assert!(second.await.is_ok());
     assert_eq!(server.state.max_current.load(Ordering::SeqCst), 1);
-}
-
-fn resolution_request() -> ContextRequest {
-    ContextRequest {
-        entries: vec![PackageContextEntry {
-            availability: PackageAvailability::Canonical,
-            manager: "cargo".to_owned(),
-            registry: Some("crates.io".to_owned()),
-            name: "demo".to_owned(),
-            requirement: Some("^1".to_owned()),
-            version: None,
-        }],
-    }
 }
 
 fn package_request() -> PackageIdentity {
@@ -2330,6 +2123,7 @@ fn test_query_term_and_name_bounds_count_characters() {
 
 fn traversal_request() -> PackageSearchRequest {
     PackageSearchRequest {
+        context: None,
         revision: None,
         registry: None,
         query: None,
@@ -2404,7 +2198,7 @@ fn traversal_only_request_refuses_lexical_members_and_documentation_target() {
 fn empty_search_page_requires_original_captured_view() {
     let mut value = search_page_json("demo", None, "analyzer-v1", "demo");
     value["items"] = serde_json::json!([]);
-    let capabilities: ContextBounds =
+    let capabilities: Capabilities =
         serde_json::from_str(&capabilities_json()).expect("capabilities");
     let mut request = traversal_request();
     request.view = Some("a".repeat(64));
@@ -2422,6 +2216,7 @@ fn empty_search_page_requires_original_captured_view() {
 
 fn search_request() -> PackageSearchRequest {
     PackageSearchRequest {
+        context: None,
         revision: None,
         registry: None,
         query: Some("demo".to_owned()),
@@ -2591,11 +2386,6 @@ async fn source_declaration_batch_preserves_runtime_and_stub_owners_in_request_o
         serde_json::from_slice::<serde_json::Value>(&sent.body).expect("request JSON"),
         serde_json::to_value(request).expect("request")
     );
-    assert!(
-        !requests
-            .iter()
-            .any(|sent| sent.path.ends_with("/context") && context_entries(&sent.body) > 0)
-    );
 }
 
 #[tokio::test]
@@ -2685,81 +2475,7 @@ async fn exact_symbol_request_carries_one_immutable_id_and_no_query_selectors() 
         for removed in ["name", "packages", "language", "scope", "limit"] {
             assert!(body.get(removed).is_none());
         }
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|sent| sent.path.ends_with("/context") && context_entries(&sent.body) > 0)
-                .count(),
-            0
-        );
     }
-}
-
-#[tokio::test]
-async fn test_fixture_resolution_valid_and_cache_control() {
-    let (server, client) = operation_client(OperationFixture::Valid).await;
-    let request = resolution_request();
-    let first = client.resolve_package_context(&request).await;
-    let second = client.resolve_package_context(&request).await;
-    assert!(first.is_ok());
-    assert_eq!(first.ok(), second.ok());
-    // Cold: an empty context learns the bounds, then the context; the second read is cached.
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn test_fixture_resolution_single_flight() {
-    let (server, client) = operation_client(OperationFixture::Valid).await;
-    let request = resolution_request();
-    let mut tasks = Vec::new();
-    for _ in 0..3 {
-        let client = client.clone();
-        let request = request.clone();
-        tasks.push(tokio::spawn(async move {
-            client.resolve_package_context(&request).await
-        }));
-    }
-    for task in tasks {
-        assert!(task.await.is_ok_and(|result| result.is_ok()));
-    }
-    // One flight: an empty context learns the bounds, then one request answers the context.
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn test_fixture_new_client_does_not_reuse_resolution_cache() {
-    let first_server = FixtureServer::start(FixtureMode::Operations(OperationFixture::Valid))
-        .await
-        .expect("first fixture server");
-    let first_client = GlobalClient::new(first_server.config()).expect("first fixture client");
-    let request = resolution_request();
-    assert!(first_client.resolve_package_context(&request).await.is_ok());
-    assert!(first_client.resolve_package_context(&request).await.is_ok());
-    assert_eq!(first_server.state.requests.load(Ordering::SeqCst), 2);
-
-    let second_server = FixtureServer::start(FixtureMode::Operations(OperationFixture::Valid))
-        .await
-        .expect("second fixture server");
-    let second_client = GlobalClient::new(second_server.config()).expect("second fixture client");
-    assert!(
-        second_client
-            .resolve_package_context(&request)
-            .await
-            .is_ok()
-    );
-    assert_eq!(second_server.state.requests.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn test_fixture_resolution_rejects_bad_accounting() {
-    let (server, client) = operation_client(OperationFixture::InvalidResolutionAccounting).await;
-    let result = client.resolve_package_context(&resolution_request()).await;
-    assert_registered_field(
-        &(result).expect_err("registered refusal"),
-        "rift.client.response_invalid",
-        "resolution_accounting",
-    );
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -3155,87 +2871,19 @@ async fn test_fixture_rejects_invalid_capabilities() {
 fn test_capabilities_still_searching_declaration_source_are_refused() {
     let mut value: serde_json::Value =
         serde_json::from_str(&capabilities_json()).expect("capabilities fixture");
-    let current: ContextBounds =
+    let current: Capabilities =
         serde_json::from_value(value.clone()).expect("current capabilities");
     assert!((validate_capabilities(&current)).is_ok());
     value["required_search_fields"]
         .as_array_mut()
         .expect("required_search_fields is an array")
         .push(serde_json::json!("declaration_source"));
-    let previous: ContextBounds = serde_json::from_value(value).expect("previous capabilities");
+    let previous: Capabilities = serde_json::from_value(value).expect("previous capabilities");
     assert_registered_field(
         &(validate_capabilities(&previous)).expect_err("registered refusal"),
         "rift.client.response_invalid",
         "required_search_fields",
     );
-}
-
-#[tokio::test]
-async fn test_fixture_enforces_active_server_bounds() {
-    let (_server, client) = operation_client(OperationFixture::TightBounds).await;
-    assert_registered_field(
-        &(client.search_packages(&search_request(), 3, 1).await).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "max_results",
-    );
-    assert!(matches!(
-        client.resolve_package_context(&resolution_request()).await,
-        Err(ref error) if error.slug().as_str() == "rift.client.body_limit"
-            && error_text_field(error, "direction") == "response"
-    ));
-
-    // Each page read meets the advertised response body bound on its own request, refusing
-    // the page by its declared length, and records the failure a later request answers.
-    let mut search_page = search_page_json("demo", None, "analyzer-v2", "first");
-    numbered_page(&mut search_page, Some("page=1&max_results=2"), 1);
-    let search_page = search_page.to_string();
-    let mut symbol_page = symbol_list(symbol_result_json("demo", "first"));
-    symbol_page["analyzer_revision"] = json!("analyzer-v1");
-    symbol_page["corpus_revision"] = json!("corpus-v1");
-    let symbol_page = symbol_page.to_string();
-    for (endpoint, page) in [
-        (crate::contract::Endpoint::Search, search_page),
-        (crate::contract::Endpoint::Symbols, symbol_page),
-    ] {
-        let (server, client) = operation_client(OperationFixture::TightBounds).await;
-        let error = operation_failure(&client, endpoint)
-            .await
-            .expect("body bound refusal");
-        assert_eq!(error.slug().as_str(), "rift.client.body_limit");
-        assert_eq!(error_text_field(&error, "direction"), "response");
-        assert_eq!(error_text_field(&error, "bytes"), page.len().to_string());
-        assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
-        let cached = client
-            .capabilities()
-            .await
-            .expect_err("recorded body refusal");
-        assert_eq!(cached.to_string(), error.to_string());
-        assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
-    }
-
-    // A request bound a previous context answer advertised refuses the next context before
-    // it is sent.
-    let (server, client) = operation_client(OperationFixture::TightRequestBound).await;
-    client.capabilities().await.expect("advertised bounds");
-    assert!(matches!(
-        client.resolve_package_context(&resolution_request()).await,
-        Err(ref error) if error.slug().as_str() == "rift.client.body_limit"
-            && error_text_field(error, "direction") == "request"
-    ));
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 1);
-
-    let (server, client) = operation_client(OperationFixture::TightSourceBound).await;
-    let mut request = search_request();
-    request.include = Some(crate::PackageSearchRequestInclude {
-        source: Some(true),
-        providers: None,
-    });
-    assert_registered_field(
-        &(client.search_packages(&request, 20, 1).await).expect_err("registered refusal"),
-        "rift.client.response_invalid",
-        "source",
-    );
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -3270,6 +2918,7 @@ fn generated_exact_symbol_shapes_keep_shared_requests_and_typed_outcomes() {
     let wire = serde_json::to_value(ExactSymbolsParams::from(request.clone()))
         .expect("shared request encoding");
     let generated = crate::generated::ExactSymbolsParams {
+        context: None,
         fqdn: crate::generated::ExactSymbolsParamsFqdn::SymbolFqdn(
             request.fqdn.as_str().to_owned(),
         ),
@@ -3435,7 +3084,112 @@ fn capabilities_require_edge_features() {
         .as_object_mut()
         .expect("capabilities")
         .remove("edge_features");
-    let error = serde_json::from_value::<ContextBounds>(value)
+    let error = serde_json::from_value::<Capabilities>(value)
         .expect_err("capabilities require edge_features");
     assert!(error.to_string().contains("edge_features"), "{error}");
+}
+
+#[test]
+fn test_request_edges_are_validated_before_transport() {
+    let mut search = search_request();
+    search.terms.as_mut().expect("lexical terms")[0].phrase = true;
+    search.terms.as_mut().expect("lexical terms")[0].prefix = true;
+    assert_registered_field(
+        &(validate_search_request(&search)).expect_err("registered refusal"),
+        "rift.client.request_invalid",
+        "phrase_prefix",
+    );
+    let mut search = search_request();
+    search.terms.as_mut().expect("lexical terms")[0].text = "ab".to_owned();
+    search.terms.as_mut().expect("lexical terms")[0].prefix = true;
+    assert_registered_field(
+        &(validate_search_request(&search)).expect_err("registered refusal"),
+        "rift.client.request_invalid",
+        "prefix",
+    );
+    let mut search = search_request();
+    search.phase = Some(PackageSearchRequestPhase::Broad);
+    assert_registered_field(
+        &(validate_search_request(&search)).expect_err("registered refusal"),
+        "rift.client.request_invalid",
+        "broad_phase",
+    );
+    let mut search = search_request();
+    search.packages = Some(vec![package_request(), package_request()]);
+    assert_registered_field(
+        &(validate_search_request(&search)).expect_err("registered refusal"),
+        "rift.client.request_invalid",
+        "duplicate_package",
+    );
+    assert_registered_field(
+        &(validate_numbered_page(0, 1)).expect_err("registered refusal"),
+        "rift.client.request_invalid",
+        "max_results",
+    );
+    assert_registered_field(
+        &(validate_numbered_page(1, 0)).expect_err("registered refusal"),
+        "rift.client.request_invalid",
+        "page",
+    );
+}
+
+#[tokio::test]
+async fn test_fixture_enforces_active_server_bounds() {
+    let (_server, client) = operation_client(OperationFixture::TightBounds).await;
+    assert_registered_field(
+        &(client.search_packages(&search_request(), 3, 1).await).expect_err("registered refusal"),
+        "rift.client.request_invalid",
+        "max_results",
+    );
+    // Each page read meets the advertised response body bound on its own request, refusing
+    // the page by its declared length, and records the failure a later request answers.
+    let mut search_page = search_page_json("demo", None, "analyzer-v2", "first");
+    numbered_page(&mut search_page, Some("page=1&max_results=2"), 1);
+    let search_page = search_page.to_string();
+    let mut symbol_page = symbol_list(symbol_result_json("demo", "first"));
+    symbol_page["analyzer_revision"] = json!("analyzer-v1");
+    symbol_page["corpus_revision"] = json!("corpus-v1");
+    let symbol_page = symbol_page.to_string();
+    for (endpoint, page) in [
+        (crate::contract::Endpoint::Search, search_page),
+        (crate::contract::Endpoint::Symbols, symbol_page),
+    ] {
+        let (server, client) = operation_client(OperationFixture::TightBounds).await;
+        let error = operation_failure(&client, endpoint)
+            .await
+            .expect("body bound refusal");
+        assert_eq!(error.slug().as_str(), "rift.client.body_limit");
+        assert_eq!(error_text_field(&error, "direction"), "response");
+        assert_eq!(error_text_field(&error, "bytes"), page.len().to_string());
+        assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
+        let cached = client
+            .capabilities()
+            .await
+            .expect_err("recorded body refusal");
+        assert_eq!(cached.to_string(), error.to_string());
+        assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
+    }
+
+    let (server, client) = operation_client(OperationFixture::TightRequestBound).await;
+    client.capabilities().await.expect("advertised bounds");
+    let error = client
+        .search_packages(&search_request(), 2, 1)
+        .await
+        .expect_err("request body bound");
+    assert_eq!(error.slug().as_str(), "rift.client.body_limit");
+    assert_eq!(error_text_field(&error, "direction"), "request");
+    assert_eq!(server.state.requests.load(Ordering::SeqCst), 1);
+
+    let (server, client) = operation_client(OperationFixture::TightSourceBound).await;
+    let mut request = search_request();
+    request.include = Some(crate::PackageSearchRequestInclude {
+        source: Some(true),
+        providers: None,
+    });
+    assert_registered_field(
+        &(client.search_packages(&request, 20, 1).await).expect_err("registered refusal"),
+        "rift.client.response_invalid",
+        "source",
+    );
+    assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
 }

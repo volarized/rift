@@ -82,6 +82,13 @@ def write_client(destination: Path) -> None:
         + "pub type RegistryFilter = rift_protocol::identity::RegistryFilter;"
         + source[end:]
     )
+    # Requests reuse the authored context model and its owner validation.
+    context = source.index("pub struct ReadContext {")
+    start = source.rindex("#[serde_with::skip_serializing_none]", 0, context)
+    end = source.index("\n}", context) + 2
+    source = (
+        source[:start] + "pub type ReadContext = crate::ReadContext;" + source[end:]
+    )
     # oas3-gen 0.28 emits String for enum items in arrays. Keep the
     # source request's typed enum in the generated client as the contract declares.
     source_include = document["components"]["schemas"]["ReadSourceParams"][

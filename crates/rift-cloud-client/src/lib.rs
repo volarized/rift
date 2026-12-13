@@ -6,12 +6,14 @@ pub mod edges;
 mod failure;
 mod flows;
 mod pattern;
+mod read_context;
 mod response;
 pub mod search;
 mod source;
 mod symbol;
 /// Opt-out controls for existing requests.
 pub mod telemetry;
+pub use read_context::{PackageSelection, ReadContext, RepositorySelection, RuntimeSelection};
 
 #[cfg(test)]
 #[path = "telemetry/request_tests.rs"]
@@ -33,7 +35,6 @@ use reqwest::{
         RETRY_AFTER, WWW_AUTHENTICATE,
     },
 };
-use rift_core::FileDigest;
 use rift_error::RiftError;
 use serde::Serialize;
 use tokio::{
@@ -58,24 +59,23 @@ use tokio::{
 #[rustfmt::skip]
 mod generated;
 pub use generated::{
-    ContextBounds, ContextRequest, ContextResponse, Documentation, DocumentationBlock,
-    DocumentationBlockKind, DocumentationContentIdentity, DocumentationContext,
-    DocumentationFormat, DocumentationHit, DocumentationLicense, DocumentationReferenceEvidence,
-    DocumentationSelectionReason, DocumentationSource, DocumentationSourceFormat,
-    DocumentationSourceIdentity, DocumentationStage, DocumentationWarningKind,
-    EdgeInclude as PackageSearchRequestInclude, EdgeKind, EdgeSearchPage, ExactKind, Extensions,
-    IdentifierMatchClass, Language, NamespaceStats, NotebookCellIdentity, NotebookCellKind,
-    PackageAvailability, PackageContextEntry, PackageDocumentationHit,
-    PackageDocumentationHitContributingField, PackageIdentity, PackagePatternDeclaration,
-    PackagePatternHit, PackagePatternPage, PackagePatternRequest, PackagePatternRequestInclude,
-    PackageSearchHit, PackageSearchHitContributingField, PackageSearchRequest,
-    PackageSearchRequestPhase, PackageSearchRequestTarget, Parameter,
+    Capabilities, Documentation, DocumentationBlock, DocumentationBlockKind,
+    DocumentationContentIdentity, DocumentationContext, DocumentationFormat, DocumentationHit,
+    DocumentationLicense, DocumentationReferenceEvidence, DocumentationSelectionReason,
+    DocumentationSource, DocumentationSourceFormat, DocumentationSourceIdentity,
+    DocumentationStage, DocumentationWarningKind, EdgeInclude as PackageSearchRequestInclude,
+    EdgeKind, EdgeSearchPage, ExactKind, Extensions, IdentifierMatchClass, Language,
+    NamespaceStats, NotebookCellIdentity, NotebookCellKind, PackageAvailability,
+    PackageContextEntry, PackageDocumentationHit, PackageDocumentationHitContributingField,
+    PackageIdentity, PackagePatternDeclaration, PackagePatternHit, PackagePatternPage,
+    PackagePatternRequest, PackagePatternRequestInclude, PackageSearchHit,
+    PackageSearchHitContributingField, PackageSearchRequest, PackageSearchRequestPhase,
+    PackageSearchRequestTarget, Parameter,
     PositionEncoding as PackageDeclarationRequestPositionEncoding, ProblemDetails, QueryTerm,
-    ReadBounds, ResolvedRequirement, SearchPackagesRequest, SearchPackagesRequestQuery,
-    SearchPackagesResponse, SearchTraversal, SearchUnavailable, Signature, SignatureLink,
-    SourceKind, SourceLocationKind, SourceUnitId, Stats, Symbol, SymbolKind, SymbolOrigin,
-    TextRange, TraversalDirection, TypeBinding, TypeBindingOrigin, TypeBindingRole, TypeExpression,
-    Warning, WarningCode,
+    ReadBounds, SearchPackagesRequest, SearchPackagesRequestQuery, SearchPackagesResponse,
+    SearchTraversal, SearchUnavailable, Signature, SignatureLink, SourceKind, SourceLocationKind,
+    SourceUnitId, Stats, Symbol, SymbolKind, SymbolOrigin, TextRange, TraversalDirection,
+    TypeBinding, TypeBindingOrigin, TypeBindingRole, TypeExpression, Warning, WarningCode,
 };
 pub mod domain;
 pub use domain::{PackagePatternMatch, PackageSearchCandidate};
@@ -178,12 +178,8 @@ pub const PAGE_LIMIT_MIN: i64 = 1;
 pub const PAGE_LIMIT_MAX: i64 = rift_protocol::read::GLOBAL_MAX_RESULTS.cast_signed();
 /// Most warnings one page assembly retains.
 pub const WARNINGS_MAX: usize = 32;
-/// Most characters one warning's `detail` carries, on a page or a resolution: room for the
-/// longest `requirement_unsatisfied` detail the package fields admit.
+/// Most characters one page warning's `detail` carries.
 pub const WARNING_DETAIL_CHARS_MAX: usize = rift_protocol::read::GLOBAL_WARNING_DETAIL_CHARS_MAX;
-/// What a `requirement_unsatisfied` detail writes between the requirement and the version
-/// that answers it.
-pub(crate) const ANSWERED_BY: &str = " answered by ";
 /// Default bound for UTF-8 bytes one source payload carries.
 // The 1 MiB configuration default fits a 32-bit usize.
 #[allow(clippy::cast_possible_truncation)]
@@ -236,9 +232,8 @@ pub struct Config {
     pub max_edges: usize,
     /// Most occurrence projections in one edge group.
     pub max_occurrences: usize,
-    /// Local ceiling for the lifetime of the cached `/v1/context` answer: the bounds every read
-    /// respects and the resolution of the request it answered.
-    pub resolution_ttl: Duration,
+    /// Local ceiling for the lifetime of cached catalog capabilities.
+    pub capabilities_ttl: Duration,
     /// Lifetime for one unavailable state.
     pub failure_ttl: Duration,
 }
@@ -263,7 +258,7 @@ impl Default for Config {
             max_kinds: usize::from(rift_protocol::configuration::GLOBAL_KINDS_DEFAULT),
             max_edges: usize::from(rift_protocol::configuration::GLOBAL_EDGES_DEFAULT),
             max_occurrences: usize::from(rift_protocol::configuration::GLOBAL_OCCURRENCES_DEFAULT),
-            resolution_ttl: Duration::from_mins(15),
+            capabilities_ttl: Duration::from_mins(15),
             failure_ttl: Duration::from_secs(30),
         }
     }
@@ -321,7 +316,7 @@ impl TryFrom<&rift_protocol::configuration::GlobalConfiguration> for Config {
                     source,
                 )
             })?,
-            resolution_ttl: Duration::from_millis(value.resolution_ttl.milliseconds()),
+            capabilities_ttl: Duration::from_millis(value.resolution_ttl.milliseconds()),
             failure_ttl: Duration::from_millis(value.failure_ttl.milliseconds()),
         };
         if config.enabled {
@@ -359,11 +354,11 @@ pub struct ResponseMeta {
 #[derive(Clone)]
 pub struct GlobalClient {
     inner: Arc<Inner>,
+    read_context: ReadContext,
 }
 
-/// The name the context flight's waits and holds are recorded under: one `/v1/context`
-/// request at a time, held across the request.
-const CONTEXT_FLIGHT_LOCK: &str = "global.context";
+/// Capability discovery holds one catalog request at a time.
+const CAPABILITIES_FLIGHT_LOCK: &str = "global.capabilities";
 
 struct Inner {
     http: HttpClient,
@@ -371,55 +366,17 @@ struct Inner {
     enabled: bool,
     config: Config,
     permits: Arc<Semaphore>,
-    context: RwLock<Option<CachedContext>>,
-    context_flight: Mutex<()>,
+    capabilities: RwLock<Option<CachedCapabilities>>,
+    capabilities_flight: Mutex<()>,
     failure: RwLock<Option<CachedFailure>>,
     cache_entry_counts: Arc<[AtomicU64; cache::COUNTS]>,
     _cache_entry_reading: Option<rift_tracing::ObservationGuard>,
 }
 
-/// The last `/v1/context` answer: the bounds every read respects and the resolution of the
-/// request it answered.
 #[derive(Clone)]
-struct CachedContext {
-    request_digest: FileDigest,
-    value: ContextResponse,
+struct CachedCapabilities {
+    value: Capabilities,
     expires: Instant,
-}
-
-/// One package resolution request with checked JSON bytes retained for reuse.
-#[derive(Clone, Debug)]
-pub struct PreparedContextRequest {
-    request: ContextRequest,
-    body: Arc<[u8]>,
-    digest: FileDigest,
-}
-
-impl PreparedContextRequest {
-    /// Checks and encodes one package resolution request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when the request breaks a contract bound or the supported JSON
-    /// body ceiling. The client applies its configured request bound before sending the bytes.
-    pub fn new(request: ContextRequest) -> Result<Self, RiftError> {
-        validate_resolution_request(&request)?;
-        Self::from_validated(request)
-    }
-
-    fn from_validated(request: ContextRequest) -> Result<Self, RiftError> {
-        let maximum = usize::try_from(rift_protocol::configuration::GLOBAL_REQUEST_BYTES_MAX)
-            .map_err(|source| {
-                failure::configuration_source("max_request", "outside configured bounds", source)
-            })?;
-        let body = serialize_body(&request, maximum)?;
-        let digest = FileDigest::of(&body);
-        Ok(Self {
-            request,
-            body: Arc::from(body),
-            digest,
-        })
-    }
 }
 
 /// The failure that marked the endpoint unavailable, which every request answers until
@@ -505,13 +462,14 @@ impl GlobalClient {
         let cache_entry_counts = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
         let cache_entry_reading = cache::observe(&cache_entry_counts);
         Ok(Self {
+            read_context: ReadContext::default(),
             inner: Arc::new(Inner {
                 http,
                 endpoint,
                 enabled,
                 permits: Arc::new(Semaphore::new(max_in_flight)),
-                context: RwLock::new(None),
-                context_flight: Mutex::new(()),
+                capabilities: RwLock::new(None),
+                capabilities_flight: Mutex::new(()),
                 failure: RwLock::new(None),
                 cache_entry_counts,
                 _cache_entry_reading: cache_entry_reading,
@@ -526,232 +484,86 @@ impl GlobalClient {
         &self.inner.endpoint
     }
 
-    /// The bounds and features every read respects: those of the last fresh `/v1/context`
-    /// answer, else those of a context request naming no entry, which this call posts.
+    /// Selects importer owners and versions for every read made through this clone.
     ///
     /// # Errors
-    ///
-    /// Returns [`RiftError`] when access is disabled or no valid answer is available.
-    pub async fn capabilities(&self) -> Result<ContextBounds, RiftError> {
-        rift_tracing::traced!(component = "global", operation = "capabilities", async {
-            if !self.inner.enabled {
-                return Err(failure::configuration_invalid(
-                    "enabled",
-                    "global client disabled",
-                ));
-            }
-            if let Some(failure) = self.recorded_failure().await {
-                return Err(failure);
-            }
-            if let Some(cached) = self.fresh_context().await {
-                return Ok(cached.value.bounds);
-            }
-            let _flight = rift_tracing::lock(CONTEXT_FLIGHT_LOCK)
-                .acquire(self.inner.context_flight.lock())
-                .await;
-            self.learned_bounds().await
+    /// Refuses invalid or excessive context selections.
+    pub fn with_read_context(&self, context: ReadContext) -> Result<Self, RiftError> {
+        context.validate()?;
+        Ok(Self {
+            inner: Arc::clone(&self.inner),
+            read_context: context,
         })
-        .await
     }
 
-    /// The entry bound a dependency context respects: the one the service advertises, learned
-    /// as [`Self::capabilities`] learns it.
+    /// Reads active bounds and features from the catalog statistics endpoint.
     ///
     /// # Errors
-    ///
-    /// Returns [`RiftError`] when access is disabled or no valid answer is available.
-    pub async fn dependency_entries_max(&self) -> Result<usize, RiftError> {
-        self.capabilities()
-            .await
-            .map(|capabilities| capabilities.dependency_entries_max())
-    }
-
-    /// The bounds of the fresh context, else of an empty context this call posts. The caller
-    /// holds the context flight.
-    async fn learned_bounds(&self) -> Result<ContextBounds, RiftError> {
-        if let Some(cached) = self.fresh_context().await {
-            return Ok(cached.value.bounds);
+    /// Returns an error when access is disabled or catalog capabilities are unavailable.
+    pub async fn capabilities(&self) -> Result<Capabilities, RiftError> {
+        if let Some(error) = self.recorded_failure().await {
+            return Err(error);
         }
-        let prepared = PreparedContextRequest::from_validated(ContextRequest {
-            entries: Vec::new(),
-        })?;
-        Ok(self.post_context(&prepared).await?.bounds)
+        if let Some(value) = self.fresh_capabilities().await {
+            return Ok(value);
+        }
+        let _flight = rift_tracing::lock(CAPABILITIES_FLIGHT_LOCK)
+            .acquire(self.inner.capabilities_flight.lock())
+            .await;
+        if let Some(value) = self.fresh_capabilities().await {
+            return Ok(value);
+        }
+        let result = self.stats().await.map(|stats| stats.capabilities);
+        self.observed(result).await
     }
 
-    /// The last context answer, while it is fresh.
-    async fn fresh_context(&self) -> Option<CachedContext> {
+    /// Most importer selections a read may carry under the advertised bound.
+    ///
+    /// # Errors
+    /// Returns an error when catalog capabilities are unavailable.
+    pub async fn dependency_entries_max(&self) -> Result<usize, RiftError> {
+        Ok(self.capabilities().await?.dependency_entries_max())
+    }
+
+    async fn fresh_capabilities(&self) -> Option<Capabilities> {
         self.inner
-            .context
+            .capabilities
             .read()
             .await
             .as_ref()
             .filter(|cached| cached.expires > Instant::now())
-            .cloned()
+            .map(|cached| cached.value.clone())
     }
 
-    /// Posts one dependency context to `/v1/context`, validates the answer, and keeps it as
-    /// the one cached context: its bounds for the reads that follow, its resolution for the
-    /// same request.
-    async fn post_context(
-        &self,
-        prepared: &PreparedContextRequest,
-    ) -> Result<ContextResponse, RiftError> {
-        // A later context answer stays within the bound the last fresh one advertised.
-        let response_body_bytes_max =
-            self.fresh_context()
-                .await
-                .map_or(self.inner.config.max_response, |cached| {
-                    active_response_body_bytes_max(
-                        &cached.value.bounds,
-                        self.inner.config.max_response,
-                    )
-                });
-        let raw = match self
-            .request(
-                contract::Endpoint::Context,
-                Some(prepared.body.to_vec()),
-                response_body_bytes_max,
-            )
-            .await
-        {
-            Ok(raw) => raw,
-            Err(error) => return self.observed(Err(error)).await,
-        };
-        let response::Parsed { value, meta, .. } = match response::context(raw) {
-            Ok(parsed) => parsed,
-            Err(error) => return self.observed(Err(error)).await,
-        };
-        if let Err(error) = validate_capabilities(&value.bounds)
-            .and_then(|()| validate_resolution_response(&prepared.request, &value))
-        {
-            return self.observed(Err(error)).await;
+    /// Reads catalog namespaces, counts and active capabilities.
+    ///
+    /// # Errors
+    /// Returns an error when access is disabled or the catalog answer is invalid.
+    pub async fn stats(&self) -> Result<Stats, RiftError> {
+        if !self.inner.enabled {
+            return Err(failure::configuration_invalid(
+                "enabled",
+                "global client disabled",
+            ));
         }
-        let ttl = bounded_context_ttl(&self.inner.config, &meta);
-        let mut context = self.inner.context.write().await;
-        *context = Some(CachedContext {
-            request_digest: prepared.digest,
-            value: value.clone(),
+        let raw = self
+            .request(
+                contract::Endpoint::Stats,
+                None,
+                self.inner.config.max_response,
+            )
+            .await?;
+        let response::Parsed { value, meta, .. } = response::stats(raw)?;
+        validate_capabilities(&value.capabilities)?;
+        let ttl = bounded_capabilities_ttl(&self.inner.config, &meta);
+        *self.inner.capabilities.write().await = Some(CachedCapabilities {
+            value: value.capabilities.clone(),
             expires: Instant::now() + ttl,
         });
-        self.inner.cache_entry_counts[cache::CONTEXT].store(1, Ordering::Relaxed);
-        drop(context);
-        let mut failure = self.inner.failure.write().await;
-        *failure = None;
+        self.inner.cache_entry_counts[cache::CAPABILITIES].store(1, Ordering::Relaxed);
+        *self.inner.failure.write().await = None;
         self.inner.cache_entry_counts[cache::FAILURE].store(0, Ordering::Relaxed);
-        drop(failure);
         Ok(value)
-    }
-
-    /// Reads the collected facts of each namespace the global API serves. No read depends on
-    /// it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when access is disabled or no valid answer is available.
-    pub async fn stats(&self) -> Result<Stats, RiftError> {
-        rift_tracing::traced!(component = "global", operation = "stats", async {
-            if !self.inner.enabled {
-                return Err(failure::configuration_invalid(
-                    "enabled",
-                    "global client disabled",
-                ));
-            }
-            let raw = self
-                .request(
-                    contract::Endpoint::Stats,
-                    None,
-                    self.inner.config.max_response,
-                )
-                .await?;
-            Ok(response::stats(raw)?.value)
-        })
-        .await
-    }
-
-    /// Resolves one canonical dependency context into exact package identities.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when the request or answer breaks the contract, or the endpoint is
-    /// unavailable.
-    pub async fn resolve_package_context(
-        &self,
-        request: &ContextRequest,
-    ) -> Result<ContextResponse, RiftError> {
-        rift_tracing::traced!(
-            component = "global",
-            operation = "resolve_package_context",
-            async {
-                if !self.inner.enabled {
-                    return Err(failure::configuration_invalid(
-                        "enabled",
-                        "global client disabled",
-                    ));
-                }
-                validate_resolution_request(request)?;
-                let prepared = PreparedContextRequest::from_validated(request.clone())?;
-                self.resolve_prepared_package_context(&prepared).await
-            }
-        )
-        .await
-    }
-
-    /// Resolves one checked package request, reusing its retained bytes and digest. A client
-    /// that does not know the service's bounds yet first posts a context naming no entry to
-    /// learn them, then this one: two requests cold, one warm, none for the same request
-    /// while its answer is fresh.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when the request, the answer, or the endpoint breaks the contract.
-    pub async fn resolve_prepared_package_context(
-        &self,
-        prepared: &PreparedContextRequest,
-    ) -> Result<ContextResponse, RiftError> {
-        rift_tracing::traced!(
-            component = "global",
-            operation = "resolve_prepared_package_context",
-            async {
-                if !self.inner.enabled {
-                    return Err(failure::configuration_invalid(
-                        "enabled",
-                        "global client disabled",
-                    ));
-                }
-                if let Some(failure) = self.recorded_failure().await {
-                    return Err(failure);
-                }
-                if let Some(value) = self.cached_resolution(prepared).await {
-                    return Ok(value);
-                }
-                let _flight = rift_tracing::lock(CONTEXT_FLIGHT_LOCK)
-                    .acquire(self.inner.context_flight.lock())
-                    .await;
-                if let Some(value) = self.cached_resolution(prepared).await {
-                    return Ok(value);
-                }
-                let bounds = self.learned_bounds().await?;
-                validate_resolution_request_for_capabilities(&prepared.request, &bounds)?;
-                validate_body_for_capabilities(
-                    &prepared.body,
-                    &bounds,
-                    self.inner.config.max_request,
-                )?;
-                self.post_context(prepared).await
-            }
-        )
-        .await
-    }
-
-    /// The answer to the same context request while it is fresh.
-    async fn cached_resolution(
-        &self,
-        prepared: &PreparedContextRequest,
-    ) -> Option<ContextResponse> {
-        self.fresh_context()
-            .await
-            .filter(|cached| cached.request_digest == prepared.digest)
-            .map(|cached| cached.value)
     }
 
     /// Reads one package search page.
@@ -938,6 +750,53 @@ impl GlobalClient {
             .await
     }
 
+    async fn contextual_body(&self, body: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, RiftError> {
+        let body = if self.read_context == ReadContext::default() {
+            body
+        } else {
+            body.map(|body| {
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&body).map_err(|error| {
+                        failure::request_invalid_source(
+                            "read context",
+                            "context",
+                            "invalid request JSON",
+                            error,
+                        )
+                    })?;
+                let selected = serde_json::to_value(&self.read_context).map_err(|error| {
+                    failure::request_invalid_source(
+                        "read context",
+                        "context",
+                        "invalid context JSON",
+                        error,
+                    )
+                })?;
+                if value
+                    .get("context")
+                    .is_some_and(|context| !context.is_null() && context != &selected)
+                {
+                    return Err(failure::request_invalid(
+                        "read context",
+                        "context",
+                        "conflicting owner selections",
+                    ));
+                }
+                value["context"] = selected;
+                serialize_body(&value, self.inner.config.max_request)
+            })
+            .transpose()?
+        };
+        if let Some(body) = &body
+            && let Some(capabilities) = self.fresh_capabilities().await
+        {
+            self.read_context
+                .validate_limit(capabilities.dependency_entries_max())?;
+            validate_body_for_capabilities(body, &capabilities, self.inner.config.max_request)?;
+        }
+        Ok(body)
+    }
+
     async fn request_inner<Q: Serialize + Sync + ?Sized>(
         &self,
         operation: contract::Endpoint,
@@ -945,6 +804,7 @@ impl GlobalClient {
         query: Option<&Q>,
         response_body_bytes_max: usize,
     ) -> Result<RawResponse, RiftError> {
+        let body = self.contextual_body(body).await?;
         let deadline = Instant::now() + self.inner.config.request_timeout;
         let attempts = self.inner.config.attempts;
         let span = rift_tracing::info_span!(
@@ -1189,7 +1049,7 @@ impl ResponseMeta {
     }
 }
 
-fn capabilities_bounds_valid(value: &ContextBounds) -> bool {
+fn capabilities_bounds_valid(value: &Capabilities) -> bool {
     let bounds = &value.bounds;
     usize::try_from(rift_protocol::configuration::GLOBAL_REQUEST_BYTES_MAX)
         .is_ok_and(|maximum| positive_within(bounds.request_body_bytes_max, maximum))
@@ -1214,7 +1074,7 @@ fn capabilities_bounds_valid(value: &ContextBounds) -> bool {
         && bounds.page_limit_default <= bounds.page_limit_max
 }
 
-fn validate_capabilities(value: &ContextBounds) -> Result<(), RiftError> {
+fn validate_capabilities(value: &Capabilities) -> Result<(), RiftError> {
     if value.supported_package_managers.is_empty()
         || value.supported_package_managers.len() > 3
         || value
@@ -1229,7 +1089,7 @@ fn validate_capabilities(value: &ContextBounds) -> Result<(), RiftError> {
             None,
         ));
     }
-    let required_features = ["context", "search", "symbols"];
+    let required_features = ["search", "symbols"];
     if value.supported_features.is_empty()
         || value.supported_features.len() > 32
         || value
@@ -1302,7 +1162,7 @@ fn validate_capabilities(value: &ContextBounds) -> Result<(), RiftError> {
     Ok(())
 }
 
-fn supports_feature(capabilities: &ContextBounds, feature: Feature) -> bool {
+fn supports_feature(capabilities: &Capabilities, feature: Feature) -> bool {
     capabilities
         .supported_features
         .iter()
@@ -1310,7 +1170,7 @@ fn supports_feature(capabilities: &ContextBounds, feature: Feature) -> bool {
 }
 
 /// Refuses a read whose `feature` the capabilities do not advertise.
-fn require_feature(capabilities: &ContextBounds, feature: Feature) -> Result<(), RiftError> {
+fn require_feature(capabilities: &Capabilities, feature: Feature) -> Result<(), RiftError> {
     if supports_feature(capabilities, feature) {
         return Ok(());
     }
@@ -1327,25 +1187,14 @@ fn valid_revision_digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn validate_resolution_request_for_capabilities(
-    request: &ContextRequest,
-    capabilities: &ContextBounds,
-) -> Result<(), RiftError> {
-    if request.entries.len() > capabilities.dependency_entries_max() {
-        return Err(failure::request_invalid(
-            "validate_resolution_request_for_capabilities",
-            "entries",
-            "field failed validation",
-        ));
-    }
-    Ok(())
-}
-
 fn validate_search_request_for_capabilities(
     request: &PackageSearchRequest,
     limit: i64,
-    capabilities: &ContextBounds,
+    capabilities: &Capabilities,
 ) -> Result<(), RiftError> {
+    if let Some(context) = &request.context {
+        context.validate_limit(capabilities.dependency_entries_max())?;
+    }
     let target = request
         .target
         .as_ref()
@@ -1402,7 +1251,7 @@ fn validate_search_request_for_capabilities(
 fn validate_read_bounds(
     packages: usize,
     limit: i64,
-    capabilities: &ContextBounds,
+    capabilities: &Capabilities,
 ) -> Result<(), RiftError> {
     let bounds = &capabilities.bounds;
     if packages > smaller_bound(bounds.packages_max, PACKAGES_MAX) {
@@ -1422,190 +1271,6 @@ fn validate_read_bounds(
     Ok(())
 }
 
-fn validate_resolution_request(request: &ContextRequest) -> Result<(), RiftError> {
-    if request.entries.len() > DEPENDENCY_ENTRIES_MAX {
-        return Err(failure::request_invalid(
-            "validate_resolution_request",
-            "entries",
-            "field failed validation",
-        ));
-    }
-    let mut seen = HashSet::new();
-    for entry in &request.entries {
-        if entry.availability != PackageAvailability::Canonical {
-            return Err(failure::request_invalid(
-                "validate_resolution_request",
-                "availability",
-                "field failed validation",
-            ));
-        }
-        bounded_nonempty_characters(&entry.manager, PACKAGE_MANAGER_CHARS_MAX, "manager")?;
-        bounded_nonempty_characters(&entry.name, PACKAGE_NAME_CHARS_MAX, "name")?;
-        if entry.version.is_some() == entry.requirement.is_some() {
-            return Err(failure::request_invalid(
-                "validate_resolution_request",
-                "version_or_requirement",
-                "field failed validation",
-            ));
-        }
-        if entry
-            .version
-            .iter()
-            .chain(&entry.requirement)
-            .any(|selector| selector.chars().count() > PACKAGE_VERSION_CHARS_MAX)
-        {
-            return Err(failure::request_invalid(
-                "validate_resolution_request",
-                "selector",
-                "field failed validation",
-            ));
-        }
-        let key = context_key(entry);
-        if !seen.insert(key) {
-            return Err(failure::request_invalid(
-                "validate_resolution_request",
-                "duplicate_entry",
-                "field failed validation",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_resolution_response(
-    request: &ContextRequest,
-    response: &ContextResponse,
-) -> Result<(), RiftError> {
-    let expected: HashSet<_> = request.entries.iter().map(context_key).collect();
-    let mut seen = HashSet::new();
-    for package in response
-        .available_exact
-        .iter()
-        .chain(&response.missing_exact)
-    {
-        validate_package_identity(package).map_err(|source| {
-            failure::response_source(
-                "validate_resolution_response",
-                "package",
-                "field failed validation",
-                None,
-                source,
-            )
-        })?;
-        let key = (
-            package.manager.clone(),
-            Some(package.registry.clone()),
-            package.name.clone(),
-            Some(package.version.clone()),
-            None,
-        );
-        if !expected.contains(&key) || !seen.insert(key) {
-            return Err(failure::response_invalid(
-                "validate_resolution_response",
-                "resolution_accounting",
-                "field failed validation",
-                None,
-            ));
-        }
-    }
-    for resolved in &response.resolved_requirements {
-        validate_package_identity(&resolved.package).map_err(|source| {
-            failure::response_source(
-                "validate_resolution_response",
-                "package",
-                "field failed validation",
-                None,
-                source,
-            )
-        })?;
-        if !resolved.answers_its_entry() {
-            return Err(failure::response_invalid(
-                "validate_resolution_response",
-                "resolved_requirement",
-                "field failed validation",
-                None,
-            ));
-        }
-        let key = context_key(&resolved.entry);
-        if !expected.contains(&key) || !seen.insert(key) {
-            return Err(failure::response_invalid(
-                "validate_resolution_response",
-                "resolution_accounting",
-                "field failed validation",
-                None,
-            ));
-        }
-    }
-    for entry in &response.missing_requirements {
-        if entry.requirement.is_none()
-            || entry.version.is_some()
-            || entry.availability != PackageAvailability::Canonical
-        {
-            return Err(failure::response_invalid(
-                "validate_resolution_response",
-                "missing_requirement",
-                "field failed validation",
-                None,
-            ));
-        }
-        let key = context_key(entry);
-        if !expected.contains(&key) || !seen.insert(key) {
-            return Err(failure::response_invalid(
-                "validate_resolution_response",
-                "resolution_accounting",
-                "field failed validation",
-                None,
-            ));
-        }
-    }
-    if seen.len() != expected.len() {
-        return Err(failure::response_invalid(
-            "validate_resolution_response",
-            "resolution_accounting",
-            "field failed validation",
-            None,
-        ));
-    }
-    validate_resolution_warnings(response)
-}
-
-/// Checks the resolution's warnings: bounded like page warnings, and each
-/// `requirement_unsatisfied` naming, through its `detail`, one requirement of
-/// `resolved_requirements` beside the version that answers it, at most once.
-fn validate_resolution_warnings(response: &ContextResponse) -> Result<(), RiftError> {
-    let warnings = response.warnings.as_deref().unwrap_or_default();
-    if warnings.len() > DEPENDENCY_ENTRIES_MAX || !warning_details_within_bound(warnings) {
-        return Err(failure::response_invalid(
-            "validate_resolution_warnings",
-            "warnings",
-            "field failed validation",
-            None,
-        ));
-    }
-    let named: HashSet<String> = response
-        .resolved_requirements
-        .iter()
-        .filter_map(ResolvedRequirement::unsatisfied_detail)
-        .collect();
-    let mut seen = HashSet::new();
-    for warning in warnings {
-        if warning.code != WarningCode::RequirementUnsatisfied {
-            continue;
-        }
-        let detail = warning.detail.as_deref();
-        let names_a_requirement = detail.is_some_and(|detail| named.contains(detail));
-        if !names_a_requirement || !seen.insert(detail) {
-            return Err(failure::response_invalid(
-                "validate_resolution_warnings",
-                "resolution_warning",
-                "field failed validation",
-                None,
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Whether every warning's `detail`, when present, holds 1 to `WARNING_DETAIL_CHARS_MAX`
 /// characters.
 fn warning_details_within_bound(warnings: &[Warning]) -> bool {
@@ -1617,93 +1282,20 @@ fn warning_details_within_bound(warnings: &[Warning]) -> bool {
     })
 }
 
-impl ResolvedRequirement {
-    /// Whether the served package is the entry's package, answering a requirement at any
-    /// version or an exact version at another one. An exact entry answered at its own version
-    /// belongs in `available_exact`.
-    fn answers_its_entry(&self) -> bool {
-        let names_the_package = self.package.manager == self.entry.manager
-            && self.entry.registry.as_ref() == Some(&self.package.registry)
-            && self.package.name == self.entry.name;
-        let selector_holds = match (&self.entry.version, &self.entry.requirement) {
-            (None, Some(_)) => true,
-            (Some(requested), None) => requested != &self.package.version,
-            _ => false,
-        };
-        names_the_package && selector_holds
-    }
-
-    /// The `detail` a `requirement_unsatisfied` warning carries for this requirement:
-    /// `<manager>/<name> <requirement> answered by <version>`. `None` for an exact entry.
-    fn unsatisfied_detail(&self) -> Option<String> {
-        let requirement = self.entry.requirement.as_ref()?;
-        Some(format!(
-            "{}/{} {requirement}{ANSWERED_BY}{}",
-            self.entry.manager, self.entry.name, self.package.version
-        ))
-    }
-}
-
-/// One entry the global index answers from a release other than the one it names.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Substitution {
-    /// The entry as the dependency context states it.
-    pub requested: PackageContextEntry,
-    /// The collected release that answers it.
-    pub served: PackageIdentity,
-}
-
-impl ContextBounds {
-    /// Most entries one resolution request carries under these capabilities: the smaller of
+impl Capabilities {
+    /// Most owner selections one read carries under these capabilities: the smaller of
     /// the advertised `dependency_entries_max` and [`DEPENDENCY_ENTRIES_MAX`]. The client
-    /// refuses a longer request naming `entries` before it reaches the network.
+    /// uses this bound for owner selections carried in `context`.
     #[must_use]
     pub fn dependency_entries_max(&self) -> usize {
         smaller_bound(self.bounds.dependency_entries_max, DEPENDENCY_ENTRIES_MAX)
     }
 }
 
-impl ContextResponse {
-    /// The substitutions this resolution names, in `resolved_requirements` order: each exact
-    /// entry answered at another version, and each requirement whose served version a
-    /// `requirement_unsatisfied` warning names in its `detail`.
-    ///
-    /// The resolution names an exact substitution by answering the exact entry in
-    /// `resolved_requirements` beside the served package. An `available_exact` package at a
-    /// version no entry requested is an unnamed substitution, and the client refuses that
-    /// whole resolution as `resolution_accounting`.
-    #[must_use]
-    pub fn substitutions(&self) -> Vec<Substitution> {
-        let unsatisfied: HashSet<&str> = self
-            .warnings
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .filter(|warning| warning.code == WarningCode::RequirementUnsatisfied)
-            .filter_map(|warning| warning.detail.as_deref())
-            .collect();
-        self.resolved_requirements
-            .iter()
-            .filter(|resolved| {
-                let exact_elsewhere = resolved
-                    .entry
-                    .version
-                    .as_ref()
-                    .is_some_and(|requested| requested != &resolved.package.version);
-                let outside_its_range = resolved
-                    .unsatisfied_detail()
-                    .is_some_and(|detail| unsatisfied.contains(detail.as_str()));
-                exact_elsewhere || outside_its_range
-            })
-            .map(|resolved| Substitution {
-                requested: resolved.entry.clone(),
-                served: resolved.package.clone(),
-            })
-            .collect()
-    }
-}
-
 fn validate_search_request(request: &PackageSearchRequest) -> Result<(), RiftError> {
+    if let Some(context) = &request.context {
+        context.validate()?;
+    }
     if let Some(query) = request.query.as_deref() {
         validate_search_lexical_request(request, query)?;
     } else if request.traversal.is_none()
@@ -1926,13 +1518,13 @@ fn validate_packages(packages: &[PackageIdentity]) -> Result<(), RiftError> {
 
 /// The page size one paged read asks for: the caller's limit, cut to the advertised
 /// `page_limit_max`.
-fn advertised_page_limit(limit: i64, capabilities: &ContextBounds) -> i64 {
+fn advertised_page_limit(limit: i64, capabilities: &Capabilities) -> i64 {
     limit.min(capabilities.bounds.page_limit_max)
 }
 
 fn validate_search_page_metadata(
     request: &PackageSearchRequest,
-    capabilities: &ContextBounds,
+    capabilities: &Capabilities,
     page: &PackageSearchPage,
 ) -> Result<bool, RiftError> {
     chrono::DateTime::parse_from_rfc3339(&page.view.expires_at).map_err(|source| {
@@ -1976,7 +1568,7 @@ fn validate_search_page_metadata(
 
 fn validate_search_documentation_hit(
     request: &PackageSearchRequest,
-    capabilities: &ContextBounds,
+    capabilities: &Capabilities,
     hit: &generated::PackageDocumentationHit,
     selection: Option<&HashSet<(String, String, String, String)>>,
     source_bytes_max: usize,
@@ -2031,7 +1623,7 @@ fn validate_search_documentation_hit(
 
 fn validate_search_page(
     request: &PackageSearchRequest,
-    capabilities: &ContextBounds,
+    capabilities: &Capabilities,
     page: &PackageSearchPage,
     source_bytes_max: usize,
 ) -> Result<(), RiftError> {
@@ -2117,7 +1709,7 @@ fn validate_search_page(
 
 fn validate_canonical_search_hit(
     request: &PackageSearchRequest,
-    capabilities: &ContextBounds,
+    capabilities: &Capabilities,
     hit: &rift_protocol::read::SearchHit,
     packages: Option<&HashSet<(String, String, String, String)>>,
     source_bytes_max: usize,
@@ -2238,7 +1830,7 @@ struct PageMetadata<'a> {
 impl PageMetadata<'_> {
     fn validate(
         &self,
-        capabilities: &ContextBounds,
+        capabilities: &Capabilities,
         documentation_required: bool,
     ) -> Result<(), RiftError> {
         if !within_characters(self.analyzer_revision, LABEL_CHARS_MAX)
@@ -2555,25 +2147,7 @@ fn package_key(package: &PackageIdentity) -> (String, String, String, String) {
     )
 }
 
-fn context_key(
-    entry: &PackageContextEntry,
-) -> (
-    String,
-    Option<String>,
-    String,
-    Option<String>,
-    Option<String>,
-) {
-    (
-        entry.manager.clone(),
-        entry.registry.clone(),
-        entry.name.clone(),
-        entry.version.clone(),
-        entry.requirement.clone(),
-    )
-}
-
-fn bounded_candidate_pool(capabilities: &ContextBounds) -> usize {
+fn bounded_candidate_pool(capabilities: &Capabilities) -> usize {
     smaller_bound(capabilities.bounds.candidate_pool_max, CANDIDATE_POOL_MAX)
 }
 
@@ -2764,9 +2338,9 @@ fn validate_config(config: &Config) -> Result<(), RiftError> {
             "outside configured bounds",
         ));
     }
-    if !(Duration::from_mins(1)..=Duration::from_hours(24)).contains(&config.resolution_ttl) {
+    if !(Duration::from_mins(1)..=Duration::from_hours(24)).contains(&config.capabilities_ttl) {
         return Err(failure::configuration_invalid(
-            "resolution_ttl",
+            "capabilities_ttl",
             "outside configured bounds",
         ));
     }
@@ -2883,7 +2457,7 @@ fn serialize_body<T: Serialize>(
 
 fn validate_body_for_capabilities(
     body: &[u8],
-    capabilities: &ContextBounds,
+    capabilities: &Capabilities,
     request_body_bytes_max: usize,
 ) -> Result<(), RiftError> {
     let maximum = smaller_bound(
@@ -2962,10 +2536,10 @@ fn retry_delay(meta: &ResponseMeta) -> Option<Duration> {
         .map(Duration::from_secs)
         .filter(|delay| *delay <= Duration::from_hours(1))
 }
-fn bounded_context_ttl(config: &Config, meta: &ResponseMeta) -> Duration {
+fn bounded_capabilities_ttl(config: &Config, meta: &ResponseMeta) -> Duration {
     let server = meta.cache_control.as_deref().and_then(parse_max_age);
-    server.map_or(config.resolution_ttl, |value| {
-        value.min(config.resolution_ttl)
+    server.map_or(config.capabilities_ttl, |value| {
+        value.min(config.capabilities_ttl)
     })
 }
 fn parse_max_age(value: &str) -> Option<Duration> {
@@ -2978,7 +2552,7 @@ fn parse_max_age(value: &str) -> Option<Duration> {
     })
 }
 fn active_response_body_bytes_max(
-    capabilities: &ContextBounds,
+    capabilities: &Capabilities,
     response_body_bytes_max: usize,
 ) -> usize {
     smaller_bound(

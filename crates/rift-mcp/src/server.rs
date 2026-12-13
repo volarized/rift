@@ -2704,7 +2704,7 @@ impl RiftMcp {
                 },
             )
             .await;
-        let publication = if route.client.is_some() && !route.remote_packages.is_empty() {
+        let publication = if route.client.is_some() && route.has_remote_owners {
             remote
                 .publication
                 .take()
@@ -2759,7 +2759,7 @@ impl RiftMcp {
                 package_patterns(&client, requested, &packages).await
             })
             .await;
-        let publication = if route.client.is_some() && !route.remote_packages.is_empty() {
+        let publication = if route.client.is_some() && route.has_remote_owners {
             remote
                 .publication
                 .clone()
@@ -2782,7 +2782,7 @@ impl RiftMcp {
         &self,
         deadline: RequestDeadline,
         configuration: &rift_protocol::configuration::GlobalConfiguration,
-        read_context: &ReadContext<'_>,
+        read_context: &ReadContext,
         read: Read,
     ) -> (GlobalRoute, T)
     where
@@ -2802,7 +2802,7 @@ impl RiftMcp {
             Ok(route) => route,
             Err(source) => self.global.deadline_exceeded(read_context, source),
         };
-        let (Some(client), false) = (route.client.clone(), route.remote_packages.is_empty()) else {
+        let (Some(client), false) = (route.client.clone(), !route.has_remote_owners) else {
             return (route, T::default());
         };
         let packages = route.remote_packages.clone();
@@ -10091,7 +10091,7 @@ done
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         captured_rust_traversal_metadata(directory.path())?;
-        super::hermetic_workspace(directory.path(), "")?;
+        super::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
         let mut assembled = RiftMcp::assemble(
             super::absolute_root(directory.path())?,
             WorkspaceIndexLimits::default(),

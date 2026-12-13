@@ -71,112 +71,75 @@ static REGEX_SYMBOL_KIND: std::sync::LazyLock<regex::Regex> = std::sync::LazyLoc
 regex::Regex::new("^[A-Za-z][A-Za-z0-9._-]*$").expect("invalid regex"));
 static REGEX_SYMBOL_LANGUAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 regex::Regex::new("^[a-z][a-z0-9._-]*(?::[a-z][a-z0-9._-]*)?$").expect("invalid regex"));
-/// One package the workspace depends on, as its manifests and lockfiles state it.
-///
-/// Entries order by manager, then name, then the selector they state: a declared
-/// requirement before an exact version.
+/// Owners and optional states selected before a read groups or pages its results.
+pub type ReadContext = crate::ReadContext;
+/// One package at its defining registry, optionally pinned to a recorded version.
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,
     Clone,
     PartialEq,
     Serialize,
-    Deserialize,
     validator::Validate,
     oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
-pub struct PackageContextEntry {
-    /// Package manager or ecosystem name.
-    #[validate(length(max = 128u64))]
+pub struct PackageSelection {
+    /// Package manager.
+    #[validate(length(min = 1u64, max = 128u64))]
     pub manager: String,
-    /// Package name in that ecosystem.
-    #[validate(length(max = 4_096u64))]
-    pub name: String,
-    /// Accepted registry endpoint. Absent for a path, Git repository or direct URL source.
+    /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
     #[validate(length(min = 1u64, max = 4_096u64))]
-    pub registry: Option<String>,
-    /// The exact version a lockfile pins. Absent when only a manifest names the package.
-    #[validate(length(max = 4_096u64))]
+    pub registry: String,
+    /// Package name.
+    #[validate(length(min = 1u64, max = 4_096u64))]
+    pub name: String,
+    /// Importer-selected version. Omitted selects the catalog default.
+    #[validate(length(min = 1u64, max = 4_096u64))]
     pub version: Option<String>,
-    /// The version requirement a manifest declares. Absent when a lockfile pins the
-    /// version.
-    #[validate(length(max = 4_096u64))]
-    pub requirement: Option<String>,
-    /// Whether a global package index can answer for one package, and where the entry's
-    /// source comes from when none can.
-    pub availability: PackageAvailability,
 }
-/// Whether a global package index can answer for one package, and where the entry's
-/// source comes from when none can.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
-pub enum PackageAvailability {
-    /// The entry names a package a public registry serves, crates.io, npm, or the
-    /// Python Package Index, or a standard library: `stdlib/rust`, `stdlib/node`, or
-    /// `stdlib/python`.
-    #[serde(rename = "canonical")]
-    #[default]
-    Canonical,
-    /// The entry names a path outside the workspace, or an archive at a path, that only
-    /// this machine can read.
-    #[serde(rename = "path")]
-    Path,
-    /// The entry names a git repository.
-    #[serde(rename = "git")]
-    Git,
-    /// The entry names a registry other than the public one its package manager reads.
-    #[serde(rename = "private_registry")]
-    PrivateRegistry,
-    /// The entry names a package fetched from a URL no registry serves, such as a uv
-    /// wheel URL or an npm tarball URL.
-    #[serde(rename = "url")]
-    Url,
-    /// Accepted source evidence does not name the registry serving this entry.
-    #[serde(rename = "registry_unresolved")]
-    RegistryUnresolved,
+/// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
+pub type Registry = String;
+/// One collected repository, optionally pinned to a revision.
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields)]
+pub struct RepositorySelection {
+    /// Repository host.
+    #[validate(length(min = 1u64, max = 4_096u64))]
+    pub host: String,
+    /// Repository path on that host.
+    #[validate(length(min = 1u64, max = 4_096u64))]
+    pub repository: String,
+    /// Selected Git revision. Omitted selects the catalog default.
+    #[validate(length(min = 1u64, max = 4_096u64))]
+    pub revision: Option<String>,
 }
-impl core::fmt::Display for PackageAvailability {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Canonical => write!(f, "canonical"),
-            Self::Path => write!(f, "path"),
-            Self::Git => write!(f, "git"),
-            Self::PrivateRegistry => write!(f, "private_registry"),
-            Self::Url => write!(f, "url"),
-            Self::RegistryUnresolved => write!(f, "registry_unresolved"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for PackageAvailability {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "canonical" => Ok(PackageAvailability::Canonical),
-            "path" => Ok(PackageAvailability::Path),
-            "git" => Ok(PackageAvailability::Git),
-            "private_registry" => Ok(PackageAvailability::PrivateRegistry),
-            "url" => Ok(PackageAvailability::Url),
-            "registry_unresolved" => Ok(PackageAvailability::RegistryUnresolved),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &[
-                            "canonical",
-                            "path",
-                            "git",
-                            "private_registry",
-                            "url",
-                            "registry_unresolved",
-                        ],
-                    ),
-                )
-            }
-        }
-    }
+/// One runtime or compiler distribution, optionally pinned to a version.
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeSelection {
+    /// Runtime or compiler name.
+    #[validate(length(min = 1u64, max = 128u64))]
+    pub runtime: String,
+    /// Importer-selected distribution version. Omitted selects the catalog default.
+    #[validate(length(min = 1u64, max = 4_096u64))]
+    pub version: Option<String>,
 }
 /// One package as its package manager identifies it.
 #[derive(
@@ -284,8 +247,6 @@ pub struct Symbol {
 }
 /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
 pub type SymbolFqdn = String;
-/// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
-pub type Registry = String;
 /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
 pub type Language = String;
 /// A provider-local kind preserving the construct name used by that language implementation.
@@ -2674,6 +2635,9 @@ pub struct ExactSymbolsParams {
     #[validate(range(min = 1))]
     #[default(Some(1u64))]
     pub page: Option<u64>,
+    /// Owners and optional states selected before a read groups or pages its results.
+    #[validate(nested)]
+    pub context: Option<ReadContext>,
 }
 /// The optional `symbols` projections the caller opts into. An omitted member is `false`.
 #[serde_with::skip_serializing_none]
@@ -3172,6 +3136,93 @@ impl<'de> serde::Deserialize<'de> for GlobalPageWarningCode {
         }
     }
 }
+/// One package the workspace depends on, as its manifests and lockfiles state it.
+///
+/// Entries order by manager, then name, then the selector they state: a declared
+/// requirement before an exact version.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct PackageContextEntry {
+    /// Package manager or ecosystem name.
+    pub manager: String,
+    /// Package name in that ecosystem.
+    pub name: String,
+    /// Accepted registry endpoint. Absent for a path, Git repository or direct URL source.
+    pub registry: Option<String>,
+    /// The exact version a lockfile pins. Absent when only a manifest names the package.
+    pub version: Option<String>,
+    /// The version requirement a manifest declares. Absent when a lockfile pins the
+    /// version.
+    pub requirement: Option<String>,
+    /// Whether a global package index can answer for one package, and where the entry's
+    /// source comes from when none can.
+    pub availability: PackageAvailability,
+}
+/// Whether a global package index can answer for one package, and where the entry's
+/// source comes from when none can.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
+pub enum PackageAvailability {
+    /// The entry names a package a public registry serves, crates.io, npm, or the
+    /// Python Package Index, or a standard library: `stdlib/rust`, `stdlib/node`, or
+    /// `stdlib/python`.
+    #[default]
+    Canonical,
+    /// The entry names a path outside the workspace, or an archive at a path, that only
+    /// this machine can read.
+    Path,
+    /// The entry names a git repository.
+    Git,
+    /// The entry names a registry other than the public one its package manager reads.
+    PrivateRegistry,
+    /// The entry names a package fetched from a URL no registry serves, such as a uv
+    /// wheel URL or an npm tarball URL.
+    Url,
+    /// Accepted source evidence does not name the registry serving this entry.
+    RegistryUnresolved,
+}
+impl core::fmt::Display for PackageAvailability {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Canonical => write!(f, "canonical"),
+            Self::Path => write!(f, "path"),
+            Self::Git => write!(f, "git"),
+            Self::PrivateRegistry => write!(f, "private_registry"),
+            Self::Url => write!(f, "url"),
+            Self::RegistryUnresolved => write!(f, "registry_unresolved"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for PackageAvailability {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "canonical" => Ok(PackageAvailability::Canonical),
+            "path" => Ok(PackageAvailability::Path),
+            "git" => Ok(PackageAvailability::Git),
+            "private_registry" => Ok(PackageAvailability::PrivateRegistry),
+            "url" => Ok(PackageAvailability::Url),
+            "registry_unresolved" => Ok(PackageAvailability::RegistryUnresolved),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "canonical",
+                            "path",
+                            "git",
+                            "private_registry",
+                            "url",
+                            "registry_unresolved",
+                        ],
+                    ),
+                )
+            }
+        }
+    }
+}
 /// Definite absence after a complete exact selection, with bounded alternatives.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -3559,6 +3610,7 @@ pub enum SourceUnavailable {
     SymbolUnavailableReason(SourceUnavailableSymbolUnavailableReason),
 }
 /// Finds the declarations holding positions in their selected source states.
+#[serde_with::skip_serializing_none]
 #[derive(
     Debug,
     Clone,
@@ -3574,6 +3626,9 @@ pub struct FindDeclarationsParams {
     /// Positions to answer once, retaining request order.
     #[validate(length(min = 1u64, max = 1_000u64), nested)]
     pub positions: Vec<SourcePosition>,
+    /// Owners and optional states selected before a read groups or pages its results.
+    #[validate(nested)]
+    pub context: Option<ReadContext>,
 }
 /// How a language engine counts characters within a source line.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
@@ -3701,6 +3756,9 @@ pub struct FlowsParams {
     #[validate(range(min = 1, max = 32))]
     #[default(Some(5u64))]
     pub max_results: Option<u64>,
+    /// Owners and optional states selected before a read groups or pages its results.
+    #[validate(nested)]
+    pub context: Option<ReadContext>,
 }
 /// The flows between a pair of symbols, shortest first.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -3760,6 +3818,9 @@ pub struct EdgeSearchRequest {
         regex(path = "REGEX_EDGE_SEARCH_REQUEST_VIEW")
     )]
     pub view: Option<String>,
+    /// Owners and optional states selected before a read groups or pages its results.
+    #[validate(nested)]
+    pub context: Option<ReadContext>,
 }
 /// One `in` or `out` adjacency selection, without ranking or path projection.
 #[derive(Debug, Clone, PartialEq, Serialize, oas3_gen_support::Default)]
@@ -3960,6 +4021,9 @@ pub struct ReadSourceParams {
     pub uri: String,
     /// Metadata to return with the bytes.
     pub include: Option<Vec<rift_protocol::source_bytes::SourceInclude>>,
+    /// Owners and optional states selected before a read groups or pages its results.
+    #[validate(nested)]
+    pub context: Option<ReadContext>,
 }
 /// One condition the caller must account for.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -3996,7 +4060,7 @@ pub struct ReadBounds {
 }
 /// The bounds and features every read of the package API respects.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-pub struct ContextBounds {
+pub struct Capabilities {
     /// Supported package managers.
     pub supported_package_managers: Vec<String>,
     /// Supported API features.
@@ -4013,54 +4077,6 @@ pub struct ContextBounds {
     pub documentation_revision: Option<String>,
     /// Complete edge operations supported by existing collected facts. An empty list establishes no supported operation.
     pub edge_features: Vec<EdgeFeature>,
-    /// Additional properties not defined in the schema.
-    #[serde(flatten)]
-    pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
-}
-/// Canonical dependency context submitted for package resolution. An empty context reads the bounds alone.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
-#[serde(deny_unknown_fields)]
-pub struct ContextRequest {
-    /// Canonical dependency context entries.
-    #[validate(length(max = 20_000u64), nested)]
-    pub entries: Vec<PackageContextEntry>,
-}
-/// One submitted entry paired with the package that answers it: a requirement with the release it resolves to, or an exact version with the nearest collected release.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-pub struct ResolvedRequirement {
-    /// One package the workspace depends on, as its manifests and lockfiles state it.
-    ///
-    /// Entries order by manager, then name, then the selector they state: a declared
-    /// requirement before an exact version.
-    pub entry: PackageContextEntry,
-    /// One package as its package manager identifies it.
-    pub package: PackageIdentity,
-    /// Additional properties not defined in the schema.
-    #[serde(flatten)]
-    pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
-}
-/// The bounds and features every read respects, and the resolution of each submitted entry.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-pub struct ContextResponse {
-    /// The bounds and features every read of the package API respects.
-    pub bounds: ContextBounds,
-    /// Exact packages available in the global index.
-    pub available_exact: Vec<PackageIdentity>,
-    /// Requirements resolved to exact packages, and exact versions the global index answers from the nearest collected release.
-    pub resolved_requirements: Vec<ResolvedRequirement>,
-    /// Exact packages absent from the global index.
-    pub missing_exact: Vec<PackageIdentity>,
-    /// Requirements absent from the global index.
-    pub missing_requirements: Vec<PackageContextEntry>,
-    /// Conditions the caller must account for, absent when none applies. A `requirement_unsatisfied` warning names a requirement of `resolved_requirements` whose package lies outside the range the requirement states, since no collected release satisfies it; its `detail` reads `<manager>/<name> <requirement> answered by <version>`, as in `npm/typescript ~5.7.2 answered by 5.9.3`.
-    pub warnings: Option<Vec<Warning>>,
     /// Additional properties not defined in the schema.
     #[serde(flatten)]
     pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
@@ -4084,6 +4100,8 @@ pub struct NamespaceStats {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct Stats {
+    /// The bounds and features every read of the package API respects.
+    pub capabilities: Capabilities,
     /// One entry per served namespace, in name order.
     pub namespaces: Vec<NamespaceStats>,
 }
@@ -4154,6 +4172,9 @@ pub struct PackageSearchRequest {
     /// The indexed revision to read. Omitted reads the served revision.
     #[validate(length(min = 1u64, max = 128u64))]
     pub revision: Option<String>,
+    /// Owners and optional states selected before a read groups or pages its results.
+    #[validate(nested)]
+    pub context: Option<ReadContext>,
 }
 /// Match class established for one declaration identifier. A search hit that matches none of the requested identifiers reports `unknown`; a symbol lookup hit never does.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
@@ -4343,6 +4364,9 @@ pub struct PackagePatternRequest {
     /// The indexed revision to read. Omitted reads the served revision.
     #[validate(length(min = 1u64, max = 128u64))]
     pub revision: Option<String>,
+    /// Owners and optional states selected before a read groups or pages its results.
+    #[validate(nested)]
+    pub context: Option<ReadContext>,
 }
 /// The smallest declaration whose range holds a match. A match no declaration holds carries none.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -4425,7 +4449,7 @@ pub struct ProblemDetails {
     #[serde(flatten)]
     pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
 }
-/// Returns the namespaces the global API serves and, per namespace, the features it serves and the count of collected packages, symbols, and edges. No read depends on it: a read takes its bounds from `/v1/context`.
+/// Returns the namespaces the global API serves and, per namespace, the features it serves and the count of collected packages, symbols, and edges. Reads learn their bounds and features from this endpoint.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct GetStatsRequest {}
 impl GetStatsRequest {
@@ -4519,137 +4543,6 @@ pub enum GetStatsResponse {
     Forbidden(ProblemDetails),
     ///406: The server cannot produce an accepted media type.
     NotAcceptable(ProblemDetails),
-    ///429: The request rate limit is exhausted.
-    TooManyRequests(ProblemDetails),
-    ///500: The server encountered an unexpected failure.
-    InternalServerError(ProblemDetails),
-    ///502: The server received an invalid upstream response.
-    BadGateway(ProblemDetails),
-    ///503: The service is temporarily unavailable.
-    ServiceUnavailable(ProblemDetails),
-    ///504: The upstream request timed out.
-    GatewayTimeout(ProblemDetails),
-    ///default: Unknown response
-    Unknown,
-}
-/// Answers the bounds and features every read respects, and each canonical entry with a collected release of its package. A caller sends this one request before its reads; an empty context reads the bounds alone. An exact version answers with that release and a requirement with the newest release it admits; when the package holds no such release, the entry answers with the release nearest the version it names, for a requirement the lowest version it admits. An entry whose package holds no collected release answers as missing.
-#[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
-pub struct ResolvePackageContextRequest {
-    /// Canonical package context.
-    #[validate(nested)]
-    pub body: ContextRequest,
-}
-impl ResolvePackageContextRequest {
-    /// Parse the HTTP response into the response enum.
-    pub async fn parse_response(
-        req: reqwest::Response,
-    ) -> anyhow::Result<ResolvePackageContextResponse> {
-        let status = req.status();
-        if status == http::StatusCode::OK {
-            let data = oas3_gen_support::Diagnostics::<
-                ContextResponse,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(ResolvePackageContextResponse::Ok(data));
-        }
-        if status == http::StatusCode::BAD_REQUEST {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(ResolvePackageContextResponse::BadRequest(data));
-        }
-        if status == http::StatusCode::UNAUTHORIZED {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(ResolvePackageContextResponse::Unauthorized(data));
-        }
-        if status == http::StatusCode::FORBIDDEN {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(ResolvePackageContextResponse::Forbidden(data));
-        }
-        if status == http::StatusCode::NOT_ACCEPTABLE {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(ResolvePackageContextResponse::NotAcceptable(data));
-        }
-        if status == http::StatusCode::PAYLOAD_TOO_LARGE {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(ResolvePackageContextResponse::ContentTooLarge(data));
-        }
-        if status == http::StatusCode::UNSUPPORTED_MEDIA_TYPE {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(ResolvePackageContextResponse::UnsupportedMediaType(data));
-        }
-        if status == http::StatusCode::TOO_MANY_REQUESTS {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(ResolvePackageContextResponse::TooManyRequests(data));
-        }
-        if status == http::StatusCode::INTERNAL_SERVER_ERROR {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(ResolvePackageContextResponse::InternalServerError(data));
-        }
-        if status == http::StatusCode::BAD_GATEWAY {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(ResolvePackageContextResponse::BadGateway(data));
-        }
-        if status == http::StatusCode::SERVICE_UNAVAILABLE {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(ResolvePackageContextResponse::ServiceUnavailable(data));
-        }
-        if status == http::StatusCode::GATEWAY_TIMEOUT {
-            let data = oas3_gen_support::Diagnostics::<
-                ProblemDetails,
-            >::json_with_diagnostics(req)
-                .await?;
-            return Ok(ResolvePackageContextResponse::GatewayTimeout(data));
-        }
-        let _ = req.bytes().await?;
-        return Ok(ResolvePackageContextResponse::Unknown);
-    }
-}
-/// Response types for resolvePackageContext
-#[derive(Debug, Clone)]
-pub enum ResolvePackageContextResponse {
-    ///200: Resolution result accounting for every submitted entry.
-    Ok(ContextResponse),
-    ///400: Request JSON, query parameters, or field edges are invalid.
-    BadRequest(ProblemDetails),
-    ///401: Authentication is required or credentials are invalid.
-    Unauthorized(ProblemDetails),
-    ///403: Credentials do not permit this operation.
-    Forbidden(ProblemDetails),
-    ///406: The server cannot produce an accepted media type.
-    NotAcceptable(ProblemDetails),
-    ///413: The request body exceeds the request body bound.
-    ContentTooLarge(ProblemDetails),
-    ///415: The request media type is unsupported.
-    UnsupportedMediaType(ProblemDetails),
     ///429: The request rate limit is exhausted.
     TooManyRequests(ProblemDetails),
     ///500: The server encountered an unexpected failure.

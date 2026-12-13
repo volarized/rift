@@ -5,8 +5,8 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-/// Position of the retained context count.
-pub(super) const CONTEXT: usize = 0;
+/// Position of the retained capabilities count.
+pub(super) const CAPABILITIES: usize = 0;
 /// Position of the retained failure count.
 pub(super) const FAILURE: usize = 1;
 /// One retained entry of each kind per client owner.
@@ -28,7 +28,10 @@ pub(super) fn observe(counts: &Arc<[AtomicU64; COUNTS]>) -> Option<rift_tracing:
     let counts = Arc::downgrade(counts);
     ENTRY_COUNT.observe(move |observation| {
         if let Some(counts) = counts.upgrade() {
-            observation.observe(["CachedContext"], counts[CONTEXT].load(Ordering::Relaxed));
+            observation.observe(
+                ["CachedCapabilities"],
+                counts[CAPABILITIES].load(Ordering::Relaxed),
+            );
             observation.observe(["CachedFailure"], counts[FAILURE].load(Ordering::Relaxed));
         }
     })

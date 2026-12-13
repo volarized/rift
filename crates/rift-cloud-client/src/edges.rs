@@ -31,7 +31,7 @@ impl GlobalClient {
     /// # Errors
     /// Returns invalid response metadata for duplicate directions, empty or repeated kinds.
     pub fn edge_features(
-        capabilities: &crate::ContextBounds,
+        capabilities: &crate::Capabilities,
     ) -> Result<Vec<EdgeFeature>, RiftError> {
         let supported = capabilities
             .edge_features
@@ -99,7 +99,7 @@ impl GlobalClient {
     /// Returns unsupported when the exact raw operation or its count policy is absent.
     pub fn edge_bounds(
         &self,
-        capabilities: &crate::ContextBounds,
+        capabilities: &crate::Capabilities,
         direction: rift_protocol::read::TraversalDirection,
         kinds: &[rift_protocol::read::EdgeKind],
     ) -> Result<EdgeBounds, RiftError> {

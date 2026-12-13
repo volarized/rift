@@ -1729,14 +1729,12 @@ mod tests {
         ([("content-type", "application/json")], value.to_string())
     }
 
-    /// The `/v1/context` answer to an empty dependency context: the capabilities alone.
-    fn graph_context(managers: &[&str], edges: &[Value]) -> Value {
+    /// The stats answer carrying graph capabilities.
+    fn graph_capabilities(managers: &[&str], edges: &[Value]) -> Value {
         json!({
-            "available_exact": [], "resolved_requirements": [],
-            "missing_exact": [], "missing_requirements": [],
-            "bounds": {
+            "namespaces": [], "capabilities": {
             "supported_package_managers": managers,
-                    "supported_features": ["context", "search", "symbols", "edges", "sources"],
+                    "supported_features": ["search", "symbols", "edges", "sources"],
                     "analyzer_revision": "analyzer-v1",
                     "corpus_revision": "corpus-v1",
                     "required_search_fields": ["name","qualified_name","documentation","signature"],
@@ -1808,8 +1806,8 @@ mod tests {
         use axum::routing::post;
 
         axum::Router::new()
-            .route("/rift/v1/context", post(|| async {
-                json_response(&graph_context(
+            .route("/rift/v1/stats", axum::routing::get(|| async {
+                json_response(&graph_capabilities(
                     &["cargo"],
                     &[graph_adjacency_capability("out", &["calls", "references"])],
                 ))
@@ -1861,8 +1859,8 @@ mod tests {
         use axum::routing::post;
 
         axum::Router::new()
-            .route("/rift/v1/context", post(|| async {
-                json_response(&graph_context(
+            .route("/rift/v1/stats", axum::routing::get(|| async {
+                json_response(&graph_capabilities(
                     &["pypi"],
                     &[graph_adjacency_capability("in", &["calls"])],
                 ))

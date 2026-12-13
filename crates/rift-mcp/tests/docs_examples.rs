@@ -359,7 +359,6 @@ async fn capture_resource(client: &RunningService<RoleClient, ()>, uri: &str) ->
 /// A separate workspace keeps the loopback endpoint out of the illustrated project.
 async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResult<()> {
     let global = GlobalFixture::start_with(FixtureOptions {
-        python_collection: true,
         query_narrowed: false,
         ..FixtureOptions::default()
     })

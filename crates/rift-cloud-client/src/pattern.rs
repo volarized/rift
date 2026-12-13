@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use rift_protocol::read::SEARCH_PATTERN_CHARS_MAX;
 
 use crate::{
-    ContextBounds, GlobalClient, HitLocation, PackagePatternHit, PackagePatternPage,
+    Capabilities, GlobalClient, HitLocation, PackagePatternHit, PackagePatternPage,
     PackagePatternRequest, PageMetadata, active_response_body_bytes_max,
     bounded_nonempty_characters, contract, failure, package_key, package_source_path, response,
     serialize_body, smaller_bound, validate_body_for_capabilities, validate_canonical_hit,
@@ -136,6 +136,9 @@ impl GlobalClient {
 }
 
 pub(crate) fn validate_pattern_request(request: &PackagePatternRequest) -> Result<(), RiftError> {
+    if let Some(context) = &request.context {
+        context.validate()?;
+    }
     bounded_nonempty_characters(&request.pattern, SEARCH_PATTERN_CHARS_MAX, "pattern")?;
     validate_packages(request.packages.as_deref().unwrap_or_default())
 }
@@ -144,8 +147,11 @@ pub(crate) fn validate_pattern_request_for_capabilities(
     request: &PackagePatternRequest,
     limit: i64,
     _page: u64,
-    capabilities: &ContextBounds,
+    capabilities: &Capabilities,
 ) -> Result<(), RiftError> {
+    if let Some(context) = &request.context {
+        context.validate_limit(capabilities.dependency_entries_max())?;
+    }
     crate::require_feature(capabilities, crate::Feature::Patterns)?;
     validate_read_bounds(
         request.packages.as_ref().map_or(0, Vec::len),
@@ -158,7 +164,7 @@ pub(crate) fn validate_pattern_request_for_capabilities(
 /// capabilities and page arguments it was asked with.
 pub(crate) struct PatternPageCheck<'a> {
     pub(crate) request: &'a PackagePatternRequest,
-    pub(crate) capabilities: &'a ContextBounds,
+    pub(crate) capabilities: &'a Capabilities,
     pub(crate) limit: i64,
     pub(crate) page: u64,
     pub(crate) source_bytes_max: usize,

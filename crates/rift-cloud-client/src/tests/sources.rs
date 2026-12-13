@@ -498,3 +498,44 @@ async fn bytes_and_position_reads_require_one_publication_including_misses() {
         assert_eq!(agreement.observe(&positions.evidence), expected);
     }
 }
+
+#[tokio::test]
+async fn source_reads_send_importer_package_repository_and_runtime_selections() {
+    let context = json!({
+        "packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}],
+        "repositories":[{"host":"github.com","repository":"acme/demo","revision":"main"}],
+        "runtimes":[{"runtime":"cpython","version":"3.12.9"}]
+    });
+    let selection: crate::ReadContext = serde_json::from_value(context.clone()).expect("context");
+    let (server, client) = operation_client(OperationFixture::Sources(
+        json!({"contents":[{"uri":UNIT,"mimeType":"text/plain","text":"source"}]}),
+        StatusCode::OK,
+    ))
+    .await;
+    let selected = client
+        .with_read_context(selection)
+        .expect("importer selection");
+    let request = ReadSourceParams::bytes(SourceAddress::parse(UNIT).expect("source"));
+    selected
+        .read_source_with_evidence(&request)
+        .await
+        .expect("source answer");
+    let requests = server.state.request_log.lock().await;
+    let stats = requests
+        .iter()
+        .find(|sent| sent.path.ends_with("/stats"))
+        .expect("catalog capabilities");
+    assert_eq!(stats.method, reqwest::Method::GET);
+    let source = requests
+        .iter()
+        .find(|sent| sent.path.ends_with("/sources"))
+        .expect("source request");
+    let body: Value = serde_json::from_slice(&source.body).expect("source body");
+    assert_eq!(body["context"], context);
+    let conflict = serde_json::to_vec(&json!({"context":{"runtimes":[{"runtime":"node"}]}}))
+        .expect("conflicting request");
+    selected
+        .contextual_body(Some(conflict))
+        .await
+        .expect_err("conflicting contexts are refused");
+}

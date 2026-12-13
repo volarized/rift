@@ -109,6 +109,7 @@ fn pattern_pages_preserve_original_views_including_complete_empty() {
 
 pub(super) fn pattern_request() -> PackagePatternRequest {
     PackagePatternRequest {
+        context: None,
         revision: None,
         registry: None,
         pattern: PATTERN.to_owned(),
@@ -117,8 +118,8 @@ pub(super) fn pattern_request() -> PackagePatternRequest {
     }
 }
 
-fn pattern_capabilities() -> ContextBounds {
-    let mut capabilities: ContextBounds =
+fn pattern_capabilities() -> Capabilities {
+    let mut capabilities: Capabilities =
         serde_json::from_str(&capabilities_json()).expect("capabilities fixture");
     capabilities.supported_features.push("patterns".to_owned());
     capabilities
@@ -126,7 +127,7 @@ fn pattern_capabilities() -> ContextBounds {
 
 fn check(
     request: &PackagePatternRequest,
-    capabilities: &ContextBounds,
+    capabilities: &Capabilities,
     page: Value,
     requested_page: Option<&str>,
 ) -> Result<(), RiftError> {
@@ -220,7 +221,7 @@ async fn test_fixture_pattern_search_requires_the_advertised_capability() {
     );
     assert_eq!(
         server.state.last_path.lock().await.as_deref(),
-        Some("/rift/rest/v1/context"),
+        Some("/rift/rest/v1/stats"),
         "the refusal sends no pattern request"
     );
 

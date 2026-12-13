@@ -121,12 +121,6 @@ async fn raw_edge_pages_preserve_parallel_records_and_original_selection() {
     assert!(
         !requests
             .iter()
-            .any(|request| request.path.ends_with("/context")
-                && super::context_entries(&request.body) > 0)
-    );
-    assert!(
-        !requests
-            .iter()
             .any(|request| request.path.ends_with("/symbols") || request.path.ends_with("/source"))
     );
 }

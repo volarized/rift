@@ -61,7 +61,7 @@ async fn test_fixture_capabilities_accept_a_page_limit_up_to_the_client_bound() 
 
 #[test]
 fn test_advertised_page_limit_cuts_the_caller_limit() {
-    let mut capabilities: ContextBounds =
+    let mut capabilities: Capabilities =
         serde_json::from_str(&capabilities_json()).expect("capabilities fixture");
     capabilities.bounds.page_limit_max = 200;
     assert_eq!(advertised_page_limit(PAGE_LIMIT_MAX, &capabilities), 200);

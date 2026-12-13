@@ -1533,7 +1533,7 @@ fn claim_request(
 struct RemoteSelection {
     client: rift_cloud_client::GlobalClient,
     domain: ExactDomain,
-    capabilities: rift_cloud_client::ContextBounds,
+    capabilities: rift_cloud_client::Capabilities,
 }
 
 #[derive(Default)]

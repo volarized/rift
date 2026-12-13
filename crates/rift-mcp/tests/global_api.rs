@@ -1,17 +1,15 @@
 //! A fixture global API on a loopback port.
 //!
-//! It answers the context, symbol, edge, syntax elements, search, and pattern endpoints
+//! It answers the stats, symbol, edge, source, search, and pattern endpoints
 //! `rift-cloud-client` reads, and records every request it receives. Its collection holds
 //! one package, [`COLLECTED`], whose `src/lib.rs` declares [`DECLARATIONS`]; a symbol
 //! request answers the declaration it names, a syntax elements request that declaration's syntax
 //! syntax elements, a search request the declarations its
 //! identifiers match, and a pattern request the matches of its pattern in that file, so
 //! each answer passes the client's own validation. The
-//! collected release also answers, as the nearest release, an exact `demo` entry at another
-//! version and every `demo` requirement.
+//! collected release answers reads selected by importer context.
 //!
-//! A fixture started with [`FixtureOptions::python_collection`] also holds
-//! [`PYTHON_STANDARD_LIBRARY`] and [`GREETING`], and names the declarations
+//! The collection also holds [`PYTHON_STANDARD_LIBRARY`] and [`GREETING`], and names the declarations
 //! [`NAMED_POSITIONS`] lists at a position in their files, as the declaration endpoint does
 //! for the callees an outgoing walk meets.
 
@@ -62,10 +60,6 @@ const CASE_DECLARATIONS: [&str; 8] = [
 /// The declarations [`COLLECTED_SOURCE`] carries, in source order.
 pub(crate) const DECLARATIONS: [&str; 2] = ["helper_beacon", "beacon"];
 
-/// The one `demo` requirement the collected release lies outside: the resolution answers
-/// it with that release and a `requirement_unsatisfied` warning.
-pub(crate) const UNSATISFIED_REQUIREMENT: &str = ">=2";
-
 /// The `page_limit_max` the fixture's capabilities advertise unless a test sets another.
 pub(crate) const PAGE_LIMIT_ADVERTISED: u64 = 200;
 
@@ -80,8 +74,7 @@ pub(crate) const BODY_MATCH_QUERY: &str = "handshake";
 /// The prose query the fixture answers only in the broad phase, in full-text order.
 pub(crate) const BROAD_BODY_MATCH_QUERY: &str = "network handshake";
 
-/// The Python standard library release a Python collection holds: every `stdlib/cpython`
-/// entry resolves to it, as the nearest release when it names another.
+/// The Python standard library release whose positions the collection answers.
 pub(crate) const PYTHON_STANDARD_LIBRARY: (&str, &str, &str) =
     ("stdlib", "cpython", python_runtime::VERSION);
 
@@ -160,8 +153,8 @@ pub(crate) enum EdgeFixture {
 /// An answer the fixture holds before it sends it, and for how long.
 #[derive(Clone, Copy)]
 pub(crate) enum Hold {
-    /// The resolution endpoint's answer.
-    Resolution(Duration),
+    /// The stats endpoint's capability answer.
+    Capabilities(Duration),
     /// The symbol, syntax elements, and search endpoints' answers.
     Read(Duration),
     /// The declarations endpoint's answer.
@@ -193,10 +186,8 @@ pub(crate) struct FixtureOptions {
     pub(crate) withheld_features: &'static [&'static str],
     /// Raw edge operations the fixture advertises.
     pub(crate) edges: EdgeFixture,
-    /// Whether the collection also holds [`PYTHON_STANDARD_LIBRARY`] and [`GREETING`].
-    pub(crate) python_collection: bool,
-    /// The status of the problem the resolution endpoint answers in place of a resolution.
-    pub(crate) resolution_problem: Option<StatusCode>,
+    /// The status of the problem the stats endpoint answers.
+    pub(crate) capabilities_problem: Option<StatusCode>,
 }
 
 impl Default for FixtureOptions {
@@ -212,8 +203,7 @@ impl Default for FixtureOptions {
             query_narrowed: true,
             withheld_features: &[],
             edges: EdgeFixture::Unavailable,
-            python_collection: false,
-            resolution_problem: None,
+            capabilities_problem: None,
         }
     }
 }
@@ -255,9 +245,9 @@ impl FixtureState {
 }
 
 impl FixtureState {
-    /// Waits out the resolution hold, when the fixture holds resolutions.
-    async fn hold_resolution(&self) {
-        if let Some(Hold::Resolution(delay)) = self.options.hold {
+    /// Waits out the capabilities hold.
+    async fn hold_capabilities(&self) {
+        if let Some(Hold::Capabilities(delay)) = self.options.hold {
             tokio::time::sleep(delay).await;
         }
     }
@@ -391,26 +381,12 @@ async fn global_handler(
     });
     let body = body.unwrap_or(Value::Null);
     let options = state.options;
-    if path.ends_with("/context") {
-        let entries = body["entries"].as_array().map_or(0, Vec::len);
-        // The fixture refuses a context past the entry bound it advertises.
-        if u64::try_from(entries).is_ok_and(|entries| entries > options.dependency_entries_max) {
-            return problem_response(StatusCode::PAYLOAD_TOO_LARGE);
+    if path.ends_with("/stats") {
+        state.hold_capabilities().await;
+        if let Some(status) = options.capabilities_problem {
+            return problem_response(status);
         }
-        let mut answer = if entries == 0 {
-            json!({
-                "available_exact": [], "resolved_requirements": [],
-                "missing_exact": [], "missing_requirements": []
-            })
-        } else {
-            state.hold_resolution().await;
-            if let Some(status) = options.resolution_problem {
-                return problem_response(status);
-            }
-            resolution(&body, options.python_collection)
-        };
-        answer["bounds"] = capabilities(&options);
-        return json_response(&answer);
+        return json_response(&json!({"namespaces": [], "capabilities": capabilities(&options)}));
     }
     if path.ends_with("/sources") && body.get("positions").is_some() {
         state.hold_declarations().await;
@@ -496,7 +472,6 @@ fn problem_response(status: StatusCode) -> Response {
 fn capabilities(options: &FixtureOptions) -> Value {
     let withheld = options.withheld_features;
     let features: Vec<&str> = [
-        "context",
         "search",
         "symbols",
         "documentation_search",
@@ -620,61 +595,6 @@ fn symbol_edges(request: &Value) -> Value {
         "analyzer_revision": "analyzer-v1", "corpus_revision": "corpus-v1",
         "view": {"id": "a".repeat(64), "expires_at": "2099-10-10T10:05:00Z"}
     })
-}
-
-/// The resolution of `requested`. The collected release answers an exact `demo` entry at
-/// its own version as available, and one at another version, or a `demo` requirement, as
-/// the nearest release, warning `requirement_unsatisfied` for [`UNSATISFIED_REQUIREMENT`].
-/// With `python_collection`, [`PYTHON_STANDARD_LIBRARY`] and [`GREETING`] answer their
-/// entries the same way. Every other exact entry and requirement is missing, so each entry
-/// the request carries, the standard library entries included, is accounted for once.
-fn resolution(requested: &Value, python_collection: bool) -> Value {
-    let held: &[(&str, &str, &str)] = if python_collection {
-        &[COLLECTED, PYTHON_STANDARD_LIBRARY, GREETING]
-    } else {
-        &[COLLECTED]
-    };
-    let (mut available, mut resolved, mut missing_exact, mut missing_requirements) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut warnings = Vec::new();
-    for entry in requested["entries"].as_array().into_iter().flatten() {
-        let manager = entry["manager"].as_str().unwrap_or_default();
-        let name = entry["name"].as_str().unwrap_or_default();
-        let release = held
-            .iter()
-            .find(|(held_manager, held_name, _)| (*held_manager, *held_name) == (manager, name));
-        match (&entry["version"], release) {
-            (Value::String(version), Some(release)) if version == release.2 => {
-                available.push(package_value(*release));
-            }
-            (Value::String(version), None) => missing_exact.push(json!({
-                "manager": manager, "registry": entry["registry"], "name": name, "version": version
-            })),
-            (_, None) => missing_requirements.push(entry.clone()),
-            (_, Some(release)) => {
-                resolved.push(json!({"entry": entry, "package": package_value(*release)}));
-                if entry["requirement"] == UNSATISFIED_REQUIREMENT {
-                    warnings.push(json!({
-                        "code": "requirement_unsatisfied",
-                        "detail": format!(
-                            "{manager}/{name} {UNSATISFIED_REQUIREMENT} answered by {}",
-                            release.2
-                        )
-                    }));
-                }
-            }
-        }
-    }
-    let mut body = json!({
-        "available_exact": available,
-        "resolved_requirements": resolved,
-        "missing_exact": missing_exact,
-        "missing_requirements": missing_requirements
-    });
-    if !warnings.is_empty() {
-        body["warnings"] = json!(warnings);
-    }
-    body
 }
 
 fn package_value((manager, name, version): (&str, &str, &str)) -> Value {
@@ -1228,6 +1148,21 @@ fn search_page(
     stopped_at_body_bound: bool,
     query_narrowed: bool,
 ) -> Value {
+    if request
+        .pointer("/context/packages")
+        .and_then(Value::as_array)
+        .is_some_and(|packages| {
+            packages.iter().any(|package| {
+                package["name"] == COLLECTED.1
+                    && package
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .is_some_and(|version| version != COLLECTED.2)
+            })
+        })
+    {
+        return page(&[], &json!([]));
+    }
     if request["query"] == BROAD_BODY_MATCH_QUERY {
         let items = if request["phase"] == "broad" {
             DECLARATIONS

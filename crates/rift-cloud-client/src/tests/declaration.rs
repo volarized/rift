@@ -88,7 +88,7 @@ async fn test_fixture_declarations_require_the_advertised_capability() {
     );
     assert_eq!(
         server.state.last_path.lock().await.as_deref(),
-        Some("/rift/rest/v1/context"),
+        Some("/rift/rest/v1/stats"),
         "refusal sends no declaration request"
     );
     let client = GlobalClient::new(Config {
@@ -186,13 +186,12 @@ async fn test_declaration_requests_stay_within_the_advertised_package_bound() {
     client.capabilities().await.expect("capabilities");
     client
         .inner
-        .context
+        .capabilities
         .write()
         .await
         .as_mut()
         .expect("cached context")
         .value
-        .bounds
         .bounds
         .packages_max = 1;
     let mut request = declaration_request();

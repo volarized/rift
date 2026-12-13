@@ -15,7 +15,6 @@ use oas3::spec::{ObjectOrReference, ObjectSchema, Operation, Response, Schema, S
 use schemars::generate::SchemaSettings;
 use serde_json::{Value, json};
 
-use rift_protocol::dependencies::{DEPENDENCIES_PACKAGES_MAX, PackageContextEntry};
 use rift_protocol::documentation::{DocumentationContext, DocumentationHit};
 use rift_protocol::read::{
     PackageIdentity, SEARCH_PATTERN_CHARS_MAX, SourceUnitId, Symbol, SymbolFqdn,
@@ -44,9 +43,8 @@ const ERROR_STATUSES: [StatusCode; 10] = [
     StatusCode::SERVICE_UNAVAILABLE,
 ];
 
-const ENDPOINTS: [Endpoint; 7] = [
+const ENDPOINTS: [Endpoint; 6] = [
     Endpoint::Stats,
-    Endpoint::Context,
     Endpoint::Search,
     Endpoint::Symbols,
     Endpoint::Edges,
@@ -57,7 +55,6 @@ const ENDPOINTS: [Endpoint; 7] = [
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Endpoint {
     Stats,
-    Context,
     Search,
     Symbols,
     Edges,
@@ -69,7 +66,6 @@ impl Endpoint {
     pub(crate) const fn path(self) -> &'static str {
         match self {
             Self::Stats => "/v1/stats",
-            Self::Context => "/v1/context",
             Self::Search => "/v1/search",
             Self::Symbols => "/v1/symbols",
             Self::Edges => "/v1/edges",
@@ -81,19 +77,15 @@ impl Endpoint {
     pub(crate) fn method(self) -> Method {
         match self {
             Self::Stats => Method::GET,
-            Self::Context
-            | Self::Search
-            | Self::Symbols
-            | Self::Edges
-            | Self::Flows
-            | Self::Sources => Method::POST,
+            Self::Search | Self::Symbols | Self::Edges | Self::Flows | Self::Sources => {
+                Method::POST
+            }
         }
     }
 
     pub(crate) const fn operation_id(self) -> &'static str {
         match self {
             Self::Stats => "getStats",
-            Self::Context => "resolvePackageContext",
             Self::Search => "searchPackages",
             Self::Symbols => "symbols",
             Self::Edges => "edges",
@@ -519,14 +511,9 @@ fn validate_sources_contract(document: &Value) -> Result<(), String> {
 }
 
 fn validate_bounds(spec: &Spec) -> Result<(), String> {
-    // Before the pins below, so a package field raised past the detail bound names the
-    // detail it no longer fits.
-    validate_warning_detail_bound(spec)?;
     let page_items_max =
         usize::try_from(crate::PAGE_LIMIT_MAX).map_err(|error| error.to_string())?;
     let expected_max_items = [
-        ("ContextRequest", "entries", DEPENDENCIES_PACKAGES_MAX),
-        ("ContextResponse", "warnings", crate::DEPENDENCY_ENTRIES_MAX),
         ("PackageSearchPage", "items", page_items_max),
         ("PackagePatternPage", "items", page_items_max),
         (
@@ -642,22 +629,6 @@ fn validate_max_lengths(spec: &Spec) -> Result<(), String> {
             "version",
             crate::PACKAGE_VERSION_CHARS_MAX,
         ),
-        (
-            "PackageContextEntry",
-            "manager",
-            crate::PACKAGE_MANAGER_CHARS_MAX,
-        ),
-        ("PackageContextEntry", "name", crate::PACKAGE_NAME_CHARS_MAX),
-        (
-            "PackageContextEntry",
-            "version",
-            crate::PACKAGE_VERSION_CHARS_MAX,
-        ),
-        (
-            "PackageContextEntry",
-            "requirement",
-            crate::PACKAGE_VERSION_CHARS_MAX,
-        ),
     ];
     for (component, property, value) in expected_max_lengths {
         let schema = property_schema(spec, component, property)?;
@@ -670,34 +641,6 @@ fn validate_max_lengths(spec: &Spec) -> Result<(), String> {
     Ok(())
 }
 
-/// Pins the warning `detail` bound to the longest `requirement_unsatisfied` detail the
-/// contract's own package fields admit: `<manager>/<name> <requirement> answered by
-/// <version>`, each part at its `maxLength`.
-fn validate_warning_detail_bound(spec: &Spec) -> Result<(), String> {
-    let parts = [
-        ("PackageContextEntry", "manager"),
-        ("PackageContextEntry", "name"),
-        ("PackageContextEntry", "requirement"),
-        ("PackageIdentity", "version"),
-    ];
-    let mut longest = u64::try_from("/".len() + " ".len() + crate::ANSWERED_BY.len())
-        .map_err(|error| error.to_string())?;
-    for (component, property) in parts {
-        let bound = property_schema(spec, component, property)?
-            .max_length
-            .ok_or_else(|| format!("{component}/properties/{property}/maxLength is missing"))?;
-        longest = longest.saturating_add(bound);
-    }
-    let detail = property_schema(spec, "Warning", "detail")?;
-    expect_bound(
-        "Warning/properties/detail/maxLength",
-        detail.max_length,
-        longest,
-    )
-}
-
-/// Pins the files bound the search operation states for pattern pages to the one the client
-/// enforces.
 fn validate_pattern_page_bound(spec: &Spec) -> Result<(), String> {
     let endpoint = Endpoint::Search;
     let operation = spec
@@ -915,7 +858,7 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let mut source_input = settings.clone().into_generator();
     let _ = source_input.subschema_for::<rift_protocol::source_bytes::ReadSourceParams>();
     let mut generator = settings.into_generator();
-    let _ = generator.subschema_for::<PackageContextEntry>();
+    let _ = generator.subschema_for::<crate::ReadContext>();
     let _ = generator.subschema_for::<PackageIdentity>();
     let _ = generator.subschema_for::<SourceUnitId>();
     let _ = generator.subschema_for::<Symbol>();
@@ -961,6 +904,34 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
                 }),
         )
         .collect();
+    let mut requests = vec![
+        "ExactSymbolsParams".to_owned(),
+        "EdgeSearchRequest".to_owned(),
+        "FlowsParams".to_owned(),
+        "ReadSourceParams".to_owned(),
+        "FindDeclarationsParams".to_owned(),
+    ];
+    while let Some(name) = requests.pop() {
+        if let Some(schema) = schemas.get_mut(&name) {
+            if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                properties.insert(
+                    "context".to_owned(),
+                    serde_json::json!({"$ref":"#/components/schemas/ReadContext"}),
+                );
+            }
+            for keyword in ["oneOf", "anyOf", "allOf"] {
+                if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
+                    requests.extend(branches.iter().filter_map(|branch| {
+                        branch
+                            .get("$ref")
+                            .and_then(Value::as_str)
+                            .and_then(|reference| reference.strip_prefix("#/components/schemas/"))
+                            .map(str::to_owned)
+                    }));
+                }
+            }
+        }
+    }
     let evidence = schemas["PublicationEvidence"].clone();
     for name in ["SourceRead", "SourceUnavailable", "FindDeclarationsResult"] {
         add_source_publication_evidence(&mut schemas[name], &evidence);

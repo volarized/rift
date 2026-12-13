@@ -2,7 +2,6 @@
 
 use rift_protocol::{
     configuration::{GLOBAL_REQUEST_BYTES_MAX, GLOBAL_RESPONSE_BYTES_MAX, GLOBAL_SOURCE_BYTES_MAX},
-    dependencies::DEPENDENCIES_PACKAGES_MAX,
     documentation::DOCUMENTATION_EXCERPT_BYTES_MAX,
     read::SEARCH_PATTERN_CHARS_MAX,
 };
@@ -16,7 +15,6 @@ pub(super) fn schemas() -> Map<String, Value> {
     schemas.extend(
         publication()
             .into_iter()
-            .chain(resolution())
             .chain(stats())
             .chain(search())
             .chain(patterns())
@@ -24,6 +22,9 @@ pub(super) fn schemas() -> Map<String, Value> {
             .chain(selectors())
             .map(|(name, schema)| (name.to_owned(), schema)),
     );
+    for name in ["PackageSearchRequest", "PackagePatternRequest"] {
+        schemas[name]["properties"]["context"] = json!({"$ref":"#/components/schemas/ReadContext"});
+    }
     schemas
 }
 
@@ -168,7 +169,7 @@ fn publication() -> [(&'static str, Value); 3] {
             }),
         ),
         (
-            "ContextBounds",
+            "Capabilities",
             json!({
                 "additionalProperties": true,
                 "description": "The bounds and features every read of the package API respects.",
@@ -244,89 +245,6 @@ fn publication() -> [(&'static str, Value); 3] {
                     "required_search_fields",
                     "bounds",
                     "edge_features",
-                ],
-                "type": "object",
-            }),
-        ),
-    ]
-}
-
-fn resolution() -> [(&'static str, Value); 3] {
-    [
-        (
-            "ContextRequest",
-            json!({
-                "additionalProperties": false,
-                "description": "Canonical dependency context submitted for package resolution. An empty context reads the bounds alone.",
-                "properties": {
-                    "entries": {
-                        "description": "Canonical dependency context entries.",
-                        "items": { "$ref": "#/components/schemas/PackageContextEntry" },
-                        "type": "array",
-                        "maxItems": DEPENDENCIES_PACKAGES_MAX,
-                    },
-                },
-                "required": ["entries"],
-                "type": "object",
-            }),
-        ),
-        (
-            "ResolvedRequirement",
-            json!({
-                "additionalProperties": true,
-                "description": "One submitted entry paired with the package that answers it: a requirement with the release it resolves to, or an exact version with the nearest collected release.",
-                "properties": {
-                    "entry": { "$ref": "#/components/schemas/PackageContextEntry" },
-                    "package": { "$ref": "#/components/schemas/PackageIdentity" },
-                },
-                "required": ["entry", "package"],
-                "type": "object",
-            }),
-        ),
-        (
-            "ContextResponse",
-            json!({
-                "additionalProperties": true,
-                "description": "The bounds and features every read respects, and the resolution of each submitted entry.",
-                "properties": {
-                    "bounds": { "$ref": "#/components/schemas/ContextBounds" },
-                    "available_exact": {
-                        "description": "Exact packages available in the global index.",
-                        "items": { "$ref": "#/components/schemas/PackageIdentity" },
-                        "type": "array",
-                        "maxItems": 20000,
-                    },
-                    "resolved_requirements": {
-                        "description": "Requirements resolved to exact packages, and exact versions the global index answers from the nearest collected release.",
-                        "items": { "$ref": "#/components/schemas/ResolvedRequirement" },
-                        "type": "array",
-                        "maxItems": 20000,
-                    },
-                    "missing_exact": {
-                        "description": "Exact packages absent from the global index.",
-                        "items": { "$ref": "#/components/schemas/PackageIdentity" },
-                        "type": "array",
-                        "maxItems": 20000,
-                    },
-                    "missing_requirements": {
-                        "description": "Requirements absent from the global index.",
-                        "items": { "$ref": "#/components/schemas/PackageContextEntry" },
-                        "type": "array",
-                        "maxItems": 20000,
-                    },
-                    "warnings": {
-                        "description": "Conditions the caller must account for, absent when none applies. A `requirement_unsatisfied` warning names a requirement of `resolved_requirements` whose package lies outside the range the requirement states, since no collected release satisfies it; its `detail` reads `<manager>/<name> <requirement> answered by <version>`, as in `npm/typescript ~5.7.2 answered by 5.9.3`.",
-                        "items": { "$ref": "#/components/schemas/Warning" },
-                        "type": "array",
-                        "maxItems": crate::DEPENDENCY_ENTRIES_MAX,
-                    },
-                },
-                "required": [
-                    "bounds",
-                    "available_exact",
-                    "resolved_requirements",
-                    "missing_exact",
-                    "missing_requirements",
                 ],
                 "type": "object",
             }),
@@ -1236,6 +1154,7 @@ fn stats() -> [(&'static str, Value); 2] {
                 "additionalProperties": false,
                 "description": "The namespaces the global API serves and the collected facts of each.",
                 "properties": {
+                    "capabilities": { "$ref": "#/components/schemas/Capabilities" },
                     "namespaces": {
                         "description": "One entry per served namespace, in name order.",
                         "items": { "$ref": "#/components/schemas/NamespaceStats" },
@@ -1243,7 +1162,7 @@ fn stats() -> [(&'static str, Value); 2] {
                         "maxItems": 32,
                     },
                 },
-                "required": ["namespaces"],
+                "required": ["namespaces", "capabilities"],
                 "type": "object",
             }),
         ),

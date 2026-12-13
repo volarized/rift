@@ -3,8 +3,7 @@
 use rift_error::RiftError;
 
 use crate::{
-    ContextResponse, PackagePatternPage, PackageSearchPage, RawResponse, ResponseMeta, Stats,
-    contract, failure,
+    PackagePatternPage, PackageSearchPage, RawResponse, ResponseMeta, Stats, contract, failure,
 };
 
 /// One decoded answer, with the publication evidence a published operation returns beside
@@ -21,15 +20,6 @@ pub(crate) fn stats(response: RawResponse) -> Result<Parsed<Stats>, RiftError> {
     exact_response(
         response,
         contract::Endpoint::Stats.operation_id(),
-        &[200],
-        |_, _| true,
-    )
-}
-
-pub(crate) fn context(response: RawResponse) -> Result<Parsed<ContextResponse>, RiftError> {
-    exact_response(
-        response,
-        contract::Endpoint::Context.operation_id(),
         &[200],
         |_, _| true,
     )
