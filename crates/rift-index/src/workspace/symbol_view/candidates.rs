@@ -260,10 +260,8 @@ fn source_language<'source>(
         .map_or_else(|| facts.language(), |file| file.syntax().language())
 }
 
+/// The source address of `member`, derived from its declaration binding and origin.
 fn source_address(member: &Contribution) -> Result<SourceAddress, RiftError> {
-    if let Some(address) = member.source_address() {
-        return Ok(address.clone());
-    }
     let target = match member.source() {
         Some(source) => SourceTarget::Path(source.unit().key().as_str().to_owned()),
         None => {

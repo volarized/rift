@@ -1,8 +1,7 @@
 use super::*;
 use rift_core::{
-    ContributionOrigin, ContributionReference, IndexRevision, Language, PortableSymbolFacts,
-    ProviderId, ProviderRevision, ProviderSymbolId, SourceApplicability, SourceKind,
-    SourceRevision, TreeRevision,
+    ContributionOrigin, IndexRevision, Language, PortableSymbolFacts, ProviderId, ProviderRevision,
+    ProviderSymbolId, SourceApplicability, SourceKind, SourceRevision, TreeRevision,
 };
 use rift_protocol::{
     identity::SymbolAddress,
@@ -34,30 +33,37 @@ fn graph(rows: Vec<Contribution>) -> NormalizedGraph {
     )
     .expect("graph")
 }
+/// The local source address of the declaration a test contribution binds in `path`.
+fn local(path: &str) -> SourceAddress {
+    SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.to_owned()))
+        .range(TextRange { start: 0, end: 1 })
+        .build()
+        .expect("local address")
+}
 fn row(
     owner: &str,
     member: &str,
-    uri: &str,
+    path: &str,
     language: &str,
     binding: &[(&str, &str)],
 ) -> Contribution {
-    row_with_kind(owner, member, uri, language, binding, "method")
+    row_with_kind(owner, member, path, language, binding, "method")
 }
 fn row_with_kind(
     owner: &str,
     member: &str,
-    uri: &str,
+    path: &str,
     language: &str,
     binding: &[(&str, &str)],
     kind: &str,
 ) -> Contribution {
-    contribution(owner, member, Some(uri), language, binding, kind)
+    contribution(owner, member, Some(path), language, binding, kind)
 }
-/// A contribution, with the source address `uri` names when one is given.
+/// A contribution, declared in project file `path` when one is given.
 fn contribution(
     owner: &str,
     member: &str,
-    uri: Option<&str>,
+    path: Option<&str>,
     language: &str,
     binding: &[(&str, &str)],
     kind: &str,
@@ -84,7 +90,14 @@ fn contribution(
         ),
         SourceApplicability::Independent,
         facts,
-        ContributionOrigin::new(None, SourceKind::Synthetic).expect("origin"),
+        match path {
+            Some(_) => ContributionOrigin::new(
+                Some(SourceLocation::Project { package: None }),
+                SourceKind::Authored,
+            ),
+            None => ContributionOrigin::new(None, SourceKind::Synthetic),
+        }
+        .expect("origin"),
     )
     .identity_anchor(SymbolFqdn::parse(owner).expect("owner"))
     .candidate_binding(
@@ -96,8 +109,11 @@ fn contribution(
         )
         .expect("full binding"),
     );
-    match uri {
-        Some(uri) => builder.source_address(SourceAddress::parse(uri).expect("origin address")),
+    match path {
+        Some(path) => builder.source(rift_core::DeclarationBinding::new(
+            rift_core::SourceUnitId::parse(&format!("rift://source/project/{path}")).expect("unit"),
+            rift_core::SourceRange::new(0, 1).expect("range"),
+        )),
         None => builder,
     }
     .build()
@@ -117,7 +133,7 @@ fn typescript_enum_groups_require_full_bindings_and_keep_unrelated_kinds_separat
             rows.push(row_with_kind(
                 owner,
                 &format!("{resolution}.{member}"),
-                &format!("rift://source?namespace=local&key={member}"),
+                member,
                 "typescript",
                 &[("module", "app"), ("resolution", resolution)],
                 kind,
@@ -132,7 +148,7 @@ fn typescript_enum_groups_require_full_bindings_and_keep_unrelated_kinds_separat
         rows.push(row_with_kind(
             owner,
             member,
-            &format!("rift://source?namespace=local&key={member}"),
+            member,
             "typescript",
             &[("module", "app"), ("resolution", resolution)],
             kind,
@@ -158,8 +174,7 @@ fn typescript_enum_groups_require_full_bindings_and_keep_unrelated_kinds_separat
             ]))
             .expect("binding"),
         );
-        selected.source =
-            Some(SourceAddress::parse("rift://source?namespace=local&key=second").expect("source"));
+        selected.source = Some(local("second"));
         let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&selected) else {
             panic!("selected candidate")
         };
@@ -193,7 +208,8 @@ fn typescript_enum_groups_require_full_bindings_and_keep_unrelated_kinds_separat
 #[test]
 fn admitted_java_overloads_and_jpms_bindings_keep_candidates_and_graph_identity() {
     let owner = "rift://symbol/local/~/java/com/acme/util#Parser/parse";
-    let uri = "rift://source?namespace=local&key=Parser.parse";
+    let path = "Parser.parse";
+    let uri = local(path).to_string();
     let rows = [
         ("reader", "parse(int)"),
         ("reader", "parse(String)"),
@@ -203,7 +219,7 @@ fn admitted_java_overloads_and_jpms_bindings_keep_candidates_and_graph_identity(
         row(
             owner,
             &format!("{module}.{signature}"),
-            uri,
+            path,
             "java",
             &[
                 ("module", module),
@@ -240,38 +256,6 @@ fn admitted_java_overloads_and_jpms_bindings_keep_candidates_and_graph_identity(
         .expect("continued candidate");
     assert_eq!(contribution.contributions().len(), 1);
     assert_eq!(rows.len(), 3);
-}
-#[test]
-fn admitted_fileless_origins_keep_namespace_and_requested_metadata() {
-    let uri = "rift://source?namespace=stdlib&runtime=cpython&revision=3.14.0&key=builtins.parse";
-    let graph = graph(vec![row(
-        "rift://symbol/stdlib/cpython/~/python/builtins#parse",
-        "builtins.parse",
-        uri,
-        "python",
-        &[],
-    )]);
-    let request:SymbolCandidatesParams=serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/python/builtins#parse","source":uri,"include":["signatures","documentation"]})).expect("request");
-    let catalog = complete_catalog(&graph, &request).expect("catalog");
-    let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&request) else {
-        panic!("fileless metadata")
-    };
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].sources[0].uri.to_string(), uri);
-    assert_eq!(
-        candidates[0].sources[0].documentation[0].text,
-        "Provider documentation."
-    );
-    assert_eq!(
-        candidates[0].sources[0].origin.source_kind,
-        SourceKind::Synthetic
-    );
-    assert_eq!(candidates[0].sources[0].signatures.len(), 1);
-    let reference = ContributionReference::new(
-        ProviderId::new("candidate.tests").expect("provider"),
-        ProviderSymbolId::new("builtins.parse").expect("member"),
-    );
-    assert!(graph.record_for(&reference).is_some());
 }
 
 #[test]
@@ -617,13 +601,7 @@ fn incomplete_tsx_identity_coverage_refuses_semantic_typescript_absence() {
 fn a_selected_binding_reads_beside_an_unselected_contribution_without_a_source() {
     let owner = "rift://symbol/local/~/python/app#parse";
     let graph = graph(vec![
-        row(
-            owner,
-            "app.parse.a",
-            "rift://source?namespace=local&key=a",
-            "python",
-            &[("module", "a")],
-        ),
+        row(owner, "app.parse.a", "a", "python", &[("module", "a")]),
         contribution(
             owner,
             "app.parse.b",
@@ -646,10 +624,7 @@ fn a_selected_binding_reads_beside_an_unselected_contribution_without_a_source()
         panic!("the selected candidate answers");
     };
     assert_eq!(candidates.len(), 1);
-    assert_eq!(
-        candidates[0].sources[0].uri.to_string(),
-        "rift://source?namespace=local&key=a"
-    );
+    assert_eq!(candidates[0].sources[0].uri, local("a"));
 }
 
 /// A document key, keyed by its file in a language whose modules are not files, has no
@@ -660,14 +635,14 @@ fn document_keys_leave_addressable_records_of_their_language_readable() {
         row(
             "rift://symbol/local/~/python/@file/notes.md#Intro",
             "notes.Intro",
-            "rift://source?namespace=local&key=notes",
+            "notes",
             "python",
             &[],
         ),
         row(
             "rift://symbol/local/~/python/app#parse",
             "app.parse",
-            "rift://source?namespace=local&key=app",
+            "app",
             "python",
             &[],
         ),
@@ -680,10 +655,7 @@ fn document_keys_leave_addressable_records_of_their_language_readable() {
         panic!("the addressable record answers");
     };
     assert_eq!(candidates.len(), 1);
-    assert_eq!(
-        candidates[0].sources[0].uri.to_string(),
-        "rift://source?namespace=local&key=app"
-    );
+    assert_eq!(candidates[0].sources[0].uri, local("app"));
 }
 
 /// The catalog a complete publication holding `graph` reads for `request`.
