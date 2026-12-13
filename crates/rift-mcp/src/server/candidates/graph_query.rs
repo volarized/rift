@@ -550,9 +550,7 @@ fn accept_acquired_publications(
             )
         }));
     for observation in observations {
-        if !matches!(observation, PublicationAgreement::Unread) {
-            agreement.observe(observation.evidence())?;
-        }
+        agreement.join(observation)?;
     }
     Ok(())
 }

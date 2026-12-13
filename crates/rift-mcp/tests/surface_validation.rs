@@ -42,7 +42,9 @@ async fn release_symbol(fixture: &surface_corpus::SurfaceFixture) -> TestResult<
         "fqdn": crate::global_api::collected_identity(crate::global_api::SymbolFixture::Valid, "helper_beacon"),
         "registry":"crates.io", "include":{"history":true,"documentation":true}
     }))?;
-    Ok(serde_json::to_value(client.symbol(&request).await?)?)
+    Ok(serde_json::to_value(
+        client.symbol_with_evidence(&request).await?.value,
+    )?)
 }
 
 fn arguments(value: &Value) -> TestResult<serde_json::Map<String, Value>> {
@@ -205,7 +207,8 @@ fn exact_reads_require_the_fqdn_field() {
             accepted
         );
         assert_eq!(
-            serde_json::from_value::<EdgesParams>(request.clone()).is_ok(),
+            serde_json::from_value::<EdgesParams>(json!({(field):"rift://symbol/rust/app#beacon"}))
+                .is_ok(),
             accepted
         );
         assert_eq!(

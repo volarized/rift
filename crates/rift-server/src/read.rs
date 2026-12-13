@@ -33,6 +33,7 @@ use crate::history::{StoredHistory, SymbolTimelines};
 
 mod canonical;
 mod contributions;
+mod edges;
 mod source_bytes;
 mod symbol;
 pub use canonical::{
@@ -115,13 +116,6 @@ pub struct ReadService {
     /// The history store symbol-history reads answer from, attached by the serving
     /// layer; with none attached, a timeline walks git per request.
     stored_history: OnceLock<StoredHistory>,
-    occurrence_publication: Option<Arc<OccurrencePublication>>,
-}
-
-#[derive(Debug)]
-struct OccurrencePublication {
-    context: rift_protocol::context::LocalContext,
-    records: rift_provider::OccurrencePublication,
 }
 
 impl ReadService {
@@ -302,7 +296,6 @@ impl ReadService {
                 awaited_context: Some(AwaitedContextRead::fresh()),
                 dependency_configuration: dependencies,
                 stored_history: OnceLock::new(),
-                occurrence_publication: None,
             })
         })
     }
@@ -331,7 +324,6 @@ impl ReadService {
             awaited_context: None,
             dependency_configuration: dependencies,
             stored_history: OnceLock::new(),
-            occurrence_publication: None,
         }
     }
 
@@ -357,7 +349,6 @@ impl ReadService {
             awaited_context: None,
             dependency_configuration: self.dependency_configuration.clone(),
             stored_history: self.carried_history(),
-            occurrence_publication: None,
         }
     }
 
@@ -719,7 +710,6 @@ impl ReadService {
                 awaited_context,
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
-                occurrence_publication: None,
             })
         })
     }
@@ -783,7 +773,6 @@ impl ReadService {
                 awaited_context,
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
-                occurrence_publication: None,
             })
         })
     }
@@ -1065,7 +1054,6 @@ impl ReadService {
             awaited_context: None,
             dependency_configuration: DependenciesConfiguration::default(),
             stored_history: OnceLock::new(),
-            occurrence_publication: None,
         })
     }
 
@@ -2508,7 +2496,12 @@ pub(crate) mod tests {
             }
             fn read_file(&mut self, path: &std::path::Path, _: u64) -> FileObservation {
                 if path.file_name().is_some_and(|name| name == "package.json") {
-                    FileObservation::Bytes(br#"{"name":"beacon","version":"1.0.0"}"#.to_vec())
+                    let bytes = br#"{"name":"beacon","version":"1.0.0"}"#.to_vec();
+                    let identity = rift_core::FileIdentity::Blob {
+                        id: rift_core::GitBlobId::from_bytes([1; 20]),
+                        length: bytes.len() as u64,
+                    };
+                    FileObservation::Bytes { bytes, identity }
                 } else {
                     FileObservation::Absent
                 }

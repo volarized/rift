@@ -15,11 +15,10 @@ use crate::{
     CandidateContribution, PublicationLimits, SymbolCandidateCatalog, SymbolCandidateIdentity,
 };
 
-/// Maximum encoded occurrence publication, including original provider records.
+/// Most encoded bytes of the original provider records one publication or read retains.
 pub const OCCURRENCE_PUBLICATION_BYTES_MAX: usize = 64 * 1024 * 1024;
 /// Most competing exact target coordinates retained for one portable occurrence.
 pub const OCCURRENCE_TARGETS_MAX: usize = 256;
-const FORMAT: &[u8] = b"rift-occurrences\x02";
 type OriginalRows = BTreeMap<Vec<u8>, (StoredOccurrence, bool)>;
 type CandidateRows = BTreeMap<OccurrenceCandidate, OriginalRows>;
 
@@ -40,6 +39,7 @@ impl From<&CandidateContribution> for OccurrenceOwner {
     fn from(contribution: &CandidateContribution) -> Self {
         Self {
             candidate: OccurrenceCandidate::from(contribution.identity()),
+            symbol: contribution.address().clone(),
             provider: contribution.member().provider().as_str().to_owned(),
             member: contribution.member().symbol().as_str().to_owned(),
             source: contribution.source().uri.clone(),
@@ -105,9 +105,14 @@ pub struct OccurrenceRead {
     pub candidates: Vec<CandidateOccurrences>,
     /// Page counts established after candidate and source selection.
     pub pagination: Pagination,
+    /// Whether the selected providers covered every selected kind. Empty adjacency proves
+    /// absence only when this holds.
+    pub complete: bool,
 }
 
 /// Original occurrence records with explicit provider coverage, before any read projection.
+/// A publication lives in memory for one read snapshot. Its producer derives it from the
+/// analysis of that snapshot, so no stored form outlives the analysis it came from.
 #[derive(Clone, Debug)]
 pub struct OccurrencePublication {
     records: Vec<StoredOccurrence>,
@@ -161,15 +166,19 @@ impl OccurrencePublication {
                 return Err(SymbolUnavailableReason::InsufficientCoverage);
             }
         }
-        let publication = Self {
+        Ok(Self {
             records,
             coverage,
             context,
             evidence,
             kinds,
-        };
-        publication.encode()?;
-        Ok(publication)
+        })
+    }
+
+    /// Portable kinds this publication covers. Empty covers every kind.
+    #[must_use]
+    pub const fn kinds(&self) -> &BTreeSet<EdgeKind> {
+        &self.kinds
     }
 
     /// Original claims, without address projection or span deduplication.
@@ -195,54 +204,12 @@ impl OccurrencePublication {
             .map_err(|_| SymbolUnavailableReason::InsufficientCoverage)
     }
 
-    /// Encodes this exact storage format. No earlier format is accepted by the reader.
-    ///
-    /// # Errors
-    /// Refuses a publication beyond the encoded byte bound.
-    pub fn encode(&self) -> Result<Vec<u8>, SymbolUnavailableReason> {
-        let payload = rift_protocol::message::encode_bounded(
-            &(
-                self.context.source(),
-                self.context.inputs(),
-                &self.evidence,
-                &self.coverage,
-                &self.kinds,
-                &self.records,
-            ),
-            OCCURRENCE_PUBLICATION_BYTES_MAX - FORMAT.len(),
-        )
-        .map_err(|_| SymbolUnavailableReason::ResultBound)?;
-        let mut bytes = Vec::with_capacity(FORMAT.len() + payload.len());
-        bytes.extend_from_slice(FORMAT);
-        bytes.extend_from_slice(&payload);
-        Ok(bytes)
-    }
-
-    /// Restores original records only under this exact format identity and current admission limits.
-    ///
-    /// # Errors
-    /// Refuses old formats, malformed records and admission bounds without reconstructing rows.
-    pub fn decode(
-        bytes: &[u8],
-        limits: PublicationLimits,
-    ) -> Result<Self, SymbolUnavailableReason> {
-        if bytes.len() > OCCURRENCE_PUBLICATION_BYTES_MAX {
-            return Err(SymbolUnavailableReason::ResultBound);
-        }
-        let payload = bytes
-            .strip_prefix(FORMAT)
-            .ok_or(SymbolUnavailableReason::CorruptPublication)?;
-        let (source, inputs, evidence, coverage, kinds, records) = serde_json::from_slice(payload)
-            .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
-        let context = LocalContext::capture(source, inputs)
-            .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
-        Self::new_for_kinds(records, coverage, context, evidence, limits, kinds)
-    }
-
     /// Selects exact candidate members before grouping, bounds and candidate paging.
     ///
+    /// Kinds or providers outside the publication's coverage leave the read incomplete.
+    ///
     /// # Errors
-    /// Refuses unavailable candidate/source selection, incomplete provider coverage or result bounds.
+    /// Refuses unavailable candidate or source selection, another publication, and result bounds.
     pub fn read(
         &self,
         catalog: &SymbolCandidateCatalog,
@@ -256,12 +223,9 @@ impl OccurrencePublication {
             return Err(SymbolUnavailableReason::ResultBound);
         }
         self.accept_publication(context, evidence)?;
-        if !self.kinds.is_empty()
-            && (request.kinds.is_empty() || !request.kinds.is_subset(&self.kinds))
-        {
-            return Err(SymbolUnavailableReason::InsufficientCoverage);
-        }
-        self.accept_coverage(&request.providers)?;
+        let complete = (self.kinds.is_empty()
+            || (!request.kinds.is_empty() && request.kinds.is_subset(&self.kinds)))
+            && self.covers(&request.providers);
         let catalog = catalog
             .clone()
             .in_local_context(context)
@@ -312,6 +276,7 @@ impl OccurrencePublication {
         Ok(OccurrenceRead {
             candidates,
             pagination,
+            complete,
         })
     }
 
@@ -383,21 +348,13 @@ impl OccurrencePublication {
         Ok(rows)
     }
 
-    fn accept_coverage(
-        &self,
-        providers: &BTreeSet<EdgeProvider>,
-    ) -> Result<(), SymbolUnavailableReason> {
-        let complete = if providers.is_empty() {
+    fn covers(&self, providers: &BTreeSet<EdgeProvider>) -> bool {
+        if providers.is_empty() {
             !self.coverage.is_empty() && self.coverage.values().all(|complete| *complete)
         } else {
             providers
                 .iter()
                 .all(|provider| self.coverage.get(provider) == Some(&true))
-        };
-        if complete {
-            Ok(())
-        } else {
-            Err(SymbolUnavailableReason::InsufficientCoverage)
         }
     }
 }

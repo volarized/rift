@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    identity::{SourceAddress, SourceTarget, SymbolFqdn},
+    identity::{SourceAddress, SourceTarget, SymbolAddress, SymbolFqdn},
     producer::FactProducer,
     read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind},
     symbol_read::SymbolBinding,
@@ -33,6 +33,8 @@ pub struct OccurrenceCandidate {
 pub struct OccurrenceOwner {
     /// Established candidate containing this contribution.
     pub candidate: OccurrenceCandidate,
+    /// Public address of the owning candidate.
+    pub symbol: SymbolAddress,
     /// Original provider member within the candidate.
     pub provider: String,
     /// Original provider-local contribution member.
@@ -47,6 +49,8 @@ pub struct OccurrenceOwner {
 pub struct OccurrenceTarget {
     /// Established target candidate.
     pub candidate: OccurrenceCandidate,
+    /// Public address of the target candidate.
+    pub symbol: SymbolAddress,
     /// Exact enclosing target contribution, when established.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceAddress>,

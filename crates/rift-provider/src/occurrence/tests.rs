@@ -85,6 +85,7 @@ fn row(provider: EdgeProvider) -> StoredOccurrence {
         owner: Some(OccurrenceOwner::from(&caller)),
         target: OccurrenceTarget {
             candidate: OccurrenceCandidate::from(caller.identity()),
+            symbol: caller.address().clone(),
             source: None,
             scope: None,
         },
@@ -276,51 +277,20 @@ fn portable_kind_selection_retains_original_claim_without_other_portable_kinds()
 }
 
 #[test]
-fn format_roundtrip_retains_original_rows_and_rejects_old_or_invalid_formats() {
-    let publication = publication(vec![row(EdgeProvider::Static), row(EdgeProvider::Lsp)]);
-    let encoded = publication.encode().expect("encoded");
-    let restored =
-        OccurrencePublication::decode(&encoded, PublicationLimits::default()).expect("restored");
-    assert_eq!(restored.records(), publication.records());
-    assert_eq!(restored.encode().expect("encoded"), encoded);
-    let mut old = encoded;
-    old[FORMAT.len() - 1] = 0;
-    assert_eq!(
-        OccurrencePublication::decode(&old, PublicationLimits::default()).expect_err("old format"),
-        SymbolUnavailableReason::CorruptPublication
-    );
-    let narrow = PublicationLimits::new(1, 1, 1).expect("limits");
-    assert_eq!(
-        OccurrencePublication::decode(&publication.encode().expect("encoded"), narrow)
-            .expect_err("count"),
-        SymbolUnavailableReason::ResultBound
-    );
-}
-
-#[test]
-fn coverage_context_and_failed_selection_never_answer_empty_adjacency() {
+fn coverage_context_and_failed_selection_never_prove_empty_adjacency() {
     let mut publication = publication(Vec::new());
     let result = read(&publication, &request(TraversalDirection::Out));
     assert!(result.candidates[0].records.is_empty());
+    assert!(result.complete);
     publication.coverage.insert(EdgeProvider::Lsp, false);
-    assert_eq!(
-        publication
-            .read(
-                &catalog(),
-                &context(),
-                &evidence(),
-                &request(TraversalDirection::Out)
-            )
-            .expect_err("coverage"),
-        SymbolUnavailableReason::InsufficientCoverage
-    );
+    let uncovered = read(&publication, &request(TraversalDirection::Out));
+    assert!(uncovered.candidates[0].records.is_empty());
+    assert!(!uncovered.complete);
     let mut selected = request(TraversalDirection::Out);
     selected.providers.insert(EdgeProvider::Static);
-    assert!(
-        read(&publication, &selected).candidates[0]
-            .records
-            .is_empty()
-    );
+    let covered = read(&publication, &selected);
+    assert!(covered.candidates[0].records.is_empty());
+    assert!(covered.complete);
     selected.symbol.binding = Some(
         SymbolBinding::new(BTreeMap::from([("module".to_owned(), "other".to_owned())]))
             .expect("binding"),
@@ -427,12 +397,7 @@ fn publication_preserves_producer_revision_and_refuses_invalid_claims() {
         revision: rift_protocol::producer::ProducerRevision::parse("1.2.3").expect("revision"),
     });
     let published = publication(vec![claim.clone()]);
-    let restored = OccurrencePublication::decode(
-        &published.encode().expect("encoded"),
-        PublicationLimits::default(),
-    )
-    .expect("restored");
-    assert_eq!(restored.records(), [claim.clone()]);
+    assert_eq!(published.records(), [claim.clone()]);
     claim.provider_revision = 0;
     assert_eq!(
         OccurrencePublication::new(
@@ -530,7 +495,7 @@ fn provider_filter_applies_before_competing_target_bound() {
 }
 
 #[test]
-fn direct_and_restored_publications_match_for_agreement_and_disputes() {
+fn agreeing_providers_count_one_use_and_disputes_stay_separate() {
     for disputed in [false, true] {
         let mut first = row(EdgeProvider::Static);
         first.target.source = Some(source("src/target.ts", 0, 100));
@@ -546,21 +511,8 @@ fn direct_and_restored_publications_match_for_agreement_and_disputes() {
         ));
         let publication = publication(vec![first, second, row(EdgeProvider::Engine)]);
         let direct = read(&publication, &request(TraversalDirection::Out));
-        let restored = OccurrencePublication::decode(
-            &publication.encode().expect("encoded"),
-            PublicationLimits::default(),
-        )
-        .expect("restored");
-        let restored = read(&restored, &request(TraversalDirection::Out));
-        assert_eq!(direct.candidates[0].records, restored.candidates[0].records);
-        assert_eq!(
-            direct.candidates[0].portable,
-            restored.candidates[0].portable
-        );
-        assert_eq!(
-            direct.candidates[0].selected,
-            restored.candidates[0].selected
-        );
+        assert_eq!(direct.candidates[0].records.len(), 3);
+        assert_eq!(direct.candidates[0].selected, [0, 1, 2]);
         assert_eq!(
             direct.candidates[0].portable.len(),
             if disputed { 3 } else { 1 }
@@ -569,7 +521,7 @@ fn direct_and_restored_publications_match_for_agreement_and_disputes() {
 }
 
 #[test]
-fn scoped_kind_coverage_survives_storage_and_never_proves_other_absence() {
+fn scoped_kind_coverage_never_proves_other_absence() {
     let publication = OccurrencePublication::new_for_kinds(
         vec![row(EdgeProvider::Static)],
         BTreeMap::from([(EdgeProvider::Static, true)]),
@@ -579,30 +531,15 @@ fn scoped_kind_coverage_survives_storage_and_never_proves_other_absence() {
         BTreeSet::from([EdgeKind::Calls]),
     )
     .expect("scoped publication");
-    let encoded = publication.encode().expect("encoded");
-    let restored =
-        OccurrencePublication::decode(&encoded, PublicationLimits::default()).expect("restored");
+    assert_eq!(publication.kinds(), &BTreeSet::from([EdgeKind::Calls]));
     let mut selected = request(TraversalDirection::Out);
-    assert_eq!(
-        restored
-            .read(&catalog(), &context(), &evidence(), &selected)
-            .expect_err("unselected kinds"),
-        SymbolUnavailableReason::InsufficientCoverage
-    );
+    assert!(!read(&publication, &selected).complete);
     selected.kinds.insert(EdgeKind::Calls);
-    assert_eq!(read(&restored, &selected).candidates[0].portable.len(), 1);
+    let calls = read(&publication, &selected);
+    assert!(calls.complete);
+    assert_eq!(calls.candidates[0].portable.len(), 1);
     selected.kinds.insert(EdgeKind::Reads);
-    assert_eq!(
-        restored
-            .read(&catalog(), &context(), &evidence(), &selected)
-            .expect_err("unsupported kind"),
-        SymbolUnavailableReason::InsufficientCoverage
-    );
-    let mut old = encoded;
-    old[FORMAT.len() - 1] = 1;
-    assert_eq!(
-        OccurrencePublication::decode(&old, PublicationLimits::default())
-            .expect_err("old coverage format"),
-        SymbolUnavailableReason::CorruptPublication
-    );
+    let reads = read(&publication, &selected);
+    assert!(!reads.complete);
+    assert_eq!(reads.candidates[0].portable.len(), 1);
 }

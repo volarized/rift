@@ -196,19 +196,20 @@ impl Render for rift_protocol::mcp_symbol::SymbolsResult {
 
 impl Render for rift_protocol::mcp_edges::EdgesResult {
     fn log_warnings(&mut self) {
-        for symbol in &mut self.symbols {
-            record_warnings(symbol.warnings_mut());
-        }
+        record_warnings(&mut self.warnings);
     }
 
-    /// Writes the edges of each requested symbol in request order, a blank line between two
-    /// symbols.
+    /// Writes the candidate edges of each requested address in request order, a blank line
+    /// between two addresses, then a line when analysis left the read incomplete.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         for (index, symbol) in self.symbols.iter().enumerate() {
             if index > 0 {
                 out.blank_line()?;
             }
             symbol::edges(out, symbol)?;
+        }
+        if !self.complete {
+            out.raw_line(0, "incomplete: analysis did not cover every edge kind")?;
         }
         Ok(())
     }

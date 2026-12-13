@@ -31,7 +31,7 @@ fn python_call_publication_refuses_stub_only_targets() {
         context::{LocalContext, ResolverInputs},
         identity::SourceAddress,
         read::{EdgeKind, EdgeProvider, TraversalDirection},
-        symbol_read::{SymbolCandidatesParams, SymbolUnavailableReason},
+        symbol_read::SymbolCandidatesParams,
     };
     use rift_provider::OccurrenceSelection;
     use std::collections::BTreeSet;
@@ -72,7 +72,7 @@ fn python_call_publication_refuses_stub_only_targets() {
     };
     let read = |index: &WorkspaceIndex| {
         let publication = index
-            .static_call_publication(&context)
+            .static_call_publication(&context, &request.symbol.fqdn)
             .expect("publication");
         let catalog = index
             .symbol_candidates(&request.symbol.fqdn)
@@ -84,10 +84,18 @@ fn python_call_publication_refuses_stub_only_targets() {
             &request,
         )
     };
-    assert!(matches!(
-        read(&index),
-        Err(SymbolUnavailableReason::InsufficientCoverage)
-    ));
+    // The stub-only call stays unresolved: the read keeps the runtime call and reports
+    // incomplete coverage.
+    let partial = read(&index).expect("partial calls");
+    assert!(!partial.complete);
+    let records = &partial.candidates[0].records;
+    // The callee and call ranges of one occurrence share its key.
+    let occurrences = records
+        .iter()
+        .map(|row| row.key.as_str())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(occurrences.len(), 1, "only the call of `present` resolves");
+    assert!(records.iter().all(|row| runtime_target(&row.target)));
     std::fs::write(
         directory.path().join("mod.py"),
         "def present(): pass\ndef missing(): pass\n",
@@ -110,12 +118,19 @@ fn python_call_publication_refuses_stub_only_targets() {
         answer.candidates[0].portable,
         incremental.candidates[0].portable
     );
-    assert!(answer.candidates[0].records.iter().all(|row| {
-        row.target
-            .source
-            .as_ref()
-            .is_some_and(|source| source.to_string().contains("path=mod.py"))
-    }));
+    assert!(
+        answer.candidates[0]
+            .records
+            .iter()
+            .all(|row| runtime_target(&row.target))
+    );
+}
+
+/// Whether a call target lies in the runtime module `mod.py`, not its stub.
+fn runtime_target(target: &rift_protocol::occurrence::OccurrenceTarget) -> bool {
+    target.source.as_ref().is_some_and(|source| {
+        matches!(source.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "mod.py")
+    })
 }
 
 #[test]

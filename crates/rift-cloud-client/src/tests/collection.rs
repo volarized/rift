@@ -221,8 +221,9 @@ async fn test_collection_config_and_environment_deliver_source_past_default_boun
     let mut request = super::sources::source_request();
     request.uri = request.uri.without_range();
     let sources = client
-        .read_source(&request)
+        .read_source_with_evidence(&request)
         .await
+        .map(|read| read.value)
         .expect("configured syntax element source");
     let rift_protocol::source_bytes::ReadSourceResult::Read(read) = sources else {
         panic!("source bytes")

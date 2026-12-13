@@ -2298,11 +2298,12 @@ impl RiftMcp {
         result
     }
 
-    /// Reads the known edges of one symbol by its canonical `fqdn`, or of each symbol of a list
-    /// of FQDNs, and reports the `revision` each was read at. The answer holds one entry per
-    /// FQDN in request order. Each edge names its `direction` (`in` or `out`), its `kind`, and the
-    /// symbol at its other end. Use `symbols` to select candidates and sources and `search` for
-    /// walks over several edges.
+    /// Reads the edges of each candidate at each public `fqdn`, in request order. `source` and
+    /// `binding` select candidates before grouping and paging, as in `symbols`. Each edge groups
+    /// the occurrences of one source contribution reaching one target candidate under one exact
+    /// `kind`; each entry is one physical occurrence. `direction` reads `in` or `out` alone.
+    /// `complete` is `false` when analysis left an edge kind uncovered, so empty edges prove
+    /// nothing. Use `search` for walks over several edges.
     #[tool]
     async fn edges(
         &self,
@@ -2705,7 +2706,10 @@ impl RiftMcp {
             )
             .await;
         let publication = if route.client.is_some() && !route.remote_packages.is_empty() {
-            PublicationAgreement::Read(remote.publication.take())
+            remote
+                .publication
+                .take()
+                .map_or(PublicationAgreement::Unread, PublicationAgreement::Read)
         } else {
             PublicationAgreement::Unread
         };
@@ -2757,7 +2761,10 @@ impl RiftMcp {
             })
             .await;
         let publication = if route.client.is_some() && !route.remote_packages.is_empty() {
-            PublicationAgreement::Read(remote.publication.clone())
+            remote
+                .publication
+                .clone()
+                .map_or(PublicationAgreement::Unread, PublicationAgreement::Read)
         } else {
             PublicationAgreement::Unread
         };
@@ -8226,7 +8233,7 @@ done
         for tool in ["symbols", "edges"] {
             let result = failing_call(
                 &json!({
-                    "fqdn": if tool == "symbols" { "rift://symbol/typescript/example#parse" } else { "rift://symbol/npm/example/~/typescript/example#parse" },
+                    "fqdn": "rift://symbol/typescript/example#parse",
                     "registry": "registry.example/team"
                 }),
                 tool,
@@ -8241,16 +8248,12 @@ done
                     .and_then(|failure| failure["identity"].as_str()),
                 Some("rift.mcp.parameter_invalid")
             );
-            if tool == "symbols" {
-                assert!(
-                    text.contains(
-                        "accepted binding, fqdn, include, max_results, page, revision, source"
-                    ),
-                    "{text}"
-                );
+            let accepted = if tool == "symbols" {
+                "accepted binding, fqdn, include, max_results, page, revision, source"
             } else {
-                assert!(text.contains("field registry"), "{text}");
-            }
+                "accepted binding, direction, fqdn, include, max_results, page, revision, source"
+            };
+            assert!(text.contains(accepted), "{text}");
             assert!(text.contains(&format!("tool {tool}")), "{text}");
         }
         Ok(())
@@ -10220,64 +10223,6 @@ done
         assembled.context.context_reader = reader;
         crate::validation::prepare_initial_workspace(&assembled.context).await?;
         Ok(assembled.supervised().await)
-    }
-
-    /// The warnings of the one entry a package `symbols` read answers. Symbol entries keep
-    /// their warnings off the wire, for the server log, so the test reads them here.
-    async fn package_symbol_read(server: &RiftMcp) -> TestResult<Vec<ReadWarning>> {
-        let id = super::global_api::collected_identity(
-            super::global_api::SymbolFixture::Valid,
-            "beacon",
-        );
-        let params = serde_json::from_value(json!({"fqdn": id}))?;
-        let mut answer = server.read_edges(params).await?.0;
-        let [entry] = answer.symbols.as_mut_slice() else {
-            return Err("one package symbol answers one entry".into());
-        };
-        Ok(entry.warnings_mut().clone())
-    }
-
-    /// A package `symbols` read through the fixture global API warns
-    /// `dependency_context_pending` while the context read is held, and not once the
-    /// context is published.
-    #[tokio::test]
-    async fn a_package_read_warns_while_the_dependency_context_is_pending() -> TestResult {
-        let fixture =
-            super::global_api::GlobalFixture::start(super::global_api::SymbolFixture::Valid)
-                .await?;
-        let directory = tempfile::tempdir()?;
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let held = std::sync::Mutex::new(held);
-        let reader = crate::validation::workspace_context_reader();
-        let server = package_server(
-            directory.path(),
-            &fixture.endpoint,
-            Arc::new(move |root, policy, dependencies, cancelled| {
-                // Returns when the test releases it or drops the sender.
-                let _released = held
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .recv();
-                reader(root, policy, dependencies, cancelled)
-            }),
-        )
-        .await?;
-
-        let during = package_symbol_read(&server).await;
-        drop(release);
-        let during = during?;
-        assert!(
-            during.contains(&ReadWarning::DependencyContextPending),
-            "{during:?}"
-        );
-
-        known_context_publication(&server).await?;
-        let after = package_symbol_read(&server).await?;
-        assert!(
-            !after.contains(&ReadWarning::DependencyContextPending),
-            "{after:?}"
-        );
-        Ok(())
     }
 
     /// After the context read fails, a package search through the fixture global API warns

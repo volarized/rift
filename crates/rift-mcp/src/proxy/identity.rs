@@ -179,23 +179,6 @@ pub(super) fn qualify_search(
     }
 }
 
-/// Qualifies the identities of one symbol's edges with `backend`, keeping each edge once in
-/// order.
-pub(super) fn qualify_symbol_edges(
-    entry: &mut rift_protocol::mcp_edges::SymbolEdges,
-    backend: &str,
-) -> Result<(), RiftError> {
-    qualify_id(entry.fqdn_mut(), backend)?;
-    if let rift_protocol::mcp_edges::SymbolEdges::Found { edges, .. } = entry {
-        for edge in edges.iter_mut() {
-            qualify_id(&mut edge.symbol, backend)?;
-        }
-        edges.sort_unstable();
-        edges.dedup();
-    }
-    qualify_warnings(entry.warnings_mut(), backend)
-}
-
 /// Qualifies the pair and every step of each flow with `backend`.
 pub(super) fn qualify_flows(
     result: &mut rift_protocol::mcp_flows::FlowsResult,
@@ -211,53 +194,102 @@ pub(super) fn qualify_flows(
     qualify_warnings(&mut result.warnings, backend)
 }
 
-pub(super) fn qualify_symbol_result(
-    result: &mut SymbolCandidatesResult,
-    backend: &str,
-) -> Result<(), RiftError> {
-    use rift_protocol::identity::{SourceAddress, SourceNamespace};
-    let (project, profile) = match backend_owner(backend) {
+/// The `project` and `profile` selectors that address a source of `backend` on the proxy.
+fn backend_source_owner(backend: &str) -> (String, Option<String>) {
+    match backend_owner(backend) {
         Some(SymbolNamespace::NamedLocal { name }) => (name, None),
         Some(SymbolNamespace::ProfileLocal { name }) => ("local".into(), Some(name)),
         Some(SymbolNamespace::NamedProfileLocal { project, name }) => (project, Some(name)),
         _ => ("local".into(), None),
-    };
+    }
+}
+
+/// Rewrites one local source a project answered to the proxy's selectors for that project.
+/// A source naming another project, worktree or profile than the answering connection's own
+/// is refused.
+fn qualify_source(
+    source: &mut rift_protocol::identity::SourceAddress,
+    tool: &'static str,
+    (project, profile): &(String, Option<String>),
+) -> Result<(), RiftError> {
+    use rift_protocol::identity::{SourceAddress, SourceNamespace};
+    if source.namespace() != SourceNamespace::Local {
+        return Ok(());
+    }
+    if ["project", "worktree"]
+        .iter()
+        .any(|key| source.selector(key).is_some_and(|value| value != "local"))
+        || source.selector("profile").is_some()
+    {
+        return Err(errors::mcp::parameter_invalid()
+            .tool(tool)
+            .field("source")
+            .accepted("the selected connection's local source context")
+            .error());
+    }
+    let mut uri = SourceAddress::builder(SourceNamespace::Local, source.target().clone())
+        .selector("project", project);
+    for key in ["worktree", "submodule", "revision", "cached"] {
+        if let Some(value) = source.selector(key) {
+            uri = uri.selector(key, value);
+        }
+    }
+    if let Some(profile) = profile {
+        uri = uri.selector("profile", profile);
+    }
+    if let Some(range) = source.range() {
+        uri = uri.range(range.clone());
+    }
+    *source = uri.build()?;
+    Ok(())
+}
+
+pub(super) fn qualify_symbol_result(
+    result: &mut SymbolCandidatesResult,
+    backend: &str,
+) -> Result<(), RiftError> {
+    let owner = backend_source_owner(backend);
     if let SymbolCandidatesResult::Candidates { candidates, .. } = result {
         for candidate in candidates {
             for source in &mut candidate.sources {
-                if source.uri.namespace() == SourceNamespace::Local {
-                    if ["project", "worktree"].iter().any(|key| {
-                        source
-                            .uri
-                            .selector(key)
-                            .is_some_and(|value| value != "local")
-                    }) || source.uri.selector("profile").is_some()
-                    {
-                        return Err(errors::mcp::parameter_invalid()
-                            .tool("symbols")
-                            .field("source")
-                            .accepted("the selected connection's local source context")
-                            .error());
-                    }
-                    let mut uri =
-                        SourceAddress::builder(SourceNamespace::Local, source.uri.target().clone())
-                            .selector("project", &project);
-                    for key in ["worktree", "submodule", "revision", "cached"] {
-                        if let Some(value) = source.uri.selector(key) {
-                            uri = uri.selector(key, value);
-                        }
-                    }
-                    if let Some(profile) = &profile {
-                        uri = uri.selector("profile", profile);
-                    }
-                    if let Some(range) = source.uri.range() {
-                        uri = uri.range(range.clone());
-                    }
-                    source.uri = uri.build()?;
-                }
+                qualify_source(&mut source.uri, "symbols", &owner)?;
                 for signature in &mut source.signatures {
                     for link in &mut signature.links {
                         qualify_id(&mut link.symbol, backend)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Qualifies every local source of one candidate edge answer with `backend`.
+pub(super) fn qualify_edges_result(
+    result: &mut rift_protocol::mcp_edges::SymbolEdgesResult,
+    backend: &str,
+) -> Result<(), RiftError> {
+    let owner = backend_source_owner(backend);
+    if let rift_protocol::mcp_edges::SymbolEdgesResult::Candidates { candidates, .. } = result {
+        for candidate in candidates {
+            for source in &mut candidate.sources {
+                qualify_source(source, "edges", &owner)?;
+            }
+            for edge in &mut candidate.edges {
+                qualify_source(&mut edge.from, "edges", &owner)?;
+                for entry in &mut edge.entries {
+                    for source in [
+                        entry.source.as_mut(),
+                        entry.target_source.as_mut(),
+                        entry
+                            .target_binding
+                            .as_mut()
+                            .and_then(|binding| binding.source.as_mut()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        qualify_source(source, "edges", &owner)?;
                     }
                 }
             }

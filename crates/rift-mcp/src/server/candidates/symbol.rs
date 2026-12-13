@@ -2,14 +2,11 @@ use super::RiftMcp;
 use super::read_failure;
 use crate::output::Json;
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{Registry, ReleaseOrigin, SymbolFqdn, SymbolNamespace};
-use rift_protocol::mcp_edges::{EdgesParams, EdgesResult, SymbolEdges};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
 use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsParams, FlowsResult};
 use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
-use rift_protocol::read::SymbolInclude;
-use rift_protocol::symbol_read::{ExactSymbolResult, ExactSymbolsParams, SymbolUnavailableReason};
-
-mod projections;
+use rift_protocol::symbol_read::SymbolUnavailableReason;
 
 impl RiftMcp {
     /// Reads selected candidates from one accepted local publication.
@@ -53,146 +50,36 @@ impl RiftMcp {
         .await
     }
 
-    /// Reads the edges of each requested symbol from one selected revision, in request order,
-    /// under one request deadline. The package and runtime symbols that read one release go
-    /// to the global API together: one exact read establishes each symbol's release and
-    /// presence, then one edge read per direction lists the edges of every found symbol. In a
-    /// list of several, a failed global read is the unavailable entry of each of its symbols;
-    /// a refused project read, or the failed read of a list of one, refuses the request.
+    /// Reads the edges of each selected candidate from one accepted local publication.
     pub(in crate::server) async fn read_edges(
         &self,
-        params: EdgesParams,
+        mut params: EdgesParams,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
-        let registry = params.registry.map(Registry::from);
-        let several = params.fqdn.as_slice().len() > 1;
         self.under_one_deadline(Box::pin(async {
-            let mut symbols: Vec<Option<SymbolEdges>> = vec![None; params.fqdn.as_slice().len()];
-            let lists = self
-                .release_lists(
-                    "edges",
-                    &params.fqdn,
-                    registry.as_ref(),
-                    params.revision.as_ref(),
-                )
+            if params.revision.is_none() {
+                params.revision = source_revision(params.source.as_ref()).map_err(read_failure)?;
+            }
+            let git = params
+                .revision
+                .as_ref()
+                .and_then(rift_protocol::revision::Revision::git_revision);
+            if git.is_some() {
+                return self
+                    .read_at(git, move |reads| edge_read(reads, &params, true))
+                    .await;
+            }
+            let deadline = self.request_deadline().await;
+            let resolved = self
+                .published_or_preparing(super::wire::ErrorPhase::Read, deadline)
                 .await?;
-            for group in lists.iter().flat_map(|lists| &lists.groups) {
-                let Some(lists) = &lists else { break };
-                match Box::pin(release_group_edges(lists, group)).await {
-                    Ok(entries) => {
-                        for ((position, _), entry) in group.ids.iter().zip(entries) {
-                            symbols[*position] = Some(entry);
-                        }
-                    }
-                    Err(_) if several => {
-                        for (position, id) in &group.ids {
-                            symbols[*position] = Some(SymbolEdges::unavailable(
-                                id.clone(),
-                                SymbolUnavailableReason::ReadFailed,
-                            ));
-                        }
-                    }
-                    Err(failure) => return Err(failure),
-                }
-            }
-            if let Some(lists) = &lists {
-                lists.warn_pending(&mut symbols);
-            }
-            for (slot, id) in symbols.iter_mut().zip(&params.fqdn) {
-                if slot.is_none() {
-                    *slot = Some(Box::pin(self.symbol_edges(&params, id)).await?);
-                }
-            }
-            Ok(Json(EdgesResult {
-                symbols: symbols.into_iter().flatten().collect(),
-            }))
+            let resolved = self.with_known_dependency_context(resolved, deadline).await;
+            let ready = resolved.published.preparation.is_none();
+            self.current_tree_read(&resolved, !resolved.verified_current, move |reads| {
+                edge_read(reads, &params, ready)
+            })
+            .await
         }))
         .await
-    }
-
-    /// Groups the package and runtime symbols of `fqdns` by the release each reads: the
-    /// registry and revision the request names, else those the workspace pins. `None` when
-    /// `fqdns` names no package or runtime symbol.
-    pub(in crate::server) async fn release_lists(
-        &self,
-        operation: &'static str,
-        fqdns: &rift_protocol::symbol_read::SymbolFqdns,
-        registry: Option<&rift_protocol::identity::Registry>,
-        revision: Option<&rift_protocol::revision::Revision>,
-    ) -> Result<Option<ReleaseLists>, super::ToolFailure> {
-        let mut owners = Vec::new();
-        for (position, fqdn) in fqdns.iter().enumerate() {
-            let owner = fqdn.namespace();
-            if matches!(
-                owner,
-                SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
-            ) {
-                owners.push((position, fqdn.clone(), owner));
-            }
-        }
-        if owners.is_empty() {
-            return Ok(None);
-        }
-        let deadline = self.request_deadline().await;
-        let resolved = self
-            .published_workspace(super::wire::ErrorPhase::Read, deadline)
-            .await?;
-        let resolved = self.with_known_dependency_context(resolved, deadline).await;
-        resolved
-            .published
-            .configuration
-            .accepted_for_tool(super::wire::ErrorPhase::Read)?;
-        let configuration = resolved.published.configuration.global_configuration();
-        let mut groups: Vec<ReleaseGroup> = Vec::new();
-        for (position, id, owner) in owners {
-            let mut registry = registry.cloned();
-            let mut revision = revision.cloned();
-            select_package_release(
-                &configuration.registries,
-                resolved.published.reads.dependency_context(),
-                &owner,
-                &mut registry,
-                &mut revision,
-            )
-            .map_err(read_failure)?;
-            match groups
-                .iter_mut()
-                .find(|group| group.registry == registry && group.revision == revision)
-            {
-                Some(group) => group.ids.push((position, id)),
-                None => groups.push(ReleaseGroup {
-                    registry,
-                    revision,
-                    ids: vec![(position, id)],
-                }),
-            }
-        }
-        let client =
-            within_deadline(deadline, operation, self.global.client(&configuration)).await?;
-        Ok(Some(ReleaseLists {
-            client,
-            deadline,
-            groups,
-            context_pending: resolved.context_pending.clone(),
-        }))
-    }
-
-    /// Reads the edges of one project symbol from the tree the request selects.
-    async fn symbol_edges(
-        &self,
-        params: &EdgesParams,
-        id: &SymbolFqdn,
-    ) -> Result<SymbolEdges, super::ToolFailure> {
-        let revision = params.revision.clone();
-        let git = revision
-            .as_ref()
-            .and_then(rift_protocol::revision::Revision::git_revision);
-        let id = id.clone();
-        let Json(edges) = self
-            .read_at(git, move |reads| {
-                projections::project_symbol_edges(reads, &id, revision.as_ref())
-            })
-            .await?;
-        Ok(edges)
     }
 
     /// Reads the flows from `params.from` to `params.to`: a project pair from the served tree,
@@ -250,175 +137,6 @@ impl RiftMcp {
     }
 }
 
-/// The global client of one list read and its package and runtime symbols grouped by
-/// release, under the list's one deadline.
-pub(in crate::server) struct ReleaseLists {
-    pub(in crate::server) client: rift_cloud_client::GlobalClient,
-    pub(in crate::server) deadline: crate::server::RequestDeadline,
-    pub(in crate::server) groups: Vec<ReleaseGroup>,
-    /// The `dependency_context_pending` warning of a list whose releases were selected
-    /// while the workspace's dependency context was still being read.
-    pub(in crate::server) context_pending: Option<super::ReadWarning>,
-}
-
-impl ReleaseLists {
-    fn read<'read>(
-        &'read self,
-        publication: Option<&'read rift_protocol::context::PublicationEvidence>,
-    ) -> projections::ReleaseRead<'read> {
-        projections::ReleaseRead {
-            client: &self.client,
-            deadline: self.deadline,
-            publication,
-        }
-    }
-
-    /// Adds the pending context warning of this list to the entry of each of its symbols,
-    /// so no entry names a release selected without the workspace's versions silently.
-    pub(in crate::server) fn warn_pending<A: super::ReadAnswer>(&self, entries: &mut [Option<A>]) {
-        let Some(warning) = &self.context_pending else {
-            return;
-        };
-        for (position, _) in self.groups.iter().flat_map(|group| &group.ids) {
-            if let Some(entry) = entries.get_mut(*position).and_then(Option::as_mut) {
-                entry.warnings_mut().push(warning.clone());
-            }
-        }
-    }
-}
-
-/// The package and runtime symbols of one list that read one release, each with its position
-/// in the list.
-pub(in crate::server) struct ReleaseGroup {
-    pub(in crate::server) registry: Option<rift_protocol::identity::Registry>,
-    pub(in crate::server) revision: Option<rift_protocol::revision::Revision>,
-    pub(in crate::server) ids: Vec<(usize, SymbolFqdn)>,
-}
-
-impl ReleaseGroup {
-    /// The symbols of this group as one request's selector.
-    pub(in crate::server) fn symbol_fqdns(
-        &self,
-    ) -> Result<rift_protocol::symbol_read::SymbolFqdns, super::ToolFailure> {
-        rift_protocol::symbol_read::SymbolFqdns::new(
-            self.ids.iter().map(|(_, id)| id.clone()).collect(),
-        )
-        .map_err(|violation| {
-            read_failure(
-                errors::server::read_invalid()
-                    .field("fqdn")
-                    .violation(violation.to_string())
-                    .error(),
-            )
-        })
-    }
-}
-
-/// The edges entry of each symbol of `group`, in group order: one exact read establishes
-/// each symbol's release and presence, then one edge read per direction and release lists
-/// the edges of every found symbol.
-async fn release_group_edges(
-    lists: &ReleaseLists,
-    group: &ReleaseGroup,
-) -> Result<Vec<SymbolEdges>, super::ToolFailure> {
-    let exact = ExactSymbolsParams {
-        fqdn: group.symbol_fqdns()?,
-        registry: group.registry.clone(),
-        include: SymbolInclude::default(),
-        revision: group.revision.clone(),
-        page: 1,
-        max_results: 1,
-    };
-    let answer = within_deadline(
-        lists.deadline,
-        "edges",
-        lists.client.symbols_with_evidence(&exact),
-    )
-    .await?;
-    let mut entries: Vec<Option<SymbolEdges>> = vec![None; group.ids.len()];
-    let mut found: Vec<(
-        rift_protocol::revision::Revision,
-        Option<Registry>,
-        Vec<usize>,
-    )> = Vec::new();
-    for (index, ((_, id), exact)) in group.ids.iter().zip(answer.value.symbols).enumerate() {
-        match exact {
-            ExactSymbolResult::Found {
-                revision, symbol, ..
-            } => {
-                match found.iter_mut().find(|(release, registry, _)| {
-                    *release == revision && *registry == symbol.registry
-                }) {
-                    Some((_, _, members)) => members.push(index),
-                    None => found.push((revision, symbol.registry, vec![index])),
-                }
-            }
-            ExactSymbolResult::Missing {
-                revision, origin, ..
-            } => {
-                entries[index] = Some(SymbolEdges::Missing {
-                    fqdn: id.clone(),
-                    revision,
-                    origin,
-                    warnings: Vec::new(),
-                });
-            }
-            ExactSymbolResult::Unavailable {
-                revision, reason, ..
-            } => {
-                entries[index] = Some(SymbolEdges::Unavailable {
-                    fqdn: id.clone(),
-                    revision,
-                    reason,
-                    warnings: Vec::new(),
-                });
-            }
-        }
-    }
-    for (revision, registry, members) in found {
-        let ids = rift_protocol::symbol_read::SymbolFqdns::new(
-            members
-                .iter()
-                .map(|index| group.ids[*index].1.clone())
-                .collect(),
-        )
-        .map_err(|violation| {
-            read_failure(
-                errors::server::read_invalid()
-                    .field("fqdn")
-                    .violation(violation.to_string())
-                    .error(),
-            )
-        })?;
-        let edges = Box::pin(projections::release_symbol_edges(
-            lists.read(answer.evidence.as_ref()),
-            &ids,
-            &revision,
-            registry.as_ref(),
-        ))
-        .await;
-        for (position, index) in members.into_iter().enumerate() {
-            let id = group.ids[index].1.clone();
-            entries[index] = Some(match &edges {
-                Some(edges) => SymbolEdges::Found {
-                    fqdn: id,
-                    revision: revision.clone(),
-                    origin: registry.clone().map(ReleaseOrigin::from),
-                    edges: edges[position].clone(),
-                    warnings: Vec::new(),
-                },
-                None => SymbolEdges::Unavailable {
-                    fqdn: id,
-                    revision: Some(revision.clone()),
-                    reason: SymbolUnavailableReason::ReadFailed,
-                    warnings: Vec::new(),
-                },
-            });
-        }
-    }
-    Ok(entries.into_iter().flatten().collect())
-}
-
 fn select_package_release(
     defaults: &rift_protocol::configuration::RegistryConfiguration,
     context: &rift_dependency::DependencyContext,
@@ -465,9 +183,9 @@ impl super::ReadAnswer for FlowsResult {
     }
 }
 
-impl super::ReadAnswer for SymbolEdges {
+impl super::ReadAnswer for EdgesResult {
     fn warnings_mut(&mut self) -> &mut Vec<super::ReadWarning> {
-        SymbolEdges::warnings_mut(self)
+        &mut self.warnings
     }
 }
 
@@ -489,16 +207,20 @@ fn source_revision(
         .transpose()
 }
 
-fn candidate_read(
+/// The revision this snapshot serves and the local source context of its candidate reads.
+fn local_scope(
     reads: &rift_server::ReadService,
-    params: &SymbolsParams,
-    publication_ready: bool,
-) -> Result<SymbolsResult, RiftError> {
+) -> Result<
+    (
+        rift_protocol::revision::Revision,
+        rift_protocol::context::LocalContext,
+    ),
+    RiftError,
+> {
     use rift_protocol::{
         context::{LocalContext, ResolverInputs},
         identity::{SourceAddress, SourceNamespace, SourceTarget},
         revision::RevisionPoint,
-        symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason},
     };
     let served = reads.served_revision()?;
     let mut address = SourceAddress::builder(
@@ -512,65 +234,128 @@ fn candidate_read(
     }
     let context = LocalContext::capture(address.build()?, ResolverInputs::default())
         .map_err(crate::global::publication_failure)?;
+    Ok((served, context))
+}
+
+/// Normalizes the local source selector of one candidate request to this connection's
+/// context. A source pinned to another revision than the one served is a selection failure.
+fn select_source(
+    reads: &rift_server::ReadService,
+    served: &rift_protocol::revision::Revision,
+    revision: Option<&rift_protocol::revision::Revision>,
+    mut request: rift_protocol::symbol_read::SymbolCandidatesParams,
+) -> Result<
+    Result<rift_protocol::symbol_read::SymbolCandidatesParams, SymbolUnavailableReason>,
+    RiftError,
+> {
+    use rift_protocol::{
+        identity::{SourceAddress, SourceNamespace},
+        revision::RevisionPoint,
+    };
+    let Some(source) = request
+        .source
+        .as_ref()
+        .filter(|source| source.namespace() == SourceNamespace::Local)
+    else {
+        return Ok(Ok(request));
+    };
+    let selected = source_revision(Some(source))?;
+    if selected.is_some() && selected.as_ref() != revision && selected.as_ref() != Some(served) {
+        let agrees = selected
+            .as_ref()
+            .and_then(rift_protocol::revision::Revision::git_revision)
+            .and_then(|revision| {
+                rift_history::Repository::open(reads.workspace_index().root())
+                    .ok()?
+                    .resolve(&revision.0)
+                    .ok()
+            })
+            .is_some_and(|resolved| matches!(served.point(), RevisionPoint::Commit(commit) if commit == resolved.commit_id()));
+        if !agrees {
+            return Ok(Err(SymbolUnavailableReason::Selection));
+        }
+    }
+    let mut normalized = SourceAddress::builder(SourceNamespace::Local, source.target().clone());
+    for key in ["project", "worktree", "submodule", "cached", "profile"] {
+        if let Some(value) = source.selector(key) {
+            let value =
+                if key == "worktree" && reads.workspace_index().root().to_str() == Some(value) {
+                    "local"
+                } else {
+                    value
+                };
+            normalized = normalized.selector(key, value);
+        }
+    }
+    if selected.is_some()
+        && let RevisionPoint::Commit(commit) = served.point()
+    {
+        normalized = normalized.selector("revision", commit);
+    }
+    if let Some(range) = source.range() {
+        normalized = normalized.range(range.clone());
+    }
+    request.source = Some(normalized.build()?);
+    Ok(Ok(request))
+}
+
+fn candidate_read(
+    reads: &rift_server::ReadService,
+    params: &SymbolsParams,
+    publication_ready: bool,
+) -> Result<SymbolsResult, RiftError> {
+    use rift_protocol::symbol_read::SymbolCandidatesResult;
+    let (served, context) = local_scope(reads)?;
     let symbols = params
         .fqdn
         .iter()
         .map(|fqdn| {
-            let mut request = params.candidate(fqdn);
-            if let Some(source) = &request.source
-                && source.namespace() == SourceNamespace::Local
-            {
-                let selected = source_revision(Some(source))?;
-                if selected.is_some()
-                    && selected != params.revision
-                    && selected.as_ref() != Some(&served)
-                {
-                    let agrees = selected
-                        .as_ref()
-                        .and_then(rift_protocol::revision::Revision::git_revision)
-                        .and_then(|revision| {
-                            rift_history::Repository::open(reads.workspace_index().root())
-                                .ok()?
-                                .resolve(&revision.0)
-                                .ok()
-                        })
-                        .is_some_and(|resolved| matches!(served.point(), RevisionPoint::Commit(commit) if commit == resolved.commit_id()));
-                    if !agrees {
-                        return Ok(SymbolCandidatesResult::unavailable(
-                            &request, SymbolUnavailableReason::Selection,
-                        ));
-                    }
+            let request = params.candidate(fqdn);
+            match select_source(reads, &served, params.revision.as_ref(), request.clone())? {
+                Ok(request) => {
+                    reads.symbol_candidates_in_context(&request, publication_ready, &context)
                 }
-                let mut normalized =
-                    SourceAddress::builder(SourceNamespace::Local, source.target().clone());
-                for key in ["project", "worktree", "submodule", "cached", "profile"] {
-                    if let Some(value) = source.selector(key) {
-                        let value = if key == "worktree"
-                            && reads.workspace_index().root().to_str() == Some(value)
-                        {
-                            "local"
-                        } else {
-                            value
-                        };
-                        normalized = normalized.selector(key, value);
-                    }
-                }
-                if selected.is_some()
-                    && let RevisionPoint::Commit(commit) = served.point()
-                {
-                    normalized = normalized.selector("revision", commit);
-                }
-                if let Some(range) = source.range() {
-                    normalized = normalized.range(range.clone());
-                }
-                request.source = Some(normalized.build()?);
+                Err(reason) => Ok(SymbolCandidatesResult::unavailable(&request, reason)),
             }
-            reads.symbol_candidates_in_context(&request, publication_ready, &context)
         })
         .collect::<Result<Vec<_>, RiftError>>()?;
     Ok(SymbolsResult {
         revision: served,
         symbols,
+        warnings: Vec::new(),
+    })
+}
+
+fn edge_read(
+    reads: &rift_server::ReadService,
+    params: &EdgesParams,
+    publication_ready: bool,
+) -> Result<EdgesResult, RiftError> {
+    use rift_protocol::mcp_edges::SymbolEdgesResult;
+    let (served, context) = local_scope(reads)?;
+    let directions = params.directions();
+    let mut complete = true;
+    let mut symbols = Vec::with_capacity(params.fqdn.as_slice().len());
+    for fqdn in &params.fqdn {
+        let request = params.candidate(fqdn);
+        let (answer, covered) =
+            match select_source(reads, &served, params.revision.as_ref(), request.clone())? {
+                Ok(request) => reads.symbol_edges_in_context(
+                    &request,
+                    &directions,
+                    params.include,
+                    publication_ready,
+                    &context,
+                )?,
+                Err(reason) => (SymbolEdgesResult::unavailable(&request, reason), false),
+            };
+        complete &= covered;
+        symbols.push(answer);
+    }
+    Ok(EdgesResult {
+        revision: served,
+        symbols,
+        complete,
         warnings: Vec::new(),
     })
 }
@@ -757,77 +542,106 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn symbol_edges_are_unique_in_both_directions_and_leave_the_symbol_read() -> TestResult {
+    /// The single candidate of `name` in `answer`'s first entry.
+    fn only_candidate<'a>(
+        answer: &'a EdgesResult,
+        name: &str,
+    ) -> TestResult<&'a rift_protocol::mcp_edges::CandidateEdges> {
+        use rift_protocol::mcp_edges::SymbolEdgesResult;
+        match answer.symbols.as_slice() {
+            [SymbolEdgesResult::Candidates { candidates, .. }] if candidates.len() == 1 => {
+                Ok(&candidates[0])
+            }
+            other => Err(format!("one candidate of {name}: {other:#?}").into()),
+        }
+    }
+
+    async fn edge_server(body: &str) -> TestResult<(tempfile::TempDir, RiftMcp)> {
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(directory.path(), "")?;
-        std::fs::write(
-            directory.path().join("index.ts"),
-            "export function helper() { return 1; }\nexport function known() { return helper() + helper(); }\nexport function caller() { return known(); }\n",
-        )?;
+        std::fs::write(directory.path().join("index.ts"), body)?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        Ok((directory, server))
+    }
+
+    async fn read_edges_of(server: &RiftMcp, name: &str) -> TestResult<EdgesResult> {
+        let params: EdgesParams = serde_json::from_value(json!({
+            "fqdn": format!("rift://symbol/typescript/index#{name}"),
+            "include": {"providers": true}
+        }))?;
+        let Json(answer) = server.read_edges(params.clone()).await?;
+        assert!(answer.is_valid_for_request(&params), "{answer:#?}");
+        Ok(answer)
+    }
+
+    #[tokio::test]
+    async fn candidate_edges_keep_each_call_and_leave_the_symbol_read() -> TestResult {
+        let (_directory, server) = edge_server(
+            "export function helper() { return 1; }\nexport function known() { return helper() + helper(); }\nexport function caller() { return known(); }\n",
+        )
+        .await?;
         let refused = serde_json::from_value::<SymbolsParams>(json!({
-            "fqdn": "rift://symbol/local/~/typescript/@file/index.ts#known", "include": ["edges"]
+            "fqdn": "rift://symbol/typescript/index#known", "include": ["edges"]
         }));
         assert!(refused.is_err(), "the symbol read names no edges section");
-        let params: EdgesParams = serde_json::from_value(
-            json!({"fqdn": "rift://symbol/local/~/typescript/@file/index.ts#known"}),
-        )?;
-        let Json(mut answer) = server.read_edges(params).await?;
-        let entry = answer.symbols.remove(0);
-        assert!(answer.symbols.is_empty());
+        let answer = read_edges_of(&server, "known").await?;
+        assert!(!answer.complete, "static calls cover the calls kind alone");
+        let candidate = only_candidate(&answer, "known")?;
+        let helper = candidate
+            .edges
+            .iter()
+            .filter(|edge| edge.to.as_str().ends_with("#helper"))
+            .collect::<Vec<_>>();
+        let [helper] = helper.as_slice() else {
+            return Err(format!("one edge to helper: {candidate:#?}").into());
+        };
+        assert_eq!(helper.kind.0, "calls");
+        assert_eq!(helper.kinds, [rift_protocol::read::EdgeKind::Calls]);
         assert_eq!(
-            entry.fqdn(),
-            &SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?
+            helper.providers,
+            std::collections::BTreeSet::from([rift_protocol::read::EdgeProvider::Static])
         );
-        assert!(matches!(entry, SymbolEdges::Found { .. }), "{entry:#?}");
-        let edges = entry.edges();
-        let absent = format!(
-            "{}_absent",
-            "rift://symbol/local/~/typescript/@file/index.ts#known"
-        );
-        let params: EdgesParams = serde_json::from_value(json!({"fqdn": absent}))?;
-        let Json(missing) = server.read_edges(params).await?;
+        assert_eq!(helper.entries.len(), 2, "two calls are two occurrences");
         assert!(
-            matches!(missing.symbols.as_slice(), [SymbolEdges::Missing { .. }]),
-            "{missing:#?}"
-        );
-        assert_eq!(
-            edges
+            helper
+                .entries
                 .iter()
-                .filter(|edge| edge.kind.0 == "calls" && edge.symbol.as_str().ends_with("#helper"))
-                .count(),
-            1,
-            "repeated calls share a target and kind: {edges:#?}"
+                .all(|entry| entry.target_source.is_some())
         );
-        assert!(
-            edges.iter().any(|edge| edge.kind.0 == "calls"
-                && edge.direction == rift_protocol::read::TraversalDirection::In
-                && edge.symbol.as_str().ends_with("#caller")),
-            "{edges:#?}"
-        );
+        assert!(helper.from_symbol.is_none());
+        let caller = candidate
+            .edges
+            .iter()
+            .find(|edge| {
+                edge.from_symbol
+                    .as_ref()
+                    .is_some_and(|symbol| symbol.as_str().ends_with("#caller"))
+            })
+            .ok_or("incoming edge from caller")?;
+        assert!(caller.to.as_str().ends_with("#known"));
 
+        let absent = read_edges_of(&server, "known_absent").await?;
+        assert!(
+            matches!(
+                absent.symbols.as_slice(),
+                [rift_protocol::mcp_edges::SymbolEdgesResult::Candidates { candidates, .. }]
+                    if candidates.is_empty()
+            ),
+            "{absent:#?}"
+        );
         let result = read_one(&server, request()?).await?;
         let wire = serde_json::to_value(result)?;
-        assert_eq!(
-            wire["candidates"][0]["sources"]
-                .as_array()
-                .ok_or("sources")?
-                .len(),
-            1
-        );
         assert!(wire["candidates"][0].get("edges").is_none());
         Ok(())
     }
 
     #[tokio::test]
-    async fn each_contribution_lists_five_edges_per_direction_with_totals() -> TestResult {
+    async fn each_direction_lists_every_neighbour_and_empty_adjacency_keeps_its_candidate()
+    -> TestResult {
         use rift_protocol::read::TraversalDirection;
         use std::fmt::Write as _;
 
-        let directory = tempfile::tempdir()?;
-        crate::server::hermetic_workspace(directory.path(), "")?;
         let mut source = String::new();
         for index in 0..6 {
             writeln!(
@@ -845,42 +659,74 @@ mod tests {
             )?;
         }
         source.push_str("export function lonely() { return 0; }\n");
-        std::fs::write(directory.path().join("index.ts"), source)?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        for name in ["hub", "lonely"] {
-            let params: EdgesParams = serde_json::from_value(
-                json!({"fqdn":format!("rift://symbol/local/~/typescript/@file/index.ts#{name}")}),
-            )?;
+        let (_directory, server) = edge_server(&source).await?;
+        for direction in [TraversalDirection::In, TraversalDirection::Out] {
+            let params: EdgesParams = serde_json::from_value(json!({
+                "fqdn": "rift://symbol/typescript/index#hub", "direction": direction
+            }))?;
             let answer = server.read_edges(params).await?.0;
-            let [entry] = answer.symbols.as_slice() else {
-                return Err("one edge entry".into());
-            };
-            if name == "hub" {
-                for direction in [TraversalDirection::In, TraversalDirection::Out] {
-                    let edges = entry
-                        .edges()
-                        .iter()
-                        .filter(|edge| edge.direction == direction)
-                        .collect::<Vec<_>>();
-                    assert!(edges.len() > 6, "{edges:?}");
-                    for index in 0..6 {
-                        let target = match direction {
-                            TraversalDirection::In => format!("#caller{index}"),
-                            TraversalDirection::Out => format!("#leaf{index}"),
+            let candidate = only_candidate(&answer, "hub")?;
+            assert_eq!(candidate.edges.len(), 6, "{candidate:#?}");
+            for index in 0..6 {
+                let neighbour = match direction {
+                    TraversalDirection::In => format!("#caller{index}"),
+                    TraversalDirection::Out => format!("#leaf{index}"),
+                };
+                assert!(
+                    candidate.edges.iter().any(|edge| {
+                        let end = match direction {
+                            TraversalDirection::In => edge.from_symbol.as_ref(),
+                            TraversalDirection::Out => Some(&edge.to),
                         };
-                        assert!(
-                            edges
-                                .iter()
-                                .any(|edge| edge.symbol.as_str().ends_with(&target)),
-                            "{edges:?}"
-                        );
-                    }
-                }
-            } else {
-                assert!(!entry.edges().iter().any(|edge| edge.kind.0 == "calls"));
+                        end.is_some_and(|end| end.as_str().ends_with(&neighbour))
+                    }),
+                    "{candidate:#?}"
+                );
             }
         }
+        let lonely = read_edges_of(&server, "lonely").await?;
+        let candidate = only_candidate(&lonely, "lonely")?;
+        assert!(candidate.edges.is_empty());
+        assert_eq!(candidate.sources.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nested_calls_stay_distinct_and_ownerless_calls_establish_no_edge() -> TestResult {
+        let body = "export function f(x?: number) { return 1; }\nexport function g() { return f(f()); }\nf();\n";
+        let (_directory, server) = edge_server(body).await?;
+        let outgoing = read_edges_of(&server, "g").await?;
+        let candidate = only_candidate(&outgoing, "g")?;
+        let [edge] = candidate.edges.as_slice() else {
+            return Err(format!("one edge to f: {candidate:#?}").into());
+        };
+        assert!(edge.to.as_str().ends_with("#f"));
+        let ranges = edge
+            .entries
+            .iter()
+            .map(|entry| entry.range.clone().ok_or("occurrence range"))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(ranges.len(), 2, "{edge:#?}");
+        let outer = &body[usize::try_from(ranges[0].start)?..usize::try_from(ranges[0].end)?];
+        let inner = &body[usize::try_from(ranges[1].start)?..usize::try_from(ranges[1].end)?];
+        assert_eq!((outer, inner), ("f(f())", "f()"));
+        let incoming = read_edges_of(&server, "f").await?;
+        let candidate = only_candidate(&incoming, "f")?;
+        assert!(
+            candidate.edges.iter().all(|edge| edge
+                .from_symbol
+                .as_ref()
+                .is_some_and(|from| from.as_str().ends_with("#g"))),
+            "a module-scope call has no owning contribution: {candidate:#?}"
+        );
+        assert_eq!(
+            candidate
+                .edges
+                .iter()
+                .map(|edge| edge.entries.len())
+                .sum::<usize>(),
+            2
+        );
         Ok(())
     }
 

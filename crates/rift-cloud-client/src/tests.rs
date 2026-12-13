@@ -275,7 +275,7 @@ async fn fixture_handler(
         _ => None,
     };
     let response = if let Some(mode) = operation_mode {
-        operation_response(&mode, &path, query.as_deref(), request_number, &body)
+        operation_response(&mode, &path, query.as_deref(), request_number, &body).await
     } else {
         match &state.mode {
             FixtureMode::ContextBounds | FixtureMode::CapabilitiesDelay(_) => {
@@ -381,7 +381,43 @@ async fn fixture_handler(
     response
 }
 
-fn operation_response(
+async fn operation_response(
+    mode: &OperationFixture,
+    path: &str,
+    query: Option<&str>,
+    request_number: usize,
+    request_body: &[u8],
+) -> Response {
+    let response = operation_answer(mode, path, query, request_number, request_body);
+    if path.ends_with("/symbols") || path.ends_with("/sources") {
+        return published(response).await;
+    }
+    response
+}
+
+/// `response` with the publication evidence every locator, source and position answer
+/// carries, unless the fixture body already names either revision field.
+async fn published(response: Response) -> Response {
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .expect("fixture body");
+    let body = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(serde_json::Value::Object(mut fields))
+            if !fields.contains_key("analyzer_revision")
+                && !fields.contains_key("corpus_revision")
+                && parts.status == StatusCode::OK =>
+        {
+            fields.insert("analyzer_revision".into(), json!("analyzer-v1"));
+            fields.insert("corpus_revision".into(), json!("corpus-v1"));
+            axum::body::Body::from(serde_json::to_vec(&fields).expect("fixture body"))
+        }
+        _ => axum::body::Body::from(bytes),
+    };
+    Response::from_parts(parts, body)
+}
+
+fn operation_answer(
     mode: &OperationFixture,
     path: &str,
     query: Option<&str>,
@@ -1334,8 +1370,9 @@ async fn test_documentation_request_requires_advertised_capability() {
     symbol.include.documentation = true;
     let (server, client) = operation_client(OperationFixture::Valid).await;
     let error = client
-        .symbol(&symbol)
+        .symbol_with_evidence(&symbol)
         .await
+        .map(|read| read.value)
         .expect_err("documentation capability");
     assert_registered_field(&error, "rift.client.configuration_invalid", "feature");
     assert!(error_text_field(&error, "violation").contains("symbol_documentation"));
@@ -1780,7 +1817,11 @@ async fn operation_failure(
             .search_packages(&search_request(), OPERATION_PAGE_LIMIT, 1)
             .await
             .err(),
-        Endpoint::Symbols => client.symbol(&symbol_request()).await.err(),
+        Endpoint::Symbols => client
+            .symbol_with_evidence(&symbol_request())
+            .await
+            .map(|read| read.value)
+            .err(),
         Endpoint::Edges => client
             .edge_page(&edges::request(), OPERATION_PAGE_LIMIT)
             .await
@@ -1797,7 +1838,11 @@ async fn operation_failure(
             )
             .await
             .err(),
-        Endpoint::Sources => client.read_source(&sources::source_request()).await.err(),
+        Endpoint::Sources => client
+            .read_source_with_evidence(&sources::source_request())
+            .await
+            .map(|read| read.value)
+            .err(),
     }
 }
 
@@ -2442,7 +2487,10 @@ async fn canonical_symbol_response_with_bounds(
     let mut config = server.config();
     config.max_source = configured_source_bytes_max;
     let client = GlobalClient::new(config).expect("canonical client");
-    client.symbol(request).await
+    client
+        .symbol_with_evidence(request)
+        .await
+        .map(|read| read.value)
 }
 
 async fn operation_client(mode: OperationFixture) -> (FixtureServer, GlobalClient) {
@@ -2497,7 +2545,7 @@ async fn declaration_positions_refuse_unproved_global_owners_before_http() {
         }))
         .expect("valid local position");
         assert!(matches!(
-            client.find_declarations(&request).await,
+            client.find_declarations_with_evidence(&request).await.map(|read| read.value),
             Err(ref error) if error.slug().as_str() == "rift.client.request_invalid"
                 && error_text_field(error, "field") == "unit"
         ));
@@ -2527,8 +2575,9 @@ async fn source_declaration_batch_preserves_runtime_and_stub_owners_in_request_o
     .await;
     assert_eq!(
         client
-            .find_declarations(&request)
+            .find_declarations_with_evidence(&request)
             .await
+            .map(|read| read.value)
             .expect("ordered outcomes"),
         serde_json::from_value(value).expect("batch outcome")
     );
@@ -2576,7 +2625,13 @@ async fn source_declaration_batch_refuses_reordering_views_and_whole_batch_missi
     ] {
         let (_server, client) =
             operation_client(OperationFixture::SourceDeclarations(value, status)).await;
-        assert!(client.find_declarations(&request).await.is_err());
+        assert!(
+            client
+                .find_declarations_with_evidence(&request)
+                .await
+                .map(|read| read.value)
+                .is_err()
+        );
     }
 }
 
@@ -2595,7 +2650,11 @@ async fn exact_symbol_request_carries_one_immutable_id_and_no_query_selectors() 
     ] {
         let (server, client) = operation_client(OperationFixture::ExactSymbol(answer)).await;
         assert!(matches!(
-            client.symbol(&request).await.expect("typed exact outcome"),
+            client
+                .symbol_with_evidence(&request)
+                .await
+                .map(|read| read.value)
+                .expect("typed exact outcome"),
             ExactSymbolResult::Found { .. }
                 | ExactSymbolResult::Missing { .. }
                 | ExactSymbolResult::Unavailable { .. }
@@ -2712,7 +2771,13 @@ async fn test_fixture_search_and_symbol_pages() {
             .await
             .is_ok()
     );
-    assert!(client.symbol(&symbol_request()).await.is_ok());
+    assert!(
+        client
+            .symbol_with_evidence(&symbol_request())
+            .await
+            .map(|read| read.value)
+            .is_ok()
+    );
     assert_eq!(
         server.state.last_path.lock().await.as_deref(),
         Some("/rift/rest/v1/symbols")
@@ -2757,8 +2822,9 @@ async fn test_fixture_page_assembly_handles_page_and_revisions() {
 
     let (server, client) = operation_client(OperationFixture::Valid).await;
     let result = client
-        .symbol(&symbol_request())
+        .symbol_with_evidence(&symbol_request())
         .await
+        .map(|read| read.value)
         .expect("canonical result");
     assert!(
         matches!(result, ExactSymbolResult::Found { ref declarations, .. } if declarations.len() == 1)
@@ -3123,7 +3189,10 @@ async fn test_fixture_enforces_active_server_bounds() {
     let mut search_page = search_page_json("demo", None, "analyzer-v2", "first");
     numbered_page(&mut search_page, Some("page=1&max_results=2"), 1);
     let search_page = search_page.to_string();
-    let symbol_page = symbol_list(symbol_result_json("demo", "first")).to_string();
+    let mut symbol_page = symbol_list(symbol_result_json("demo", "first"));
+    symbol_page["analyzer_revision"] = json!("analyzer-v1");
+    symbol_page["corpus_revision"] = json!("corpus-v1");
+    let symbol_page = symbol_page.to_string();
     for (endpoint, page) in [
         (crate::contract::Endpoint::Search, search_page),
         (crate::contract::Endpoint::Symbols, symbol_page),

@@ -236,7 +236,7 @@ pub(crate) fn read_static_file(
     let path = directory.join(file_name);
     let maximum = inputs.collection().lockfile_size.bytes();
     let cause = match inputs.read_file(&path, maximum) {
-        FileObservation::Bytes(bytes) => return Ok(bytes),
+        FileObservation::Bytes { bytes, .. } => return Ok(bytes),
         FileObservation::Absent => StaticFileFailureCause::Absent,
         FileObservation::OverBound { bytes } => {
             StaticFileFailureCause::OverBound { bytes, maximum }

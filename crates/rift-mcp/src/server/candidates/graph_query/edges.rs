@@ -1376,7 +1376,7 @@ impl<'request> AdjacencyWalk<'request> {
                 &page.corpus_revision,
             )
             .map_err(crate::global::publication_failure)?;
-            if let Err(reason) = self.acquired.publication.observe(Some(&evidence)) {
+            if let Err(reason) = self.acquired.publication.observe(&evidence) {
                 return Ok(Some(super::unavailable(reason.reason())));
             }
             if self

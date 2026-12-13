@@ -1056,8 +1056,7 @@ fn admitted_occurrence_fixture(
         symbol_read::SymbolCandidatesParams,
     };
     use rift_provider::{
-        DirectFactAdapter, OccurrencePublication, OccurrenceSelection, PublicationCoverage,
-        PublicationLimits,
+        DirectFactAdapter, OccurrenceSelection, PublicationCoverage, PublicationLimits,
     };
     let start = u64::try_from(OCCURRENCE_BODY.find("open();").ok_or("call bytes")?)?;
     let context = LocalContext::capture(
@@ -1088,6 +1087,7 @@ fn admitted_occurrence_fixture(
         owner: Some(OccurrenceOwner::from(*contribution)),
         target: OccurrenceTarget {
             candidate: OccurrenceCandidate::from(contribution.identity()),
+            symbol: contribution.address().clone(),
             source: Some(contribution.source().uri.clone()),
             scope: None,
         },
@@ -1116,16 +1116,13 @@ fn admitted_occurrence_fixture(
                 .map_err(|error| format!("{error:?}"))?,
         )
         .map_err(|error| format!("{error:?}"))?;
-    let encoded = publication.encode().map_err(|error| format!("{error:?}"))?;
-    let restored = OccurrencePublication::decode(&encoded, PublicationLimits::default())
-        .map_err(|error| format!("{error:?}"))?;
     let request = OccurrenceSelection {
         symbol,
         direction: TraversalDirection::Out,
         providers: std::collections::BTreeSet::default(),
         kinds: std::collections::BTreeSet::default(),
     };
-    Ok((restored, request, context, record, identity))
+    Ok((publication, request, context, record, identity))
 }
 
 #[test]
@@ -1133,16 +1130,16 @@ fn admitted_occurrences_read_original_records_through_selected_index_candidates(
     let directory = tempfile::tempdir()?;
     std::fs::write(directory.path().join("index.ts"), OCCURRENCE_BODY)?;
     let service = build(directory.path())?;
-    let (restored, request, context, record, identity) = admitted_occurrence_fixture(&service)?;
+    let (publication, request, context, record, identity) = admitted_occurrence_fixture(&service)?;
     let answer = service
-        .occurrence_read(&restored, &context, &request, true)?
+        .occurrence_read(&publication, &context, &request, true)?
         .map_err(|error| format!("{error:?}"))?;
     assert_eq!(answer.candidates.len(), 1);
     assert_eq!(answer.candidates[0].identity, identity);
     assert_eq!(answer.candidates[0].records, [record]);
     assert_eq!(answer.candidates[0].portable.len(), 1);
     assert!(matches!(
-        service.occurrence_read(&restored, &context, &request, false)?,
+        service.occurrence_read(&publication, &context, &request, false)?,
         Err(SymbolUnavailableReason::IndexPreparing)
     ));
     std::fs::write(
@@ -1151,47 +1148,14 @@ fn admitted_occurrences_read_original_records_through_selected_index_candidates(
     )?;
     let changed = build(directory.path())?;
     assert!(matches!(
-        changed.occurrence_read(&restored, &context, &request, true)?,
+        changed.occurrence_read(&publication, &context, &request, true)?,
         Err(SymbolUnavailableReason::InsufficientCoverage)
     ));
     assert!(
         service
-            .occurrence_read(&restored, &context, &request, true)?
+            .occurrence_read(&publication, &context, &request, true)?
             .is_ok()
     );
-    assert!(matches!(
-        service.published_occurrences(&request, true)?,
-        Err(SymbolUnavailableReason::InsufficientCoverage)
-    ));
-    assert!(matches!(
-        changed.with_occurrence_publication(context.clone(), restored.clone()),
-        Err(SymbolUnavailableReason::InsufficientCoverage)
-    ));
-    let service = service
-        .with_occurrence_publication(context, restored)
-        .map_err(|error| format!("{error:?}"))?;
-    let published = service
-        .published_occurrences(&request, true)?
-        .map_err(|error| format!("{error:?}"))?;
-    assert_eq!(
-        published.candidates[0].records,
-        answer.candidates[0].records
-    );
-    assert_eq!(
-        published.candidates[0].portable,
-        answer.candidates[0].portable
-    );
-    assert!(matches!(
-        service.published_occurrences(&request, false)?,
-        Err(SymbolUnavailableReason::IndexPreparing)
-    ));
-    let replaced_context = service.with_dependency_context(std::sync::Arc::new(
-        rift_dependency::DependencyContext::default(),
-    ));
-    assert!(matches!(
-        replaced_context.published_occurrences(&request, true)?,
-        Err(SymbolUnavailableReason::InsufficientCoverage)
-    ));
     Ok(())
 }
 
@@ -1276,15 +1240,22 @@ fn normal_static_publication_follows_local_edits_without_graph_reconstruction() 
         providers: BTreeSet::from([EdgeProvider::Static]),
         kinds: BTreeSet::from([EdgeKind::Calls]),
     };
-    let prepare = || -> TestResult<ReadService> {
-        build(directory.path())?
-            .with_static_call_publication(context.clone())
-            .map_err(|error| format!("{error:?}").into())
+    let prepare = || build(directory.path());
+    let read = |service: &ReadService| -> TestResult<
+        Result<rift_provider::OccurrenceRead, SymbolUnavailableReason>,
+    > {
+        let publication = match service
+            .index
+            .static_call_publication(&context, &request.symbol.fqdn)
+        {
+            Ok(publication) => publication,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        Ok(service.occurrence_read(&publication, &context, &request, true)?)
     };
     let service = prepare()?;
-    let before = service
-        .published_occurrences(&request, true)?
-        .map_err(|error| format!("{error:?}"))?;
+    let before = read(&service)?.map_err(|error| format!("{error:?}"))?;
+    assert!(before.complete);
     assert_eq!(before.candidates.len(), 1);
     assert_eq!(before.candidates[0].portable.len(), 1);
     assert_original_static_call(&service, &context, &before, body)?;
@@ -1298,20 +1269,9 @@ fn normal_static_publication_follows_local_edits_without_graph_reconstruction() 
         &cold_service.workspace_digests(),
     );
     let rebuilt = service.rebuilt(&changes)?;
-    assert!(matches!(
-        rebuilt.published_occurrences(&request, true)?,
-        Err(SymbolUnavailableReason::InsufficientCoverage)
-    ));
-    let after_service = rebuilt
-        .with_static_call_publication(context.clone())
-        .map_err(|error| format!("{error:?}"))?;
-    let after = after_service
-        .published_occurrences(&request, true)?
-        .map_err(|error| format!("{error:?}"))?;
+    let after = read(&rebuilt)?.map_err(|error| format!("{error:?}"))?;
     assert_eq!(after.candidates[0].portable.len(), 1);
-    let cold = cold_service
-        .published_occurrences(&request, true)?
-        .map_err(|error| format!("{error:?}"))?;
+    let cold = read(&cold_service)?.map_err(|error| format!("{error:?}"))?;
     assert_eq!(
         after.candidates[0].portable[0].target,
         cold.candidates[0].portable[0].target
@@ -1321,8 +1281,7 @@ fn normal_static_publication_follows_local_edits_without_graph_reconstruction() 
         after.candidates[0].portable[0].target.candidate
     );
     assert_eq!(
-        service
-            .published_occurrences(&request, true)?
+        read(&service)?
             .map_err(|error| format!("{error:?}"))?
             .candidates[0]
             .records,
@@ -1332,17 +1291,18 @@ fn normal_static_publication_follows_local_edits_without_graph_reconstruction() 
         directory.path().join("index.ts"),
         body.replace("first();", "missing();"),
     )?;
-    assert!(matches!(
-        prepare()?.published_occurrences(&request, true)?,
-        Err(SymbolUnavailableReason::InsufficientCoverage)
-    ));
+    let unresolved = read(&prepare()?)?;
+    assert!(
+        unresolved.as_ref().map_or(true, |read| !read.complete
+            && read.candidates[0].records.is_empty()),
+        "{unresolved:?}"
+    );
     std::fs::write(
         directory.path().join("index.ts"),
         body.replace("first();", ""),
     )?;
-    let empty = prepare()?
-        .published_occurrences(&request, true)?
-        .map_err(|error| format!("{error:?}"))?;
+    let empty = read(&prepare()?)?.map_err(|error| format!("{error:?}"))?;
+    assert!(empty.complete);
     assert_eq!(empty.candidates.len(), 1);
     assert!(empty.candidates[0].records.is_empty());
     assert!(empty.candidates[0].portable.is_empty());

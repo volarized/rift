@@ -452,7 +452,7 @@ impl RiftProxy {
             return match serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsParams>(
                 request.arguments.clone().unwrap_or_default().into(),
             ) {
-                Ok(params) => self.symbols_backend(request, &params),
+                Ok(params) => self.source_selected_backend(request, params.source.as_ref()),
                 Err(_) => Ok(self),
             };
         }
